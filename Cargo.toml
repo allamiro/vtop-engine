@@ -48,7 +48,7 @@ http-body = "1"
 # OAUTHBEARER are built into librdkafka. Only Kerberos (GSSAPI) needs Cyrus
 # SASL, which is the opt-in `kafka-gssapi` feature. Set OPENSSL_NO_VENDOR=1 to
 # link the system OpenSSL instead.
-rdkafka = { version = "0.39", features = ["cmake-build", "ssl-vendored"] }
+rdkafka = { version = "0.40", features = ["cmake-build", "ssl-vendored"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
