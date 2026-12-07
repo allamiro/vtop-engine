@@ -921,6 +921,76 @@ pub struct ArchivedEnd {
     pub tail: Option<ContentFingerprint>,
 }
 
+impl ArchivedEnd {
+    /// Whether the file now at `path` is PROVEN to be the one this row
+    /// archived ([`continuity::proves`]): its inode, its first page, the page
+    /// ending at `end_byte`, and at least that long. A row without an inode
+    /// or either fingerprint proves nothing.
+    fn proves_at(&self, path: &Path) -> bool {
+        let (Some(inode), Some(content), Some(tail)) = (self.inode, &self.content, &self.tail)
+        else {
+            return false;
+        };
+        let tail = continuity::Tail {
+            end: self.end_byte,
+            fingerprint: tail.clone(),
+        };
+        continuity::proves_at_path(
+            path,
+            &continuity::Identity {
+                inode,
+                contents: &[content],
+                tails: &[&tail],
+                min_len: self.end_byte,
+            },
+        )
+    }
+}
+
+/// The newest committed row of one file at one path, as recovery reads it
+/// from the ledger (#748): what [`FileSource::recognise_rotated`] looks for
+/// a rotated file's archived end in.
+#[derive(Debug, Clone)]
+pub struct CommittedFile<'a> {
+    /// The path the file was archived under.
+    pub path: &'a str,
+    pub archived: ArchivedEnd,
+    /// The length the committing batch saw the file at.
+    pub observed_size: Option<u64>,
+}
+
+/// The rows [`FileSource::recognise_rotated`] tries to prove the file
+/// (`dev`, `inode`) against: the rows of its inode whose own path is gone
+/// or now names another file. A row whose path still names this file (the
+/// file's own path, or a hard link or symlink beside it) is not a rotation:
+/// aliases are two sources by ruling (#378), each read under its own name.
+///
+/// Only these are opened, and [`ArchivedEnd::proves_at`] then decides; it is
+/// a function of its own so this filter can be tested apart from the proof,
+/// which would reject most of what a looser filter let through.
+fn rotated_rows<'r, 'a>(
+    committed: &'r [CommittedFile<'a>],
+    dev: u64,
+    inode: u64,
+) -> impl Iterator<Item = &'r CommittedFile<'a>> {
+    committed.iter().filter(move |row| {
+        row.archived.inode == Some(inode)
+            && !std::fs::metadata(row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
+    })
+}
+
+/// A file [`FileSource::recognise_rotated`] resumed at the end of what was
+/// archived of it under another path (#748).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recognised {
+    /// Where the file is now.
+    pub path: String,
+    /// The path it was archived under before it was rotated away.
+    pub from_path: String,
+    /// The byte its cursor resumes at: the end of the committed row.
+    pub end_byte: u64,
+}
+
 #[cfg(test)]
 type DeleteHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
@@ -997,6 +1067,129 @@ impl FileSource {
     pub fn with_delete_without_open_check(mut self, allow: bool) -> Self {
         self.delete_without_open_check = allow;
         self
+    }
+
+    /// The regular files the source's patterns match, each once, with the
+    /// metadata that told them apart (one stat per file): what discovery
+    /// lists, and what [`Self::recognise_rotated`] looks at. In pattern
+    /// order, each pattern's matches in `glob`'s (sorted) order.
+    fn matched_files(&self) -> Result<Vec<(String, std::fs::Metadata)>, VtopError> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
+        for pattern in &self.paths {
+            for entry in glob::glob(pattern)
+                .map_err(|e| VtopError::Source(format!("bad glob {pattern}: {e}")))?
+            {
+                let Ok(p) = entry else { continue };
+                // ONE metadata call answers both questions: the is-a-file
+                // test this arm always made (`is_file()` is a stat in
+                // disguise) and the identity the alias check needs. A second
+                // stat per file per cycle would tax back part of what #363
+                // reclaimed.
+                let Ok(md) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                if !md.is_file() {
+                    continue;
+                }
+                if !seen.insert(without_dot_components(&p)) {
+                    continue;
+                }
+                out.push((p.to_string_lossy().into_owned(), md));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resume the files that were rotated away, by rename, from the path
+    /// they were archived under while the engine was stopped (#748). Called
+    /// once at startup, after every path's own seed
+    /// ([`Self::seed_committed_from`]): `committed` is the newest committed
+    /// row of each file that has lived at each path
+    /// (`StateStore::committed_cursors_by_file`). Returns what it resumed.
+    ///
+    /// A path with no cursor is read from byte 0. After `app.log` is renamed
+    /// to `app.log.1` while the engine is down, `app.log.1` is such a path,
+    /// and with a pattern that matches it the bytes archived under `app.log`
+    /// were archived a second time. Now a matched file is resumed at the end
+    /// of a committed row of ANOTHER path when, and only when:
+    ///
+    /// - its own path's seed does not already name its inode (that seed
+    ///   stands, as it always did);
+    /// - the row names its inode and carries both fingerprints, the first
+    ///   page and the page ending at the row's end (#578, #620; a row ending
+    ///   at byte 0 has no such page);
+    /// - the row's own path no longer names this file (same device and
+    ///   inode): a hard link or symlink that still does is an alias, and
+    ///   aliases are two sources by ruling (#378) (`rotated_rows`);
+    /// - and the file is PROVEN to be the row's ([`continuity::proves`]):
+    ///   that inode, the first page, the page ending at the row's end, and
+    ///   at least that long. Anything unknown answers no.
+    ///
+    /// Of several proven rows the smallest end wins: each is a committed
+    /// point of this very file, and a duplicate is the cheaper error.
+    ///
+    /// Not with `delete_after_commit`: a recognised file that is already
+    /// archived to its end would never be read, so never committed, so never
+    /// deleted. It is read again from byte 0 and then deleted, as before.
+    ///
+    /// What stays a re-read (a duplicate, never a hole): a `copytruncate`
+    /// copy (a new inode, so no positive identity), a row written before the
+    /// fingerprints, a row history pruning removed, and a rotation by a
+    /// running engine.
+    pub fn recognise_rotated(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
+        let mut recognised = Vec::new();
+        if self.delete_after_commit {
+            return recognised;
+        }
+        let Ok(matched) = self.matched_files() else {
+            // A bad pattern: discovery reports it. Nothing is skipped.
+            return recognised;
+        };
+        for (path, md) in matched {
+            let Some((dev, inode)) = dev_ino(&md) else {
+                continue;
+            };
+            let own_seed = self
+                .cursors
+                .get(&path)
+                .and_then(|cursor| cursor.seen.as_ref())
+                .and_then(|seen| seen.inode);
+            if own_seed == Some(inode) {
+                continue;
+            }
+            let proven = rotated_rows(committed, dev, inode)
+                .filter(|row| row.archived.proves_at(Path::new(&path)))
+                .min_by_key(|row| row.archived.end_byte);
+            let Some(row) = proven else {
+                continue;
+            };
+            let end_byte = row.archived.end_byte;
+            self.seed_committed_from(
+                &path,
+                end_byte,
+                Some(inode),
+                row.observed_size,
+                row.archived.content.clone(),
+                row.archived.tail.clone(),
+            );
+            tracing::info!(
+                path = %path,
+                from_path = %row.path,
+                inode,
+                archived_bytes = end_byte,
+                "resuming {path} at byte {end_byte}: it is the file archived under {} up to that \
+                 byte (the same inode, first page and page ending there), rotated away while the \
+                 engine was stopped; its first {end_byte} bytes are not archived again",
+                row.path
+            );
+            recognised.push(Recognised {
+                path,
+                from_path: row.path.to_string(),
+                end_byte,
+            });
+        }
+        recognised
     }
 
     /// Seed a committed byte offset (used by the replay engine on startup).
@@ -1091,25 +1284,7 @@ impl FileSource {
             .iter()
             .enumerate()
             .skip(1)
-            .find(|(_, row)| {
-                let (Some(inode), Some(content), Some(tail)) = (row.inode, &row.content, &row.tail)
-                else {
-                    return false;
-                };
-                let tail = continuity::Tail {
-                    end: row.end_byte,
-                    fingerprint: tail.clone(),
-                };
-                continuity::proves_at_path(
-                    Path::new(path),
-                    &continuity::Identity {
-                        inode,
-                        contents: &[content],
-                        tails: &[&tail],
-                        min_len: row.end_byte,
-                    },
-                )
-            })
+            .find(|(_, row)| row.proves_at(Path::new(path)))
             .map_or(0, |(i, _)| i)
     }
 
@@ -3454,37 +3629,16 @@ impl SourceAdapter for FileSource {
         // costs storage; a merge risks data. `canonicalize` looks like it
         // settles this and does not: it merges symlinks, cannot see hard
         // links at all, and has exactly the first failure above.
-        let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
         // Surviving spellings with their (device, inode), for the alias
         // warning below (#378).
         let mut identities: Vec<(String, Option<(u64, u64)>)> = Vec::new();
-        for pattern in &self.paths {
-            for entry in glob::glob(pattern)
-                .map_err(|e| VtopError::Source(format!("bad glob {pattern}: {e}")))?
-            {
-                let Ok(p) = entry else { continue };
-                // ONE metadata call answers both questions: the is-a-file
-                // test this arm always made (`is_file()` is a stat in
-                // disguise) and the identity the alias check needs. A second
-                // stat per file per cycle would tax back part of what #363
-                // reclaimed.
-                let Ok(md) = std::fs::metadata(&p) else {
-                    continue;
-                };
-                if !md.is_file() {
-                    continue;
-                }
-                if !seen.insert(without_dot_components(&p)) {
-                    continue;
-                }
-                let name = p.to_string_lossy().into_owned();
-                identities.push((name.clone(), dev_ino(&md)));
-                out.push(DiscoveredSource {
-                    source_type: SourceType::File,
-                    source_name: name,
-                    format: self.format.clone(),
-                });
-            }
+        for (name, md) in self.matched_files()? {
+            identities.push((name.clone(), dev_ino(&md)));
+            out.push(DiscoveredSource {
+                source_type: SourceType::File,
+                source_name: name,
+                format: self.format.clone(),
+            });
         }
         // Two surviving entries for ONE inode are archived as two sources,
         // by ruling (#378, above) — and never silently. Warned once per
@@ -12882,5 +13036,507 @@ mod tests {
             }
             other => panic!("expected a failure to retry, got {}", describe(&other)),
         }
+    }
+
+    // ---- a file rotated by rename while the engine was stopped (#748) ----
+
+    /// `path` read to its end by a source of its own, as a run before a stop
+    /// reads it, and the row recovery reads back for it: the newest
+    /// committed range of that file at that path, and the length it saw.
+    #[cfg(unix)]
+    async fn committed_row(path: &str) -> (ArchivedEnd, Option<u64>) {
+        let mut fs = FileSource::new(vec![path.to_string()], TelemetryFormat::Raw, false);
+        let read = read_one(&mut fs, path).await;
+        let ProgressMarker::File {
+            inode,
+            end_byte,
+            file_size,
+            content_fingerprint,
+            tail_fingerprint,
+            ..
+        } = &read.last().expect("a read").progress_end
+        else {
+            panic!("a file marker");
+        };
+        let row = ArchivedEnd {
+            inode: *inode,
+            end_byte: *end_byte,
+            content: content_fingerprint.clone(),
+            tail: tail_fingerprint.clone(),
+        };
+        assert!(row.content.is_some() && row.tail.is_some(), "{row:?}");
+        (row, Some(*file_size))
+    }
+
+    /// A restart over `pattern`: every path's own seed from `rows` (one
+    /// file per path here), as the engine's seed gives it, then the
+    /// recognition the engine runs after it.
+    #[cfg(unix)]
+    fn restart_over(
+        pattern: &str,
+        rows: &[(String, ArchivedEnd, Option<u64>)],
+        delete_after_commit: bool,
+    ) -> (FileSource, Vec<Recognised>) {
+        let mut fs = FileSource::new(
+            vec![pattern.to_string()],
+            TelemetryFormat::Raw,
+            delete_after_commit,
+        );
+        for (path, row, size) in rows {
+            fs.seed_committed_from(
+                path,
+                row.end_byte,
+                row.inode,
+                *size,
+                row.content.clone(),
+                row.tail.clone(),
+            );
+        }
+        let committed: Vec<CommittedFile<'_>> = rows
+            .iter()
+            .map(|(path, archived, size)| CommittedFile {
+                path: path.as_str(),
+                archived: archived.clone(),
+                observed_size: *size,
+            })
+            .collect();
+        let recognised = fs.recognise_rotated(&committed);
+        (fs, recognised)
+    }
+
+    /// The lines one read pass of `path` returns.
+    #[cfg(unix)]
+    async fn lines_of(fs: &mut FileSource, path: &str) -> Vec<String> {
+        read_one(fs, path)
+            .await
+            .iter()
+            .flat_map(|read| read.records.iter())
+            .map(|record| String::from_utf8(record.clone()).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn append_to(path: &str, text: &str) {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// #748: `app.log` is archived to byte 8, gets one more line, and is
+    /// renamed to `app.log.1` while the engine is stopped; a new `app.log`
+    /// is started. The restart resumes `app.log.1` at byte 8, so each line
+    /// is archived once: `one` and `two` before the stop, `three` and
+    /// `fresh` after it. Before, `app.log.1` was read from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_renamed_while_stopped_is_resumed_at_its_committed_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (row, size) = committed_row(&at).await;
+        assert_eq!(row.end_byte, 8);
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
+        assert_eq!(
+            recognised,
+            vec![Recognised {
+                path: rotated.clone(),
+                from_path: at.clone(),
+                end_byte: 8,
+            }]
+        );
+        assert_eq!(
+            lines_of(&mut fs, &rotated).await,
+            vec!["three"],
+            "the rotated file resumes at the end of what was archived of it"
+        );
+        assert_eq!(
+            lines_of(&mut fs, &at).await,
+            vec!["fresh"],
+            "the new file at the path is read from byte 0"
+        );
+    }
+
+    /// #748: a rotated file archived to its end reads nothing more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fully_archived_rotated_file_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (row, size) = committed_row(&at).await;
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
+        assert_eq!(recognised.len(), 1, "{recognised:?}");
+        assert_eq!(lines_of(&mut fs, &rotated).await, Vec::<String>::new());
+    }
+
+    /// #748, the limit: a `copytruncate` while the engine is stopped leaves
+    /// a copy with a new inode, which nothing can prove to be the archived
+    /// file. The copy is read from byte 0: its archived lines again, a
+    /// duplicate, never a skip.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copied_and_truncated_file_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (row, size) = committed_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::copy(&at, &copy).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&at)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        append_to(&at, "fresh\n");
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
+        assert!(recognised.is_empty(), "{recognised:?}");
+        assert_eq!(lines_of(&mut fs, &copy).await, vec!["one", "two", "three"]);
+        assert_eq!(lines_of(&mut fs, &at).await, vec!["fresh"]);
+    }
+
+    /// One case of the test below: the first test's setup, with the row or
+    /// the rotated file `change`d before the restart.
+    #[cfg(unix)]
+    async fn an_unproven_rotation(what: &str, change: impl FnOnce(&mut ArchivedEnd, &str)) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (mut row, size) = committed_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        change(&mut row, rotated.as_str());
+        let all: Vec<String> = std::fs::read_to_string(&rotated)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
+        assert!(recognised.is_empty(), "{what}: {recognised:?}");
+        assert_eq!(
+            lines_of(&mut fs, &rotated).await,
+            all,
+            "{what}: read from byte 0"
+        );
+    }
+
+    /// #748: a rotated file is resumed only on positive identity. A row of
+    /// its inode whose first page, or page ending at its end, is not the
+    /// file's, a file shorter than the row's end, and a row without an
+    /// inode or either fingerprint prove nothing: the file is read from
+    /// byte 0, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_the_ledger_cannot_prove_is_read_from_the_start() {
+        an_unproven_rotation("another first page", |row, _| {
+            row.content = ContentFingerprint::of(b"NOPE\n");
+        })
+        .await;
+        an_unproven_rotation("another page below the end", |row, _| {
+            row.tail = ContentFingerprint::of_tail(b"NOPE\n");
+        })
+        .await;
+        an_unproven_rotation("shorter than the end", |_, rotated| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(rotated)
+                .unwrap()
+                .set_len(4)
+                .unwrap();
+        })
+        .await;
+        an_unproven_rotation("no page below the end", |row, _| row.tail = None).await;
+        an_unproven_rotation("no first page", |row, _| row.content = None).await;
+        an_unproven_rotation("no inode", |row, _| row.inode = None).await;
+        an_unproven_rotation("ending at byte 0", |row, _| row.end_byte = 0).await;
+    }
+
+    /// #748, ruling #378 unchanged: a hard link beside a file whose own path
+    /// still names it is an alias, not a rotation, and is archived as a
+    /// source of its own from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_alias_that_still_names_the_file_is_not_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, link) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (row, size) = committed_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::hard_link(&at, &link).unwrap();
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
+        assert!(recognised.is_empty(), "{recognised:?}");
+        assert_eq!(lines_of(&mut fs, &link).await, vec!["one", "two", "three"]);
+        assert_eq!(lines_of(&mut fs, &at).await, vec!["three"]);
+    }
+
+    /// #748: with `delete_after_commit` nothing is recognised. A recognised
+    /// file already archived to its end would never be read, so never
+    /// committed, so never deleted; it is read again and then deleted, as
+    /// before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_delete_after_commit_nothing_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (row, size) = committed_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], true);
+        assert!(recognised.is_empty(), "{recognised:?}");
+        assert_eq!(
+            lines_of(&mut fs, &rotated).await,
+            vec!["one", "two", "three"]
+        );
+    }
+
+    /// #748: a path whose own seed names the file it holds keeps that seed,
+    /// even when a row of another path (gone) also proves the file at a
+    /// lower end: recognition runs after the per-path seed and never
+    /// overrides it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_whose_own_seed_names_the_file_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let at = p("app.log");
+        std::fs::write(&at, "one\n").unwrap();
+        let (lower, lower_size) = committed_row(&at).await;
+        append_to(&at, "two\n");
+        let (own, own_size) = committed_row(&at).await;
+        assert_eq!((lower.end_byte, own.end_byte), (4, 8));
+        append_to(&at, "three\n");
+
+        let mut fs = FileSource::new(vec![p("app.log*")], TelemetryFormat::Raw, false);
+        fs.seed_committed_from(
+            &at,
+            own.end_byte,
+            own.inode,
+            own_size,
+            own.content.clone(),
+            own.tail.clone(),
+        );
+        let before = format!("{:?}", fs.cursors.get(&at));
+        let gone = p("gone.log");
+        let recognised = fs.recognise_rotated(&[
+            CommittedFile {
+                path: &at,
+                archived: own,
+                observed_size: own_size,
+            },
+            CommittedFile {
+                path: &gone,
+                archived: lower,
+                observed_size: lower_size,
+            },
+        ]);
+        assert!(recognised.is_empty(), "{recognised:?}");
+        assert_eq!(format!("{:?}", fs.cursors.get(&at)), before);
+        assert_eq!(lines_of(&mut fs, &at).await, vec!["three"]);
+    }
+
+    /// #748: a logrotate-style shift while the engine is stopped -
+    /// `app.log.1` to `app.log.2`, `app.log` to `app.log.1`, a new
+    /// `app.log`. `app.log.1`'s own seed names the file now at `app.log.2`,
+    /// so each rotated file is resumed from its own row: every line once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_logrotate_shift_resumes_each_file_where_its_row_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (log, log1, log2) = (p("app.log"), p("app.log.1"), p("app.log.2"));
+        std::fs::write(&log, "a1\na2\n").unwrap();
+        std::fs::write(&log1, "b1\nb2\n").unwrap();
+        let (row_a, size_a) = committed_row(&log).await;
+        let (row_b, size_b) = committed_row(&log1).await;
+        append_to(&log, "a3\n");
+        append_to(&log1, "b3\n");
+        std::fs::rename(&log1, &log2).unwrap();
+        std::fs::rename(&log, &log1).unwrap();
+        std::fs::write(&log, "fresh\n").unwrap();
+
+        let (mut fs, recognised) = restart_over(
+            &p("app.log*"),
+            &[(log.clone(), row_a, size_a), (log1.clone(), row_b, size_b)],
+            false,
+        );
+        assert_eq!(
+            recognised,
+            vec![
+                Recognised {
+                    path: log1.clone(),
+                    from_path: log.clone(),
+                    end_byte: 6,
+                },
+                Recognised {
+                    path: log2.clone(),
+                    from_path: log1.clone(),
+                    end_byte: 6,
+                },
+            ]
+        );
+        assert_eq!(lines_of(&mut fs, &log).await, vec!["fresh"]);
+        assert_eq!(lines_of(&mut fs, &log1).await, vec!["a3"]);
+        assert_eq!(lines_of(&mut fs, &log2).await, vec!["b3"]);
+    }
+
+    /// #748: of two rows of other paths that both prove the file, the
+    /// smaller end is the one resumed at: both are committed points of this
+    /// file, and a duplicate is the cheaper error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_smallest_proven_end_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated, gone) = (p("app.log"), p("app.log.1"), p("gone.log"));
+        std::fs::write(&at, "one\n").unwrap();
+        let (lower, lower_size) = committed_row(&at).await;
+        append_to(&at, "two\n");
+        let (higher, higher_size) = committed_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+
+        for rows in [
+            [
+                (at.clone(), higher.clone(), higher_size),
+                (gone.clone(), lower.clone(), lower_size),
+            ],
+            [
+                (gone.clone(), lower.clone(), lower_size),
+                (at.clone(), higher.clone(), higher_size),
+            ],
+        ] {
+            let (mut fs, recognised) = restart_over(&p("app.log*"), &rows, false);
+            assert_eq!(
+                recognised,
+                vec![Recognised {
+                    path: rotated.clone(),
+                    from_path: gone.clone(),
+                    end_byte: 4,
+                }]
+            );
+            assert_eq!(lines_of(&mut fs, &rotated).await, vec!["two", "three"]);
+        }
+    }
+
+    /// #748: only rows of the file's inode whose own path no longer names it
+    /// (gone, or holding another file) are tried; a row of another inode,
+    /// one with no inode, and one whose path still names the file on its
+    /// device are not. Tested apart from the proof, which would reject most
+    /// of what a looser filter let through.
+    #[cfg(unix)]
+    #[test]
+    fn only_rows_of_the_files_inode_whose_path_no_longer_names_it_are_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (a, b, gone) = (p("a.log"), p("b.log"), p("gone.log"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let (dev, ia) = dev_ino(&std::fs::metadata(&a).unwrap()).unwrap();
+        let (_, ib) = dev_ino(&std::fs::metadata(&b).unwrap()).unwrap();
+        let row = |path: &str, inode: Option<u64>| (path.to_string(), inode);
+        let rows = [
+            row(&gone, Some(ia)),
+            row(&a, Some(ia)),
+            row(&b, Some(ia)),
+            row(&gone, Some(ib)),
+            row(&gone, None),
+        ];
+        let committed: Vec<CommittedFile<'_>> = rows
+            .iter()
+            .map(|(path, inode)| CommittedFile {
+                path: path.as_str(),
+                archived: ArchivedEnd {
+                    inode: *inode,
+                    end_byte: 1,
+                    content: None,
+                    tail: None,
+                },
+                observed_size: None,
+            })
+            .collect();
+        let tried = |dev: u64| {
+            rotated_rows(&committed, dev, ia)
+                .map(|row| (row.path, row.archived.inode))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tried(dev),
+            vec![(gone.as_str(), Some(ia)), (b.as_str(), Some(ia))],
+            "the path gone, and the path now holding another file"
+        );
+        assert_eq!(
+            tried(dev.wrapping_add(1)),
+            vec![
+                (gone.as_str(), Some(ia)),
+                (a.as_str(), Some(ia)),
+                (b.as_str(), Some(ia))
+            ],
+            "on another device, the inode number at `a.log` is another file"
+        );
+    }
+
+    /// #748, an observation, not a fix: a rename rotation seen by a RUNNING
+    /// source. `app.log` is read and committed, gets one more line, and is
+    /// renamed to `app.log.1` while the source runs; a new `app.log` is
+    /// started. `app.log.1` matches the pattern, has no cursor of its own,
+    /// and is read from byte 0: its committed lines are archived again (a
+    /// duplicate, never a hole), and its unread tail is archived with them.
+    /// Recognition runs at startup only; this pins what a running engine
+    /// does today (ARCHITECTURE section 7.2).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rename_rotation_seen_by_a_running_source_is_read_again_under_the_new_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let mut fs = FileSource::new(vec![p("app.log*")], TelemetryFormat::Raw, false);
+        let first = read_one(&mut fs, &at).await;
+        assert_eq!(first[0].records.len(), 2);
+        fs.commit_progress(&first.last().unwrap().progress_end)
+            .await
+            .unwrap();
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+
+        let names: Vec<String> = fs
+            .discover_sources()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|source| source.source_name)
+            .collect();
+        assert_eq!(names, vec![at.clone(), rotated.clone()]);
+        assert_eq!(lines_of(&mut fs, &at).await, vec!["fresh"]);
+        assert_eq!(
+            lines_of(&mut fs, &rotated).await,
+            vec!["one", "two", "three"],
+            "today a running source reads a renamed file again from byte 0"
+        );
     }
 }

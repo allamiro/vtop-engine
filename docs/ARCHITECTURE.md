@@ -724,12 +724,41 @@ Limits, stated plainly:
   process holds the file, the rename fails) is said once, then at debug.
 
 - The **unread tail of a rotated-away file** is not read through the old path.
-  If the rotated name (`app.log.1`) also matches a configured pattern it is
-  discovered as its own source, with a fresh cursor, and is archived again from
-  byte 0 — a duplicate, never a hole. Archiving the unread tail without the
-  duplicate would need cursors keyed by inode rather than path. (A failed
-  range re-read from the rotated file, below, reads on to its end, as a rewind
-  of a file still at its path does: in that case the tail is archived.)
+  If the rotated name (`app.log.1`) also matches a configured pattern, it is
+  discovered as a source of its own. What it is read from depends on when the
+  rotation happened:
+  - **While the engine was stopped, by rename (#748).** At startup, after
+    every path's own seed, a matched file whose path's seed does not name its
+    inode is resumed at the end of a committed row of *another* path. That
+    happens only when the file is proven to be the row's file
+    (`FileSource::recognise_rotated`). The row must name the file's inode and
+    carry both fingerprints, the first page and the page ending at the row's
+    end, and the file must hold both and be at least that long. The row's own
+    path must no longer name the file: it is gone or holds another file. A
+    hard link or symlink beside the file is an alias, not a rotation, and
+    stays a source of its own (#378). When several rows prove the file, the
+    smallest end wins. Each resumed file is logged at INFO, naming both paths
+    and the byte. This covers a logrotate-style shift too: `app.log.1` resumes
+    from `app.log`'s row and `app.log.2` from `app.log.1`'s. Such a file's
+    archive is split across two units of the coverage audit: (old path,
+    inode) holds `[0, E)` and (new path, inode) holds `[E, end)`.
+  - **Still a re-read from byte 0** (a duplicate, never a hole):
+    `copytruncate` while stopped, because the copy has a new inode, and a
+    matching first page and page at the end do not prove it holds the same
+    bytes in between (only a digest of the whole archived prefix would, and
+    markers do not record one); a row written before the fingerprints
+    (#578, #620); a row that history pruning removed; any file under
+    `delete_after_commit`, where recognition is off because a file already
+    archived to its end would never be read, so never committed, so never
+    deleted; and a rotation seen by a **running** engine. A running engine
+    keeps one cursor per path and hands nothing over to the rotated name, so
+    `app.log.1` is read from byte 0. That archives its committed bytes again
+    together with its unread tail
+    (`a_rename_rotation_seen_by_a_running_source_is_read_again_under_the_new_name`).
+
+  A failed range re-read from the rotated file, described below, reads on to
+  the file's end, as a rewind of a file still at its path does, so in that
+  case the tail is archived.
 - `copytruncate` is racy by nature: lines written between the copy and the
   truncate are lost by the rotation tool before the engine can see them. If the
   file also regrows beyond the old read position before the next read, the
@@ -881,7 +910,10 @@ Limits:
   never a skip. So does a current file whose rows pruning removed (pruning
   keeps the newest row per path, which can be the re-read's). Likewise, if
   pruning removes the re-read's rows while the rotated file still exists,
-  the next restart re-reads it.
+  the next restart re-reads it. A file seeded this way keeps its seed. A
+  rotated file's own new path has no seed of its own, and is resumed from
+  its old path's row by the same proof (#748, the bullet on the unread tail
+  above).
 - Without inodes (non-Unix platforms) nothing can be proven, and the rewind is
   refused as before. Syslog-spool sources are unchanged: a spool rotated away
   is still refused.
