@@ -140,14 +140,15 @@ replaced after two and a half minutes never left its warm-up, and its low peak
 would read as a drop.
 
 With fewer than 8 comparable processes (`criteria.trend_min_lifetimes`; the
-`ci-smoke` run has three) the series is judged inside each process instead:
+`ci-smoke` run has none, since no process in a nine minute run lives ten
+minutes) the series is judged inside each process instead:
 bucket medians (at most 240 over the window), Theil-Sen slopes between buckets
 of the same process, and the slope extrapolated over the longest process in
 the window, not over the whole window, since no process grew for longer than
 it lived. The verdict says which of the two was used.
 
-**What this can and cannot see.** With the engine restarted every 30 to 150
-minutes, this soak bounds the peak a process reaches and shows whether that
+**What this can and cannot see.** With the engine restarted every one or two
+hours, this soak bounds the peak a process reaches and shows whether that
 peak moves across the window. A leak that a restart gives back, so that each
 process ends where the last one did, is out of its reach; a run without
 restart faults is the instrument for that.
@@ -213,12 +214,14 @@ vtopctl prune-ledger --config <config> --older-than-days 0 --limit 500
 ```
 
 again and again until a pass deletes fewer than 500 rows, or 40 passes have
-run (the profile's optional `prune_limit` and `prune_max_passes` change the two
-numbers). One `prune` event records the run: the rows deleted over all its
+run, or the run has spent ten minutes (half the prune interval, between one
+and ten minutes: faults wait while it runs). The profile's optional
+`prune_limit` and `prune_max_passes` change the first two numbers. One `prune` event records the run: the rows deleted over all its
 passes, the number of passes, the limit, and `drained`, whether its last pass
 deleted fewer rows than the limit. Looping, rather than one larger `--limit`,
-keeps pace at any rate and keeps each digest file and each hold of the
-ledger's write lock small. `ledger_prune` fails when the last run did not
+keeps pace up to 20,000 eligible rows an hour (40 passes of 500; the first run
+made about 680) and keeps each digest file and each hold of the ledger's write
+lock small. `ledger_prune` fails when the last run did not
 drain.
 
 `--older-than-days 0` is accepted (the option is an unsigned integer with no

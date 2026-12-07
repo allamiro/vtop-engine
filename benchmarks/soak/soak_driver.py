@@ -150,6 +150,13 @@ def tail(text: str, lines: int = 12) -> str:
     return "\n".join(kept[-lines:])
 
 
+def prune_budget_s(profile: dict) -> float:
+    """How long one scheduled prune may keep starting passes: half the prune
+    interval, at least a minute and at most ten (the 72h profile's faults are
+    30 minutes apart)."""
+    return float(min(600, max(60, profile["prune_interval_s"] // 2)))
+
+
 class Driver:
     def __init__(
         self, profile: dict, lab: soak_lab.Lab, run_dir: Path, rec: Recorder, state: RunState, disk_path: Path
@@ -272,8 +279,16 @@ class Driver:
         one larger `--limit` would not."""
         limit = soak_profile.prune_limit(self.profile)
         max_passes = soak_profile.prune_max_passes(self.profile)
+        # The main loop waits for the prune, and faults wait with it: a run of
+        # slow passes may not hold it for hours. No new pass starts once this
+        # much time has gone; a run stopped by it did not drain, and says so.
+        budget = prune_budget_s(self.profile)
+        began = self.rec.elapsed()
         total, passes, ok, drained, detail = 0, 0, True, False, ""
         while passes < max_passes and not self.state.aborted():
+            if passes and self.rec.elapsed() - began >= budget:
+                detail = f"stopped after {passes} pass(es): the {budget:.0f} s budget was spent\n{detail}"
+                break
             result = self.lab.vtopctl("prune-ledger", "--older-than-days", "0", "--limit", str(limit), timeout=300)
             passes += 1
             detail = tail(result.text())

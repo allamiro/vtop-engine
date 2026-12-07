@@ -134,7 +134,7 @@ engine:
    whenever more rows become eligible between runs than the limit (about one
    per committed batch, plus the superseded rows): a batch every 30 seconds is
    about 2,880 a day, against 500 for a daily run. Run it in a loop until a
-   pass deletes fewer rows than the limit; the loop is in
+   pass deletes fewer rows than the `--limit` it was given; the loop is in
    [PostgreSQL deployment](deploy/postgresql.md), step 5. The grants:
 
    ```sql

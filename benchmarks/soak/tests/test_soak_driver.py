@@ -255,9 +255,10 @@ class TestCompose:
 # -- the scheduled prune ----------------------------------------------------------
 
 
-def prune_with(tmp_path, counts, **profile_keys):
+def prune_with(tmp_path, counts, pass_s=0.0, **profile_keys):
     """Run one scheduled prune against a fake lab whose passes delete `counts`
-    rows in turn (None: the pass fails); return the lab and the prune event."""
+    rows in turn (None: the pass fails) and take `pass_s` seconds each on the
+    run's clock; return the lab and the prune event."""
     import json
 
     from soak_fakelab import FakeLab
@@ -266,7 +267,15 @@ def prune_with(tmp_path, counts, **profile_keys):
     p.update(profile_keys)
     lab = FakeLab()
     lab.prune_counts = list(counts)
-    rec = Recorder(tmp_path)
+    now = [0.0]
+    vtopctl = lab.vtopctl
+
+    def timed(*args, **kwargs):
+        now[0] += pass_s
+        return vtopctl(*args, **kwargs)
+
+    lab.vtopctl = timed
+    rec = Recorder(tmp_path, clock=lambda: now[0])
     soak_driver.Driver(p, lab, tmp_path, rec, RunState(), tmp_path).prune()
     rec.close()
     events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
@@ -302,3 +311,14 @@ def test_a_prune_that_found_little_to_delete_is_one_pass(tmp_path):
     lab, event = prune_with(tmp_path, [7])
     assert sum(1 for c in lab.calls if c[0] == "prune-ledger") == 1
     assert event["deleted"] == 7 and event["passes"] == 1 and event["drained"] is True
+
+
+def test_slow_passes_stop_at_the_time_budget_and_say_the_prune_did_not_drain(tmp_path):
+    # ci-smoke prunes every 60 s, so its budget is the one-minute floor: a pass
+    # of 25 s each starts the third pass at 50 s and no fourth at 75 s.
+    assert soak_driver.prune_budget_s(soak_profile.load("ci-smoke")) == 60
+    assert soak_driver.prune_budget_s(soak_profile.load("72h")) == 600
+    lab, event = prune_with(tmp_path, [500] * 10, pass_s=25.0)
+    assert sum(1 for c in lab.calls if c[0] == "prune-ledger") == 3
+    assert event["ok"] is True and event["deleted"] == 1500 and event["passes"] == 3
+    assert event["drained"] is False and "budget was spent" in event["detail"]

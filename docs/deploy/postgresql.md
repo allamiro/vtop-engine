@@ -68,16 +68,22 @@ changes. The full rollout, grants and schema rules are in
     most likely left rows. Run it again until a pass deletes fewer than the limit:
 
     ```bash
+    limit=500
     while :; do
-      out="$(vtopctl prune-ledger --config /etc/vtop/config.yaml --older-than-days 30)" || break
+      out="$(vtopctl prune-ledger --config /etc/vtop/config.yaml \
+        --older-than-days 30 --limit "$limit")" || exit   # a failed pass fails the job
       printf '%s\n' "$out"
       n="$(printf '%s\n' "$out" | sed -n 's/^pruned \([0-9]*\) committed.*/\1/p')"
-      [ -n "$n" ] && [ "$n" -ge 500 ] || break
+      [ -n "$n" ] || exit 1                                 # no count: do not call it drained
+      [ "$n" -ge "$limit" ] || break
     done
     ```
 
-    Each pass writes its own digest and its own two audit records; that is
-    the price of keeping each pass, and each hold of the table, small.
+    Every pass writes its two audit records; a pass with candidate rows also
+    writes its own digest (the last, empty pass writes none). Candidates are
+    re-checked when they are deleted, so a pass can delete fewer than it
+    listed; the next scheduled run picks up anything that leaves behind.
+    Small passes keep each digest, and each hold of the table, small.
 
 ## Verify it works
 
