@@ -257,12 +257,40 @@ class Driver:
     # -- periodic work -------------------------------------------------
 
     def prune(self) -> None:
-        # Zero days: every committed row older than now goes, except the newest
-        # of each source, which recovery needs. `prune-ledger` is the schedule
-        # that keeps the ledger flat.
-        result = self.lab.vtopctl("prune-ledger", "--older-than-days", "0", "--limit", "500", timeout=300)
-        deleted = soak_lab.parse_pruned(result.out) if result.ok else None
-        self.rec.event("prune", ok=result.ok, deleted=deleted, detail=tail(result.text()))
+        """One scheduled prune: `prune-ledger` in passes of `prune_limit` rows
+        until a pass deletes fewer than that (the ledger is drained) or
+        `prune_max_passes` passes ran. One event records the run: the rows
+        deleted over all its passes, how many passes, and whether it drained.
+
+        Zero days: every committed row older than now goes, except the newest
+        of each source, which recovery needs. A pass deletes at most its limit,
+        so one pass an hour keeps the ledger flat only while fewer rows than
+        that become eligible in an hour: the first 72 hour run made about 680
+        an hour, every pass from the fourth hour on deleted exactly 500, and
+        the ledger grew for three days. Looping keeps pace at any rate, and
+        keeps each digest file and each hold of the write lock bounded, which
+        one larger `--limit` would not."""
+        limit = soak_profile.prune_limit(self.profile)
+        max_passes = soak_profile.prune_max_passes(self.profile)
+        total, passes, ok, drained, detail = 0, 0, True, False, ""
+        while passes < max_passes and not self.state.aborted():
+            result = self.lab.vtopctl("prune-ledger", "--older-than-days", "0", "--limit", str(limit), timeout=300)
+            passes += 1
+            detail = tail(result.text())
+            if not result.ok:
+                # The run failed; whether the ledger was drained is unknown.
+                ok, drained = False, None
+                break
+            deleted = soak_lab.parse_pruned(result.out)
+            if deleted is None:
+                drained = None
+                detail = f"pass {passes}: could not read how many rows it deleted\n{detail}"
+                break
+            total += deleted
+            if deleted < limit:
+                drained = True
+                break
+        self.rec.event("prune", ok=ok, deleted=total, passes=passes, limit=limit, drained=drained, detail=detail)
 
     def scrub_sample(self) -> None:
         n = self.profile["scrub_sample_batches"]

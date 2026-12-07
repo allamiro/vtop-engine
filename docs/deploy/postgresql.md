@@ -54,7 +54,30 @@ changes. The full rollout, grants and schema rules are in
     vtopctl prune-ledger --config /etc/vtop/config.yaml --older-than-days 30
     ```
 
-    It deletes at most `--limit` rows (default 500) per run.
+    It deletes at most `--limit` rows (default 500) per run, and exits 0
+    when more were eligible: nothing says rows were left behind. **A schedule
+    that runs it once falls behind, silently, whenever more rows become
+    eligible between two runs than the limit.** About one row becomes
+    eligible for every batch the engine commits, plus every row it marks
+    superseded, so an engine that commits a batch every 30 seconds makes
+    about 2,880 a day: a daily run deleting 500 leaves about 2,400 more behind
+    each day, and the ledger grows without bound. (The first 72 hour soak ran
+    it hourly at 500 against about 680 eligible rows an hour, and its ledger
+    grew for three days; see [Soak validation](../SOAK_VALIDATION.md).) A run
+    that printed `pruned 500 committed ledger row(s)`, its whole limit, has
+    most likely left rows. Run it again until a pass deletes fewer than the limit:
+
+    ```bash
+    while :; do
+      out="$(vtopctl prune-ledger --config /etc/vtop/config.yaml --older-than-days 30)" || break
+      printf '%s\n' "$out"
+      n="$(printf '%s\n' "$out" | sed -n 's/^pruned \([0-9]*\) committed.*/\1/p')"
+      [ -n "$n" ] && [ "$n" -ge 500 ] || break
+    done
+    ```
+
+    Each pass writes its own digest and its own two audit records; that is
+    the price of keeping each pass, and each hold of the table, small.
 
 ## Verify it works
 

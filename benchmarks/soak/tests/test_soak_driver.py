@@ -250,3 +250,55 @@ class TestCompose:
             load={"SOAK_RATE": 1, "SOAK_RECORD_BYTES": 1, "SOAK_ENGINE_MEM": "1g"},
         )
         assert used <= set(lab.compose_env), used - set(lab.compose_env)
+
+
+# -- the scheduled prune ----------------------------------------------------------
+
+
+def prune_with(tmp_path, counts, **profile_keys):
+    """Run one scheduled prune against a fake lab whose passes delete `counts`
+    rows in turn (None: the pass fails); return the lab and the prune event."""
+    import json
+
+    from soak_fakelab import FakeLab
+
+    p = soak_profile.load("ci-smoke")
+    p.update(profile_keys)
+    lab = FakeLab()
+    lab.prune_counts = list(counts)
+    rec = Recorder(tmp_path)
+    soak_driver.Driver(p, lab, tmp_path, rec, RunState(), tmp_path).prune()
+    rec.close()
+    events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    prunes = [e for e in events if e["kind"] == "prune"]
+    assert len(prunes) == 1, prunes
+    return lab, prunes[0]
+
+
+def test_a_prune_that_hits_its_cap_runs_again_until_it_drains(tmp_path):
+    lab, event = prune_with(tmp_path, [500, 500, 120])
+    passes = [c for c in lab.calls if c[0] == "prune-ledger"]
+    assert len(passes) == 3
+    assert all(c[c.index("--limit") + 1] == "500" for c in passes)
+    assert event["ok"] is True and event["deleted"] == 1120
+    assert event["passes"] == 3 and event["limit"] == 500 and event["drained"] is True
+
+
+def test_a_prune_that_never_drains_stops_at_the_pass_cap_and_says_so(tmp_path):
+    lab, event = prune_with(tmp_path, [50] * 10, prune_limit=50, prune_max_passes=4)
+    assert sum(1 for c in lab.calls if c[0] == "prune-ledger") == 4
+    assert event["ok"] is True and event["deleted"] == 200
+    assert event["passes"] == 4 and event["limit"] == 50 and event["drained"] is False
+
+
+def test_a_failed_pass_stops_the_prune_and_is_recorded_as_failed(tmp_path):
+    lab, event = prune_with(tmp_path, [500, None, 500])
+    assert sum(1 for c in lab.calls if c[0] == "prune-ledger") == 2
+    assert event["ok"] is False and event["deleted"] == 500 and event["passes"] == 2
+    assert event["drained"] is None and "database is locked" in event["detail"]
+
+
+def test_a_prune_that_found_little_to_delete_is_one_pass(tmp_path):
+    lab, event = prune_with(tmp_path, [7])
+    assert sum(1 for c in lab.calls if c[0] == "prune-ledger") == 1
+    assert event["deleted"] == 7 and event["passes"] == 1 and event["drained"] is True
