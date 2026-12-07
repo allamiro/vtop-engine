@@ -197,17 +197,29 @@ The saturation "latency" in the CSV is the client's buffer draining. Never read 
 
 ## Harness findings from this round
 
-These do not change any result above, but each one needs fixing before the next round:
+These do not change any result above, but each one needs fixing before the next round. The harness fixes are made
+after the round; the results above are unchanged, and a fix that changes a measurement needs a re-run to show:
 
-- The #746 verify-fault cell cannot exercise VTOP's checksum verification (above).
+- The #746 verify-fault cell cannot exercise VTOP's checksum verification (above). Fixed in the harness: a tool the
+  tap saw issue no object GET is now a `refused` row with the reason, not a "committed past" score. A fault that
+  VTOP's checksum path sees is still to be designed.
 - In #597, the "p99 30 s before" column for VTOP tracks the fault's outage, about 12 s to 39 s, while its steady
-  gap is about 30 ms. That column appears to include records acknowledged after the fault.
-- In #748, crash-K2 never fires on VTOP: the bucket-create 409 is counted as a PUT.
-- The #596 and #597 `environment.json` label says "Docker Desktop" on a native Linux Docker Engine.
-- The overlay runs record the harness commit as `vtop_commit`.
-- The #599 run is marked `worktree_dirty` by an untracked results directory.
-- In #747, `host_disk` is not probed, and the smoke rows are labelled `laptop`.
-- The tarballs carry no `SHA256SUMS`.
+  gap is about 30 ms. That column appears to include records acknowledged after the fault. It did: "before" was
+  selected by each record's due time, and VTOP, acknowledging about 4,250 of the offered 5,000 records/s in the
+  10 s before the fault (`timeline.csv`), was seconds behind its schedule at the fault. Fixed in the harness: "before" is now what was acknowledged
+  before the fault, and the rest counts after. Needs a re-run; the offered rate above VTOP's capacity is a separate
+  matrix decision.
+- In #748, crash-K2 never fires on VTOP: the bucket-create 409 is counted as a PUT. Fixed in the harness: the tap
+  counts object PUTs only. VTOP's crash-K2 cell needs a re-run.
+- The #596 and #597 `environment.json` label says "Docker Desktop" on a native Linux Docker Engine. Fixed: the
+  label is what Docker names its platform.
+- The overlay runs record the harness commit as `vtop_commit`. Fixed: `vtop_commit` is the engine's commit (or
+  `VTOP_ENGINE_REF`) and the checkout is a separate `harness_commit`.
+- The #599 run is marked `worktree_dirty` by an untracked results directory. Fixed: untracked run directories under
+  `benchmarks/*/results/` no longer count.
+- In #747, `host_disk` is not probed, and the smoke rows are labelled `laptop`. Fixed: the link run probes the disk
+  unless `--no-disk-probe` is given, and a `laptop` plan on an EC2 instance is refused without `--host-class`.
+- The tarballs carry no `SHA256SUMS`. Not in the repository: the round's packing script is.
 
 ## What this closes
 

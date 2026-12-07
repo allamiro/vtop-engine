@@ -419,3 +419,67 @@ def test_surplus_copies_are_extra_and_a_smoke_with_extra_or_mismatched_objects_f
     row = _row(cell="smoke", metric_class="correctness", objects_committed="48", files_expected="48",
                objects_extra="1")
     assert any("1 extra" in p for p in link.check_row(row))
+
+
+# ------------------------------------------------- #747 the disk probe follows the flag, not the host class
+
+
+def _link_args(**kw):
+    import argparse
+
+    return argparse.Namespace(**{"no_disk_probe": False, **kw})
+
+
+def _stub_lab(monkeypatch, probed):
+    from compare_common import environment
+
+    def host_facts(probe_disk=True):
+        probed.append(probe_disk)
+        return {"host_disk": "fixture NVMe (SSD), ext4" if probe_disk else "not probed"}
+
+    monkeypatch.setattr(environment, "host_facts", host_facts)
+    monkeypatch.setattr(link_run.lab, "engine_tree", lambda: "t" * 40)
+    monkeypatch.setattr(link_run.lab, "image_id", lambda ref: "sha256:" + "0" * 64)
+
+
+def test_a_hosted_class_plan_probes_the_disk_unless_told_not_to(monkeypatch):
+    from compare_common import environment
+
+    probed = []
+    _stub_lab(monkeypatch, probed)
+    plan = {"host_class": "hosted", "systems": ["vtop"]}
+    comparable = link_run.comparable_block(_link_args(), plan, "vtop-compare:x", {"vtop": "sha256:1"})
+    assert probed == [True] and comparable["host_disk"] == "fixture NVMe (SSD), ext4"
+    assert comparable["vtop_commit"] == environment.engine_commit()
+    link_run.comparable_block(_link_args(no_disk_probe=True), plan, "vtop-compare:x", {"vtop": "sha256:1"})
+    assert probed == [True, False]
+
+
+def test_a_resume_of_a_run_that_recorded_no_disk_probe_adds_none(monkeypatch, tmp_path):
+    import json as _json
+
+    run_dir = tmp_path / "link-r1"
+    run_dir.mkdir()
+    env = fixture.environment("link-r1")
+    env.setdefault("comparable", {})["host_disk"] = "not probed"
+    (run_dir / "environment.json").write_text(_json.dumps(env))
+    monkeypatch.setattr(link_run, "RESULTS", str(tmp_path))
+    seen = {}
+
+    def stop(args, *rest):
+        seen["no_disk_probe"] = args.no_disk_probe
+        raise SystemExit(0)
+
+    monkeypatch.setattr(link_run, "comparable_block", stop)
+    monkeypatch.setattr(link_run.registry, "check", lambda reg: None)
+    monkeypatch.setattr(link_run.registry, "require_runnable", lambda *a, **k: None)
+    monkeypatch.setattr(link_run.environment, "config_drift", lambda paths: [])
+    monkeypatch.setattr(link_run.environment, "record_configs", lambda files: {})
+    monkeypatch.setattr(link_run.lab, "ensure_minio_image", lambda: None)
+    monkeypatch.setattr(link_run.lab, "ensure_image", lambda ref: None)
+    monkeypatch.setattr(link_run.lab, "image_id", lambda ref: "sha256:" + "0" * 64)
+    with pytest.raises(SystemExit):
+        link_run.main(["--plan", "smoke", "--tools", "rclone", "--host-class", "dedicated", "--resume", "link-r1"])
+    assert seen == {"no_disk_probe": True}
+    assert "--no-disk-probe" in open(os.path.join(os.path.dirname(__file__), "..", "..", ".github", "workflows",
+                                                  "link-compare.yml")).read()

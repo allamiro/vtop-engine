@@ -2,9 +2,12 @@
 
 The tap listens under the store's DNS name and forwards every request,
 unchanged, to the real store running under another name, so SigV4's signed
-Host header still matches. It counts the store requests that are PUTs (an
-object, a part or a manifest) since the tool's last (re)start and fires the
-seeded kill points of `kills.py`:
+Host header still matches. It counts the store requests that are object PUTs
+(an object, a part or a manifest: a key below the bucket) since the tool's last
+(re)start and fires the seeded kill points of `kills.py`. A bucket-level PUT
+(CreateBucket, `?versioning`, `?lifecycle`) is forwarded and traced but not
+counted, so a tool that creates its bucket at every start does not spend PUT 1
+on it (#748):
 
 - K1 at the START of the Nth PUT: the request is not forwarded, the kill
   callback runs, and the connection is dropped;
@@ -13,7 +16,8 @@ seeded kill points of `kills.py`:
   callback has returned (the gate), so the tool cannot reach the store again
   before it dies. What it does locally in the gap between our write and the
   kill (milliseconds) is the race every tool runs equally; the gap is
-  recorded per kill (`kill_delay_ms`).
+  recorded per kill (`kill_delay_ms`). An Nth PUT the store answered with an
+  error does not fire K2: the tool's retry is PUT N+1, so no K2 fires in that life.
 
 In the `verify-fault` cell it flips one bit in the body of a GET answer for one
 object in `one_in` (chosen by a seeded hash of the key, so every tool's
@@ -29,7 +33,8 @@ is the check every runner calls.
         --control 0.0.0.0:9300 --trace /logs/tap.csv [--fault-seed 7 --fault-one-in 10]
 
 The control port takes `POST /arm` ({"kind": "K1"|"K2", "n": N, "container": NAME}),
-`POST /reset` (a restarted tool counts PUTs from zero) and `GET /state`.
+`POST /reset` (a restarted tool counts PUTs from zero) and `GET /state` (`put_count`, the object PUTs
+counted; `gets`, the object GETs answered with a status under 300; the armed and fired kills; the corrupted keys).
 """
 from __future__ import annotations
 
@@ -67,9 +72,15 @@ def refuse_in_cell(cell: str) -> None:
 _OBJECT_READ_PARAMS = ("versionid", "x-id", "partnumber")
 
 
+def has_key(path: str) -> bool:
+    """The path names a key below the bucket. The lab is path-style (`/<bucket>/<key>`), so the bucket itself,
+    with or without a sub-resource in the query, has one path segment."""
+    return "/" in path.strip("/")
+
+
 def is_object_get(path: str, query: str) -> bool:
     """A GET of an object's bytes: a key under the bucket, and no sub-resource in the query (review of #906)."""
-    if "/" not in path.strip("/"):
+    if not has_key(path):
         return False  # the bucket itself: a listing or a bucket sub-resource
     for name, _value in urllib.parse.parse_qsl(query, keep_blank_values=True):
         name = name.lower()
@@ -224,11 +235,11 @@ class Tap:
         if kind not in ("K1", "K2"):
             raise TapRefused(f"the tap fires K1 and K2 only, not {kind!r}")
         if n < 1:
-            raise TapRefused("n counts PUTs from 1")
+            raise TapRefused("n counts object PUTs from 1")
         self.armed = {"kind": kind, "n": int(n), "container": container}
 
     def reset(self) -> None:
-        """The tool (re)started: count its PUTs from zero."""
+        """The tool (re)started: count its object PUTs from zero."""
         self.put_count = 0
 
     def state(self) -> dict[str, Any]:
@@ -283,7 +294,10 @@ class Tap:
         await self.gate.wait()
         row = {"t_start": f"{started:.3f}", "conn": conn, "method": method, "path": url.path, "query": url.query}
         put_n = None
-        if method == "PUT":
+        # Only an object PUT counts (#748): a CreateBucket at every start used to be PUT 1, so K2 with N = 1 never
+        # fired (the store answers it 409) and K1 with N = 1 killed the tool before it wrote anything. The status is
+        # not part of the rule: K1 fires before the store answers, and both triggers count the same way.
+        if method == "PUT" and has_key(url.path):
             self.put_count += 1
             put_n = self.put_count
             row["put_n"] = put_n

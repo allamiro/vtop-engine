@@ -220,6 +220,70 @@ def test_latency_is_charged_from_the_schedule_not_the_actual_send():
     assert fstats.window_percentile(lat, 100, 200, 99) is None
 
 
+def _behind_then_outage(rate=5000, capacity=4000, batch=100, fault=35_000, outage=19_000, until=400_000):
+    """#597's VTOP shape: offered `rate`/s, acknowledged at `capacity`/s in batches until the fault (so it falls
+    behind its schedule), nothing for `outage` ms, then the backlog in a fast burst (a batch every 5 ms)."""
+    events, k, t = [], 0, 0.0
+    while True:
+        t = (k + 1) * batch * 1000 / capacity
+        if t >= fault:
+            break
+        events.append(fstats.AckEvent(t, k * batch, batch))
+        k += 1
+    resumed = fault + outage
+    j = 0
+    while k * batch < until:
+        events.append(fstats.AckEvent(resumed + 5 * j, k * batch, batch))
+        k, j = k + 1, j + 1
+    return fstats.record_latencies(events, origin_ms=0, rate=rate), fault
+
+
+def test_before_window_excludes_records_acknowledged_after_the_fault():
+    latencies, fault = _behind_then_outage()
+    # The old selection, by intended send time, takes in the ~23% of the window that was due before the fault and
+    # acknowledged after the 19 s outage: its p99 is the outage plus the ~7 s lag (the v0.11.1 VTOP column).
+    old = fstats.window_percentile(latencies, fault - 30_000, fault, 99)
+    assert old > 19_000 + 5_000, old
+    # By acknowledgement time: what VTOP delivered before the fault, behind schedule by up to the lag only.
+    new = fstats.acked_window_percentile(latencies, fault - 30_000, fault, 99)
+    assert 5_000 < new < 8_000, new
+
+
+def test_acked_window_percentile_keeps_the_kafka_case():
+    # Every record acknowledged 15 ms after it was due: both selections agree.
+    events = [fstats.AckEvent(seq + 15, seq, 1) for seq in range(60_000)]
+    latencies = fstats.record_latencies(events, origin_ms=0, rate=1000)
+    assert fstats.window_percentile(latencies, 5_000, 35_000, 99) == 15
+    assert fstats.acked_window_percentile(latencies, 5_000, 35_000, 99) == 15
+    assert fstats.affected_percentile(latencies, 35_000, 30_000, 99) == 15
+
+
+def test_affected_percentile_holds_the_in_flight_and_backlog_records():
+    latencies, fault = _behind_then_outage()
+    pre, post = 30_000, 30_000
+    before = {i for i, (intended, latency) in enumerate(latencies) if fault - pre <= intended + latency < fault}
+    after = {i for i, (intended, latency) in enumerate(latencies)
+             if intended < fault + post and intended + latency >= fault}
+    late = next(i for i, (intended, latency) in enumerate(latencies) if intended < fault <= intended + latency)
+    assert late in after and late not in before  # due before the fault, acknowledged after it
+    window = {i for i, (intended, _latency) in enumerate(latencies) if fault - pre <= intended < fault + post}
+    assert window <= before | after and not before & after  # exactly one of the two
+    # The functions select those same records: the p99 after is the outage plus the lag, not lost.
+    assert fstats.affected_percentile(latencies, fault, post, 99) > 19_000
+    assert fstats.affected_percentile(latencies, fault, post, 99) == pytest.approx(
+        sorted(latencies[i][1] for i in after)[int(0.99 * (len(after) - 1))], rel=0.01)
+    assert fstats.affected_percentile(latencies, 10**9, post, 99) is None
+
+
+def test_a_producer_behind_schedule_before_the_fault_is_named_in_the_rows_note():
+    from kafka_compare import failover
+
+    events = [fstats.AckEvent(t, 0, 400) for t in range(5_000, 35_000, 100)]  # 4,000/s
+    note = failover.behind_schedule_note(events, 35_000, 5000)
+    assert note == "producer behind schedule: acked 4,000/s of 5,000/s in the 30 s before the fault"
+    assert failover.behind_schedule_note(events, 35_000, 4100) == ""  # 97.6% of the offer is on schedule
+
+
 def test_a_record_acknowledged_twice_counts_once_at_its_first_ack():
     events = [fstats.AckEvent(10, 0, 2), fstats.AckEvent(50, 1, 2)]
     assert fstats.record_latencies(events, 0, 1000) == [(0, 10), (1, 9), (2, 48)]
@@ -932,3 +996,26 @@ def test_the_contention_note_names_repetitions_behind_schedule_or_on_an_oversubs
     assert "above its 18 logical CPUs) during VTOP kill9_leader repetition 2:" in note
     assert "repetition 5" not in note  # a quiet repetition is not named
     assert failover_report.contention_note(env, [quiet]) == ""
+
+
+def test_the_method_and_contention_text_name_the_windows_a_new_run_used():
+    from kafka_compare import failover, failover_report
+
+    # A committed run records no latency_windows: its page keeps the old sentence (regenerate.py's drift check
+    # holds it byte for byte).
+    env = json.load(open(os.path.join(V0111_RUN, "environment.json")))
+    assert "latency_windows" not in env["comparable"]
+    assert failover_report.method_text(env["comparable"]) == failover_report.METHOD
+    old_note = failover_report.contention_note({"comparable": {}}, [_fo_row(p99_before_ms="7000.0")])
+    assert "(30 s-before p99 7.00 s" in old_note
+    # A new run records the windows; the method says acknowledged-before and due-after, the note likewise.
+    new = {"latency_windows": failover.LATENCY_WINDOWS}
+    text = failover_report.method_text(new)
+    assert failover_report.METHOD_WINDOWS_BY_SCHEDULE not in text
+    assert "p99 before: the records acknowledged in the {pre} s before the fault" in text
+    assert "counts after,\n  not before." in text
+    note = failover_report.contention_note({"comparable": new}, [_fo_row(p99_before_ms="7000.0")])
+    assert "(p99 of the records acknowledged in the 30 s before 7.00 s" in note
+
+
+V0111_RUN = os.path.join(os.path.dirname(__file__), "..", "kafka_compare", "results", "failover-v0111-c6i4x")

@@ -6,6 +6,7 @@ its telemetry settings, its truncated run) against its real configuration.
 from __future__ import annotations
 
 import asyncio
+import csv
 import gzip
 import json
 import os
@@ -284,6 +285,102 @@ def test_a_run_with_a_config_that_differs_from_the_committed_one_is_refused(tmp_
     assert environment.config_drift(["tool.yaml"], repo=str(repo)) == ["tool.yaml"]
 
 
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _engine_repo(tmp_path):
+    """A repository whose first commit is an engine and whose second changes only the harness (an overlay)."""
+    repo = tmp_path / "repo"
+    (repo / "crates" / "a").mkdir(parents=True)
+    _git(tmp_path, "init", "-q", str(repo))
+    (repo / "crates" / "a" / "lib.rs").write_text("fn a() {}\n")
+    (repo / "Cargo.toml").write_text("[workspace]\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "engine")
+    engine = _git(repo, "rev-parse", "HEAD")
+    (repo / "benchmarks").mkdir()
+    (repo / "benchmarks" / "run.py").write_text("# harness\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "harness overlay")
+    return repo, engine, _git(repo, "rev-parse", "HEAD")
+
+
+def test_the_engine_commit_is_the_last_engine_change_not_the_overlays_head(tmp_path, monkeypatch):
+    from compare_common import environment
+
+    monkeypatch.delenv("VTOP_ENGINE_REF", raising=False)
+    repo, engine, head = _engine_repo(tmp_path)
+    assert head != engine
+    assert environment.engine_commit(repo=str(repo)) == engine
+    assert environment.harness_commit(repo=str(repo)) == head
+
+
+def test_vtop_engine_ref_is_honoured_and_checked_against_the_checkout(tmp_path, monkeypatch):
+    from compare_common import environment
+
+    repo, engine, head = _engine_repo(tmp_path)
+    _git(repo, "tag", "v9.9.9", engine)
+    monkeypatch.setenv("VTOP_ENGINE_REF", "v9.9.9")
+    assert environment.engine_commit(repo=str(repo)) == engine
+    assert environment.engine_commit(repo=str(repo), ref=head) == head  # same engine trees: allowed
+    with pytest.raises(environment.EngineRefRefused, match="names no commit"):
+        environment.engine_commit(repo=str(repo), ref="no-such-ref")
+    # A ref whose engine differs from the checkout's would misdescribe the image built from it.
+    (repo / "crates" / "a" / "lib.rs").write_text("fn a() { b() }\n")
+    _git(repo, "commit", "-qam", "engine change")
+    with pytest.raises(environment.EngineRefRefused, match="crates differ from HEAD"):
+        environment.engine_commit(repo=str(repo))
+
+
+def test_another_runs_untracked_results_do_not_make_the_worktree_dirty(tmp_path):
+    from compare_common import environment
+
+    repo, _engine, _head = _engine_repo(tmp_path)
+    assert not environment.worktree_dirty(repo=str(repo))
+    results = repo / "benchmarks" / "kafka_compare" / "results" / "x"
+    results.mkdir(parents=True)
+    (results / "environment.json").write_text("{}\n")
+    assert not environment.worktree_dirty(repo=str(repo))  # #599: the v0.11.1 crash run was marked dirty by this
+    (repo / "benchmarks" / "foo.py").write_text("\n")
+    assert environment.worktree_dirty(repo=str(repo))  # an untracked file outside results counts
+    (repo / "benchmarks" / "foo.py").unlink()
+    _git(repo, "add", "benchmarks/kafka_compare/results")
+    _git(repo, "commit", "-qm", "a committed run")
+    (results / "environment.json").write_text('{"changed": true}\n')
+    assert environment.worktree_dirty(repo=str(repo))  # a modified tracked file under results still counts
+
+
+@pytest.mark.parametrize("platform_name, label", [
+    ("Docker Desktop 4.99.0 (123456)", "single host, Docker Desktop; indicative, not a production benchmark"),
+    ("Docker Engine - Community", "single Linux host, Docker Engine; indicative, not a production benchmark"),
+    ("", "single host, Docker; indicative, not a production benchmark"),
+    ("Podman Engine", "single host, Podman Engine; indicative, not a production benchmark"),
+])
+def test_the_host_label_is_what_docker_said_it_is(platform_name, label):
+    from compare_common import environment
+
+    assert environment.host_label(platform_name) == label
+
+
+def test_a_new_cross_product_run_records_its_harness_commit_outside_the_fingerprint(monkeypatch):
+    from compare_common import environment, hostmeta
+
+    monkeypatch.setattr(hostmeta, "collect", lambda *a, **k: {})
+    comparable = {"host_class": "laptop", "vtop_commit": "a" * 40}
+    env = environment.new_environment("testkind", "r1", {}, comparable, {}, telemetry={}, private=False)
+    assert env["harness_commit"] == environment.git("rev-parse", "HEAD")
+    assert "harness_commit" not in env["comparable"]
+
+
+def test_the_footer_names_the_harness_only_when_it_is_not_the_engine():
+    env = {"comparable": {"vtop_commit": "a" * 40}}
+    assert creport.harness_note(env) == ""  # a committed run has no harness_commit: nothing printed
+    assert creport.harness_note({**env, "harness_commit": "a" * 40}) == ""
+    assert creport.harness_note({**env, "harness_commit": "b" * 40}) == ", harness " + "b" * 12
+
+
 # ------------------------------------------------------------ 5. host classes
 
 
@@ -529,7 +626,7 @@ def test_kill_schedule_is_identical_for_every_tool_given_the_seed():
 # ----------------------------------------------------------------- the tap
 
 
-async def _fake_store(reader, writer, delay=0.0, body=b"hello world"):
+async def _fake_store(reader, writer, delay=0.0, body=b"hello world", status=None):
     while True:
         try:
             head = await reader.readuntil(b"\r\n\r\n")
@@ -541,7 +638,9 @@ async def _fake_store(reader, writer, delay=0.0, body=b"hello world"):
             await reader.readexactly(length)
         await asyncio.sleep(delay(_line) if callable(delay) else delay)
         answer = b"" if _line.startswith("HEAD") else body
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + answer)
+        code = status(_line) if status else 200
+        writer.write(f"HTTP/1.1 {code} X\r\nContent-Length: ".encode() + str(len(body)).encode() + b"\r\n\r\n"
+                     + answer)
         await writer.drain()
     writer.close()
 
@@ -564,8 +663,8 @@ async def _client(port, requests):
     return answers
 
 
-async def _with_tap(test, delay=0.0, **tap_kw):
-    store_server = await asyncio.start_server(lambda r, w: _fake_store(r, w, delay), "127.0.0.1", 0)
+async def _with_tap(test, delay=0.0, status=None, **tap_kw):
+    store_server = await asyncio.start_server(lambda r, w: _fake_store(r, w, delay, status=status), "127.0.0.1", 0)
     store_port = store_server.sockets[0].getsockname()[1]
     events = []
 
@@ -591,6 +690,79 @@ def test_k1_kills_at_the_start_of_the_nth_put_and_never_forwards_it():
         assert t.armed is None
 
     asyncio.run(_with_tap(test))
+
+
+def _bucket_conflict(line):
+    """A store that already has the bucket: CreateBucket (`PUT /b/`) is answered 409, as MinIO does."""
+    method, target = line.split(" ")[:2]
+    return 409 if method == "PUT" and target.split("?")[0].strip("/") == "b" else 200
+
+
+def _trace_rows(path):
+    with open(path, encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_a_bucket_level_put_is_not_counted_and_the_first_object_put_is_put_1(tmp_path):
+    # #748: VTOP's CreateBucket at every start was PUT 1 in the spool crash run's trace (`PUT,/bench/,,409`).
+    trace = str(tmp_path / "tap.csv")
+
+    async def test(t, port, events):
+        await _client(port, [("PUT", "/b/", b""), ("PUT", "/b/k1", b"abc")])
+        assert t.put_count == 1 and t.state()["put_count"] == 1
+        t.close()
+
+    asyncio.run(_with_tap(test, status=_bucket_conflict, trace_path=trace))
+    rows = _trace_rows(trace)
+    assert [(r["method"], r["path"], r["status"], r["put_n"]) for r in rows] == [
+        ("PUT", "/b/", "409", ""), ("PUT", "/b/k1", "200", "1")]
+
+
+def test_k2_n1_fires_after_the_first_object_put_not_the_bucket_create():
+    # On the old count the bucket create was PUT 1, answered 409, so K2 at N = 1 never fired.
+    async def test(t, port, events):
+        t.arm("K2", 1, "tool-1")
+        answers = await _client(port, [("PUT", "/b/", b""), ("PUT", "/b/k1", b"abc")])
+        await asyncio.sleep(0.05)
+        assert answers == [b"hello world", b"hello world"]
+        assert events == [("kill", "tool-1")]
+        assert len(t.fired) == 1 and t.fired[0]["kind"] == "K2" and t.fired[0]["n"] == 1
+
+    asyncio.run(_with_tap(test, status=_bucket_conflict))
+
+
+def test_k1_n1_lands_on_the_first_object_put():
+    # On the old count K1 at N = 1 killed the tool at its bucket create, before it wrote anything.
+    async def test(t, port, events):
+        t.arm("K1", 1, "tool-1")
+        answers = await _client(port, [("PUT", "/b/", b""), ("PUT", "/b/k1", b"abc")])
+        assert answers == [b"hello world", None]  # the bucket PUT is forwarded, the object PUT is not
+        assert events == [("kill", "tool-1")] and t.fired[0]["kind"] == "K1" and t.fired[0]["n"] == 1
+
+    asyncio.run(_with_tap(test, status=_bucket_conflict))
+
+
+def test_a_bucket_subresource_put_is_not_counted():
+    assert not tap.has_key("/b") and not tap.has_key("/b/") and tap.has_key("/b/k") and tap.has_key("/b/d/k")
+
+    async def test(t, port, events):
+        await _client(port, [("PUT", "/b?versioning", b"<x/>"), ("PUT", "/b/?lifecycle", b"<x/>")])
+        assert t.put_count == 0
+        await _client(port, [("PUT", "/b/k?partNumber=1&uploadId=u", b"abc")])
+        assert t.put_count == 1  # a part upload is an object PUT and still counts
+
+    asyncio.run(_with_tap(test))
+
+
+def test_reset_restarts_the_object_put_count():
+    async def test(t, port, events):
+        await _client(port, [("PUT", "/b/k1", b"a"), ("PUT", "/b/k2", b"b")])
+        assert t.put_count == 2
+        t.reset()
+        await _client(port, [("PUT", "/b/", b""), ("PUT", "/b/k3", b"c")])
+        assert t.put_count == 1
+
+    asyncio.run(_with_tap(test, status=_bucket_conflict))
 
 
 def test_k2_trigger_fires_after_the_response_not_before():
@@ -821,3 +993,45 @@ def test_the_footer_names_the_versions_the_run_recorded_not_the_registry_pin(mon
     assert registry.product(reg, other)["version"] not in text.replace("0.0.1-benchmarked", "") or \
         registry.product(reg, other)["version"] == "0.0.1-benchmarked"
     assert registry.product(reg, other)["version"] in creport.footer_text(env, [other], reg)
+
+
+# ------------------------------------------------------- #747 a laptop plan on a cloud host
+
+
+def _main_of(kind):
+    import importlib
+
+    return importlib.import_module(f"{kind}_compare.run").main
+
+
+@pytest.mark.parametrize("kind", ["archive", "link", "spool"])
+def test_a_laptop_plan_on_a_cloud_instance_is_refused_without_a_host_class(kind, monkeypatch, capsys):
+    from compare_common import hostmeta
+
+    main = _main_of(kind)
+    monkeypatch.setattr(hostmeta, "instance_type", lambda *a, **k: "c6i.4xlarge")
+    assert main(["--plan", "smoke", "--dry-run"]) == 2
+    assert ("the smoke plan is labelled laptop but this host is c6i.4xlarge; pass --host-class dedicated or hosted"
+            in capsys.readouterr().err)
+    assert main(["--plan", "smoke", "--host-class", "dedicated", "--dry-run"]) == 0
+    monkeypatch.setattr(hostmeta, "instance_type", lambda *a, **k: hostmeta.UNKNOWN)
+    assert main(["--plan", "smoke", "--dry-run"]) == 0  # a laptop, or a runner that is not EC2
+
+
+@pytest.mark.parametrize("kind", ["archive", "spool"])
+def test_the_runners_record_the_engine_commit_as_vtop_commit(kind, monkeypatch):
+    # #746, #748: an overlay run recorded its checkout's HEAD (the harness) as vtop_commit.
+    import argparse
+    import importlib
+
+    from compare_common import environment, lab
+
+    module = importlib.import_module(f"{kind}_compare.run")
+    monkeypatch.setattr(environment, "host_facts", lambda probe_disk=True: {})
+    monkeypatch.setattr(environment, "engine_commit", lambda: "e" * 40)
+    monkeypatch.setattr(lab, "engine_tree", lambda: "t" * 40)
+    monkeypatch.setattr(lab, "image_id", lambda ref: "sha256:" + "0" * 64)
+    plan = {"host_class": "dedicated", "systems": ["vtop"]}
+    args = argparse.Namespace(no_disk_probe=True, tool_cpus="2", tool_memory="2g")
+    comparable = module.comparable_block(args, plan, "vtop-compare:x", {})
+    assert comparable["vtop_commit"] == "e" * 40 and "harness_commit" not in comparable

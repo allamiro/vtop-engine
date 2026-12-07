@@ -545,6 +545,24 @@ def check_run(run_dir: str) -> int:
     return 0 if not (problems or extra or missing or failed) else 2
 
 
+def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image: str,
+                     images: dict[str, str]) -> dict[str, Any]:
+    """The run's fingerprinted environment. The disk is probed unless `--no-disk-probe` says not to: a hosted-class
+    plan on a real host has a disk worth recording (#747), and the GitHub-hosted workflow passes the flag."""
+    import egress_baseline
+
+    comparable = environment.host_facts(probe_disk=not args.no_disk_probe)
+    comparable.update({
+        "host_class": plan["host_class"], "vtop_commit": environment.engine_commit(),
+        "vtop_engine_tree": lab.engine_tree(), "vtop_image": vtop_image if "vtop" in plan["systems"] else "",
+        "vtop_image_id": images.get("vtop", ""),
+        "tool_images": {system: images[system] for system in plan["systems"]}, "tool_limits": TOOL_LIMITS,
+        "middlebox_image": "nicolaka/netshoot:v0.16", "link_profiles": egress_baseline.PROFILES,
+        "store_image_id": lab.image_id(lab.MINIO_IMAGE),
+    })
+    return comparable
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--plan", default="smoke", help="smoke, hosted or full (plans.json)")
@@ -565,9 +583,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lab-prefix", default="vtop-link", help="container and bucket prefix")
     parser.add_argument("--check", default=None, metavar="RUN_DIR")
     parser.add_argument("--keep-lab", action="store_true", help="leave the lab up afterwards")
+    parser.add_argument("--no-disk-probe", action="store_true",
+                        help="record the host's disk as not probed (GitHub-hosted runners); a resume of a run that "
+                             "recorded no probe adds none")
     args = parser.parse_args(argv)
     if args.check:
         return check_run(args.check)
+    if args.resume:
+        try:
+            recorded = schema.read_environment(os.path.join(RESULTS, lab.check_run_id(args.resume)))
+        except schema.RunRefused as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
+        if (recorded.get("comparable") or {}).get("host_disk") == "not probed":
+            args.no_disk_probe = True  # the run recorded no disk probe; its resume must not add one
     try:
         plan = plans.select(plans.load_plans(PLANS), args.plan)
         if args.tools:
@@ -576,6 +605,8 @@ def main(argv: list[str] | None = None) -> int:
             if unknown:
                 raise plans.PlanRefused(f"--tools names {unknown}, not in the plan's {plan['systems']}")
             plan["systems"] = [system for system in plan["systems"] if system in wanted]
+        if not args.resume:
+            environment.check_host_class(plan, args.host_class)
         if args.host_class:
             plan["host_class"] = args.host_class
         plans.check_plan(plan, KIND)
@@ -617,17 +648,7 @@ def main(argv: list[str] | None = None) -> int:
             images[system] = ref.split("@", 1)[1]
     configs = environment.record_configs({system: {profile: CONFIGS[system] for profile in KIND.profiles[system]}
                                           for system in plan["systems"]})
-    import egress_baseline
-
-    comparable = environment.host_facts(probe_disk=plan["host_class"] != "hosted")
-    comparable.update({
-        "host_class": plan["host_class"], "vtop_commit": environment.git("rev-parse", "HEAD"),
-        "vtop_engine_tree": lab.engine_tree(), "vtop_image": vtop_image if "vtop" in plan["systems"] else "",
-        "vtop_image_id": images.get("vtop", ""),
-        "tool_images": {system: images[system] for system in plan["systems"]}, "tool_limits": TOOL_LIMITS,
-        "middlebox_image": "nicolaka/netshoot:v0.16", "link_profiles": egress_baseline.PROFILES,
-        "store_image_id": lab.image_id(lab.MINIO_IMAGE),
-    })
+    comparable = comparable_block(args, plan, vtop_image, images)
     run_id = lab.check_run_id(args.resume or args.run_id or lab.new_run_id("link"))
     run_dir = os.path.join(RESULTS, run_id)
     if args.resume:

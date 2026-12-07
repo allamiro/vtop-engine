@@ -544,6 +544,39 @@ def test_powercut_is_valid_bash_and_refuses_an_unknown_command(tmp_path):
     assert done.returncode != 0 and "run 'setup' first" in done.stderr
 
 
+def test_powercut_leftovers_names_only_what_setup_made_for_the_root(tmp_path):
+    # #599: the teardown check. A grep for "kc599" also matched the operator's own /var/lib/kc599 volume; this
+    # command looks only for this script's names. The device-mapper and loop parts need root and dm devices, so
+    # here only the files are exercised; on a host without dmsetup, losetup or findmnt those parts find nothing.
+    script = os.path.join(KC, "crash", "powercut.sh")
+    assert "#   leftovers <root>" in read("crash", "powercut.sh")
+    root = tmp_path / "data"
+    done = subprocess.run(["bash", script, "leftovers", str(root)], capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout == "" and done.stderr == ""
+    (tmp_path / "data.img").write_bytes(b"")
+    (tmp_path / "data.flakey").write_text("loopdev=/dev/loop9\nsectors=8\n")
+    (tmp_path / "unrelated-kc599").write_text("")  # not this script's: never named
+    done = subprocess.run(["bash", script, "leftovers", str(root)], capture_output=True, text=True)
+    assert done.returncode == 1
+    assert f"image file {root}.img" in done.stdout and f"state file {root}.flakey" in done.stdout
+    assert "unrelated" not in done.stdout
+
+
+def test_the_crash_run_checks_for_leftovers_after_its_teardown():
+    def runner(stdout, code):
+        return lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, stdout, "")
+
+    assert crash.Host("/data", [], runner=runner("", 0)).leftovers() == []
+    left = crash.Host("/data", [], runner=runner("image file /data.img\nstate file /data.flakey\n", 1)).leftovers()
+    assert left == ["image file /data.img", "state file /data.flakey"]
+    failed = crash.Host("/data", ["sudo", "-n"], runner=lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1, "", "sudo: a password is required")).leftovers()
+    assert failed == ["the leftovers check exited 1: sudo: a password is required"]
+    source = read("crash.py")
+    teardown = source.index('host.call("teardown")')
+    assert teardown < source.index("host.leftovers()", teardown) < source.index("flakey teardown: clean", teardown)
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the canary uses GNU dd and sync -f")
 def test_the_canaries_are_written_and_read_back_by_the_script(tmp_path):
     script = os.path.join(KC, "crash", "powercut.sh")

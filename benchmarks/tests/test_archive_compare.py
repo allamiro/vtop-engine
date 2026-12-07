@@ -466,6 +466,43 @@ def test_verify_fault_counts_a_corrupt_object_committed_past_even_when_the_tool_
     assert faults.classify(selected, set(), set(), set()).corrupted_committed_past == 0
 
 
+# The trace of a VTOP `strong` verify-fault run: HEAD and PUT only, so the tap had nothing to corrupt (#746).
+NO_GET_TRACE = ([{"method": "HEAD", "path": f"/bench/vtop/o-{i}"} for i in range(18)]
+                + [{"method": "PUT", "path": f"/bench/vtop/o-{i}"} for i in range(12)])
+
+
+def test_verify_fault_refuses_a_tool_the_tap_saw_issue_no_get():
+    reason = faults.not_applicable("vtop", "strong", 0, NO_GET_TRACE)
+    assert reason is not None
+    for part in ("vtop strong", "0 object GETs", "18 HEAD", "12 PUT", "nothing to corrupt", "committed past"):
+        assert part in reason, (part, reason)
+
+
+def test_verify_fault_scores_a_tool_that_did_issue_gets():
+    assert faults.not_applicable("vector", "acks", 7, NO_GET_TRACE) is None
+
+
+def test_the_fault_cell_reads_the_taps_trace_from_the_runs_logs(tmp_path):
+    assert run.read_trace(str(tmp_path)) == []  # no trace, no rows: the reason then says 0 HEAD, 0 PUT
+    (tmp_path / "tap.csv").write_text(",".join(tap_module.TRACE_COLUMNS) + "\n"
+                                      + "1.0,1.1,1,HEAD,/bench/k,,200,0,0,,,\n1.2,1.3,1,PUT,/bench/k,,200,3,0,1,,\n")
+    trace = run.read_trace(str(tmp_path))
+    assert [row["method"] for row in trace] == ["HEAD", "PUT"]
+    assert "1 HEAD, 1 PUT" in faults.not_applicable("vtop", "strong", 0, trace)
+    # The cell refuses before it scores: the check sits in front of _fault_columns in _cell.
+    source = open(os.path.join(ARCHIVE, "run.py")).read()
+    assert source.index("faults.not_applicable(") < source.index("self._fault_columns(item")
+
+
+def test_a_refused_verify_fault_row_loads(tmp_path):
+    run_dir = fixture.write_run(str(tmp_path))
+    fixture.refuse_verify_fault(run_dir, "vtop", faults.not_applicable("vtop", "strong", 0, NO_GET_TRACE))
+    rows, _env = schema.load_run(run_dir, KIND)
+    refused = [r for r in rows if r["status"] == "refused"]
+    assert refused and all(r["system"] == "vtop" and r["cell"] == "verify-fault" for r in refused)
+    assert all(r["config_sha256"] and "0 object GETs" in r["note"] for r in refused)
+
+
 def test_the_taps_paths_and_trace_map_back_to_bucket_keys():
     assert faults.flipped_keys(["/bench/vtop/a.gz", "/other/x"], "bench") == {"vtop/a.gz"}
     trace = [{"t_start": "1.0", "method": "GET", "path": "/bench/vtop/a.gz", "flipped": "1"},
@@ -797,7 +834,8 @@ def test_every_run_checks_its_images_first_so_a_pruned_image_is_rebuilt_not_a_fa
 
 def test_no_tool_makes_a_bucket_put_the_tap_would_count_as_the_first_put():
     # VTOP's `create_bucket: true` sent `PUT /bench/` (answered 409) as PUT number 1, so a K2 trigger at N=1
-    # never saw a successful Nth PUT. The lab makes the bucket; the tools are told not to.
+    # never saw a successful Nth PUT. The lab makes the bucket; the tools are told not to. The tap now counts object
+    # PUTs only (#748, test_compare_common), so this is belt and braces.
     for rel in TOOLS["vtop"]["profiles"].values():
         assert re.search(r"(?m)^  create_bucket: false\s*$", _read(rel)), rel
     assert "mc mb --ignore-existing" in open(os.path.join(ARCHIVE, "run.py")).read()
