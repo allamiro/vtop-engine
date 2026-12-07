@@ -109,8 +109,10 @@ with an endpoint set.
 
 - **Destination and transport.** OTLP over HTTP with protobuf bodies, `POST`
   to the configured endpoints (`/v1/traces`, `/v1/metrics`). No gRPC, no
-  proxy, no compression. `https://` uses rustls with the `ring` provider and
-  the system's root certificates (`SSL_CERT_FILE` / `SSL_CERT_DIR` select
+  proxy, no compression. `https://` uses rustls with the `aws-lc-rs`
+  provider (offering the hybrid post-quantum key exchange X25519MLKEM768
+  first, with X25519 beside it for collectors without it) and the system's
+  root certificates (`SSL_CERT_FILE` / `SSL_CERT_DIR` select
   others); certificate verification cannot be turned off. An off-host
   collector **SHOULD** be reached over `https://`; plain `http://` is for a
   collector on the same host or pod network.
@@ -960,18 +962,29 @@ flagged and collected below the tables.
 
 | Family | Stack | Function | Class |
 |---|---|---|---|
-| Cluster-plane TLS (admin, Raft peer, replica, native client; each plane's transport is a node config knob defaulting to TLS; plaintext is selectable per plane, loopback-only unless named, and confidentiality holds only on the planes left at `tls`, §2) | rustls 0.23, **ring pinned at every construction site**, TLS 1.3 only, mutual; CN identity via `x509-parser` after chain validation on the admin, Raft-peer and replica planes — and, on the native-client plane, the leaf CN must equal the node's `principal_id` (Q3 below) | peer authentication, confidentiality; authorization input where the CN is read (CN is a Raft **safety** input on the peer plane) — a native session is admitted only for the configured principal and only on the certificate issued to it | security function |
+| Cluster-plane TLS (admin, Raft peer, replica, native client; each plane's transport is a node config knob defaulting to TLS; plaintext is selectable per plane, loopback-only unless named, and confidentiality holds only on the planes left at `tls`, §2) | rustls 0.23, **aws-lc-rs pinned at every construction site** (`vtop_meta::transport::tls::crypto_provider`), TLS 1.3 only, mutual; key exchange offers the hybrid post-quantum group X25519MLKEM768 first, then X25519, P-256, P-384, so a peer on a release without the hybrid group still completes on X25519; CN identity via `x509-parser` after chain validation on the admin, Raft-peer and replica planes — and, on the native-client plane, the leaf CN must equal the node's `principal_id` (Q3 below) | peer authentication, confidentiality; authorization input where the CN is read (CN is a Raft **safety** input on the peer plane) — a native session is admitted only for the configured principal and only on the certificate issued to it | security function |
 | Kafka source transport | librdkafka (vendored C, cmake) + **system OpenSSL** (`ssl`) + **system Cyrus SASL** (`sasl`) | broker TLS + SASL auth; plaintext unless configured (SHOULD-level, §2); missing password env is a hard startup error, never a silent downgrade | security function |
 | S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
-| OpenTelemetry export (off until configured, #683) | opentelemetry-otlp (traces) and opentelemetry-proto (metrics), HTTP/protobuf over the hyper 1 + hyper-rustls client already in the tree; rustls 0.23 with **ring pinned** at its one construction site (`crates/vtop-observe/src/otel/http.rs`), system roots | collector TLS for `https://` endpoints (verification not disableable); authentication only as the operator's `OTEL_EXPORTER_OTLP_HEADERS` | security function |
+| OpenTelemetry export (off until configured, #683) | opentelemetry-otlp (traces) and opentelemetry-proto (metrics), HTTP/protobuf over the hyper 1 + hyper-rustls client already in the tree; rustls 0.23 with **aws-lc-rs pinned** at its one construction site (`crates/vtop-observe/src/otel/http.rs`, provider from `crates/vtop-observe/src/tls.rs`, which the `/metrics` TLS endpoint uses too), X25519MLKEM768 offered first, system roots | collector TLS for `https://` endpoints (verification not disableable); authentication only as the operator's `OTEL_EXPORTER_OTLP_HEADERS` | security function |
 | Postgres state store (`--features postgres`) | sqlx with `tls-rustls-ring-webpki` (the one place the workspace picks the stack); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
 | Release supply chain | cosign keyless (Sigstore), SPDX SBOM, provenance, SHA256SUMS | image + artifact authenticity; SHA256SUMS alone is integrity only, and the release notes say so | security function |
 | Test-only material | `rcgen` (dev-deps), ECDSA P-256 + SHA-256 cert minting in `gen-certs.sh` / `k8s-smoke.sh`, PEM key loading (`TlsMaterial::from_pem_files`) as the production ingestion boundary | throwaway harness PKI; production operators bring their own PEM | security function (test scope) |
 
-Two rustls crypto providers coexist in the tree by design: **ring** (pinned
-explicitly at every cluster-plane construction site, precisely because
-feature unification pulls aws-lc-rs into the lockfile) and the AWS SDK's
-own default for S3. First-party code contains **no HMAC, no SHA-1, no MD5**;
+Every first-party rustls endpoint (cluster planes, `/metrics`, OTLP) and the
+AWS SDK's S3 client use one provider, **aws-lc-rs**. First-party code still
+names it explicitly at every construction site, through
+`vtop_meta::transport::tls::crypto_provider` and its copy in
+`crates/vtop-observe/src/tls.rs`, and never installs a process default:
+**ring** is still compiled in with the opt-in Postgres client (sqlx's
+`tls-rustls-ring-webpki` above, which also turns on rustls's ring backend)
+and with `rcgen` in tests, and with two rustls backends present a rustls
+call that leaves the provider implicit fails at run time instead of
+choosing. The key-exchange order is set in those two
+helpers rather than taken from rustls, whose default order changes with
+crate features and versions, and a test pins it. This TLS is **not** a
+FIPS-validated module: the default aws-lc-rs build is not aws-lc's FIPS
+build (`aws-lc-fips-sys`, a different native build), and no FIPS claim is
+made for any TLS plane. First-party code contains **no HMAC, no SHA-1, no MD5**;
 those appear only inside the delegated stacks above. Of the delegated
 stacks, only the Postgres client will actually execute MD5 as an
 authentication primitive, and only when the server requests it. Closing

@@ -251,9 +251,9 @@ impl TlsSettings {
         })
     }
 
-    /// The acceptor: TLS 1.3 only, on ring, like every other plane.
+    /// The acceptor: TLS 1.3 only, on aws-lc-rs, like every other plane.
     pub fn acceptor(self) -> Result<TlsAcceptor, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::crypto_provider();
         let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| error.to_string())?;
@@ -750,7 +750,7 @@ mod tests {
         path: &str,
     ) -> Option<(StatusCode, String)> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::crypto_provider();
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

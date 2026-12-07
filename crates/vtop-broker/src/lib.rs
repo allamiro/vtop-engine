@@ -2952,7 +2952,7 @@ impl NativeServer {
         // Pin the provider: workspace feature unification can enable more
         // than one rustls backend, and process-level auto-detection then
         // aborts instead of choosing.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = vtop_meta::transport::tls::crypto_provider();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(tls.client_roots),
             Arc::clone(&provider),
@@ -4561,9 +4561,9 @@ mod tests {
         server_roots
             .add(server_identity.cert.der().clone())
             .unwrap();
-        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let client_tls = rustls::ClientConfig::builder_with_provider(
+            vtop_meta::transport::tls::crypto_provider(),
+        )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(server_roots)
@@ -4727,9 +4727,9 @@ mod tests {
         server_roots
             .add(server_identity.cert.der().clone())
             .unwrap();
-        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let client_tls = rustls::ClientConfig::builder_with_provider(
+            vtop_meta::transport::tls::crypto_provider(),
+        )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(server_roots)
@@ -4850,9 +4850,9 @@ mod tests {
         server_roots
             .add(server_identity.cert.der().clone())
             .unwrap();
-        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let client_tls = rustls::ClientConfig::builder_with_provider(
+            vtop_meta::transport::tls::crypto_provider(),
+        )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(server_roots)
