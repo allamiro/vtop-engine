@@ -1582,6 +1582,20 @@ not carried across a failover; members rejoin from their committed offset.
 
 In v0.12.0 so far:
 
+- **A pruned SQLite ledger gives its space back (#726).** A ledger file is
+  now created in `auto_vacuum = INCREMENTAL` mode, and each prune that
+  deletes rows moves up to 2,048 freed pages (8 MiB) out of the file and
+  runs a passive checkpoint, so the file shrinks with the rows it holds
+  instead of staying at its largest size; every connection also caps the
+  `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger
+  created by an earlier release keeps `NONE` and plateaus as before; the
+  one-off conversion (`VACUUM`, engine stopped) is in
+  [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
+  No schema version moves and nothing is one-way: an earlier release reads
+  and writes a new ledger and leaves its freed pages for reuse. PostgreSQL is
+  unchanged (autovacuum makes deleted rows' space reusable; the files do not
+  shrink).
+
 - **Applied audit records name the actor from the log (#706).** From
   metadata feature level 9, each replica's applied record of an attributed
   cluster command carries `requested_by`, `requested_from` and `vouched_by`,

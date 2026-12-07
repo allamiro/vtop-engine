@@ -110,6 +110,11 @@ formats:
     cells: [digests-audit]
     fuzz: [ledger_rows]
 
+  # The file-header vacuum mode is not a marker of this format (#726): from
+  # v0.12.0 a new ledger is created in auto_vacuum = INCREMENTAL, which every
+  # SQLite 3 reader honours, and an existing ledger keeps the mode it has. A
+  # release that never runs incremental_vacuum reads and writes either mode
+  # (the ledger-sqlite forward cell runs one on an INCREMENTAL ledger).
   - id: 5
     name: State ledger, SQLite
     class: B

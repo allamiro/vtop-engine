@@ -67,6 +67,10 @@ case "$DIRECTION" in
     must_pass head-audit-coverage-after "$HEAD" audit-coverage --config "$DIR/good.yaml"
     [[ "$(user_version "$DIR/state.db")" == 1 ]] \
       || fail "after this build's open the ledger is at schema version $(user_version "$DIR/state.db"), not 1"
+    # The release created the file in auto_vacuum NONE; this build never
+    # converts an existing ledger (#726).
+    [[ "$(vacuum_mode "$DIR/state.db")" == 0 ]] \
+      || fail "this build changed the vacuum mode of the release's ledger to $(vacuum_mode "$DIR/state.db"), not 0"
     log "ok: opened, read, audited, scrubbed and archived new input; $(grep -c ' source_committed$' "$WORKDIR/after.txt") committed"
     ;;
 
@@ -74,6 +78,10 @@ case "$DIRECTION" in
     "$here/../ledger-scenario.sh" "$HEAD" "$DIR" > /dev/null 2> "$WORKDIR/scenario.log" \
       || { cat "$WORKDIR/scenario.log" >&2; fail "this build could not write the ledger"; }
     require_ledger "$DIR" "this build"
+    # So the release below runs on a ledger in the mode this build creates
+    # (#726), and prunes it, not on one in the mode it would have created.
+    [[ "$(vacuum_mode "$DIR/state.db")" == 2 ]] \
+      || fail "this build created the ledger in auto_vacuum $(vacuum_mode "$DIR/state.db"), not 2 (INCREMENTAL)"
     batch_states "$DIR/state.db" > "$WORKDIR/before.txt"
     before_digest="$(ledger_digest "$DIR/state.db")"
     log "this build left $(wc -l < "$WORKDIR/before.txt") rows, schema version $(user_version "$DIR/state.db")"

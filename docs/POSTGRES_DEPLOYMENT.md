@@ -144,6 +144,17 @@ engine:
    below the age cutoff whose per-path max-end_byte successor survives are
    deleted, so cursor seeding is unchanged by any prune.
 
+   Each run deletes at most `--limit` rows (default 500). Run it often
+   enough to keep up with the rows the engine retires, or run it again until
+   a run deletes fewer than its limit: a schedule slower than the inflow lets
+   the table grow however long it runs. Keep autovacuum on for `batches`: a
+   DELETE leaves dead tuples that autovacuum makes reusable, so the table's
+   files level off at their largest size. They do not shrink without
+   `VACUUM FULL` or `pg_repack`, which rewrite the table under a lock and are
+   not for a database an engine is writing to. (A SQLite ledger gives its
+   freed pages back after each prune; nothing in the engine does that for
+   PostgreSQL.)
+
 3. In the engine workload, make the same `VTOP_STATE_STORE` reference resolve
    to the runtime role's URL. Do not mount the migration secret into the engine
    container.

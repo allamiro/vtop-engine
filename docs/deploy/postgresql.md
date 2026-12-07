@@ -54,7 +54,10 @@ changes. The full rollout, grants and schema rules are in
     vtopctl prune-ledger --config /etc/vtop/config.yaml --older-than-days 30
     ```
 
-    It deletes at most `--limit` rows (default 500) per run.
+    It deletes at most `--limit` rows (default 500) per run. Run it often
+    enough to keep up, or again until a run deletes fewer than its limit,
+    and keep autovacuum on for `batches`: the table's files level off at
+    their largest size rather than shrink.
 
 ## Verify it works
 

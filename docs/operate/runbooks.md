@@ -406,7 +406,12 @@ batch's `batch_metrics` log line (`state_write_ms`).
 **What to do.** Fix what slows the store: move the SQLite ledger to a faster
 local disk, or relieve the PostgreSQL server. Larger batches (`batching.
 max_records`, `batching.max_bytes`) make fewer ledger writes for the same
-data. Pruning the ledger (`vtopctl prune-ledger`) keeps its indexes small.
+data. Pruning the ledger (`vtopctl prune-ledger`) keeps its indexes small,
+if it runs often enough to keep up: each run deletes at most `--limit` rows
+(default 500). A SQLite ledger created by this release also gives the freed
+pages back to the filesystem after each prune; an older one stays at its
+largest size until it is converted once
+([The file's size after a prune](backup-and-recovery.md#the-files-size-after-a-prune)).
 
 **When it is safe to ignore.** On a store known to be slow, when the engine
 still keeps up with its sources (no `VtopSourceLagGrowing`, no
