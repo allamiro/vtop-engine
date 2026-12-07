@@ -2952,7 +2952,7 @@ impl NativeServer {
         // Pin the provider: workspace feature unification can enable more
         // than one rustls backend, and process-level auto-detection then
         // aborts instead of choosing.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::ring_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(tls.client_roots),
             Arc::clone(&provider),
@@ -3939,6 +3939,18 @@ fn sync_parent(_storage: &dyn Storage, _path: &Path) -> BrokerResult<()> {
     Ok(())
 }
 
+/// rustls's *ring* crypto provider, the one this workspace pins everywhere
+/// (see the `hyper-rustls` entry in the workspace `Cargo.toml`).
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because *ring*
+/// has no post-quantum key exchange; the provider itself is unchanged and
+/// still supported. Moving to aws-lc-rs is a separate decision (it brings a C
+/// toolchain into the build), so the deprecation is allowed here, once.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4561,17 +4573,16 @@ mod tests {
         server_roots
             .add(server_identity.cert.der().clone())
             .unwrap();
-        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(server_roots)
-        .with_client_auth_cert(
-            vec![client_identity.cert.der().clone()],
-            private_key(&client_identity),
-        )
-        .unwrap();
+        let client_tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(server_roots)
+                .with_client_auth_cert(
+                    vec![client_identity.cert.der().clone()],
+                    private_key(&client_identity),
+                )
+                .unwrap();
         let connector = TlsConnector::from(Arc::new(client_tls));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4727,17 +4738,16 @@ mod tests {
         server_roots
             .add(server_identity.cert.der().clone())
             .unwrap();
-        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(server_roots)
-        .with_client_auth_cert(
-            vec![client_identity.cert.der().clone()],
-            private_key(&client_identity),
-        )
-        .unwrap();
+        let client_tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(server_roots)
+                .with_client_auth_cert(
+                    vec![client_identity.cert.der().clone()],
+                    private_key(&client_identity),
+                )
+                .unwrap();
         let connector = TlsConnector::from(Arc::new(client_tls));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4850,17 +4860,16 @@ mod tests {
         server_roots
             .add(server_identity.cert.der().clone())
             .unwrap();
-        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(server_roots)
-        .with_client_auth_cert(
-            vec![client_identity.cert.der().clone()],
-            private_key(&client_identity),
-        )
-        .unwrap();
+        let client_tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(server_roots)
+                .with_client_auth_cert(
+                    vec![client_identity.cert.der().clone()],
+                    private_key(&client_identity),
+                )
+                .unwrap();
         let connector = TlsConnector::from(Arc::new(client_tls));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

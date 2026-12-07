@@ -241,17 +241,15 @@ async fn start(broker: Arc<LocalBroker>) -> Result<Harness, String> {
     server_roots
         .add(server_identity.cert.der().clone())
         .map_err(|e| e.to_string())?;
-    let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(server_roots)
-    .with_client_auth_cert(
-        vec![client_identity.cert.der().clone()],
-        private_key(&client_identity),
-    )
-    .map_err(|e| e.to_string())?;
+    let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(server_roots)
+        .with_client_auth_cert(
+            vec![client_identity.cert.der().clone()],
+            private_key(&client_identity),
+        )
+        .map_err(|e| e.to_string())?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -668,4 +666,16 @@ async fn corrupt_test(options: Options) -> Result<(), String> {
     };
     println!("corrupt_test_done {detected}");
     Ok(())
+}
+
+/// rustls's *ring* crypto provider, the one this workspace pins everywhere
+/// (see the `hyper-rustls` entry in the workspace `Cargo.toml`).
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because *ring*
+/// has no post-quantum key exchange; the provider itself is unchanged and
+/// still supported. Moving to aws-lc-rs is a separate decision (it brings a C
+/// toolchain into the build), so the deprecation is allowed here, once.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }

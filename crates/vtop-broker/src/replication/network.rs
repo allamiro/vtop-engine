@@ -3499,7 +3499,7 @@ impl ReplicaStatusClient {
 }
 
 fn build_server_acceptor(material: ReplicaTlsMaterial) -> BrokerResult<TlsAcceptor> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(material.trust_roots),
         Arc::clone(&provider),
@@ -3516,7 +3516,7 @@ fn build_server_acceptor(material: ReplicaTlsMaterial) -> BrokerResult<TlsAccept
 }
 
 pub(crate) fn build_client_connector(material: ReplicaTlsMaterial) -> BrokerResult<TlsConnector> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(material.trust_roots)

@@ -72,9 +72,21 @@ fn load_private_key(path: &Path) -> TransportResult<PrivateKeyDer<'static>> {
         .map_err(|error| TransportError::Tls(format!("parse key {}: {error}", path.display())))
 }
 
+/// rustls's *ring* crypto provider, the one this workspace pins everywhere
+/// (see the `hyper-rustls` entry in the workspace `Cargo.toml`).
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because *ring*
+/// has no post-quantum key exchange; the provider itself is unchanged and
+/// still supported. Moving to aws-lc-rs is a separate decision (it brings a C
+/// toolchain into the build), so the deprecation is allowed here, once.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Build a TLS 1.3 mTLS server acceptor.
 pub fn build_server_acceptor(material: TlsMaterial) -> TransportResult<TlsAcceptor> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(material.trust_roots),
         Arc::clone(&provider),
@@ -92,7 +104,7 @@ pub fn build_server_acceptor(material: TlsMaterial) -> TransportResult<TlsAccept
 
 /// Build a TLS 1.3 mTLS client connector.
 pub fn build_client_connector(material: TlsMaterial) -> TransportResult<TlsConnector> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| TransportError::Tls(error.to_string()))?

@@ -99,6 +99,18 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// Minimum interval between accept-failure WARN lines.
 const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(10);
 
+/// rustls's *ring* crypto provider, the one this workspace pins everywhere
+/// (see the `hyper-rustls` entry in the workspace `Cargo.toml`).
+///
+/// rustls 0.23.48 deprecated `crypto::ring::default_provider` because *ring*
+/// has no post-quantum key exchange; the provider itself is unchanged and
+/// still supported. Moving to aws-lc-rs is a separate decision (it brings a C
+/// toolchain into the build), so the deprecation is allowed here, once.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Why a scrape could not be served.
 ///
 /// The two cases map to different HTTP statuses on purpose: a registry that has
@@ -253,7 +265,7 @@ impl TlsSettings {
 
     /// The acceptor: TLS 1.3 only, on ring, like every other plane.
     pub fn acceptor(self) -> Result<TlsAcceptor, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| error.to_string())?;
@@ -750,7 +762,7 @@ mod tests {
         path: &str,
     ) -> Option<(StatusCode, String)> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

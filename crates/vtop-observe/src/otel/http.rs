@@ -29,11 +29,10 @@ pub(crate) struct OnRuntime {
 impl OnRuntime {
     pub(crate) fn new(timeout: Duration, runtime: tokio::runtime::Handle) -> Result<Self, String> {
         use hyper_rustls::ConfigBuilderExt;
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?;
+        let builder =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::server::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?;
         // No system roots is not fatal: a plain http:// collector (the usual
         // in-cluster or sidecar shape) needs none, and an https:// one then
         // fails its exports with a certificate error that says why.
