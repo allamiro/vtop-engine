@@ -221,7 +221,7 @@ impl PrefixChain {
             self.open.update(&bytes[..take]);
             self.pos += take as u64;
             bytes = &bytes[take..];
-            if self.pos % PREFIX_BLOCK == 0 {
+            if self.pos.is_multiple_of(PREFIX_BLOCK) {
                 let block = std::mem::replace(&mut self.open, Sha256::new());
                 self.chain = array_of(block);
                 self.open.update(self.chain);
