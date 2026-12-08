@@ -10504,6 +10504,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let row = |id: &str, state: BatchState, object: &str, digest: &str| {
             let mut r = vtop_state::test_battery::sample_record(id);

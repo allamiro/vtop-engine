@@ -1620,6 +1620,7 @@ async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
                 content_fingerprint: None,
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             };
             r.progress_start = marker(0);
             r.progress_end = marker(10);
