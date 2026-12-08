@@ -742,19 +742,53 @@ Limits, stated plainly:
     from `app.log`'s row and `app.log.2` from `app.log.1`'s. Such a file's
     archive is split across two units of the coverage audit: (old path,
     inode) holds `[0, E)` and (new path, inode) holds `[E, end)`.
+  - **While the engine runs, by rename (#748).** A cursor is per path, but
+    the source remembers what its cursors read. When a read finds a path's
+    first file, or another file renamed onto a path that has a cursor (a
+    logrotate shift onto `app.log.1`), and that file is one another path's
+    cursor read, the path resumes at that file's committed point
+    (`FileSource::adopt_renamed`). The old cursor either still names the
+    file (it has not read since the rename, or its path is gone) or recorded
+    it when it moved on to the file that replaced it (at most 1024 such
+    records, oldest forgotten first). The proof is the same test as the
+    restart's (`continuity::proves`), with the evidence the old cursor holds:
+    the file's inode, its first page, and one page below the old cursor's
+    position, which is the page ending at the cursor's read position (at or
+    above the committed point) or, failing that, the one ending at the
+    committed point; and the file at least as long as it was last seen. It
+    is made through the descriptor the read kept on the file it found,
+    where the read kept one; otherwise (a failed read, for one) the path is
+    opened again and the inode checked before the proof. The
+    old path must no longer name the file and must be on its filesystem, so
+    a hard link or symlink beside it stays a source of its own (#378). The
+    smallest committed point wins. The read that found the file, from byte
+    0, is set aside, and the path is read again from the committed point in
+    the same pass. Each resumed file
+    is logged at INFO, naming both paths and the byte. The audit units are
+    split as above.
+
+    The resume point is the old cursor's **committed** point, never its read
+    position. A window read under the old name but not yet committed when
+    the file was renamed (a batch in flight, or a window the engine still
+    buffers) is read again under the new name. It is archived twice when its
+    batch commits, and still archived when the batch fails or the engine
+    stops before the window becomes a ledger row. Resuming at the read
+    position would skip it in that last case: a restart seeds the new path
+    from its own rows, which would start above the window.
   - **Still a re-read from byte 0** (a duplicate, never a hole):
-    `copytruncate` while stopped, because the copy has a new inode, and a
-    matching first page and page at the end do not prove it holds the same
-    bytes in between (only a digest of the whole archived prefix would, and
-    markers do not record one); a row written before the fingerprints
-    (#578, #620); a row that history pruning removed; any file under
-    `delete_after_commit`, where recognition is off because a file already
-    archived to its end would never be read, so never committed, so never
-    deleted; and a rotation seen by a **running** engine. A running engine
-    keeps one cursor per path and hands nothing over to the rotated name, so
-    `app.log.1` is read from byte 0. That archives its committed bytes again
-    together with its unread tail
-    (`a_rename_rotation_seen_by_a_running_source_is_read_again_under_the_new_name`).
+    `copytruncate`, while stopped or running, because the copy has a new
+    inode, and a matching first page and page at the end do not prove it
+    holds the same bytes in between (only a digest of the whole archived
+    prefix would, and markers do not record one); a row written before the
+    fingerprints (#578, #620); a row that history pruning removed; any file
+    under `delete_after_commit`, where recognition and the running handover
+    are both off because a file already archived to its end would never be
+    read, so never committed, so never deleted; a file renamed while the
+    engine runs that the source has forgotten (more than 1024 others left
+    their paths since); and a renamed file the old cursor holds no first
+    page or page below its position for (a cursor seeded from a row written
+    before the fingerprints, which has not read since). The window in flight
+    at a running rename is the duplicate described above.
 
   A failed range re-read from the rotated file, described below, reads on to
   the file's end, as a rewind of a file still at its path does, so in that
@@ -912,8 +946,8 @@ Limits:
   pruning removes the re-read's rows while the rotated file still exists,
   the next restart re-reads it. A file seeded this way keeps its seed. A
   rotated file's own new path has no seed of its own, and is resumed from
-  its old path's row by the same proof (#748, the bullet on the unread tail
-  above).
+  its old path's row by the same proof, or, in a running engine, from the
+  old path's cursor (#748, the bullet on the unread tail above).
 - Without inodes (non-Unix platforms) nothing can be proven, and the rewind is
   refused as before. Syslog-spool sources are unchanged: a spool rotated away
   is still refused.
