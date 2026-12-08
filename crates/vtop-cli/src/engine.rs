@@ -20,7 +20,7 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
-use vtop_adapters::file_source::ArchivedEnd;
+use vtop_adapters::file_source::{ArchivedEnd, CommittedFile};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
 use vtop_adapters::{FileSource, SyslogSpoolSource};
@@ -6440,6 +6440,20 @@ impl Engine {
                         c.observed_ctime.as_deref(),
                     );
                 }
+                // After every path's own seed (#748): a file renamed away
+                // from the path it was archived under while the engine was
+                // stopped, and matched under its new name, resumes at the
+                // end of what was archived of it, when it is proven to be
+                // that file; otherwise it is read from byte 0, as before.
+                let committed: Vec<CommittedFile<'_>> = file_rows
+                    .iter()
+                    .map(|row| CommittedFile {
+                        path: row.path.as_str(),
+                        archived: archived_end(row),
+                        observed_size: row.observed_size,
+                    })
+                    .collect();
+                fs.recognise_rotated(&committed);
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {

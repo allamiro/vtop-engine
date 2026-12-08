@@ -1,0 +1,247 @@
+//! #748: a file rotated by rename while the engine is stopped is resumed at
+//! the end of what was archived of it, not archived again from byte 0.
+//!
+//! The adapter's own tests call `FileSource::recognise_rotated` directly.
+//! This test goes through the ledger and the engine's recovery, as the
+//! benchmark's `down-while-rotating` cell does: archive, stop, rotate twice
+//! with lines written after each rotation, start, archive to quiescence.
+//! Then every file's committed ranges, read back from the ledger, must tile
+//! it from byte 0 to its end: no hole, and for a rename rotation no
+//! overlap. A `copytruncate` twin pins the limit: the copies have new
+//! inodes, nothing proves them, and they are archived again from byte 0 -
+//! a duplicate, never a loss.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use vtop_cli::testkit::file_config;
+use vtop_cli::Engine;
+use vtop_core::config::{StreamsConfig, VtopConfig};
+use vtop_core::state_machine::BatchState;
+use vtop_core::types::{ProgressMarker, SourceType};
+
+fn config(dir: &Path) -> VtopConfig {
+    let pattern = dir.join("spool").join("app.log*");
+    let mut cfg = file_config(
+        dir.join("work").to_str().unwrap(),
+        &format!("sqlite://{}", dir.join("state.db").display()),
+        vec![pattern.to_string_lossy().into_owned()],
+        "localfs",
+    );
+    cfg.upload.local_path = Some(dir.join("store").to_string_lossy().into_owned());
+    cfg
+}
+
+/// Append `count` lines, numbered from `first`, to `path`.
+fn write_lines(path: &Path, first: usize, count: usize) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for i in first..first + count {
+        writeln!(f, "line-{i:06}").unwrap();
+    }
+}
+
+/// Process the file source until a pass seals nothing, each batch
+/// committed.
+async fn archive_all(engine: &mut Engine) {
+    for _ in 0..20 {
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        if outcomes.is_empty() {
+            return;
+        }
+        for outcome in &outcomes {
+            assert!(
+                outcome.committed,
+                "batch {} ended {:?}",
+                outcome.batch_id, outcome.final_state
+            );
+        }
+    }
+    panic!("the file source did not go quiet in 20 passes");
+}
+
+/// The committed ranges in the ledger, per path: (inode, start, end).
+async fn committed_ranges(engine: &Engine) -> BTreeMap<String, Vec<(Option<u64>, u64, u64)>> {
+    let mut out: BTreeMap<String, Vec<(Option<u64>, u64, u64)>> = BTreeMap::new();
+    for row in engine.store.list_batches().await.unwrap() {
+        if row.state != BatchState::SourceCommitted {
+            continue;
+        }
+        let (
+            ProgressMarker::File {
+                path,
+                inode,
+                start_byte,
+                ..
+            },
+            ProgressMarker::File { end_byte, .. },
+        ) = (&row.progress_start, &row.progress_end)
+        else {
+            panic!("a file batch carries file markers: {row:?}");
+        };
+        out.entry(path.clone())
+            .or_default()
+            .push((*inode, *start_byte, *end_byte));
+    }
+    for ranges in out.values_mut() {
+        ranges.sort_by_key(|&(_, start, end)| (start, end));
+    }
+    out
+}
+
+/// Whether `ranges` (sorted) cover `[0, len)` with no gap; with `exact`,
+/// also with no overlap.
+fn covers(ranges: &[(u64, u64)], len: u64, exact: bool) -> Result<(), String> {
+    let mut at = 0;
+    for &(start, end) in ranges {
+        if start > at {
+            return Err(format!("a hole [{at}, {start}) in {ranges:?}"));
+        }
+        if exact && start < at {
+            return Err(format!("[{start}, {at}) archived twice in {ranges:?}"));
+        }
+        at = at.max(end);
+    }
+    if at < len {
+        return Err(format!("[{at}, {len}) never archived in {ranges:?}"));
+    }
+    Ok(())
+}
+
+fn inode(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().ino()
+}
+
+fn name(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn a_file_rotated_by_rename_while_the_engine_is_stopped_is_not_archived_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let log: PathBuf = spool.join("app.log");
+    let (log1, log2) = (spool.join("app.log.1"), spool.join("app.log.2"));
+    write_lines(&log, 0, 50);
+    {
+        let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        archive_all(&mut engine).await;
+    }
+    let archived = std::fs::metadata(&log).unwrap().len();
+
+    // While the engine is stopped: lines after the last commit, then two
+    // rename rotations with lines written after each.
+    write_lines(&log, 50, 10);
+    std::fs::rename(&log, &log1).unwrap();
+    write_lines(&log, 60, 20);
+    std::fs::rename(&log, &log2).unwrap();
+    write_lines(&log, 80, 5);
+
+    let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
+        .await
+        .unwrap();
+    engine.recover().await.unwrap();
+    archive_all(&mut engine).await;
+
+    let ranges = committed_ranges(&engine).await;
+    // Each file, by inode, over every path it was archived under.
+    for file in [&log, &log1, &log2] {
+        let ino = inode(file);
+        let of_file: Vec<(u64, u64)> = {
+            let mut all: Vec<(u64, u64)> = ranges
+                .values()
+                .flatten()
+                .filter(|&&(inode, _, _)| inode == Some(ino))
+                .map(|&(_, start, end)| (start, end))
+                .collect();
+            all.sort();
+            all
+        };
+        let len = std::fs::metadata(file).unwrap().len();
+        if let Err(why) = covers(&of_file, len, true) {
+            panic!("{}: {why}; ledger: {ranges:?}", file.display());
+        }
+    }
+    let starts: Vec<u64> = ranges[&name(&log1)]
+        .iter()
+        .map(|&(_, start, _)| start)
+        .collect();
+    assert_eq!(
+        starts.first(),
+        Some(&archived),
+        "app.log.1 resumes where app.log's archive ended ({archived}), not at byte 0: {ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_archived_again_never_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let log: PathBuf = spool.join("app.log");
+    let (log1, log2) = (spool.join("app.log.1"), spool.join("app.log.2"));
+    write_lines(&log, 0, 50);
+    {
+        let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        archive_all(&mut engine).await;
+    }
+
+    let truncate = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    };
+    write_lines(&log, 50, 10);
+    std::fs::copy(&log, &log1).unwrap();
+    truncate(&log);
+    write_lines(&log, 60, 20);
+    std::fs::copy(&log, &log2).unwrap();
+    truncate(&log);
+    write_lines(&log, 80, 5);
+
+    let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
+        .await
+        .unwrap();
+    engine.recover().await.unwrap();
+    archive_all(&mut engine).await;
+
+    let ranges = committed_ranges(&engine).await;
+    // The copies: nothing proves them, so each is archived from byte 0 to
+    // its end - its first 50 lines (app.log.1) a second time.
+    for copy in [&log1, &log2] {
+        let ino = inode(copy);
+        let of_copy: Vec<(u64, u64)> = ranges
+            .get(&name(copy))
+            .into_iter()
+            .flatten()
+            .filter(|&&(inode, _, _)| inode == Some(ino))
+            .map(|&(_, start, end)| (start, end))
+            .collect();
+        if let Err(why) = covers(&of_copy, std::fs::metadata(copy).unwrap().len(), false) {
+            panic!("{}: {why}; ledger: {ranges:?}", copy.display());
+        }
+        assert_eq!(of_copy.first().map(|&(start, _)| start), Some(0));
+    }
+    // The file at the path holds its third content, read from byte 0.
+    let len = std::fs::metadata(&log).unwrap().len();
+    assert!(
+        ranges[&name(&log)]
+            .iter()
+            .any(|&(_, start, end)| start == 0 && end == len),
+        "app.log's new content [0, {len}) is archived: {ranges:?}"
+    );
+}
