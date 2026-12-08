@@ -56,10 +56,15 @@ own. The transports differ by listener:
 
 - the four cluster planes (peer, admin, replica, native) each have a node
   config knob that defaults to `tls`; `plaintext` binds only to loopback,
-  and `plaintext-on-any-interface` must be spelled out;
+  and `plaintext-on-any-interface` must be spelled out. A plane in
+  plaintext authenticates no peer, so what can reach it (on Kubernetes, a
+  NetworkPolicy such as the chart's `networkPolicy.clientFrom`) is its only
+  gate; the chart can render that shape (`helm/vtop/ci/plaintext-values.yaml`);
 - the Kafka gateway has no TLS and no SASL at all;
 - the node's observability endpoint is plaintext unless `observability.tls`
   is set, and the engine's unless `VTOP_METRICS_TLS_CERT` and `_KEY` are.
+  A TLS setting that is set but wrong disables the endpoint rather than
+  serving it in plaintext ([§2](../SECURITY_MODEL.md#native-broker-transport)).
 
 ### Topics
 
@@ -111,7 +116,10 @@ own. The transports differ by listener:
 9. **Decoders.** Everything that parses bytes an adversary can reach: wire
    frames, Kafka requests and record batches, manifests, receipts, segments,
    ledger rows and audit records. The fuzz targets under
-   `fuzz/fuzz_targets/` at the pinned commit run nightly; a target the reviewer adds is welcome.
+   `fuzz/fuzz_targets/` run nightly against `main`, not against the pinned
+   commit, so a decoder that changed between the two has not had that
+   coverage: run the targets at the pinned commit, or record that they were
+   not run. A target the reviewer adds is welcome.
 10. **Supply chain and release signing**
     ([§13](../SECURITY_MODEL.md#13-supply-chain-security),
     [Verify a release](../RELEASE_VERIFICATION.md)). The release workflow
