@@ -120,7 +120,7 @@ those of #714.
 
 ### File source
 
-- **Why:** `preview`: the source with the most data-safety bugs (seven rows with the spool source), all fixed; the crash sweep reaches it (A2).
+- **Why:** `preview`: the source with the most data-safety bugs (seven register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
 - **Open criteria:** A1 (#65, #558, #578, #619, #620, #621 and #891, with the source-side residuals listed in `limitations.md`); B4 (partial in the release gate). The crash sweep has a file leg (A2 is met).
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
