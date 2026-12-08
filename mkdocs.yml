@@ -207,6 +207,7 @@ nav:
       - Backup and recovery: operate/backup-and-recovery.md
       - Disaster recovery: operate/disaster-recovery.md
       - S3 compatibility matrix: operate/s3-compatibility-matrix.md
+      - Sizing from measurements: operate/sizing.md
       - Troubleshooting: operate/troubleshooting.md
   - Reference:
       - reference/index.md
