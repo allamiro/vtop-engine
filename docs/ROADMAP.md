@@ -1614,12 +1614,16 @@ In v0.12.0 so far:
     `manifest.write_version: "0.3"` in every engine's config before
     upgrading it to v0.12.0.** v0.10.0 and later honour the key; earlier
     engines ignore it and write `0.3` (or older) anyway, so it can go in
-    ahead of the upgrade. Upgrade those readers to v0.8.0 or later, then
-    remove the key.
+    ahead of the upgrade. The key only stops new `0.4` manifests: any the
+    archive already holds (from an earlier opt-in) stay unreadable to those
+    readers. `"0.3"` cannot be combined with a `manifest.mac` keyring, which
+    config load refuses; keep `manifest_mac_key_env` (or no MAC) until then.
+    Upgrade those readers to v0.8.0 or later, then remove the key.
   - Otherwise nothing is needed. Manifests already written are never
-    rewritten, and going back to `0.3` is a config change at the next start,
-    not a one-way step: every binary from v0.8.0 on, v0.11.x after a
-    downgrade included, verifies the `0.4` manifests this release wrote.
+    rewritten, and going back to `0.3` (without a keyring, which requires
+    `0.4`) is a config change at the next start, not a one-way step: every
+    binary from v0.8.0 on, v0.11.x after a downgrade included, verifies
+    the `0.4` manifests this release wrote.
 
 - **Applied audit records name the actor from the log (#706).** From
   metadata feature level 9, each replica's applied record of an attributed

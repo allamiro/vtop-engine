@@ -360,7 +360,8 @@ object:
   scheme drops fields its release does not know, so there the plan would be
   unauthenticated. A reader ignores one found in such a document, whatever
   its value, as an unknown key, exactly as a v0.8.0 reader does.
-- **`0.3` output is unchanged** byte for byte while the setting is off.
+- **`0.3` output is unchanged** byte for byte when `manifest.write_version: "0.3"`
+  is set.
 
 **Key ids (#685).** A writer with several MAC keys signs with one, the
 active key, and records its id in `manifest.mac_key_id`; the field sits next
@@ -447,8 +448,9 @@ SECURITY_MODEL.md §8.2). The readers:
 `0.1`-`0.4` and writes `0.3`, so engines before and after it can share a
 ledger and an archive during a rolling upgrade. Release B (v0.10.0) writes
 `0.4` when `manifest.write_version: "0.4"` is set, and v0.12.0 and later
-write it unless `"0.3"` is set; either way **every engine, `vtopctl scrub`,
-auditor and other manifest consumer must run v0.8.0 or later first**:
+write it unless `"0.3"` is set. When `0.4` is written, **every engine,
+`vtopctl scrub`, auditor and other manifest consumer must run v0.8.0 or later
+first**:
 a v0.7.0 or earlier reader re-encodes a `0.4` manifest without the fields it
 does not know, gets a different hash and reports it as tampered
 (`verify-manifest` fails the self-hash and MAC, the scrub reports it, and

@@ -1556,8 +1556,11 @@ async fn a_key_rotation_verify_only_then_switch_then_scrub_keeps_every_manifest_
     // Phase 0: before key ids. One key, from manifest_mac_key_env.
     let env = format!("VTOP_TEST_ROTATION_MAC_{}", std::process::id());
     std::env::set_var(&env, Q3_HEX);
+    // Written as 0.3, as a fleet before key ids did: the keyring below must
+    // read what the legacy writer wrote, not only the 0.4 default (#743).
     let mut cfg = config(dir.path(), &inputs, "mock");
     cfg.manifest_mac_key_env = Some(env.clone());
+    cfg.manifest.write_version = ManifestWriteVersion::V0_3;
     let mut engine = engine_over(&mock, cfg).await;
     std::env::remove_var(&env);
     let out = engine.process_once(SourceType::File).await.unwrap();

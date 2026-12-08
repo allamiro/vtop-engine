@@ -105,7 +105,7 @@ to rotate it, move to [`manifest.mac`](#manifestmac), listing it there with
 | Key | Default | Meaning |
 |---|---|---|
 | `write_version` | `"0.4"` (`"0.3"` before v0.12.0) | The manifest version new batches get: `"0.4"` or `"0.3"`, quoted. Anything else, an unquoted number included, fails config load. `"0.4"` adds `verification_plan` (the configured verification method and `require_strong`) and is hashed over the stored document. `"0.3"` is deprecated since v0.12.0: accepted through 1.x, with a warning at every start and from `vtopctl validate`, and removed no earlier than 2.0. |
-| `mac` | - | The manifest MAC keyring: several keys by id, one signing. Needs `write_version: "0.4"`, the default. See [`manifest.mac`](#manifestmac). |
+| `mac` | - | The manifest MAC keyring: several keys by id, one signing. Requires an effective `write_version` of `"0.4"`; leaving the key out gives the default, `"0.4"`. See [`manifest.mac`](#manifestmac). |
 | `verification_receipts` | `false` | Write a verification receipt, `<batch_id>.receipt.json`, beside each manifest once its batch is verified: the verification class and the method the store ran, signed like a 0.4 manifest. Never part of the commit. Works with either manifest version. See [Verification receipts](../operate/verification-receipts.md). |
 
 Which readers read a `0.4` manifest: v0.8.0 and every later release
