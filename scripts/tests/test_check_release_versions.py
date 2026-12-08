@@ -80,6 +80,31 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("currently 1.1.0", problems[0])
 
+    def prerelease(self, currently: str) -> list[str]:
+        """A repository at 1.3.0-rc.1 whose `latest` note says `currently`."""
+        changes = {rel: text.replace("1.2.3", "1.3.0-rc.1") for rel, text in FILES.items()}
+        changes["docs/install/container.md"] = changes["docs/install/container.md"].replace(
+            "currently 1.3.0-rc.1", f"currently {currently}")
+        return MOD.check(self.repo(**changes))
+
+    def test_a_prerelease_names_the_newest_final_release_beside_latest(self):
+        # release.yml does not move `latest` to a version with a pre-release suffix.
+        self.assertEqual(self.prerelease("1.2.3"), [])
+
+    def test_a_prerelease_does_not_say_latest_is_itself(self):
+        problems = self.prerelease("1.3.0-rc.1")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("says currently 1.3.0-rc.1, but `latest` skips the pre-release 1.3.0-rc.1", problems[0])
+
+    def test_a_prerelease_does_not_name_its_own_final_release_beside_latest(self):
+        problems = self.prerelease("1.3.0")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("name the newest final release before 1.3.0", problems[0])
+
+    def test_a_final_release_still_names_itself_beside_latest(self):
+        page = FILES["docs/install/container.md"].replace("currently 1.2.3", "currently 1.2.2")
+        self.assertEqual(len(MOD.check(self.repo(**{"docs/install/container.md": page}))), 1)
+
     def test_a_stale_bibtex_version_fails(self):
         problems = MOD.check(self.repo(**{"README.md": "  version = {1.1.0},\n"}))
         self.assertEqual(problems, ["README.md: the BibTeX version is 1.1.0, but the workspace version is 1.2.3"])
