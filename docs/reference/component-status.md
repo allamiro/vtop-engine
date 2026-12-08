@@ -120,7 +120,7 @@ those of #714.
 
 ### File source
 
-- **Why:** `preview`: the source with the most data-safety bugs (six rows with the spool source), all fixed, and the one the crash sweep does not reach yet.
+- **Why:** `preview`: the source with the most data-safety bugs (seven rows with the spool source), all fixed; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
 - **Open criteria:** A1 (#65, #558, #578, #619, #620, #621 and #891, with the source-side residuals listed in `limitations.md`); B4 (partial in the release gate). The crash sweep has a file leg (A2 is met).
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
@@ -128,13 +128,13 @@ those of #714.
 ### Syslog spool source
 
 - **Why:** `preview`: shares the file source's continuity code but has the thinnest evidence of the three sources.
-- **Tests and CI:** `crates/vtop-adapters/src/syslog_spool_source.rs`; the e2e smoke archives a seeded spool. No live test delivers through rsyslog or syslog-ng, and the crash sweep does not include it.
+- **Tests and CI:** `crates/vtop-adapters/src/syslog_spool_source.rs`; the e2e smoke archives a seeded spool. No live test delivers through rsyslog or syslog-ng. The engine crash sweep's `sqlite-spool` leg kills the engine at every failpoint on a spool source.
 - **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; shares #558, #578 and #891 with the file source. The crash sweep has a spool leg (A2 is met).
 - **Docs:** `README.md` and `when-to-use.md` describe it as reading spool files a collector has written, and say data lost before the spool is out of reach.
 
 ### S3-compatible upload (`s3_native`)
 
-- **Why:** `preview` because every live S3 test runs against one MinIO; `production` at 1.0 for the providers B1 names.
+- **Why:** `preview`: the live tests run against MinIO and five other open-source servers, and against AWS S3 once per release, but multipart resume and a cleared retention are not shown against AWS (B1 is partial); `production` at 1.0 for the providers B1 names.
 - **Tests and CI:** `crates/vtop-upload/src/s3_native.rs`; `crates/vtop-upload/tests` (`live_s3_verification`, `live_s3_multipart_resume`, `live_s3_object_lock`, `request_deadline`, `slow_link_deadline`, `transport_conformance`); the `minio integration` job against MinIO built from release 2025-09-07; the README's lossy-link and policed-uplink measurements.
 - **Open criteria:** B1 (partial in the [release gate](release-gate.md), held by #741): the live tests run against RustFS, Garage, SeaweedFS, Versity and CloudServer beside MinIO with a generated compatibility table (#764, #837, #841), and against AWS S3 once per release: the first AWS run, on v0.11.1 (2026-11-23), passed every case it could run, with `store_checksum` verification for a single PUT and Object Lock enforced (`tests/s3-compat/results/aws.json`). Its multipart resume cases cannot run against AWS (their fault-injecting forwarder needs a plain-HTTP endpoint), so resume is proven on the lab's servers only.
 - **Docs:** `limitations.md` says "any S3-compatible store"; ROADMAP says Object Lock behaviour on AWS is taken from its documentation.
