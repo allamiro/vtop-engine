@@ -619,13 +619,19 @@ It runs from `.github/workflows/chaos-campaign.yml`, on `workflow_dispatch`
 only: never on a pull request or a schedule. A hosted job stops at six
 hours, so the total is split into legs that run side by side (24 hours as six
 legs of four hours by default), and a report job sums them. The same
-workflow, given `reintroduce`, runs the re-introduction runner instead. A
-24-hour campaign is the maintainer's to start.
+workflow, given `reintroduce`, runs the re-introduction runner instead.
 
-The first one (run 48055993244: six legs of four hours on `ubuntu-latest`,
-8,945 runs of 04, 05, 06, 07, 09, 14 and 23) found no history violation.
-Three runs failed a liveness assertion, all in the metadata Raft group, and
-all three were engine defects rather than tight windows:
+The first 24-hour campaign ran on 2026-12-08, on `main` at `be8d3ac1`
+([run 48055993244](https://github.com/allamiro/vtop-engine/actions/runs/48055993244),
+six legs on GitHub-hosted runners, scenarios 04, 05, 06, 07, 09, 14 and 23):
+8,945 runs over 24.0 hours of scenario time, **0 history violations** from
+either checker. The run is marked failed because 3 runs failed their
+scenario's own liveness assertion, and none of them recorded a violation:
+twice in 07 (clock skew), a setup proposal found no metadata leader, and a
+sample saw no leader where it expected one; once in 06 (partitioned metadata
+leader), the survivors did not elect a leader within the scenario's window.
+These are metadata-leader elections that stalled, in about 0.03% of the
+runs. All three were engine defects rather than tight windows:
 
 - 06, run 430: the leader was isolated and the two survivors split the vote
   in 58 terms in a row over 31 seconds, campaigning 546 ms apart each time
@@ -649,6 +655,9 @@ all three were engine defects rather than tight windows:
   in 1383; elections run on monotonic time and the skew played no part. A
   missed deadline is now a timeout, which openraft retries on the next
   heartbeat, and an unreachable peer is retried after one heartbeat interval.
+
+Until a campaign with these fixes is green, the
+[release gate](reference/release-gate.md) holds criterion A4 at partial.
 
 ## Engine crash sweep (#725)
 
