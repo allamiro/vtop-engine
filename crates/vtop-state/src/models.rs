@@ -341,6 +341,14 @@ pub struct CommittedCursor {
     /// value that is not a timestamp, and every spool row. Read out of the
     /// stored JSON, like the fields above: no migration.
     pub observed_ctime: Option<String>,
+    /// The digest of every byte below `end_byte` the same row's batch
+    /// recorded (the marker's `prefix_digest`, #748): what proves a
+    /// `copytruncate` copy of the file holds exactly the archived bytes, and
+    /// what a restart carries the file's digest on from. `None` for a row
+    /// written before the field (such a copy is read from byte 0, as before),
+    /// a stored value this build could not have written, and every spool row.
+    /// Read out of the stored JSON, like the fields above: no migration.
+    pub prefix_digest: Option<vtop_core::types::PrefixDigest>,
 }
 
 /// Where the ledger says a Kafka partition resumes, for one consumer group and
@@ -410,6 +418,15 @@ pub(crate) fn parse_content_fingerprint(json: &str) -> Option<ContentFingerprint
     serde_json::from_str::<ContentFingerprint>(json)
         .ok()
         .filter(ContentFingerprint::is_plausible)
+}
+
+/// A stored prefix digest (#748), or `None` - unknown - when it is not one
+/// this build could have written: the copy proof is then not made, and the
+/// copy is read from byte 0.
+pub(crate) fn parse_prefix_digest(json: &str) -> Option<vtop_core::types::PrefixDigest> {
+    serde_json::from_str::<vtop_core::types::PrefixDigest>(json)
+        .ok()
+        .filter(vtop_core::types::PrefixDigest::is_plausible)
 }
 
 /// Patch applied when advancing a batch's state. Fields set to `Some` are

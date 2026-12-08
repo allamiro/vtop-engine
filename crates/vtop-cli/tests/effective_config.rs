@@ -169,6 +169,51 @@ fn the_manifest_write_version_is_shown_with_its_origin() {
     );
 }
 
+/// #743: `manifest.write_version: "0.3"` is deprecated. `validate` still
+/// accepts it, exits 0, and says so as a warning, in text and in JSON;
+/// `--print-effective` shows the value as set. The default says nothing.
+#[test]
+fn validate_warns_that_write_version_03_is_deprecated() {
+    const NOTICE: &str = "manifest.write_version is \"0.3\", which is deprecated since v0.12.0";
+    let dir = tempfile::tempdir().unwrap();
+    config(dir.path());
+    let quiet = run(dir.path(), false, false);
+    assert!(quiet.status.success(), "{quiet:?}");
+    assert!(
+        !String::from_utf8_lossy(&quiet.stdout).contains("manifest.write_version"),
+        "{quiet:?}"
+    );
+
+    let path = dir.path().join("config.yaml");
+    let base = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{base}manifest:\n  write_version: \"0.3\"\n"),
+    )
+    .unwrap();
+    let out = run(dir.path(), false, false);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains(&format!("WARNING: {NOTICE}")), "{text}");
+    assert!(text.contains("(1 warning(s))"), "{text}");
+    let json: serde_json::Value =
+        serde_json::from_slice(&run(dir.path(), true, false).stdout).unwrap();
+    assert_eq!(json["status"], "ok", "{json}");
+    assert!(
+        json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().starts_with(NOTICE)),
+        "{json}"
+    );
+    let effective = String::from_utf8(run(dir.path(), false, true).stdout).unwrap();
+    assert!(
+        effective.contains("  manifest.write_version: 0.3 (global)\n"),
+        "{effective}"
+    );
+}
+
 /// #671 release B: `--print-effective` shows whether verification receipts
 /// are written, and where the setting came from.
 #[test]

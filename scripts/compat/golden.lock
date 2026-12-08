@@ -4,8 +4,8 @@
 #   python3 scripts/check-format-registry.py --write-lock
 # and the diff of this file is what review reads.
 7675a7d8bba1e8b71c8d38053ca97c5cceba502fc0c47401d0078abe1e0757de  crates/vtop-cli/tests/fixtures/audit/audit-v1.jsonl
-2edc3aa10f1b9000684930b8bb01b454410c28bde7a18de61775931194e7c1df  crates/vtop-cli/tests/fixtures/effective.json
-ae505c2a2e598b1354c090c0a039dffea26936cad58df4836c3c05dbd0542a09  crates/vtop-cli/tests/fixtures/effective.txt
+5a769eaf675cf1dae62df4f3dc0f06f20d06730aec53b39d812e25ee983acc75  crates/vtop-cli/tests/fixtures/effective.json
+52f81794e263dbcab618886b8c35d82b7cc83ec1a59a3dce16de57ddccb2c7cc  crates/vtop-cli/tests/fixtures/effective.txt
 a8dcc0103dc5520a080e4f16722157690d2682cab381dd351e23f2be25dcd9a7  crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/PROVENANCE
 8a4462a4d0a7ef8bd48cc19e663acbfbe9115114dea3e0c1c61c28214d41a53f  crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/app.log
 dd3cc6c445a40d84555c23d88b960e4616a147c3790bf1f55b64655927eab1e7  crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/ledger-digests/ledger-digest-24363bc6ac0b4bbdf2119de89a684399.jsonl

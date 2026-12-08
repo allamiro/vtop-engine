@@ -83,6 +83,7 @@ pub async fn run_all(store: &dyn StateStore) {
     max_committed_end_bytes_aggregates_in_store(store).await;
     committed_cursors_never_mix_the_offsets_of_two_files(store).await;
     committed_cursors_carry_the_newest_rows_content_fingerprint(store).await;
+    committed_cursors_carry_the_newest_rows_prefix_digest(store).await;
     committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_each_partition_and_group(
         store,
     )
@@ -956,6 +957,7 @@ async fn superseded_rows_are_pruned_like_committed_history(store: &dyn StateStor
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let row = |id: &str, start: u64, end: u64, created: &str| {
         let mut rec = sample_record(id);
@@ -1744,6 +1746,7 @@ async fn max_committed_end_bytes_aggregates_in_store(store: &dyn StateStore) {
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let mk = |id: &str, path: &str, end: u64| {
         let mut r = sample_record(id);
@@ -1794,6 +1797,97 @@ async fn max_committed_end_bytes_aggregates_in_store(store: &dyn StateStore) {
     );
 }
 
+/// #748: the digest of every byte below the end that the NEWEST committed
+/// row of a file recorded (newest by `created_at`, then `batch_id`, as the
+/// cursor queries order them) is handed to the seed and to the copy proof by
+/// both cursor queries and both backends, read out of the stored JSON. A newest
+/// row without one (written before the field) answers "unknown", never an
+/// older row's digest, and so does a stored value no writer produces.
+async fn committed_cursors_carry_the_newest_rows_prefix_digest(store: &dyn StateStore) {
+    use vtop_core::checksum::PrefixChain;
+    use vtop_core::types::PrefixDigest;
+    let digest = |bytes: &[u8]| {
+        let mut chain = PrefixChain::new();
+        chain.update(bytes);
+        chain.digest()
+    };
+    let file = |path: &str, end: u64, prefix: Option<PrefixDigest>| ProgressMarker::File {
+        path: path.into(),
+        inode: Some(21),
+        start_byte: 0,
+        end_byte: end,
+        file_size: end,
+        mtime: String::new(),
+        content_fingerprint: None,
+        tail_fingerprint: None,
+        ctime: None,
+        prefix_digest: prefix,
+    };
+    let (older, newer) = (digest(b"one\n"), digest(b"one\ntwo\n"));
+    let p = BatchPatch::default();
+    let commit = |id: &'static str, marker: ProgressMarker| {
+        let mut r = sample_record(id);
+        r.source_type = SourceType::File;
+        r.progress_start = marker.clone();
+        r.progress_end = marker;
+        r
+    };
+    for (id, marker) in [
+        ("pd-1", file("/pd.log", 4, Some(older.clone()))),
+        ("pd-2", file("/pd.log", 8, Some(newer.clone()))),
+        ("pd-3", file("/pd-legacy.log", 4, Some(older.clone()))),
+        ("pd-4", file("/pd-legacy.log", 8, None)),
+    ] {
+        store.save_batch_state(&commit(id, marker)).await.unwrap();
+        for st in LEGAL_WALK {
+            store.update_batch_state(id, st, &p).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // A stored value this build does not write (another block size: a later
+    // release, or a corruption) is stored as it is, and read as unknown.
+    let odd = PrefixDigest {
+        block: 4096,
+        ..newer.clone()
+    };
+    store
+        .save_batch_state(&commit("pd-5", file("/pd-odd.log", 8, Some(odd))))
+        .await
+        .unwrap();
+    for st in LEGAL_WALK {
+        store.update_batch_state("pd-5", st, &p).await.unwrap();
+    }
+    let by_path = store.committed_cursors(SourceType::File).await.unwrap();
+    let by_file = store
+        .committed_cursors_by_file(SourceType::File)
+        .await
+        .unwrap();
+    for (query, rows) in [("by path", &by_path), ("by file", &by_file)] {
+        let of = |path: &str| {
+            rows.iter()
+                .find(|c| c.path == path)
+                .unwrap_or_else(|| panic!("{query}: no cursor for {path}: {rows:?}"))
+                .prefix_digest
+                .clone()
+        };
+        assert_eq!(
+            of("/pd.log"),
+            Some(newer.clone()),
+            "{query}: the newest row's"
+        );
+        assert_eq!(
+            of("/pd-legacy.log"),
+            None,
+            "{query}: the newest row predates the field: unknown, not an older row's digest"
+        );
+        assert_eq!(
+            of("/pd-odd.log"),
+            None,
+            "{query}: not one this build writes"
+        );
+    }
+}
+
 /// #578: the restart cursor carries the content fingerprint (and, for a
 /// spool, the length) the NEWEST committed row recorded - read out of the
 /// stored JSON by both backends - and a newest row from before the field
@@ -1819,6 +1913,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
         ctime: content
             .as_ref()
             .map(|_| format!("2026-01-01T00:00:01.{end:09}+00:00")),
+        prefix_digest: None,
         content_fingerprint: content,
     };
     let spool = |end: u64, content: Option<ContentFingerprint>| ProgressMarker::SyslogSpool {
@@ -1871,6 +1966,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             observed_mtime: Some("2026-01-01T00:00:00.000005000+00:00".into()),
             tail_fingerprint: tail(5000),
             observed_ctime: Some("2026-01-01T00:00:01.000005000+00:00".into()),
+            prefix_digest: None,
         })
     );
     let spools = store
@@ -1888,6 +1984,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             observed_mtime: None,
             tail_fingerprint: None,
             observed_ctime: None,
+            prefix_digest: None,
         }),
         "the newest row predates the fields: unknown, not an older row's values"
     );
@@ -1999,6 +2096,7 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let p = BatchPatch::default();
     for (id, path, inode, end, commit) in [
@@ -2105,6 +2203,7 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         observed_mtime: None,
         tail_fingerprint: None,
         observed_ctime: None,
+        prefix_digest: None,
     };
     assert_eq!(
         got,
@@ -2159,6 +2258,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let mk = |id: &str, path: &str, inode: Option<u64>, end: u64| {
         let mut r = sample_record(id);
@@ -2265,6 +2365,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         observed_mtime: None,
         tail_fingerprint: None,
         observed_ctime: None,
+        prefix_digest: None,
     };
     assert_eq!(
         got,
@@ -2327,6 +2428,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
             observed_mtime: None,
             tail_fingerprint: None,
             observed_ctime: None,
+            prefix_digest: None,
         }],
         "the spool answers with the newest inode and that inode's maximum"
     );
@@ -2448,6 +2550,7 @@ async fn prune_preserves_cursor_seeds_and_bounds_deletion(store: &dyn StateStore
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let kafka_marker = |partition: i32, group: &str| ProgressMarker::Kafka {
         topic: "app_events".into(),
@@ -2972,6 +3075,7 @@ async fn listed_prune_deletes_only_what_was_listed(store: &dyn StateStore) {
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     for (id, end) in [("lp-10", 10), ("lp-20", 20), ("lp-30", 30), ("lp-40", 40)] {
         let mut rec = sample_record(id);

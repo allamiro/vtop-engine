@@ -604,6 +604,7 @@ mod tests {
             file_size: end,
             mtime: String::new(),
             ctime: None,
+            prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
         }
@@ -689,6 +690,7 @@ mod tests {
             file_size: 10,
             mtime: String::new(),
             ctime: None,
+            prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: vtop_core::types::ContentFingerprint::of(bytes),
         };
@@ -717,6 +719,7 @@ mod tests {
                 file_size: 0,
                 mtime: String::new(),
                 ctime: None,
+                prefix_digest: None,
                 content_fingerprint: None,
                 tail_fingerprint: None,
             };

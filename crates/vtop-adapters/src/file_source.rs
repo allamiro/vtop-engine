@@ -18,8 +18,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use vtop_core::checksum::PrefixChain;
 use vtop_core::errors::VtopError;
-use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
+use vtop_core::types::{
+    ContentFingerprint, PrefixDigest, ProgressMarker, SourceType, TelemetryFormat,
+};
 
 /// Per-file read/commit cursor.
 #[derive(Debug, Clone, Default)]
@@ -58,6 +61,34 @@ struct FileCursor {
     /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
     /// another file.
     handed_on: bool,
+    /// The digest of every byte of the cursor's file below a position (#748),
+    /// which its reads carry on and record in their end markers: what proves
+    /// a `copytruncate` copy of the file holds exactly what was archived.
+    /// `None` when the cursor does not know every byte below where it reads.
+    prefix: Option<PrefixState>,
+}
+
+/// What a cursor knows of the bytes below where it reads (#748).
+#[derive(Debug, Clone)]
+enum PrefixState {
+    /// It hashed every byte below `chain.pos()` itself, or proved a recorded
+    /// digest of them; a read that starts there carries the chain on.
+    Hashed(PrefixChain),
+    /// A restart's seed: the digest the committed row recorded at `at`. The
+    /// first read from `at` re-reads the bytes after the last whole block
+    /// below it and, when they give that digest, carries the chain on from
+    /// the row's chain value ([`PrefixChain::resume`]).
+    Seeded { at: u64, digest: PrefixDigest },
+}
+
+impl PrefixState {
+    /// The digest a read ending at `end` records: only of a chain at `end`.
+    fn digest_at(state: Option<&Self>, end: u64) -> Option<PrefixDigest> {
+        match state {
+            Some(Self::Hashed(chain)) if chain.pos() == end => Some(chain.digest()),
+            _ => None,
+        }
+    }
 }
 
 /// A file that a committed range covers end to end, and what it looked like
@@ -1076,6 +1107,11 @@ pub struct CommittedFile<'a> {
     pub archived: ArchivedEnd,
     /// The length the committing batch saw the file at.
     pub observed_size: Option<u64>,
+    /// The digest of every byte below the row's end it recorded (#748):
+    /// what [`FileSource::recognise_copies`] proves a copy by, and what a
+    /// renamed file's chain is carried on from. `None` for a row written
+    /// before the field.
+    pub prefix: Option<PrefixDigest>,
 }
 
 /// The rows [`FileSource::recognise_rotated`] tries to prove the file
@@ -1096,6 +1132,124 @@ fn rotated_rows<'r, 'a>(
         row.archived.inode == Some(inode)
             && !std::fs::metadata(row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
     })
+}
+
+/// The rows [`FileSource::recognise_copies`] may prove the file `inode`,
+/// `len` bytes long and starting with `head`, at `path` to be a copy of
+/// (#748): rows of ANOTHER path and another inode that carry what the proof
+/// needs - the first page, the page ending at the row's end and the digest of
+/// every byte below it - whose end and observed length the file reaches,
+/// whose first page the file starts with, and whose own path no longer
+/// holds what they archived ([`ArchivedEnd::proves_at`] fails there): it is
+/// gone, holds another file, or holds the same file truncated or rewritten,
+/// which is what `copytruncate` leaves. While a row's path still holds its
+/// bytes, a file that starts like it is another file (a plain copy, say),
+/// and is a source of its own, read from byte 0.
+///
+/// Only these are hashed ([`prove_copy`]). A function of its own so the
+/// filter can be tested apart from the proof, which would reject most of
+/// what a looser filter let through (#967).
+fn copied_rows<'r, 'a>(
+    committed: &'r [CommittedFile<'a>],
+    path: &'r str,
+    inode: u64,
+    len: u64,
+    head: &'r [u8],
+) -> impl Iterator<Item = &'r CommittedFile<'a>> {
+    // In this order: what the row says, then the file's first page, and only
+    // then a look at the row's path - so a matched file that is no copy
+    // costs no file access per row.
+    committed.iter().filter(move |row| {
+        let end = row.archived.end_byte;
+        row.path != path
+            && row.archived.inode.is_some_and(|other| other != inode)
+            && row.archived.tail.is_some()
+            && row.prefix.is_some()
+            && end > 0
+            && len >= end.max(row.observed_size.unwrap_or(0))
+            && row
+                .archived
+                .content
+                .as_ref()
+                .is_some_and(|content| content.matches_head(head))
+            && !row.archived.proves_at(Path::new(row.path))
+    })
+}
+
+/// What [`prove_copy`] holds a file to: one committed row of another file.
+#[derive(Debug, Clone)]
+struct CopyOf {
+    /// The file's own inode.
+    inode: u64,
+    /// The row's end: the bytes below it are the ones proven.
+    end: u64,
+    /// The row's end or the length its batch saw, the larger: a copy shorter
+    /// than the original was seen to be is a partial copy.
+    min_len: u64,
+    content: ContentFingerprint,
+    tail: continuity::Tail,
+    digest: PrefixDigest,
+}
+
+/// Whether `file` holds exactly the bytes `of` archived below its end (#748),
+/// and if so the chain at that end, to carry on from. Blocking: it reads
+/// every byte below the end, so it runs on the blocking pool.
+///
+/// The two pages first ([`continuity::proves`], with the file's own inode):
+/// cheap, and they turn away nearly every file that is not a copy. Then every
+/// byte below the end is hashed as the reads that archived them hashed them
+/// ([`PrefixChain`]) and compared with the row's digest: a file with the same
+/// first page and the same page at the end but other bytes between them is
+/// not the copy. Last, the file must still be what it was when the hash
+/// began - the same length, mtime and ctime - so a copy still being written
+/// is read from byte 0. Anything unknown answers no.
+fn prove_copy(file: &std::fs::File, of: &CopyOf, path: &str) -> Option<PrefixChain> {
+    use std::io::{Read, Seek};
+    let before = file.metadata().ok()?;
+    if !continuity::proves(
+        file,
+        &continuity::Identity {
+            inode: of.inode,
+            contents: &[&of.content],
+            tails: &[&of.tail],
+            min_len: of.min_len,
+        },
+    ) {
+        return None;
+    }
+    let mut reader = file;
+    reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let mut chain = PrefixChain::new();
+    let mut buf = vec![0u8; 1 << 20];
+    while chain.pos() < of.end {
+        let left = of.end - chain.pos();
+        let want = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => return None,
+            Ok(n) => chain.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    // A test's write while the file is being hashed.
+    #[cfg(test)]
+    run_read_hook(path);
+    #[cfg(not(test))]
+    let _ = path;
+    let after = file.metadata().ok()?;
+    // Each piece of evidence must be there to compare: a platform that
+    // gives no mtime or ctime proves nothing about a copy still being
+    // written, so it is not resumed.
+    fn known_and_equal<T: PartialEq>(before: Option<T>, after: Option<T>) -> bool {
+        before
+            .zip(after)
+            .is_some_and(|(before, after)| before == after)
+    }
+    let unchanged = inode_of(&after) == Some(of.inode)
+        && after.len() == before.len()
+        && known_and_equal(before.modified().ok(), after.modified().ok())
+        && known_and_equal(ctime_of(&before), ctime_of(&after));
+    (unchanged && chain.digest() == of.digest).then_some(chain)
 }
 
 /// A file [`FileSource::recognise_rotated`] resumed at the end of what was
@@ -1304,6 +1458,8 @@ impl FileSource {
                 row.archived.content.clone(),
                 row.archived.tail.clone(),
             );
+            // The same bytes: the row's digest of them carries on here.
+            self.seed_prefix_digest(&path, end_byte, row.prefix.clone());
             // The old path's seed names the file too, at a committed point
             // that is no longer the newest once this path archives more of
             // it: it is not offered when the file moves on again.
@@ -1331,6 +1487,147 @@ impl FileSource {
         recognised
     }
 
+    /// Resume the files that are copies of a file archived under another
+    /// path, made while the engine was stopped (#748): logrotate's
+    /// `copytruncate` copies `app.log` to `app.log.1` and truncates `app.log`
+    /// in place. The copy is a new inode, so [`Self::recognise_rotated`],
+    /// which follows inodes, cannot resume it, and a pattern that matches it
+    /// archived its first bytes a second time. Called once at startup, after
+    /// `recognise_rotated`, with the same rows. Returns what it resumed.
+    ///
+    /// A first page and the page ending at the row's end do not prove a file
+    /// with another inode holds the bytes between them: two files can share a
+    /// header and a page and differ in between, and skipping to the end of
+    /// such a lookalike would lose data. So the proof is every byte: a matched
+    /// file is resumed at the end of a committed row of another path when,
+    /// and only when:
+    ///
+    /// - its path's cursor does not already name its inode (its own seed, or
+    ///   a rename `recognise_rotated` proved);
+    /// - exactly one row passes [`copied_rows`]: another path and another
+    ///   inode, carrying both pages and the digest of every byte below its
+    ///   end, the file at least as long as the end and as the original was
+    ///   seen to be, and the row's own path no longer holding those bytes.
+    ///   Two or more (two originals that were the same bytes, say) are not
+    ///   told apart: the file is read from byte 0;
+    /// - and [`prove_copy`] holds: both pages, then every byte below the end
+    ///   hashed to the row's digest ([`PrefixChain`]), and the file unchanged
+    ///   while it was hashed.
+    ///
+    /// The cost is one sequential read of the file up to the row's end, on
+    /// the blocking pool, once per such file and restart, and only for a file
+    /// that has passed every cheap test above. A resumed file is then never
+    /// read below the end, so the hash costs no more than the re-read it
+    /// saves; a file that fails the hash is read from byte 0 as before.
+    ///
+    /// Not with `delete_after_commit`, for the reason `recognise_rotated`
+    /// gives. A row written before the digest proves nothing: its copy is
+    /// read from byte 0, as before.
+    pub async fn recognise_copies(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
+        let mut recognised = Vec::new();
+        if self.delete_after_commit {
+            return recognised;
+        }
+        let Ok((matched, _)) = self.matched_files() else {
+            return recognised;
+        };
+        for (path, md) in matched {
+            let Some(inode) = inode_of(&md) else {
+                continue;
+            };
+            let cursor_inode = self
+                .cursors
+                .get(&path)
+                .and_then(|cursor| cursor.seen.as_ref())
+                .and_then(|seen| seen.inode);
+            if cursor_inode == Some(inode) {
+                continue;
+            }
+            let Ok(file) = continuity::open_regular(Path::new(&path)) else {
+                continue;
+            };
+            let Ok(head) = continuity::read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64)
+            else {
+                continue;
+            };
+            let rows: Vec<&CommittedFile<'_>> =
+                copied_rows(committed, &path, inode, md.len(), &head).collect();
+            let [row] = rows.as_slice() else {
+                if rows.len() > 1 {
+                    tracing::info!(
+                        path = %path,
+                        candidates = rows.len(),
+                        "{path} starts like {} files archived under other paths that no longer \
+                         hold them; it is not resumed at the end of any of them, and is read from \
+                         byte 0 (its archived bytes may be archived again)",
+                        rows.len()
+                    );
+                }
+                continue;
+            };
+            let (Some(content), Some(tail), Some(digest)) =
+                (&row.archived.content, &row.archived.tail, &row.prefix)
+            else {
+                continue;
+            };
+            let end = row.archived.end_byte;
+            let of = CopyOf {
+                inode,
+                end,
+                min_len: end.max(row.observed_size.unwrap_or(0)),
+                content: content.clone(),
+                tail: continuity::Tail {
+                    end,
+                    fingerprint: tail.clone(),
+                },
+                digest: digest.clone(),
+            };
+            let proving = path.clone();
+            let proven =
+                tokio::task::spawn_blocking(move || prove_copy(&file, &of, &proving)).await;
+            let Ok(Some(chain)) = proven else {
+                tracing::debug!(
+                    path = %path,
+                    from_path = %row.path,
+                    "{path} starts like the file archived under {} but is not proven to hold \
+                     its first {end} bytes; it is read from byte 0",
+                    row.path
+                );
+                continue;
+            };
+            self.seed_committed_from(
+                &path,
+                end,
+                Some(inode),
+                row.observed_size,
+                Some(content.clone()),
+                Some(tail.clone()),
+            );
+            if let Some(cursor) = self.cursors.get_mut(&path) {
+                cursor.prefix = Some(PrefixState::Hashed(chain));
+            }
+            tracing::info!(
+                path = %path,
+                from_path = %row.path,
+                inode,
+                archived_bytes = end,
+                "resuming {path} at byte {end}: it is a copy of the file archived under {} up to \
+                 that byte (every byte below it hashes to the digest that file's committed row \
+                 recorded, and {} no longer holds them), made while the engine was stopped; its \
+                 first {end} bytes are not archived again",
+                row.path,
+                row.path
+            );
+            let from_path = row.path.to_string();
+            recognised.push(Recognised {
+                path,
+                from_path,
+                end_byte: end,
+            });
+        }
+        recognised
+    }
+
     /// Seed a committed byte offset (used by the replay engine on startup).
     pub fn seed_committed(&mut self, path: &str, committed_byte: u64) {
         let c = self.cursors.entry(path.to_string()).or_default();
@@ -1338,6 +1635,21 @@ impl FileSource {
         c.confirmed_for = None;
         c.read_byte = committed_byte;
         c.handed_on = false;
+        c.prefix = None;
+    }
+
+    /// Give `path`'s cursor, just seeded at `at`, the digest of every byte
+    /// below `at` that the committed row recorded (#748). The first read from
+    /// `at` proves it against the file before carrying it on
+    /// ([`PrefixState::Seeded`]). Without one (a row from before the field)
+    /// the cursor records no digest until it reads the file from byte 0
+    /// again, and a copy of it is read from byte 0, as before.
+    pub fn seed_prefix_digest(&mut self, path: &str, at: u64, digest: Option<PrefixDigest>) {
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            cursor.prefix = digest
+                .filter(|_| cursor.read_byte == at && cursor.committed_byte == at)
+                .map(|digest| PrefixState::Seeded { at, digest });
+        }
     }
 
     /// Seed a committed offset AND the identity of the file it was taken from.
@@ -2053,6 +2365,7 @@ impl FileSource {
                 .filter(|tail| tail.end == end)
                 .map(|tail| tail.fingerprint.clone()),
             ctime: id.ctime.clone(),
+            prefix_digest: None,
         }
     }
 
@@ -2079,6 +2392,7 @@ impl FileSource {
             descriptor,
             start_tail,
             cut,
+            prefix,
         } = slice;
         self.settle_cut(path, cut);
         // #748: another file renamed onto this path, or this path's first
@@ -2132,6 +2446,11 @@ impl FileSource {
         let cursor = self.cursors.entry(path.to_string()).or_default();
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
+        // The digest of every byte below the read's end, when the cursor
+        // knows them all (#748); the read carried it on, or restarted it at
+        // byte 0 on a discontinuity.
+        let prefix_digest = PrefixState::digest_at(prefix.as_ref(), end);
+        cursor.prefix = prefix;
         // What the read ACTUALLY observed, not what a stat saw before it: the
         // file can grow between the two, and recording the earlier identity
         // would let the next cycle skip bytes this one never read.
@@ -2142,7 +2461,8 @@ impl FileSource {
         self.hold(path, descriptor, &identity, start, end);
         ReadResult {
             progress_start: Self::marker_from(path, &identity, start, start, start_tail.as_ref()),
-            progress_end: Self::marker_from(path, &identity, start, end, identity.tail.as_ref()),
+            progress_end: Self::marker_from(path, &identity, start, end, identity.tail.as_ref())
+                .with_prefix_digest(prefix_digest),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -2176,6 +2496,9 @@ impl FileSource {
             cursor.delete_candidate = None;
             cursor.handed_on = false;
             cursor.seen = Some(opened);
+            // Another file, nothing of it read: the next read, from byte 0,
+            // starts its digest afresh.
+            cursor.prefix = None;
             self.retire_held(path, read_byte_before, why);
             // As a successful read would (#748): the next read starts at the
             // committed point of a file renamed here, not at byte 0.
@@ -2362,6 +2685,9 @@ impl FileSource {
         cursor.confirmed_for = None;
         cursor.delete_candidate = None;
         cursor.handed_on = false;
+        // The old cursor's digest is of its own read position, not of `at`:
+        // this one records none until it reads the file from byte 0 (#748).
+        cursor.prefix = None;
         // The evidence it was proven by is what the next read checks: an
         // empty mtime, so it is read rather than skipped.
         cursor.seen = Some(FileIdentity {
@@ -3066,6 +3392,7 @@ impl FileSource {
             })
         });
         let cut = self.next_cut(path, start);
+        let prefix = self.cursors.get(path).and_then(|c| c.prefix.clone());
         let held = self.held.get(path);
         ReadJob {
             path: path.to_string(),
@@ -3075,6 +3402,7 @@ impl FileSource {
             rotated,
             rewound,
             cut,
+            prefix,
         }
     }
 
@@ -3133,6 +3461,7 @@ impl FileSource {
                         last_seen,
                         job.held_inode,
                         job.cut,
+                        job.prefix,
                     )
                     .await,
                 )
@@ -3214,6 +3543,7 @@ impl FileSource {
         last_seen: Option<Observed>,
         held_inode: Option<u64>,
         cut: Option<(u64, Option<u64>)>,
+        prefix: Option<PrefixState>,
     ) -> Result<SliceRead, SliceError> {
         // Read AND fingerprint through one open descriptor: a rotation between
         // "read the bytes" and "stat the path" would otherwise mix the old
@@ -3300,6 +3630,33 @@ impl FileSource {
             discontinuity.is_some() || (inode.is_some() && *inode != opened.inode)
         });
         let cut = cut.filter(|_| cut_refused.is_none()).map(|(end, _)| end);
+        // What the cursor knows of every byte below the read (#748). A read
+        // from byte 0 - after a discontinuity, a rewind, or a file's first -
+        // knows them all, being none. A chain is carried on only by a read
+        // that starts exactly where it stands: one that starts elsewhere (a
+        // replay rewind, a commit that moved the cursor without a read) would
+        // mix bytes read at two times, so the cursor records no digest until
+        // it reads from byte 0 again. A restart's seed is proven first: the
+        // bytes after the last whole block below it, read through this
+        // descriptor, must give the digest the committed row recorded with
+        // its chain value. Anything else, or a failure to read them, records
+        // no digest: a copy of the file is then read from byte 0, as before.
+        let prefix = match prefix {
+            _ if discontinuity.is_some() || start == 0 => {
+                Some(PrefixState::Hashed(PrefixChain::new()))
+            }
+            Some(PrefixState::Hashed(chain)) if chain.pos() == start => {
+                Some(PrefixState::Hashed(chain))
+            }
+            Some(PrefixState::Seeded { at, digest }) if at == start => {
+                let from = PrefixChain::block_start(at);
+                match continuity::read_ending_at(&mut file, at, at - from).await {
+                    Ok(bytes) => PrefixChain::resume(&digest, at, &bytes).map(PrefixState::Hashed),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
         Self::read_opened(
             file,
             &path,
@@ -3331,6 +3688,15 @@ impl FileSource {
                 slice.end,
                 tail_of_read(&below, &slice.records, !slice.verbatim),
             );
+            // And the digest of every byte below the end is carried on over
+            // the same bytes, where the chain stands (#748).
+            slice.prefix = match prefix {
+                Some(PrefixState::Hashed(mut chain)) if chain.pos() == slice.start => {
+                    carry_prefix(&mut chain, &slice.records, !slice.verbatim);
+                    Some(PrefixState::Hashed(chain))
+                }
+                _ => None,
+            };
             slice
         })
         .map_err(|error| SliceError { error, restart })
@@ -3397,6 +3763,7 @@ impl FileSource {
                 descriptor: None,
                 start_tail: None,
                 cut,
+                prefix: None,
             });
         }
 
@@ -3493,6 +3860,7 @@ impl FileSource {
             descriptor: None,
             start_tail: None,
             cut: cut_outcome,
+            prefix: None,
         })
     }
 }
@@ -3537,6 +3905,19 @@ fn tail_window(below: &[u8], records: &[Vec<u8>], newline_terminated: bool) -> V
         bytes.extend_from_slice(piece);
     }
     bytes
+}
+
+/// Carry `chain` on over a read's bytes (#748), the chain standing where the
+/// read started: each record followed by the newline it was read with,
+/// unless they are verbatim (whole-file mode), as [`tail_window`] lays them
+/// out - the bytes the file held there, as the read consumed them.
+fn carry_prefix(chain: &mut PrefixChain, records: &[Vec<u8>], newline_terminated: bool) {
+    for record in records {
+        chain.update(record);
+        if newline_terminated {
+            chain.update(b"\n");
+        }
+    }
 }
 
 /// Inode / size / mtime of the file a read actually consumed, taken from the
@@ -3937,6 +4318,11 @@ struct SliceRead {
     /// A duplicate of the read's descriptor, for the adapter to keep while
     /// the ranges read through it are outstanding (#621).
     descriptor: Option<std::fs::File>,
+    /// What the cursor knows of the bytes below where it reads after this
+    /// read (#748): the chain it was given, carried on over the bytes read
+    /// where they start at its position. A re-read of a rotated file leaves
+    /// it `None` and it is not applied.
+    prefix: Option<PrefixState>,
 }
 
 /// A descriptor on a rotated file, and where to re-read it from (#621).
@@ -3966,6 +4352,8 @@ struct ReadJob {
     rewound: Option<RotatedRead>,
     /// The recorded end the read stops at (#626), and the inode it belongs to.
     cut: Option<(u64, Option<u64>)>,
+    /// What the cursor knows of the bytes below where it reads (#748).
+    prefix: Option<PrefixState>,
 }
 
 enum PassOutcome {
@@ -5844,6 +6232,7 @@ mod tests {
             content_fingerprint: first_page,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         assert_eq!(
             fs.committed_through(&replacement),
@@ -5883,6 +6272,7 @@ mod tests {
             content_fingerprint: content,
             tail_fingerprint: tail,
             ctime: None,
+            prefix_digest: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         let whole = fp(&bytes);
@@ -6006,6 +6396,7 @@ mod tests {
             content_fingerprint: content.clone(),
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         fs.seed_committed_from(&path, 40, Some(inode), Some(100), content, None);
@@ -6199,6 +6590,7 @@ mod tests {
             file_size: end,
             mtime: String::new(),
             ctime: None,
+            prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
         };
@@ -6362,6 +6754,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         fs.commit_progress(&marker).await.unwrap();
         assert!(
@@ -6587,6 +6980,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         std::fs::write(&path, "z\n").unwrap();
         let err = fs
@@ -6925,6 +7319,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         fs.commit_progress(&recovered).await.unwrap();
 
@@ -6967,6 +7362,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         fs.commit_progress(&recovered).await.unwrap();
 
@@ -7055,6 +7451,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         // Nothing replayed or read yet: no identity, so nothing to report for a
@@ -7318,6 +7715,7 @@ mod tests {
                 content_fingerprint: ContentFingerprint::of(b.as_bytes()),
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             };
             fs.commit_progress(&recovered).await.unwrap();
             std::fs::OpenOptions::new()
@@ -7377,6 +7775,7 @@ mod tests {
                 content_fingerprint: None,
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             };
             fs.commit_progress(&recovered).await.unwrap();
 
@@ -12241,6 +12640,7 @@ mod tests {
             discontinuity: None,
             start_tail: None,
             descriptor: None,
+            prefix: None,
         };
         fs.apply_rotated("/a", slice);
         let states: Vec<(u64, u64, bool)> = fs
@@ -12339,6 +12739,7 @@ mod tests {
             file_size: 8,
             mtime: String::new(),
             ctime: None,
+            prefix_digest: None,
             content_fingerprint: page,
             tail_fingerprint: ContentFingerprint::of_tail(b"one\ntwo\n"),
         };
@@ -12901,6 +13302,7 @@ mod tests {
             file_size: 8,
             mtime: String::new(),
             ctime: None,
+            prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
         };
@@ -13230,6 +13632,7 @@ mod tests {
             file_size,
             mtime: String::new(),
             ctime: None,
+            prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
         }
@@ -13497,6 +13900,7 @@ mod tests {
                 path: path.as_str(),
                 archived: archived.clone(),
                 observed_size: *size,
+                prefix: None,
             })
             .collect();
         let recognised = fs.recognise_rotated(&committed);
@@ -13744,11 +14148,13 @@ mod tests {
                 path: &at,
                 archived: own,
                 observed_size: own_size,
+                prefix: None,
             },
             CommittedFile {
                 path: &gone,
                 archived: lower,
                 observed_size: lower_size,
+                prefix: None,
             },
         ]);
         assert!(recognised.is_empty(), "{recognised:?}");
@@ -13875,6 +14281,7 @@ mod tests {
                     tail: None,
                 },
                 observed_size: None,
+                prefix: None,
             })
             .collect();
         let tried = |dev: u64| {
@@ -14237,5 +14644,553 @@ mod tests {
                 "{order}: app.log, app.log.1, app.log.2"
             );
         }
+    }
+
+    // ---- a file copied and truncated while the engine was stopped (#748) ----
+
+    /// The digest of every byte of `bytes`, as a read of them from byte 0
+    /// records it.
+    #[cfg(unix)]
+    fn digest_of(bytes: &[u8]) -> PrefixDigest {
+        let mut chain = PrefixChain::new();
+        chain.update(bytes);
+        chain.digest()
+    }
+
+    /// A committed row as recovery reads it back, with its digest (#748).
+    #[cfg(unix)]
+    type CopyRow = (String, ArchivedEnd, Option<u64>, Option<PrefixDigest>);
+
+    /// `path` read to its end by a source of its own, as a run before a
+    /// stop reads it, and the row recovery reads back for it, with the
+    /// digest of every byte below its end.
+    #[cfg(unix)]
+    async fn committed_copy_row(path: &str) -> CopyRow {
+        let mut fs = FileSource::new(vec![path.to_string()], TelemetryFormat::Raw, false);
+        let read = read_one(&mut fs, path).await;
+        let ProgressMarker::File {
+            inode,
+            end_byte,
+            file_size,
+            content_fingerprint,
+            tail_fingerprint,
+            prefix_digest,
+            ..
+        } = &read.last().expect("a read").progress_end
+        else {
+            panic!("a file marker");
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let end = usize::try_from(*end_byte).unwrap();
+        assert_eq!(
+            prefix_digest.as_ref(),
+            Some(&digest_of(&bytes[..end])),
+            "a read from byte 0 records the digest of every byte below its end"
+        );
+        (
+            path.to_string(),
+            ArchivedEnd {
+                inode: *inode,
+                end_byte: *end_byte,
+                content: content_fingerprint.clone(),
+                tail: tail_fingerprint.clone(),
+            },
+            Some(*file_size),
+            prefix_digest.clone(),
+        )
+    }
+
+    /// A restart over `pattern` as the engine makes it: every path's own seed
+    /// from `rows` with its digest, then the recognition of renamed files,
+    /// then of copies. Returns the copies recognised.
+    #[cfg(unix)]
+    async fn restart_with_copies(
+        pattern: &str,
+        rows: &[CopyRow],
+        delete_after_commit: bool,
+    ) -> (FileSource, Vec<Recognised>) {
+        let mut fs = FileSource::new(
+            vec![pattern.to_string()],
+            TelemetryFormat::Raw,
+            delete_after_commit,
+        );
+        for (path, row, size, prefix) in rows {
+            fs.seed_committed_from(
+                path,
+                row.end_byte,
+                row.inode,
+                *size,
+                row.content.clone(),
+                row.tail.clone(),
+            );
+            fs.seed_prefix_digest(path, row.end_byte, prefix.clone());
+        }
+        let committed: Vec<CommittedFile<'_>> = rows
+            .iter()
+            .map(|(path, archived, size, prefix)| CommittedFile {
+                path: path.as_str(),
+                archived: archived.clone(),
+                observed_size: *size,
+                prefix: prefix.clone(),
+            })
+            .collect();
+        let renamed = fs.recognise_rotated(&committed);
+        assert!(renamed.is_empty(), "nothing here is renamed: {renamed:?}");
+        let copies = fs.recognise_copies(&committed).await;
+        (fs, copies)
+    }
+
+    /// logrotate's `copytruncate`: copy `from` to `to`, then truncate `from`
+    /// in place (same inode).
+    #[cfg(unix)]
+    fn copytruncate(from: &str, to: &str) {
+        std::fs::copy(from, to).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(from)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    }
+
+    /// #748: `app.log` is archived to byte 8, gets one more line, and is
+    /// copied to `app.log.1` and truncated while the engine is stopped; a
+    /// new line is written to `app.log`. The restart resumes the copy at
+    /// byte 8 - every byte below it hashes to the digest the row recorded -
+    /// and reads the truncated original from byte 0: each line once. Before,
+    /// the copy was read from byte 0 and `one` and `two` archived twice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_copied_and_truncated_while_stopped_is_resumed_at_its_committed_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let row = committed_copy_row(&at).await;
+        assert_eq!(row.1.end_byte, 8);
+        append_to(&at, "three\n");
+        copytruncate(&at, &copy);
+        append_to(&at, "fresh\n");
+
+        let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], false).await;
+        assert_eq!(
+            copies,
+            vec![Recognised {
+                path: copy.clone(),
+                from_path: at.clone(),
+                end_byte: 8,
+            }]
+        );
+        let read = read_one(&mut fs, &copy).await;
+        let lines: Vec<&[u8]> = read
+            .iter()
+            .flat_map(|r| r.records.iter().map(Vec::as_slice))
+            .collect();
+        assert_eq!(lines, vec![b"three".as_slice()], "resumed at byte 8");
+        assert_eq!(
+            read.last().unwrap().progress_end.prefix_digest(),
+            Some(&digest_of(b"one\ntwo\nthree\n")),
+            "the chain the proof built carries on: the copy's rows record it too"
+        );
+        assert_eq!(
+            lines_of(&mut fs, &at).await,
+            vec!["fresh"],
+            "the truncated original, same inode, is read from byte 0"
+        );
+    }
+
+    /// #748: the truncated original regrew past the committed end with new
+    /// content before the restart. It no longer holds the archived bytes, so
+    /// the copy is still resumed, and the original is read from byte 0 (its
+    /// first page changed, as before).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_truncated_original_that_regrew_past_the_end_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let row = committed_copy_row(&at).await;
+        copytruncate(&at, &copy);
+        append_to(&at, "a longer new first line\n");
+
+        let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], false).await;
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(lines_of(&mut fs, &copy).await, Vec::<String>::new());
+        assert_eq!(
+            lines_of(&mut fs, &at).await,
+            vec!["a longer new first line"]
+        );
+    }
+
+    /// #748: a partial copy is read from byte 0 - one shorter than the
+    /// committed end, and one at least that long but shorter than the
+    /// original was seen to be (the archived bytes are there, but the copy
+    /// stops inside what was the original).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_copy_is_read_from_the_start() {
+        for (what, written, copied) in [
+            ("shorter than the end", "one\ntwo\n", "one\n"),
+            ("shorter than the original", "one\ntwo\nthr", "one\ntwo\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, copy) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, written).unwrap();
+            let row = committed_copy_row(&at).await;
+            assert_eq!(row.1.end_byte, 8, "{what}");
+            std::fs::write(&copy, copied).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&at)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+
+            let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], false).await;
+            assert!(copies.is_empty(), "{what}: {copies:?}");
+            let all: Vec<String> = copied.lines().map(str::to_string).collect();
+            assert_eq!(lines_of(&mut fs, &copy).await, all, "{what}: from byte 0");
+        }
+    }
+
+    /// #748, the key negative case: a file with the same first page, the
+    /// same page ending at the committed end and the same length as the
+    /// archived file, but other bytes between them. The two pages prove it
+    /// (the test checks they do), and a resume on them alone would skip the
+    /// different middle unarchived; the digest of every byte does not, so it
+    /// is read from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lookalike_with_the_same_first_and_end_pages_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        let text = |middle: char| {
+            format!(
+                "{}\n{}\n{}\n",
+                "h".repeat(5000),
+                middle.to_string().repeat(3000),
+                "e".repeat(5000)
+            )
+        };
+        std::fs::write(&at, text('a')).unwrap();
+        let row = committed_copy_row(&at).await;
+        std::fs::write(&copy, text('b')).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&at)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let file = std::fs::File::open(&copy).unwrap();
+        let (_, archived, size, _) = &row;
+        assert!(
+            continuity::proves(
+                &file,
+                &continuity::Identity {
+                    inode: inode_of(&file.metadata().unwrap()).unwrap(),
+                    contents: &[archived.content.as_ref().unwrap()],
+                    tails: &[&continuity::Tail {
+                        end: archived.end_byte,
+                        fingerprint: archived.tail.clone().unwrap(),
+                    }],
+                    min_len: size.unwrap(),
+                },
+            ),
+            "the lookalike holds both pages: only the digest tells it apart"
+        );
+
+        let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], false).await;
+        assert!(copies.is_empty(), "{copies:?}");
+        let lines = lines_of(&mut fs, &copy).await;
+        assert_eq!(lines.len(), 3, "read from byte 0");
+        assert_eq!(lines[1], "b".repeat(3000), "the middle no row archived");
+    }
+
+    /// #748: a row written before the digest (every row of an older release)
+    /// proves no copy: the copy is read from byte 0, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_of_a_file_whose_row_has_no_digest_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (path, archived, size, _) = committed_copy_row(&at).await;
+        append_to(&at, "three\n");
+        copytruncate(&at, &copy);
+
+        let (mut fs, copies) =
+            restart_with_copies(&p("app.log*"), &[(path, archived, size, None)], false).await;
+        assert!(copies.is_empty(), "{copies:?}");
+        assert_eq!(lines_of(&mut fs, &copy).await, vec!["one", "two", "three"]);
+    }
+
+    /// #748: with `delete_after_commit` no copy is recognised, for the reason
+    /// renamed files are not: a resumed copy already archived to its end
+    /// would never be read, so never committed, so never deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_delete_after_commit_no_copy_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let row = committed_copy_row(&at).await;
+        append_to(&at, "three\n");
+        copytruncate(&at, &copy);
+
+        let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], true).await;
+        assert!(copies.is_empty(), "{copies:?}");
+        assert_eq!(lines_of(&mut fs, &copy).await, vec!["one", "two", "three"]);
+    }
+
+    /// #748: two rows of other paths that a copy could equally be of (two
+    /// files that held the same bytes, both truncated) are not told apart:
+    /// the copy is read from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_two_rows_could_be_of_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, twin, copy) = (p("app.log"), p("twin.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        std::fs::write(&twin, "one\ntwo\n").unwrap();
+        let rows = [
+            committed_copy_row(&at).await,
+            committed_copy_row(&twin).await,
+        ];
+        append_to(&at, "three\n");
+        copytruncate(&at, &copy);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&twin)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        let (mut fs, copies) = restart_with_copies(&p("*.log*"), &rows, false).await;
+        assert!(copies.is_empty(), "{copies:?}");
+        assert_eq!(lines_of(&mut fs, &copy).await, vec!["one", "two", "three"]);
+    }
+
+    /// #748: a copy that changes while it is hashed (still being written) is
+    /// not resumed, even though the bytes below the end were the archived
+    /// ones: it is read from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_still_being_written_is_read_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let row = committed_copy_row(&at).await;
+        append_to(&at, "three\n");
+        copytruncate(&at, &copy);
+        let writing = copy.clone();
+        READ_HOOKS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                copy.clone(),
+                Box::new(move || append_to(&writing, "four\n")),
+            );
+
+        let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], false).await;
+        assert!(copies.is_empty(), "{copies:?}");
+        assert_eq!(
+            lines_of(&mut fs, &copy).await,
+            vec!["one", "two", "three", "four"]
+        );
+    }
+
+    /// #748: a copy made while the original still holds the archived bytes
+    /// (a plain `cp`, no truncate) is another file that starts the same way,
+    /// as a hard link is an alias (#378): a source of its own, read from
+    /// byte 0. Only an original that no longer holds them makes a rotation.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_of_a_file_that_still_holds_its_bytes_is_a_source_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, copy) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let row = committed_copy_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::copy(&at, &copy).unwrap();
+
+        let (mut fs, copies) = restart_with_copies(&p("app.log*"), &[row], false).await;
+        assert!(copies.is_empty(), "{copies:?}");
+        assert_eq!(lines_of(&mut fs, &copy).await, vec!["one", "two", "three"]);
+        assert_eq!(lines_of(&mut fs, &at).await, vec!["three"]);
+    }
+
+    /// #748: only rows a file could be a copy of are hashed: another path
+    /// and another inode, carrying both pages and the digest, ending above
+    /// byte 0, no longer than the file nor seen longer than it, whose first
+    /// page the file starts with, and whose own path no longer holds what
+    /// they archived. Tested apart from the proof, which would reject most
+    /// of what a looser filter let through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_rows_a_file_could_be_a_copy_of_are_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, intact, copy) = (p("app.log"), p("intact.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        std::fs::write(&intact, "one\ntwo\n").unwrap();
+        let good = committed_copy_row(&at).await;
+        let still_held = committed_copy_row(&intact).await;
+        copytruncate(&at, &copy);
+        let md = std::fs::metadata(&copy).unwrap();
+        let (inode, len) = (inode_of(&md).unwrap(), md.len());
+        let head = std::fs::read(&copy).unwrap();
+
+        fn variant(
+            good: &CopyRow,
+            what: &'static str,
+            change: impl FnOnce(&mut CopyRow),
+        ) -> (&'static str, CopyRow) {
+            let mut row = good.clone();
+            change(&mut row);
+            (what, row)
+        }
+        let rows = [
+            variant(&good, "the good row", |_| {}),
+            variant(&good, "the file's own path", |row| row.0 = copy.clone()),
+            variant(&good, "the file's own inode", |row| {
+                row.1.inode = Some(inode)
+            }),
+            variant(&good, "no inode", |row| row.1.inode = None),
+            variant(&good, "no digest", |row| row.3 = None),
+            variant(&good, "no page below the end", |row| row.1.tail = None),
+            variant(&good, "no first page", |row| row.1.content = None),
+            variant(&good, "ending at byte 0", |row| row.1.end_byte = 0),
+            variant(&good, "ending past the file", |row| {
+                row.1.end_byte = len + 1
+            }),
+            variant(&good, "seen longer than the file", |row| {
+                row.2 = Some(len + 1)
+            }),
+            variant(&good, "another first page", |row| {
+                row.1.content = ContentFingerprint::of(b"NOPE\n")
+            }),
+            ("a path that still holds its bytes", still_held.clone()),
+        ];
+        let committed: Vec<CommittedFile<'_>> = rows
+            .iter()
+            .map(|(_, (path, archived, size, prefix))| CommittedFile {
+                path: path.as_str(),
+                archived: archived.clone(),
+                observed_size: *size,
+                prefix: prefix.clone(),
+            })
+            .collect();
+        let tried: Vec<&str> = copied_rows(&committed, &copy, inode, len, &head)
+            .map(|row| {
+                rows.iter()
+                    .zip(&committed)
+                    .find(|(_, c)| std::ptr::eq(*c, row))
+                    .map(|((what, _), _)| *what)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(tried, vec!["the good row"]);
+    }
+
+    /// #748: every read records the digest of every byte below its end,
+    /// pass after pass; a restart carries it on from the seed's digest once
+    /// the bytes after the last whole block below the seed prove it (here
+    /// across a block boundary); a seed without a digest, or one the file
+    /// does not hold, records none; and a truncation starts it again at
+    /// byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_read_records_the_digest_of_every_byte_below_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        let line = |i: usize| format!("{i:06}-{}\n", "x".repeat(993));
+        let lines = |range: std::ops::Range<usize>| range.map(line).collect::<String>();
+        std::fs::write(&path, lines(0..70)).unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        let mut ends = Vec::new();
+        for _ in 0..3 {
+            let read = fs
+                .read_batch_candidates(&src(&path), 25, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let end = &read.last().unwrap().progress_end;
+            let (_, _, end_byte) = file_marker(end);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(
+                end.prefix_digest(),
+                Some(&digest_of(&bytes[..end_byte as usize])),
+                "pass ending at {end_byte}"
+            );
+            ends.push((end_byte, end.clone()));
+        }
+        let (end, marker) = ends.last().unwrap().clone();
+        assert!(
+            end > vtop_core::checksum::PREFIX_BLOCK,
+            "the seed is past a whole block"
+        );
+        append_to(&path, &lines(70..75));
+        let whole = std::fs::read(&path).unwrap();
+
+        let ProgressMarker::File {
+            inode,
+            file_size,
+            content_fingerprint,
+            tail_fingerprint,
+            prefix_digest,
+            ..
+        } = marker
+        else {
+            panic!("a file marker");
+        };
+        let restart = |digest: Option<PrefixDigest>| {
+            let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+            fs.seed_committed_from(
+                &path,
+                end,
+                inode,
+                Some(file_size),
+                content_fingerprint.clone(),
+                tail_fingerprint.clone(),
+            );
+            fs.seed_prefix_digest(&path, end, digest);
+            fs
+        };
+        // A digest whose chain value, with the bytes the file holds after
+        // the last whole block, does not give it.
+        let mut not_held = digest_of(&whole[..usize::try_from(end).unwrap()]);
+        not_held.chain = digest_of(b"another chain").chain;
+        for (what, digest, expected) in [
+            (
+                "carried on from the seed",
+                prefix_digest.clone(),
+                Some(digest_of(&whole)),
+            ),
+            ("a seed without one", None, None),
+            ("a seed the file does not hold", Some(not_held), None),
+        ] {
+            let mut fs = restart(digest);
+            let read = read_one(&mut fs, &path).await;
+            let end = &read.last().unwrap().progress_end;
+            assert_eq!(file_marker(end).2, whole.len() as u64, "{what}");
+            assert_eq!(end.prefix_digest(), expected.as_ref(), "{what}");
+        }
+
+        // A truncation: the next read restarts at byte 0, and so does the
+        // digest.
+        std::fs::write(&path, "new\n").unwrap();
+        let read = read_one(&mut fs, &path).await;
+        assert_eq!(
+            read.last().unwrap().progress_end.prefix_digest(),
+            Some(&digest_of(b"new\n"))
+        );
     }
 }

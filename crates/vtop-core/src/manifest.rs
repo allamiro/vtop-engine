@@ -34,10 +34,10 @@ pub const VTOP_PROTOCOL: &str = "VTOP";
 /// unchanged, so every released verifier reads both: the bump tells a reader
 /// which meaning a manifest's start has.
 pub const VTOP_VERSION: &str = "0.3";
-/// The manifest version a writer emits when `manifest.write_version` opts in
-/// (#671 release B). It adds `verification_plan` and is hashed over the
-/// stored document ([`HashScheme::Canonical`]), which only v0.8.0 and later
-/// readers verify, so it is never the default.
+/// The manifest version a writer emits by default from v0.12.0 (#743), and
+/// on opt-in through `manifest.write_version` since #671 release B. It adds
+/// `verification_plan` and is hashed over the stored document
+/// ([`HashScheme::Canonical`]), which only v0.8.0 and later readers verify.
 pub const VTOP_VERSION_04: &str = "0.4";
 /// Maximum serialized manifest size accepted from storage.
 ///
@@ -225,12 +225,15 @@ impl VerificationPlan {
 }
 
 /// The manifest version an engine writes: `manifest.write_version` in the
-/// config (#671 release B). `0.3` unless the operator opts in, because a
-/// reader before v0.8.0 reports a `0.4` manifest as tampered.
+/// config (#671 release B). `0.4` unless the operator sets `"0.3"` (#743):
+/// the reader came in v0.8.0 and the opt-in writer in v0.10.0, so v0.12.0
+/// is the first release the reader-first rule lets change the default. A
+/// reader before v0.8.0 reports a `0.4` manifest as tampered, which is why
+/// `"0.3"` stays accepted, with a deprecation warning, until 2.0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ManifestWriteVersion {
-    #[default]
     V0_3,
+    #[default]
     V0_4,
 }
 

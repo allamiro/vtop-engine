@@ -23,7 +23,7 @@ stream /data/input/auth.cef.log:
   checksum.algorithm: blake3 (stream)
   format: cef (stream)
   manifest.verification_receipts: false (built-in default)
-  manifest.write_version: 0.3 (built-in default)
+  manifest.write_version: 0.4 (built-in default)
   manifest_mac: disabled (built-in default)
   path_template: tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/ (global)
   resolved_upload_width: 8 (global)

@@ -2,14 +2,16 @@
 //! golden (#619, #743).
 //!
 //! `ProgressMarker::for_manifest()` strips the ledger-only fields: the
-//! content and tail fingerprints (#578, #620), the spool's `file_size`, and
-//! the file read's `ctime` (#619). If a ledger-only field reached a
-//! manifest, the bytes a released `verify-manifest` re-encodes would change.
-//! So each variant is built with EVERY optional field set, projected, and
-//! compared byte for byte with `fixtures/markers/<variant>-0.3.json`, the
-//! shape manifest version 0.3 carries (see that directory's README).
+//! content and tail fingerprints (#578, #620), the spool's `file_size`, the
+//! file read's `ctime` (#619) and its `prefix_digest` (#748). If a
+//! ledger-only field reached a manifest, the bytes a released
+//! `verify-manifest` re-encodes would change. So each variant is built with
+//! EVERY optional field set, projected, and compared byte for byte with
+//! `fixtures/markers/<variant>-0.3.json`, the shape manifest version 0.3
+//! carries (see that directory's README).
 
-use vtop_core::types::{ContentFingerprint, ProgressMarker};
+use vtop_core::checksum::PrefixChain;
+use vtop_core::types::{ContentFingerprint, PrefixDigest, ProgressMarker};
 
 fn golden(name: &str) -> String {
     let path = format!(
@@ -24,6 +26,12 @@ fn golden(name: &str) -> String {
 
 fn fingerprint(bytes: &[u8]) -> Option<ContentFingerprint> {
     ContentFingerprint::of(bytes)
+}
+
+fn prefix_digest(bytes: &[u8]) -> PrefixDigest {
+    let mut chain = PrefixChain::new();
+    chain.update(bytes);
+    chain.digest()
 }
 
 /// The golden a variant's projection is held to. Exhaustive: a new variant
@@ -50,6 +58,7 @@ fn every_variant() -> Vec<(&'static str, ProgressMarker)> {
             content_fingerprint: fingerprint(b"first page"),
             tail_fingerprint: fingerprint(b"page below the end"),
             ctime: Some("2026-11-14T11:15:07.000000123+00:00".into()),
+            prefix_digest: Some(prefix_digest(b"every byte below the end")),
         },
         ProgressMarker::SyslogSpool {
             spool_id: "edge-1".into(),
@@ -115,6 +124,7 @@ fn every_variant_projects_to_its_committed_0_3_golden() {
             "content_fingerprint",
             "tail_fingerprint",
             "ctime",
+            "prefix_digest",
             "file_size\":4096",
         ] {
             assert!(
@@ -138,7 +148,12 @@ fn the_ledger_marker_carries_what_the_projection_drops() {
     for (name, marker) in every_variant() {
         let full = serde_json::to_string(&marker).unwrap();
         let expected: &[&str] = match name {
-            "file" => &["content_fingerprint", "tail_fingerprint", "\"ctime\""],
+            "file" => &[
+                "content_fingerprint",
+                "tail_fingerprint",
+                "\"ctime\"",
+                "\"prefix_digest\"",
+            ],
             "syslog_spool" => &["content_fingerprint", "\"file_size\""],
             _ => &[],
         };
