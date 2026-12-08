@@ -1132,6 +1132,10 @@ Kafka partitions**, not big boxes. Memory spikes only in **whole-file mode** on
 large files. State-store sizing is dominated by **write IOPS + fsync latency**; use
 fast SSD/NVMe. Distributed SQL needs **3 nodes minimum** + NVMe.
 
+These are starting points, not measurements. Measured figures, each with the range
+it was tested over, are in [Sizing from measurements](operate/sizing.md), generated
+from the runs committed under `benchmarks/scale/results/`.
+
 ---
 
 ## 12. Database choice matrix

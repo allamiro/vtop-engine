@@ -387,11 +387,53 @@ with `kafka.advertised_host`.
 ## Failover under load (#597)
 
 ```bash
-# 3 faults x 5 repetitions x 2 systems, about 75 minutes; one system at a time.
-python3 benchmarks/kafka_compare/failover.py --reps 5
+# Every cell until it has 10 ok repetitions (at most 20 attempts), one profile per run, one system at a time.
+python3 benchmarks/kafka_compare/failover.py --profile defaults
+python3 benchmarks/kafka_compare/failover.py --profile matched-timeouts
+# Kafka's idempotence-off cells (#597 metric 5); the native VTOP driver has no such mode.
+python3 benchmarks/kafka_compare/failover.py --systems kafka --faults kill9_leader,partition_leader \
+  --idempotence-off kill9_leader,partition_leader
 # Charts and docs/benchmarks/kafka-failover.md (report.py sees failover.csv and hands it on).
 python3 benchmarks/kafka_compare/report.py benchmarks/kafka_compare/results/failover-<stamp>
 ```
+
+**Cells.** A cell is (system, fault, profile, idempotence), and the report draws one only when it has at least
+10 ok repetitions (#595 rule 7); a cell with 9 is refused by name and nothing is drawn. Each cell is attempted
+until it has `--min-ok` ok rows, at most `--max-attempts` times; a refused or failed attempt stays a row and does
+not count. The faults, with #597's names, and the node each one hits (the "controller" is Kafka's active KRaft
+controller and VTOP's metadata Raft leader; on both clusters it shares a process with a replica):
+
+| fault | #597 | target node / action | an attempt is refused when |
+|---|---|---|---|
+| `kill9_leader` | F1 | the partition leader (`kill -9`) | the leader is also the controller |
+| `kill9_leader_controller` | F1c | the node that is both | the leader is not the controller |
+| `kill9_controller` | F2 | the controller | the controller also leads the partition |
+| `partition_leader` | F3 | the partition leader, cut off for 30 s | never |
+| `stop_leader` | F4 | the partition leader (`docker stop -t 30`) | never |
+| `kill9_follower` | F5 | the lowest-numbered node that is neither | the controller cannot be read |
+
+**Profiles** ([`profiles.py`](profiles.py)). `defaults` changes nothing: the committed compose files and node
+configs run as they are, every timeout shipped. `matched-timeouts` gives both systems one failure-detection
+budget B = 9 s, layered over the committed files as a compose override (nothing committed is rewritten):
+
+| system | setting | value |
+|---|---|---|
+| Kafka broker | `broker.session.timeout.ms`, `replica.lag.time.max.ms` | B |
+| Kafka client | `request.timeout.ms` | B |
+| Kafka client | `metadata.max.age.ms`; `delivery.timeout.ms` | 5 s; 120 s (the default, written out) |
+| VTOP node (`data.lease`) | `lease_duration_ms`; `renew_interval_ms`; `poll_interval_ms` | B; B / 3; 1 s |
+| VTOP native driver | request timeout | B |
+
+`profiles.py` refuses a table whose lease breaks `renew x 3 <= lease`, or that the node's own lease validation
+would refuse. Raft elections and heartbeats stay at their defaults on both systems.
+
+**An acknowledged record lost stops the run.** The row is written, the lost ids go to `logs/lost-ids.txt`, the
+text of a finding (run, commit, profile, cell, the read-back verdict) is printed and kept in
+`logs/loss-finding.md`, `run_state` becomes `stopped` (the report refuses the run), and `failover.py` exits 1.
+
+**Runs committed before the cells** (`failover-20261111T032549Z`, `failover-v0111-c6i4x`) keep their CSV
+header and their fixed repetition count; `failover_schema` tells the layouts apart by the header, so they load
+and render byte for byte as before. No `schema_version` changed.
 
 **The client paths differ, and that is the first finding.** The only VTOP shape that fails over by itself
 is every node a *candidate* (the Helm replicated topology), and in the build this run measured a candidate
@@ -409,10 +451,10 @@ default) and the VTOP side by its native client (`vtop-node produce` via
   Linux daemon needs them readable by the container's uid 10001), and each node mounts only `ca.pem` and its
   own two key pairs. Kafka's listeners are PLAINTEXT. Both stacks drop every capability and set
   `no-new-privileges`.
-  Same per-node limits, enforced as in phase 1. Shipped timeouts on both (profile `defaults`).
+  Same per-node limits, enforced as in phase 1. Shipped timeouts on both under profile `defaults`.
 - **Per repetition.** Fresh cluster; producer at `--rate` (default 5,000 records/s), `acks=all`; at 35 s the
-  partition leader gets `kill9_leader`, `stop_leader` (`docker stop -t 30`) or `partition_leader`
-  (`docker network disconnect`, reconnected after 30 s); 60 s more load; then the whole partition is read
+  node the cell names (table above) gets its fault (`docker kill --signal KILL`, `docker stop -t 30`, or
+  `docker network disconnect`, reconnected after 30 s); 60 s more load; then the whole partition is read
   back (Kafka: `kafka-console-consumer.sh`, compared as text; VTOP: `vtop-node verify`, byte-exact, in
   order). Leaders are observed every 100 ms ([`metadata_probe.py`](metadata_probe.py) for Kafka, the range
   lease for VTOP).

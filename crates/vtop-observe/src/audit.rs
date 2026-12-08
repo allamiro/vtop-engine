@@ -1656,7 +1656,7 @@ mod tests {
             false,
             captured.clone(),
         );
-        let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let guard = crate::test_support::set_default(tracing_subscriber::registry().with(layer));
         (captured, guard)
     }
 
@@ -1910,7 +1910,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(crate::otel::layer(&provider))
             .with(logs);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::test_support::set_default(subscriber);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let sink = AuditSink::new();

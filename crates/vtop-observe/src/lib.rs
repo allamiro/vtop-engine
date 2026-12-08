@@ -42,3 +42,35 @@ pub use server::{
     tls_from_env_or_disabled, MetricsError, MetricsSource, RegistrySource, TlsSettings, ADDR_ENV,
     CONNECTION_DEADLINE, MAX_CONNECTIONS, TLS_CERT_ENV, TLS_CLIENT_CA_ENV, TLS_KEY_ENV,
 };
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// `tracing::subscriber::set_default`, for a test that reads back what
+    /// its own subscriber received through a callsite other tests also hit
+    /// (the audit record's `emit_log` is one).
+    ///
+    /// tracing-core 0.1.36 caches each callsite's interest when the callsite
+    /// is first hit. While exactly one dispatcher is registered in the
+    /// process it asks only the default of the thread doing that first hit
+    /// (`Rebuilder::JustOne`, tokio-rs/tracing#3611, open). So a test thread
+    /// with no subscriber that reaches the audit callsite first, while this
+    /// test's scoped dispatcher is the only one registered, caches `never`
+    /// for it, and this test's event never reaches its subscriber:
+    /// `a_record_carries_the_trace_id_of_the_active_span` failed that way on
+    /// the macOS nightly with an empty log. Two dispatchers that stay
+    /// registered for the life of the process keep the registry above one,
+    /// so interest is always taken over every registered dispatcher, under
+    /// the registry's lock, this one included. They subscribe to nothing.
+    pub(crate) fn set_default<S>(subscriber: S) -> tracing::subscriber::DefaultGuard
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        static KEEP_REGISTERED: std::sync::OnceLock<[tracing::Dispatch; 2]> =
+            std::sync::OnceLock::new();
+        KEEP_REGISTERED.get_or_init(|| {
+            let spare = || tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+            [spare(), spare()]
+        });
+        tracing::subscriber::set_default(subscriber)
+    }
+}

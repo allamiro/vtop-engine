@@ -5800,9 +5800,16 @@ mod tests {
     /// Review of #626 PR 3: partitions whose leaders do not answer cost a
     /// pass at most the round's budget, however many there are, so the poll
     /// of the healthy partitions that follows is not held up behind them; and
-    /// the rotation reaches every partition, the healthy one included, in a
-    /// few rounds. Five of six queries stall for the whole timeout they are
-    /// given.
+    /// the rotation reaches every partition, the healthy one included. Five
+    /// of six queries stall for the whole timeout they are given.
+    ///
+    /// How many stalled queries fit in one round depends on how closely the
+    /// OS keeps to a 200 ms sleep: on a loaded macOS runner it overshoots by
+    /// more than the 50 ms the budget leaves, so a round asks one partition,
+    /// not two. The rotation is therefore checked round by round from the
+    /// partitions each round asked (it starts where the last stopped, skips
+    /// none, and asks at least one), not from a round count that assumes two
+    /// fit; six rounds of at least one each reach all six partitions.
     #[test]
     fn a_round_of_stalled_watermark_queries_is_bounded_and_rotates() {
         let keys: Vec<(String, i32)> = (0..6).map(|p| ("t".to_owned(), p)).collect();
@@ -5816,34 +5823,57 @@ mod tests {
                 None
             }
         };
-        let started = Instant::now();
-        let (found, next) = watermark_round(&keys, 0, budget, per_query, stalled);
-        let took = started.elapsed();
-        assert!(
-            took < Duration::from_millis(500),
-            "the round stops at its budget, not at 5 x the query timeout: {took:?}"
-        );
-        assert!(found.is_empty());
-        assert!(
-            next > 0,
-            "the next round goes on from where this one stopped"
-        );
-
-        // Rounds continue where the last stopped, so the healthy partition is
-        // asked within a few rounds, each still bounded.
-        let mut at = next;
+        let mut at = 0;
+        let mut asked_in_all: Vec<i32> = Vec::new();
         let mut healthy = None;
-        for _ in 0..4 {
+        for round in 0..keys.len() {
+            let mut asked: Vec<i32> = Vec::new();
             let started = Instant::now();
-            let (found, next) = watermark_round(&keys, at, budget, per_query, stalled);
-            assert!(started.elapsed() < Duration::from_millis(500));
+            let (found, next) = watermark_round(
+                &keys,
+                at,
+                budget,
+                per_query,
+                |key: &(String, i32), timeout: Duration| {
+                    asked.push(key.1);
+                    stalled(key, timeout)
+                },
+            );
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_millis(500),
+                "round {round} stops at its budget, not at 5 x the query timeout: {took:?}"
+            );
+            assert!(!asked.is_empty(), "round {round} asked no partition");
+            let in_turn: Vec<i32> = (0..asked.len())
+                .map(|i| ((at + i) % keys.len()) as i32)
+                .collect();
+            assert_eq!(
+                asked, in_turn,
+                "round {round} starts at partition {at}, where the last one stopped, and skips none"
+            );
+            assert_eq!(
+                next,
+                (at + asked.len()) % keys.len(),
+                "round {round} asked {asked:?}: the next round starts after the last one asked"
+            );
+            asked_in_all.extend(&asked);
             at = next;
-            if let Some(answer) = found.into_iter().find(|(k, _)| k.1 == 5) {
+            if let Some(answer) = found.iter().find(|(k, _)| k.1 == 5) {
                 healthy = Some(answer.1);
                 break;
             }
+            assert!(found.is_empty(), "only partition 5 answers: {found:?}");
         }
-        assert_eq!(healthy, Some(7), "every partition is asked in turn");
+        assert_eq!(
+            healthy,
+            Some(7),
+            "every partition is asked in turn; asked {asked_in_all:?} over six rounds"
+        );
+        assert!(
+            (0..6).all(|p| asked_in_all.contains(&p)),
+            "every partition was asked before the healthy one answered: {asked_in_all:?}"
+        );
     }
 
     #[test]
