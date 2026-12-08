@@ -104,18 +104,29 @@ to rotate it, move to [`manifest.mac`](#manifestmac), listing it there with
 
 | Key | Default | Meaning |
 |---|---|---|
-| `write_version` | `"0.3"` | The manifest version new batches get: `"0.3"` or `"0.4"`, quoted. Anything else, an unquoted number included, fails config load. `"0.4"` adds `verification_plan` (the configured verification method and `require_strong`) and is hashed over the stored document. |
-| `mac` | - | The manifest MAC keyring: several keys by id, one signing. Needs `write_version: "0.4"`. See [`manifest.mac`](#manifestmac). |
+| `write_version` | `"0.4"` (`"0.3"` before v0.12.0) | The manifest version new batches get: `"0.4"` or `"0.3"`, quoted. Anything else, an unquoted number included, fails config load. `"0.4"` adds `verification_plan` (the configured verification method and `require_strong`) and is hashed over the stored document. `"0.3"` is deprecated since v0.12.0: accepted through 1.x, with a warning at every start and from `vtopctl validate`, and removed no earlier than 2.0. |
+| `mac` | - | The manifest MAC keyring: several keys by id, one signing. Requires an effective `write_version` of `"0.4"`; leaving the key out gives the default, `"0.4"`. See [`manifest.mac`](#manifestmac). |
 | `verification_receipts` | `false` | Write a verification receipt, `<batch_id>.receipt.json`, beside each manifest once its batch is verified: the verification class and the method the store ran, signed like a 0.4 manifest. Never part of the commit. Works with either manifest version. See [Verification receipts](../operate/verification-receipts.md). |
 
-Set `"0.4"` only once every engine, `vtopctl scrub` and auditor that reads the
-archive runs v0.8.0 or later: v0.7.0 and earlier report `0.4` manifests as
-tampered, and recovery on such an engine replays their batches. An engine
-before this release ignores the section and keeps writing `0.3`, and so does
-a misspelled key inside it, so check the startup line or
-`validate --print-effective`. Setting `"0.3"` again goes back; `0.4`
-manifests already written stay readable. See the protocol draft,
-[§11.2](../VTOP_PROTOCOL_DRAFT.md#112-field-reference).
+Which readers read a `0.4` manifest: v0.8.0 and every later release
+(`vtopctl verify-manifest`, `vtopctl scrub` and an engine's recovery). v0.7.0
+and earlier report `0.4` manifests as tampered, and recovery on such an
+engine replays their batches (duplicates, not loss). From v0.12.0 the engine
+writes `0.4` unless `write_version` is set, so **an archive that a v0.7.0 or
+earlier engine, scrub or auditor still reads needs `write_version: "0.3"`
+in the config before the engine is upgraded to v0.12.0**, and the reader
+upgraded before the key is removed. The key is accepted by v0.10.0 and later,
+and ignored by earlier engines (which write `0.3` or older anyway), so it can
+be set ahead of the upgrade on a mixed fleet.
+
+While the default applies, the engine says at startup, as a warning, that it
+writes `0.4` and how to keep `0.3`; setting `"0.4"` explicitly acknowledges
+it and makes that line informational. A misspelled key inside the section is
+ignored, so check the startup line or `validate --print-effective`. Setting
+`"0.3"` goes back to the old writer at the next start; `0.4` manifests
+already written stay readable. See the protocol draft,
+[§11.2](../VTOP_PROTOCOL_DRAFT.md#112-field-reference), and the
+[compatibility policy](../reference/compatibility.md#reader-first).
 
 `verification_receipts: true` adds one small object per batch beside its
 manifest. A consumer that lists the archive's prefix sees them, which is why
@@ -155,9 +166,10 @@ manifest:
 Rules checked when the config loads, each refused with a message naming the
 key:
 
-- `write_version` must be `"0.4"`: a key id can only be recorded in a version
-  0.4 manifest, because a 0.3 reader drops fields it does not know and would
-  report the manifest as tampered.
+- `write_version` must be `"0.4"` (the default; set to `"0.3"` it is
+  refused): a key id can only be recorded in a version 0.4 manifest, because
+  a 0.3 reader drops fields it does not know and would report the manifest as
+  tampered.
 - `manifest.mac` and `manifest_mac_key_env` cannot both be set.
 - Ids are well formed and unique, `active` names a key, at most one key is
   `legacy`, and each key sets exactly one of `env` and `file`.

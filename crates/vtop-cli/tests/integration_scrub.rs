@@ -22,7 +22,7 @@ use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
 use vtop_core::config::{StreamsConfig, VtopConfig};
 use vtop_core::errors::VtopError;
-use vtop_core::manifest::VtopManifest;
+use vtop_core::manifest::{ManifestWriteVersion, VtopManifest};
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::SourceType;
 use vtop_state::BatchRecord;
@@ -61,12 +61,26 @@ fn config(dir: &Path, inputs: &[PathBuf], backend: &str) -> VtopConfig {
 }
 
 async fn archive_with(n: usize, mac_env: Option<&str>) -> Archive {
+    archive_at(n, mac_env, ManifestWriteVersion::default()).await
+}
+
+/// [`archive_with`] at manifest version 0.3. The tests that forge a manifest
+/// edit its decoded fields, recompute the self-hash and re-encode it, which
+/// only the 0.1 to 0.3 scheme allows: a 0.4 manifest is hashed over its
+/// stored bytes (`VtopManifest::self_hash` refuses it). 0.4 forgeries are in
+/// the mixed-archive test below.
+async fn legacy_archive_with(n: usize, mac_env: Option<&str>) -> Archive {
+    archive_at(n, mac_env, ManifestWriteVersion::V0_3).await
+}
+
+async fn archive_at(n: usize, mac_env: Option<&str>, version: ManifestWriteVersion) -> Archive {
     let dir = tempfile::tempdir().unwrap();
     let inputs: Vec<PathBuf> = (0..n)
         .map(|i| write_input(dir.path(), &format!("app-{i}.log"), 3 + i))
         .collect();
     let mut cfg = config(dir.path(), &inputs, "mock");
     cfg.manifest_mac_key_env = mac_env.map(str::to_owned);
+    cfg.manifest.write_version = version;
     let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
         .await
         .unwrap();
@@ -277,7 +291,7 @@ async fn a_deleted_pinned_manifest_version_is_reported_as_missing() {
 /// scrub reports it even though the version the ledger pinned is intact.
 #[tokio::test]
 async fn a_manifest_overwritten_at_its_current_key_is_reported() {
-    let a = archive(2).await;
+    let a = legacy_archive_with(2, None).await;
     let ledger = a.ledger().await;
     let victim = &ledger[1];
     let mut forged = a.stored_manifest(victim).await;
@@ -306,7 +320,7 @@ async fn a_manifest_overwritten_at_its_current_key_is_reported() {
 /// a recomputed self-hash still fails the ledger's binding.
 #[tokio::test]
 async fn a_tampered_manifest_on_an_unpinned_row_is_reported_as_unauthenticated() {
-    let a = archive(3).await;
+    let a = legacy_archive_with(3, None).await;
     let ledger = a.ledger().await;
 
     // Edited in place: the embedded self-hash no longer matches.
@@ -360,7 +374,7 @@ async fn a_tampered_manifest_on_an_unpinned_row_is_reported_as_unauthenticated()
 async fn a_manifest_with_a_bad_mac_is_reported_as_unauthenticated() {
     let env = format!("VTOP_TEST_SCRUB_MAC_{}", std::process::id());
     std::env::set_var(&env, "5a".repeat(32));
-    let a = archive_with(2, Some(&env)).await;
+    let a = legacy_archive_with(2, Some(&env)).await;
     std::env::remove_var(&env);
     assert!(a.scrub(&opts()).await.passed, "signed archive scrubs clean");
 
@@ -1326,7 +1340,7 @@ async fn a_pinned_newer_manifest_not_bound_to_the_ledger_is_unauthenticated() {
 /// A tampered 0.4 manifest is reported like a tampered 0.3 one, and only it.
 #[tokio::test]
 async fn a_mixed_03_and_04_archive_scrubs_clean_and_a_tampered_04_manifest_is_reported() {
-    use vtop_core::manifest::{ManifestWriteVersion, ParsedManifest};
+    use vtop_core::manifest::ParsedManifest;
     for signed in [false, true] {
         let env = format!("VTOP_TEST_SCRUB_MIXED_MAC_{}", std::process::id());
         let dir = tempfile::tempdir().unwrap();
@@ -1334,6 +1348,8 @@ async fn a_mixed_03_and_04_archive_scrubs_clean_and_a_tampered_04_manifest_is_re
             .map(|i| write_input(dir.path(), &format!("mixed-{i}.log"), 3))
             .collect();
         let mut cfg = config(dir.path(), &inputs, "mock");
+        // Deprecated since the default became 0.4 (#743), still accepted.
+        cfg.manifest.write_version = ManifestWriteVersion::V0_3;
         if signed {
             std::env::set_var(&env, "7c".repeat(32));
             cfg.manifest_mac_key_env = Some(env.clone());
@@ -1530,7 +1546,7 @@ async fn key_ids(engine: &Engine, mock: &MockBackend) -> Vec<Option<String>> {
 /// that retired `q3` says "retired".
 #[tokio::test]
 async fn a_key_rotation_verify_only_then_switch_then_scrub_keeps_every_manifest_verified() {
-    use vtop_core::manifest::{KeyResult, ManifestWriteVersion};
+    use vtop_core::manifest::KeyResult;
     let dir = tempfile::tempdir().unwrap();
     let inputs: Vec<PathBuf> = (0..2)
         .map(|i| write_input(dir.path(), &format!("rotate-{i}.log"), 2))
@@ -1540,8 +1556,11 @@ async fn a_key_rotation_verify_only_then_switch_then_scrub_keeps_every_manifest_
     // Phase 0: before key ids. One key, from manifest_mac_key_env.
     let env = format!("VTOP_TEST_ROTATION_MAC_{}", std::process::id());
     std::env::set_var(&env, Q3_HEX);
+    // Written as 0.3, as a fleet before key ids did: the keyring below must
+    // read what the legacy writer wrote, not only the 0.4 default (#743).
     let mut cfg = config(dir.path(), &inputs, "mock");
     cfg.manifest_mac_key_env = Some(env.clone());
+    cfg.manifest.write_version = ManifestWriteVersion::V0_3;
     let mut engine = engine_over(&mock, cfg).await;
     std::env::remove_var(&env);
     let out = engine.process_once(SourceType::File).await.unwrap();
@@ -1719,7 +1738,6 @@ async fn a_key_rotation_verify_only_then_switch_then_scrub_keeps_every_manifest_
 /// keeps its single-key wording.
 #[tokio::test]
 async fn the_single_key_setting_verifies_a_keyring_manifest_signed_with_its_key() {
-    use vtop_core::manifest::ManifestWriteVersion;
     let dir = tempfile::tempdir().unwrap();
     let inputs = vec![write_input(dir.path(), "shorthand.log", 2)];
     let mock = Arc::new(MockBackend::new());
