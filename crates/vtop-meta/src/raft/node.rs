@@ -95,8 +95,9 @@ pub async fn start_meta_node(
         }
     });
     // A peer that could not be reached is tried again a heartbeat later, not
-    // after openraft's 500 ms default, which is longer than a follower's
-    // whole election timeout (see `DEFAULT_UNREACHABLE_BACKOFF`).
+    // after openraft's 500 ms default, which with the failed exchange and the
+    // next tick silenced a follower past its election timeout (see
+    // `DEFAULT_UNREACHABLE_BACKOFF`).
     let network = TlsRaftNetworkFactory::new(node_id, directory, material)
         .with_unreachable_backoff(std::time::Duration::from_millis(
             timers.heartbeat_interval_ms,

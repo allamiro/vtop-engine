@@ -71,11 +71,13 @@ const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50
 /// (refused, reset, a failed handshake), when the node does not set it.
 ///
 /// openraft's own default is 500 ms, and nothing is sent to the peer during
-/// it. With the default timers that is longer than the follower's whole
-/// election timeout (300 to 600 ms), so a single transient failure on one
-/// heartbeat made the follower campaign and, with no pre-vote in openraft
-/// 0.9, depose a healthy leader: the "knows of no leader" and "0 simultaneous
-/// leaders" failures of the chaos campaign (run 48055993244, scenario 07).
+/// it. Add the failed exchange's 60 ms deadline and up to one 90 ms tick
+/// before the next heartbeat leaves, and the follower hears nothing for up to
+/// 650 ms, past the longest election timeout it can have drawn (300 to
+/// 600 ms), so a single transient failure on one heartbeat made the follower
+/// campaign and, with no pre-vote in openraft 0.9, depose a healthy leader:
+/// the "knows of no leader" and "0 simultaneous leaders" failures of the
+/// chaos campaign (run 48055993244, scenario 07).
 /// A node sets this to its heartbeat interval (see `start_meta_node`); this
 /// default is the default heartbeat interval.
 pub const DEFAULT_UNREACHABLE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(60);
@@ -585,7 +587,7 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
         let response =
             match with_rpc_deadline(option.hard_ttl(), client.install(addr, &request)).await {
                 Ok(response) => response,
-                Err(error) => {
+                Err(failure) => {
                     // Detached for the same reason as append and vote: this
                     // exchange has a hard deadline and a stalled resolver must
                     // not extend it, postponing the snapshot retry that is how
@@ -593,7 +595,18 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
                     let directory = self.directory.clone();
                     let target = self.target;
                     tokio::spawn(async move { directory.re_resolve(target).await });
-                    return Err(install_unreachable(error));
+                    // A chunk that ran out its deadline is a timeout here too,
+                    // retried on openraft's chunk schedule rather than after
+                    // the unreachable backoff (review of #991).
+                    return Err(match failure {
+                        RpcFailure::Deadline(timeout) => RPCError::Timeout(Timeout {
+                            action: RPCTypes::InstallSnapshot,
+                            id: self.source,
+                            target: self.target,
+                            timeout,
+                        }),
+                        RpcFailure::Transport(error) => install_unreachable(error),
+                    });
                 }
             };
         install_from_wire(response).map_err(install_unreachable)
@@ -1177,6 +1190,28 @@ mod tests {
             ),
         }
 
+        let snapshot_chunk: InstallSnapshotRequest<MetaRaftTypeConfig> = InstallSnapshotRequest {
+            vote: Vote::new_committed(1, 1),
+            meta: SnapshotMeta::default(),
+            offset: 0,
+            data: Vec::new(),
+            done: true,
+        };
+        let snapshot_outcome = slow
+            .install_snapshot(snapshot_chunk, RPCOption::new(deadline))
+            .await;
+        match snapshot_outcome {
+            Err(RPCError::Timeout(timeout)) => assert_eq!(
+                (timeout.action, timeout.target),
+                (RPCTypes::InstallSnapshot, 2),
+                "the timeout must name the snapshot exchange and its target"
+            ),
+            other => panic!(
+                "a snapshot chunk with no answer inside its {deadline:?} deadline must be a \
+                 Timeout too (review of #991); got {other:?}"
+            ),
+        }
+
         let mut refused = factory.new_client(3, &EmptyNode {}).await;
         let outcome = refused
             .append_entries(empty_append(), RPCOption::new(deadline))
@@ -1195,27 +1230,45 @@ mod tests {
     /// heartbeat interval), then the backoff, then up to one openraft tick
     /// (one and a half heartbeat intervals) before the next heartbeat leaves.
     /// openraft's default backoff is 500 ms, so with the default timers that
-    /// silence was 650 ms against an election timeout of 300 to 600 ms: one
-    /// failed heartbeat was enough for the follower to campaign. Before the
-    /// fix this failed on that sum.
+    /// silence was up to 650 ms, past even the longest election timeout a
+    /// follower can draw (600 ms): one failed heartbeat was enough for it to
+    /// campaign. Before the fix the pause was that 500 ms and failed the sum
+    /// below.
     #[tokio::test]
     async fn an_unreachable_peer_is_retried_inside_one_election_timeout() {
         let timers = crate::raft::node::MetaNodeTimers::default();
         let heartbeat = std::time::Duration::from_millis(timers.heartbeat_interval_ms);
         let election_min = std::time::Duration::from_millis(timers.election_timeout_min_ms);
 
-        let mut default_factory = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None);
-        let mut node_factory = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None)
-            .with_unreachable_backoff(heartbeat);
-        for (which, factory) in [
-            ("the default", &mut default_factory),
-            ("a node's", &mut node_factory),
-        ] {
-            let network = factory.new_client(2, &EmptyNode {}).await;
-            let pause = network
-                .backoff()
-                .next()
-                .expect("the backoff never runs out");
+        let default_pause = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None)
+            .new_client(2, &EmptyNode {})
+            .await
+            .backoff()
+            .next()
+            .expect("the backoff never runs out");
+        assert_eq!(
+            default_pause, DEFAULT_UNREACHABLE_BACKOFF,
+            "a factory nobody configured must use the documented default"
+        );
+        // A value distinct from the default, so this proves the setting is
+        // what the network hands openraft (review of #991).
+        let chosen = std::time::Duration::from_millis(25);
+        let chosen_pause = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None)
+            .with_unreachable_backoff(chosen)
+            .new_client(2, &EmptyNode {})
+            .await
+            .backoff()
+            .next()
+            .expect("the backoff never runs out");
+        assert_eq!(
+            chosen_pause, chosen,
+            "the backoff a node sets must be the one openraft is given"
+        );
+
+        // The default, and what `start_meta_node` sets (the heartbeat
+        // interval), both leave a follower less than one election timeout
+        // without a heartbeat.
+        for (which, pause) in [("the default", default_pause), ("a node's", heartbeat)] {
             let silence = heartbeat + pause + heartbeat * 3 / 2;
             assert!(
                 silence < election_min,
