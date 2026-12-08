@@ -65,9 +65,10 @@ store, with a SQLite or PostgreSQL ledger. The native cluster plane
 - [ ] Strong verification is on: `upload.require_strong_verification` is not
       `false`. Once running, `vtop_verification_mode{mode="size_only"}` reads
       `0`.
-- [ ] A manifest MAC key is configured (`manifest.mac`, or
-      `manifest_mac_key_env`), so the scrub can tell an unauthenticated
-      manifest from a good one and the audit chain is keyed
+- [ ] A manifest MAC key is configured (`manifest.mac`, which needs
+      `manifest.write_version: "0.4"`, or `manifest_mac_key_env`), so the
+      scrub can tell an unauthenticated manifest from a good one and the
+      audit chain is keyed
       ([Rotate the manifest MAC key](manifest-key-rotation.md)). The key is
       stored outside the engine's host as well.
 - [ ] Bucket versioning is on and `upload.require_object_versioning: true`,
@@ -91,7 +92,12 @@ store, with a SQLite or PostgreSQL ledger. The native cluster plane
       `--digest-dir`. Without the digests they see only the rows still in
       the ledger.
 - [ ] `VTOP_AUDIT_LOG` names a file on durable storage, so the commands
-      operators run are recorded ([Auditing](auditing.md)).
+      that change state (`prune-ledger`, `replay`, `migrate`,
+      `scrub --cursor-file`, and the audited `meta`, `node` and `tier`
+      commands) leave a record there as well as in the log stream
+      ([Auditing](auditing.md#what-is-recorded)). Other commands, `run`
+      and `process-once` among them, are not audit records: they are in
+      the logs and the ledger.
 
 ## Monitoring
 
@@ -101,13 +107,15 @@ store, with a SQLite or PostgreSQL ledger. The native cluster plane
 - [ ] Prometheus keeps the engine's series for the whole pilot plus a
       margin, 45 days or more. Prometheus's own default retention is 15
       days, which is too short for the report's 30-day queries. If that
-      cannot be changed, export the report's queries weekly.
+      cannot be changed, export each week's own increase, as the
+      [report template](pilot-report-template.md#how-to-use-it) describes.
 - [ ] Kafka sources: kafka-exporter runs, so `kafka_consumergroup_lag` exists
       for `VtopSourceLagGrowing`; the engine exports no lag of its own
       ([Service level objectives](slos.md)).
 - [ ] The scrub and the coverage audit write `--metrics-file` into a
-      directory a node exporter's textfile collector reads (or a
-      Pushgateway), so `vtop_scrub_*` and `vtop_coverage_audit_*` reach
+      directory a node exporter's textfile collector reads (or a step after
+      each run pushes the file to a Pushgateway; the commands do not push),
+      so `vtop_scrub_*` and `vtop_coverage_audit_*` reach
       Prometheus ([Scrub and coverage audit](scrub-and-audit.md#alert-on-the-results)).
 - [ ] Logs are kept for the whole pilot, as JSON (`VTOP_LOG_FORMAT=json`),
       so an incident can be traced by its `batch_id`

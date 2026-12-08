@@ -11,8 +11,10 @@ need be; and every high and critical finding is fixed or accepted in writing.
 Everything here is drawn from the public repository: the
 [security model](../SECURITY_MODEL.md), the
 [security policy](../security-policy.md), the deployment pages and the code.
-A reviewer needs nothing else to start, and should treat any claim on this
-page as something to test, not as a finding already made.
+No private design material is needed: with the pinned release and a test
+environment (see [what the maintainer must provide](#what-the-maintainer-must-provide)),
+a reviewer can start from these. Treat any claim on this page as something
+to test, not as a finding already made.
 
 ## The system in one paragraph
 
@@ -50,9 +52,14 @@ names; priority 2 is in scope as time allows.
 | Engine and node to an OTLP collector (client) | - | Off until configured | rustls; headers from `OTEL_EXPORTER_OTLP_HEADERS` | [§2 OpenTelemetry export](../SECURITY_MODEL.md#opentelemetry-export-683) | 2 |
 
 The ports are the Helm chart's defaults; a hand-written node config sets its
-own. Each listener's transport is a node config knob that defaults to TLS;
-plaintext binds only to loopback unless it is spelled
-`plaintext-on-any-interface`.
+own. The transports differ by listener:
+
+- the four cluster planes (peer, admin, replica, native) each have a node
+  config knob that defaults to `tls`; `plaintext` binds only to loopback,
+  and `plaintext-on-any-interface` must be spelled out;
+- the Kafka gateway has no TLS and no SASL at all;
+- the node's observability endpoint is plaintext unless `observability.tls`
+  is set, and the engine's unless `VTOP_METRICS_TLS_CERT` and `_KEY` are.
 
 ### Topics
 
@@ -60,8 +67,9 @@ plaintext binds only to loopback unless it is spelled
    `/metrics`, the OTLP client) names rustls's aws-lc-rs provider where it
    is built, and the AWS SDK's S3 client uses the same provider (#975;
    [§16.2](../SECURITY_MODEL.md#162-delegated-primitives-an-external-library-chooses-and-implements)).
-   The cluster planes are TLS 1.3 only and mutual, and offer
-   X25519MLKEM768 first. The PostgreSQL client is the exception: it uses
+   A cluster plane left at `tls` is TLS 1.3 only and mutual, and offers
+   X25519MLKEM768 first; a plane set to `plaintext` has neither, and the
+   rules for choosing it are in scope. The PostgreSQL client is the exception: it uses
    rustls with ring. Check certificate and hostname validation on every client and server,
    the refusal of the other transport on each plane (no downgrade), the
    loopback rule for plaintext, and the private-key permission checks. No
@@ -103,8 +111,7 @@ plaintext binds only to loopback unless it is spelled
 9. **Decoders.** Everything that parses bytes an adversary can reach: wire
    frames, Kafka requests and record batches, manifests, receipts, segments,
    ledger rows and audit records. The fuzz targets under
-   [`fuzz/fuzz_targets/`](https://github.com/allamiro/vtop-engine/tree/main/fuzz/fuzz_targets)
-   run nightly; a target the reviewer adds is welcome.
+   `fuzz/fuzz_targets/` at the pinned commit run nightly; a target the reviewer adds is welcome.
 10. **Supply chain and release signing**
     ([§13](../SECURITY_MODEL.md#13-supply-chain-security),
     [Verify a release](../RELEASE_VERIFICATION.md)). The release workflow
@@ -162,7 +169,8 @@ adversaries:
 | Writer with database access but without the MAC key | Edit ledger and audit rows | Edit the audit chain without `vtopctl audit verify` failing (removal from the end is a documented limit) |
 | Other local user on the engine or node host | Read files that are readable to them | Read or change keys, the ledger, the state-store secret or the audit file |
 | Hostile source content | Send arbitrary bytes through Kafka, files or spools | Exhaust the engine's memory or escape the object tree |
-| Compromised dependency or release path | Change what is built or published | Ship an artifact that passes the documented verification |
+| Someone outside the release workflow (a mirror, a registry, a swapped download) | Replace or alter an archive or image after it is built | Make it pass the documented verification (cosign, attestation, `SHA256SUMS`) |
+| Compromised or vulnerable dependency | Run code inside the build and the engine | Go unnoticed by the dependency checks (`cargo audit`, `cargo deny`); the signatures do not help here, since the trusted workflow signs what it built |
 
 The project rule from the [security policy](../security-policy.md) applies to
 the result: anything that lets an attacker cause one of the outcomes VTOP
@@ -225,8 +233,7 @@ the reviewer's own machines.
    [`scripts/k8s-smoke.sh`](../../scripts/k8s-smoke.sh) installs it in three
    shapes against a cluster the reviewer provides, from an image built with
    `docker build -f docker/Dockerfile`. The values files under
-   [`helm/vtop/ci/`](https://github.com/allamiro/vtop-engine/tree/main/helm/vtop/ci)
-   include a replicated range and the Kafka gateway.
+   `helm/vtop/ci/` at the pinned commit include a replicated range and the Kafka gateway.
 
 5. **The repository's own checks**, for orientation:
    `python3 scripts/check-threat-map.py --lines` prints the current

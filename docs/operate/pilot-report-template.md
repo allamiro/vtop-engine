@@ -21,7 +21,12 @@ comes from, so a reader can check it.
 - **PromQL.** `<D>` is the pilot's length in whole days and every query is
   evaluated at the pilot's end time, `T_end`. `increase()` copes with the
   counter resets a restart causes. Prometheus must have kept the series for
-  the whole pilot; if it did not, add up the weekly exports and say so.
+  the whole pilot. If it did not, export the counters week by week
+  without overlap: evaluate each query with a `[7d]` range at `T_start`
+  plus 7 days, plus 14 days and so on, and the last one with the remaining
+  days as its range at `T_end`; add those results up and say so. Never add
+  up results of the `[<D>d]` queries taken on different days: their windows
+  overlap and count the same bytes twice.
   Engine counters are per process: sum over every engine of the pilot.
 - **Final runs.** The final scrub and audit write their `--metrics-file` to a
   **new** file. The scrub carries its totals forward from the file it
@@ -108,7 +113,7 @@ them and which links use TLS.
 | Source bytes committed | | `sum(increase(vtop_bytes_in_total[<D>d]))`. Counted when the running engine commits a batch, before compression. A batch that recovery commits at startup counts in `vtop_commits_total` but not here, so this is a lower bound. |
 | Bytes written to the store | | `sum(increase(vtop_bytes_out_total[<D>d]))`, after compression. An object a replay reused is not counted again. |
 | Stored size reported by the store | | The store's own console, inventory or metrics (name which). Not a VTOP number; it includes manifests, receipts and objects no committed row names. |
-| Records committed | | `sum(increase(vtop_records_total[<D>d]))`. |
+| Records committed | | `sum(increase(vtop_records_total[<D>d]))`. Counted where `vtop_bytes_in_total` is, so a lower bound for the same reason. |
 | Batches committed | | `sum(increase(vtop_commits_total[<D>d]))`. |
 | Busiest day, source bytes | | `max_over_time(sum(increase(vtop_bytes_in_total[1d]))[<D>d:1d])`. |
 | Median compression ratio | | `histogram_quantile(0.5, sum by (le) (increase(vtop_compression_ratio_bucket[<D>d])))`. |
@@ -146,7 +151,7 @@ for the whole pilot. What each result means is on
 | Retention results | | `vtop_scrub_retention_total{result}`, with `--check-retention`. |
 | Receipt results | | `vtop_scrub_receipts_total{result}`, and `vtop_scrub_receipt_retention_total{result}` with `--check-retention`. |
 | Full passes completed during the pilot | | `changes(vtop_scrub_last_pass_complete_timestamp_seconds[<D>d])` on the scheduled scrub's metrics. |
-| Last finding of any scrub during the pilot | | `vtop_scrub_last_finding_timestamp_seconds` on the scheduled scrub's metrics (`0`: none ever). Each finding is an incident in section 6. |
+| Last finding of any scrub during the pilot | | `vtop_scrub_last_finding_timestamp_seconds` on the scheduled scrub's metrics. It is carried forward, so it is a finding of the pilot only when it lies between `T_start` and `T_end`; `0`, or a time before `T_start`, means none during the pilot. Each finding is an incident in section 6. |
 
 ### 5. Final coverage audit
 
@@ -164,7 +169,7 @@ What it judges, and what it cannot, is on
 |---|---|---|
 | Command, as run | | The command line. |
 | Exit status | | The shell (`0`: no lost data found). |
-| Audit passed | | `vtop_coverage_audit_passed`. Zero holes means `1`. |
+| Audit passed | | `vtop_coverage_audit_passed`. `1` means no hole or gap and, with `--check-storage`, no storage finding either. |
 | Ranges that failed and nothing later covers, by `source_type` | | `vtop_coverage_audit_failed_holes{source_type}`. Zero holes means `0` for every `source_type`. |
 | Stretches nothing archived, by `source_type` | | `vtop_coverage_audit_unexplained_gaps{source_type}`. Zero holes means `0` for every `source_type`. |
 | Committed objects or manifests missing or of the wrong size | | `vtop_coverage_audit_storage_findings` (`-1`: not checked; run with `--check-storage`). |
@@ -202,8 +207,8 @@ person to keep archiving.
 | Hours on incidents | | The time log, per incident ID of section 6. |
 | Hours on upgrades and changes | | The time log, per change of section 9. |
 | Pages outside working hours | | Alertmanager's notification log. |
-| Ledger commands run by hand, by action | | `vtopctl audit list --config <config>` with `--action ledger.replay`, `ledger.prune` or `ledger.migrate`, over `--since T_start --until T_end`. |
-| Other audited commands, by action | | `vtopctl audit list --file <VTOP_AUDIT_LOG file> --since T_start --until T_end`. |
+| Ledger commands run by hand, by action | | `vtopctl audit list --config <config>` with `--action ledger.replay`, `ledger.prune` or `ledger.migrate`, over `--since T_start --until T_end`, and a `--limit` above the number of records (the default prints the newest 100). |
+| Other audited commands, by action | | `vtopctl audit list --file <VTOP_AUDIT_LOG file> --since T_start --until T_end --limit <N>`, with `<N>` above the number of records. |
 | What took longest, and why | | The operators, in their own words. |
 | Documentation that was missing or wrong | | The operators: page and what it lacked. |
 
