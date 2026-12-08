@@ -10,6 +10,12 @@
 //! overlap. A `copytruncate` twin pins the limit: the copies have new
 //! inodes, nothing proves them, and they are archived again from byte 0 -
 //! a duplicate, never a loss.
+//!
+//! The same two rotations while ONE engine runs, archived to quiescence
+//! between them, are held to the same tiling: a renamed file resumes under
+//! its new name at the end of what its old path archived
+//! (`FileSource::adopt_renamed`), and the copies of a `copytruncate` are
+//! archived again from byte 0.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -222,6 +228,146 @@ async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_archived_aga
     let ranges = committed_ranges(&engine).await;
     // The copies: nothing proves them, so each is archived from byte 0 to
     // its end - its first 50 lines (app.log.1) a second time.
+    for copy in [&log1, &log2] {
+        let ino = inode(copy);
+        let of_copy: Vec<(u64, u64)> = ranges
+            .get(&name(copy))
+            .into_iter()
+            .flatten()
+            .filter(|&&(inode, _, _)| inode == Some(ino))
+            .map(|&(_, start, end)| (start, end))
+            .collect();
+        if let Err(why) = covers(&of_copy, std::fs::metadata(copy).unwrap().len(), false) {
+            panic!("{}: {why}; ledger: {ranges:?}", copy.display());
+        }
+        assert_eq!(of_copy.first().map(|&(start, _)| start), Some(0));
+    }
+    // The file at the path holds its third content, read from byte 0.
+    let len = std::fs::metadata(&log).unwrap().len();
+    assert!(
+        ranges[&name(&log)]
+            .iter()
+            .any(|&(_, start, end)| start == 0 && end == len),
+        "app.log's new content [0, {len}) is archived: {ranges:?}"
+    );
+}
+
+/// Every file's committed ranges, matched by inode across every path it was
+/// archived under, tile it from byte 0 to its end, with no overlap when
+/// `exact`.
+fn assert_tiled(files: &[&PathBuf], ranges: &BTreeMap<String, Vec<(Option<u64>, u64, u64)>>) {
+    for file in files {
+        let ino = inode(file);
+        let mut of_file: Vec<(u64, u64)> = ranges
+            .values()
+            .flatten()
+            .filter(|&&(inode, _, _)| inode == Some(ino))
+            .map(|&(_, start, end)| (start, end))
+            .collect();
+        of_file.sort();
+        let len = std::fs::metadata(file).unwrap().len();
+        if let Err(why) = covers(&of_file, len, true) {
+            panic!("{}: {why}; ledger: {ranges:?}", file.display());
+        }
+    }
+}
+
+/// The first committed range of the file `of` under `path`.
+fn first_start(
+    ranges: &BTreeMap<String, Vec<(Option<u64>, u64, u64)>>,
+    path: &Path,
+    of: u64,
+) -> Option<u64> {
+    ranges
+        .get(&name(path))
+        .into_iter()
+        .flatten()
+        .filter(|&&(inode, _, _)| inode == Some(of))
+        .map(|&(_, start, _)| start)
+        .min()
+}
+
+#[tokio::test]
+async fn a_file_rotated_by_rename_while_the_engine_runs_is_not_archived_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let log: PathBuf = spool.join("app.log");
+    let (log1, log2) = (spool.join("app.log.1"), spool.join("app.log.2"));
+    let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
+        .await
+        .unwrap();
+    write_lines(&log, 0, 50);
+    archive_all(&mut engine).await;
+    let first = inode(&log);
+    let archived_first = std::fs::metadata(&log).unwrap().len();
+
+    // While the engine runs: lines after the last commit, a rename with
+    // lines written after it, archived; then the same again as a
+    // logrotate shift, where `app.log.1` already has a cursor.
+    write_lines(&log, 50, 10);
+    std::fs::rename(&log, &log1).unwrap();
+    write_lines(&log, 60, 20);
+    archive_all(&mut engine).await;
+    let second = inode(&log);
+    let archived_second = std::fs::metadata(&log).unwrap().len();
+    write_lines(&log, 80, 7);
+    std::fs::rename(&log1, &log2).unwrap();
+    std::fs::rename(&log, &log1).unwrap();
+    write_lines(&log, 87, 5);
+    archive_all(&mut engine).await;
+
+    let ranges = committed_ranges(&engine).await;
+    assert_tiled(&[&log, &log1, &log2], &ranges);
+    assert_eq!(
+        first_start(&ranges, &log1, first),
+        Some(archived_first),
+        "the first file resumed as app.log.1 where app.log's archive of it ended \
+         ({archived_first}), not at byte 0: {ranges:?}"
+    );
+    assert_eq!(
+        first_start(&ranges, &log1, second),
+        Some(archived_second),
+        "the second file resumed as app.log.1 where app.log's archive of it ended \
+         ({archived_second}), not at byte 0: {ranges:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_copied_and_truncated_while_the_engine_runs_is_archived_again_never_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let log: PathBuf = spool.join("app.log");
+    let (log1, log2) = (spool.join("app.log.1"), spool.join("app.log.2"));
+    let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
+        .await
+        .unwrap();
+    write_lines(&log, 0, 50);
+    archive_all(&mut engine).await;
+
+    let truncate = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    };
+    write_lines(&log, 50, 10);
+    std::fs::copy(&log, &log1).unwrap();
+    truncate(&log);
+    write_lines(&log, 60, 20);
+    archive_all(&mut engine).await;
+    write_lines(&log, 80, 7);
+    std::fs::copy(&log, &log2).unwrap();
+    truncate(&log);
+    write_lines(&log, 87, 5);
+    archive_all(&mut engine).await;
+
+    let ranges = committed_ranges(&engine).await;
+    // The copies: nothing proves them, so each is archived from byte 0 to
+    // its end - what app.log had archived of it, a second time.
     for copy in [&log1, &log2] {
         let ino = inode(copy);
         let of_copy: Vec<(u64, u64)> = ranges
