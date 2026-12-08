@@ -10227,8 +10227,9 @@ mod tests {
     /// and its rebuild may both commit, naming one object between them), so
     /// no record of the range is committed twice.
     async fn assert_one_object_per_range(case: &str, engine: &Engine) {
-        let mut by_range: HashMap<(String, i128, i128), Vec<(String, Option<String>)>> =
-            HashMap::new();
+        // Per (unit, start, end): each committed row's batch id and object.
+        type Committed = Vec<(String, Option<String>)>;
+        let mut by_range: HashMap<(String, i128, i128), Committed> = HashMap::new();
         for row in engine.store.list_batches().await.unwrap() {
             if row.state != BatchState::SourceCommitted {
                 continue;
