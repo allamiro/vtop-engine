@@ -991,6 +991,13 @@ pub struct Recognised {
     pub end_byte: u64,
 }
 
+/// What the source's patterns match ([`FileSource::matched_files`]): each
+/// regular file once, with its metadata, and the spellings taken.
+type MatchedFiles = (
+    Vec<(String, std::fs::Metadata)>,
+    std::collections::HashSet<PathBuf>,
+);
+
 #[cfg(test)]
 type DeleteHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
@@ -1072,8 +1079,10 @@ impl FileSource {
     /// The regular files the source's patterns match, each once, with the
     /// metadata that told them apart (one stat per file): what discovery
     /// lists, and what [`Self::recognise_rotated`] looks at. In pattern
-    /// order, each pattern's matches in `glob`'s (sorted) order.
-    fn matched_files(&self) -> Result<Vec<(String, std::fs::Metadata)>, VtopError> {
+    /// order, each pattern's matches in `glob`'s (sorted) order. With them,
+    /// the spellings already taken ([`without_dot_components`]), so
+    /// discovery adds no second spelling of one of them.
+    fn matched_files(&self) -> Result<MatchedFiles, VtopError> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
         for pattern in &self.paths {
@@ -1098,7 +1107,7 @@ impl FileSource {
                 out.push((p.to_string_lossy().into_owned(), md));
             }
         }
-        Ok(out)
+        Ok((out, seen))
     }
 
     /// Resume the files that were rotated away, by rename, from the path
@@ -1142,7 +1151,7 @@ impl FileSource {
         if self.delete_after_commit {
             return recognised;
         }
-        let Ok(matched) = self.matched_files() else {
+        let Ok((matched, _)) = self.matched_files() else {
             // A bad pattern: discovery reports it. Nothing is skipped.
             return recognised;
         };
@@ -3632,7 +3641,8 @@ impl SourceAdapter for FileSource {
         // Surviving spellings with their (device, inode), for the alias
         // warning below (#378).
         let mut identities: Vec<(String, Option<(u64, u64)>)> = Vec::new();
-        for (name, md) in self.matched_files()? {
+        let (matched, mut seen) = self.matched_files()?;
+        for (name, md) in matched {
             identities.push((name.clone(), dev_ino(&md)));
             out.push(DiscoveredSource {
                 source_type: SourceType::File,
