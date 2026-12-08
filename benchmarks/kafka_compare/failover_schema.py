@@ -201,6 +201,10 @@ def validate_cell_rows(rows: list[dict[str, str]]) -> None:
     """What a cell run's rows must say beyond the first runs' columns: the idempotence of the cell, the rate's
     source, and for a selected fault (#597 plan D4) that the node killed is the one its cell names."""
     for line, row in enumerate(rows, start=2):
+        if not row["repetition"].isdigit() or int(row["repetition"]) < 1 or str(int(row["repetition"])) != \
+                row["repetition"]:
+            raise schema.ReportRefused(f"failover.csv line {line}: repetition is {row['repetition']!r}, not an "
+                                       "attempt number (1, 2, ...)")
         if row["idempotence"] not in IDEMPOTENCE:
             raise schema.ReportRefused(f"failover.csv line {line}: idempotence is {row['idempotence']!r}, "
                                        f"expected one of {list(IDEMPOTENCE)}")
@@ -303,16 +307,34 @@ def expected_cells(matrix: dict[str, Any], profile: str) -> set[tuple[str, str, 
             for fault, idempotence in cases(matrix)}
 
 
-def check_cells(rows: list[dict[str, str]], matrix: dict[str, Any]) -> None:
-    """A cell run is complete when every planned cell holds at least MIN_OK_PER_CELL ok rows, its attempts are
+def check_cells(rows: list[dict[str, str]], environment: dict[str, Any]) -> None:
+    """A cell run is complete when every planned cell holds at least its floor of ok rows (MIN_OK_PER_CELL, or
+    the run's own target when that is higher: the runner called a cell under it incomplete), its attempts are
     numbered 1..n with none missing or doubled, n is within the recorded attempt limit, and no row is outside
-    the plan. A refused or failed attempt stays a row and does not count towards the floor."""
+    the plan. A refused or failed attempt stays a row and does not count towards the floor. The rows' profile
+    and its table are the ones environment.json records: a row cannot bring another timeout table in."""
+    matrix = environment["matrix"]
     try:
         limit = int(matrix["max_attempts_per_cell"])
+        floor = max(MIN_OK_PER_CELL, int(matrix["min_ok_per_cell"]))
     except (KeyError, TypeError, ValueError) as exc:
-        raise schema.ReportRefused("the matrix records no max_attempts_per_cell to check the attempts "
-                                   "against") from exc
-    profile = rows[0]["profile"]
+        raise schema.ReportRefused("the matrix records no max_attempts_per_cell or min_ok_per_cell to check the "
+                                   "attempts against") from exc
+    if "vtop" in matrix["systems"] and matrix.get("idempotence_off"):
+        raise schema.ReportRefused("the matrix plans VTOP idempotence-off cells, which the native driver cannot "
+                                   "run (it resumes one producer identity)")
+    comparable = environment.get("comparable") or {}
+    profile = comparable.get("profile")
+    recorded = comparable.get("profile_params")
+    if not isinstance(recorded, dict):
+        raise schema.ReportRefused("environment.json records no comparable.profile_params for this cell run")
+    table_hash = profile_params_hash(recorded)
+    for line, row in enumerate(rows, start=2):
+        if row["profile"] != profile or row["profile_params_hash"] != table_hash:
+            raise schema.ReportRefused(
+                f"failover.csv line {line}: profile {row['profile']!r} with table {row['profile_params_hash']!r}, "
+                f"but environment.json records profile {profile!r} with table {table_hash!r}"
+            )
     expected = expected_cells(matrix, profile)
     attempts: dict[tuple, list[int]] = {}
     ok: dict[tuple, int] = {}
@@ -330,11 +352,20 @@ def check_cells(rows: list[dict[str, str]], matrix: dict[str, Any]) -> None:
         if len(numbers) > limit:
             raise schema.ReportRefused(f"failover.csv: {cell_name(*cell)} has {len(numbers)} attempts, over "
                                        f"the {limit} its matrix allows")
-        if ok.get(cell, 0) < MIN_OK_PER_CELL:
+        if ok.get(cell, 0) < floor:
             raise schema.ReportRefused(
                 f"cell {cell_name(*cell)} has {ok.get(cell, 0)} ok rows in {len(numbers)} attempts; the floor is "
-                f"{MIN_OK_PER_CELL} (#595 rule 7), and a cell below it is refused, not drawn"
+                f"{floor} (#595 rule 7{'' if floor == MIN_OK_PER_CELL else ', and the run asked for more'}), and a "
+                "cell below it is refused, not drawn"
             )
+
+
+def profile_params_hash(params: dict[str, Any]) -> str:
+    """Sixteen hex digits over a recorded timeout table (`comparable.profile_params`), as profiles.params_hash."""
+    import hashlib
+
+    canonical = json.dumps(params, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
 def _timeline_key(point: dict[str, str], cells: bool) -> tuple:
@@ -343,15 +374,17 @@ def _timeline_key(point: dict[str, str], cells: bool) -> tuple:
 
 
 def check_timeline(timeline: list[dict[str, str]], rows: list[dict[str, str]], fingerprint: str,
-                   cells: bool = False) -> None:
-    """Every ok repetition has its timeline, from the same run and environment, and nothing else does."""
+                   cells: bool = False, matrix: dict[str, Any] | None = None) -> None:
+    """Every ok repetition has its timeline, from the same run and environment, and nothing else does. A cell
+    run's repetitions also hold exactly the bins its matrix records, each once."""
     have = {}
+    bins: dict[tuple, list[float]] = {}
     for line, point in enumerate(timeline, start=2):
         if point["env_fingerprint"] != fingerprint or point["run_id"] != rows[0]["run_id"]:
             raise schema.ReportRefused(f"timeline.csv line {line} comes from another run or environment")
         try:
             key = _timeline_key(point, cells)
-            float(point["t_ms"])
+            bins.setdefault(key, []).append(float(point["t_ms"]))
             records = int(point["records"])
         except ValueError as exc:
             raise schema.ReportRefused(f"timeline.csv line {line}: {exc}") from exc
@@ -367,6 +400,16 @@ def check_timeline(timeline: list[dict[str, str]], rows: list[dict[str, str]], f
         raise schema.ReportRefused(f"timeline.csv has points for repetitions that are not ok: {extra[:3]}")
     if len(set(have.values())) > 1:
         raise schema.ReportRefused("timeline.csv repetitions have different numbers of bins")
+    if cells and matrix is not None:
+        try:
+            step = int(matrix["timeline_bin_ms"])
+            wanted = [float(t) for t in range(int(matrix["timeline_from_ms"]), int(matrix["timeline_to_ms"]), step)]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise schema.ReportRefused("the matrix records no timeline bins to check timeline.csv against") from exc
+        for key, times in sorted(bins.items()):
+            if sorted(times) != wanted:
+                raise schema.ReportRefused(f"timeline.csv: repetition {key} does not hold each of the matrix's "
+                                           f"{len(wanted)} bins once")
 
 
 class FailoverRun(NamedTuple):
@@ -409,7 +452,7 @@ def load_failover_run(run_dir: str) -> FailoverRun:
         )
     if cells:
         validate_cell_rows(rows)
-        check_cells(rows, matrix)
+        check_cells(rows, environment)
     else:
         check_complete(rows, matrix)
     # Only ok repetitions have timeline points, so a run in which none was ok
@@ -417,7 +460,7 @@ def load_failover_run(run_dir: str) -> FailoverRun:
     # set for every ok row, and none for any other.
     any_ok = any(row["status"] == "ok" for row in rows)
     timeline = _read(os.path.join(run_dir, "timeline.csv"), timeline_columns, allow_empty=not any_ok)
-    check_timeline(timeline, rows, fingerprint, cells)
+    check_timeline(timeline, rows, fingerprint, cells, matrix)
     if not cells:
         # The first runs' rows, given the cell columns empty: the report asks every row the same questions.
         for row in rows:

@@ -36,6 +36,8 @@ MATCHED_METADATA_MAX_AGE_MS = 5_000
 # The JVM producer's delivery.timeout.ms default. It must stay above request.timeout.ms + linger.ms, or the
 # client refuses its config; written out so the margin is checked here rather than assumed.
 KAFKA_DELIVERY_TIMEOUT_MS = 120_000
+# The JVM producer's linger.ms default since Kafka 4.0, which the delivery timeout must also cover.
+KAFKA_LINGER_MS = 5
 
 # The VTOP lease agent's own validation (`LeaseAgentConfig::validate`, crates/vtop-node/src/lease_agent.rs),
 # mirrored so a profile the node would refuse at startup is refused here first: MIN_ROUND_PAUSE in
@@ -213,16 +215,20 @@ def lease_margin_problems(lease_ms: int, renew_ms: int, poll_ms: int) -> list[st
     return problems
 
 
+def kafka_client_problems(client: dict[str, int]) -> list[str]:
+    """The JVM producer refuses a delivery.timeout.ms under linger.ms + request.timeout.ms."""
+    delivery = client.get("delivery.timeout.ms", KAFKA_DELIVERY_TIMEOUT_MS)
+    floor = client.get("linger.ms", KAFKA_LINGER_MS) + client.get("request.timeout.ms", 30_000)
+    if delivery < floor:
+        return [f"delivery.timeout.ms {delivery} is under linger.ms + request.timeout.ms ({floor})"]
+    return []
+
+
 def check(profile: Profile) -> None:
     """Refuse a table a node or a client would refuse, or that breaks the lease margin rule."""
     lease = effective_vtop_lease(profile)
     problems = lease_margin_problems(lease["lease_duration_ms"], lease["renew_interval_ms"], lease["poll_interval_ms"])
-    client = _pick(profile, "kafka", "client")
-    if (
-        "request.timeout.ms" in client
-        and client.get("delivery.timeout.ms", KAFKA_DELIVERY_TIMEOUT_MS) <= client["request.timeout.ms"]
-    ):
-        problems.append("delivery.timeout.ms must stay above request.timeout.ms")
+    problems += kafka_client_problems(_pick(profile, "kafka", "client"))
     if problems:
         raise ProfileRefused(f"profile {profile.name} refused: {'; '.join(problems)}")
 

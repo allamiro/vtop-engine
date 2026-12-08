@@ -75,6 +75,19 @@ def run_cases(env: dict[str, Any]) -> list[tuple[str, str | None]]:
     return [(fault, None) for fault in env["matrix"]["faults"]]
 
 
+def evidence_tag(row: dict[str, str]) -> str:
+    """The `logs/` directory of a row's repetition (an idempotence-off one has its own name)."""
+    return fschema.rep_tag(row["system"], row["fault"], row["repetition"], row["idempotence"] or "on")
+
+
+def run_systems(env: dict[str, Any]) -> tuple[str, ...]:
+    """The systems a run measured, in chart order: a cell run's matrix may hold one (Kafka's idempotence-off
+    cells run alone); the first runs always drew both."""
+    if fschema.is_cell_run(env):
+        return tuple(system for system in SYSTEMS if system in env["matrix"]["systems"])
+    return SYSTEMS
+
+
 def case_label(fault: str, idempotence: str | None) -> str:
     """The fault's label; a cell run's also carries #597's name for it and an idempotence-off mark."""
     if idempotence is None:
@@ -225,10 +238,12 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
 
     env = run.environment
     cases = run_cases(env)
+    systems = run_systems(env)
     bin_ms = int(env["matrix"]["timeline_bin_ms"])
     width_in = 12.0
     height_in = 2.55 * len(cases) + 2.2
-    fig, axes = plt.subplots(len(cases), 2, figsize=(width_in, height_in), squeeze=False, sharex=True, sharey=True)
+    fig, axes = plt.subplots(len(cases), len(systems), figsize=(width_in, height_in), squeeze=False, sharex=True,
+                             sharey=True)
     fig.subplots_adjust(left=0.07, right=0.99, top=1 - 1.55 / height_in, bottom=1.05 / height_in, hspace=0.42,
                         wspace=0.05)
     per_second = 1000 / bin_ms
@@ -237,7 +252,7 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
     # steady state and the outage into the baseline. A clipped burst says so.
     cap = env["matrix"]["offered_rate"] * 8
     for r, (fault, idempotence) in enumerate(cases):
-        for c, system in enumerate(SYSTEMS):
+        for c, system in enumerate(systems):
             ax = axes[r][c]
             base._style_axes(ax)
             ax.grid(axis="y")
@@ -275,7 +290,7 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
             ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _p: base._tick(v)))
     axes[0][0].set_ylim(0, cap)
     axes[0][0].set_xlim(env["matrix"]["timeline_from_ms"] / 1000, env["matrix"]["timeline_to_ms"] / 1000)
-    handles = [Line2D([], [], color=STYLE[s]["color"], linewidth=1.6, label=STYLE[s]["label"]) for s in SYSTEMS]
+    handles = [Line2D([], [], color=STYLE[s]["color"], linewidth=1.6, label=STYLE[s]["label"]) for s in systems]
     fig.legend(handles=handles, loc="upper left", ncol=2, fontsize=8.5, handlelength=2,
                bbox_to_anchor=(0.06, 1 - 0.95 / height_in))
     base._header(fig, height_in, "Acknowledgement rate around a leader fault, Apache Kafka vs VTOP",
@@ -307,7 +322,7 @@ def box_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
         ax.grid(axis="y", which="major")
         low = high = None
         for i, (fault, idempotence) in enumerate(cases):
-            for system in SYSTEMS:
+            for system in run_systems(env):
                 style = STYLE[system]
                 measured = [_f(row[column]) for row in ok_rows(run.rows, system, fault, idempotence)]
                 measured = [v for v in measured if v is not None]
@@ -347,7 +362,7 @@ def box_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
         if low is not None:
             ax.set_ylim(max(0.5, low / 3), high * 2.5)
     handles = [Line2D([], [], color=STYLE[s]["color"], marker=STYLE[s]["marker"], linewidth=0, markersize=6.5,
-                      markeredgecolor=base.SURFACE, label=STYLE[s]["label"]) for s in SYSTEMS]
+                      markeredgecolor=base.SURFACE, label=STYLE[s]["label"]) for s in run_systems(env)]
     fig.legend(handles=handles, loc="upper left", ncol=2, fontsize=8.5, handlelength=1.4,
                bbox_to_anchor=(0.06, 1 - 0.98 / height_in))
     base._header(fig, height_in, "Failover under load: how long the producer waited, Apache Kafka vs VTOP",
@@ -438,7 +453,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("| system | fault | repetitions read back | acknowledged records lost | duplicates | read-back failures |")
     add("|---|---|---|---|---|---|")
     failures = []
-    for system in SYSTEMS:
+    for system in run_systems(env):
         for fault, idempotence in cases:
             attempted = all_rows(rows, system, fault, idempotence)
             done = [row for row in attempted if row["verify"]]
@@ -461,7 +476,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         add("")
         for row in failures:
             add(f"- {row['system']} / {row['fault']} / repetition {row['repetition']}: `{row['verify']}` "
-                f"(evidence under `logs/{row['system']}-{row['fault']}-{row['repetition']}/`)")
+                f"(evidence under `logs/{evidence_tag(row)}/`)")
         add("")
     else:
         add("Every repetition that reached its read-back found every acknowledged record, once, byte-exact, on "
@@ -491,7 +506,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         "30 s before | client retries (each client's own count, not comparable) | acked lost | duplicates |")
     add("|---|---|---|---|---|---|---|---|---|")
     for fault, idempotence in cases:
-        for system in SYSTEMS:
+        for system in run_systems(env):
             n_all = len(all_rows(rows, system, fault, idempotence))
 
             def cell(column, unit=fmt_ms, s=system, f=fault, i=idempotence, n=n_all):
@@ -542,7 +557,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
             "steady max gap | to new leader | new leader | p99 after | sent errors | retries | re-routes | "
             "error classes | verify |")
         add("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
-    for system in SYSTEMS:
+    for system in run_systems(env):
         for fault, idempotence in cases:
             for row in sorted(all_rows(rows, system, fault, idempotence), key=lambda r: int(r["repetition"])):
                 def ms(column, r=row):
@@ -657,7 +672,7 @@ def selector_paragraph(rows: list[dict[str, str]], cases: list[tuple[str, str | 
     """How many attempts per cell the selector refused (#597 plan D4), and the first reason; each is a row."""
     parts = []
     for fault, idempotence in cases:
-        for system in SYSTEMS:
+        for system in SYSTEMS:  # every row the run has, whichever systems it planned
             refused = [row for row in all_rows(rows, system, fault, idempotence) if row["selector_note"]]
             if refused:
                 attempts = len(all_rows(rows, system, fault, idempotence))

@@ -282,7 +282,8 @@ ROLES = {
 PROFILE = profiles.render(profiles.MATCHED)
 
 
-def cell_environment(ok=10, attempts=20):
+def cell_environment(ok=10, attempts=20, systems=("kafka", "vtop"), off=()):
+    """A cell run's environment. Idempotence-off cells are a Kafka-only plan: the runner refuses them with VTOP."""
     return {
         "kind": "failover",
         "run_id": "fo-cells",
@@ -295,12 +296,15 @@ def cell_environment(ok=10, attempts=20):
             "profile_params": profiles.params(PROFILE),
         },
         "matrix": {
-            "systems": ["kafka", "vtop"],
+            "systems": list(systems),
             "faults": list(CELL_FAULTS),
-            "idempotence_off": ["kill9_leader", "partition_leader"],
+            "idempotence_off": list(off),
             "min_ok_per_cell": ok,
             "max_attempts_per_cell": attempts,
             "offered_rate": 100,
+            "timeline_from_ms": 0,
+            "timeline_to_ms": 200,
+            "timeline_bin_ms": 100,
         },
     }
 
@@ -393,18 +397,18 @@ def test_expected_keys_cover_f1_f1c_f2_f3_f4_f5_by_system_profile_idempotence_an
         ("kafka", "matched-timeouts"),
         ("vtop", "matched-timeouts"),
     }
-    off = sorted((system, fault) for system, fault, _, idempotence in cells if idempotence == "off")
-    assert off == [
-        ("kafka", "kill9_leader"),
-        ("kafka", "partition_leader"),
-        ("vtop", "kill9_leader"),
-        ("vtop", "partition_leader"),
-    ]
-    assert len(cells) == 2 * (6 + 2)
+    assert len(cells) == 2 * 6 and {idempotence for *_, idempotence in cells} == {"on"}
     assert fschema.MIN_OK_PER_CELL == 10
     rows, timeline = cell_run(env)
     run = fschema.load_failover_run(write_cell_run(tmp_path / "r", env, rows, timeline))
-    assert len(run.rows) == 16 * 10
+    assert len(run.rows) == 12 * 10
+    # Kafka's idempotence-off plan adds an off cell for F1 and F3.
+    kafka = cell_environment(systems=("kafka",), off=("kill9_leader", "partition_leader"))
+    cells = fschema.expected_cells(kafka["matrix"], PROFILE.name)
+    off = sorted((system, fault) for system, fault, _, idempotence in cells if idempotence == "off")
+    assert off == [("kafka", "kill9_leader"), ("kafka", "partition_leader")] and len(cells) == 6 + 2
+    rows, timeline = cell_run(kafka)
+    assert len(fschema.load_failover_run(write_cell_run(tmp_path / "k", kafka, rows, timeline)).rows) == 8 * 10
 
 
 def test_a_cell_with_9_ok_rows_is_refused_by_name(tmp_path):
@@ -457,6 +461,10 @@ def test_a_run_that_records_a_lower_target_is_still_held_to_the_floor(tmp_path):
             "21 attempts, over the 20",
         ),
         (lambda rows: rows.append(dict(_first(rows, "kill9_controller"), idempotence="off")), "outside the recorded"),
+        # Review of #983: a repetition is a whole attempt number, and the rows' timeout table is the recorded one.
+        (lambda rows: rows[0].update(repetition="1.0"), "not an attempt number"),
+        (lambda rows: [row.update(profile_params_hash="0" * 16) for row in rows], "environment.json records profile"),
+        (lambda rows: [row.update(profile="defaults") for row in rows], "environment.json records profile"),
     ],
 )
 def test_a_cell_run_refuses_what_it_cannot_honestly_draw(tmp_path, mutate, reason):
@@ -621,3 +629,58 @@ def test_the_real_injector_applies_every_fault(fault, monkeypatch):
     assert commands[0][:2] == ["docker", verb] and commands[0][-1] == "kc-vtop-ha-vtop-2-1"
     if verb == "kill":
         assert commands[0][2:4] == ["--signal", "KILL"]
+
+
+def test_a_cell_run_is_held_to_its_own_higher_target_and_to_runnable_cells(tmp_path):
+    # Review of #983: the runner calls a cell under its --min-ok incomplete, so the report must not draw it.
+    env = cell_environment(ok=12)
+    rows, timeline = cell_run(env)
+    with pytest.raises(schema.ReportRefused, match="has 10 ok rows in 10 attempts; the floor is 12"):
+        fschema.load_failover_run(write_cell_run(tmp_path / "r", env, rows, timeline))
+    env = cell_environment(off=("kill9_leader",))
+    rows, timeline = cell_run(env)
+    with pytest.raises(schema.ReportRefused, match="VTOP idempotence-off cells"):
+        fschema.load_failover_run(write_cell_run(tmp_path / "v", env, rows, timeline))
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda tl: tl.__setitem__(1, dict(tl[1], t_ms=0)),  # the same bin twice, one missing
+        lambda tl: [p.update(t_ms=p["t_ms"] + 50) for p in tl],  # bins that are not the matrix's
+    ],
+)
+def test_a_cell_timeline_holds_each_bin_of_its_matrix_once(tmp_path, mutate):
+    env = cell_environment()
+    rows, timeline = cell_run(env)
+    mutate(timeline)
+    with pytest.raises(schema.ReportRefused, match="bins once"):
+        fschema.load_failover_run(write_cell_run(tmp_path / "r", env, rows, timeline))
+
+
+def test_the_delivery_timeout_must_cover_linger_and_the_request_timeout():
+    assert profiles.kafka_client_problems({"request.timeout.ms": 9_000}) == []
+    assert profiles.kafka_client_problems({"request.timeout.ms": 119_995, "delivery.timeout.ms": 120_000}) == []
+    problems = profiles.kafka_client_problems({"request.timeout.ms": 119_996, "delivery.timeout.ms": 120_000})
+    assert problems == ["delivery.timeout.ms 120000 is under linger.ms + request.timeout.ms (120001)"]
+
+
+def test_a_vtop_read_back_that_saw_fewer_records_than_acknowledged_stops_the_run(tmp_path, monkeypatch):
+    # Review of #983: VTOP's verifier finished, saw 150 records against 200 acknowledged: a confirmed loss.
+    from test_kafka_compare_failover import _archive, _failed_readback_run
+
+    short = subprocess.CompletedProcess(
+        [],
+        1,
+        "verify_done records=150 next_offset=150 gaps=0 high_watermark=150\n",
+        "error: only 150 records visible, below the acknowledged floor 200",
+    )
+    ctx, _downs = _failed_readback_run(tmp_path, monkeypatch, _archive(b"tgz"), verify=lambda *_a, **_k: short)
+    os.makedirs(os.path.join(ctx["run_dir"], "logs"), exist_ok=True)
+    with pytest.raises(failover.AcknowledgedLoss, match="acknowledged records were lost: 50 of 200 in vtop"):
+        failover.run_rep(ctx, "vtop", "kill9_leader", 1)
+    ids = _read(os.path.join(ctx["run_dir"], "logs", "lost-ids.txt")).splitlines()[1:]
+    assert ids == [str(n) for n in range(150, 200)]
+    # A read that stopped early cannot count, and keeps the old path (exit 1 at the end of the run).
+    assert failover.confirmed_vtop_loss(fstats.VerifyResult(False, None, None, None, "mismatch"), 200) == []
+    assert failover.confirmed_vtop_loss(fstats.VerifyResult(False, 200, 0, 200, "x"), 200) == []

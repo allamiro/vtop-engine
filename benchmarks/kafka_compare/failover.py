@@ -783,6 +783,12 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
                 ctx["kept_volumes"] = []
             else:
                 row["verify"] = f"FAILED: {result.error or 'no verify_done line'} (exit {done.returncode})"
+                lost = confirmed_vtop_loss(result, acked)
+                if lost:
+                    # The read finished and saw fewer records than were acknowledged: a confirmed loss, which
+                    # stops the run as Kafka's does (review of #983). Other failures keep their unknown count.
+                    row["acked_lost"] = len(lost)
+                    ctx["lost_ids"] = lost
     for name in ("driver.log", "lease.log"):
         shutil.copy2(os.path.join(raw, name), os.path.join(logs, name))
     if row.get("verify", "").startswith("FAILED"):
@@ -794,6 +800,17 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
     origin_ms = anchor_us / 1000.0
     how = "driver finished" if finished else "driver stopped at the drain deadline"
     return acks, {"origin_ms": origin_ms, "fault_vm_ms": fault_vm_ms, "finished": finished, "how": how}
+
+
+def confirmed_vtop_loss(result: fstats.VerifyResult, acked: int) -> list[int]:
+    """The acknowledged sequences a finished VTOP read-back did not see, or [] when it cannot say.
+
+    `vtop-node verify` checks every visible record in order against the producer's sequence, so when it ran to
+    its `verify_done` line and saw `records` of them, sequences `records` to `acked - 1` were acknowledged and
+    are not there. A read that stopped early (a content mismatch, a timeout) leaves the count unknown."""
+    if result.records is None or result.records >= acked:
+        return []
+    return list(range(result.records, acked))
 
 
 def behind_schedule_note(acks: Iterable[fstats.AckEvent], fault_ms: float, offered: float) -> str:

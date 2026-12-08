@@ -1028,9 +1028,8 @@ V0111_RUN = os.path.join(os.path.dirname(__file__), "..", "kafka_compare", "resu
 # ------------------------------------------------------------- a cell run's page (#597 H1)
 
 
-def test_a_cell_run_renders_its_cells_profile_and_selector(tmp_path):
-    # Here rather than beside the cell tests: the chart job, which installs matplotlib, runs this file.
-    pytest.importorskip("matplotlib")
+def _render_cell_run(tmp_path, name, **plan):
+    """Render a cell run built on the committed v0.11.1 environment, with `plan` passed to cell_environment."""
     from test_kafka_compare_failover_cells import (
         PROFILE,
         cell_environment,
@@ -1040,30 +1039,35 @@ def test_a_cell_run_renders_its_cells_profile_and_selector(tmp_path):
         write_cell_run,
     )
 
-    from kafka_compare import footer, profiles, report
+    from kafka_compare import profiles, report
 
     env = json.load(open(os.path.join(V0111_RUN, "environment.json")))
-    cells = cell_environment()
+    cells = cell_environment(**plan)
     env.update(run_id="fo-cells", matrix={**env["matrix"], **cells["matrix"]})
     env["matrix"].pop("repetitions")
     env["comparable"].update(profile=PROFILE.name, profile_params=profiles.params(PROFILE))
     env["timeouts"]["vtop_lease"] = {**profiles.effective_vtop_lease(PROFILE), "source": "profile matched-timeouts"}
     env.pop("host_noise", None)
+    same = {"vtop_commit": env["comparable"]["vtop_commit"], "kafka_image": env["comparable"]["kafka_image"]}
     rows, _ = cell_run(env)
     for row in rows:
-        row["vtop_commit"] = env["comparable"]["vtop_commit"]
-        row["kafka_image"] = env["comparable"]["kafka_image"]
-        row["run_id"] = "fo-cells"
+        row.update(same)
     rows.append(cell_row(env, "kafka", "kill9_controller", 11, status="refused", faulted_node="",
                          selector_note="selector: the controller (node 1) is also the partition leader",
-                         note="selector: the controller (node 1) is also the partition leader",
-                         vtop_commit=env["comparable"]["vtop_commit"], kafka_image=env["comparable"]["kafka_image"]))
-    directory = write_cell_run(tmp_path / "run", env, rows, timeline_for(env, rows))
-    doc = tmp_path / "d.md"
-    assert report.main([directory, "--img-dir", str(tmp_path / "img"), "--doc", str(doc)]) == 0
-    text = doc.read_text()
+                         note="selector: the controller (node 1) is also the partition leader", **same))
+    directory = write_cell_run(tmp_path / name, env, rows, timeline_for(env, rows))
+    doc = tmp_path / f"{name}.md"
+    assert report.main([directory, "--img-dir", str(tmp_path / f"{name}-img"), "--doc", str(doc)]) == 0
+    return env, doc.read_text()
+
+
+def test_a_cell_run_renders_its_cells_profile_and_selector(tmp_path):
+    # Here rather than beside the cell tests: the chart job, which installs matplotlib, runs this file.
+    pytest.importorskip("matplotlib")
+    from kafka_compare import footer
+
+    env, text = _render_cell_run(tmp_path, "both")
     assert "| kill -9 of the controller (F2) | VTOP |" in text
-    assert "kill -9 of the leader (F1), idempotence off" in text
     assert "**Cells (rule 7).**" in text and "Repetition (rule 7)" not in text
     assert "| Kafka broker | `broker.session.timeout.ms` | 9,000 ms | B |" in text
     assert "No `matched-timeouts` profile was run" not in text
@@ -1071,3 +1075,7 @@ def test_a_cell_run_renders_its_cells_profile_and_selector(tmp_path):
     assert "Both systems at profile matched-timeouts (one detection budget, 9 s" in text
     assert "10 s later" not in text  # the first runs' reading is about their logs, not this run's
     assert footer.fields(env)[1][-3] == ("repetitions", "10+ ok per cell, at most 20 attempts")
+    # Kafka's idempotence-off plan runs alone: its page has its off cells and no VTOP row (review of #983).
+    _env, text = _render_cell_run(tmp_path, "kafka", systems=("kafka",), off=("kill9_leader", "partition_leader"))
+    assert "| kill -9 of the leader (F1), idempotence off | Kafka |" in text
+    assert "| VTOP |" not in text and "| VTOP (native client" not in text

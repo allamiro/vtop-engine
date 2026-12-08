@@ -387,7 +387,7 @@ with `kafka.advertised_host`.
 ## Failover under load (#597)
 
 ```bash
-# Every cell until it has 10 ok kills (at most 20 attempts), one profile per run, one system at a time.
+# Every cell until it has 10 ok repetitions (at most 20 attempts), one profile per run, one system at a time.
 python3 benchmarks/kafka_compare/failover.py --profile defaults
 python3 benchmarks/kafka_compare/failover.py --profile matched-timeouts
 # Kafka's idempotence-off cells (#597 metric 5); the native VTOP driver has no such mode.
@@ -403,7 +403,7 @@ until it has `--min-ok` ok rows, at most `--max-attempts` times; a refused or fa
 not count. The faults, with #597's names, and the node each one hits (the "controller" is Kafka's active KRaft
 controller and VTOP's metadata Raft leader; on both clusters it shares a process with a replica):
 
-| fault | #597 | node killed | an attempt is refused when |
+| fault | #597 | target node / action | an attempt is refused when |
 |---|---|---|---|
 | `kill9_leader` | F1 | the partition leader (`kill -9`) | the leader is also the controller |
 | `kill9_leader_controller` | F1c | the node that is both | the leader is not the controller |
