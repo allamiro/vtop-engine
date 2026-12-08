@@ -8,7 +8,8 @@ keyed BLAKE3 manifest authenticator, §11.2 and §18; 0.3 makes a manifest's
 `source_progress` span the whole batch, §11.2; 0.4 hashes and authenticates
 the stored document in a canonical form and adds `verification_plan` and the
 MAC key id, §11.2. The reference implementation reads `0.1` to `0.4` and
-writes `0.3` unless `manifest.write_version: "0.4"` is set)
+writes `0.4`, or `0.3` while the deprecated `manifest.write_version: "0.3"` is
+set)
 
 > This document describes a **proposed protocol** and accompanies a **reference implementation** ("VTOP Engine"). It is a draft for technical review and is part of an **invention-disclosure support package**. It does not describe a shipped standard.
 
@@ -330,10 +331,12 @@ down what the document says:
 A `0.4` writer stays within these rules. In every version, a second
 `protocol` or `version` key at the top level is malformed.
 
-**Writing `0.4` (#671 release B).** An engine writes `0.3` unless
-`manifest.write_version: "0.4"` is set (any other value is refused when the
-config loads, naming `"0.3"` and `"0.4"`). A `0.4` manifest is the `0.3`
-document with `"version": "0.4"` and one more object:
+**Writing `0.4` (#671 release B, the default from v0.12.0, #743).** An
+engine writes `0.4` unless `manifest.write_version: "0.3"` is set (deprecated
+from v0.12.0; any other value is refused when the config loads, naming
+`"0.3"` and `"0.4"`). Before v0.12.0 it wrote `0.3` unless `"0.4"` was set. A
+`0.4` manifest is the `0.3` document with `"version": "0.4"` and one more
+object:
 
 ```json
 "verification_plan": { "method": "read_back", "require_strong": true }
@@ -442,15 +445,17 @@ SECURITY_MODEL.md §8.2). The readers:
 
 **Upgrade order.** The reader release (v0.8.0, release A in #671) reads
 `0.1`-`0.4` and writes `0.3`, so engines before and after it can share a
-ledger and an archive during a rolling upgrade. Release B writes `0.4` only
-when `manifest.write_version: "0.4"` is set, and **every engine, `vtopctl
-scrub`, auditor and other manifest consumer must run v0.8.0 or later first**:
+ledger and an archive during a rolling upgrade. Release B (v0.10.0) writes
+`0.4` when `manifest.write_version: "0.4"` is set, and v0.12.0 and later
+write it unless `"0.3"` is set; either way **every engine, `vtopctl scrub`,
+auditor and other manifest consumer must run v0.8.0 or later first**:
 a v0.7.0 or earlier reader re-encodes a `0.4` manifest without the fields it
 does not know, gets a different hash and reports it as tampered
 (`verify-manifest` fails the self-hash and MAC, the scrub reports it, and
 recovery replays the batch: duplicates, not loss). The engine cannot see which
 releases read its archive, so setting the key is the operator's
-acknowledgement, and the startup log says so. An engine before release B
+acknowledgement, and the startup log says so (from v0.12.0, as a warning
+naming `"0.3"` while the default applies). An engine before release B
 ignores the `manifest:` section and keeps writing `0.3`, which is the safe
 direction. Setting `"0.3"` again stops new `0.4` manifests; those already
 written stay readable. The manifest is not part of the native protocol or the

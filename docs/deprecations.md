@@ -58,3 +58,19 @@ the record of when the name went away.
 | Kind | Name | Deprecated in | Removed in | Replacement | Notes |
 |---|---|---|---|---|---|
 | command | `vtopctl meta cancel-retention` | v0.1.0 | not scheduled | None | The metadata state machine rejects every `CancelRetention` proposal; the command stays so a peer of any release decodes it ([compatibility policy](reference/compatibility.md#deprecation)). |
+
+## Config keys and values
+
+A deprecated `config.yaml` key or value is not in the table above, which
+lists only what `docs/surface/` snapshots. It is in the deprecation table of
+the [compatibility policy](reference/compatibility.md#deprecation), and the
+engine warns where it is used: at every start and in `vtopctl validate`.
+Today that is one value:
+
+- **`manifest.write_version: "0.3"`**, deprecated in v0.12.0, when `"0.4"`
+  became the default (#743). It still works: the engine keeps writing
+  version `0.3` manifests, which every release reads. Earliest removal: 2.0.
+  Replacement: remove the key, or set `"0.4"`, once every engine,
+  `vtopctl scrub` and auditor that reads the archive runs v0.8.0 or later.
+  Keep `"0.3"` only while a reader on v0.7.0 or earlier remains, since those
+  report a `0.4` manifest as tampered.

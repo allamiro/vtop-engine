@@ -122,10 +122,17 @@ turning the writer on is the operator's acknowledgement that every reader is
 on R or later, and the notes say so.
 
 For manifests: v0.8.0 is the `0.4` reader, v0.10.0 adds the opt-in writer
-(`manifest.write_version: "0.4"`), and `0.4` becomes the default writer at
-**v0.12.0**, announced in the v0.10.0 and v0.11.0 notes.
-`write_version: "0.3"` stays accepted through 1.x with a deprecation
-warning. Verification receipts stay opt-in for 1.0.
+(`manifest.write_version: "0.4"`), and `0.4` is the default writer from
+**v0.12.0**, announced in the v0.10.0 and v0.11.0 notes. While the default
+applies, the engine's startup line about it is a warning naming
+`write_version: "0.3"`, the setting that keeps the old writer; setting the
+key either way is the acknowledgement. `write_version: "0.3"` stays accepted
+through 1.x with a deprecation warning (below). Every release from v0.8.0
+reads `0.4`, so every release a supported upgrade or downgrade reaches
+(N-1 and N-2 of v0.12.0 are v0.11.x and v0.10.x) reads what v0.12.0 writes;
+only a reader on v0.7.0 or earlier does not, and an operator who still has
+one sets `"0.3"` before upgrading the engine. Verification receipts stay
+opt-in for 1.0.
 
 ## Upgrade
 
@@ -275,7 +282,7 @@ What an older binary does with newer data, by case:
 | A SQLite ledger created in `auto_vacuum = INCREMENTAL` mode (v0.12.0, [#726](https://github.com/allamiro/vtop-engine/issues/726)) | Opens, reads and writes it as any other: the mode is a SQLite file-header setting every SQLite 3 release honours, not part of the ledger's schema, and `PRAGMA user_version` is unchanged. It never runs `incremental_vacuum`, so its prunes leave the freed pages on the file's free list, as on a ledger it created. | Supported. Not a one-way step: no version is raised, and an existing ledger is never converted (an operator can, once, with `VACUUM`; see [Backup and recovery](../operate/backup-and-recovery.md#the-files-size-after-a-prune)). | Yes: every SQLite ledger the current build writes is in this mode, so the `ledger-sqlite` forward cell runs the previous release on one |
 | A Kafka progress marker with a `topic_id` | Ignores the key. It resumes a partition from the newest committed row, as it always did, and its pruning keeps that row. | Supported: an optional field in an unhashed document, read as unknown when absent. | No |
 | A ledger row in a state, or of a source type, N-1 does not know | Fails closed. | One-way: needs a marker or version bump, so the refusal comes at startup and not mid-run. | No |
-| A `0.4` manifest | v0.8.0 and later verify it; v0.7.0 and earlier report it as tampered. | The documented cutoff. Archives are never rewritten; set `write_version: "0.3"` to stop writing more. | Yes: v0.7.0, and v0.8.0 and later (the `manifest` cell of the Compat workflow) |
+| A `0.4` manifest (the default writer from v0.12.0) | v0.8.0 and later verify it; v0.7.0 and earlier report it as tampered. | The documented cutoff. Archives are never rewritten; set `write_version: "0.3"` to stop writing more. | Yes: v0.7.0, and v0.8.0 and later (the `manifest` cell of the Compat workflow) |
 | A metadata log entry or snapshot record from a raised feature level | The voter refuses to start, saying *newer format*, and changes nothing. That holds for a new command kind, log entry kind, value tag or key category, and for the enum values inside records ([#763](https://github.com/allamiro/vtop-engine/pull/763)). A raise whose level a release does not support is not such a record: the command is one it decodes. Releases before v0.11.0 apply it as a rejection; v0.11.0 and later refuse it (next row). | One-way at the raise, which is operator-gated and permanent. The notes say which level first puts a new kind in the log. | Partly. Level 8 adds no kind: v0.10.1 reads it, and v0.8.0 and v0.9.0 (level 7) open the directory and take writes: they report level 3 while the raise is still in the log (they apply it as a rejection) and level 8 once it is inside a snapshot (they install the snapshot as it is), so the downgrade is silent, not refused. Level 9 is the first raise that adds one: from it, a cluster command is committed with its actor (command kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which no published release decodes. The `meta` forward cell runs the published releases on a level-9 directory and expects them to refuse it as a newer format and change nothing (`expected.yaml`) |
 | A metadata directory whose recorded feature level is above the binary's | v0.11.0 and later refuse it, naming the directory's level, their own and what to do (run a newer binary), and change nothing: at open (a snapshot, a raise in the log, or the applied state), when a follower is sent a snapshot above its level, and when a raise above its level is applied. A refused snapshot or raise stops that voter's Raft engine instead of continuing. **Releases before v0.11.0 do not have the check.** v0.8.0 and v0.9.0 (level 7) open a level-8 directory and take writes, reporting level 3 when the raise is still in the log (applied as a rejection) and level 8 once it is inside a snapshot (installed as it is). Published releases cannot change. | Refuse. A raise never reaches the log from a leader below its level, so the case is a downgraded voter, a directory restored over a newer one, or a voter that was not upgraded before the raise ([#758](https://github.com/allamiro/vtop-engine/pull/758) holds a raise back from level 8 while a voter is below it). | Yes: the unit and Raft tests of the vtop-meta crate; the released-binary fixtures ([#846](https://github.com/allamiro/vtop-engine/pull/846)) show what v0.8.0 and v0.9.0 do |
 | A segment v2 directory | Every release since v0.5.0 reads v2. | Supported. A later segment version follows [reader first](#reader-first). | No |
@@ -300,7 +307,7 @@ What an older binary does with newer data, by case:
 
 | Surface | Deprecated in | Earliest removal | Replacement |
 |---|---|---|---|
-| `manifest.write_version: "0.3"` (planned) | v0.12.0, when `0.4` becomes the default | 2.0 | `"0.4"` |
+| `manifest.write_version: "0.3"` | v0.12.0, when `0.4` became the default ([#743](https://github.com/allamiro/vtop-engine/issues/743)). Still accepted and honoured; a WARN at every start and a `vtopctl validate` warning say so. | 2.0 | `"0.4"`, the default: remove the key, or set `"0.4"`, once every engine, `vtopctl scrub` and auditor of the archive runs v0.8.0 or later |
 | The manifest field `verification_status` (on `main`, in no release yet) | v0.10.0 (#671 release B) | Not set. It is still written, also in `0.4` manifests, because v0.8.0 readers require it; its value is always `not_verified`. | `verification_plan` in a `0.4` manifest, and the ledger or a verification receipt for what verification found ([protocol §11.2](../VTOP_PROTOCOL_DRAFT.md#112-field-reference)) |
 | The `CancelRetention` metadata command, and `vtopctl meta cancel-retention` that proposes it | v0.1.0 (#184). The subcommand's help says "Deprecated", and the state machine rejects every proposal ("retention cannot be cancelled after deletion is authorized"). | Not scheduled. The command stays on the wire so a peer of any release decodes it. | None. A `RetentionPlanned` segment is terminal: recovery completes the retention, or a repair establishes fresh verified placement. |
 
@@ -371,7 +378,7 @@ table differs from what the registry generates. Edit the registry and run
 <!-- Generated by scripts/check-format-registry.py --write from scripts/compat/formats.yaml. Edit the registry, not this table. -->
 | # | Format | Version marker | Class | Status now | At 1.0 | State |
 |---|---|---|---|---|---|---|
-| 1 | Manifest | `version` `0.1` to `0.4`; writes `0.3`, `0.4` opt-in | A | stable reader, evolving writer | reads `0.1` to `0.4` forever, writes `0.4` | unfrozen |
+| 1 | Manifest | `version` `0.1` to `0.4`; writes `0.4` (the default from v0.12.0), `0.3` when set (deprecated) | A | stable reader, evolving writer | reads `0.1` to `0.4` forever, writes `0.4` | unfrozen |
 | 2 | Verification receipt | `receipt_version` `1` | A | evolving | stable | unfrozen |
 | 3 | Object key layout | none: the key's shape | A | partition path stable, file-name scheme evolving | stable | unfrozen |
 | 4 | Ledger digest (`ledger-digest-*.jsonl`) | `vtop_ledger_digest` `1` | A | evolving | stable, read forever | unfrozen |

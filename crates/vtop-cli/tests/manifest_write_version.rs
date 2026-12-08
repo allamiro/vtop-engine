@@ -1,8 +1,8 @@
 //! `manifest.write_version` in the running engine (#671, release B): the
-//! default writes the same 0.3 bytes as v0.8.0, the opt-in writes a 0.4
-//! manifest with its verification plan that this build verifies (keyed or
-//! not) and commits, and a 0.4 batch whose backend has no known method fails
-//! naming it.
+//! default (from v0.12.0, #743) writes a 0.4 manifest with its verification
+//! plan that this build verifies (keyed or not) and commits, an explicit
+//! `"0.3"` still writes the same 0.3 bytes as v0.8.0 and commits, and a 0.4
+//! batch whose backend has no known method fails naming it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -104,19 +104,60 @@ fn written(tenant: &str, version: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// With no `manifest:` section the engine stores exactly what the v0.8.0
-/// entry point writes for the same fields (`build_with_mac` +
-/// `to_json_bytes`, which `manifest_writer.rs` pins to the released binary's
-/// bytes): version 0.3, no plan.
+/// With no `manifest:` section the engine writes version 0.4 (#743): the
+/// plan its configuration implies, verified from the stored bytes, the
+/// digest the ledger recorded, and counted under 0.4.
 #[tokio::test]
-async fn the_default_engine_writes_03_unchanged() {
+async fn the_default_engine_writes_04() {
+    telemetry::init().unwrap();
+    let tenant = "default-writer-04";
     let dir = tempfile::tempdir().unwrap();
     let input = write_input(dir.path(), "a.log", 3);
-    let cfg = config(dir.path(), &input);
-    assert_eq!(cfg.manifest.write_version, ManifestWriteVersion::V0_3);
+    let mut cfg = config(dir.path(), &input);
+    cfg.engine.tenant = tenant.into();
+    assert_eq!(cfg.manifest.write_version, ManifestWriteVersion::V0_4);
+    let before = (written(tenant, "0.3"), written(tenant, "0.4"));
     let (row, bytes) = archive_one(cfg).await;
 
     let parsed = ParsedManifest::from_slice(&bytes).unwrap();
+    parsed.verify_authentication(None).unwrap();
+    let fields = parsed.fields();
+    assert_eq!(fields.version, "0.4");
+    // The mock backend reads back; `file_config` leaves size-only allowed.
+    assert_eq!(
+        fields.verification_plan,
+        Some(VerificationPlan {
+            method: "read_back".into(),
+            require_strong: false,
+        })
+    );
+    assert_eq!(
+        row.manifest_sha256.as_deref(),
+        Some(fields.manifest.sha256.as_str())
+    );
+    assert_eq!(
+        (written(tenant, "0.3"), written(tenant, "0.4")),
+        (before.0, before.1 + 1),
+        "one manifest counted, under version 0.4"
+    );
+}
+
+/// `manifest.write_version: "0.3"`, deprecated but accepted through 1.x
+/// (#743), still makes the engine store exactly what the v0.8.0 entry point
+/// writes for the same fields (`build_with_mac` + `to_json_bytes`, which
+/// `manifest_writer.rs` pins to the released binary's bytes): version 0.3,
+/// no plan. The engine verified it before committing, and it verifies again
+/// from the stored bytes.
+#[tokio::test]
+async fn an_engine_set_to_03_still_writes_03_unchanged_and_it_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_input(dir.path(), "a.log", 3);
+    let mut cfg = config(dir.path(), &input);
+    cfg.manifest.write_version = ManifestWriteVersion::V0_3;
+    let (row, bytes) = archive_one(cfg).await;
+
+    let parsed = ParsedManifest::from_slice(&bytes).unwrap();
+    parsed.verify_authentication(None).unwrap();
     assert_eq!(parsed.fields().version, "0.3");
     assert!(!String::from_utf8_lossy(&bytes).contains("verification_plan"));
     let legacy = builder_from(parsed.fields())

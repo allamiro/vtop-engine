@@ -2241,7 +2241,7 @@ impl<'a> Pipeline<'a> {
 
         // ---- Build + upload manifest ------------------------------------
         trace.begin(Stage::UploadManifest);
-        // `manifest.write_version` (#671 release B): 0.3 unless opted in.
+        // `manifest.write_version` (#671 release B): 0.4 unless set to 0.3 (#743).
         // A 0.4 plan names the method `validate --print-effective` and the
         // startup log print for this backend and algorithm; a backend with
         // none fails the batch rather than promising an unknown check.
@@ -12577,8 +12577,9 @@ mod tests {
             .get_object(row.manifest_uri.as_deref().unwrap())
             .await
             .unwrap();
-        let manifest: vtop_core::manifest::VtopManifest = serde_json::from_slice(&bytes).unwrap();
-        manifest.verify_self_hash().unwrap();
+        let parsed = ParsedManifest::from_slice(&bytes).unwrap();
+        parsed.verify_self_hash().unwrap();
+        let manifest = parsed.fields();
         let ProgressMarker::File {
             start_byte,
             end_byte,

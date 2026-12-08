@@ -1596,6 +1596,31 @@ In v0.12.0 so far:
   unchanged (autovacuum makes deleted rows' space reusable; the files do not
   shrink).
 
+- **Manifest version `0.4` is the default writer (#743).** An engine whose
+  config does not set `manifest.write_version` now writes `0.4` manifests,
+  which carry `verification_plan` and are hashed over the stored document.
+  Every release from v0.8.0 reads them (`verify-manifest`, `scrub` and an
+  engine's recovery), which is every release a supported upgrade or
+  downgrade reaches; v0.7.0 and earlier report them as tampered, and such an
+  engine recovering one of their batches replays it (duplicates, not loss).
+  `write_version: "0.3"` is deprecated: it still writes `0.3`, through 1.x,
+  with a WARN at every start and a `vtopctl validate` warning, and is
+  removed no earlier than 2.0. While the default applies, the startup line
+  naming the manifest version is a WARN that names the opt-out; setting
+  `"0.4"` acknowledges it and makes the line INFO. `manifest.mac` no longer
+  needs `write_version` set. Upgrade note:
+  - **If any engine, `vtopctl scrub`, auditor or other consumer of the
+    archive is still on v0.7.0 or earlier, set
+    `manifest.write_version: "0.3"` in every engine's config before
+    upgrading it to v0.12.0.** v0.10.0 and later honour the key; earlier
+    engines ignore it and write `0.3` (or older) anyway, so it can go in
+    ahead of the upgrade. Upgrade those readers to v0.8.0 or later, then
+    remove the key.
+  - Otherwise nothing is needed. Manifests already written are never
+    rewritten, and going back to `0.3` is a config change at the next start,
+    not a one-way step: every binary from v0.8.0 on, v0.11.x after a
+    downgrade included, verifies the `0.4` manifests this release wrote.
+
 - **Applied audit records name the actor from the log (#706).** From
   metadata feature level 9, each replica's applied record of an attributed
   cluster command carries `requested_by`, `requested_from` and `vouched_by`,
