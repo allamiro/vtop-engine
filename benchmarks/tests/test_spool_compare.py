@@ -498,7 +498,7 @@ def _stub_the_lab(monkeypatch, tmp_path):
              "host_disk": "fixture NVMe", "docker_platform": "Docker Engine", "docker_vm_cpus": 8,
              "docker_vm_kernel": "6.1"}
     monkeypatch.setattr(run.environment, "host_facts", lambda probe_disk=True: dict(facts))
-    monkeypatch.setattr(run.environment, "git", lambda *argv: "0" * 40)
+    monkeypatch.setattr(run.environment, "git", lambda *argv, **kw: "0" * 40)
     monkeypatch.setattr(run.environment, "config_drift", lambda paths: [])
     monkeypatch.setattr(run.lab, "engine_tree", lambda: "tree")
     monkeypatch.setattr(run.lab, "image_id", lambda image: "sha256:" + "1" * 64)

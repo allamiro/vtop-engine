@@ -286,6 +286,26 @@ fn search(
         .unwrap_or(Path::new("."));
     // Inode numbers are per filesystem, and a rename never crosses one.
     let dev = std::fs::metadata(dir).ok()?.dev();
+    candidates(dir, patterns, inode, dev)
+        .into_iter()
+        .find_map(|candidate| {
+            let file = continuity::open_regular(&candidate).ok()?;
+            proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
+        })
+}
+
+/// The paths [`search`] opens: the entries of `dir` and the files the
+/// source's `patterns` match that are regular files with the range's `inode`
+/// on `dir`'s filesystem (`dev`), each path once, the directory's own first.
+///
+/// [`proves`] makes the final decision; this keeps the search from opening
+/// anything else (a FIFO, a file of another inode, a file on another
+/// filesystem). Since `open_regular` stopped blocking on a FIFO (#938), an
+/// extra open no longer shows in what [`find`] returns, so this filter is
+/// tested on its own.
+#[cfg(unix)]
+fn candidates(dir: &std::path::Path, patterns: &[String], inode: u64, dev: u64) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
     let same_file = |md: &std::fs::Metadata| md.is_file() && md.ino() == inode && md.dev() == dev;
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -307,10 +327,7 @@ fn search(
             }
         }
     }
-    candidates.into_iter().find_map(|candidate| {
-        let file = continuity::open_regular(&candidate).ok()?;
-        proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
-    })
+    candidates
 }
 
 #[cfg(test)]
@@ -433,9 +450,12 @@ mod tests {
         assert_eq!(found, rotated);
     }
 
-    /// Only a regular file with the range's inode is ever opened: opening a
-    /// FIFO waits for a writer that never comes, and would stall the search
-    /// that goes through every candidate looking for the proven one.
+    /// The search finishes over a directory and a pattern holding FIFOs.
+    /// Opening a FIFO with a plain open waits for a writer that never comes;
+    /// since `open_regular` (#938) it no longer can, so this test no longer
+    /// shows whether a FIFO was opened. That nothing but a regular file with
+    /// the range's inode is opened is pinned on [`candidates`] by the tests
+    /// below.
     #[cfg(unix)]
     #[test]
     fn the_search_never_opens_what_is_not_a_regular_file() {
@@ -453,5 +473,110 @@ mod tests {
             find(&path, &patterns, u64::MAX, &content, 8, 0, None).map(|(found, _)| found)
         });
         assert_eq!(found, None);
+    }
+
+    /// A directory with the rotated file (`app.log.1`) and, beside it, a
+    /// regular file of another inode with the same bytes, a subdirectory and
+    /// a FIFO: the rotated path, its inode and the directory's device.
+    #[cfg(unix)]
+    fn rotated_among_others(dir: &std::path::Path) -> (PathBuf, u64, u64) {
+        let (at, inode, _) = file_in(dir, "app.log", b"one\ntwo\n");
+        let rotated = dir.join("app.log.1");
+        std::fs::rename(&at, &rotated).unwrap();
+        file_in(dir, "other.log", b"one\ntwo\n");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        fifo_in(dir, "a.fifo");
+        let dev = std::fs::metadata(dir).unwrap().dev();
+        (rotated, inode, dev)
+    }
+
+    /// Of everything in the directory, only the regular file with the range's
+    /// inode on the directory's filesystem is a candidate: each of the three
+    /// conditions is needed on its own.
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_of_the_ranges_inode_on_its_filesystem_are_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rotated, inode, dev) = rotated_among_others(dir.path());
+
+        assert_eq!(
+            candidates(dir.path(), &[], inode, dev),
+            vec![rotated],
+            "only the rotated file: not the other file, the subdirectory or the FIFO"
+        );
+        // The device alone keeps out a file that has the inode and is regular.
+        assert_eq!(
+            candidates(dir.path(), &[], inode, dev.wrapping_add(1)),
+            Vec::<PathBuf>::new(),
+            "nothing is on another device"
+        );
+        // The inode alone keeps out every regular file on the device.
+        let inodes: Vec<u64> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().ino())
+            .collect();
+        let unused = inodes.iter().copied().max().unwrap().wrapping_add(1);
+        assert!(!inodes.contains(&unused), "{unused} is an entry's inode");
+        assert_eq!(
+            candidates(dir.path(), &[], unused, dev),
+            Vec::<PathBuf>::new(),
+            "no entry has inode {unused}"
+        );
+    }
+
+    /// A file the directory scan lists and a pattern matches again is one
+    /// candidate, and a pattern adds nothing that is not the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_found_by_the_scan_and_by_a_pattern_is_one_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rotated, inode, dev) = rotated_among_others(dir.path());
+        let patterns = [dir.path().join("*").to_string_lossy().into_owned()];
+        assert_eq!(candidates(dir.path(), &patterns, inode, dev), vec![rotated]);
+    }
+
+    /// A file a pattern matches is a candidate only when it is the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_pattern_match_that_is_not_the_file_is_not_a_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let search = dir.path().join("search");
+        let elsewhere = dir.path().join("elsewhere");
+        let kept = dir.path().join("kept");
+        for made in [&search, &elsewhere, &kept] {
+            std::fs::create_dir(made).unwrap();
+        }
+        // The range's file is in neither the scanned directory nor the
+        // pattern's; the pattern matches only a file of another inode.
+        let (_, inode, _) = file_in(&kept, "app.log.1", b"one\ntwo\n");
+        let (_, other, _) = file_in(&elsewhere, "other.log", b"one\ntwo\n");
+        assert_ne!(other, inode);
+        let dev = std::fs::metadata(&search).unwrap().dev();
+        let patterns = [elsewhere.join("*").to_string_lossy().into_owned()];
+        assert_eq!(
+            candidates(&search, &patterns, inode, dev),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    /// The directory's own entries come first, then what the patterns add;
+    /// two paths of one inode are two candidates (either one proves).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_another_directory_is_listed_after_the_directorys_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        let (at, inode, _) = file_in(dir.path(), "app.log", b"one\ntwo\n");
+        let moved = old.join("app.log.1");
+        std::fs::rename(&at, &moved).unwrap();
+        let linked = dir.path().join("app.log.2");
+        std::fs::hard_link(&moved, &linked).unwrap();
+        let dev = std::fs::metadata(dir.path()).unwrap().dev();
+        let patterns = [old.join("*").to_string_lossy().into_owned()];
+        assert_eq!(
+            candidates(dir.path(), &patterns, inode, dev),
+            vec![linked, moved]
+        );
     }
 }

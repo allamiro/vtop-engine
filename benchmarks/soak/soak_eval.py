@@ -41,7 +41,7 @@ from pathlib import Path
 
 import soak_profile
 
-EVALUATOR_VERSION = 1
+EVALUATOR_VERSION = 2
 
 # The counters the evaluator reads from `metrics` (the driver sums each over
 # its labels). Names are the engine's own, as /metrics renders them.
@@ -51,10 +51,18 @@ M_VERIFY_FAILURES = "vtop_verification_failures_total"
 M_BATCH_SUM = "vtop_batch_duration_seconds_sum"
 M_BATCH_COUNT = "vtop_batch_duration_seconds_count"
 
-# A trend is fitted on at most this many bucket medians per engine lifetime,
-# so the pairwise fit stays small for 8,000 samples and noise within a bucket
-# is averaged away before it is fitted.
+# A trend is fitted on bucket medians, the window cut into this many buckets
+# (per engine lifetime, when pairs stay inside one), so the pairwise fit stays
+# small for 8,000 samples and noise within a bucket is averaged away before it
+# is fitted.
 MAX_BUCKETS_PER_LIFETIME = 240
+
+# An engine process is compared with the others on its peak only when it lived
+# long enough to reach one: at least this long, and half the median lifetime,
+# with at least this many samples. A process a fault replaced after 150 s
+# never left its warm-up, and its low peak would read as a drop.
+LIFETIME_MIN_SPAN_S = 600.0
+LIFETIME_MIN_SAMPLES = 10
 
 
 class InputError(ValueError):
@@ -83,13 +91,22 @@ class Criterion:
 
 @dataclass
 class Trend:
-    """A fitted trend over one series."""
+    """A fitted trend over one series.
+
+    `basis` says what was fitted: `buckets` (bucket medians, see theil_sen),
+    `lifetimes` (one peak per engine process, see lifetime_trend) or `process`
+    (bucket medians inside one process, when too few processes could be
+    compared; `window_s` is then capped at the longest process in the window).
+    """
 
     n_points: int
     n_pairs: int
     slope_per_s: float
     window_s: float
     level: float
+    basis: str = "buckets"
+    lifetimes_compared: int = 0
+    lifetimes_seen: int = 0
 
     @property
     def growth(self) -> float:
@@ -170,21 +187,32 @@ def counter_increase(values: list[float | None]) -> float:
     return total
 
 
-def theil_sen(points: list[tuple[float, float, int]], window: tuple[float, float], min_pairs: int) -> Trend | None:
+def theil_sen(
+    points: list[tuple[float, float, int]],
+    window: tuple[float, float],
+    min_pairs: int,
+    scope: str = "lifetime",
+) -> Trend | None:
     """The Theil-Sen trend of (time, value, lifetime) points inside `window`.
 
-    Points are first reduced to the median of each time bucket, per engine
-    lifetime, and slopes are taken only between buckets of the same lifetime:
-    an engine that restarts drops its memory and open files back to where they
-    started, and that is not a trend. The median of the pairwise slopes does not
-    move for a burst while a fault is active, which a least-squares line would.
-    Returns None when there are fewer than `min_pairs` usable pairs, so the
-    caller can fail the criterion instead of passing on nothing.
+    Points are first reduced to the median of each time bucket. With
+    `scope="lifetime"` that is per engine lifetime, and slopes are taken only
+    between buckets of the same lifetime: an engine that restarts drops its
+    memory and open files back to where they started, and that is not a trend.
+    With `scope="run"` the lifetimes are ignored and buckets pair across
+    restarts, which is what a series that persists across one (the ledger on
+    disk) needs: one that steps up at each restart and is flat in between is
+    growth. The median of the pairwise slopes does not move for a burst while a
+    fault is active, which a least-squares line would. Returns None when there
+    are fewer than `min_pairs` usable pairs, so the caller can fail the
+    criterion instead of passing on nothing.
     """
+    if scope not in ("lifetime", "run"):
+        raise ValueError(f"unknown trend scope {scope!r}")
     low, high = window
     if high <= low:
         return None
-    inside = [(t, v, life) for t, v, life in points if low <= t <= high]
+    inside = [(t, v, life if scope == "lifetime" else 0) for t, v, life in points if low <= t <= high]
     if not inside:
         return None
     width = max((high - low) / MAX_BUCKETS_PER_LIFETIME, 1e-9)
@@ -213,6 +241,83 @@ def theil_sen(points: list[tuple[float, float, int]], window: tuple[float, float
         slope_per_s=statistics.median(slopes),
         window_s=high - low,
         level=statistics.median(v for _, v, _ in reduced),
+    )
+
+
+def lifetime_trend(
+    points: list[tuple[float, float, int]],
+    window: tuple[float, float],
+    min_lifetimes: int,
+    min_pairs: int,
+) -> Trend | None:
+    """The trend of a process-local series (memory, open files) across engine
+    processes: each process inside `window` is summarised by its peak, and the
+    Theil-Sen slope is taken over the (start, peak) pairs of the processes that
+    are comparable.
+
+    A process counts when it began inside the window (the one running when the
+    window opened has a peak the window cut off) and lived long enough to reach
+    a peak (LIFETIME_MIN_SPAN_S, half the median lifetime, LIFETIME_MIN_SAMPLES).
+    The peak, not a late median: every process starts with a warm-up ramp, and
+    the peak is where the ramp ends; a one-sample spike is no worse than a
+    spike in any other process.
+
+    With fewer than `min_lifetimes` comparable processes (a short run, or one
+    the engine was rarely restarted in) the series is judged inside each process
+    with `theil_sen`, and the slope is extrapolated over the longest process in
+    the window, not the whole window: a slope inside a process says how fast a
+    process grows, and no process lived longer than that. Returns None when
+    there is nothing to fit.
+    """
+    low, high = window
+    if high <= low:
+        return None
+    first: dict[int, float] = {}
+    by_life: dict[int, list[tuple[float, float]]] = {}
+    for t, v, life in points:
+        first[life] = min(first.get(life, t), t)
+        if low <= t <= high:
+            by_life.setdefault(life, []).append((t, v))
+    if not by_life:
+        return None
+    spans = {life: max(t for t, _ in pts) - min(t for t, _ in pts) for life, pts in by_life.items()}
+    began_inside = [life for life in by_life if first[life] >= low]
+    if began_inside:
+        floor = max(LIFETIME_MIN_SPAN_S, 0.5 * statistics.median(spans[life] for life in began_inside))
+    else:
+        floor = math.inf
+    comparable = sorted(
+        (first[life], max(v for _, v in by_life[life]), len(by_life[life]))
+        for life in began_inside
+        if spans[life] >= floor and len(by_life[life]) >= LIFETIME_MIN_SAMPLES
+    )
+    if len(comparable) < min_lifetimes:
+        within = theil_sen(points, window, min_pairs, scope="lifetime")
+        if within is None:
+            return None
+        within.basis = "process"
+        within.window_s = min(high - low, max(spans.values()))
+        within.lifetimes_compared = len(comparable)
+        within.lifetimes_seen = len(began_inside)
+        return within
+    # Lifetimes are already coarse, so every pair counts: no gap rule.
+    slopes = [
+        (pj - pi) / (sj - si)
+        for i, (si, pi, _) in enumerate(comparable)
+        for sj, pj, _ in comparable[i + 1 :]
+        if sj > si
+    ]
+    if not slopes:
+        return None
+    return Trend(
+        n_points=sum(n for _, _, n in comparable),
+        n_pairs=len(slopes),
+        slope_per_s=statistics.median(slopes),
+        window_s=high - low,
+        level=statistics.median(peak for _, peak, _ in comparable),
+        basis="lifetimes",
+        lifetimes_compared=len(comparable),
+        lifetimes_seen=len(began_inside),
     )
 
 
@@ -564,11 +669,48 @@ def check_enospc(profile: dict, samples: list[dict], events: list[dict]) -> Crit
     )
 
 
+def _duration(seconds: float) -> str:
+    if seconds >= 3600:
+        return f"{seconds / 3600:.1f} h"
+    if seconds >= 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds:.0f} s"
+
+
+def _fit(profile: dict, points: list[tuple[float, float, int]], window: tuple[float, float], scope: str):
+    criteria = profile["criteria"]
+    if scope == "lifetime":
+        return lifetime_trend(points, window, soak_profile.trend_min_lifetimes(profile), criteria["trend_min_pairs"])
+    return theil_sen(points, window, criteria["trend_min_pairs"], scope="run")
+
+
+def _trend_observed(trend: Trend, unit: str, min_lifetimes: int) -> str:
+    pct = "unbounded" if math.isinf(trend.growth_pct) else f"{trend.growth_pct:+.1f}%"
+    growth, level = _fmt(trend.growth, unit), _fmt(trend.level, unit)
+    if trend.basis == "lifetimes":
+        return (
+            f"{growth} over the window ({pct}) from a level of {level} (median per-lifetime peak); "
+            f"{trend.lifetimes_compared} of {trend.lifetimes_seen} lifetimes compared, {trend.n_pairs} pairs"
+        )
+    if trend.basis == "process":
+        return (
+            f"{growth} over {_duration(trend.window_s)}, the longest engine process in the window ({pct}), "
+            f"from a level of {level}; judged within one engine process, as {trend.lifetimes_compared} "
+            f"lifetime(s) were comparable and {min_lifetimes} are needed to compare across them; "
+            f"{trend.n_points} samples, {trend.n_pairs} pairs"
+        )
+    return (
+        f"{growth} over the window ({pct}) from a level of {level}; fitted across the run, restarts included; "
+        f"{trend.n_points} samples, {trend.n_pairs} pairs"
+    )
+
+
 def check_trends(profile: dict, samples: list[dict], events: list[dict]) -> list[Criterion]:
     criteria = profile["criteria"]
     duration = profile["duration_s"]
     fraction = criteria["trend_window_fraction"]
     window = (duration * (1 - fraction), float(duration))
+    min_lifetimes = soak_profile.trend_min_lifetimes(profile)
     out = []
     for name, meta in soak_profile.TREND_SERIES.items():
         limits = criteria["trend"][name]
@@ -577,29 +719,22 @@ def check_trends(profile: dict, samples: list[dict], events: list[dict]) -> list
             f"or {_fmt(limits['min_abs_growth'], meta['unit'])}"
         )
         title = f"{meta['label']} shows no growth trend"
-        trend = theil_sen(series_points(profile, samples, events, name), window, criteria["trend_min_pairs"])
+        trend = _fit(profile, series_points(profile, samples, events, name), window, meta["scope"])
         if trend is None:
-            out.append(
-                Criterion(
-                    f"trend_{name}",
-                    title,
-                    False,
-                    "too few points to fit a trend",
-                    expected,
-                    "a trend needs samples from one engine process across the window; "
-                    f"at least {criteria['trend_min_pairs']} pairs of buckets",
-                )
+            needs = (
+                f"at least {criteria['trend_min_pairs']} pairs of buckets inside one engine process across the window"
+                if meta["scope"] == "lifetime"
+                else f"at least {criteria['trend_min_pairs']} pairs of buckets across the window"
             )
+            out.append(Criterion(f"trend_{name}", title, False, "too few points to fit a trend", expected, needs))
             continue
         grew = trend.growth > limits["min_abs_growth"] and trend.growth_pct > limits["max_growth_pct"]
-        pct = "unbounded" if math.isinf(trend.growth_pct) else f"{trend.growth_pct:+.1f}%"
         out.append(
             Criterion(
                 f"trend_{name}",
                 title,
                 not grew,
-                f"{_fmt(trend.growth, meta['unit'])} over the window ({pct}) from a level of "
-                f"{_fmt(trend.level, meta['unit'])}; {trend.n_points} samples, {trend.n_pairs} pairs",
+                _trend_observed(trend, meta["unit"], min_lifetimes),
                 expected,
             )
         )
@@ -655,19 +790,60 @@ def check_rate(profile: dict, samples: list[dict], events: list[dict]) -> Criter
     )
 
 
+def prune_drained(event: dict) -> bool | None:
+    """Whether a successful scheduled prune left nothing behind it: True when
+    its last pass deleted fewer rows than its limit, False when it stopped at
+    its cap, None when it cannot be told. The driver records `drained`; for an
+    event without it (evidence from before the driver looped) a run that
+    deleted the CLI's default limit stopped at its cap."""
+    if isinstance(event.get("drained"), bool):
+        return event["drained"]
+    if "drained" in event:
+        return None
+    deleted = event.get("deleted")
+    if not isinstance(deleted, (int, float)) or isinstance(deleted, bool):
+        return None
+    limit = event.get("limit") or soak_profile.DEFAULT_PRUNE_LIMIT
+    return deleted < limit
+
+
 def check_prune(profile: dict, events: list[dict]) -> Criterion:
+    """`prune-ledger` deletes at most its limit a pass, so a schedule that runs
+    it is only keeping the ledger pruned when a run drains what is eligible.
+    The first 72 hour run's prunes hit their cap of 500 on 68 of 71 runs, the
+    ledger grew by 30 MiB, and this criterion passed because it only counted
+    runs. A run that did not drain is now a finding: the last one decides,
+    since a backlog that was caught up with is no longer one."""
     prunes = [e for e in events if e.get("kind") == "prune"]
     failed = [e for e in prunes if not e.get("ok")]
+    succeeded = [e for e in prunes if e.get("ok")]
     wanted = profile["duration_s"] / profile["prune_interval_s"]
     minimum = profile["criteria"]["min_prune_fraction"] * wanted
-    ok = len(prunes) - len(failed)
-    deleted = sum(e.get("deleted") or 0 for e in prunes if e.get("ok"))
+    ok = len(succeeded)
+    deleted = sum(e.get("deleted") or 0 for e in succeeded)
+    observed = f"{ok} succeeded, {len(failed)} failed, {deleted} ledger rows deleted"
+    drained = [prune_drained(e) for e in succeeded]
+    last_drained = drained[-1] if drained else None
+    capped = sum(1 for d in drained if d is False)
+    streak = 0
+    for d in reversed(drained):
+        if d is not False:
+            break
+        streak += 1
+    if last_drained is False:
+        observed += (
+            f"; the last {streak} run(s) ended at their cap ({capped} of {ok} in all): "
+            "the ledger is not being kept pruned"
+        )
+    elif succeeded and last_drained is None:
+        observed += "; the last run's deleted count could not be read, so whether it drained is unknown"
     return Criterion(
         "ledger_prune",
         "prune-ledger ran on its schedule and succeeded",
-        not failed and ok >= minimum,
-        f"{ok} succeeded, {len(failed)} failed, {deleted} ledger rows deleted",
-        f"at least {minimum:.0f} runs, none failed",
+        not failed and ok >= minimum and last_drained is True,
+        observed,
+        f"at least {minimum:.0f} runs, none failed, and the last one drained what was eligible "
+        "(its final pass deleted fewer rows than its limit)",
         "; ".join(str(e.get("detail", ""))[:160] for e in failed[:3]),
     )
 

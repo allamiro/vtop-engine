@@ -319,7 +319,7 @@ def source_line(m: Measured, doc_dir: str) -> str:
     csv_rel = os.path.relpath(os.path.join(m.run_dir, f"{m.spec.kind.name}.csv"), doc_dir)
     return (f"Source: `{m.env['run_id']}` ([{os.path.basename(csv_rel)}]({csv_rel})), the `{m.name}` kind, plan "
             f"`{m.env['plan'].get('name')}`, host class `{c.get('host_class')}`, {m.env['started_at'][:10]}, "
-            f"VTOP `{str(c.get('vtop_commit'))[:12]}`.")
+            f"VTOP `{str(c.get('vtop_commit'))[:12]}`{creport.harness_note(m.env)}.")
 
 
 def chart_spec(chart: SummaryChart, m: Measured) -> creport.Chart:

@@ -38,11 +38,13 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+from compare_common import environment as cenv  # noqa: E402
 from kafka_compare import failover_schema as fschema  # noqa: E402
 from kafka_compare import failover_stats as fstats  # noqa: E402
 from kafka_compare import host_noise, perftool, schema  # noqa: E402
@@ -60,6 +62,13 @@ CLIENT_HEAP = phase1.CLIENT_HEAP
 WARMUP_S = 5
 PRE_S = 30
 POST_S = 60
+# The "after" latency window: records due before this long after the fault (and acknowledged at or after it).
+LATENCY_AFTER_MS = 30_000
+# Under this share of the offered rate acknowledged in the "before" window, the row's note says the producer was
+# behind its schedule before the fault (#597): an ok row, the queueing named.
+BEHIND_SHARE = 0.95
+LATENCY_WINDOWS = ("before: acknowledged in the 30 s before the fault; after: acknowledged at or after it and due "
+                   "before 30 s after it")
 HEAL_AFTER_S = 30
 STOP_GRACE_S = 30
 BIN_MS = 100
@@ -130,9 +139,9 @@ def check_equal_limits() -> dict[str, str]:
 
 
 def engine_commit() -> str:
-    """The last commit that changed what the VTOP image is built from: the image is
-    tagged by it, so documentation and harness commits do not force a rebuild."""
-    return phase1.git("log", "-1", "--format=%H", "--", "crates", "Cargo.toml", "Cargo.lock", "docker")
+    """The last commit that changed what the VTOP image is built from (or VTOP_ENGINE_REF, checked against
+    the checkout): the image is tagged by it, so documentation and harness commits do not force a rebuild."""
+    return cenv.engine_commit()
 
 
 def ensure_vtop_image(rebuild: bool) -> str:
@@ -154,6 +163,8 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
     c["vtop_commit"] = engine_commit()
     c["harness_commit"] = phase1.git("rev-parse", "HEAD")
     c["profile"] = PROFILE
+    # Which records each latency window holds (#597); a run without the key selected both by intended send time.
+    c["latency_windows"] = LATENCY_WINDOWS
     # The HA cluster has no `group_commit:` axis (#752); the throughput run's record of one is not its own.
     c.pop("vtop_group_commit", None)
     c["client"] = "kafka-verifiable-producer (JVM) vs vtop-node produce (native); NOT the same client path"
@@ -174,7 +185,8 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
                            "every other producer setting at the client default"]
     c.pop("consumer_props", None)
     env["kind"] = "failover"
-    env["label"] = "single host, Docker Desktop; indicative, not a production benchmark"
+    env["label"] = cenv.host_label(c.get("docker_platform", ""))
+    env.pop("harness_commit", None)  # recorded in `comparable` for this kind, as shipped
     env["configs"] = {
         "kafka_compose": phase1._read(os.path.join(HERE, "compose.kafka.yml")),
         "vtop_compose": phase1._read(os.path.join(HERE, "compose.vtop-ha.yml")),
@@ -677,6 +689,17 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
     return acks, {"origin_ms": origin_ms, "fault_vm_ms": fault_vm_ms, "finished": finished, "how": how}
 
 
+def behind_schedule_note(acks: Iterable[fstats.AckEvent], fault_ms: float, offered: float) -> str:
+    """The note for a producer acknowledged at under BEHIND_SHARE of the offered rate in the "before" window, so
+    its schedule ran ahead of it into the fault; empty otherwise."""
+    records = sum(event.records for event in acks if fault_ms - PRE_S * 1000 <= event.t_ms < fault_ms)
+    rate = records / PRE_S
+    if rate >= BEHIND_SHARE * offered:
+        return ""
+    return (f"producer behind schedule: acked {rate:,.0f}/s of {offered:,.0f}/s in the {PRE_S} s before the "
+            "fault")
+
+
 def run_rep(ctx: dict, system: str, fault: str, rep: int) -> None:
     tag = f"{system}-{fault}-{rep}"
     raw = os.path.join(ctx["work"], tag)
@@ -698,9 +721,14 @@ def run_rep(ctx: dict, system: str, fault: str, rep: int) -> None:
         if gap is None:
             raise Refused("nothing was acknowledged after the fault within the post-fault window: no recovery")
         latencies = fstats.record_latencies(acks, times["origin_ms"], ctx["rate"])
-        p99_before = fstats.window_percentile(latencies, fault_vm_ms - PRE_S * 1000, fault_vm_ms, 99)
-        p99_after = fstats.window_percentile(latencies, fault_vm_ms, fault_vm_ms + 30_000, 99)
-        p50_after = fstats.window_percentile(latencies, fault_vm_ms, fault_vm_ms + 30_000, 50)
+        # "Before" is what was acknowledged before the fault; a record due before it but acknowledged after it is
+        # the fault's, so it is in "after" (#597, recorded as comparable.latency_windows).
+        p99_before = fstats.acked_window_percentile(latencies, fault_vm_ms - PRE_S * 1000, fault_vm_ms, 99)
+        p99_after = fstats.affected_percentile(latencies, fault_vm_ms, LATENCY_AFTER_MS, 99)
+        p50_after = fstats.affected_percentile(latencies, fault_vm_ms, LATENCY_AFTER_MS, 50)
+        behind = behind_schedule_note(acks, fault_vm_ms, ctx["rate"])
+        if behind:
+            row["note"] = "; ".join(filter(None, (row.get("note"), behind)))
         row.update(status="ok", unavailability_ms=round(gap.gap_ms, 1), gap_start_ms=round(gap.start_rel_ms, 1),
                    baseline_max_gap_ms=round(fstats.max_gap(ack_times, fault_vm_ms - PRE_S * 1000, fault_vm_ms), 1),
                    p99_before_ms=None if p99_before is None else round(p99_before, 1),

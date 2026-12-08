@@ -38,6 +38,46 @@ def test_capturing_the_environment_never_removes_a_volume(monkeypatch):
     assert not [args for args in calls if any("kc-fsprobe" in part for part in args)]
 
 
+def _docker_says(platform_name):
+    import json
+
+    def fake_sh(args, **_kwargs):
+        if args[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(args, 0, '{"NCPU": 8}', "")
+        if args[:2] == ["docker", "version"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({"Server": {"Platform": {"Name": platform_name}}}),
+                                               "")
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(args, 0, '[{"Id": "sha256:00"}]', "")
+        if args[0] == "git":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "Filesystem Type\n/dev/vda1 ext4 1 1 1 1% /probe\n", "")
+
+    return fake_sh
+
+
+@pytest.mark.parametrize("platform_name, where", [("Docker Engine - Community", "single Linux host, Docker Engine"),
+                                                  ("Docker Desktop 4.99.0 (1)", "single host, Docker Desktop")])
+def test_the_throughput_and_failover_labels_are_the_platform_docker_named(platform_name, where, monkeypatch):
+    # #596, #597: both said "Docker Desktop" on the AWS round's native Linux Docker Engine.
+    from compare_common import environment as cenv
+    from kafka_compare import failover
+
+    monkeypatch.setattr(run, "sh", _docker_says(platform_name))
+    monkeypatch.setattr(cenv, "engine_commit", lambda: "e" * 40)
+    monkeypatch.setattr(cenv, "harness_commit", lambda: "h" * 40)
+    monkeypatch.setattr(cenv, "worktree_dirty", lambda: False)
+    env = run.capture_environment("r", {}, "vtop-bench:x", {"cpus": "2"}, "d")
+    assert env["label"].startswith(where + ";")
+    # The engine's commit is vtop_commit; the checkout is harness_commit, beside `comparable` (#596).
+    assert env["comparable"]["vtop_commit"] == "e" * 40 and env["harness_commit"] == "h" * 40
+    assert "harness_commit" not in env["comparable"] and env["worktree_dirty"] is False
+    failed_over = failover.capture_environment("r", {}, "vtop-bench:x", {"cpus": "2"}, "d")
+    assert failed_over["label"].startswith(where + ";")
+    # The failover kind keeps its harness commit in `comparable`, as shipped.
+    assert failed_over["comparable"]["vtop_commit"] == "e" * 40 and "harness_commit" not in failed_over
+
+
 def test_host_memory_falls_back_to_sysconf_without_the_macos_sysctl(monkeypatch):
     monkeypatch.setattr(run, "_sysctl", lambda _name: "")
     monkeypatch.setattr(run.os, "sysconf", lambda name: {"SC_PHYS_PAGES": 1000, "SC_PAGE_SIZE": 4096}[name])
