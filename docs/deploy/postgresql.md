@@ -85,6 +85,9 @@ changes. The full rollout, grants and schema rules are in
     listed; the next scheduled run picks up anything that leaves behind.
     Small passes keep each digest, and each hold of the table, small.
 
+    Keep autovacuum on for `batches`: on PostgreSQL the table's files level
+    off at their largest size rather than shrink.
+
 ## Verify it works
 
 - The engine logs at every start that it is single-instance on this database.
