@@ -421,9 +421,9 @@ mod tests {
     fn connector_without_certificate(server_ca: &Ca) -> TlsConnector {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(server_ca.der.clone()).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let config = rustls::ClientConfig::builder_with_provider(
+            vtop_meta::transport::tls::crypto_provider(),
+        )
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
