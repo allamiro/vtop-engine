@@ -1,12 +1,14 @@
 //! The HTTP client both signals are sent with.
 //!
 //! It is the hyper 1 + hyper-rustls stack the aws-sdk already puts in the
-//! binary, so OTLP adds no HTTP or TLS crate. TLS uses rustls's `ring`
-//! provider, pinned here as at every other construction site in the
-//! workspace, with the system's root certificates (`SSL_CERT_FILE` and
-//! `SSL_CERT_DIR` name others). Certificate verification cannot be turned off.
+//! binary, so OTLP adds no HTTP or TLS crate. TLS uses rustls's `aws-lc-rs`
+//! provider (`crate::tls::crypto_provider`), pinned here as at every other
+//! construction site in the workspace, with the system's root certificates
+//! (`SSL_CERT_FILE` and `SSL_CERT_DIR` name others). Certificate
+//! verification cannot be turned off. The client offers the hybrid
+//! post-quantum group X25519MLKEM768 first and X25519 beside it, so a
+//! collector without the hybrid group still connects on X25519.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
@@ -29,11 +31,9 @@ pub(crate) struct OnRuntime {
 impl OnRuntime {
     pub(crate) fn new(timeout: Duration, runtime: tokio::runtime::Handle) -> Result<Self, String> {
         use hyper_rustls::ConfigBuilderExt;
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?;
+        let builder = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?;
         // No system roots is not fatal: a plain http:// collector (the usual
         // in-cluster or sidecar shape) needs none, and an https:// one then
         // fails its exports with a certificate error that says why.

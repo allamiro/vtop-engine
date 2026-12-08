@@ -55,6 +55,17 @@ print(con.execute("PRAGMA user_version").fetchone()[0])
 PY
 }
 
+# vacuum_mode <state.db>: the file's `PRAGMA auto_vacuum` (0 NONE, 2
+# INCREMENTAL), read only. From v0.12.0 a new ledger is created at 2, and an
+# existing one keeps the mode it has (#726).
+vacuum_mode() {
+  python3 -I - "$1" << 'PY'
+import sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(con.execute("PRAGMA auto_vacuum").fetchone()[0])
+PY
+}
+
 # batch_states <state.db>: "<batch_id> <state>" per row, sorted.
 batch_states() {
   python3 -I - "$1" << 'PY'

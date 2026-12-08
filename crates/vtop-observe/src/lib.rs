@@ -34,6 +34,7 @@ pub mod logging;
 pub mod otel;
 pub mod readiness;
 pub mod server;
+mod tls;
 
 pub use readiness::{Readiness, ReadinessGate};
 pub use server::{

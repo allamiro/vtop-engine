@@ -54,14 +54,13 @@ pub fn server_material(paths: &TlsPaths) -> Result<ServerTlsMaterial, String> {
 /// TLS 1.3 mTLS client config for the produce/fetch and replica planes.
 pub fn client_config(paths: &TlsPaths) -> Result<Arc<rustls::ClientConfig>, String> {
     let material = meta_material(paths)?;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|error| error.to_string())?
-    .with_root_certificates(material.trust_roots)
-    .with_client_auth_cert(material.certificate_chain, material.private_key)
-    .map_err(|error| error.to_string())?;
+    let config =
+        rustls::ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(material.trust_roots)
+            .with_client_auth_cert(material.certificate_chain, material.private_key)
+            .map_err(|error| error.to_string())?;
     Ok(Arc::new(config))
 }
 

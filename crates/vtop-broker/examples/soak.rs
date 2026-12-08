@@ -241,17 +241,16 @@ async fn start(broker: Arc<LocalBroker>) -> Result<Harness, String> {
     server_roots
         .add(server_identity.cert.der().clone())
         .map_err(|e| e.to_string())?;
-    let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(server_roots)
-    .with_client_auth_cert(
-        vec![client_identity.cert.der().clone()],
-        private_key(&client_identity),
-    )
-    .map_err(|e| e.to_string())?;
+    let client_tls =
+        rustls::ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(server_roots)
+            .with_client_auth_cert(
+                vec![client_identity.cert.der().clone()],
+                private_key(&client_identity),
+            )
+            .map_err(|e| e.to_string())?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
