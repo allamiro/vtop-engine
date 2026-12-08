@@ -35,8 +35,8 @@ use crate::transport::wire::{
     PeerVoteRequest, PeerVoteResponse, TransportError, TransportResult, WireLogId,
 };
 use async_trait::async_trait;
-use openraft::error::{RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::error::{RPCError, RaftError, Timeout, Unreachable};
+use openraft::network::{Backoff, RPCOption, RPCTypes, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
@@ -66,6 +66,19 @@ const RERESOLVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 /// this runs on its failure path. Generous next to that and still finite —
 /// the point is that it ends, not that it is fast.
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long replication to a peer pauses after the peer could not be reached
+/// (refused, reset, a failed handshake), when the node does not set it.
+///
+/// openraft's own default is 500 ms, and nothing is sent to the peer during
+/// it. With the default timers that is longer than the follower's whole
+/// election timeout (300 to 600 ms), so a single transient failure on one
+/// heartbeat made the follower campaign and, with no pre-vote in openraft
+/// 0.9, depose a healthy leader: the "knows of no leader" and "0 simultaneous
+/// leaders" failures of the chaos campaign (run 48055993244, scenario 07).
+/// A node sets this to its heartbeat interval (see `start_meta_node`); this
+/// default is the default heartbeat interval.
+pub const DEFAULT_UNREACHABLE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(60);
 
 /// Peer address directory keyed by Raft node id.
 #[derive(Clone, Debug, Default)]
@@ -265,6 +278,8 @@ pub struct TlsRaftNetworkFactory {
     /// too — a plane is one transport in both directions.
     material: Option<Arc<TlsMaterialOwned>>,
     source: NodeId,
+    /// Pause after an `Unreachable` peer before replication tries it again.
+    unreachable_backoff: std::time::Duration,
 }
 
 /// Cloneable TLS material (rustls private keys use `clone_key`).
@@ -298,7 +313,19 @@ impl TlsRaftNetworkFactory {
             directory,
             material: material.map(|material| Arc::new(TlsMaterialOwned::from_material(material))),
             source,
+            unreachable_backoff: DEFAULT_UNREACHABLE_BACKOFF,
         }
+    }
+
+    /// Pause replication to an unreachable peer for `backoff` before trying
+    /// it again, instead of [`DEFAULT_UNREACHABLE_BACKOFF`].
+    ///
+    /// Keep it well below the election timeout: a follower hears nothing
+    /// from the leader for the failed RPC's deadline plus this pause plus up
+    /// to one tick, and if that passes its election timeout it campaigns.
+    pub fn with_unreachable_backoff(mut self, backoff: std::time::Duration) -> Self {
+        self.unreachable_backoff = backoff;
+        self
     }
 }
 
@@ -372,6 +399,7 @@ impl RaftNetworkFactory<MetaRaftTypeConfig> for TlsRaftNetworkFactory {
             material: self.material.clone(),
             source: self.source,
             target,
+            unreachable_backoff: self.unreachable_backoff,
         }
     }
 }
@@ -381,6 +409,7 @@ pub struct TlsRaftNetwork {
     material: Option<Arc<TlsMaterialOwned>>,
     source: NodeId,
     target: NodeId,
+    unreachable_backoff: std::time::Duration,
 }
 
 impl TlsRaftNetwork {
@@ -450,6 +479,38 @@ impl TlsRaftNetwork {
         self.unreachable(error)
     }
 
+    /// The error openraft is given for an exchange that did not answer.
+    ///
+    /// A deadline that ran out is a TIMEOUT, not an unreachable peer. The two
+    /// are handled differently: openraft retries a timed-out append on the
+    /// next heartbeat, but it stops sending to an unreachable peer for a whole
+    /// backoff. This adapter's own deadline equals openraft's (the heartbeat
+    /// interval, 60 ms) and is polled first, so it usually won the race and a
+    /// slow heartbeat on a loaded host was reported as unreachable: 500 ms of
+    /// silence to that follower, past its election timeout (chaos campaign
+    /// run 48055993244, scenario 07, runs 865 and 1383). The peer's name is
+    /// still looked up again, as for any failure.
+    fn failed(
+        &self,
+        action: RPCTypes,
+        failure: RpcFailure,
+    ) -> RPCError<NodeId, EmptyNode, RaftError<NodeId>> {
+        match failure {
+            RpcFailure::Deadline(timeout) => {
+                let directory = self.directory.clone();
+                let target = self.target;
+                tokio::spawn(async move { directory.re_resolve(target).await });
+                RPCError::Timeout(Timeout {
+                    action,
+                    id: self.source,
+                    target: self.target,
+                    timeout,
+                })
+            }
+            RpcFailure::Transport(error) => self.unreachable_and_re_resolve(error),
+        }
+    }
+
     fn client(
         &self,
     ) -> Result<(PeerClient, SocketAddr), RPCError<NodeId, EmptyNode, RaftError<NodeId>>> {
@@ -471,6 +532,13 @@ impl TlsRaftNetwork {
 }
 
 impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
+    /// A short, constant pause after an unreachable peer, set from the
+    /// heartbeat interval; see [`DEFAULT_UNREACHABLE_BACKOFF`] for why
+    /// openraft's 500 ms default cost a healthy leader its term.
+    fn backoff(&self) -> Backoff {
+        Backoff::new(std::iter::repeat(self.unreachable_backoff))
+    }
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<MetaRaftTypeConfig>,
@@ -481,7 +549,7 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
         let response =
             match with_rpc_deadline(option.hard_ttl(), client.append(addr, &request)).await {
                 Ok(response) => response,
-                Err(error) => return Err(self.unreachable_and_re_resolve(error)),
+                Err(failure) => return Err(self.failed(RPCTypes::AppendEntries, failure)),
             };
         append_from_wire(response).map_err(|e| self.unreachable(e))
     }
@@ -496,7 +564,7 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
         let response = match with_rpc_deadline(option.hard_ttl(), client.vote(addr, &request)).await
         {
             Ok(response) => response,
-            Err(error) => return Err(self.unreachable_and_re_resolve(error)),
+            Err(failure) => return Err(self.failed(RPCTypes::Vote, failure)),
         };
         vote_resp_from_wire(response).map_err(|e| self.unreachable(e))
     }
@@ -538,20 +606,36 @@ fn install_unreachable(
     RPCError::Unreachable(Unreachable::new(&io::Error::other(error.to_string())))
 }
 
-async fn with_rpc_deadline<T, E, F>(
-    deadline: std::time::Duration,
-    fut: F,
-) -> Result<T, TransportError>
+/// Why a peer exchange produced no answer.
+#[derive(Debug)]
+enum RpcFailure {
+    /// The deadline openraft gave the exchange ran out first.
+    Deadline(std::time::Duration),
+    /// The transport failed: refused, reset, TLS, a frame that would not
+    /// decode.
+    Transport(TransportError),
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline(deadline) => {
+                write!(f, "peer RPC exceeded hard deadline ({deadline:?})")
+            }
+            Self::Transport(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+async fn with_rpc_deadline<T, E, F>(deadline: std::time::Duration, fut: F) -> Result<T, RpcFailure>
 where
     F: std::future::Future<Output = Result<T, E>>,
     E: Into<TransportError>,
 {
     match tokio::time::timeout(deadline, fut).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.into()),
-        Err(_) => Err(TransportError::Protocol(format!(
-            "peer RPC exceeded hard deadline ({deadline:?})"
-        ))),
+        Ok(Err(error)) => Err(RpcFailure::Transport(error.into())),
+        Err(_) => Err(RpcFailure::Deadline(deadline)),
     }
 }
 
@@ -1011,5 +1095,134 @@ mod tests {
             MemberVersion::Unreachable(_)
         ));
         task.abort();
+    }
+
+    /// A peer server that takes every request and never answers it: a peer on
+    /// a host too loaded to reply inside the heartbeat deadline.
+    struct Silent;
+
+    #[async_trait]
+    impl PeerRpcHandler for Silent {
+        async fn handle_vote(&self, _: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {
+            std::future::pending().await
+        }
+        async fn handle_append(&self, _: PeerAppendRequest) -> TransportResult<PeerAppendResponse> {
+            std::future::pending().await
+        }
+        async fn handle_install(
+            &self,
+            _: PeerInstallRequest,
+        ) -> TransportResult<PeerInstallResponse> {
+            std::future::pending().await
+        }
+    }
+
+    fn empty_append() -> AppendEntriesRequest<MetaRaftTypeConfig> {
+        AppendEntriesRequest {
+            vote: Vote::new_committed(1, 1),
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        }
+    }
+
+    /// A heartbeat that runs out its deadline is a timeout; only a peer that
+    /// cannot be reached at all is unreachable.
+    ///
+    /// openraft retries a timed-out append on the next heartbeat but sends
+    /// nothing to an unreachable peer for a whole backoff. Reporting every
+    /// slow heartbeat as unreachable silenced a live follower past its
+    /// election timeout, and its campaign deposed the leader (chaos campaign
+    /// run 48055993244, scenario 07, runs 865 and 1383). Before the fix the
+    /// first assertion failed: the slow peer came back `Unreachable`.
+    #[tokio::test]
+    async fn a_heartbeat_past_its_deadline_is_a_timeout_and_a_refused_one_is_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::transport::peer::PeerServer::plaintext(MetaNodeId(2), Arc::new(Silent));
+        let task = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let directory = PeerDirectory::new();
+        for (id, addr) in [(2, addr), (3, closed_addr)] {
+            directory.insert(
+                id,
+                PeerEndpoint {
+                    addr,
+                    server_name: "localhost".to_owned(),
+                },
+            );
+        }
+        let mut factory = TlsRaftNetworkFactory::new(1, directory, None);
+        let deadline = std::time::Duration::from_millis(60);
+
+        let mut slow = factory.new_client(2, &EmptyNode {}).await;
+        match slow
+            .append_entries(empty_append(), RPCOption::new(deadline))
+            .await
+        {
+            Err(RPCError::Timeout(timeout)) => assert_eq!(
+                (timeout.action, timeout.id, timeout.target, timeout.timeout),
+                (RPCTypes::AppendEntries, 1, 2, deadline),
+                "the timeout must name the exchange, both ends and the deadline"
+            ),
+            other => panic!(
+                "a heartbeat with no answer inside its {deadline:?} deadline must be a \
+                 Timeout, which openraft retries on the next heartbeat, not a reason to \
+                 stop sending to a live follower; got {other:?}"
+            ),
+        }
+
+        let mut refused = factory.new_client(3, &EmptyNode {}).await;
+        let outcome = refused
+            .append_entries(empty_append(), RPCOption::new(deadline))
+            .await;
+        assert!(
+            matches!(outcome, Err(RPCError::Unreachable(_))),
+            "a refused connection is a peer that cannot be reached; got {outcome:?}"
+        );
+        task.abort();
+    }
+
+    /// After an unreachable peer, replication tries again well inside the
+    /// follower's election timeout.
+    ///
+    /// The follower hears nothing for the failed exchange's deadline (the
+    /// heartbeat interval), then the backoff, then up to one openraft tick
+    /// (one and a half heartbeat intervals) before the next heartbeat leaves.
+    /// openraft's default backoff is 500 ms, so with the default timers that
+    /// silence was 650 ms against an election timeout of 300 to 600 ms: one
+    /// failed heartbeat was enough for the follower to campaign. Before the
+    /// fix this failed on that sum.
+    #[tokio::test]
+    async fn an_unreachable_peer_is_retried_inside_one_election_timeout() {
+        let timers = crate::raft::node::MetaNodeTimers::default();
+        let heartbeat = std::time::Duration::from_millis(timers.heartbeat_interval_ms);
+        let election_min = std::time::Duration::from_millis(timers.election_timeout_min_ms);
+
+        let mut default_factory = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None);
+        let mut node_factory = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None)
+            .with_unreachable_backoff(heartbeat);
+        for (which, factory) in [
+            ("the default", &mut default_factory),
+            ("a node's", &mut node_factory),
+        ] {
+            let network = factory.new_client(2, &EmptyNode {}).await;
+            let pause = network
+                .backoff()
+                .next()
+                .expect("the backoff never runs out");
+            let silence = heartbeat + pause + heartbeat * 3 / 2;
+            assert!(
+                silence < election_min,
+                "{which} backoff of {pause:?} leaves a follower {silence:?} without a \
+                 heartbeat after one failed exchange, not less than the {election_min:?} \
+                 shortest election timeout"
+            );
+        }
     }
 }
