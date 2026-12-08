@@ -3,8 +3,9 @@
 //!
 //! The same provider as `vtop_meta::transport::tls::crypto_provider`, which
 //! the cluster planes use. This crate does not depend on vtop-meta (it would
-//! bring openraft into every process for one function), so the definition is
-//! repeated here; the two must stay the same, and each has a test pinning it.
+//! bring the consensus stack into every process for one function), so the
+//! definition is repeated here; the two must stay the same, and each has a
+//! test pinning it.
 
 use std::sync::Arc;
 
