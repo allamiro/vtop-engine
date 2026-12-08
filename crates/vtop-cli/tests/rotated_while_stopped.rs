@@ -72,9 +72,12 @@ async fn archive_all(engine: &mut Engine) {
     panic!("the file source did not go quiet in 20 passes");
 }
 
+/// Committed ranges per path: (inode, start, end).
+type Ranges = BTreeMap<String, Vec<(Option<u64>, u64, u64)>>;
+
 /// The committed ranges in the ledger, per path: (inode, start, end).
-async fn committed_ranges(engine: &Engine) -> BTreeMap<String, Vec<(Option<u64>, u64, u64)>> {
-    let mut out: BTreeMap<String, Vec<(Option<u64>, u64, u64)>> = BTreeMap::new();
+async fn committed_ranges(engine: &Engine) -> Ranges {
+    let mut out: Ranges = BTreeMap::new();
     for row in engine.store.list_batches().await.unwrap() {
         if row.state != BatchState::SourceCommitted {
             continue;
@@ -255,7 +258,7 @@ async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_archived_aga
 /// Every file's committed ranges, matched by inode across every path it was
 /// archived under, tile it from byte 0 to its end, with no overlap when
 /// `exact`.
-fn assert_tiled(files: &[&PathBuf], ranges: &BTreeMap<String, Vec<(Option<u64>, u64, u64)>>) {
+fn assert_tiled(files: &[&PathBuf], ranges: &Ranges) {
     for file in files {
         let ino = inode(file);
         let mut of_file: Vec<(u64, u64)> = ranges
@@ -273,11 +276,7 @@ fn assert_tiled(files: &[&PathBuf], ranges: &BTreeMap<String, Vec<(Option<u64>, 
 }
 
 /// The first committed range of the file `of` under `path`.
-fn first_start(
-    ranges: &BTreeMap<String, Vec<(Option<u64>, u64, u64)>>,
-    path: &Path,
-    of: u64,
-) -> Option<u64> {
+fn first_start(ranges: &Ranges, path: &Path, of: u64) -> Option<u64> {
     ranges
         .get(&name(path))
         .into_iter()

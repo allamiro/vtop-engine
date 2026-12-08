@@ -750,13 +750,18 @@ Limits, stated plainly:
     (`FileSource::adopt_renamed`). The old cursor either still names the
     file (it has not read since the rename, or its path is gone) or recorded
     it when it moved on to the file that replaced it (at most 1024 such
-    records, oldest forgotten first). The proof is the restart's: the file's
-    inode, its first page, a page ending at or above the committed point,
-    and at least as long as it was seen to be; the old path no longer names
-    the file and is on its filesystem, so a hard link or symlink beside it
-    stays a source of its own (#378); the smallest committed point wins. The
-    read that found the file, from byte 0, is set aside, and the path is
-    read again from the committed point in the same pass. Each resumed file
+    records, oldest forgotten first). The proof is the same test as the
+    restart's (`continuity::proves`), with the evidence the old cursor holds:
+    the file's inode, its first page, and one page below the old cursor's
+    position, which is the page ending at the cursor's read position (at or
+    above the committed point) or, failing that, the one ending at the
+    committed point; and the file at least as long as it was last seen. It
+    is made through the descriptor the read kept on the file it found. The
+    old path must no longer name the file and must be on its filesystem, so
+    a hard link or symlink beside it stays a source of its own (#378). The
+    smallest committed point wins. The read that found the file, from byte
+    0, is set aside, and the path is read again from the committed point in
+    the same pass. Each resumed file
     is logged at INFO, naming both paths and the byte. The audit units are
     split as above.
 

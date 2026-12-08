@@ -898,6 +898,11 @@ pub struct FileSource {
     /// is resumed under its new name. Oldest first, at most
     /// [`MAX_DEPARTED`].
     departed: std::collections::VecDeque<Departed>,
+    /// Which paths' cursors last saw each inode, built when a pass first
+    /// needs it and dropped at the start of the next ([`Self::holders_of`]):
+    /// a pass that reads thousands of new files looks each one up instead
+    /// of scanning every cursor for each (#748).
+    holders: Option<HashMap<u64, Vec<String>>>,
 }
 
 /// How many files that left their paths [`FileSource`] remembers (#748).
@@ -984,12 +989,12 @@ impl Departed {
             && stat(from) != Some((dev, self.inode))
     }
 
-    /// Whether the file now at `path` is PROVEN to be this one
-    /// ([`continuity::proves`]): the inode, the first page, the page ending at
-    /// `tail.end`, and at least `min_len` long.
-    fn proves_at(&self, path: &Path) -> bool {
-        continuity::proves_at_path(
-            path,
+    /// Whether `file` is PROVEN to be this one ([`continuity::proves`]): the
+    /// inode, the first page, the page ending at `tail.end`, and at least
+    /// `min_len` long.
+    fn proves(&self, file: &std::fs::File) -> bool {
+        continuity::proves(
+            file,
             &continuity::Identity {
                 inode: self.inode,
                 contents: &[&self.content],
@@ -1143,6 +1148,7 @@ impl FileSource {
             reached_cut: Vec::new(),
             refused_cuts: Vec::new(),
             departed: std::collections::VecDeque::new(),
+            holders: None,
             delete_quiet: DEFAULT_DELETE_QUIET,
             #[cfg(test)]
             before_delete: None,
@@ -2104,7 +2110,7 @@ impl FileSource {
         if (renamed_in || first_read) && !self.cuts.contains_key(path) {
             if let Some(at) = identity
                 .inode
-                .and_then(|inode| self.adopt_renamed(path, inode))
+                .and_then(|inode| self.adopt_renamed(path, inode, descriptor.as_ref()))
             {
                 if let Some(why) = discontinuity {
                     self.retire_held(path, read_byte_before, why);
@@ -2175,7 +2181,7 @@ impl FileSource {
             // committed point of a file renamed here, not at byte 0.
             if renamed_in && !self.cuts.contains_key(path) {
                 if let Some(inode) = inode {
-                    self.adopt_renamed(path, inode);
+                    self.adopt_renamed(path, inode, None);
                 }
             }
         }
@@ -2210,10 +2216,11 @@ impl FileSource {
         else {
             return;
         };
-        let read_elsewhere = self.cursors.iter().any(|(other, cursor)| {
-            other.as_str() != path
-                && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(departed.inode)
-        });
+        let read_elsewhere = self
+            .holders_of(departed.inode, path)
+            .iter()
+            .filter_map(|other| self.cursors.get(other))
+            .any(|cursor| cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(departed.inode));
         if read_elsewhere {
             return;
         }
@@ -2232,6 +2239,35 @@ impl FileSource {
         self.departed.push_back(departed);
     }
 
+    /// The paths other than `path` whose cursors last saw `inode`, from an
+    /// index built the first time a pass asks (one walk of the cursors) and
+    /// dropped when the next pass starts. Without it, a pass over thousands
+    /// of new files walked every cursor for each one (review of #748).
+    ///
+    /// Within a pass the index can be stale, and callers check each cursor
+    /// again. A cursor that moved to another file since is filtered out
+    /// there. One that came to see `inode` during the pass by reading it is
+    /// not listed, but such a cursor has committed nothing of it, so it is
+    /// no candidate; a cursor resumed by [`Self::adopt_renamed`] is added.
+    fn holders_of(&mut self, inode: u64, path: &str) -> Vec<String> {
+        let holders = self.holders.get_or_insert_with(|| {
+            let mut index: HashMap<u64, Vec<String>> = HashMap::new();
+            for (held, cursor) in &self.cursors {
+                if let Some(seen) = cursor.seen.as_ref().and_then(|seen| seen.inode) {
+                    index.entry(seen).or_default().push(held.clone());
+                }
+            }
+            index
+        });
+        holders
+            .get(&inode)
+            .into_iter()
+            .flatten()
+            .filter(|held| held.as_str() != path)
+            .cloned()
+            .collect()
+    }
+
     /// Resume `path` at the committed point of the file `inode` it holds,
     /// under the path that file was read under before (#748), when the read
     /// of `path` found no position of its own for it: a first read, or
@@ -2245,9 +2281,16 @@ impl FileSource {
     /// - that path no longer names it and is on its filesystem
     ///   ([`Departed::left`]): a hard link or symlink that still does is an
     ///   alias, read as a source of its own (#378);
-    /// - the file at `path` is PROVEN to be it ([`Departed::proves_at`]):
+    /// - the file the read found is PROVEN to be it ([`Departed::proves`]):
     ///   the inode, the first page, a page ending at or above the committed
-    ///   point, and at least as long as it was seen to be.
+    ///   point, and at least as long as it was seen to be. The proof is made
+    ///   through `read`, the descriptor the read itself kept, where it kept
+    ///   one, so it is of the very file read; otherwise through the path.
+    ///
+    /// The filesystem is touched only when a candidate of that inode exists,
+    /// that is when a file was renamed: a stat of the old path and of its
+    /// directory, and two pages read through the descriptor, as a commit's
+    /// own check of the file at its path does.
     ///
     /// Of several, the smallest committed point wins, as at a restart.
     ///
@@ -2259,17 +2302,21 @@ impl FileSource {
     ///
     /// Not with `delete_after_commit`, for the reason `recognise_rotated`
     /// gives. A `copytruncate` copy has a new inode, and is read from byte 0.
-    fn adopt_renamed(&mut self, path: &str, inode: u64) -> Option<u64> {
+    fn adopt_renamed(
+        &mut self,
+        path: &str,
+        inode: u64,
+        read: Option<&std::fs::File>,
+    ) -> Option<u64> {
         if self.delete_after_commit {
             return None;
         }
-        let candidates: Vec<Departed> = self
-            .cursors
+        let holders = self.holders_of(inode, path);
+        let candidates: Vec<Departed> = holders
             .iter()
-            .filter(|(from, cursor)| {
-                from.as_str() != path
-                    && !cursor.handed_on
-                    && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
+            .filter_map(|from| self.cursors.get(from).map(|cursor| (from, cursor)))
+            .filter(|(_, cursor)| {
+                !cursor.handed_on && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
             })
             .filter_map(|(from, cursor)| Departed::of_cursor(from, cursor))
             .chain(
@@ -2282,14 +2329,22 @@ impl FileSource {
         if candidates.is_empty() {
             return None;
         }
-        // The file at the path now, on its filesystem: still the one read.
-        let (dev, now) = std::fs::metadata(path).ok().as_ref().and_then(dev_ino)?;
+        // The file the read found, and its filesystem.
+        let opened;
+        let file = match read {
+            Some(file) => file,
+            None => {
+                opened = continuity::open_regular(Path::new(path)).ok()?;
+                &opened
+            }
+        };
+        let (dev, now) = file.metadata().ok().as_ref().and_then(dev_ino)?;
         if now != inode {
             return None;
         }
         let chosen = candidates
             .into_iter()
-            .filter(|known| known.left(dev) && known.proves_at(Path::new(path)))
+            .filter(|known| known.left(dev) && known.proves(file))
             .min_by_key(|known| known.committed)?;
         if let Some(from) = self.cursors.get_mut(&chosen.from_path) {
             if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
@@ -2297,6 +2352,9 @@ impl FileSource {
             }
         }
         self.departed.retain(|known| known.inode != inode);
+        if let Some(holders) = self.holders.as_mut() {
+            holders.entry(inode).or_default().push(path.to_string());
+        }
         let at = chosen.committed;
         let cursor = self.cursors.entry(path.to_string()).or_default();
         cursor.read_byte = at;
@@ -4107,6 +4165,7 @@ impl SourceAdapter for FileSource {
         // the cursor where it stands, so a skipped file is indistinguishable
         // from one that was read and had nothing to give — which is what it is.
         self.reached_cut.clear();
+        self.holders = None;
         let job = self.read_job(&path);
         let start = job.start;
         let (outcome, drained) = Self::run_job(job, max_records, max_bytes, self.whole_file).await;
@@ -4177,6 +4236,7 @@ impl SourceAdapter for FileSource {
             }
         }
         self.reached_cut.clear();
+        self.holders = None;
         let jobs: Vec<(usize, ReadJob)> = sources
             .iter()
             .enumerate()
