@@ -1,0 +1,347 @@
+"""The scale harness (#736): what it refuses before writing anything, and what a run writes.
+
+The engine is replaced by `scale_vtopctl_stub.py`, which prints the lines the harness reads; the real binary
+runs in CI's `scale smoke` job. A refusal must exit 2 and leave no run directory, and a run must be complete
+and schema-valid (`schema.load_run`) whether its points passed or failed.
+"""
+
+import os
+import sqlite3
+import stat
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from scale import report, schema  # noqa: E402
+from scale import run as harness  # noqa: E402
+
+STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scale_vtopctl_stub.py")
+
+
+@pytest.fixture
+def vtopctl(tmp_path):
+    shim = tmp_path / "bin" / "vtopctl"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{STUB}" "$@"\n')
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    return str(shim)
+
+
+def tiny_plan(points=((3, 256), (5, 512)), archive_timeout=30, step_timeout=30, files_per_dir=2):
+    return {
+        "profile": "custom",
+        "points": [{"files": f, "file_bytes": b} for f, b in points],
+        "files_per_dir": files_per_dir,
+        "archive_timeout_seconds": archive_timeout,
+        "step_timeout_seconds": step_timeout,
+    }
+
+
+def run_it(tmp_path, vtopctl, the_plan, run_id="scale-test"):
+    results = tmp_path / "results"
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    code = harness.run(the_plan, vtopctl, str(results), run_id, str(work))
+    return code, str(results / run_id)
+
+
+# ------------------------------------------------------------------ refusals: exit 2, nothing written
+
+
+def refused(argv, capsys):
+    code = harness.main(argv)
+    err = capsys.readouterr().err
+    assert code == 2, err
+    assert err.startswith("scale refused: ")
+    return err
+
+
+def test_refuses_a_missing_binary(tmp_path, capsys):
+    err = refused(
+        ["--files", "2", "--file-bytes", "256", "--vtopctl", str(tmp_path / "nope"), "--results", str(tmp_path / "r")],
+        capsys,
+    )
+    assert "is not an executable vtopctl" in err and "never builds one" in err
+    assert not (tmp_path / "r").exists()
+
+
+def test_refuses_a_binary_whose_version_fails(tmp_path, vtopctl, capsys, monkeypatch):
+    monkeypatch.setenv("SCALE_STUB_MODE", "version-fails")
+    err = refused(
+        [
+            "--files",
+            "2",
+            "--file-bytes",
+            "256",
+            "--vtopctl",
+            vtopctl,
+            "--results",
+            str(tmp_path / "r"),
+            "--work-root",
+            str(tmp_path),
+        ],
+        capsys,
+    )
+    assert "--version exited 1" in err
+    assert not (tmp_path / "r").exists()
+
+
+@pytest.mark.parametrize(
+    "argv, why",
+    [
+        (["--profile", "nope"], "no profile 'nope'"),
+        (["--files", "1000001", "--file-bytes", "128"], "a point has 1 to 1,000,000 files"),
+        (["--files", "0", "--file-bytes", "128"], "a point has 1 to 1,000,000 files"),
+        (["--files", "10", "--file-bytes", "100"], "a file holds 128 bytes"),
+        (["--files", "10", "--file-bytes", "200"], "not a whole number of 128-byte lines"),
+        (["--files", "10", "--file-bytes", str(8 * 1024**3)], "a file holds 128 bytes"),
+        (["--profile", "smoke", "--files", "10"], "not both"),
+        (["--files", "10"], "both --files and --file-bytes"),
+        (["--files", "10", "--file-bytes", "128", "--files-per-dir", "0"], "at least 1"),
+    ],
+)
+def test_refuses_a_plan_it_cannot_measure(argv, why, capsys):
+    assert why in refused(argv, capsys)
+
+
+def test_a_million_files_is_the_largest_point_it_takes():
+    harness.check_point(schema.MAX_FILES, schema.LINE_BYTES)
+    with pytest.raises(harness.Refused):
+        harness.check_point(schema.MAX_FILES + 1, schema.LINE_BYTES)
+
+
+def test_refuses_to_overwrite_a_run(tmp_path, vtopctl):
+    (tmp_path / "results" / "scale-test").mkdir(parents=True)
+    (tmp_path / "results" / "scale-test" / "keep.txt").write_text("earlier run")
+    with pytest.raises(harness.Refused, match="never overwritten"):
+        run_it(tmp_path, vtopctl, tiny_plan())
+    assert os.listdir(tmp_path / "results" / "scale-test") == ["keep.txt"]
+
+
+def test_refuses_a_bad_run_id(tmp_path, vtopctl, capsys):
+    err = refused(
+        [
+            "--files",
+            "2",
+            "--file-bytes",
+            "256",
+            "--vtopctl",
+            vtopctl,
+            "--run-id",
+            "../escape",
+            "--results",
+            str(tmp_path / "r"),
+        ],
+        capsys,
+    )
+    assert "run id" in err
+
+
+def fake_disk(free, files=10**9, favail=10**9):
+    return (lambda _p: SimpleNamespace(free=free)), (lambda _p: SimpleNamespace(f_files=files, f_favail=favail))
+
+
+def test_refuses_when_the_largest_point_does_not_fit_on_disk(tmp_path):
+    the_plan = tiny_plan(points=((1000, 4096), (1_000_000, 4096)))
+    need, _ = harness.space_needed(1_000_000, 4096, the_plan["files_per_dir"])
+    usage, vfs = fake_disk(need - 1)
+    with pytest.raises(harness.Refused, match="too small for the largest point"):
+        harness.check_space(str(tmp_path), the_plan, usage, vfs)
+    usage, vfs = fake_disk(need)
+    assert harness.check_space(str(tmp_path), the_plan, usage, vfs)["needed_bytes"] == need
+
+
+def test_refuses_when_inodes_run_out_but_not_on_a_filesystem_without_an_inode_table(tmp_path):
+    the_plan = tiny_plan(points=((1_000_000, 4096),))
+    _, inodes = harness.space_needed(1_000_000, 4096, the_plan["files_per_dir"])
+    usage, vfs = fake_disk(10**15, favail=inodes - 1)
+    with pytest.raises(harness.Refused, match="inodes free"):
+        harness.check_space(str(tmp_path), the_plan, usage, vfs)
+    usage, vfs = fake_disk(10**15, files=0, favail=0)  # btrfs reports no inode table
+    assert harness.check_space(str(tmp_path), the_plan, usage, vfs)["free_inodes"] is None
+
+
+def test_space_needed_covers_sources_store_and_sidecars():
+    need_bytes, need_inodes = harness.space_needed(1000, 4096, 100)
+    assert need_bytes >= 2 * 1000 * 4096 + 1000 * 4 * 4096
+    assert need_inodes >= 1000 * 5 + 10
+
+
+def test_refuses_a_python_whose_sqlite_has_no_json_functions():
+    def connect(_):
+        class Conn:
+            def execute(self, _sql):
+                raise sqlite3.OperationalError("no such function: json_extract")
+
+        return Conn()
+
+    with pytest.raises(harness.Refused, match="no JSON functions"):
+        harness.check_sqlite_json(connect)
+
+
+def test_the_profiles_are_valid_plans_and_smoke_is_small():
+    profiles = harness.load_profiles()
+    for name in profiles:
+        harness.plan(name, None, None, None, profiles)
+    smoke = harness.plan("smoke", None, None, None, profiles)
+    assert sum(p["files"] * p["file_bytes"] for p in smoke["points"]) < 1024**2
+    files = harness.plan("files", None, None, None, profiles)
+    assert max(p["files"] for p in files["points"]) == schema.MAX_FILES
+
+
+def test_dry_run_needs_no_binary(capsys):
+    assert harness.main(["--profile", "files", "--dry-run", "--vtopctl", "/nonexistent"]) == 0
+    assert "1,000,000 files" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ the pieces
+
+
+def test_seed_writes_exact_sizes_of_unique_fixed_length_lines(tmp_path):
+    harness.seed(str(tmp_path / "src"), 5, 3 * schema.LINE_BYTES, 2)
+    found = sorted(
+        os.path.relpath(p, tmp_path / "src")
+        for p in __import__("glob").glob(harness.source_glob(str(tmp_path / "src")))
+    )
+    assert found == [
+        "d000000/f0000000.log",
+        "d000000/f0000001.log",
+        "d000001/f0000002.log",
+        "d000001/f0000003.log",
+        "d000002/f0000004.log",
+    ]
+    seen = set()
+    for rel in found:
+        data = (tmp_path / "src" / rel).read_bytes()
+        assert len(data) == 3 * schema.LINE_BYTES
+        lines = data.splitlines(keepends=True)
+        assert all(len(text) == schema.LINE_BYTES and text.endswith(b"\n") for text in lines)
+        seen.update(lines)
+    assert len(seen) == 15
+
+
+def test_engine_config_names_the_glob_ledger_and_store(tmp_path):
+    text = harness.engine_config(str(tmp_path))
+    assert f'"sqlite://{tmp_path}/state.db"' in text
+    assert harness.source_glob(str(tmp_path / "src")) in text
+    assert "backend: localfs" in text
+
+
+def test_engine_config_is_yaml():
+    yaml = pytest.importorskip("yaml")
+    cfg = yaml.safe_load(harness.engine_config("/w/a b"))
+    assert cfg["upload"]["local_path"] == "/w/a b/store"
+    assert cfg["sources"]["file"]["paths"] == ["/w/a b/src/d*/f*.log"]
+
+
+def test_peak_rss_unit_is_bytes_on_macos_and_kib_elsewhere():
+    assert harness.rss_bytes(1000, "darwin") == 1000
+    assert harness.rss_bytes(1000, "linux") == 1024000
+
+
+def test_output_parsers_read_the_engine_lines(tmp_path):
+    out = tmp_path / "out"
+    out.write_text(
+        '{"level":"WARN","msg":"file x"}\nTYPE FORMAT SOURCE\nfile           log      /a/b.log\nfile log /a/c.log\n'
+    )
+    assert harness.discovered(str(out)) == 2
+    out.write_text(
+        "2026 WARN something\naudited 7 ledger row(s) and 2 digested row(s) from 1 digest file(s); "
+        "3 source unit(s)\nok   x\nstorage: every committed object and manifest is present\n"
+    )
+    assert harness.audit_summary(str(out)) == {"ledger_rows": 7, "digest_rows": 2, "units": 3, "storage_ok": True}
+    out.write_text(
+        "scrubbed 4 of 5 committed batch(es) (5 ledger row(s), 0 digested row(s) from 0 digest file(s)); mode all\n"
+    )
+    assert harness.scrub_summary(str(out)) == {"checked": 4, "committed": 5}
+    out.write_text("nothing\n")
+    assert harness.audit_summary(str(out)) is None and harness.scrub_summary(str(out)) is None
+
+
+def m(code=0, timed_out=False):
+    return harness.Measured(code, 1.0, 1024, 0.5, 0.1, timed_out)
+
+
+def test_judge_needs_every_file_accounted_for(tmp_path):
+    out = tmp_path / "out"
+    out.write_text("scrubbed 10 of 10 committed batch(es) (10 ...); mode all\n")
+    assert harness.judge("scrub", m(), str(out), 10, 10)[0]
+    assert not harness.judge("scrub", m(), str(out), 10, 11)[0]  # the ledger holds a row the scrub did not see
+    assert not harness.judge("scrub", m(), str(out), 11, 10)[0]  # fewer batches than files
+    assert harness.judge("scrub", m(code=1), str(out), 10, 10) == (False, "exit 1")
+    assert not harness.judge("scrub", m(code=-9, timed_out=True), str(out), 10, 10)[0]
+
+
+# ------------------------------------------------------------------ whole runs, against the stub
+
+
+def test_a_clean_run_is_complete_and_draws_rows(tmp_path, vtopctl, monkeypatch):
+    monkeypatch.setenv("SCALE_STUB_MODE", "ok")
+    code, run_dir = run_it(tmp_path, vtopctl, tiny_plan())
+    assert code == 0
+    loaded = schema.load_run(run_dir)
+    assert loaded["environment"]["complete"] is True
+    assert loaded["environment"]["vtopctl"]["version"] == "vtopctl 0.0.0-stub"
+    assert "<work>" in loaded["environment"]["engine_config"]
+    assert [p["outcome"] for p in loaded["points"]] == ["ok", "ok"]
+    assert [p["ledger_rows"] for p in loaded["points"]] == [3, 5]
+    assert [p["store_files"] for p in loaded["points"]] == [12, 20]
+    assert {(s["point"], s["step"]) for s in loaded["steps"]} == {
+        (i, step) for i in (0, 1) for step in schema.STEPS_ORDER
+    }
+    assert all(s["outcome"] == "ok" and s["peak_rss_bytes"] > 0 for s in loaded["steps"])
+    assert harness.check(run_dir) == 0
+    assert not os.listdir(tmp_path / "work"), "the work directories are removed after the run"
+    rows = report.rows_for(loaded)
+    assert len(rows) == len(report.STEP_ROWS) + 2
+    assert all(row.tested_up_to.startswith("5 files") for row in rows)
+
+
+def test_an_engine_that_exits_early_fails_its_point_and_the_run_goes_on(tmp_path, vtopctl, monkeypatch):
+    monkeypatch.setenv("SCALE_STUB_MODE", "exit-early")
+    code, run_dir = run_it(tmp_path, vtopctl, tiny_plan())
+    assert code == 1
+    loaded = schema.load_run(run_dir)  # a failed point is still a complete run
+    assert [p["outcome"] for p in loaded["points"]] == ["failed", "failed"]
+    archive = [s for s in loaded["steps"] if s["step"] == "archive"]
+    assert all("exited 3 before every file was committed" in s["detail"] for s in archive)
+    later = [s for s in loaded["steps"] if schema.STEPS_ORDER.index(s["step"]) > 1]
+    assert later and all(s["outcome"] == "skipped" for s in later)
+    assert os.path.isfile(os.path.join(run_dir, "logs", "point-0-archive.txt"))
+    assert harness.check(run_dir) == 0
+
+
+def test_an_archive_that_never_finishes_times_out(tmp_path, vtopctl, monkeypatch):
+    monkeypatch.setenv("SCALE_STUB_MODE", "stall")
+    code, run_dir = run_it(tmp_path, vtopctl, tiny_plan(points=((4, 256),), archive_timeout=2))
+    assert code == 1
+    archive = [s for s in schema.load_run(run_dir)["steps"] if s["step"] == "archive"][0]
+    assert archive["outcome"] == "failed"
+    assert "timed out after 2 s with 2 of 4 files committed" in archive["detail"]
+
+
+@pytest.mark.parametrize(
+    "mode, step",
+    [("scrub-short", "scrub"), ("audit-short", "audit_coverage"), ("no-storage", "audit_coverage_storage")],
+)
+def test_a_check_that_misses_a_file_fails_its_step(tmp_path, vtopctl, monkeypatch, mode, step):
+    monkeypatch.setenv("SCALE_STUB_MODE", mode)
+    code, run_dir = run_it(tmp_path, vtopctl, tiny_plan(points=((3, 256),)))
+    assert code == 1
+    by_step = {s["step"]: s for s in schema.load_run(run_dir)["steps"]}
+    assert by_step[step]["outcome"] == "failed"
+    assert by_step["archive"]["outcome"] == "ok"
+
+
+def test_check_refuses_an_incomplete_run(tmp_path, vtopctl, monkeypatch, capsys):
+    monkeypatch.setenv("SCALE_STUB_MODE", "ok")
+    _code, run_dir = run_it(tmp_path, vtopctl, tiny_plan())
+    with open(os.path.join(run_dir, schema.STEPS)) as handle:
+        kept = handle.readlines()[:-1]
+    with open(os.path.join(run_dir, schema.STEPS), "w") as handle:
+        handle.writelines(kept)
+    assert harness.check(run_dir) == 2
+    assert "has no scrub row" in capsys.readouterr().err
