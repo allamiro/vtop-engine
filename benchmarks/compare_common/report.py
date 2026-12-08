@@ -255,6 +255,15 @@ def recorded_versions(rows: Sequence[dict[str, str]], system: str) -> list[str]:
     return sorted({row["system_version"] for row in rows if row["system"] == system and row.get("system_version")})
 
 
+def harness_note(env: dict[str, Any]) -> str:
+    """`, harness <commit>` when the run records a harness commit that is not the engine's (an overlay), else ""
+    (a run recorded before `harness_commit` existed, or one whose checkout was the engine's commit)."""
+    harness = str(env.get("harness_commit") or "")
+    if not harness or harness == str((env.get("comparable") or {}).get("vtop_commit")):
+        return ""
+    return f", harness {harness[:12]}"
+
+
 def footer_text(env: dict[str, Any], systems: Sequence[str], reg: dict[str, Any],
                 rows: Sequence[dict[str, str]] = ()) -> str:
     c = env["comparable"]
@@ -265,8 +274,8 @@ def footer_text(env: dict[str, Any], systems: Sequence[str], reg: dict[str, Any]
         f"host: {c.get('host_cpu')}, {c.get('host_logical_cpus')} logical CPUs, {c.get('host_os')} | "
         f"disk: {c.get('host_disk')} | Docker: {c.get('docker_platform')}, VM {c.get('docker_vm_cpus')} CPUs, "
         f"kernel {c.get('docker_vm_kernel')} | per tool: {c.get('tool_limits')}",
-        f"VTOP: {str(c.get('vtop_commit'))[:12]} | {versions} | store: {env.get('store')} | host class: "
-        f"{c.get('host_class')} | plan: {env['plan'].get('name')} | run: {env['run_id']} | "
+        f"VTOP: {str(c.get('vtop_commit'))[:12]}{harness_note(env)} | {versions} | store: {env.get('store')} | "
+        f"host class: {c.get('host_class')} | plan: {env['plan'].get('name')} | run: {env['run_id']} | "
         f"date: {env['started_at'][:10]} | single host, indicative, not a production benchmark",
     ]
     return "\n".join(lines)

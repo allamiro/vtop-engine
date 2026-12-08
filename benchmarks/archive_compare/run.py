@@ -497,6 +497,15 @@ def kill_points(item: plans.Planned) -> list[kills.KillPoint]:
                           seconds_range=tuple(p.get("seconds_range", (5.0, 40.0))))
 
 
+def read_trace(logs: str) -> list[dict[str, str]]:
+    """The tap's trace of this run (`logs/<key>/tap.csv`), or no rows when the tap wrote none."""
+    path = os.path.join(logs, "tap.csv")
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
 def uses_tap(cell: str) -> bool:
     """K1 and K2 fire on the store's requests and `verify-fault` flips a read-back, so they go through the tap; every
     other cell goes straight to the store (K3 kills at a seeded time and needs none)."""
@@ -756,6 +765,11 @@ class Runner:
                 out.update({"committed_p50_ms": f"{stats.percentile(committed, 50):.0f}",
                             "committed_p99_ms": f"{stats.percentile(committed, 99):.0f}"})
         if item.cell == "verify-fault":
+            # A tool that read nothing back was shown nothing corrupt: refuse the row rather than score it (#746).
+            reason = faults.not_applicable(item.system, item.profile, int(tool.tap_ctl("/state").get("gets", 0)),
+                                           read_trace(logs))
+            if reason:
+                raise runner.CellRefused(reason)
             out.update(self._fault_columns(item, tool, snap, timeline, logs, partitions, total))
         if sampler.errors:
             out["note"] = "; ".join(filter(None, (out.get("note"),
@@ -771,9 +785,7 @@ class Runner:
         selected = faults.selected_keys(data_keys, BUCKET, int(p.get("fault_seed", 746)),
                                         int(p.get("fault_one_in", 10)))
         flipped = faults.flipped_keys(state.get("corrupted", []), BUCKET)
-        trace_path = os.path.join(logs, "tap.csv")
-        trace = list(csv.DictReader(open(trace_path, encoding="utf-8"))) if os.path.exists(trace_path) else []  # noqa: SIM115
-        reacted = faults.put_after_flip(trace, BUCKET)
+        reacted = faults.put_after_flip(read_trace(logs), BUCKET)
         # An object is committed past when the group committed beyond every record in it.
         layout = producer.layout(total, partitions)
         committed = set()
@@ -804,7 +816,7 @@ def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image:
     facts = environment.host_facts(probe_disk=not args.no_disk_probe)
     facts.update({
         "host_class": plan["host_class"],
-        "vtop_commit": environment.git("rev-parse", "HEAD"),
+        "vtop_commit": environment.engine_commit(),
         "vtop_engine_tree": lab.engine_tree(),
         "tool_limits": f"{args.tool_cpus} CPUs, {args.tool_memory}, no swap",
         "source_limits": f"{os.environ.get('VTOP_SOURCE_CPUS', SOURCE_CPUS)} CPUs, "
@@ -933,6 +945,8 @@ def main(argv: list[str] | None = None) -> int:
             args.no_disk_probe = True  # a hosted run recorded no disk probe; its resume must not add one
     try:
         plan = plan_for(args, recorded)
+        if recorded is None:
+            environment.check_host_class(plan, args.host_class)
         plans.check_plan(plan, KIND)
         check_hosted(plan)
         print(plans.describe(plan, KIND, args.cooldown_seconds))

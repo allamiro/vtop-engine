@@ -58,6 +58,7 @@ from typing import Any, NamedTuple
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+from compare_common import environment as cenv  # noqa: E402
 from kafka_compare import crash_analysis as ca  # noqa: E402
 from kafka_compare import crash_schema as cs  # noqa: E402
 from kafka_compare import failover_stats as fstats  # noqa: E402
@@ -161,6 +162,15 @@ class Host:
     def call(self, name: str, *args: str, timeout: float = 300) -> str:
         done = self.runner(self.command(name, *args), timeout=timeout)
         return done.stdout
+
+    def leftovers(self) -> list[str]:
+        """What `setup` made for this root and teardown left behind (`powercut.sh leftovers`); empty when clean
+        (#599: the check to use instead of a grep for `kc599`, which also matches the operator's own mounts)."""
+        done = self.runner(self.command("leftovers"), timeout=60, check=False)
+        lines = [line for line in done.stdout.splitlines() if line.strip()]
+        if done.returncode != 0 and not lines:
+            lines = [f"the leftovers check exited {done.returncode}: {(done.stderr or '').strip()[-300:]}"]
+        return lines
 
 
 def compose_files(system: str, config: str | None) -> list[str]:
@@ -801,7 +811,7 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
     c = env["comparable"]
     for key in ("profile", "consumer_props"):
         c.pop(key, None)
-    c["vtop_commit"] = phase1.git("log", "-1", "--format=%H", "--", "crates", "Cargo.toml", "Cargo.lock", "docker")
+    c["vtop_commit"] = cenv.engine_commit()
     c["harness_commit"] = phase1.git("rev-parse", "HEAD")
     c["host_instance"] = instance_type()  # the DMI's word; host_metadata.instance_type is IMDSv2's
     c["node_limits"] = {**limits, "cpus": str(args.node_cpus)}
@@ -836,7 +846,8 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
                      "vtop": "static range leader with the Kafka gateway plus two followers, quorum 2 of 3 "
                              "(compose.vtop.yml); no metadata plane, so no election after the restart"}
     env["kind"] = "crash"
-    env["label"] = "single Linux host, Docker Engine; indicative, not a production benchmark"
+    env["label"] = cenv.host_label(c.get("docker_platform", ""))
+    env.pop("harness_commit", None)  # recorded in `comparable` for this kind, as shipped
     env["configs"] = {
         "kafka_compose": phase1._read(os.path.join(HERE, "compose.kafka.yml")),
         "kafka_crash_override": phase1._read(os.path.join(HERE, "crash", "compose.kafka.crash.yml")),
@@ -1060,6 +1071,12 @@ def _main(argv: list[str] | None = None) -> int:
                 host.call("teardown")
             except Exception as exc:
                 log(f"flakey teardown failed: {exc}")
+            try:
+                left = host.leftovers()
+            except Exception as exc:
+                log(f"flakey teardown: the leftovers check failed: {exc}")
+            else:
+                log("flakey teardown: clean" if not left else "flakey teardown left: " + "; ".join(left))
     backend.down(volumes=True)
     phase1.save_environment(run_dir, env)
     log(f"{env['run_state']}: {os.path.join(run_dir, 'crash.csv')}")
@@ -1071,7 +1088,7 @@ def ensure_image(rebuild: bool) -> str:
     if dirty:
         raise SystemExit(f"the engine's build inputs differ from HEAD ({'; '.join(dirty[:5])}): commit or stash them, "
                          "so the image benchmarked is the commit recorded")
-    commit = phase1.git("log", "-1", "--format=%H", "--", "crates", "Cargo.toml", "Cargo.lock", "docker")
+    commit = cenv.engine_commit()
     image = f"vtop-bench:{commit[:12]}"
     exists = sh(["docker", "image", "inspect", image], check=False).returncode == 0
     if rebuild or not exists:

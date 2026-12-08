@@ -127,7 +127,15 @@ engine:
    `engine.ledger_digest_dir`; without either it is
    `<engine.work_dir>/ledger-digests`, which is scratch - name a durable,
    backed-up directory), which `vtopctl audit-coverage` reads (#560); run both
-   against the same directory:
+   against the same directory.
+
+   One run deletes at most `--limit` rows (default 500) and exits 0 even when
+   more were eligible, so a schedule that runs it once silently falls behind
+   whenever more rows become eligible between runs than the limit (about one
+   per committed batch, plus the superseded rows): a batch every 30 seconds is
+   about 2,880 a day, against 500 for a daily run. Run it in a loop until a
+   pass deletes fewer rows than the `--limit` it was given; the loop is in
+   [PostgreSQL deployment](deploy/postgresql.md), step 5. The grants:
 
    ```sql
    GRANT CONNECT ON DATABASE vtop TO vtop_maintenance;

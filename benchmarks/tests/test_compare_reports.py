@@ -176,3 +176,21 @@ def test_a_report_json_outside_the_kinds_directories_is_refused_as_a_refused_run
     with pytest.raises(schema.RunRefused, match="must be a directory under docs/benchmarks/archive/img/"):
         creport.build(run, report.REPORT, str(tmp_path))
     assert not (tmp_path / "docs").exists()
+
+
+def test_a_refused_verify_fault_row_is_drawn_as_a_refusal_not_a_score(tmp_path):
+    # #746: a tool the tap saw issue no GET is refused in verify-fault; the page says so and never ranks it.
+    from archive_compare import faults, fixture, report
+
+    run = fixture.write_run(str(tmp_path / "runs"))
+    fixture.refuse_verify_fault(run, "vtop", faults.not_applicable("vtop", "strong", 0, [{"method": "HEAD"}]))
+    out = tmp_path / "out"
+    creport.build(run, report.REPORT, str(tmp_path), doc_path=str(out / "page.md"), img_dir=str(out / "img"))
+    page = (out / "page.md").read_text()
+    others = page.split("## Rows that are not ok", 1)[1].split("\n## ", 1)[0]
+    assert re.search(r"^\| vtop \| strong \| verify-fault \| \d+ \| refused \| verify-fault does not apply", others,
+                     re.M), others
+    scoreboard = page.split("## Scoreboard", 1)[1].split("\n## ", 1)[0]
+    line = next(row for row in scoreboard.splitlines() if row.startswith("| corrupt objects committed past"))
+    assert "| refused |" in line and line.rstrip().endswith("| no comparison |"), line
+    assert "behind on: corrupt objects committed past" not in page

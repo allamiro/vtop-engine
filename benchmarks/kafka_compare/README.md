@@ -417,11 +417,15 @@ default) and the VTOP side by its native client (`vtop-node produce` via
   order). Leaders are observed every 100 ms ([`metadata_probe.py`](metadata_probe.py) for Kafka, the range
   lease for VTOP).
 - **Output.** `results/failover-<stamp>/failover.csv` (one row per system, fault and repetition: unavailability
-  window, time to new leader, p99 latency before and after measured from the fixed-rate schedule, client
+  window, time to new leader, p99 latency before and after measured from the fixed-rate schedule (a run that
+  records `comparable.latency_windows`, #597: "before" holds the records acknowledged in the 30 s before the
+  fault, "after" those acknowledged at or after it and due before 30 s after it, so a record due before the
+  fault but acknowledged after it counts after; earlier runs selected both by the record's due time), client
   errors and retries, acknowledged records lost, duplicates, the read-back verdict), `timeline.csv` (records
   acknowledged per 100 ms around the fault), `environment.json`, and `logs/` per repetition. A read-back that
   finds a lost or duplicated acknowledged record keeps the run's raw data under `logs/<rep>/evidence/` and
-  makes `failover.py` exit 1. A repetition whose producer did not acknowledge every record (stopped at the
+  makes `failover.py` exit 1. A repetition acknowledged at under 95% of the offered rate in the 30 s before the
+  fault stays ok and says so in `note` ("producer behind schedule: acked X/s of Y/s"). A repetition whose producer did not acknowledge every record (stopped at the
   drain deadline, or exited non-zero) is a `failed` row: its gaps and latencies would leave out the unresolved
   end of the outage. Its read-back verdict is still recorded.
 - **Expected noise in `logs/`.** Every Kafka `consumer.err` holds `ERROR Error processing message, terminating
@@ -476,7 +480,11 @@ filesystem and mount options, the `vm.dirty_*` sysctls, and the disk behind Dock
 `curl -fsSL https://get.docker.com | sudo sh`; the harness needs only the Python standard library.
 
 `--setup-flakey MIB` makes `--data-root` (default `/var/lib/kc599/data`) a sparse image file, a loop device, a
-dm-flakey device and an ext4 filesystem (`crash/powercut.sh setup`); `--teardown-flakey` removes it at the end. A host
+dm-flakey device and an ext4 filesystem (`crash/powercut.sh setup`); `--teardown-flakey` removes it at the end and
+then logs `flakey teardown: clean` or what is left (`crash/powercut.sh leftovers <root>`, as root: the device-mapper
+device, a loop device on the image, a mount, the image and the state file it made, and nothing else; exit 1 when
+anything remains). Use that, not a `grep kc599`, to check a host after a run: the grep also matches an operator's own
+volume mounted under `/var/lib/kc599`. A host
 whose disk the probe cannot name (a virtio VM) is told with `--host-disk TEXT`. The CPUs per node default to 2, as the
 Compose files say; the smoke run on a small VM lowers them (`--node-cpus 1 --client-cpus 1 --client-memory 2g`) for
 Kafka and VTOP alike, and `environment.json` records what ran.

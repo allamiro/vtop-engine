@@ -386,6 +386,33 @@ def window_percentile(latencies: Iterable[tuple[float, float]], start_ms: float,
     return stats.percentile(values, q)
 
 
+def acked_window_percentile(latencies: Iterable[tuple[float, float]], start_ms: float, end_ms: float,
+                            q: float) -> float | None:
+    """The q-th percentile latency of the records ACKNOWLEDGED in [start, end) (ack = intended + latency).
+
+    The "before" window of a failover (#597): `window_percentile` selects by intended send time, so a producer
+    behind its schedule at the fault puts in "before" the records it was due to send before the fault but had not,
+    and those were acknowledged only after the outage: their latency is the outage plus the lag. Selecting by
+    acknowledgement keeps "before" to what the system had delivered before the fault."""
+    values = [latency for intended, latency in latencies if start_ms <= intended + latency < end_ms]
+    if not values:
+        return None
+    return stats.percentile(values, q)
+
+
+def affected_percentile(latencies: Iterable[tuple[float, float]], fault_ms: float, post_ms: float,
+                        q: float) -> float | None:
+    """The q-th percentile latency of the records the fault could delay: acknowledged at or after the fault and
+    intended before `fault + post_ms`. With `acked_window_percentile` over [fault - pre, fault) every record intended
+    in [fault - pre, fault + post) is in exactly one of the two: the in-flight and behind-schedule records move to
+    "after" rather than vanishing (#597)."""
+    end = fault_ms + post_ms
+    values = [latency for intended, latency in latencies if intended < end and intended + latency >= fault_ms]
+    if not values:
+        return None
+    return stats.percentile(values, q)
+
+
 def ack_rate_bins(events: Iterable[AckEvent], fault_ms: float, start_rel_ms: int, end_rel_ms: int,
                   bin_ms: int) -> list[tuple[int, int]]:
     """Records acknowledged per bin, (bin start relative to the fault, records), every bin

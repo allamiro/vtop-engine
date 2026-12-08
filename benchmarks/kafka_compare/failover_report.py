@@ -153,9 +153,12 @@ def contention_note(env: dict[str, Any], rows: list[dict[str, str]]) -> str:
 
     parts = ["**Pre-fault windows that were not a quiet steady state.** Kept in every table above, and named "
              "here."]
+    # A run that records `latency_windows` (#597) selects "before" by acknowledgement time: name that window.
+    before = ("p99 of the records acknowledged in the 30 s before"
+              if (env.get("comparable") or {}).get("latency_windows") else "30 s-before p99")
     if behind:
         parts.append("In " + "; ".join(
-            f"{SHORT[r['system']]} {r['fault']} repetition {r['repetition']} (30 s-before p99 "
+            f"{SHORT[r['system']]} {r['fault']} repetition {r['repetition']} ({before} "
             f"{fmt_ms(float(r['p99_before_ms']))}, steady-state longest gap {fmt_ms(float(r['baseline_max_gap_ms']))}; "
             f"{noise(r)})" for r in behind)
             + " the producer was more than a second behind its schedule before any fault, so the offered rate was "
@@ -494,10 +497,11 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add("## Method")
     add("")
-    add(METHOD.format(rate=m["offered_rate"], total=m["records_per_repetition"], warm=m["warmup_s"], pre=m["pre_s"],
-                      post=m["post_s"], heal=m["heal_after_s"], grace=m["stop_grace_s"], batch=m["vtop_batch"],
-                      value=m["vtop_value_bytes"], reps=reps, cpus=c["node_limits"]["cpus"],
-                      mem=c["node_limits"]["mem_limit"], fs=c["volume_filesystem"]))
+    add(method_text(c).format(rate=m["offered_rate"], total=m["records_per_repetition"], warm=m["warmup_s"],
+                              pre=m["pre_s"], post=m["post_s"], heal=m["heal_after_s"], grace=m["stop_grace_s"],
+                              batch=m["vtop_batch"], value=m["vtop_value_bytes"], reps=reps,
+                              cpus=c["node_limits"]["cpus"], mem=c["node_limits"]["mem_limit"],
+                              fs=c["volume_filesystem"]))
     add("")
     add("## Timeouts that decide these numbers (rule 5)")
     add("")
@@ -732,6 +736,25 @@ METHOD = """\
   (`clock_uncertainty_ms`).
 - **Repetition (rule 7).** {reps} repetitions per (system, fault), Kafka and VTOP alternating; median and
   min-max reported, every repetition listed. A repetition that failed is a row, not a retry."""
+
+# The latency sentence of METHOD for a run that records `latency_windows` (#597): "before" is selected by
+# acknowledgement time, "after" holds what the fault delayed. A run without the key keeps the old sentence.
+METHOD_WINDOWS_BY_SCHEDULE = ("schedule (no coordinated omission), p99 of the records due in the 30 s after the "
+                              "fault vs the 30 s before.")
+METHOD_WINDOWS_BY_ACK = """\
+schedule (no coordinated omission). p99 before: the records acknowledged in the {pre} s before the fault;
+  p99 after: the records acknowledged at or after the fault and due before 30 s after it. A record due before
+  the fault but acknowledged after it (in flight, or held back by a producer behind its schedule) counts after,
+  not before."""
+
+
+def method_text(comparable: dict[str, Any]) -> str:
+    if not comparable.get("latency_windows"):
+        return METHOD
+    if METHOD_WINDOWS_BY_SCHEDULE not in METHOD:
+        raise AssertionError("METHOD no longer holds the latency sentence that method_text replaces")
+    return METHOD.replace(METHOD_WINDOWS_BY_SCHEDULE, METHOD_WINDOWS_BY_ACK)
+
 
 READING = """\
 - **Crash (`kill -9`).** Both systems wait out a timeout before anything else can happen. Kafka's controller
