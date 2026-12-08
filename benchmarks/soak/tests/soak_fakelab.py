@@ -179,6 +179,7 @@ class FakeLab:
         self.audit_prefix_from = 0  # where the audit says the archive starts
         self.audit_end_short = 0  # how far short of the partition's end it says the archive stops
         self.scrub_ok = True
+        self.prune_counts = []  # rows each prune-ledger pass deletes, in order
         self.calls = []
 
     def host_info(self):
@@ -243,5 +244,10 @@ class FakeLab:
             body = {"mode": "all", "checked": 50, "committed_rows": 50, "passed": ok, "findings": [] if ok else [{}]}
             return soak_lab.Result(0 if ok else 1, json.dumps(body, indent=2), "")
         if command == "prune-ledger":
-            return soak_lab.Result(0, "pruned 3 committed ledger row(s); digest /x; audit record a", "")
+            # Each pass takes the next scripted count (None: the command
+            # failed); once the script is used up, every pass deletes 3.
+            count = self.prune_counts.pop(0) if self.prune_counts else 3
+            if count is None:
+                return soak_lab.Result(1, "", "error: database is locked")
+            return soak_lab.Result(0, f"pruned {count} committed ledger row(s); digest /x; audit record a", "")
         return soak_lab.Result(2, "", "unknown command")
