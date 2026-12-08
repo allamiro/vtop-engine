@@ -1237,10 +1237,18 @@ fn prove_copy(file: &std::fs::File, of: &CopyOf, path: &str) -> Option<PrefixCha
     #[cfg(not(test))]
     let _ = path;
     let after = file.metadata().ok()?;
+    // Each piece of evidence must be there to compare: a platform that
+    // gives no mtime or ctime proves nothing about a copy still being
+    // written, so it is not resumed.
+    fn known_and_equal<T: PartialEq>(before: Option<T>, after: Option<T>) -> bool {
+        before
+            .zip(after)
+            .is_some_and(|(before, after)| before == after)
+    }
     let unchanged = inode_of(&after) == Some(of.inode)
         && after.len() == before.len()
-        && after.modified().ok() == before.modified().ok()
-        && ctime_of(&after) == ctime_of(&before);
+        && known_and_equal(before.modified().ok(), after.modified().ok())
+        && known_and_equal(ctime_of(&before), ctime_of(&after));
     (unchanged && chain.digest() == of.digest).then_some(chain)
 }
 

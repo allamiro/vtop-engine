@@ -804,8 +804,12 @@ Limits, stated plainly:
     paths and the byte, and its archive is split across two audit units as
     for a rename: (old path, old inode) holds `[0, E)` and (new path, new
     inode) holds `[E, end)`. The truncated original is read from byte 0, as
-    before: its own seed sees it shorter than `E`, or not starting with its
-    first page.
+    before, when its own seed sees it shorter than `E` or not starting with
+    its first page. One that regrew past `E` before the restart with the same
+    first page and the same page below `E` is the same-inode limit stated
+    below (`copytruncate` is racy by nature): its seed proves it, so the
+    original resumes at `E`, and because its row's path still holds those
+    bytes the copy is not resumed and is read from byte 0.
 
     Keeping the digest costs one SHA-256 pass over every byte the file
     source reads, and per cursor a hash state and a position. A restart

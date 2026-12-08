@@ -1658,8 +1658,9 @@ async fn max_committed_end_bytes_aggregates_in_store(store: &dyn StateStore) {
 }
 
 /// #748: the digest of every byte below the end that the NEWEST committed
-/// row of a file recorded is handed to the seed and to the copy proof by both
-/// cursor queries and both backends, read out of the stored JSON. A newest
+/// row of a file recorded (newest by `created_at`, then `batch_id`, as the
+/// cursor queries order them) is handed to the seed and to the copy proof by
+/// both cursor queries and both backends, read out of the stored JSON. A newest
 /// row without one (written before the field) answers "unknown", never an
 /// older row's digest, and so does a stored value no writer produces.
 async fn committed_cursors_carry_the_newest_rows_prefix_digest(store: &dyn StateStore) {
