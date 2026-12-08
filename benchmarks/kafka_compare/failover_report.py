@@ -18,9 +18,9 @@ import os
 from typing import Any
 
 from kafka_compare import failover_schema as fschema
-from kafka_compare import footer, stats
+from kafka_compare import footer, profiles, stats
 from kafka_compare import report as base
-from kafka_compare.failover_stats import FAULT_LABELS, classify_vtop_reason
+from kafka_compare.failover_stats import FAULT_LABELS, SCENARIO_IDS, classify_vtop_reason
 
 SYSTEMS = ("kafka", "vtop")
 STYLE = {
@@ -47,18 +47,55 @@ def _f(value: str) -> float | None:
     return float(value) if value not in ("", None) else None
 
 
-def ok_rows(rows, system: str, fault: str) -> list[dict[str, str]]:
-    return [row for row in rows if row["system"] == system and row["fault"] == fault and row["status"] == "ok"]
+def _in_case(row: dict[str, str], system: str, fault: str, idempotence: str | None) -> bool:
+    """`idempotence` None is every row of the fault (the first runs have one producer setting per fault)."""
+    return (row["system"] == system and row["fault"] == fault
+            and (idempotence is None or row.get("idempotence") == idempotence))
 
 
-def all_rows(rows, system: str, fault: str) -> list[dict[str, str]]:
-    return [row for row in rows if row["system"] == system and row["fault"] == fault]
+def ok_rows(rows, system: str, fault: str, idempotence: str | None = None) -> list[dict[str, str]]:
+    return [row for row in rows if _in_case(row, system, fault, idempotence) and row["status"] == "ok"]
 
 
-def summary(rows, system: str, fault: str, column: str) -> stats.Summary | None:
-    values = [_f(row[column]) for row in ok_rows(rows, system, fault)]
+def all_rows(rows, system: str, fault: str, idempotence: str | None = None) -> list[dict[str, str]]:
+    return [row for row in rows if _in_case(row, system, fault, idempotence)]
+
+
+def summary(rows, system: str, fault: str, column: str, idempotence: str | None = None) -> stats.Summary | None:
+    values = [_f(row[column]) for row in ok_rows(rows, system, fault, idempotence)]
     values = [value for value in values if value is not None]
     return stats.summarize(values) if values else None
+
+
+def run_cases(env: dict[str, Any]) -> list[tuple[str, str | None]]:
+    """(fault, idempotence) per chart column and table group: a cell run's planned cases, or each fault of a
+    first run with no idempotence split (None), so a committed page does not change."""
+    if fschema.is_cell_run(env):
+        return fschema.cases(env["matrix"])
+    return [(fault, None) for fault in env["matrix"]["faults"]]
+
+
+def case_label(fault: str, idempotence: str | None) -> str:
+    """The fault's label; a cell run's also carries #597's name for it and an idempotence-off mark."""
+    if idempotence is None:
+        return FAULT_LABELS[fault]
+    return f"{FAULT_LABELS[fault]} ({SCENARIO_IDS[fault]})" + (", idempotence off" if idempotence == "off" else "")
+
+
+def case_key(fault: str, idempotence: str | None) -> str:
+    """The fault column of the tables: the fault id, marked when the producer's idempotence was off."""
+    return fault + (" (idempotence off)" if idempotence == "off" else "")
+
+
+def timeouts_phrase(env: dict[str, Any]) -> str:
+    """Which timeouts the run's numbers follow, for the chart subtitle and the headline."""
+    c = env["comparable"]
+    if c.get("profile", profiles.DEFAULTS) == profiles.DEFAULTS:
+        return ("Both systems at their shipped timeouts (Kafka broker.session.timeout.ms 9 s, VTOP lease 15 s).")
+    budget = (c.get("profile_params") or {}).get("budget_ms")
+    lease = env["timeouts"]["vtop_lease"]["lease_duration_ms"]
+    return (f"Both systems at profile {c['profile']} (one detection budget, {budget / 1000:g} s: Kafka "
+            f"broker.session.timeout.ms and replica.lag.time.max.ms, VTOP lease {lease / 1000:g} s).")
 
 
 def fmt_ms(value: float) -> str:
@@ -138,7 +175,8 @@ def contention_note(env: dict[str, Any], rows: list[dict[str, str]]) -> str:
         cpus = float(env["comparable"]["host_logical_cpus"])
     except (KeyError, TypeError, ValueError):
         cpus = None
-    tag = lambda row: f"{row['system']}-{row['fault']}-{row['repetition']}"  # noqa: E731
+    tag = lambda row: fschema.rep_tag(row["system"], row["fault"], row["repetition"],  # noqa: E731
+                                      row.get("idempotence") or "on")
     behind = [row for row in rows if row["status"] == "ok" and (_f(row["p99_before_ms"]) or 0) > BEHIND_SCHEDULE_MS]
     loaded = [row for row in rows if cpus and (per.get(tag(row)) or {}).get("load1_max", 0) > cpus]
     if not behind and not loaded:
@@ -186,11 +224,11 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
     from matplotlib.lines import Line2D
 
     env = run.environment
-    faults = env["matrix"]["faults"]
+    cases = run_cases(env)
     bin_ms = int(env["matrix"]["timeline_bin_ms"])
     width_in = 12.0
-    height_in = 2.55 * len(faults) + 2.2
-    fig, axes = plt.subplots(len(faults), 2, figsize=(width_in, height_in), squeeze=False, sharex=True, sharey=True)
+    height_in = 2.55 * len(cases) + 2.2
+    fig, axes = plt.subplots(len(cases), 2, figsize=(width_in, height_in), squeeze=False, sharex=True, sharey=True)
     fig.subplots_adjust(left=0.07, right=0.99, top=1 - 1.55 / height_in, bottom=1.05 / height_in, hspace=0.42,
                         wspace=0.05)
     per_second = 1000 / bin_ms
@@ -198,7 +236,7 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
     # outage can be 50x the steady rate, and drawn to scale it would flatten the
     # steady state and the outage into the baseline. A clipped burst says so.
     cap = env["matrix"]["offered_rate"] * 8
-    for r, fault in enumerate(faults):
+    for r, (fault, idempotence) in enumerate(cases):
         for c, system in enumerate(SYSTEMS):
             ax = axes[r][c]
             base._style_axes(ax)
@@ -206,7 +244,7 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
             style = STYLE[system]
             series: dict[int, list[tuple[float, float]]] = {}
             for point in run.timeline:
-                if point["system"] == system and point["fault"] == fault:
+                if _in_case(point, system, fault, idempotence):
                     series.setdefault(int(point["repetition"]), []).append(
                         (float(point["t_ms"]) / 1000, int(point["records"]) * per_second))
             peak = 0.0
@@ -225,14 +263,14 @@ def timeline_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
                 ax.text(heal + 0.4, 0.96, "healed", transform=ax.get_xaxis_transform(), fontsize=7.5,
                         color=base.INK_2, va="top")
             n_ok = len(series)
-            n_all = len(all_rows(run.rows, system, fault))
-            ax.set_title(f"{SHORT[system]}: {FAULT_LABELS[fault]} ({n_ok}/{n_all} repetitions)", loc="left",
-                         fontsize=9)
+            n_all = len(all_rows(run.rows, system, fault, idempotence))
+            ax.set_title(f"{SHORT[system]}: {case_label(fault, idempotence)} ({n_ok}/{n_all} repetitions)",
+                         loc="left", fontsize=9)
             if not series:
                 ax.text(0.5, 0.5, "no ok repetition", transform=ax.transAxes, ha="center", color=base.INK_2)
             if c == 0:
                 ax.set_ylabel("records acknowledged / s")
-            if r == len(faults) - 1:
+            if r == len(cases) - 1:
                 ax.set_xlabel("seconds from the fault")
             ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _p: base._tick(v)))
     axes[0][0].set_ylim(0, cap)
@@ -256,7 +294,7 @@ def box_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
     from matplotlib.lines import Line2D
 
     env = run.environment
-    faults = env["matrix"]["faults"]
+    cases = run_cases(env)
     metrics = (("unavailability_ms", "Unavailability window (longest acknowledgement gap)"),
                ("time_to_leader_ms", "Time to new leader (fault to metadata naming it)"))
     width_in, height_in = 12.0, 5.6
@@ -268,10 +306,10 @@ def box_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
         ax.set_yscale("log")
         ax.grid(axis="y", which="major")
         low = high = None
-        for i, fault in enumerate(faults):
+        for i, (fault, idempotence) in enumerate(cases):
             for system in SYSTEMS:
                 style = STYLE[system]
-                measured = [_f(row[column]) for row in ok_rows(run.rows, system, fault)]
+                measured = [_f(row[column]) for row in ok_rows(run.rows, system, fault, idempotence)]
                 measured = [v for v in measured if v is not None]
                 values = [v for v in measured if v > 0]
                 x = i + offsets[system]
@@ -298,10 +336,10 @@ def box_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
                 median = stats.median(measured)
                 ax.annotate(fmt_ms(median), (x, max(values)), xytext=(0, 5), textcoords="offset points",
                             ha="center", fontsize=7.5, color=base.INK)
-        ax.set_xticks(range(len(faults)))
-        ax.set_xticklabels([FAULT_LABELS[f].replace(" of the leader", "\nof the leader") for f in faults],
+        ax.set_xticks(range(len(cases)))
+        ax.set_xticklabels([case_label(f, i).replace(" of the leader", "\nof the leader") for f, i in cases],
                            fontsize=8)
-        ax.set_xlim(-0.6, len(faults) - 0.4)
+        ax.set_xlim(-0.6, len(cases) - 0.4)
         ax.set_title(title, loc="left", fontsize=9)
         ax.set_ylabel("ms (log scale)")
         ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _p: fmt_ms(v)))
@@ -314,8 +352,8 @@ def box_chart(plt, run: fschema.FailoverRun, img_dir: str) -> list[str]:
                bbox_to_anchor=(0.06, 1 - 0.98 / height_in))
     base._header(fig, height_in, "Failover under load: how long the producer waited, Apache Kafka vs VTOP",
                  base._wrap("Box: quartiles; line: median; whiskers: min-max; dots: each repetition (label: median). "
-                            "Both systems at their shipped timeouts (Kafka broker.session.timeout.ms 9 s, VTOP lease "
-                            "15 s). DIFFERENT clients: the JVM Kafka producer vs VTOP's native producer.", 210))
+                            + timeouts_phrase(env)
+                            + " DIFFERENT clients: the JVM Kafka producer vs VTOP's native producer.", 210))
     text = footer.footer_text(env)
     base._footer(fig, text, 230)
     paths = base._save(fig, img_dir, "kafka-failover-unavailability", text)
@@ -333,8 +371,9 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     rows = run.rows
     c = env["comparable"]
     m = env["matrix"]
-    faults = m["faults"]
-    reps = m["repetitions"]
+    cells = fschema.is_cell_run(env)
+    cases = run_cases(env)
+    reps = m.get("repetitions")
     lines: list[str] = []
     add = lines.append
     add("# Failover under load: VTOP vs Apache Kafka, measured")
@@ -400,15 +439,23 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("|---|---|---|---|---|---|")
     failures = []
     for system in SYSTEMS:
-        for fault in faults:
-            done = [row for row in all_rows(rows, system, fault) if row["verify"]]
+        for fault, idempotence in cases:
+            attempted = all_rows(rows, system, fault, idempotence)
+            done = [row for row in attempted if row["verify"]]
             lost = sum(int(float(row["acked_lost"])) for row in done if row["acked_lost"])
             dups = sum(int(float(row["duplicates"])) for row in done if row["duplicates"])
             failed = [row for row in done if row["verify"].startswith("FAILED")]
             failures += failed
-            add(f"| {STYLE[system]['label']} | {FAULT_LABELS[fault]} | {len(done)} of {reps} | **{lost}** | "
-                f"**{dups}** | {len(failed)} |")
+            # A cell run's denominator is the attempts that were not refused by the selector before any load.
+            of = reps if not cells else len([row for row in attempted if row["status"] != "refused"])
+            add(f"| {STYLE[system]['label']} | {case_label(fault, idempotence)} | {len(done)} of {of} | "
+                f"**{lost}** | **{dups}** | {len(failed)} |")
     add("")
+    if cells and any(idempotence == "off" for _, idempotence in cases):
+        add("With the producer's idempotence off, a retried batch can be written twice: those cells count "
+            "duplicates (#597 metric 5), and a duplicate there is not a failed read-back. A lost acknowledged "
+            "record is, in every cell.")
+        add("")
     if failures:
         add("**READ-BACK FAILURES (the finding of this run):**")
         add("")
@@ -420,30 +467,37 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         add("Every repetition that reached its read-back found every acknowledged record, once, byte-exact, on "
             "both systems.")
         add("")
-    not_ok = [row for row in rows if row["status"] != "ok"]
+    not_ok = [row for row in rows if row["status"] != "ok" and not (cells and row["selector_note"])]
     if not_ok:
         add("Repetitions that did not produce a measurement (recorded, not retried):")
         add("")
         for row in not_ok:
-            add(f"- {row['system']} / {row['fault']} / repetition {row['repetition']}: **{row['status']}**, "
-                f"{row['note']}")
+            add(f"- {row['system']} / {case_key(row['fault'], row['idempotence'] or None)} / repetition "
+                f"{row['repetition']}: **{row['status']}**, {row['note']}")
         add("")
+    if cells:
+        selector = selector_paragraph(rows, cases)
+        if selector:
+            add(selector)
+            add("")
     add("## Headline")
     add("")
-    add("Median (min - max) over the repetitions that ran, each system at its shipped timeouts.")
+    add("Median (min - max) over the repetitions that ran, each system at its shipped timeouts." if not cells else
+        f"Median (min - max) over the ok repetitions of each cell (at least {fschema.MIN_OK_PER_CELL}), profile "
+        f"`{c['profile']}`. {timeouts_phrase(env)}")
     add("")
     add("| fault | system | unavailability window (longest ack gap after the fault) | time to new leader | "
         "p99 latency, 30 s after | p99 latency, "
         "30 s before | client retries (each client's own count, not comparable) | acked lost | duplicates |")
     add("|---|---|---|---|---|---|---|---|---|")
-    for fault in faults:
+    for fault, idempotence in cases:
         for system in SYSTEMS:
-            n_all = len(all_rows(rows, system, fault))
+            n_all = len(all_rows(rows, system, fault, idempotence))
 
-            def cell(column, unit=fmt_ms, s=system, f=fault, n=n_all):
-                return fmt_summary(summary(rows, s, f, column), n, unit)
+            def cell(column, unit=fmt_ms, s=system, f=fault, i=idempotence, n=n_all):
+                return fmt_summary(summary(rows, s, f, column, i), n, unit)
 
-            add(f"| {FAULT_LABELS[fault]} | {SHORT[system]} | {cell('unavailability_ms')} | "
+            add(f"| {case_label(fault, idempotence)} | {SHORT[system]} | {cell('unavailability_ms')} | "
                 f"{cell('time_to_leader_ms')} | {cell('p99_after_ms')} | {cell('p99_before_ms')} | "
                 f"{cell('retries', fmt_count)} | {cell('acked_lost', fmt_count)} | "
                 f"{cell('duplicates', fmt_count)} |")
@@ -478,18 +532,27 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add("## Per repetition")
     add("")
-    add("| system | fault | rep | status | leader | leader was metadata leader | unavailable | gap starts | "
-        "steady max gap | to new leader | new leader | p99 after | sent errors | retries | re-routes | "
-        "error classes | verify |")
-    add("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    if not cells:
+        add("| system | fault | rep | status | leader | leader was metadata leader | unavailable | gap starts | "
+            "steady max gap | to new leader | new leader | p99 after | sent errors | retries | re-routes | "
+            "error classes | verify |")
+        add("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    else:
+        add("| system | fault | rep | status | leader | controller | node killed | unavailable | gap starts | "
+            "steady max gap | to new leader | new leader | p99 after | sent errors | retries | re-routes | "
+            "error classes | verify |")
+        add("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for system in SYSTEMS:
-        for fault in faults:
-            for row in sorted(all_rows(rows, system, fault), key=lambda r: int(r["repetition"])):
+        for fault, idempotence in cases:
+            for row in sorted(all_rows(rows, system, fault, idempotence), key=lambda r: int(r["repetition"])):
                 def ms(column, r=row):
                     value = _f(r[column])
                     return "-" if value is None else fmt_ms(value) if value >= 0 else f"{value:,.0f} ms"
-                add(f"| {SHORT[system]} | {fault} | {row['repetition']} | {row['status']} | "
-                    f"{row['leader_node'] or '-'} | {row['leader_was_controller'] or '-'} | "
+                roles = (f"{row['leader_node'] or '-'} | {row['leader_was_controller'] or '-'}" if not cells else
+                         f"{row['leader_node'] or '-'} | {row['controller_node'] or '-'} | "
+                         f"{row['faulted_node'] or '-'}")
+                add(f"| {SHORT[system]} | {case_key(fault, idempotence)} | {row['repetition']} | {row['status']} | "
+                    f"{roles} | "
                     f"{ms('unavailability_ms')} | {ms('gap_start_ms')} | {ms('baseline_max_gap_ms')} | "
                     f"{ms('time_to_leader_ms')} | {row['new_leader_node'] or '-'} | {ms('p99_after_ms')} | "
                     f"{row['send_errors'] or '-'} | {row['retries'] or '-'} | {row['reroutes'] or '-'} | "
@@ -497,7 +560,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add("## Method")
     add("")
-    add(method_text(c).format(rate=m["offered_rate"], total=m["records_per_repetition"], warm=m["warmup_s"],
+    add(method_text(c, cells).format(rate=m["offered_rate"], total=m["records_per_repetition"], warm=m["warmup_s"],
                               pre=m["pre_s"], post=m["post_s"], heal=m["heal_after_s"], grace=m["stop_grace_s"],
                               batch=m["vtop_batch"], value=m["vtop_value_bytes"], reps=reps,
                               cpus=c["node_limits"]["cpus"], mem=c["node_limits"]["mem_limit"],
@@ -536,12 +599,15 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add(f"| both observers | poll interval | `{t['kafka_observer_poll_ms']} ms` | `metadata_probe.py`, "
         "`failover-driver.sh` |")
     add("")
-    add("No `matched-timeouts` profile was run: these are the shipped defaults, and the failover times follow from "
-        "them more than from either mechanism.")
+    if c.get("profile", profiles.DEFAULTS) == profiles.DEFAULTS:
+        add("No `matched-timeouts` profile was run: these are the shipped defaults, and the failover times follow "
+            "from them more than from either mechanism.")
+    else:
+        add(profile_paragraph(c))
     add("")
     add("## Reading the results")
     add("")
-    add(READING)
+    add(READING if not cells else READING_CELLS)
     add("")
     # Produce attempts the VTOP leader answered with a refusal (rather than a lost
     # connection): the run classed them "produce rejected", later runs by their reason.
@@ -558,7 +624,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add("## Not measured here")
     add("")
-    add(NOT_MEASURED)
+    add(NOT_MEASURED if not cells else not_measured_cells(env))
     add("")
     add("## Environment")
     add("")
@@ -585,6 +651,55 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         add("")
     with open(doc_path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
+
+
+def selector_paragraph(rows: list[dict[str, str]], cases: list[tuple[str, str | None]]) -> str:
+    """How many attempts per cell the selector refused (#597 plan D4), and the first reason; each is a row."""
+    parts = []
+    for fault, idempotence in cases:
+        for system in SYSTEMS:
+            refused = [row for row in all_rows(rows, system, fault, idempotence) if row["selector_note"]]
+            if refused:
+                attempts = len(all_rows(rows, system, fault, idempotence))
+                parts.append(f"{SHORT[system]} {case_key(fault, idempotence)}: {len(refused)} of {attempts} "
+                             f"attempts (first: {refused[0]['selector_note']})")
+    if not parts:
+        return ""
+    return ("**Attempts the selector refused** (the cluster's roles did not allow the cell's kill; each is a "
+            "`refused` row in `failover.csv`, and none counts towards a cell's ok rows): " + "; ".join(parts) + ".")
+
+
+def profile_paragraph(comparable: dict[str, Any]) -> str:
+    """The timeout table a non-default profile ran, from what the run recorded (`comparable.profile_params`)."""
+    recorded = comparable.get("profile_params") or {}
+    table = profiles.Profile(recorded.get("name", comparable["profile"]), recorded.get("budget_ms"),
+                             tuple(profiles.Setting(**row) for row in recorded.get("settings") or ()))
+    lines = [f"Profile `{table.name}` (`benchmarks/kafka_compare/profiles.py`): one failure-detection budget, "
+             f"B = {table.budget_ms:,} ms, rendered into both systems' configs; everything not listed is the "
+             "shipped default.", "", "| where | setting | value | from B |", "|---|---|---|---|"]
+    lines += [f"| {where} | `{key}` | {value} | {why} |" for where, key, value, why in profiles.table_rows(table)]
+    return "\n".join(lines)
+
+
+def not_measured_cells(env: dict[str, Any]) -> str:
+    """What a cell run leaves out, from its own matrix and profile."""
+    m = env["matrix"]
+    missing = [f"{SCENARIO_IDS[f]} ({FAULT_LABELS[f]})" for f in SCENARIO_IDS if f not in m["faults"]]
+    other = [p for p in profiles.PROFILES if p != env["comparable"].get("profile")]
+    items = ["- **The Kafka client path on VTOP:** this harness drives VTOP through its native client; no VTOP "
+             "number on this page is a Kafka client's."]
+    if missing:
+        items.append("- **Cells not in this run:** " + ", ".join(missing) + ".")
+    items.append(f"- **Profile {', '.join(f'`{p}`' for p in other)}:** one profile per run; this run is "
+                 f"`{env['comparable'].get('profile')}`.")
+    if "vtop" in m["systems"]:
+        items.append("- **VTOP with idempotence off:** the native driver resumes one producer identity, so it has "
+                     "no idempotence-off cell.")
+    items.append("- **Client metadata refreshes and evidence left behind** (#597 metrics 6 and 7): their columns "
+                 "are empty in this run.")
+    items.append("- **Partitions by packet loss:** `partition_leader` is `docker network disconnect`, which also "
+                 "removes the node from the network's DNS.")
+    return "\n".join(items)
 
 
 def host_noise_paragraph(env: dict[str, Any]) -> str:
@@ -748,12 +863,34 @@ schedule (no coordinated omission). p99 before: the records acknowledged in the 
   not before."""
 
 
-def method_text(comparable: dict[str, Any]) -> str:
-    if not comparable.get("latency_windows"):
-        return METHOD
-    if METHOD_WINDOWS_BY_SCHEDULE not in METHOD:
-        raise AssertionError("METHOD no longer holds the latency sentence that method_text replaces")
-    return METHOD.replace(METHOD_WINDOWS_BY_SCHEDULE, METHOD_WINDOWS_BY_ACK)
+# The repetition sentence of METHOD for a cell run: an ok-row floor per cell rather than a fixed count, and which
+# node each fault hits. `{reps}` is not used there; the floor is a constant of the schema.
+METHOD_REPETITION_FIXED = """\
+- **Repetition (rule 7).** {reps} repetitions per (system, fault), Kafka and VTOP alternating; median and
+  min-max reported, every repetition listed. A repetition that failed is a row, not a retry."""
+METHOD_REPETITION_CELLS = f"""\
+- **Cells (rule 7).** A cell is (system, fault, profile, idempotence). Each is attempted until it has
+  {fschema.MIN_OK_PER_CELL} ok repetitions, Kafka and VTOP alternating, at most the attempts the matrix records;
+  a cell under {fschema.MIN_OK_PER_CELL} ok repetitions is refused and nothing is drawn. Median and min-max over
+  the ok repetitions; every attempt is listed. Which node a fault hits (the "controller": Kafka's active KRaft
+  controller, VTOP's metadata Raft leader): F1 `kill9_leader`, the partition leader when it is not the
+  controller; F1c `kill9_leader_controller`, the partition leader when it is; F2 `kill9_controller`, the
+  controller when it does not lead the partition; F5 `kill9_follower`, the lowest-numbered node that is
+  neither; F3 and F4 the partition leader. An attempt whose roles do not allow its kill is a `refused` row and
+  does not count."""
+
+
+def method_text(comparable: dict[str, Any], cells: bool = False) -> str:
+    text = METHOD
+    if comparable.get("latency_windows"):
+        if METHOD_WINDOWS_BY_SCHEDULE not in METHOD:
+            raise AssertionError("METHOD no longer holds the latency sentence that method_text replaces")
+        text = text.replace(METHOD_WINDOWS_BY_SCHEDULE, METHOD_WINDOWS_BY_ACK)
+    if cells:
+        if METHOD_REPETITION_FIXED not in text:
+            raise AssertionError("METHOD no longer holds the repetition sentence that method_text replaces")
+        text = text.replace(METHOD_REPETITION_FIXED, METHOD_REPETITION_CELLS.replace("{", "{{").replace("}", "}}"))
+    return text
 
 
 READING = """\
@@ -795,6 +932,16 @@ READING = """\
 - **The clients differ.** The JVM producer buffers records while it has no leader and sends them as soon as
   metadata names one; the native driver re-reads the lease only after its produce ends (connection lost,
   refused, or a 30 s request timeout). Part of every VTOP window is that client's behaviour, not the cluster's."""
+
+READING_CELLS = """\
+- **What each cell isolates.** F1 and F2 separate the two roles a co-located process can hold: F1 takes the
+  partition's leader away and leaves the metadata quorum its leader, F2 the reverse; F1c takes both at once.
+  F5 takes neither, so it shows what losing a replica costs the producer while the leader stays.
+- **Where the two acknowledgement rules differ.** A Kafka `acks=all` produce waits for every replica in the ISR,
+  and a dead follower leaves the ISR only after `replica.lag.time.max.ms`; a VTOP produce is acknowledged at 2
+  of 3 replicas. F5 is the cell where that difference is measured, not assumed.
+- **Time to new leader** is empty, with a note, when the partition's leader did not change (F2 and F5 usually):
+  the observer saw no other leader during the run."""
 
 NOT_MEASURED = """\
 - **The Kafka client path on VTOP** (see how VTOP is driven, above): this harness still drives VTOP through \

@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """Failover under load, VTOP vs Apache Kafka (#597), on this Docker host.
 
-    python3 benchmarks/kafka_compare/failover.py --reps 5
+    python3 benchmarks/kafka_compare/failover.py --profile defaults
 
-For every (fault, repetition), Kafka then VTOP: a fresh three-node cluster, a
-producer at a fixed rate with acks=all, the fault on the partition's leader
-35 s in (5 s warm-up, then the 30 s "before" window), 60 s more of load, then
-a read of the whole partition to check every acknowledged record. One row
-per repetition in failover.csv, its ack-rate timeline in timeline.csv.
+The matrix is cells: (system, fault, profile, idempotence). Each cell is
+attempted until it has --min-ok ok rows (10, #595 rule 7), at most
+--max-attempts times (20); a cell that ends below the floor is named, the run
+exits 1, and the report refuses it. Within a fault, the systems alternate,
+Kafka then VTOP. Each attempt: a fresh three-node cluster, a producer at a
+fixed rate with acks=all, the fault 35 s in (5 s warm-up, then the 30 s
+"before" window), 60 s more of load, then a read of the whole partition to
+check every acknowledged record. One row per attempt in failover.csv, its
+ack-rate timeline in timeline.csv.
+
+A lost acknowledged record stops the run at once: the row is written, the
+ids go to logs/lost-ids.txt, the text of a finding is printed, and the exit
+code is 1.
 
 THE TWO CLIENT PATHS DIFFER, and every output says so. A Kafka client cannot
 follow a VTOP failover: the gateway is refused on a candidate node, and only a
@@ -20,10 +28,19 @@ candidate takes a range over in place (see the report). So:
   vtop/failover-driver.sh, which looks the leader up in the range lease and
   resumes from the acknowledged floor after an early exit.
 
-Faults: kill9_leader (`docker kill -s KILL`), stop_leader (`docker stop -t
-30`: SIGTERM, Kafka's controlled shutdown / VTOP's orderly shutdown),
-partition_leader (`docker network disconnect`, healed after 30 s). The
-faulted node is left down (kill, stop) for the rest of the repetition.
+Faults (#597's names in brackets): kill9_leader [F1] (`docker kill -s
+KILL` of the partition leader, only when it is not the controller),
+kill9_leader_controller [F1c] (the same, only when it is),
+kill9_controller [F2] (the controller, only when it does not lead the
+partition), partition_leader [F3] (`docker network disconnect`, healed after
+30 s), stop_leader [F4] (`docker stop -t 30`: SIGTERM, Kafka's controlled
+shutdown / VTOP's orderly shutdown), kill9_follower [F5] (a node that is
+neither). A selection the cluster's roles do not allow is a `refused` row
+(failover_stats.select_target). The faulted node is left down (kill, stop)
+for the rest of the repetition.
+
+Profiles (profiles.py): `defaults` runs every committed file as it is;
+`matched-timeouts` gives both systems one failure-detection budget.
 """
 from __future__ import annotations
 
@@ -47,13 +64,15 @@ sys.path.insert(0, os.path.dirname(HERE))
 from compare_common import environment as cenv  # noqa: E402
 from kafka_compare import failover_schema as fschema  # noqa: E402
 from kafka_compare import failover_stats as fstats  # noqa: E402
-from kafka_compare import host_noise, perftool, schema  # noqa: E402
+from kafka_compare import host_noise, perftool, profiles, schema  # noqa: E402
 from kafka_compare import run as phase1  # noqa: E402
 
 REPO = phase1.REPO
 KAFKA_IMAGE = phase1.KAFKA_IMAGE
 PYTHON_IMAGE = "python:3.13-slim@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c"
-PROFILE = "defaults"
+PROFILE = profiles.DEFAULTS
+# Where the offered rate came from: given on the command line (#597 plan D2 takes it from a #596 run instead).
+RATE_SOURCE = "manual"
 TOPIC = "bench"
 CLIENT_CPUS = phase1.CLIENT_CPUS
 CLIENT_MEMORY = phase1.CLIENT_MEMORY
@@ -99,6 +118,8 @@ OBSERVER = "kc-fo-observer"
 # back to the client defaults (found in the trial run, where 65 records failed
 # with "Disconnected from node 3" the instant the leader died).
 KAFKA_PRODUCER_PROPS = ("retries=2147483647", "enable.idempotence=true")
+# The idempotence-off cells (#597 metric 5) put retries back too, and turn only idempotence off.
+KAFKA_PRODUCER_PROPS_IDEMPOTENCE_OFF = ("retries=2147483647", "enable.idempotence=false")
 
 log = phase1.log
 sh = phase1.sh
@@ -107,6 +128,10 @@ utc_now = phase1.utc_now
 
 class Refused(Exception):
     """The repetition could not run as specified; the message goes in `note`."""
+
+
+class AcknowledgedLoss(Exception):
+    """A read-back found acknowledged records missing: the run stops here (#597 plan D11)."""
 
 
 class Incomplete(Exception):
@@ -157,12 +182,16 @@ def ensure_vtop_image(rebuild: bool) -> str:
     return image
 
 
-def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict, disk: str) -> dict:
+def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict, disk: str,
+                        profile: profiles.Profile | None = None, overrides: dict | None = None) -> dict:
+    profile = profile or profiles.render(PROFILE)
     env = phase1.capture_environment(run_id, matrix, vtop_image, limits, disk)
     c = env["comparable"]
     c["vtop_commit"] = engine_commit()
     c["harness_commit"] = phase1.git("rev-parse", "HEAD")
-    c["profile"] = PROFILE
+    c["profile"] = profile.name
+    # The timeout table that ran (profiles.py), so two runs under different tables never share a fingerprint.
+    c["profile_params"] = profiles.params(profile)
     # Which records each latency window holds (#597); a run without the key selected both by intended send time.
     c["latency_windows"] = LATENCY_WINDOWS
     # The HA cluster has no `group_commit:` axis (#752); the throughput run's record of one is not its own.
@@ -181,8 +210,10 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
     # Where its ack log stamps an acknowledgement: on the answer, before the
     # acked-floor file's fsync (#613 review), not after it.
     c["vtop_ack_stamp"] = "on-answer"
-    c["producer_props"] = ["acks=all (--acks -1)", *KAFKA_PRODUCER_PROPS,
+    c["producer_props"] = ["acks=all (--acks -1)", *KAFKA_PRODUCER_PROPS, *profiles.kafka_client_properties(profile),
                            "every other producer setting at the client default"]
+    if matrix.get("idempotence_off"):
+        c["producer_props_idempotence_off"] = list(KAFKA_PRODUCER_PROPS_IDEMPOTENCE_OFF)
     c.pop("consumer_props", None)
     env["kind"] = "failover"
     env["label"] = cenv.host_label(c.get("docker_platform", ""))
@@ -192,19 +223,25 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
         "vtop_compose": phase1._read(os.path.join(HERE, "compose.vtop-ha.yml")),
         **{f"vtop_node_{n}": phase1._read(os.path.join(HERE, "vtop", f"ha-node-{n}.yaml")) for n in (1, 2, 3)},
         "vtop_driver": phase1._read(os.path.join(HERE, "vtop", "failover-driver.sh")),
+        # What a profile layered over the committed files (none under `defaults`).
+        **{f"profile_{name}": text for name, text in sorted((overrides or {}).items())},
     }
+    lease = profiles.effective_vtop_lease(profile)
+    lease_source = ("binary defaults (crates/vtop-node/src/config.rs), no override in vtop/ha-node-*.yaml"
+                    if not profiles.vtop_lease(profile) else
+                    f"profile {profile.name} (profiles.py), written under data.lease in each node's config")
+    driver_timeout = int(profiles.vtop_driver_env(profile).get("REQUEST_TIMEOUT_MS", 30000))
+    driver_source = ("vtop/failover-driver.sh, set to the JVM client's request.timeout.ms and retry.backoff.ms "
+                     "defaults" if driver_timeout == 30000 else
+                     f"profile {profile.name} (profiles.py): request timeout B; back-off the driver's default")
     env["timeouts"] = {
         "kafka_client": "request.timeout.ms, delivery.timeout.ms, retry.backoff.ms, metadata.max.age.ms: see "
                         "observed.kafka_producer_config (the client's own dump)",
         "kafka_broker": "broker.session.timeout.ms, replica.lag.time.max.ms: see observed.kafka_broker_1_config",
-        "vtop_lease": {"lease_duration_ms": 15000, "renew_interval_ms": 5000, "poll_interval_ms": 2000,
-                       "source": "binary defaults (crates/vtop-node/src/config.rs), no override in "
-                                 "vtop/ha-node-*.yaml"},
+        "vtop_lease": {**lease, "source": lease_source},
         "vtop_raft": {"election_timeout_min_ms": 300, "election_timeout_max_ms": 600, "heartbeat_interval_ms": 60,
                       "source": "binary defaults"},
-        "vtop_driver": {"request_timeout_ms": 30000, "backoff_ms": 100,
-                        "source": "vtop/failover-driver.sh, set to the JVM client's request.timeout.ms and "
-                                  "retry.backoff.ms defaults"},
+        "vtop_driver": {"request_timeout_ms": driver_timeout, "backoff_ms": 100, "source": driver_source},
         "vtop_lease_observer": {"poll_ms": 100,
                                 "source": "vtop/failover-driver.sh LEASE_POLL_SECONDS: the lease observer, which "
                                           "feeds only the time to new leader, never the producer"},
@@ -216,10 +253,44 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
 # --------------------------------------------------------------------------- clusters
 
 
+def compose_files(system: str, ctx: dict) -> list[str]:
+    """`-f` arguments: the committed compose file, then the profile's override when it has one."""
+    files = ["-f", os.path.join(HERE, SPEC[system]["compose"])]
+    override = (ctx.get("overrides") or {}).get(system)
+    if override:
+        files += ["-f", override]
+    return files
+
+
 def compose(system: str, *args: str, ctx: dict, timeout: float = 600) -> subprocess.CompletedProcess:
-    return sh(["docker", "compose", "-f", os.path.join(HERE, SPEC[system]["compose"]), *args],
+    return sh(["docker", "compose", *compose_files(system, ctx), *args],
               env={"VTOP_IMAGE": ctx["vtop_image"], "KAFKA_IMAGE": KAFKA_IMAGE, "VTOP_TLS_DIR": ctx["certs"]},
               timeout=timeout, cwd=HERE)
+
+
+def write_profile_overrides(profile: profiles.Profile, directory: str) -> dict[str, str]:
+    """Render the profile's compose overrides (and VTOP's node configs) under `directory`; returns
+    {system: override path} for the systems it changes, so `defaults` returns {} and writes nothing."""
+    out: dict[str, str] = {}
+    node_configs = {}
+    if profiles.vtop_lease(profile):
+        os.makedirs(directory, exist_ok=True)
+        for n in (1, 2, 3):
+            path = os.path.join(directory, f"ha-node-{n}.yaml")
+            with open(path, "w") as handle:
+                handle.write(profiles.vtop_node_config(phase1._read(os.path.join(HERE, "vtop", f"ha-node-{n}.yaml")),
+                                                       profile))
+            node_configs[n] = path
+    for system in SPEC:
+        override = profiles.compose_override(system, profile, node_configs or None)
+        if override is None:
+            continue
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"compose.{system}.profile.json")
+        with open(path, "w") as handle:
+            json.dump(override, handle, indent=2, sort_keys=True)  # JSON is YAML: compose reads it as is
+        out[system] = path
+    return out
 
 
 def remove_helpers() -> None:
@@ -448,12 +519,27 @@ def save_vtop_evidence(ctx: dict, raw: str, evidence: str) -> list[str]:
 # ------------------------------------------------------------------------ repetitions
 
 
-def base_row(ctx: dict, system: str, fault: str, rep: int) -> dict[str, Any]:
+def base_row(ctx: dict, system: str, fault: str, rep: int, idempotence: str = "on") -> dict[str, Any]:
     c = ctx["env"]["comparable"]
+    profile = ctx.get("profile") or profiles.render(PROFILE)
     return {"run_id": ctx["run_id"], "env_fingerprint": ctx["fingerprint"], "vtop_commit": c["vtop_commit"],
-            "kafka_image": KAFKA_IMAGE, "profile": PROFILE, "system": system,
+            "kafka_image": KAFKA_IMAGE, "profile": profile.name, "system": system,
             "client_path": fschema.CLIENT_PATHS[system], "fault": fault, "repetition": rep,
-            "offered_rate": ctx["rate"], "records_target": ctx["total"], "started_at": utc_now()}
+            "offered_rate": ctx["rate"], "records_target": ctx["total"], "started_at": utc_now(),
+            "idempotence": idempotence, "profile_params_hash": profiles.params_hash(profile),
+            "rate_source": RATE_SOURCE}
+
+
+def select(row: dict[str, Any], fault: str, leader: int, controller: int | None) -> int:
+    """Record the roles and the node `fault` hits in the row; a selection the roles do not allow is Refused."""
+    row.update(leader_node=leader, controller_node=controller,
+               leader_was_controller=None if controller is None else controller == leader)
+    selection = fstats.select_target(fault, leader, controller)
+    if selection.target is None:
+        row["selector_note"] = selection.note
+        raise Refused(selection.note)
+    row["faulted_node"] = selection.target
+    return selection.target
 
 
 def wait_until(t_unix_s: float) -> None:
@@ -462,9 +548,15 @@ def wait_until(t_unix_s: float) -> None:
         time.sleep(delay)
 
 
-def write_producer_properties(raw: str) -> None:
+def producer_properties(idempotence: str = "on", profile: profiles.Profile | None = None) -> list[str]:
+    """The JVM producer's --command-config lines: the harness's own, then the profile's (none under defaults)."""
+    own = KAFKA_PRODUCER_PROPS if idempotence == "on" else KAFKA_PRODUCER_PROPS_IDEMPOTENCE_OFF
+    return [*own, *profiles.kafka_client_properties(profile or profiles.render(PROFILE))]
+
+
+def write_producer_properties(raw: str, idempotence: str = "on", profile: profiles.Profile | None = None) -> None:
     with open(os.path.join(raw, "producer.properties"), "w") as handle:
-        handle.write("".join(f"{line}\n" for line in KAFKA_PRODUCER_PROPS))
+        handle.write("".join(f"{line}\n" for line in producer_properties(idempotence, profile)))
 
 
 def verifiable_producer(raw: str, *args: str, info_logging: bool = False, name: str = PRODUCER) -> list[str]:
@@ -479,14 +571,14 @@ def verifiable_producer(raw: str, *args: str, info_logging: bool = False, name: 
 
 def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[list, dict]:
     kafka_up(ctx)
-    write_producer_properties(raw)
+    idempotence = row.get("idempotence", "on")
+    write_producer_properties(raw, idempotence, ctx.get("profile"))
     if "kafka_broker_1_config" not in ctx["env"]["observed"]:
         phase1._observe_kafka({"env": ctx["env"]})
         observe_kafka_producer_config(ctx, raw)
     start_kafka_observer(raw)
     leader = kafka_settled_leader(raw)
-    controller = kafka_controller()
-    row.update(leader_node=leader, leader_was_controller=None if controller is None else controller == leader)
+    target = select(row, fault, leader, kafka_controller())
     out_path = os.path.join(raw, "producer.out")
     err_path = os.path.join(raw, "producer.err")
     command = verifiable_producer(raw, "--throughput", str(ctx["rate"]), "--max-messages", str(ctx["total"]))
@@ -499,7 +591,7 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
         wait_until(fault_at - 3)
         row["clock_offset_ms"], row["clock_uncertainty_ms"] = clock_probe(OBSERVER)
         wait_until(fault_at)
-        fault_ms = inject("kafka", fault, leader)
+        fault_ms = inject("kafka", fault, target)
         row["fault_at"] = dt.datetime.fromtimestamp(fault_ms / 1000, dt.timezone.utc).isoformat()
         if fault == "partition_leader":
             wait_until(fault_ms / 1000 + HEAL_AFTER_S)
@@ -531,6 +623,7 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
         handle.write(consumed.stdout)
     records = fstats.parse_console_consumer(consumed.stdout)
     check = fstats.kafka_loss_check([a.first_seq for a in run.acks], [value for _, value in records])
+    ctx["lost_ids"] = list(check.lost_ids)
     warnings = fstats.kafka_client_warnings(stderr)
     fault_vm_ms = fault_ms + row["clock_offset_ms"]
     with open(os.path.join(raw, "metadata.jsonl")) as handle:
@@ -543,7 +636,7 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
                error_classes=kafka_error_classes(warnings, run.errors),
                acked_lost=check.acked_lost, duplicates=check.duplicates, unacked_present=check.unacked_present,
                records_acked=len({a.first_seq for a in run.acks}))
-    if check.acked_lost or check.duplicates or check.unexpected:
+    if kafka_readback_failed(check, idempotence):
         row["verify"] = (f"FAILED: {check.acked_lost} acknowledged records missing (first {check.first_lost}), "
                          f"{check.duplicates} duplicates, {check.unexpected} unexpected values, "
                          f"{len(records)} records read")
@@ -562,11 +655,19 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
         handle.write(consumed.stderr[-4000:])
     with open(os.path.join(logs, "summary.json"), "w") as handle:
         json.dump({"tool_data": run.tool_data, "non_json_stdout_lines": run.non_json_lines,
-                   "records_read": len(records), "loss_check": check._asdict(),
+                   "records_read": len(records),
+                   "loss_check": {k: v for k, v in check._asdict().items() if k != "lost_ids"},
                    "first_send_errors": run.errors[:5]}, handle, indent=2, sort_keys=True)
     finished = not stopped and producer.returncode == 0
     how = "stopped at the drain deadline" if stopped else f"exit {producer.returncode}"
     return run.acks, {"origin_ms": run.startup_ms, "fault_vm_ms": fault_vm_ms, "finished": finished, "how": how}
+
+
+def kafka_readback_failed(check: fstats.LossCheck, idempotence: str) -> bool:
+    """A lost acknowledged record or a value never sent fails a read-back in every cell. A duplicate fails it
+    only with idempotence on: with it off, a retried batch written twice is what the cell measures (#597
+    metric 5), counted in `duplicates`."""
+    return bool(check.acked_lost or check.unexpected or (check.duplicates and idempotence == "on"))
 
 
 def kafka_error_classes(warnings: dict[str, int], errors: list[tuple[float, str, str]]) -> str:
@@ -591,10 +692,12 @@ def observe_kafka_producer_config(ctx: dict, raw: str) -> None:
 
 
 def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[list, dict]:
+    if row.get("idempotence", "on") != "on":
+        raise Refused("the native driver has no idempotence-off mode: it resumes one producer identity")
     leader, epoch = vtop_up(ctx, raw)
     status = vtop_meta(ctx, raw, "status")
     meta_leader = status.get("current_leader")
-    row.update(leader_node=leader, leader_was_controller=None if meta_leader is None else int(meta_leader) == leader)
+    target = select(row, fault, leader, None if meta_leader is None else int(meta_leader))
     anchor_us = int((time.time() + 3) * 1e6)
     os.chmod(raw, 0o777)
     driver = os.path.join(HERE, "vtop", "failover-driver.sh")
@@ -602,12 +705,15 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
         "--memory", CLIENT_MEMORY, "-v", f"{ctx['certs']}:/etc/vtop/tls:ro", "-v", f"{raw}:/out",
         "-v", f"{driver}:/driver.sh:ro", "-e", f"TOTAL={ctx['total']}", "-e", f"RATE={ctx['rate']}",
         "-e", f"BATCH={ctx['vtop_batch']}", "-e", f"VALUE_BYTES={ctx['vtop_value_bytes']}",
-        "-e", f"ANCHOR_US={anchor_us}", "--entrypoint", "bash", ctx["vtop_image"], "/driver.sh"])
+        "-e", f"ANCHOR_US={anchor_us}",
+        *[arg for key, value in profiles.vtop_driver_env(ctx.get("profile") or profiles.render(PROFILE)).items()
+          for arg in ("-e", f"{key}={value}")],
+        "--entrypoint", "bash", ctx["vtop_image"], "/driver.sh"])
     fault_at = anchor_us / 1e6 + WARMUP_S + PRE_S
     wait_until(fault_at - 3)
     row["clock_offset_ms"], row["clock_uncertainty_ms"] = clock_probe(PRODUCER)
     wait_until(fault_at)
-    fault_ms = inject("vtop", fault, leader)
+    fault_ms = inject("vtop", fault, target)
     row["fault_at"] = dt.datetime.fromtimestamp(fault_ms / 1000, dt.timezone.utc).isoformat()
     if fault == "partition_leader":
         wait_until(fault_ms / 1000 + HEAL_AFTER_S)
@@ -700,13 +806,14 @@ def behind_schedule_note(acks: Iterable[fstats.AckEvent], fault_ms: float, offer
             "fault")
 
 
-def run_rep(ctx: dict, system: str, fault: str, rep: int) -> None:
-    tag = f"{system}-{fault}-{rep}"
+def run_rep(ctx: dict, system: str, fault: str, rep: int, idempotence: str = "on") -> dict[str, Any]:
+    tag = fschema.rep_tag(system, fault, rep, idempotence)
     raw = os.path.join(ctx["work"], tag)
     logs = os.path.join(ctx["run_dir"], "logs", tag)
     os.makedirs(raw)
     os.makedirs(logs)
-    row = base_row(ctx, system, fault, rep)
+    row = base_row(ctx, system, fault, rep, idempotence)
+    ctx["lost_ids"] = []
     started = time.monotonic()
     started_unix = time.time()
     timeline: list[dict] = []
@@ -737,7 +844,8 @@ def run_rep(ctx: dict, system: str, fault: str, rep: int) -> None:
                    max_latency_ms=round(max(latency for _, latency in latencies), 1))
         for t_ms, records in fstats.ack_rate_bins(acks, fault_vm_ms, TIMELINE_FROM_MS, TIMELINE_TO_MS, BIN_MS):
             timeline.append({"run_id": ctx["run_id"], "env_fingerprint": ctx["fingerprint"], "system": system,
-                             "fault": fault, "repetition": rep, "t_ms": t_ms, "records": records})
+                             "fault": fault, "repetition": rep, "t_ms": t_ms, "records": records,
+                             "idempotence": idempotence})
         log(f"{tag}: unavailable {row['unavailability_ms']} ms, leader in {row.get('time_to_leader_ms')} ms, "
             f"lost {row.get('acked_lost')}, dups {row.get('duplicates')}, verify {row.get('verify')}")
     except Incomplete as exc:
@@ -766,14 +874,88 @@ def run_rep(ctx: dict, system: str, fault: str, rep: int) -> None:
         ctx["losses"].append(tag)
     row["wall_seconds"] = round(time.monotonic() - started, 1)
     ctx.setdefault("rep_windows", {})[tag] = (started_unix, time.time())
-    fschema.append_rows(ctx["csv"], [row])
+    fschema.append_rows(ctx["csv"], [row], fschema.COLUMNS_V2)
     if timeline:
-        fschema.append_rows(ctx["timeline"], timeline, fschema.TIMELINE_COLUMNS)
+        fschema.append_rows(ctx["timeline"], timeline, fschema.TIMELINE_COLUMNS_V2)
     if not ctx["keep_raw"]:
         shutil.rmtree(raw, ignore_errors=True)
     if ctx.get("kept_volumes"):
         raise EvidenceKept(f"{tag}: read-back failed and these volumes could not be archived, so they are left in "
                            f"place and the run stops here: {'; '.join(ctx['kept_volumes'])}")
+    if (row.get("acked_lost") or 0) > 0:
+        raise AcknowledgedLoss(record_loss(ctx, row, tag))
+    return row
+
+
+def record_loss(ctx: dict, row: dict[str, Any], tag: str) -> str:
+    """Write the lost ids to logs/lost-ids.txt and the finding beside them; returns the text to print.
+
+    The finding names its conditions (run, commit, profile, cell) so it can be filed as it stands."""
+    path = os.path.join(ctx["run_dir"], "logs", "lost-ids.txt")
+    ids = ctx.get("lost_ids") or []
+    with open(path, "a") as handle:
+        handle.write(f"# {tag}: {len(ids)} acknowledged sequences missing from the read-back\n")
+        handle.write("".join(f"{seq}\n" for seq in ids))
+    lost, acked = row["acked_lost"], row.get("records_acked")
+    scenario = f"{row['fault']} ({fstats.SCENARIO_IDS[row['fault']]})"
+    text = "\n".join([
+        f"acknowledged records were lost: {lost} of {acked} in {row['system']} {scenario} repetition "
+        f"{row['repetition']}. The run was stopped and the ids are in `logs/lost-ids.txt`. This is a data-loss "
+        "finding: file it with the printed text and do not publish this run.",
+        "",
+        f"Failover benchmark (#597): {lost} acknowledged records lost, {row['system']} {scenario}",
+        "",
+        f"- run: `{row['run_id']}` (environment fingerprint `{row['env_fingerprint']}`)",
+        f"- VTOP commit: `{row['vtop_commit']}`; Kafka image: `{row['kafka_image']}`",
+        f"- profile: `{row['profile']}`; idempotence: {row.get('idempotence', 'on')}; offered "
+        f"{row['offered_rate']} records/s, `acks=all`",
+        f"- faulted node {row.get('faulted_node')}, partition leader {row.get('leader_node')}, controller "
+        f"{row.get('controller_node')}, fault at {row.get('fault_at')}",
+        f"- read-back: `{row.get('verify')}`",
+        f"- first lost sequences: {ids[:10]}; all of them in `logs/lost-ids.txt`, the raw output under "
+        f"`logs/{tag}/`",
+    ])
+    with open(os.path.join(ctx["run_dir"], "logs", "loss-finding.md"), "a") as handle:
+        handle.write(text + "\n")
+    return text
+
+
+def run_cells(ctx: dict, systems: list[str], matrix: dict[str, Any], save) -> list[str]:
+    """Every cell until it has its ok rows or has used its attempts; Kafka and VTOP alternate within a fault.
+    Returns, for each cell that ended below the floor, the sentence that says so; an acknowledged loss raises
+    AcknowledgedLoss at once and nothing after it runs."""
+    floor, limit = int(matrix["min_ok_per_cell"]), int(matrix["max_attempts_per_cell"])
+    incomplete = []
+    for fault, idempotence in fschema.cases(matrix):
+        ok = dict.fromkeys(systems, 0)
+        attempts = dict.fromkeys(systems, 0)
+        refused: dict[str, list[str]] = {system: [] for system in systems}
+        while any(ok[s] < floor and attempts[s] < limit for s in systems):
+            for system in systems:
+                if ok[system] >= floor or attempts[system] >= limit:
+                    continue
+                attempts[system] += 1
+                row = run_rep(ctx, system, fault, attempts[system], idempotence)
+                save()
+                if row.get("status") == "ok":
+                    ok[system] += 1
+                elif row.get("selector_note"):
+                    refused[system].append(row["selector_note"])
+        for system in systems:
+            if ok[system] < floor:
+                incomplete.append(incomplete_message(fschema.cell_name(system, fault, ctx["profile"].name, idempotence),
+                                                     ok[system], attempts[system], refused[system], floor))
+    return incomplete
+
+
+def incomplete_message(cell: str, ok: int, attempts: int, refused: list[str], floor: int) -> str:
+    why = ""
+    if refused:
+        why = (f" {len(refused)} of {attempts} attempts were refused by the selector (first: {refused[0]})."
+               " Nothing was dropped: each attempt is a `refused` row. Re-run with more attempts or restart the"
+               " cluster to move the leadership.")
+    return (f"failover run refused: {cell} has {ok} ok rows after {attempts} attempts, under the {floor} the "
+            f"report needs.{why}")
 
 
 # ------------------------------------------------------------------------------- main
@@ -847,9 +1029,20 @@ def mint_certs(directory: str, image: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-id", default=None)
-    parser.add_argument("--reps", type=int, default=5)
+    parser.add_argument("--profile", default=PROFILE, choices=profiles.PROFILES,
+                        help="timeout profile for both systems (profiles.py); one profile per run")
+    parser.add_argument("--min-ok", type=int, default=fschema.MIN_OK_PER_CELL,
+                        help="ok rows each cell is run until it has (the report refuses a cell under "
+                             f"{fschema.MIN_OK_PER_CELL})")
+    parser.add_argument("--max-attempts", type=int, default=fschema.MAX_ATTEMPTS_PER_CELL,
+                        help="attempts per cell before it is given up as incomplete")
+    # The first runs' fixed count; a cell run attempts each cell until it has --min-ok ok rows instead.
+    parser.add_argument("--reps", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--rate", type=int, default=5000, help="offered records/s, both systems")
     parser.add_argument("--faults", default=",".join(fstats.FAULTS))
+    parser.add_argument("--idempotence-off", default="", metavar="FAULTS",
+                        help="faults that also get an idempotence-off cell (#597 metric 5: kill9_leader and "
+                             "partition_leader); Kafka only, the native VTOP driver has no such mode")
     parser.add_argument("--systems", default="kafka,vtop")
     parser.add_argument("--vtop-batch", type=int, default=100)
     parser.add_argument("--vtop-value-bytes", type=int, default=8)
@@ -860,15 +1053,30 @@ def main(argv: list[str] | None = None) -> int:
                         help="name the disk behind Docker's data yourself, for a host whose probe cannot (an EBS "
                              "NVMe volume that reports no model); recorded as given, one line, no '|'")
     args = parser.parse_args(argv)
+    if args.reps is not None:
+        raise SystemExit("--reps is gone: each cell (system, fault, profile, idempotence) is attempted until it has "
+                         f"--min-ok ok rows (default {fschema.MIN_OK_PER_CELL}), at most --max-attempts times (#597)")
     phase1.checked_host_disk(args.host_disk)
 
     faults = [fault for fault in args.faults.split(",") if fault]
     systems = [system for system in args.systems.split(",") if system]
-    unknown = [f for f in faults if f not in fstats.FAULTS] + [s for s in systems if s not in SPEC]
+    idempotence_off = [fault for fault in args.idempotence_off.split(",") if fault]
+    unknown = [f for f in faults + idempotence_off if f not in fstats.FAULTS] + [s for s in systems if s not in SPEC]
     if unknown:
         raise SystemExit(f"unknown faults or systems: {unknown}")
-    if args.reps < 3:
-        log(f"warning: {args.reps} repetitions is below the 3 this benchmark promises")
+    stray = sorted(set(idempotence_off) - set(faults))
+    if stray:
+        raise SystemExit(f"--idempotence-off names faults the run does not have: {stray}")
+    if idempotence_off and "vtop" in systems:
+        raise SystemExit("failover run refused: an idempotence-off cell needs a VTOP producer that can turn "
+                         "idempotence off, and vtop/failover-driver.sh resumes one producer identity. Run the "
+                         "idempotence-off cells with --systems kafka, or leave --idempotence-off empty.")
+    if not 1 <= args.min_ok <= args.max_attempts:
+        raise SystemExit(f"--min-ok {args.min_ok} must be at least 1 and at most --max-attempts {args.max_attempts}")
+    if args.min_ok < fschema.MIN_OK_PER_CELL:
+        log(f"warning: {args.min_ok} ok rows per cell is under the {fschema.MIN_OK_PER_CELL} the report needs: "
+            "this run is a rehearsal, and its report will be refused")
+    profile = profiles.render(args.profile)
     limits = check_equal_limits()
     for system in SPEC:
         running = sh(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={SPEC[system]['project']}"])
@@ -888,33 +1096,54 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(work, exist_ok=True)
     certs = os.path.join(work, "certs")
     mint_certs(certs, vtop_image)
+    overrides = write_profile_overrides(profile, os.path.join(work, "profile"))
     total = args.rate * (WARMUP_S + PRE_S + POST_S)
-    matrix = {"systems": systems, "faults": faults, "repetitions": args.reps, "offered_rate": args.rate,
+    matrix = {"systems": systems, "faults": faults, "idempotence_off": idempotence_off,
+              "min_ok_per_cell": args.min_ok, "max_attempts_per_cell": args.max_attempts,
+              "selector": "F1: the partition leader when it is not the controller; F1c: when it is; F2: the "
+                          "controller when it is not the partition leader; F5: the lowest-numbered node that is "
+                          "neither; otherwise a refused row", "offered_rate": args.rate,
               "records_per_repetition": total, "warmup_s": WARMUP_S, "pre_s": PRE_S, "post_s": POST_S,
               "heal_after_s": HEAL_AFTER_S, "stop_grace_s": STOP_GRACE_S, "timeline_bin_ms": BIN_MS,
               "timeline_from_ms": TIMELINE_FROM_MS, "timeline_to_ms": TIMELINE_TO_MS,
               "drain_deadline_s": DRAIN_DEADLINE_S, "vtop_batch": args.vtop_batch,
-              "vtop_value_bytes": args.vtop_value_bytes, "order": "per fault, per repetition: kafka then vtop"}
-    env = capture_environment(run_id, matrix, vtop_image, limits, disk)
-    ctx = {"run_id": run_id, "run_dir": run_dir, "work": work, "certs": certs, "env": env,
+              "vtop_value_bytes": args.vtop_value_bytes,
+              "order": "per fault and idempotence, attempts alternating kafka then vtop until each cell has its ok "
+                       "rows"}
+    env = capture_environment(run_id, matrix, vtop_image, limits, disk, profile,
+                              {system: phase1._read(path) for system, path in overrides.items()})
+    ctx = {"run_id": run_id, "run_dir": run_dir, "work": work, "certs": certs, "env": env, "profile": profile,
+           "overrides": overrides,
            "fingerprint": schema.fingerprint(env), "vtop_image": vtop_image, "rate": args.rate, "total": total,
            "vtop_batch": args.vtop_batch, "vtop_value_bytes": args.vtop_value_bytes, "keep_raw": args.keep_raw,
            "csv": os.path.join(run_dir, "failover.csv"), "timeline": os.path.join(run_dir, "timeline.csv"),
            "losses": []}
-    fschema.write_header(ctx["csv"])
-    fschema.write_header(ctx["timeline"], fschema.TIMELINE_COLUMNS)
+    fschema.write_header(ctx["csv"], fschema.COLUMNS_V2)
+    fschema.write_header(ctx["timeline"], fschema.TIMELINE_COLUMNS_V2)
     phase1.save_environment(run_dir, env)
     log(f"run {run_id} -> {run_dir} (fingerprint {ctx['fingerprint']}, raw data in {work})")
     # The host is shared and not quieted; what else ran is sampled, not assumed away.
     noise_path = os.path.join(run_dir, "host_noise.csv")
     sampler = host_noise.Sampler(noise_path, NOISE_INTERVAL_S)
     sampler.start()
+    return run_and_finish(ctx, systems, matrix, sampler, noise_path, args.work_dir is None and not args.keep_raw)
+
+
+def run_and_finish(ctx: dict, systems: list[str], matrix: dict[str, Any], sampler, noise_path: str,
+                   remove_work: bool) -> int:
+    """Run the cells and close the run: 0 when every cell reached its floor and every read-back passed, 1 on
+    an acknowledged loss (the run stops there, `run_state: stopped`), an incomplete cell or a failed read-back."""
+    env, run_dir = ctx["env"], ctx["run_dir"]
     try:
-        for fault in faults:
-            for rep in range(1, args.reps + 1):
-                for system in systems:
-                    run_rep(ctx, system, fault, rep)
-                    phase1.save_environment(run_dir, env)
+        incomplete = run_cells(ctx, systems, matrix, lambda: phase1.save_environment(run_dir, env))
+    except AcknowledgedLoss as loss:
+        record_host_noise(env, ctx, sampler, noise_path)
+        env["run_state"] = "stopped"
+        env["events"].append({"at": utc_now(), "event": "run stopped: acknowledged records were lost"})
+        phase1.save_environment(run_dir, env)
+        print(str(loss), flush=True)
+        log("FAIL: acknowledged records were lost; the finding is in logs/loss-finding.md")
+        return 1
     except BaseException as exc:
         record_host_noise(env, ctx, sampler, noise_path)
         env["run_state"] = "interrupted"
@@ -933,10 +1162,15 @@ def main(argv: list[str] | None = None) -> int:
     env["finished_at"] = utc_now()
     env["fingerprint_check"] = schema.fingerprint(env)
     phase1.save_environment(run_dir, env)
-    if not args.work_dir and not args.keep_raw:
-        shutil.rmtree(work, ignore_errors=True)
+    if remove_work:
+        shutil.rmtree(ctx["work"], ignore_errors=True)
+    for message in incomplete:
+        log(message)
     if ctx["losses"]:
         log(f"FAIL: the read-back found missing or duplicated acknowledged records in {ctx['losses']}")
+        return 1
+    if incomplete:
+        log(f"FAIL: {len(incomplete)} cells are under their ok-row floor; the report will refuse this run")
         return 1
     log(f"done: {ctx['csv']}")
     return 0

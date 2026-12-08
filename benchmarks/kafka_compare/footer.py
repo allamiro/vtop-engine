@@ -74,7 +74,10 @@ def fields(env: dict[str, Any]) -> list[list[tuple[str, str]]]:
         second.append(("group commit", f"{', '.join(settings)} (VTOP only)"))
     if failover:
         second.append(("offered", f"{m['offered_rate']:,} records/s"))
-    second += [("repetitions", str(m["repetitions"])), ("run", env["run_id"]), ("date", env["started_at"][:10])]
+    # A failover cell run (#597) has an ok-row target per cell instead of a fixed count.
+    repetitions = (str(m["repetitions"]) if "repetitions" in m or "min_ok_per_cell" not in m else
+                   f"{m['min_ok_per_cell']}+ ok per cell, at most {m['max_attempts_per_cell']} attempts")
+    second += [("repetitions", repetitions), ("run", env["run_id"]), ("date", env["started_at"][:10])]
     return [first, second]
 
 

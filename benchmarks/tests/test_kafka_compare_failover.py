@@ -352,7 +352,10 @@ def test_a_truncated_metadata_response_is_a_protocol_error():
 
 # --------------------------------------------------------------------- CSV refusals
 
-MATRIX = {"systems": ["kafka", "vtop"], "faults": list(fstats.FAULTS), "repetitions": 2, "offered_rate": 100}
+# The first runs' layout: the three faults they measured, a fixed count of repetitions (the cell layout is in
+# test_kafka_compare_failover_cells.py).
+MATRIX = {"systems": ["kafka", "vtop"], "faults": ["kill9_leader", "stop_leader", "partition_leader"],
+          "repetitions": 2, "offered_rate": 100}
 
 
 def environment():
@@ -823,7 +826,8 @@ def _failed_readback_run(tmp_path, monkeypatch, archiver, verify=None):
 
     monkeypatch.setattr(failover, "sh", fake_sh)
     monkeypatch.setattr(failover, "vtop_up", fake_up)
-    monkeypatch.setattr(failover, "vtop_meta", lambda *_a, **_k: {"current_leader": 1})
+    # The metadata leader is not the partition leader (node 1): an F1 kill under the selector (#597 plan D4).
+    monkeypatch.setattr(failover, "vtop_meta", lambda *_a, **_k: {"current_leader": 2})
     monkeypatch.setattr(failover, "vtop_lease", lambda *_a: (failover.NODE_UUID[2], 4))
     monkeypatch.setattr(failover, "vtop_tool", verify or (lambda *_a, **_k: subprocess.CompletedProcess(
         [], 1, "", "record at offset 7 content mismatch")))
@@ -836,8 +840,8 @@ def _failed_readback_run(tmp_path, monkeypatch, archiver, verify=None):
            "env": {"comparable": {"vtop_commit": "a" * 40}}, "rate": 100, "total": 200, "keep_raw": True,
            "certs": str(tmp_path / "certs"), "vtop_image": "img", "vtop_batch": 100, "vtop_value_bytes": 8,
            "csv": str(tmp_path / "f.csv"), "timeline": str(tmp_path / "t.csv"), "losses": []}
-    fschema.write_header(ctx["csv"])
-    fschema.write_header(ctx["timeline"], fschema.TIMELINE_COLUMNS)
+    fschema.write_header(ctx["csv"], fschema.COLUMNS_V2)
+    fschema.write_header(ctx["timeline"], fschema.TIMELINE_COLUMNS_V2)
     return ctx, downs
 
 
@@ -1019,3 +1023,51 @@ def test_the_method_and_contention_text_name_the_windows_a_new_run_used():
 
 
 V0111_RUN = os.path.join(os.path.dirname(__file__), "..", "kafka_compare", "results", "failover-v0111-c6i4x")
+
+
+# ------------------------------------------------------------- a cell run's page (#597 H1)
+
+
+def test_a_cell_run_renders_its_cells_profile_and_selector(tmp_path):
+    # Here rather than beside the cell tests: the chart job, which installs matplotlib, runs this file.
+    pytest.importorskip("matplotlib")
+    from test_kafka_compare_failover_cells import (
+        PROFILE,
+        cell_environment,
+        cell_row,
+        cell_run,
+        timeline_for,
+        write_cell_run,
+    )
+
+    from kafka_compare import footer, profiles, report
+
+    env = json.load(open(os.path.join(V0111_RUN, "environment.json")))
+    cells = cell_environment()
+    env.update(run_id="fo-cells", matrix={**env["matrix"], **cells["matrix"]})
+    env["matrix"].pop("repetitions")
+    env["comparable"].update(profile=PROFILE.name, profile_params=profiles.params(PROFILE))
+    env["timeouts"]["vtop_lease"] = {**profiles.effective_vtop_lease(PROFILE), "source": "profile matched-timeouts"}
+    env.pop("host_noise", None)
+    rows, _ = cell_run(env)
+    for row in rows:
+        row["vtop_commit"] = env["comparable"]["vtop_commit"]
+        row["kafka_image"] = env["comparable"]["kafka_image"]
+        row["run_id"] = "fo-cells"
+    rows.append(cell_row(env, "kafka", "kill9_controller", 11, status="refused", faulted_node="",
+                         selector_note="selector: the controller (node 1) is also the partition leader",
+                         note="selector: the controller (node 1) is also the partition leader",
+                         vtop_commit=env["comparable"]["vtop_commit"], kafka_image=env["comparable"]["kafka_image"]))
+    directory = write_cell_run(tmp_path / "run", env, rows, timeline_for(env, rows))
+    doc = tmp_path / "d.md"
+    assert report.main([directory, "--img-dir", str(tmp_path / "img"), "--doc", str(doc)]) == 0
+    text = doc.read_text()
+    assert "| kill -9 of the controller (F2) | VTOP |" in text
+    assert "kill -9 of the leader (F1), idempotence off" in text
+    assert "**Cells (rule 7).**" in text and "Repetition (rule 7)" not in text
+    assert "| Kafka broker | `broker.session.timeout.ms` | 9,000 ms | B |" in text
+    assert "No `matched-timeouts` profile was run" not in text
+    assert "Kafka kill9_controller: 1 of 11 attempts (first: selector: the controller (node 1)" in text
+    assert "Both systems at profile matched-timeouts (one detection budget, 9 s" in text
+    assert "10 s later" not in text  # the first runs' reading is about their logs, not this run's
+    assert footer.fields(env)[1][-3] == ("repetitions", "10+ ok per cell, at most 20 attempts")

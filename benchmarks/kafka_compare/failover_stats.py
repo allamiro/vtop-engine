@@ -32,12 +32,30 @@ from typing import NamedTuple
 
 from kafka_compare import stats
 
-FAULTS = ("kill9_leader", "stop_leader", "partition_leader")
+FAULTS = ("kill9_leader", "stop_leader", "partition_leader", "kill9_leader_controller", "kill9_controller",
+          "kill9_follower")
 FAULT_LABELS = {
     "kill9_leader": "kill -9 of the leader",
     "stop_leader": "orderly stop of the leader",
     "partition_leader": "network partition of the leader",
+    "kill9_leader_controller": "kill -9 of the leader that is also the controller",
+    "kill9_controller": "kill -9 of the controller",
+    "kill9_follower": "kill -9 of a follower",
 }
+# #597's names for the cells (plan of 2026-11-14). F1, F3 and F4 are the faults the first runs measured; F1c is
+# the compound case F1 and F2 exclude (one process that is both the partition leader and the controller).
+SCENARIO_IDS = {
+    "kill9_leader": "F1",
+    "kill9_leader_controller": "F1c",
+    "kill9_controller": "F2",
+    "partition_leader": "F3",
+    "stop_leader": "F4",
+    "kill9_follower": "F5",
+}
+# The "controller": Kafka's active KRaft controller (`kafka-metadata-quorum describe --status`, LeaderId); VTOP's
+# metadata Raft leader (`vtopctl meta status`, current_leader). On both clusters it is co-located with a replica.
+SELECTED_FAULTS = ("kill9_leader", "kill9_leader_controller", "kill9_controller", "kill9_follower")
+IDEMPOTENCE = ("on", "off")
 
 
 class ParseError(ValueError):
@@ -156,6 +174,8 @@ class LossCheck(NamedTuple):
     unacked_present: int
     unexpected: int
     first_lost: list[int]
+    # Every lost sequence, for `logs/lost-ids.txt` when the run stops on a loss; not dumped in summary.json.
+    lost_ids: tuple[int, ...] = ()
 
 
 def kafka_loss_check(acked_sequences: Iterable[int], consumed_values: Iterable[str]) -> LossCheck:
@@ -178,7 +198,7 @@ def kafka_loss_check(acked_sequences: Iterable[int], consumed_values: Iterable[s
     lost = sorted(acked - set(seen))
     duplicates = sum(count - 1 for count in seen.values() if count > 1)
     unacked_present = len(set(seen) - acked)
-    return LossCheck(len(acked), len(lost), duplicates, unacked_present, unexpected, lost[:10])
+    return LossCheck(len(acked), len(lost), duplicates, unacked_present, unexpected, lost[:10], tuple(lost))
 
 
 def kafka_time_to_leader(probe_lines: Iterable[str], fault_ms: float, old_leader: int,
@@ -204,6 +224,55 @@ def kafka_time_to_leader(probe_lines: Iterable[str], fault_ms: float, old_leader
         if leader is not None and leader >= 0 and leader != old_leader and (best is None or t_ms < best[0]):
             best = (t_ms, leader)
     return None if best is None else (best[0] - fault_ms, best[1])
+
+
+# ----------------------------------------------------------------- which node is killed
+
+
+class Selection(NamedTuple):
+    """The node a repetition faults, or None with the reason the cluster's roles did not qualify."""
+
+    target: int | None
+    note: str
+
+
+def select_target(fault: str, leader: int, controller: int | None, nodes: Sequence[int] = (1, 2, 3)) -> Selection:
+    """Which node `fault` hits, given the partition leader and the controller (#597 plan D4).
+
+    F1 (`kill9_leader`) kills the partition leader only when it is not the controller, F2 (`kill9_controller`)
+    the controller only when it does not lead the partition, and F1c (`kill9_leader_controller`) only the node
+    that is both, so one process that is both faults is never counted as either. F5 (`kill9_follower`) kills the
+    lowest-numbered node that is neither. A selection that does not qualify is not retried in place: the
+    repetition is a `refused` row with this note, and the next attempt starts a fresh cluster. `stop_leader` and
+    `partition_leader` hit the partition leader whatever the controller is, as the first runs did.
+    """
+    if fault in ("stop_leader", "partition_leader"):
+        return Selection(leader, "")
+    if fault not in SELECTED_FAULTS:
+        raise ValueError(f"unknown fault {fault!r}")
+    if controller is None:
+        return Selection(None, f"selector: the controller could not be read, so {SCENARIO_IDS[fault]} cannot "
+                               "tell which node to kill")
+    same = leader == controller
+    if fault == "kill9_leader":
+        if same:
+            return Selection(None, f"selector: node {leader} is both the partition leader and the controller "
+                                   "(the compound case, F1c), so it is not an F1 kill")
+        return Selection(leader, "")
+    if fault == "kill9_leader_controller":
+        if not same:
+            return Selection(None, f"selector: the partition leader (node {leader}) is not the controller "
+                                   f"(node {controller}), so there is no F1c node to kill")
+        return Selection(leader, "")
+    if fault == "kill9_controller":
+        if same:
+            return Selection(None, f"selector: the controller (node {controller}) is also the partition leader "
+                                   "(the compound case, F1c), so it is not an F2 kill")
+        return Selection(controller, "")
+    others = [node for node in sorted(nodes) if node not in (leader, controller)]
+    if not others:
+        return Selection(None, "selector: every node is the partition leader or the controller")
+    return Selection(others[0], "")
 
 
 # ------------------------------------------------------------------------- VTOP side
