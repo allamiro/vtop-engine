@@ -27,14 +27,40 @@ FAULT_KINDS = ("kill9", "broker_restart", "partition", "store_outage", "clock_st
 # the archive lag, so those two series are judged on the quiet samples, while
 # memory, open files and ledger size are judged on every sample, a leak during
 # a fault being a leak.
+#
+# `scope` says what a trend is measured across. `lifetime`: the series belongs
+# to one engine process and starts again with the next (memory, open files), so
+# each process is summarised by its peak and the peaks are compared across the
+# window. Every process starts with a warm-up ramp, and a slope fitted inside a
+# process and stretched over 57 hours read the first 72 hour run's ramps as
+# 4.9 GiB of growth while its per-process peaks were flat. `run`: the series
+# persists across a restart (what is on disk) or is a level the engine holds
+# (batch duration, archive lag), so it is fitted across the whole window,
+# restarts included; a ledger that steps up at each restart is growth.
 TREND_SERIES = {
-    "rss_bytes": {"label": "engine resident memory", "unit": "bytes", "fault_windows": "include"},
-    "open_fds": {"label": "engine open files", "unit": "files", "fault_windows": "include"},
-    "ledger_bytes": {"label": "ledger size (state database and its log)", "unit": "bytes", "fault_windows": "include"},
-    "work_dir_bytes": {"label": "work directory size", "unit": "bytes", "fault_windows": "exclude"},
-    "batch_seconds": {"label": "mean batch duration", "unit": "seconds", "fault_windows": "exclude"},
-    "lag_seconds": {"label": "archive lag", "unit": "seconds", "fault_windows": "exclude"},
+    "rss_bytes": {"label": "engine resident memory", "unit": "bytes", "fault_windows": "include", "scope": "lifetime"},
+    "open_fds": {"label": "engine open files", "unit": "files", "fault_windows": "include", "scope": "lifetime"},
+    "ledger_bytes": {
+        "label": "ledger size (state database and its log)",
+        "unit": "bytes",
+        "fault_windows": "include",
+        "scope": "run",
+    },
+    "work_dir_bytes": {"label": "work directory size", "unit": "bytes", "fault_windows": "exclude", "scope": "run"},
+    "batch_seconds": {"label": "mean batch duration", "unit": "seconds", "fault_windows": "exclude", "scope": "run"},
+    "lag_seconds": {"label": "archive lag", "unit": "seconds", "fault_windows": "exclude", "scope": "run"},
 }
+
+# Optional profile keys, each with the default a profile without it gets, so
+# the committed profiles and the profile.json inside an old evidence tarball
+# still load. `criteria.trend_min_lifetimes`: the fewest comparable engine
+# processes a process-local trend is compared across; with fewer, the trend is
+# judged inside one process. `prune_limit`: rows one `prune-ledger` pass may
+# delete (the command's own default). `prune_max_passes`: passes one scheduled
+# prune may run before it stops and records that the ledger did not drain.
+DEFAULT_TREND_MIN_LIFETIMES = 8
+DEFAULT_PRUNE_LIMIT = 500
+DEFAULT_PRUNE_MAX_PASSES = 40
 
 REQUIRED_KEYS = (
     "name",
@@ -168,6 +194,11 @@ def validate(profile: dict) -> dict:
             value = trend[series].get(key) if isinstance(trend[series], dict) else None
             if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
                 raise ProfileError(f"criteria.trend.{series}.{key} must be a non-negative number")
+    for key in ("prune_limit", "prune_max_passes"):
+        if key in profile:
+            _positive_int(profile, key)
+    if "trend_min_lifetimes" in criteria:
+        _positive_int(criteria, "trend_min_lifetimes", minimum=2)
     plan = build_plan(profile)
     if not plan:
         raise ProfileError(
@@ -180,6 +211,18 @@ def validate(profile: dict) -> dict:
             f"the plan never reaches {', '.join(unscheduled)}: lengthen duration_s or shorten fault_interval_s"
         )
     return profile
+
+
+def trend_min_lifetimes(profile: dict) -> int:
+    return profile["criteria"].get("trend_min_lifetimes", DEFAULT_TREND_MIN_LIFETIMES)
+
+
+def prune_limit(profile: dict) -> int:
+    return profile.get("prune_limit", DEFAULT_PRUNE_LIMIT)
+
+
+def prune_max_passes(profile: dict) -> int:
+    return profile.get("prune_max_passes", DEFAULT_PRUNE_MAX_PASSES)
 
 
 def build_plan(profile: dict) -> list[PlannedFault]:

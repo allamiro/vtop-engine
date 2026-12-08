@@ -5,8 +5,9 @@ a recorded seed. The draw depends only on the seed, the kill kind, the run
 (repetition) and the kill's index, never on the tool, so every tool meets the
 same schedule:
 
-- `K1`: at the START of the Nth store request that is a PUT (an object or a
-  part), counted since the tool's last (re)start; the request is never
+- `K1`: at the START of the Nth store request that is an object PUT (an
+  object or a part; a bucket-level PUT such as CreateBucket is not counted,
+  #748), counted since the tool's last (re)start; the request is never
   forwarded;
 - `K2`: right AFTER the store's answer to the Nth PUT was delivered to the
   tool, before the tool's next request is forwarded;
@@ -26,7 +27,7 @@ class KillPoint(NamedTuple):
     kind: str
     run: int
     index: int
-    n: int | None  # K1, K2: the Nth PUT since the last (re)start
+    n: int | None  # K1, K2: the Nth object PUT since the last (re)start
     at_seconds: float | None  # K3: seconds after the last (re)start; K4: when the harness rotates
     window_ms: int | None  # K4: how long after the rotation the kill follows
 

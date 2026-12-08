@@ -270,7 +270,11 @@ def disk_full_profile():
     """The tiny run with a disk-full fault in its cycle."""
     p = copy.deepcopy(TINY)
     p["fault_cycle"] = ["kill9", "enospc", "partition"]
-    p["fault_hold_s"] = {"kill9": 0, "enospc": 1, "partition": 0}
+    # Held 3 s, not 1: the evaluator judges the commit rule in the fault's
+    # window only on two or more samples carrying the counters, and a 1 s hold
+    # at a 1 s sample interval gave the window one sample about one run in
+    # three on a loaded machine, failing enospc_recovered for want of evidence.
+    p["fault_hold_s"] = {"kill9": 0, "enospc": 3, "partition": 0}
     return soak_profile.validate(p)
 
 

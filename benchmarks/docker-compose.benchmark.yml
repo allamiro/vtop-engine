@@ -234,7 +234,7 @@ services:
   #   docker compose -f benchmarks/docker-compose.benchmark.yml \
   #     --profile netem --profile containerized up -d
   netem:
-    image: nicolaka/netshoot:v0.16
+    image: nicolaka/netshoot:v0.17
     container_name: vtop-bench-netem
     profiles: ["netem"]
     # tc, ifb and the forwarding rules need NET_ADMIN; iptables additionally
@@ -314,7 +314,7 @@ services:
     # broke `compose up` in its pull phase, and Dependabot's docker-compose
     # ecosystem cannot bump a tag that never changes name. Every lab image in
     # this file is pinned for the same reason.
-    image: nginx:1.31.9-alpine
+    image: nginx:1.31.10-alpine
     container_name: vtop-bench-h3-proxy
     profiles: ["h3"]
     ports:
@@ -433,7 +433,7 @@ services:
   # rather than recorded. Separate from the engine container on purpose — the
   # number must not be measured beside VTOP's own traffic.
   netem-probe:
-    image: nicolaka/netshoot:v0.16
+    image: nicolaka/netshoot:v0.17
     container_name: vtop-bench-netem-probe
     profiles: ["netem"]
     cap_drop: [ALL]

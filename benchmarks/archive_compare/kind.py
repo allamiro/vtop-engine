@@ -11,7 +11,9 @@ Cells (#746 "Cells"):
 - `crash-K1..K3` (correctness): three `kill -9` per run through the S3 tap
   (K1, K2) or at a seeded time (K3); gaps, duplicates, torn and orphan objects;
 - `verify-fault` (correctness): the tap flips a bit in one read-back in ten;
-  corrupt objects committed past.
+  corrupt objects committed past. A tool the tap saw issue no object GET is
+  refused in this cell, not scored (`faults.not_applicable`): it was shown
+  nothing corrupt.
 
 Profiles (#746 "Output normalisation"): VTOP `strong` (the default) and the
 labelled `verify-off` (non-default, isolates the cost of verification; never in

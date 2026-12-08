@@ -82,3 +82,16 @@ def write_run(parent: str, run_id: str = "archive-fixture", **env_kw) -> str:
         row.update(metrics(item))
         schema.append_row(path, KIND, row)
     return run_dir
+
+
+def refuse_verify_fault(run_dir: str, system: str, note: str) -> None:
+    """Rewrite `system`'s verify-fault rows as the refusals a run writes for a tool the tap saw issue no object GET
+    (#746): status `refused`, the reason in `note`, no fault columns."""
+    path = os.path.join(run_dir, f"{KIND.name}.csv")
+    rows = schema.read_rows(path, KIND)
+    os.remove(path)
+    for row in rows:
+        if row["system"] == system and row["cell"] == "verify-fault":
+            row.update({column: "" for column in REQUIRED["verify-fault"]})
+            row.update({"status": "refused", "note": note})
+        schema.append_row(path, KIND, row)

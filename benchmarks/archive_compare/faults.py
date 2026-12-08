@@ -11,9 +11,16 @@ the same rule. Nothing in the bucket is corrupted: only the tool's view of it is
 - `corrupted_committed_past`: selected objects whose records the group committed past with no reaction. A tool that
   never reads an object back cannot notice it, and every selected object it committed counts here: that is the
   measured result, not a ranking (a design difference, #746).
+
+The cell is not applicable to a tool the tap saw issue no object GET (`not_applicable`): with nothing read back there
+was nothing to corrupt, so the run is a `refused` row with the reason, never a "committed past" score. In the
+v0.11.1 AWS round the tap saw no GET from VTOP `strong` (its SHA-256 check uses the store's own checksum over HEAD,
+docs/configure/reference.md "checksum"), and the page scored it behind for objects it was never shown corrupt
+(docs/benchmarks/aws-v0.11.1.md).
 """
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from typing import NamedTuple
 
@@ -65,3 +72,16 @@ def classify(selected: set[str], flipped: set[str], reacted: set[str], committed
     noticed = read_back & reacted
     past = (selected & committed) - noticed
     return Outcome(len(selected), len(read_back), len(noticed), len(past))
+
+
+def not_applicable(system: str, profile: str, gets: int, trace: Iterable[dict[str, str]]) -> str | None:
+    """Why the cell does not apply to this tool, or None when it does. `gets` is the tap's count of object GETs it
+    answered under 300 (`Tap.state()["gets"]`); `trace` is the tap's trace, read for the HEAD and PUT counts the
+    reason names."""
+    if gets > 0:
+        return None
+    methods = Counter(row.get("method", "") for row in trace)
+    return (f"verify-fault does not apply to {system} {profile}: the tap saw 0 object GETs from it "
+            f"({methods['HEAD']} HEAD, {methods['PUT']} PUT in the trace), so there was nothing to corrupt; "
+            "however it verifies an upload, it does not read the object back, so no \"committed past\" figure is "
+            "scored")

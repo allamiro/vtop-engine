@@ -703,7 +703,7 @@ def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image:
     facts = environment.host_facts(probe_disk=not args.no_disk_probe)
     facts.update({
         "host_class": plan["host_class"],
-        "vtop_commit": environment.git("rev-parse", "HEAD"),
+        "vtop_commit": environment.engine_commit(),
         "vtop_engine_tree": lab.engine_tree(),
         "tool_limits": f"{args.tool_cpus} CPUs, {args.tool_memory}, no swap",
         "images": images,
@@ -800,6 +800,8 @@ def main(argv: list[str] | None = None) -> int:
             args.no_disk_probe = True  # a hosted run recorded no disk probe; its resume must not add one
     try:
         plan = plan_for(args, recorded)
+        if recorded is None:
+            environment.check_host_class(plan, args.host_class)
         plans.check_plan(plan, KIND)
         print(plans.describe(plan, KIND, args.cooldown_seconds))
         plans.check_budget(plan, KIND, args.max_hours, args.cooldown_seconds)

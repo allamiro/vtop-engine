@@ -125,3 +125,51 @@ def test_a_trend_without_a_limit_is_refused(smoke):
 def test_an_unknown_profile_name_lists_the_known_ones():
     with pytest.raises(soak_profile.ProfileError, match="72h"):
         soak_profile.load("nope")
+
+
+def test_the_optional_keys_have_defaults(smoke):
+    assert "prune_limit" not in smoke and "prune_max_passes" not in smoke
+    assert "trend_min_lifetimes" not in smoke["criteria"]
+    assert soak_profile.prune_limit(smoke) == 500
+    assert soak_profile.prune_max_passes(smoke) == 40
+    assert soak_profile.trend_min_lifetimes(smoke) == 8
+
+
+def test_the_optional_keys_are_read_when_present(smoke):
+    p = copy.deepcopy(smoke)
+    p.update(prune_limit=200, prune_max_passes=10)
+    p["criteria"]["trend_min_lifetimes"] = 12
+    soak_profile.validate(p)
+    assert soak_profile.prune_limit(p) == 200
+    assert soak_profile.prune_max_passes(p) == 10
+    assert soak_profile.trend_min_lifetimes(p) == 12
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("prune_limit", 0), ("prune_limit", "500"), ("prune_max_passes", 0), ("prune_max_passes", 2.5)],
+)
+def test_an_invalid_prune_key_is_refused(smoke, key, value):
+    broken = copy.deepcopy(smoke)
+    broken[key] = value
+    with pytest.raises(soak_profile.ProfileError, match=key):
+        soak_profile.validate(broken)
+
+
+@pytest.mark.parametrize("value", [0, 1, True, "8", 3.0])
+def test_an_invalid_trend_min_lifetimes_is_refused(smoke, value):
+    broken = copy.deepcopy(smoke)
+    broken["criteria"]["trend_min_lifetimes"] = value
+    with pytest.raises(soak_profile.ProfileError, match="trend_min_lifetimes"):
+        soak_profile.validate(broken)
+
+
+def test_every_trend_series_says_what_it_is_measured_across():
+    assert {name: meta["scope"] for name, meta in soak_profile.TREND_SERIES.items()} == {
+        "rss_bytes": "lifetime",
+        "open_fds": "lifetime",
+        "ledger_bytes": "run",
+        "work_dir_bytes": "run",
+        "batch_seconds": "run",
+        "lag_seconds": "run",
+    }

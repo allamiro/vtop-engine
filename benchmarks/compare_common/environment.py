@@ -11,6 +11,13 @@ configuration file is recorded verbatim with its sha256 under `configs`
 A configuration file that differs from HEAD is refused before a run starts
 (`config_drift`): the CSV records the hash of what ran, and a reader must be
 able to find that file in the commit the run names.
+
+`vtop_commit` is the engine's commit (`engine_commit`: the last commit that
+changed what the image is built from, or `VTOP_ENGINE_REF`), not the
+checkout's HEAD: a harness laid over a release tag and committed (an overlay)
+would otherwise be recorded as the engine. HEAD is `harness_commit`, a
+top-level key beside `host_metadata` and outside the fingerprint, so a resume
+after a harness-only commit is not refused for it.
 """
 from __future__ import annotations
 
@@ -18,11 +25,13 @@ import datetime as dt
 import json
 import os
 import platform
+import re
 import subprocess
 from collections.abc import Iterable
 from typing import Any
 
 from compare_common import hostmeta, schema
+from compare_common import plan as plans
 
 BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(BENCH)
@@ -45,6 +54,89 @@ def config_drift(paths: Iterable[str], repo: str = REPO) -> list[str]:
     out = subprocess.run(["git", "-C", repo, "status", "--porcelain", "--untracked-files=all", "--", *paths],
                          check=True, capture_output=True, text=True).stdout
     return [line[3:] for line in out.splitlines() if line.strip()]
+
+
+# What docker/Dockerfile builds the VTOP image from (kafka_compare.run.BUILD_INPUTS less the tool settings).
+ENGINE_INPUTS = ("crates", "Cargo.toml", "Cargo.lock", "docker")
+
+
+class EngineRefRefused(ValueError):
+    """VTOP_ENGINE_REF names no commit, or one whose engine inputs differ from the checkout's."""
+
+
+def _tree(rev: str, path: str, repo: str) -> str:
+    """The object id of `path` at `rev`, or "" when it is not there."""
+    done = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{rev}:{path}"],
+                          capture_output=True, text=True)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def engine_commit(repo: str = REPO, ref: str | None = None) -> str:
+    """The commit recorded as `vtop_commit`: `ref` (default: the environment's VTOP_ENGINE_REF) when given, else the
+    last commit that touched the engine's build inputs.
+
+    A ref is refused unless every engine input (`ENGINE_INPUTS`) is the same tree at the ref as at HEAD: the image
+    is built from the checkout, so the commit recorded must describe what it was built from."""
+    ref = os.environ.get("VTOP_ENGINE_REF", "") if ref is None else ref
+    if not ref:
+        return git("log", "-1", "--format=%H", "--", *ENGINE_INPUTS, repo=repo)
+    done = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        raise EngineRefRefused(f"VTOP_ENGINE_REF={ref!r} names no commit in this repository")
+    sha = done.stdout.strip()
+    differ = [path for path in ENGINE_INPUTS if _tree(sha, path, repo) != _tree("HEAD", path, repo)]
+    if differ:
+        raise EngineRefRefused(f"VTOP_ENGINE_REF={ref!r} ({sha[:12]}) is not the engine this checkout builds: "
+                               f"{', '.join(differ)} differ from HEAD's, so the image would be misdescribed")
+    return sha
+
+
+def harness_commit(repo: str = REPO) -> str:
+    """The checkout's HEAD: the harness that ran (`harness_commit`, beside `vtop_commit`)."""
+    return git("rev-parse", "HEAD", repo=repo)
+
+
+# Other runs' output directories: an untracked one does not make this run's checkout dirty (#599).
+_RESULTS = re.compile(r"^benchmarks/[^/]+/results/")
+
+
+def worktree_dirty(repo: str = REPO) -> bool:
+    """Whether the checkout differs from HEAD in a way that matters to a run: any modified, staged or deleted
+    tracked file (results included), or any untracked file outside `benchmarks/*/results/`. The results of
+    another run, not yet committed, are not a change to what this run executes."""
+    out = subprocess.run(["git", "-C", repo, "status", "--porcelain", "--untracked-files=all"], check=True,
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        status, path = line[:2], line[3:].strip('"')
+        if status == "??" and _RESULTS.match(path):
+            continue
+        return True
+    return False
+
+
+def host_label(docker_platform: str) -> str:
+    """environment.json's `label`, from what Docker said it is (`Server.Platform.Name`), never assumed."""
+    if "Desktop" in docker_platform:
+        return "single host, Docker Desktop; indicative, not a production benchmark"
+    if "Docker Engine" in docker_platform:
+        return "single Linux host, Docker Engine; indicative, not a production benchmark"
+    return f"single host, {docker_platform or 'Docker'}; indicative, not a production benchmark"
+
+
+def check_host_class(plan: dict[str, Any], requested: str | None, instance_type: str | None = None) -> None:
+    """Refuse a plan labelled `laptop` on a cloud instance when `--host-class` was not given (#747: the v0.11.1
+    link smoke on EC2 was recorded as `laptop`). Whether that host is `dedicated` or `hosted` is the operator's
+    statement, so it is refused, never guessed. A host whose instance type is unknown (a laptop, a non-EC2 runner,
+    `VTOP_BENCH_NO_IMDS=1`) passes."""
+    if plan.get("host_class") != "laptop" or requested:
+        return
+    found = hostmeta.instance_type() if instance_type is None else instance_type
+    if found and found != hostmeta.UNKNOWN:
+        raise plans.PlanRefused(f"the {plan.get('name')} plan is labelled laptop but this host is {found}; pass "
+                                "--host-class dedicated or hosted")
 
 
 def record_configs(files: dict[str, dict[str, str]], repo: str = REPO) -> dict[str, dict[str, dict[str, str]]]:
@@ -118,6 +210,8 @@ def new_environment(kind: str, run_id: str, plan: dict[str, Any], comparable: di
         # Which machine this was (#737). Beside `comparable`, not in it: not part of the fingerprint, so a
         # resume never refuses over what the metadata service said this time.
         "host_metadata": hostmeta.collect(),
+        # The checkout that ran, when it is not the engine's commit (an overlay); outside the fingerprint.
+        "harness_commit": harness_commit(),
         "plan": plan,
         "configs": configs,
         "telemetry": telemetry,
