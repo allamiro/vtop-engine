@@ -51,6 +51,13 @@ struct FileCursor {
     /// A committed range that covers the whole file, waiting out the quiet
     /// period before `delete_after_commit` may remove it (#619).
     delete_candidate: Option<DeleteCandidate>,
+    /// The file this cursor last saw has been taken over by another path's
+    /// cursor (#748): it was renamed there, and is read there from this
+    /// cursor's committed point. This cursor's committed point for it is no
+    /// longer the newest, so it is not offered again
+    /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
+    /// another file.
+    handed_on: bool,
 }
 
 /// A file that a committed range covers end to end, and what it looked like
@@ -878,12 +885,124 @@ pub struct FileSource {
     /// was read at.
     cuts: HashMap<String, std::collections::BTreeMap<u64, Cut>>,
     /// Paths whose read this pass stopped at a cut, to be read on in the same
-    /// pass from the cut (the next window).
+    /// pass from the cut (the next window); and paths whose read was set
+    /// aside because the file is one already archived under another name,
+    /// to be read on from its committed point (#748).
     reached_cut: Vec<String>,
     /// Windows a read could not rebuild as cut (a line crossed the recorded
     /// end, or the file was found replaced), for the engine to count
     /// ([`Self::take_refused_cuts`]).
     refused_cuts: Vec<RefusedCut>,
+    /// Files that left the path a cursor read them under while the engine
+    /// ran, with what was committed of them (#748): how a file renamed away
+    /// is resumed under its new name. Oldest first, at most
+    /// [`MAX_DEPARTED`].
+    departed: std::collections::VecDeque<Departed>,
+    /// Which paths' cursors last saw each inode, built when a pass first
+    /// needs it and dropped at the start of the next ([`Self::holders_of`]):
+    /// a pass that reads thousands of new files looks each one up instead
+    /// of scanning every cursor for each (#748).
+    holders: Option<HashMap<u64, Vec<String>>>,
+}
+
+/// How many files that left their paths [`FileSource`] remembers (#748).
+/// Past it the oldest is forgotten, and that file, if it turns up under
+/// another name, is read from byte 0 again (a duplicate, never a skip).
+const MAX_DEPARTED: usize = 1024;
+
+/// A file one of this process's cursors read, as it knew it (#748): the path
+/// it read it under, how far it is committed, and the evidence that a file
+/// found under another name is it - the inode, the first page, and a page
+/// ending at or above the committed point, as [`continuity::proves`] takes
+/// them. Taken from a live cursor ([`Self::of_cursor`]), or kept in
+/// `FileSource::departed` when the cursor moved on to the file that
+/// replaced it.
+#[derive(Debug, Clone)]
+struct Departed {
+    from_path: String,
+    inode: u64,
+    /// The cursor's committed point: everything below it is archived. Only
+    /// VERIFIED ranges move it ([`SourceAdapter::commit_progress`]).
+    committed: u64,
+    content: ContentFingerprint,
+    tail: continuity::Tail,
+    /// The file was at least this long: an append-only file never shrinks.
+    min_len: u64,
+}
+
+impl Departed {
+    /// What `cursor`, reading `path`, knows of its file: `None` when it has
+    /// committed nothing of it (a read from byte 0 skips nothing, so there
+    /// is nothing to prove), or lacks the inode, the first page, or a page at
+    /// or above the committed point. The cursor's committed point is of the
+    /// file it last saw: a discontinuity resets both together.
+    fn of_cursor(path: &str, cursor: &FileCursor) -> Option<Self> {
+        let seen = cursor.seen.as_ref()?;
+        let inode = seen.inode?;
+        let committed = cursor.committed_byte;
+        if committed == 0 {
+            return None;
+        }
+        // The read's own evidence first (the first page and the page below
+        // where it stopped), else what the last commit confirmed against the
+        // file at the path (the page below the committed point).
+        let (content, tail) = match (&seen.content, &seen.tail) {
+            (Some(content), Some(tail)) if tail.end >= committed => (content.clone(), tail.clone()),
+            _ => {
+                let confirmed = cursor
+                    .confirmed_for
+                    .as_ref()
+                    .filter(|confirmed| confirmed.inode == inode)?;
+                (
+                    confirmed.content.clone()?,
+                    confirmed
+                        .tail
+                        .clone()
+                        .filter(|tail| tail.end >= committed)?,
+                )
+            }
+        };
+        Some(Self {
+            from_path: path.to_string(),
+            inode,
+            committed,
+            min_len: committed.max(tail.end).max(seen.file_size),
+            content,
+            tail,
+        })
+    }
+
+    /// Whether the file has left `from_path`: the path is gone, or names
+    /// another file, and it is on the same filesystem (`dev`) as the
+    /// directory the file was read in, since a rename never crosses one. A
+    /// path that still names the file (`dev`, inode) is an alias, a hard
+    /// link or a symlink beside it, and aliases are two sources by ruling
+    /// (#378).
+    fn left(&self, dev: u64) -> bool {
+        let from = Path::new(&self.from_path);
+        let dir = from
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let stat = |path: &Path| std::fs::metadata(path).ok().as_ref().and_then(dev_ino);
+        stat(dir).is_some_and(|(dir_dev, _)| dir_dev == dev)
+            && stat(from) != Some((dev, self.inode))
+    }
+
+    /// Whether `file` is PROVEN to be this one ([`continuity::proves`]): the
+    /// inode, the first page, the page ending at `tail.end`, and at least
+    /// `min_len` long.
+    fn proves(&self, file: &std::fs::File) -> bool {
+        continuity::proves(
+            file,
+            &continuity::Identity {
+                inode: self.inode,
+                contents: &[&self.content],
+                tails: &[&self.tail],
+                min_len: self.min_len,
+            },
+        )
+    }
 }
 
 /// A recorded window's end that reads stop at (#626).
@@ -1028,6 +1147,8 @@ impl FileSource {
             cuts: HashMap::new(),
             reached_cut: Vec::new(),
             refused_cuts: Vec::new(),
+            departed: std::collections::VecDeque::new(),
+            holders: None,
             delete_quiet: DEFAULT_DELETE_QUIET,
             #[cfg(test)]
             before_delete: None,
@@ -1144,8 +1265,9 @@ impl FileSource {
     ///
     /// What stays a re-read (a duplicate, never a hole): a `copytruncate`
     /// copy (a new inode, so no positive identity), a row written before the
-    /// fingerprints, a row history pruning removed, and a rotation by a
-    /// running engine.
+    /// fingerprints, and a row history pruning removed. A rotation by a
+    /// running engine is resumed from what the engine knows in memory
+    /// (`adopt_renamed`).
     pub fn recognise_rotated(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
         let mut recognised = Vec::new();
         if self.delete_after_commit {
@@ -1182,6 +1304,14 @@ impl FileSource {
                 row.archived.content.clone(),
                 row.archived.tail.clone(),
             );
+            // The old path's seed names the file too, at a committed point
+            // that is no longer the newest once this path archives more of
+            // it: it is not offered when the file moves on again.
+            if let Some(from) = self.cursors.get_mut(row.path) {
+                if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
+                    from.handed_on = true;
+                }
+            }
             tracing::info!(
                 path = %path,
                 from_path = %row.path,
@@ -1207,6 +1337,7 @@ impl FileSource {
         c.committed_byte = committed_byte;
         c.confirmed_for = None;
         c.read_byte = committed_byte;
+        c.handed_on = false;
     }
 
     /// Seed a committed offset AND the identity of the file it was taken from.
@@ -1931,6 +2062,12 @@ impl FileSource {
     /// content: nothing of THIS file has been committed, so the committed
     /// point returns to zero too — a replay clamps to it, and a stale one
     /// would silently skip the new file's first bytes (#558).
+    ///
+    /// Unless the new content is a file this process has already archived
+    /// part of under another path, renamed here while the engine ran (#748):
+    /// then the read is set aside, the cursor resumes at that file's
+    /// committed point ([`Self::adopt_renamed`]), and the path is read on from
+    /// there in the same pass.
     fn apply_slice(&mut self, path: &str, slice: SliceRead) -> ReadResult {
         let SliceRead {
             records,
@@ -1944,6 +2081,21 @@ impl FileSource {
             cut,
         } = slice;
         self.settle_cut(path, cut);
+        // #748: another file renamed onto this path, or this path's first
+        // read from byte 0 with nothing known of it (a cursor a replay
+        // positioned, or one with a seed, is not first).
+        let renamed_in = matches!(discontinuity, Some(Discontinuity::Rotated { .. }));
+        let first_read = discontinuity.is_none()
+            && start == 0
+            && self.cursors.get(path).is_none_or(|cursor| {
+                cursor.seen.is_none()
+                    && cursor.read_byte == 0
+                    && cursor.committed_byte == 0
+                    && cursor.rewound_for.is_none()
+            });
+        if renamed_in {
+            self.note_departed(path);
+        }
         let cursor = self.cursors.entry(path.to_string()).or_default();
         let read_byte_before = cursor.read_byte;
         if let Some(why) = discontinuity {
@@ -1952,7 +2104,32 @@ impl FileSource {
             cursor.confirmed_for = None;
             cursor.generations.discontinuity();
             cursor.delete_candidate = None;
+            cursor.handed_on = false;
         }
+        // A path with a window to rebuild (#626) reads it as recorded.
+        if (renamed_in || first_read) && !self.cuts.contains_key(path) {
+            if let Some(at) = identity
+                .inode
+                .and_then(|inode| self.adopt_renamed(path, inode, descriptor.as_ref()))
+            {
+                if let Some(why) = discontinuity {
+                    self.retire_held(path, read_byte_before, why);
+                }
+                // Nothing of this read is handed out: its records start at
+                // byte 0, below what is archived. The path is read again
+                // from `at` in this pass, as after a cut.
+                self.reached_cut.push(path.to_string());
+                return ReadResult {
+                    progress_start: Self::marker_from(path, &identity, at, at, None),
+                    progress_end: Self::marker_from(path, &identity, at, at, None),
+                    records: Vec::new(),
+                    first_timestamp: None,
+                    last_timestamp: None,
+                    verbatim: false,
+                };
+            }
+        }
+        let cursor = self.cursors.entry(path.to_string()).or_default();
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it: the
@@ -1980,6 +2157,11 @@ impl FileSource {
     fn apply_failed_read(&mut self, path: &str, failed: SliceError) -> VtopError {
         if let Some(restart) = failed.restart {
             let (why, opened) = *restart;
+            let renamed_in = matches!(why, Discontinuity::Rotated { .. });
+            if renamed_in {
+                self.note_departed(path);
+            }
+            let inode = opened.inode;
             let cursor = self.cursors.entry(path.to_string()).or_default();
             let read_byte_before = cursor.read_byte;
             tracing::warn!(
@@ -1992,10 +2174,215 @@ impl FileSource {
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
             cursor.delete_candidate = None;
+            cursor.handed_on = false;
             cursor.seen = Some(opened);
             self.retire_held(path, read_byte_before, why);
+            // As a successful read would (#748): the next read starts at the
+            // committed point of a file renamed here, not at byte 0.
+            if renamed_in && !self.cuts.contains_key(path) {
+                if let Some(inode) = inode {
+                    self.adopt_renamed(path, inode, None);
+                }
+            }
         }
         failed.error
+    }
+
+    // ---- a file renamed while the engine runs (#748) ----------------------
+    //
+    // A cursor is per path. `app.log` renamed to `app.log.1` used to leave
+    // the file with no cursor under its new name, so it was read again from
+    // byte 0 and its archived bytes were archived twice. What the source
+    // knows in memory - the cursor that read the file, or the record kept
+    // when that cursor moved on to the file that replaced it - now resumes
+    // it at its committed point, on the same proof a restart uses
+    // (`recognise_rotated`).
+
+    /// `path`'s cursor is about to restart on another file: remember the one
+    /// it leaves, with what is committed of it, so the file can be resumed if
+    /// it turns up under another name. Not when nothing of it is committed or
+    /// provable ([`Departed::of_cursor`]), when another cursor already reads
+    /// it (it was taken over before this cursor noticed, or it is an alias),
+    /// or under `delete_after_commit`.
+    fn note_departed(&mut self, path: &str) {
+        if self.delete_after_commit {
+            return;
+        }
+        let Some(departed) = self
+            .cursors
+            .get(path)
+            .filter(|cursor| !cursor.handed_on)
+            .and_then(|cursor| Departed::of_cursor(path, cursor))
+        else {
+            return;
+        };
+        let read_elsewhere = self
+            .holders_of(departed.inode, path)
+            .iter()
+            .filter_map(|other| self.cursors.get(other))
+            .any(|cursor| cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(departed.inode));
+        if read_elsewhere {
+            return;
+        }
+        self.departed.retain(|known| known.inode != departed.inode);
+        if self.departed.len() >= MAX_DEPARTED {
+            if let Some(forgotten) = self.departed.pop_front() {
+                tracing::debug!(
+                    path = forgotten.from_path,
+                    inode = forgotten.inode,
+                    max = MAX_DEPARTED,
+                    "forgot a file that left its path: if it turns up under another name it is \
+                     read from byte 0"
+                );
+            }
+        }
+        self.departed.push_back(departed);
+    }
+
+    /// The paths other than `path` whose cursors last saw `inode`, from an
+    /// index built the first time a pass asks (one walk of the cursors) and
+    /// dropped when the next pass starts. Without it, a pass over thousands
+    /// of new files walked every cursor for each one (review of #748).
+    ///
+    /// Within a pass the index can be stale, and callers check each cursor
+    /// again. A cursor that moved to another file since is filtered out
+    /// there. One that came to see `inode` during the pass by reading it is
+    /// not listed, but such a cursor has committed nothing of it, so it is
+    /// no candidate; a cursor resumed by [`Self::adopt_renamed`] is added.
+    fn holders_of(&mut self, inode: u64, path: &str) -> Vec<String> {
+        let holders = self.holders.get_or_insert_with(|| {
+            let mut index: HashMap<u64, Vec<String>> = HashMap::new();
+            for (held, cursor) in &self.cursors {
+                if let Some(seen) = cursor.seen.as_ref().and_then(|seen| seen.inode) {
+                    index.entry(seen).or_default().push(held.clone());
+                }
+            }
+            index
+        });
+        holders
+            .get(&inode)
+            .into_iter()
+            .flatten()
+            .filter(|held| held.as_str() != path)
+            .cloned()
+            .collect()
+    }
+
+    /// Resume `path` at the committed point of the file `inode` it holds,
+    /// under the path that file was read under before (#748), when the read
+    /// of `path` found no position of its own for it: a first read, or
+    /// another file renamed in. Returns that point when it does.
+    ///
+    /// Only on proof, as a restart's recognition (`recognise_rotated`):
+    ///
+    /// - the file is one this source read, by inode: another path's cursor
+    ///   that last saw it, or a file remembered when its cursor moved on
+    ///   ([`Self::note_departed`]);
+    /// - that path no longer names it and is on its filesystem
+    ///   ([`Departed::left`]): a hard link or symlink that still does is an
+    ///   alias, read as a source of its own (#378);
+    /// - the file the read found is PROVEN to be it ([`Departed::proves`]):
+    ///   the inode, the first page, a page ending at or above the committed
+    ///   point, and at least as long as it was seen to be. The proof is made
+    ///   through `read`, the descriptor the read itself kept, where it kept
+    ///   one, so it is of the very file read; otherwise through the path.
+    ///
+    /// The filesystem is touched only when a candidate of that inode exists,
+    /// that is when a file was renamed: a stat of the old path and of its
+    /// directory, and two pages read through the descriptor, as a commit's
+    /// own check of the file at its path does.
+    ///
+    /// Of several, the smallest committed point wins, as at a restart.
+    ///
+    /// The resume point is the COMMITTED point, never the old cursor's read
+    /// position. What was read above it under the old path and is not yet
+    /// committed - a window in flight, or buffered by the engine and not yet
+    /// a batch - is read again here: archived twice if its batch commits, and
+    /// never skipped if it fails or the engine stops before it is recorded.
+    ///
+    /// Not with `delete_after_commit`, for the reason `recognise_rotated`
+    /// gives. A `copytruncate` copy has a new inode, and is read from byte 0.
+    fn adopt_renamed(
+        &mut self,
+        path: &str,
+        inode: u64,
+        read: Option<&std::fs::File>,
+    ) -> Option<u64> {
+        if self.delete_after_commit {
+            return None;
+        }
+        let holders = self.holders_of(inode, path);
+        let candidates: Vec<Departed> = holders
+            .iter()
+            .filter_map(|from| self.cursors.get(from).map(|cursor| (from, cursor)))
+            .filter(|(_, cursor)| {
+                !cursor.handed_on && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
+            })
+            .filter_map(|(from, cursor)| Departed::of_cursor(from, cursor))
+            .chain(
+                self.departed
+                    .iter()
+                    .filter(|known| known.inode == inode)
+                    .cloned(),
+            )
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // The file the read found, and its filesystem.
+        let opened;
+        let file = match read {
+            Some(file) => file,
+            None => {
+                opened = continuity::open_regular(Path::new(path)).ok()?;
+                &opened
+            }
+        };
+        let (dev, now) = file.metadata().ok().as_ref().and_then(dev_ino)?;
+        if now != inode {
+            return None;
+        }
+        let chosen = candidates
+            .into_iter()
+            .filter(|known| known.left(dev) && known.proves(file))
+            .min_by_key(|known| known.committed)?;
+        if let Some(from) = self.cursors.get_mut(&chosen.from_path) {
+            if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
+                from.handed_on = true;
+            }
+        }
+        self.departed.retain(|known| known.inode != inode);
+        if let Some(holders) = self.holders.as_mut() {
+            holders.entry(inode).or_default().push(path.to_string());
+        }
+        let at = chosen.committed;
+        let cursor = self.cursors.entry(path.to_string()).or_default();
+        cursor.read_byte = at;
+        cursor.committed_byte = at;
+        cursor.confirmed_for = None;
+        cursor.delete_candidate = None;
+        cursor.handed_on = false;
+        // The evidence it was proven by is what the next read checks: an
+        // empty mtime, so it is read rather than skipped.
+        cursor.seen = Some(FileIdentity {
+            inode: Some(inode),
+            file_size: chosen.min_len,
+            mtime: String::new(),
+            ctime: None,
+            content: Some(chosen.content),
+            tail: Some(chosen.tail),
+        });
+        tracing::info!(
+            path,
+            from_path = %chosen.from_path,
+            inode,
+            archived_bytes = at,
+            "resuming {path} at byte {at}: it is the file this engine was reading as {} (the same \
+             inode, first page and page below the read position), renamed while the engine ran; \
+             its first {at} bytes are archived and are not read again",
+            chosen.from_path
+        );
+        Some(at)
     }
 
     // ---- re-reading a range from a file rotated away (#621) ---------------
@@ -3778,6 +4165,7 @@ impl SourceAdapter for FileSource {
         // the cursor where it stands, so a skipped file is indistinguishable
         // from one that was read and had nothing to give — which is what it is.
         self.reached_cut.clear();
+        self.holders = None;
         let job = self.read_job(&path);
         let start = job.start;
         let (outcome, drained) = Self::run_job(job, max_records, max_bytes, self.whole_file).await;
@@ -3848,6 +4236,7 @@ impl SourceAdapter for FileSource {
             }
         }
         self.reached_cut.clear();
+        self.holders = None;
         let jobs: Vec<(usize, ReadJob)> = sources
             .iter()
             .enumerate()
@@ -13509,44 +13898,344 @@ mod tests {
         );
     }
 
-    /// #748, an observation, not a fix: a rename rotation seen by a RUNNING
-    /// source. `app.log` is read and committed, gets one more line, and is
-    /// renamed to `app.log.1` while the source runs; a new `app.log` is
-    /// started. `app.log.1` matches the pattern, has no cursor of its own,
-    /// and is read from byte 0: its committed lines are archived again (a
-    /// duplicate, never a hole), and its unread tail is archived with them.
-    /// Recognition runs at startup only; this pins what a running engine
-    /// does today (ARCHITECTURE section 7.2).
+    // ---- a file rotated by rename while the engine runs (#748) ------------
+
+    /// Commit every non-empty read of `reads`, in order, as the engine does
+    /// once each is VERIFIED.
+    #[cfg(unix)]
+    async fn commit_all(fs: &mut FileSource, reads: &[ReadResult]) {
+        for read in reads.iter().filter(|read| !read.is_empty()) {
+            fs.commit_progress(&read.progress_end).await.unwrap();
+        }
+    }
+
+    /// A source over `pattern` that has read `at` to its end and committed
+    /// it, as a running engine has by the time logrotate runs.
+    #[cfg(unix)]
+    async fn archived_while_running(pattern: &str, at: &str, delete: bool) -> FileSource {
+        let mut fs = FileSource::new(vec![pattern.to_string()], TelemetryFormat::Raw, delete);
+        let reads = read_one(&mut fs, at).await;
+        commit_all(&mut fs, &reads).await;
+        fs
+    }
+
+    /// One pass of the read the engine uses over `paths`, in that order: the
+    /// lines each returned.
+    #[cfg(unix)]
+    async fn pass_over(fs: &mut FileSource, paths: &[&str]) -> Vec<Vec<String>> {
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|&path| src(path)).collect();
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let mut out = vec![Vec::new(); paths.len()];
+        for outcome in report.outcomes {
+            out[outcome.source_index] = outcome
+                .result
+                .unwrap()
+                .iter()
+                .flat_map(|read| read.records.iter())
+                .map(|record| String::from_utf8(record.clone()).unwrap())
+                .collect();
+        }
+        out
+    }
+
+    /// #748, plan test 11 (once an observation of the re-read): `app.log` is
+    /// read and committed, gets one more line, and is renamed to `app.log.1`
+    /// while the source runs. `app.log.1` resumes at the committed end, so
+    /// each line is archived once. However the reads are ordered: the old
+    /// path first (its cursor moves on and remembers the file), the new name
+    /// first (the old path's cursor still names the file), both in one pass
+    /// of the read the engine uses, and with nothing created at the old path.
+    /// Before, `app.log.1` was read from byte 0: `one`, `two`, `three`.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_rename_rotation_seen_by_a_running_source_is_read_again_under_the_new_name() {
+    async fn a_file_renamed_while_the_source_runs_resumes_at_its_committed_end() {
+        for case in [
+            "old path first",
+            "new name first",
+            "one pass, old path first",
+            "one pass, new name first",
+            "nothing at the old path",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            let mut fs = archived_while_running(&p("app.log*"), &at, false).await;
+            append_to(&at, "three\n");
+            std::fs::rename(&at, &rotated).unwrap();
+            if case == "nothing at the old path" {
+                let names: Vec<String> = fs
+                    .discover_sources()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|source| source.source_name)
+                    .collect();
+                assert_eq!(names, vec![rotated.clone()], "{case}");
+                assert_eq!(lines_of(&mut fs, &rotated).await, vec!["three"], "{case}");
+                continue;
+            }
+            std::fs::write(&at, "fresh\n").unwrap();
+            let names: Vec<String> = fs
+                .discover_sources()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|source| source.source_name)
+                .collect();
+            assert_eq!(names, vec![at.clone(), rotated.clone()], "{case}");
+            let (fresh, resumed) = match case {
+                "old path first" => (
+                    lines_of(&mut fs, &at).await,
+                    lines_of(&mut fs, &rotated).await,
+                ),
+                "new name first" => {
+                    let resumed = lines_of(&mut fs, &rotated).await;
+                    (lines_of(&mut fs, &at).await, resumed)
+                }
+                "one pass, old path first" => {
+                    let mut pass = pass_over(&mut fs, &[at.as_str(), rotated.as_str()]).await;
+                    (pass.remove(0), pass.remove(0))
+                }
+                _ => {
+                    let mut pass = pass_over(&mut fs, &[rotated.as_str(), at.as_str()]).await;
+                    let resumed = pass.remove(0);
+                    (pass.remove(0), resumed)
+                }
+            };
+            assert_eq!(fresh, vec!["fresh"], "{case}: the new file, from byte 0");
+            assert_eq!(
+                resumed,
+                vec!["three"],
+                "{case}: the renamed file resumes where its archive ends"
+            );
+            assert!(
+                lines_of(&mut fs, &rotated).await.is_empty(),
+                "{case}: and is not read again"
+            );
+        }
+    }
+
+    /// #748, the race: a window of `app.log` is read but not committed (in
+    /// flight) when the file is renamed. `app.log.1` resumes at the
+    /// COMMITTED point, not at the old cursor's read position, so the window
+    /// is read again under the new name: archived twice when its batch
+    /// commits, and still archived when it fails and is re-read from the
+    /// rotated file (#621). Never skipped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_window_in_flight_when_its_file_is_renamed_is_read_again_never_skipped() {
+        for fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\n").unwrap();
+            let mut fs = archived_while_running(&p("app.log*"), &at, false).await;
+            append_to(&at, "two\n");
+            let in_flight = read_one(&mut fs, &at).await;
+            assert_eq!(lines(&in_flight), ["two"]);
+            append_to(&at, "three\n");
+            std::fs::rename(&at, &rotated).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+
+            assert_eq!(lines_of(&mut fs, &at).await, vec!["fresh"]);
+            let resumed = read_one(&mut fs, &rotated).await;
+            assert_eq!(
+                lines(&resumed),
+                ["two", "three"],
+                "fails={fails}: resumed at the committed point (byte 4), below the window in \
+                 flight, not at the read position (byte 8)"
+            );
+            commit_all(&mut fs, &resumed).await;
+            let mut archived = lines(&resumed);
+            if fails {
+                fs.replay_from_marker(&in_flight[0].progress_start)
+                    .await
+                    .unwrap();
+                let again = read_one(&mut fs, &at).await;
+                commit_all(&mut fs, &again).await;
+                archived.extend(lines(&again));
+            } else {
+                commit_all(&mut fs, &in_flight).await;
+                archived.extend(lines(&in_flight));
+            }
+            for line in ["two", "three"] {
+                assert!(
+                    archived.iter().any(|got| got == line),
+                    "fails={fails}: {line} never archived after the rename: {archived:?}"
+                );
+            }
+            assert!(
+                !archived.iter().any(|got| got == "one"),
+                "fails={fails}: the committed line is not read again: {archived:?}"
+            );
+        }
+    }
+
+    /// #748, the limit: `copytruncate` while the source runs leaves a copy
+    /// with a new inode, which nothing can prove to be the archived file. The
+    /// copy is read from byte 0, whichever is read first: its archived lines
+    /// again, a duplicate, and nothing lost. The original keeps its inode and
+    /// is read from byte 0 after the truncation, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_copied_and_truncated_while_the_source_runs_is_read_again_never_lost() {
+        for copy_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, copy) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            let mut fs = archived_while_running(&p("app.log*"), &at, false).await;
+            append_to(&at, "three\n");
+            std::fs::copy(&at, &copy).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&at)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            append_to(&at, "fresh\n");
+
+            let (copied, fresh) = if copy_first {
+                let copied = lines_of(&mut fs, &copy).await;
+                (copied, lines_of(&mut fs, &at).await)
+            } else {
+                let fresh = lines_of(&mut fs, &at).await;
+                (lines_of(&mut fs, &copy).await, fresh)
+            };
+            assert_eq!(
+                copied,
+                vec!["one", "two", "three"],
+                "copy_first={copy_first}"
+            );
+            assert_eq!(fresh, vec!["fresh"], "copy_first={copy_first}");
+        }
+    }
+
+    /// #748, ruling #378 unchanged: a hard link made while the source runs,
+    /// beside a path that still names the file, is an alias and not a
+    /// rename. It is archived as a source of its own from byte 0, and the
+    /// original path reads on from where it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hard_link_made_while_the_source_runs_stays_a_source_of_its_own() {
+        for link_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, link) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            let mut fs = archived_while_running(&p("app.log*"), &at, false).await;
+            append_to(&at, "three\n");
+            std::fs::hard_link(&at, &link).unwrap();
+
+            let (linked, own) = if link_first {
+                let linked = lines_of(&mut fs, &link).await;
+                (linked, lines_of(&mut fs, &at).await)
+            } else {
+                let own = lines_of(&mut fs, &at).await;
+                (lines_of(&mut fs, &link).await, own)
+            };
+            assert_eq!(
+                linked,
+                vec!["one", "two", "three"],
+                "link_first={link_first}"
+            );
+            assert_eq!(own, vec!["three"], "link_first={link_first}");
+        }
+    }
+
+    /// #748: with `delete_after_commit` a file renamed while the source runs
+    /// is read from byte 0 under its new name, as before, for the reason a
+    /// restart's recognition is off there: a file already archived to its
+    /// end would never be read, so never committed, so never deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_delete_after_commit_a_file_renamed_while_running_is_read_from_the_start() {
         let dir = tempfile::tempdir().unwrap();
         let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let (at, rotated) = (p("app.log"), p("app.log.1"));
         std::fs::write(&at, "one\ntwo\n").unwrap();
-        let mut fs = FileSource::new(vec![p("app.log*")], TelemetryFormat::Raw, false);
-        let first = read_one(&mut fs, &at).await;
-        assert_eq!(first[0].records.len(), 2);
-        fs.commit_progress(&first.last().unwrap().progress_end)
-            .await
-            .unwrap();
+        let mut fs = archived_while_running(&p("app.log*"), &at, true).await;
         append_to(&at, "three\n");
         std::fs::rename(&at, &rotated).unwrap();
         std::fs::write(&at, "fresh\n").unwrap();
-
-        let names: Vec<String> = fs
-            .discover_sources()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|source| source.source_name)
-            .collect();
-        assert_eq!(names, vec![at.clone(), rotated.clone()]);
         assert_eq!(lines_of(&mut fs, &at).await, vec!["fresh"]);
         assert_eq!(
             lines_of(&mut fs, &rotated).await,
-            vec!["one", "two", "three"],
-            "today a running source reads a renamed file again from byte 0"
+            vec!["one", "two", "three"]
         );
+    }
+
+    /// #748: a renamed file is resumed only on proof. One rewritten after
+    /// the rename (other first bytes), or cut below what was archived of it,
+    /// is not the file the old cursor read, and is read from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_renamed_file_that_is_not_proven_is_read_from_the_start() {
+        for (what, rewrite) in [
+            ("rewritten", "ONE\nTWO\nthree\n"),
+            ("cut below the archived end", "one\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            let mut fs = archived_while_running(&p("app.log*"), &at, false).await;
+            append_to(&at, "three\n");
+            std::fs::rename(&at, &rotated).unwrap();
+            // In place, so the inode is the one the cursor read.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&rotated)
+                .unwrap();
+            file.write_all(rewrite.as_bytes()).unwrap();
+            drop(file);
+            std::fs::write(&at, "fresh\n").unwrap();
+            assert_eq!(lines_of(&mut fs, &at).await, vec!["fresh"], "{what}");
+            let all: Vec<String> = rewrite.lines().map(str::to_string).collect();
+            assert_eq!(lines_of(&mut fs, &rotated).await, all, "{what}");
+        }
+    }
+
+    /// #748: a logrotate shift while the source runs - `app.log.1` to
+    /// `app.log.2`, `app.log` to `app.log.1`, a new `app.log`. `app.log.1`
+    /// already has a cursor, on the file now at `app.log.2`; the file renamed
+    /// onto it resumes at `app.log`'s committed end, and `app.log.2` at
+    /// `app.log.1`'s, in either order and in one pass. Every line once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_logrotate_shift_while_the_source_runs_resumes_each_file_where_it_was_archived() {
+        for order in ["one pass", "oldest name first"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (log, log1, log2) = (p("app.log"), p("app.log.1"), p("app.log.2"));
+            std::fs::write(&log, "a1\na2\n").unwrap();
+            std::fs::write(&log1, "b1\nb2\n").unwrap();
+            let mut fs = archived_while_running(&p("app.log*"), &log, false).await;
+            let reads = read_one(&mut fs, &log1).await;
+            commit_all(&mut fs, &reads).await;
+            append_to(&log, "a3\n");
+            append_to(&log1, "b3\n");
+            std::fs::rename(&log1, &log2).unwrap();
+            std::fs::rename(&log, &log1).unwrap();
+            std::fs::write(&log, "fresh\n").unwrap();
+
+            let got = if order == "one pass" {
+                pass_over(&mut fs, &[log.as_str(), log1.as_str(), log2.as_str()]).await
+            } else {
+                let two = lines_of(&mut fs, &log2).await;
+                let one = lines_of(&mut fs, &log1).await;
+                vec![lines_of(&mut fs, &log).await, one, two]
+            };
+            assert_eq!(
+                got,
+                vec![vec!["fresh"], vec!["a3"], vec!["b3"]],
+                "{order}: app.log, app.log.1, app.log.2"
+            );
+        }
     }
 }
