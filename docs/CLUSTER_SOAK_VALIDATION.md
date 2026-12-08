@@ -145,7 +145,8 @@ compressed, with `verdict.txt` quoted in the comment.
 - A disk is filled, not failed: `fsync` errors are scenario 05b's.
 - The meta-plane check is sampled every 30 s: two leaders of one Raft term
   that both lasted less than a sample would not be seen. Lease grants are not
-  checked for linearizability (#728's open item).
+  checked for linearizability: the lease agent grants them inside the
+  process, and the history checker (#728) judges them only through reads.
 - The trend limits were chosen before any seven-day run existed; the first
   real run is what tells whether they are right.
 - A leak that a restart gives back is not seen: comparing a node's processes
