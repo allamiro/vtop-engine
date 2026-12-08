@@ -96,6 +96,7 @@ pub async fn run_all(store: &dyn StateStore) {
     claims_respect_live_leases_and_take_over_expired_ones(store).await;
     committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store).await;
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
+    committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
@@ -617,6 +618,11 @@ pub async fn every_read_path_returns_whole_rows(store: &dyn StateStore) {
     // Nothing is old enough to prune; the statement must still run.
     store
         .prune_candidates("2000-01-01T00:00:00+00:00", 10)
+        .await
+        .unwrap();
+    // Nothing of these rows is committed; the statement must still run.
+    store
+        .committed_batches_with_digest(SourceType::Kafka, "app_events", "reads-digest")
         .await
         .unwrap();
 }
@@ -1590,6 +1596,141 @@ async fn lists_incomplete_and_failed(store: &dyn StateStore) {
     let fail_ids: Vec<_> = failed.iter().map(|b| b.batch_id.as_str()).collect();
     assert!(fail_ids.contains(&"list-fail"));
     assert!(fail_ids.contains(&"fail-1"));
+}
+
+/// The rows the engine checks before it commits a VERIFIED row that waited
+/// (the `verification-failed` DR drill): the COMMITTED rows of one source
+/// whose object has one digest. Not a row that is only VERIFIED (it has not
+/// committed anything), not a row of another source or source type, and not
+/// a row with another digest or none.
+async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
+    store: &dyn StateStore,
+) {
+    // A file row carries a file marker; a Kafka row keeps the sample's.
+    let row = |id: &str, source_type: SourceType, name: &str| {
+        let mut r = sample_record(id);
+        if source_type == SourceType::File {
+            let marker = |at: u64| ProgressMarker::File {
+                path: name.into(),
+                inode: Some(7),
+                start_byte: at,
+                end_byte: at,
+                file_size: 10,
+                mtime: String::new(),
+                content_fingerprint: None,
+                tail_fingerprint: None,
+                ctime: None,
+                prefix_digest: None,
+            };
+            r.progress_start = marker(0);
+            r.progress_end = marker(10);
+        }
+        r.source_type = source_type;
+        r.source_name = name.into();
+        r
+    };
+    // Walk a row to `to`, recording `digest` with its object.
+    let walk = |id: &'static str, digest: Option<&'static str>, to: BatchState| async move {
+        for st in LEGAL_WALK {
+            let patch = BatchPatch {
+                object_uri: (st == BatchState::ObjectUploaded).then(|| format!("s3://b/{id}")),
+                object_sha256: digest
+                    .filter(|_| st == BatchState::ObjectUploaded)
+                    .map(str::to_owned),
+                ..Default::default()
+            };
+            store.update_batch_state(id, st, &patch).await.unwrap();
+            if st == to {
+                break;
+            }
+        }
+    };
+    for (id, source_type, name, digest, to) in [
+        // The two this source committed with the digest.
+        (
+            "dig-a",
+            SourceType::File,
+            "/dig.log",
+            Some("d1"),
+            BatchState::SourceCommitted,
+        ),
+        (
+            "dig-b",
+            SourceType::File,
+            "/dig.log",
+            Some("d1"),
+            BatchState::SourceCommitted,
+        ),
+        // Only VERIFIED: it has committed nothing.
+        (
+            "dig-verified",
+            SourceType::File,
+            "/dig.log",
+            Some("d1"),
+            BatchState::Verified,
+        ),
+        // Another digest, and none.
+        (
+            "dig-other",
+            SourceType::File,
+            "/dig.log",
+            Some("d2"),
+            BatchState::SourceCommitted,
+        ),
+        (
+            "dig-none",
+            SourceType::File,
+            "/dig.log",
+            None,
+            BatchState::SourceCommitted,
+        ),
+        // Another source, and another source type of the same name.
+        (
+            "dig-elsewhere",
+            SourceType::File,
+            "/other.log",
+            Some("d1"),
+            BatchState::SourceCommitted,
+        ),
+        (
+            "dig-kafka",
+            SourceType::Kafka,
+            "/dig.log",
+            Some("d1"),
+            BatchState::SourceCommitted,
+        ),
+    ] {
+        store
+            .save_batch_state(&row(id, source_type, name))
+            .await
+            .unwrap();
+        walk(id, digest, to).await;
+    }
+    let mut found: Vec<String> = store
+        .committed_batches_with_digest(SourceType::File, "/dig.log", "d1")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            assert_eq!(r.state, BatchState::SourceCommitted, "{r:?}");
+            assert_eq!(r.object_uri, Some(format!("s3://b/{}", r.batch_id)));
+            r.batch_id
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        ["dig-a", "dig-b"],
+        "the committed rows of /dig.log with digest d1, and only those"
+    );
+    assert!(
+        store
+            .committed_batches_with_digest(SourceType::File, "/dig.log", "nothing")
+            .await
+            .unwrap()
+            .is_empty(),
+        "a digest no row has finds nothing"
+    );
 }
 
 /// #77: recovery seeds byte-offset cursors from a store-side aggregate, so

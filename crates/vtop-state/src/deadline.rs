@@ -189,6 +189,21 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn committed_batches_with_digest(
+        &self,
+        source_type: SourceType,
+        source_name: &str,
+        object_sha256: &str,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "committed_batches_with_digest",
+            self.scan,
+            self.inner
+                .committed_batches_with_digest(source_type, source_name, object_sha256),
+        )
+        .await
+    }
+
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
         self.within(
             "mark_failed",
@@ -438,6 +453,12 @@ mod tests {
             "list_incomplete_batches",
         );
         expired(store.list_failed_batches().await, "list_failed_batches");
+        expired(
+            store
+                .committed_batches_with_digest(SourceType::File, "/a.log", "aa")
+                .await,
+            "committed_batches_with_digest",
+        );
         expired(
             store
                 .prune_committed_history("2000-01-01T00:00:00Z", 1)

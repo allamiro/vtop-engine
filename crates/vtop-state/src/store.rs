@@ -334,6 +334,39 @@ pub trait StateStore: Send + Sync {
     /// Batches in the `FAILED` terminal state.
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
 
+    /// The `SOURCE_COMMITTED` rows of one source (`source_type`,
+    /// `source_name`) whose object has the digest `object_sha256`.
+    ///
+    /// Before a VERIFIED row that waited is committed, the engine asks
+    /// whether another row has already committed its exact range with the
+    /// same bytes in another object: committing it too would leave two
+    /// committed rows over one range naming two objects, and every record of
+    /// the range archived twice (the `verification-failed` DR drill). Only
+    /// rows that waited are asked about (held back, or left by recovery), so
+    /// this is not on the pipeline's path.
+    ///
+    /// The default filters [`StateStore::list_batches`], which is right for
+    /// any store and reads the whole ledger; the SQL stores answer it with
+    /// one query on the `(source_type, source_name)` index.
+    async fn committed_batches_with_digest(
+        &self,
+        source_type: SourceType,
+        source_name: &str,
+        object_sha256: &str,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        Ok(self
+            .list_batches()
+            .await?
+            .into_iter()
+            .filter(|b| {
+                b.state == BatchState::SourceCommitted
+                    && b.source_type == source_type
+                    && b.source_name == source_name
+                    && b.object_sha256.as_deref() == Some(object_sha256)
+            })
+            .collect())
+    }
+
     /// Mark a batch `FAILED` with an error message (legal from any state).
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError>;
 
