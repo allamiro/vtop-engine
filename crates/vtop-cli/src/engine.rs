@@ -10268,31 +10268,67 @@ mod tests {
             .collect()
     }
 
-    /// Arms the store fault the `verification-failed` DR drill met on
-    /// 2026-11-28 and 2026-12-07 (readback leg), for a file of two windows,
-    /// `[0, 14)` and `[14, 28)`. Every read-back of a data object fails, as a
-    /// faulty gateway's altered body fails the checksum the store sent with
-    /// it, until the counts run out:
+    /// Drives a file of two windows, `[0, 14)` and `[14, 28)`, into the
+    /// state the `verification-failed` DR drill met (readback leg, 2026-11-28
+    /// and 2026-12-07), by what the ledger shows rather than by counting
+    /// passes, and returns the held row:
     ///
-    /// 1. Both windows are put under their derived keys and fail their
-    ///    verification; both are handed back.
-    /// 2. The re-read rebuilds both. Each finds its derived-key object and
-    ///    reads it back to reuse it; the read-back fails ("exists but its
-    ///    bytes differ"), so each is written under its attempt key, a second
-    ///    object. `[0, 14)` fails again. The fault ends for `[14, 28)` before
-    ///    its own verification, which passes, and its commit is held back
-    ///    above the failed range (`commit_held_back`).
-    /// 3. The next re-read rebuilds both again, finds the derived-key objects
-    ///    good, reuses them and commits.
+    /// 1. `[0, 14)` is kept on the wire (its put waits at a gate) while
+    ///    `[14, 28)` is read behind it. `[14, 28)` is put under its derived
+    ///    key and its read-back fails, as a faulty gateway's altered body
+    ///    fails the checksum the store sent with it: it fails and is read
+    ///    again.
+    /// 2. Its rebuild finds the derived-key object and reads it back to reuse
+    ///    it; that read-back fails too ("exists but its bytes differ"), so it
+    ///    is written under its attempt key, a second object with the same
+    ///    bytes. The fault has ended for it, and it verifies behind `[0, 14)`.
+    /// 3. `[0, 14)`'s put goes through and its read-back fails: `[14, 28)` is
+    ///    held VERIFIED above the failed range (`commit_held_back`).
     ///
-    /// Then the held row: committing it too left two committed rows over
-    /// `[14, 28)` naming two objects.
-    fn arm_the_drills_read_back_fault(store: &GatedObjects) {
-        // `[0, 14)`: its verification (1), its probe and its fallback's
-        // verification (2).
-        store.fail_reads("b0-14", 3);
-        // `[14, 28)`: its verification (1) and its probe (2).
+    /// The re-read then rebuilds both windows, finds both derived-key objects
+    /// good, reuses them and commits them: the held row's range is committed
+    /// in another object with the same bytes.
+    ///
+    /// Unforced passes: a pass reads at most one window here
+    /// (`max_records: 2`), and a forced pass settles it before the next is
+    /// read, so only a window kept on the wire lets the one above it verify
+    /// first.
+    async fn hold_a_window_above_a_failed_range(
+        engine: &mut Engine,
+        store: &GatedObjects,
+    ) -> BatchRecord {
+        let lower = store.gate("b0-14");
+        // `[14, 28)`: its first read-back (1) and its rebuild's probe (2).
         store.fail_reads("b14-28", 2);
+        pass_until(engine, 14, BatchState::Verified).await;
+        let held = rows_over_second_window(engine, BatchState::Verified).await;
+        assert!(
+            held.len() == 1
+                && held[0]
+                    .object_uri
+                    .as_deref()
+                    .is_some_and(|uri| uri.contains(&held[0].batch_id)),
+            "[14, 28) verified under its attempt key, the read-back of its derived key having \
+             failed: {held:?}"
+        );
+        // `[0, 14)`: its read-back, once its put goes through.
+        store.fail_reads("b0-14", 1);
+        lower.add_permits(1_000);
+        for _ in 0..200 {
+            if engine.unsettled.iter().any(|row| row.held_back) {
+                break;
+            }
+            let _ = engine.run_source(SourceType::File, false).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            engine.unsettled.len() == 1
+                && engine.unsettled[0].held_back
+                && engine.unsettled[0].batch_id == held[0].batch_id,
+            "the window above the failed range is held: {:?}",
+            engine.unsettled
+        );
+        held.into_iter().next().unwrap()
     }
 
     /// The `verification-failed` DR drill, readback leg: "no record is
@@ -10307,7 +10343,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut engine, store, input) = pipelined_file_engine(dir.path(), 4).await;
         engine.set_seal_clock(|| in_hour(5));
-        arm_the_drills_read_back_fault(&store);
+        let held = hold_a_window_above_a_failed_range(&mut engine, &store).await;
         for _ in 0..40 {
             let _ = engine.run_source(SourceType::File, true).await;
             if engine.unsettled.is_empty()
@@ -10331,6 +10367,17 @@ mod tests {
             committed.len() == 1 && retired.len() == 1,
             "the rebuild committed and the held row was retired: committed {committed:?}, \
              retired {retired:?}"
+        );
+        assert_eq!(
+            retired[0].batch_id, held.batch_id,
+            "the retired row is the held one"
+        );
+        assert!(
+            committed[0]
+                .object_uri
+                .as_deref()
+                .is_some_and(|uri| !uri.contains(&committed[0].batch_id)),
+            "the rebuild reused the derived-key object: {committed:?}"
         );
         assert_ne!(
             committed[0].object_uri, retired[0].object_uri,
@@ -10375,7 +10422,6 @@ mod tests {
         cfg.batching.max_batch_age_seconds = 3_600;
         cfg.batching.idle_poll_interval_ms = 20;
         let store = GatedObjects::new();
-        arm_the_drills_read_back_fault(&store);
 
         let held = {
             let mut first = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
@@ -10383,28 +10429,14 @@ mod tests {
                 .unwrap();
             first.backend = store.clone();
             first.set_seal_clock(|| in_hour(5));
-            // Until the window above the failed range is held: the failure
-            // below it, and its FAILED write, are behind us then.
-            for _ in 0..200 {
-                if first.unsettled.iter().any(|row| row.held_back) {
-                    break;
-                }
-                let _ = first.run_source(SourceType::File, false).await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let held = rows_over_second_window(&first, BatchState::Verified).await;
-            assert_eq!(
-                (held.len(), first.unsettled.len()),
-                (1, 1),
-                "the window above the failed range is held: {held:?}"
-            );
+            let held = hold_a_window_above_a_failed_range(&mut first, &store).await;
             // The process dies before the held row's fate is recorded: the
             // next FAILED write fails, and the retirement is the only one
             // left to make. (Before this fix nothing was written FAILED:
             // the held row committed here, beside its rebuild.)
             FaultyLedger::install(&mut first, &[LedgerWrite::To(BatchState::Failed)]).await;
             pass_until(&mut first, 14, BatchState::SourceCommitted).await;
-            held.into_iter().next().unwrap()
+            held
         };
 
         let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
