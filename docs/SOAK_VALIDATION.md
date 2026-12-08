@@ -214,15 +214,19 @@ vtopctl prune-ledger --config <config> --older-than-days 0 --limit 500
 ```
 
 again and again until a pass deletes fewer than 500 rows, or 40 passes have
-run, or the run has spent ten minutes (half the prune interval, between one
-and ten minutes: faults wait while it runs). The profile's optional
-`prune_limit` and `prune_max_passes` change the first two numbers. One `prune` event records the run: the rows deleted over all its
-passes, the number of passes, the limit, and `drained`, whether its last pass
-deleted fewer rows than the limit. Looping, rather than one larger `--limit`,
-keeps pace up to 20,000 eligible rows an hour (40 passes of 500; the first run
-made about 680) and keeps each digest file and each hold of the ledger's write
-lock small. `ledger_prune` fails when the last run did not
-drain.
+run, or the run has spent its time budget: half the profile's
+`prune_interval_s`, but at least 60 s and at most 600 s (`prune_budget_s` in
+`soak_driver.py`), because faults wait while it runs. That is 600 s for the 72
+hour profile's hourly prune and 60 s for `ci-smoke`'s, which prunes every
+minute. The budget is checked before each pass after the first, so the pass
+under way when it runs out finishes. The profile's optional `prune_limit` and
+`prune_max_passes` change the first two numbers. One `prune` event records the
+run: the rows deleted over all its passes, the number of passes, the limit,
+and `drained`, whether its last pass deleted fewer rows than the limit.
+Looping, rather than one larger `--limit`, keeps pace up to 20,000 eligible
+rows an hour (40 passes of 500; the first run made about 680) and keeps each
+digest file and each hold of the ledger's write lock small. `ledger_prune`
+fails when the last run did not drain.
 
 `--older-than-days 0` is accepted (the option is an unsigned integer with no
 lower bound; only `--limit 0` is refused). It sets the cutoff to the present

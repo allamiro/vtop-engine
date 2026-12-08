@@ -82,8 +82,14 @@ changes. The full rollout, grants and schema rules are in
     Every pass writes its two audit records; a pass with candidate rows also
     writes its own digest (the last, empty pass writes none). Candidates are
     re-checked when they are deleted, so a pass can delete fewer than it
-    listed; the next scheduled run picks up anything that leaves behind.
-    Small passes keep each digest, and each hold of the table, small.
+    listed. A candidate that fails the re-check is kept on purpose, not left
+    behind: one that has since become the newest committed row for its path or
+    partition, for example, is the row recovery reads its cursor from. It is
+    in that pass's digest, and it stays in the ledger until a newer row
+    commits after it and a later run finds it eligible again. A pass that
+    deleted fewer than the limit for this reason also ends the loop, so rows
+    beyond its list wait for the next scheduled run. Small passes keep each
+    digest, and each hold of the table, small.
 
     Keep autovacuum on for `batches`: on PostgreSQL the table's files level
     off at their largest size rather than shrink.

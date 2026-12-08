@@ -15,7 +15,8 @@ three data nodes under continuous produce with a fault every hour, and
   * `vtopctl segment verify` clean on every replica at the end.
 
 It is built on the engine soak's evaluator (benchmarks/soak/soak_eval.py,
-#726): the same criterion record, Theil-Sen trend fit per process lifetime,
+#726): the same criterion record, trend fit (memory and open files compared
+across a node's processes, the data directory fitted across the run),
 coverage rule, fault-plan check and report, so the two soaks judge the same
 way. A criterion with nothing to judge fails; it never passes vacuously.
 
@@ -38,9 +39,10 @@ sys.path.insert(0, str(HERE))
 
 import cluster_soak  # noqa: E402  (puts benchmarks/soak on the path)
 import soak_eval  # noqa: E402
-from soak_eval import Criterion, InputError, _coverage, _fmt, read_jsonl, sha256_of, theil_sen  # noqa: E402
+import soak_profile  # noqa: E402
+from soak_eval import Criterion, InputError, _coverage, _duration, _fit, _fmt, read_jsonl, sha256_of  # noqa: E402
 
-EVALUATOR_VERSION = 1
+EVALUATOR_VERSION = 2
 
 
 def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
@@ -228,30 +230,62 @@ def series_points(samples: list[dict], name: str, series: str) -> list[tuple[flo
     return points
 
 
+def _trend_text(name: str, trend, unit: str, min_lifetimes: int) -> str:
+    """One node's fit, saying what was fitted (soak_eval.Trend.basis)."""
+    pct = "unbounded" if math.isinf(trend.growth_pct) else f"{trend.growth_pct:+.1f}%"
+    growth, level = _fmt(trend.growth, unit), _fmt(trend.level, unit)
+    if trend.basis == "lifetimes":
+        return (
+            f"{name} {growth} ({pct}) from a median peak of {level}, "
+            f"{trend.lifetimes_compared} of {trend.lifetimes_seen} processes compared"
+        )
+    if trend.basis == "process":
+        return (
+            f"{name} {growth} over {_duration(trend.window_s)}, its longest process ({pct}), from {level}, "
+            f"within each process ({trend.lifetimes_compared} comparable, {min_lifetimes} needed to compare)"
+        )
+    return f"{name} {growth} ({pct}) from {level}, across the run"
+
+
 def check_trends(profile: dict, samples: list[dict]) -> list[Criterion]:
     """No growth trend over the last `trend_window_fraction` of the run, per
-    series and node, fitted within each process lifetime (soak_eval.theil_sen):
-    growth fails when it is over both the absolute and the relative limit."""
+    series and node, judged the way the engine soak judges it (soak_eval._fit):
+    growth fails when it is over both the absolute and the relative limit.
+
+    Memory and open files (`scope: lifetime`) are compared across a node's
+    processes by their peaks, or, with fewer than `trend_min_lifetimes`
+    comparable processes, fitted inside each process and projected over the
+    longest one only. Fitting inside a process and projecting over the whole
+    window read the first 72 hour engine soak's warm-up ramps as 4.9 GiB of
+    growth while its peaks were flat (#973); a node restarted by a fault starts
+    the same ramp. The data directory (`scope: run`) outlives a process and is
+    fitted across the window, restarts included."""
     criteria = profile["criteria"]
     duration = float(profile["duration_s"])
     fraction = criteria["trend_window_fraction"]
     window = (duration * (1 - fraction), duration)
+    min_lifetimes = soak_profile.trend_min_lifetimes(profile)
     out = []
     for series, meta in cluster_soak.TREND_SERIES.items():
         limits = criteria["trend"][series]
         nodes = [n for kind in meta["nodes"] for n in _nodes(samples, kind)]
         said, failed = [], []
         for name in nodes:
-            trend = theil_sen(series_points(samples, name, series), window, criteria["trend_min_pairs"])
+            trend = _fit(profile, series_points(samples, name, series), window, meta["scope"])
             if trend is None:
                 failed.append(f"{name}: too few points to fit a trend")
                 continue
             grew = trend.growth > limits["min_abs_growth"] and trend.growth_pct > limits["max_growth_pct"]
-            pct = "unbounded" if math.isinf(trend.growth_pct) else f"{trend.growth_pct:+.1f}%"
-            text = f"{name} {_fmt(trend.growth, meta['unit'])} ({pct}) from {_fmt(trend.level, meta['unit'])}"
+            text = _trend_text(name, trend, meta["unit"], min_lifetimes)
             said.append(text)
             if grew:
                 failed.append(text)
+        how = (
+            f"per node, its processes' peaks compared (at least {min_lifetimes} comparable), "
+            "else within each process, projected over the longest"
+            if meta["scope"] == "lifetime"
+            else "per node, fitted across the run, restarts included"
+        )
         out.append(
             Criterion(
                 f"trend_{series}",
@@ -259,7 +293,7 @@ def check_trends(profile: dict, samples: list[dict]) -> list[Criterion]:
                 bool(nodes) and not failed,
                 "; ".join(said) or "no node measured",
                 f"growth over the last {fraction:.0%} of the run at most {limits['max_growth_pct']}% "
-                f"or {_fmt(limits['min_abs_growth'], meta['unit'])}, per node",
+                f"or {_fmt(limits['min_abs_growth'], meta['unit'])}, {how}",
                 "; ".join(failed[:6]),
             )
         )
