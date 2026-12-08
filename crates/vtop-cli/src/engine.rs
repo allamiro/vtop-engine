@@ -4229,10 +4229,24 @@ impl Engine {
                     )
                     .await
                 {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        if let Some(mx) = telemetry::metrics() {
+                            mx.batches_total
+                                .with_label_values(&[
+                                    rec.tenant.as_str(),
+                                    rec.source_type.as_str(),
+                                    rec.format.extension(),
+                                    BatchState::Superseded.as_str(),
+                                ])
+                                .inc();
+                        }
+                        true
+                    }
                     Err(e) => {
-                        tracing::warn!(batch_id = %rec.batch_id, error = %e, "could not finish retiring a row whose range is already committed (it is FAILED, not yet SUPERSEDED); retried after the next pass");
-                        false
+                        let lost = e.to_string().contains("claimed by another engine")
+                            || e.to_string().contains("not claimed by this engine");
+                        tracing::warn!(batch_id = %rec.batch_id, error = %e, lost, "could not finish retiring a row whose range is already committed (it is FAILED, not yet SUPERSEDED); retried after the next pass unless another engine has claimed it");
+                        lost
                     }
                 };
             }
