@@ -444,7 +444,8 @@ def inject(system: str, fault: str, node: int) -> float:
     """Apply the fault to `node`; returns its host-clock start in unix ms."""
     name = container(system, node)
     started = time.time_ns() / 1e6
-    if fault == "kill9_leader":
+    # Every kill: the selector has already chosen which node (leader, controller, follower) the cell's fault hits.
+    if fault in ("kill9_leader", "kill9_leader_controller", "kill9_controller", "kill9_follower"):
         sh(["docker", "kill", "--signal", "KILL", name])
     elif fault == "stop_leader":
         sh(["docker", "stop", "-t", str(STOP_GRACE_S), name], timeout=STOP_GRACE_S + 60)

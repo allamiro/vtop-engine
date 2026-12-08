@@ -607,3 +607,17 @@ def test_vtop_has_no_idempotence_off_cell(tmp_path, monkeypatch):
     _stub_cluster(monkeypatch, leader=1, meta_leader=2)
     row = failover.run_rep(_ctx(tmp_path), "vtop", "kill9_leader", 1, "off")
     assert row["status"] == "refused" and "no idempotence-off mode" in row["note"]
+
+
+@pytest.mark.parametrize("fault", fstats.FAULTS)
+def test_the_real_injector_applies_every_fault(fault, monkeypatch):
+    # The selector names the node; the injector must act on every fault name it can hand over (review of #983:
+    # F1c, F2 and F5 raised ValueError here, so their cells could never reach the floor).
+    commands = []
+    monkeypatch.setattr(failover, "sh", lambda args, **_k: commands.append(args))
+    failover.inject("vtop", fault, 2)
+    assert len(commands) == 1
+    verb = {"stop_leader": "stop", "partition_leader": "network"}.get(fault, "kill")
+    assert commands[0][:2] == ["docker", verb] and commands[0][-1] == "kc-vtop-ha-vtop-2-1"
+    if verb == "kill":
+        assert commands[0][2:4] == ["--signal", "KILL"]
