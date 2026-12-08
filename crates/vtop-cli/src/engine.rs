@@ -6429,6 +6429,10 @@ impl Engine {
                         c.content_fingerprint.clone(),
                         c.tail_fingerprint.clone(),
                     );
+                    // The digest of every byte below the seed (#748), carried
+                    // on by the first read once the file is proven to hold
+                    // them still.
+                    fs.seed_prefix_digest(&c.path, c.end_byte, c.prefix_digest.clone());
                     // A file archived but not yet deleted before the restart
                     // (#619): re-armed only if it still has the mtime and
                     // the ctime the committed batch saw (a row from before
@@ -6451,9 +6455,16 @@ impl Engine {
                         path: row.path.as_str(),
                         archived: archived_end(row),
                         observed_size: row.observed_size,
+                        prefix: row.prefix_digest.clone(),
                     })
                     .collect();
                 fs.recognise_rotated(&committed);
+                // Then a copy of a file archived under another path, made
+                // while the engine was stopped (`copytruncate`, #748): resumed
+                // at the end of what was archived of the original when every
+                // byte below it is proven the same; otherwise read from byte
+                // 0, as before.
+                fs.recognise_copies(&committed).await;
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
@@ -7976,6 +7987,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         assert_eq!(buffer_key(&file, &fm).1, "/a.log");
     }
@@ -8203,6 +8215,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let read = ReadResult {
             records: vec![b"one".to_vec()],
@@ -8268,6 +8281,7 @@ mod tests {
                 content_fingerprint: None,
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             };
             ReadResult {
                 records: vec![line.to_vec()],
@@ -9258,6 +9272,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         for round in 0..200u64 {
             let task = tokio::spawn(async move {
@@ -11783,6 +11798,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let inodes = |plan: &RewindPlan| -> Vec<Option<u64>> {
             plan.markers().iter().map(marker_inode).collect()
@@ -11818,6 +11834,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let kafka = |partition: i32, start: i64| ProgressMarker::Kafka {
             topic: "t".into(),
@@ -11880,6 +11897,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, 100));
@@ -11916,6 +11934,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file("/a", 1, 100, 150));
@@ -12014,6 +12033,7 @@ mod tests {
             content_fingerprint: content,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let spool = |start: u64, content: Option<ContentFingerprint>| ProgressMarker::SyslogSpool {
             spool_id: "s".into(),
@@ -12068,6 +12088,7 @@ mod tests {
             content_fingerprint: content,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, ContentFingerprint::of(&text[..100])));
@@ -12113,6 +12134,7 @@ mod tests {
             content_fingerprint: content,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, page(b'A')));
@@ -12807,6 +12829,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         let limits = BatchLimits::default();
         let src = DiscoveredSource {
@@ -13580,6 +13603,7 @@ mod tests {
                 content_fingerprint: content,
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             };
         let mut plan = RewindPlan::default();
         plan.hold(&file(1, 0, page(b'A')));
@@ -14374,6 +14398,7 @@ mod tests {
                     file_size: 8_192,
                     mtime: String::new(),
                     ctime: None,
+                    prefix_digest: None,
                     content_fingerprint: content,
                     tail_fingerprint: None,
                 }
@@ -15040,6 +15065,7 @@ mod tests {
                 file_size,
                 mtime,
                 ctime,
+                prefix_digest: None,
                 content_fingerprint,
                 tail_fingerprint: None,
             },

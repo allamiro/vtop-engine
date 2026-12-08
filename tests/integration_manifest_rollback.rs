@@ -118,6 +118,7 @@ async fn seed_version(
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let object_bytes = b"archived-bytes";
     let object_digest = vtop_core::checksum::sha256_bytes(object_bytes);
@@ -262,6 +263,7 @@ async fn overwrite_current_manifest(sc: &Scenario, dir: &Path, replayed_count: u
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     };
     let (replayed, replayed_path) = build_manifest(
         &attack_work,

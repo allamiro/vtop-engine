@@ -167,6 +167,7 @@ async fn verification_failure_never_commits() {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         })
         .await
         .unwrap();

@@ -775,20 +775,68 @@ Limits, stated plainly:
     stops before the window becomes a ledger row. Resuming at the read
     position would skip it in that last case: a restart seeds the new path
     from its own rows, which would start above the window.
-  - **Still a re-read from byte 0** (a duplicate, never a hole):
-    `copytruncate`, while stopped or running, because the copy has a new
-    inode, and a matching first page and page at the end do not prove it
-    holds the same bytes in between (only a digest of the whole archived
-    prefix would, and markers do not record one); a row written before the
+  - **While the engine was stopped, by `copytruncate` (#748).** The copy
+    (`app.log.1`) is a new inode holding a byte copy of the old content, and
+    the original (`app.log`) keeps its inode but is truncated. The inode does
+    not follow the bytes, and a matching first page and page at the end do
+    not prove the copy holds the same bytes in between: two files can share a
+    header and a page and differ in the middle, and resuming such a
+    lookalike would skip bytes nobody archived. So a file marker also records
+    a digest of every byte below its end (`prefix_digest`, ledger only, never
+    in a manifest), which the file source keeps as it reads: the bytes are
+    hashed with SHA-256 in 64 KiB blocks, each block's hash chained to the
+    one before, and the digest at a position covers the chain value after
+    the last whole block, the bytes after it and the position itself. After
+    the renamed files, the source resumes a matched file at the end `E` of a
+    committed row of another path (`FileSource::recognise_copies`) only when:
+    its path's cursor does not already name its inode; exactly one row
+    passes the cheap tests (another path and another inode, the row carries
+    both pages and the digest, the file is at least `E` long and at least as
+    long as the original was when the row was read, it starts with the
+    row's first page, and the row's own path no longer holds those bytes:
+    gone, another file, or the same file truncated or rewritten); the file
+    holds both pages; every byte of it below `E` hashes to the row's digest;
+    and its length, mtime and ctime did not change while it was hashed. The
+    hash is one sequential read of the file up to `E`, on the blocking pool,
+    once per such file and restart, only for a file that passed the cheap
+    tests; a resumed file is not read below `E`, so it costs no more than
+    the re-read it saves. Each resumed copy is logged at INFO, naming both
+    paths and the byte, and its archive is split across two audit units as
+    for a rename: (old path, old inode) holds `[0, E)` and (new path, new
+    inode) holds `[E, end)`. The truncated original is read from byte 0, as
+    before: its own seed sees it shorter than `E`, or not starting with its
+    first page.
+
+    Keeping the digest costs one SHA-256 pass over every byte the file
+    source reads, and per cursor a hash state and a position. A restart
+    carries a file's digest on from its committed row: the first read from
+    the seed reads the bytes after the last whole block below it again
+    (under 64 KiB) and checks that they, after the row's chain value, give
+    the row's digest; when they do not, or the row has none, that cursor
+    records no digest until it reads the file from byte 0 again. A re-read
+    of a rotated file, and a file adopted by a running rename, record none
+    either.
+  - **Still a re-read from byte 0** (a duplicate, never a hole): a
+    `copytruncate` copy made while the engine runs (recognition is a startup
+    step); a copy whose row has no digest (every row written before #748, and
+    those of a cursor that does not know every byte below its position, as
+    above); a partial copy, shorter than the row's end or than the original
+    was seen to be; a copy two or more rows could be of; a copy that changed
+    while it was hashed (still being written); a plain copy whose original
+    still holds the archived bytes, which is a source of its own, as an alias
+    is; a copy resumed at its end with nothing new to read, which commits no
+    row of its own, so a later restart, once the original's newer rows have
+    replaced the row that proved it, reads it again; a row written before the
     fingerprints (#578, #620); a row that history pruning removed; any file
-    under `delete_after_commit`, where recognition and the running handover
-    are both off because a file already archived to its end would never be
-    read, so never committed, so never deleted; a file renamed while the
-    engine runs that the source has forgotten (more than 1024 others left
-    their paths since); and a renamed file the old cursor holds no first
-    page or page below its position for (a cursor seeded from a row written
-    before the fingerprints, which has not read since). The window in flight
-    at a running rename is the duplicate described above.
+    under `delete_after_commit`, where recognition (of renamed files and of
+    copies) and the running handover are all off because a file already
+    archived to its end would never be read, so never committed, so never
+    deleted; a file renamed while the engine runs that the source has
+    forgotten (more than 1024 others left their paths since); and a renamed
+    file the old cursor holds no first page or page below its position for (a
+    cursor seeded from a row written before the fingerprints, which has not
+    read since). The window in flight at a running rename is the duplicate
+    described above.
 
   A failed range re-read from the rotated file, described below, reads on to
   the file's end, as a rewind of a file still at its path does, so in that

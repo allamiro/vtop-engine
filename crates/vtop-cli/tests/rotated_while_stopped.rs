@@ -7,15 +7,17 @@
 //! with lines written after each rotation, start, archive to quiescence.
 //! Then every file's committed ranges, read back from the ledger, must tile
 //! it from byte 0 to its end: no hole, and for a rename rotation no
-//! overlap. A `copytruncate` twin pins the limit: the copies have new
-//! inodes, nothing proves them, and they are archived again from byte 0 -
-//! a duplicate, never a loss.
+//! overlap. A `copytruncate` twin holds the copies to the same tiling: a copy
+//! has a new inode, but every byte of it below the end of what was archived
+//! of the original hashes to the digest the original's committed row
+//! recorded, so it resumes there (`FileSource::recognise_copies`); a copy
+//! nothing proves is read from byte 0 - a duplicate, never a loss.
 //!
 //! The same two rotations while ONE engine runs, archived to quiescence
 //! between them, are held to the same tiling: a renamed file resumes under
 //! its new name at the end of what its old path archived
-//! (`FileSource::adopt_renamed`), and the copies of a `copytruncate` are
-//! archived again from byte 0.
+//! (`FileSource::adopt_renamed`), and the copies of a `copytruncate` made
+//! while the engine runs are still archived again from byte 0.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -191,20 +193,36 @@ async fn a_file_rotated_by_rename_while_the_engine_is_stopped_is_not_archived_ag
     );
 }
 
+/// The ranges in `ranges` under `path` of the file `of`, sorted.
+fn ranges_of(ranges: &Ranges, path: &Path, of: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = ranges
+        .get(&name(path))
+        .into_iter()
+        .flatten()
+        .filter(|&&(inode, _, _)| inode == Some(of))
+        .map(|&(_, start, end)| (start, end))
+        .collect();
+    out.sort();
+    out
+}
+
 #[tokio::test]
-async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_archived_again_never_lost() {
+async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_not_archived_again() {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool");
     std::fs::create_dir(&spool).unwrap();
     let log: PathBuf = spool.join("app.log");
     let (log1, log2) = (spool.join("app.log.1"), spool.join("app.log.2"));
     write_lines(&log, 0, 50);
-    {
+    let first = inode(&log);
+    let before = {
         let mut engine = Engine::new(config(dir.path()), StreamsConfig { streams: vec![] })
             .await
             .unwrap();
         archive_all(&mut engine).await;
-    }
+        committed_ranges(&engine).await
+    };
+    let archived = std::fs::metadata(&log).unwrap().len();
 
     let truncate = |path: &Path| {
         std::fs::OpenOptions::new()
@@ -214,6 +232,8 @@ async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_archived_aga
             .set_len(0)
             .unwrap();
     };
+    // While the engine is stopped: lines after the last commit, then two
+    // `copytruncate` rotations with lines written after each.
     write_lines(&log, 50, 10);
     std::fs::copy(&log, &log1).unwrap();
     truncate(&log);
@@ -227,32 +247,41 @@ async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_archived_aga
         .unwrap();
     engine.recover().await.unwrap();
     archive_all(&mut engine).await;
+    let after = committed_ranges(&engine).await;
 
-    let ranges = committed_ranges(&engine).await;
-    // The copies: nothing proves them, so each is archived from byte 0 to
-    // its end - its first 50 lines (app.log.1) a second time.
-    for copy in [&log1, &log2] {
-        let ino = inode(copy);
-        let of_copy: Vec<(u64, u64)> = ranges
-            .get(&name(copy))
-            .into_iter()
-            .flatten()
-            .filter(|&&(inode, _, _)| inode == Some(ino))
-            .map(|&(_, start, end)| (start, end))
-            .collect();
-        if let Err(why) = covers(&of_copy, std::fs::metadata(copy).unwrap().len(), false) {
-            panic!("{}: {why}; ledger: {ranges:?}", copy.display());
-        }
-        assert_eq!(of_copy.first().map(|&(start, _)| start), Some(0));
-    }
-    // The file at the path holds its third content, read from byte 0.
-    let len = std::fs::metadata(&log).unwrap().len();
-    assert!(
-        ranges[&name(&log)]
-            .iter()
-            .any(|&(_, start, end)| start == 0 && end == len),
-        "app.log's new content [0, {len}) is archived: {ranges:?}"
+    // `app.log.1` is a copy of the first content: its first `archived`
+    // bytes were archived under `app.log` before the stop, and every byte
+    // below that hashes to the digest that row recorded, so it resumes
+    // there. Together the two tile it with no overlap: each line once.
+    let copy = ranges_of(&after, &log1, inode(&log1));
+    assert_eq!(
+        copy.first().map(|&(start, _)| start),
+        Some(archived),
+        "app.log.1 resumes where app.log's archive of the same bytes ended ({archived}), \
+         not at byte 0: {after:?}"
     );
+    let mut whole = ranges_of(&before, &log, first);
+    whole.extend(&copy);
+    whole.sort();
+    if let Err(why) = covers(&whole, std::fs::metadata(&log1).unwrap().len(), true) {
+        panic!("app.log.1: {why}; before the stop: {before:?}; after: {after:?}");
+    }
+    // `app.log.2` holds only lines written after the stop, shorter than
+    // anything archived: nothing proves it, and it is read from byte 0.
+    let second = ranges_of(&after, &log2, inode(&log2));
+    if let Err(why) = covers(&second, std::fs::metadata(&log2).unwrap().len(), true) {
+        panic!("app.log.2: {why}; ledger: {after:?}");
+    }
+    // The truncated original, at the same inode, is read from byte 0: the
+    // ranges committed since the stop tile its third content.
+    let mut third: Vec<(u64, u64)> = ranges_of(&after, &log, first)
+        .into_iter()
+        .filter(|range| !ranges_of(&before, &log, first).contains(range))
+        .collect();
+    third.sort();
+    if let Err(why) = covers(&third, std::fs::metadata(&log).unwrap().len(), true) {
+        panic!("app.log: {why}; before the stop: {before:?}; after: {after:?}");
+    }
 }
 
 /// Every file's committed ranges, matched by inode across every path it was
