@@ -1040,6 +1040,28 @@ impl StateStore for PgStateStore {
         .await
     }
 
+    async fn committed_batches_with_digest(
+        &self,
+        source_type: SourceType,
+        source_name: &str,
+        object_sha256: &str,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM batches WHERE source_type = $1 AND source_name = $2 AND state = $3 \
+             AND object_sha256 = $4 ORDER BY created_at ASC, batch_id ASC"
+        ))
+        .bind(source_type.as_str())
+        .bind(source_name)
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(object_sha256)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
+
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
         let patch = BatchPatch {
             error_message: Some(message.to_string()),

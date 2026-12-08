@@ -4278,12 +4278,44 @@ impl Engine {
                 return false;
             }
         }
+        // A row that waited may have been overtaken: a re-read of its exact
+        // range, with the same bytes, can have committed another object
+        // meanwhile (the `verification-failed` DR drill). Then this row is
+        // retired, not committed, so the range names one object. Unknown is
+        // not "no": a failed lookup leaves the row VERIFIED for the next pass.
+        let copy = match self.committed_copy_of(&rec).await {
+            Ok(copy) => copy,
+            Err(e) => {
+                tracing::warn!(batch_id = %rec.batch_id, error = %e, "could not check whether the range of an uncommitted VERIFIED row is already committed; retried after the next pass");
+                return false;
+            }
+        };
         failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
+        // The source is committed either way, as it always was: a copy
+        // committed it through the same end already, so this moves nothing,
+        // and the adapter's own bookkeeping (a window's earlier ranges, a
+        // file waiting for `delete_after_commit`) sees the commit it expects.
         if let Err(e) = adapter.commit_progress(&rec.progress_end).await {
             tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
             return false;
         }
         failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
+        if let Some(copy) = copy {
+            return match self.retire_committed_copy(&rec, &copy).await {
+                Ok(()) => true,
+                Err(e) => {
+                    let lost = e.to_string().contains("claimed by another engine")
+                        || e.to_string().contains("not claimed by this engine");
+                    tracing::warn!(
+                        batch_id = %rec.batch_id,
+                        error = %e,
+                        lost,
+                        "could not retire a VERIFIED row whose range is already committed; retried after the next pass"
+                    );
+                    lost
+                }
+            };
+        }
         match self.store.mark_source_committed(&rec.batch_id).await {
             Ok(()) => {
                 if let Some(mx) = telemetry::metrics() {
@@ -6311,6 +6343,99 @@ impl Engine {
             .await
     }
 
+    /// A committed row that already archives `rec`'s exact range, with the
+    /// same bytes, in ANOTHER object; `None` when there is none, or when
+    /// `rec` recorded no digest or no object to compare (then nothing can be
+    /// proven, and `rec` commits as before: a duplicate at worst).
+    ///
+    /// Asked only of a VERIFIED row that waited (held back above a range
+    /// being read again, or left by recovery), right before its commit. The
+    /// `verification-failed` DR drill found the case: a window whose
+    /// derived-key read-back failed during a store fault wrote its range
+    /// under its attempt key, verified once the fault ended, and was held
+    /// above a failed range; the re-read rebuilt the same range, reused the
+    /// derived-key object and committed it; and then the held row committed
+    /// too. Two committed rows over one range named two objects, so every
+    /// record of the range was committed twice.
+    async fn committed_copy_of(&self, rec: &BatchRecord) -> Result<Option<BatchRecord>, VtopError> {
+        let (Some(digest), Some(_)) = (
+            crate::rebuild::recorded_digest(rec.object_sha256.as_deref()),
+            crate::rebuild::recorded_object_uri(rec.object_uri.as_deref()),
+        ) else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .committed_batches_with_digest(rec.source_type.clone(), &rec.source_name, &digest)
+            .await?
+            .into_iter()
+            .find(|row| is_committed_copy(rec, row)))
+    }
+
+    /// Retire a VERIFIED row whose exact range `copy` has already committed
+    /// with the same bytes in another object: FAILED, then SUPERSEDED, as
+    /// [`Engine::retire_superseded`] retires a range. Committing it would name
+    /// a second object for the range. Retiring it loses nothing: `copy`'s
+    /// object holds the same bytes, verified, and `copy` committed the
+    /// source through the same end. The row's own object is left in the
+    /// store, named by no committed row, which the coverage audit reports as
+    /// an unreferenced object (storage cost, not loss).
+    async fn retire_committed_copy(
+        &self,
+        rec: &BatchRecord,
+        copy: &BatchRecord,
+    ) -> Result<(), VtopError> {
+        self.store
+            .mark_failed(
+                &rec.batch_id,
+                &format!(
+                    "superseded: batch {} committed the same range with the same bytes in {}",
+                    copy.batch_id,
+                    copy.object_uri.as_deref().unwrap_or("its object"),
+                ),
+            )
+            .await?;
+        self.store
+            .update_batch_state(
+                &rec.batch_id,
+                BatchState::Superseded,
+                &BatchPatch::default(),
+            )
+            .await?;
+        if let Some(mx) = telemetry::metrics() {
+            mx.batches_total
+                .with_label_values(&[
+                    rec.tenant.as_str(),
+                    rec.source_type.as_str(),
+                    rec.format.extension(),
+                    BatchState::Superseded.as_str(),
+                ])
+                .inc();
+        }
+        let range = ProgressMarker::spanning(&rec.progress_start, &rec.progress_end).range_token();
+        tracing::warn!(
+            event = "verified_range_already_committed",
+            batch_id = %rec.batch_id,
+            committed_batch_id = %copy.batch_id,
+            source = %rec.source_name,
+            range = %range,
+            key = rec.object_uri.as_deref().unwrap_or(""),
+            committed_key = copy.object_uri.as_deref().unwrap_or(""),
+            "batch {} is VERIFIED, but batch {} has already committed range {range} of {} with the \
+             same bytes in {}; {} is retired as SUPERSEDED rather than committed, so the range is \
+             committed once, in one object. Its own object {} stays in the store, named by no \
+             committed row (`vtopctl audit-coverage` reports it as unreferenced: storage, not \
+             loss); nothing to do",
+            rec.batch_id,
+            copy.batch_id,
+            rec.source_name,
+            copy.object_uri.as_deref().unwrap_or("its object"),
+            rec.batch_id,
+            rec.object_uri.as_deref().unwrap_or("(none recorded)"),
+        );
+        Ok(())
+    }
+
     /// Commit the source progress of a VERIFIED batch that was just re-checked
     /// against storage, and record it.
     async fn commit_recovered(
@@ -6319,10 +6444,37 @@ impl Engine {
         recheck: Recheck,
         summary: &mut RecoverySummary,
     ) -> Result<(), VtopError> {
+        // The same check as `settle_one`'s: a crash between a rebuild's
+        // commit and the held row's leaves both here, the row VERIFIED and
+        // its rebuild committed in another object; and two VERIFIED rows of
+        // one range are committed here one after the other. A failed lookup
+        // leaves the row VERIFIED, for a later pass to settle.
+        let copy = match self.committed_copy_of(rec).await {
+            Ok(copy) => copy,
+            Err(e) => {
+                tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
+                summary.still_pending += 1;
+                self.unsettled
+                    .push(Unsettled::recovered_commit_failed(rec, recheck));
+                return Ok(());
+            }
+        };
         if let Some(adapter) = self.adapters.get_mut(&rec.source_type) {
             failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
-            match adapter.commit_progress(&rec.progress_end).await {
-                Ok(()) => {
+            match (adapter.commit_progress(&rec.progress_end).await, &copy) {
+                (Ok(()), Some(copy)) => {
+                    failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
+                    match self.retire_committed_copy(rec, copy).await {
+                        Ok(()) => summary.superseded += 1,
+                        Err(e) => {
+                            tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not retire a VERIFIED range that is already committed; it stays as it is and is settled by a later pass");
+                            summary.still_pending += 1;
+                            self.unsettled
+                                .push(Unsettled::recovered_commit_failed(rec, recheck));
+                        }
+                    }
+                }
+                (Ok(()), None) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     self.store.mark_source_committed(&rec.batch_id).await?;
                     // A restart-recovery commit is still a commit:
@@ -6376,7 +6528,7 @@ impl Engine {
                         "recovered: source_committed"
                     );
                 }
-                Err(e) => {
+                (Err(e), _) => {
                     tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery commit failed");
                     summary.still_pending += 1;
                     self.unsettled
@@ -7496,6 +7648,57 @@ impl Unsettled {
 /// not that either.
 fn held_row_may_settle(committed: Option<i128>, at_hold: Option<i128>, end: i128) -> bool {
     committed.is_some_and(|now| now >= end && at_hold.is_none_or(|held| now > held))
+}
+
+/// Whether `row` is a committed copy of `rec`'s range (see
+/// [`Engine::committed_copy_of`]): another row, SOURCE_COMMITTED, of the same
+/// tenant and source unit (the file or spool file by inode, or the Kafka
+/// partition under one consumer group), over exactly the same range, whose
+/// content is not proven other, with the same object digest, in another
+/// object. The digest is what proves the copy holds `rec`'s records: the same
+/// range with other bytes (a file rewritten in place, a compression library
+/// that changed its output) is not a copy, and `rec` commits as before.
+fn is_committed_copy(rec: &BatchRecord, row: &BatchRecord) -> bool {
+    let digest = crate::rebuild::recorded_digest(rec.object_sha256.as_deref());
+    let object = crate::rebuild::recorded_object_uri(rec.object_uri.as_deref());
+    let row_object = crate::rebuild::recorded_object_uri(row.object_uri.as_deref());
+    row.batch_id != rec.batch_id
+        && row.state == BatchState::SourceCommitted
+        && row.tenant == rec.tenant
+        && digest.is_some()
+        && crate::rebuild::recorded_digest(row.object_sha256.as_deref()) == digest
+        && object.is_some()
+        && row_object.is_some()
+        && row_object != object
+        && unit_key(&row.progress_start) == unit_key(&rec.progress_start)
+        && start_position(&row.progress_start) == start_position(&rec.progress_start)
+        && end_position(&row.progress_end) == end_position(&rec.progress_end)
+        && !proven_other(
+            row.progress_start.content_fingerprint(),
+            rec.progress_start.content_fingerprint(),
+        )
+        && !proven_other(
+            row.progress_end.tail_fingerprint(),
+            rec.progress_end.tail_fingerprint(),
+        )
+        && !other_topic_incarnation(&row.progress_start, &rec.progress_start)
+}
+
+/// Whether two Kafka markers are proven to be of different incarnations of
+/// their topic: both carry a topic id, and the ids differ. A marker without
+/// one (written before the id was recorded) proves nothing.
+fn other_topic_incarnation(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+    match (a, b) {
+        (
+            ProgressMarker::Kafka {
+                topic_id: Some(a), ..
+            },
+            ProgressMarker::Kafka {
+                topic_id: Some(b), ..
+            },
+        ) => a != b,
+        _ => false,
+    }
 }
 
 /// One past where a range ends within its unit, in the unit
@@ -8973,6 +9176,12 @@ mod tests {
         /// held at OBJECT_UPLOADED, its object stored and its row naming it.
         manifest_gates: std::sync::Mutex<Vec<(String, Arc<tokio::sync::Semaphore>)>>,
         refused: std::sync::Mutex<Vec<String>>,
+        /// Read-backs to fail, by a piece of the object key: each entry
+        /// fails that many more verifications of a data object whose key
+        /// contains it, the way a faulty gateway's altered body fails the
+        /// checksum the store sent with it (the `verification-failed` DR
+        /// drill, readback leg).
+        bad_reads: std::sync::Mutex<Vec<(String, usize)>>,
     }
 
     impl GatedObjects {
@@ -8982,7 +9191,32 @@ mod tests {
                 gates: std::sync::Mutex::new(Vec::new()),
                 manifest_gates: std::sync::Mutex::new(Vec::new()),
                 refused: std::sync::Mutex::new(Vec::new()),
+                bad_reads: std::sync::Mutex::new(Vec::new()),
             })
+        }
+
+        /// Fail the next `n` verifications of a data object whose key
+        /// contains `part`, whatever the object holds.
+        fn fail_reads(&self, part: &str, n: usize) {
+            self.bad_reads.lock().unwrap().push((part.to_owned(), n));
+        }
+
+        /// Whether this verification of `uri` is one to fail.
+        fn read_fails(&self, uri: &str) -> bool {
+            if uri.ends_with(".manifest.json") || uri.ends_with(".receipt.json") {
+                return false;
+            }
+            let mut bad = self.bad_reads.lock().unwrap();
+            match bad
+                .iter_mut()
+                .find(|(part, left)| *left > 0 && uri.contains(part.as_str()))
+            {
+                Some((_, left)) => {
+                    *left -= 1;
+                    true
+                }
+                None => false,
+            }
         }
 
         /// Hold every manifest put whose key contains `part` until the gate
@@ -9116,6 +9350,12 @@ mod tests {
             size: u64,
             expected: Option<ObjectChecksum<'_>>,
         ) -> Result<vtop_upload::VerificationResult, VtopError> {
+            if self.read_fails(uri) {
+                return Ok(vtop_upload::VerificationResult::failed(
+                    "stored content failed the checksum the store sent with it while it was \
+                     read back: io error: streaming error (test)",
+                ));
+            }
             self.inner.verify_object(uri, size, expected).await
         }
         async fn delete_object(&self, uri: &str) -> Result<(), VtopError> {
@@ -9978,6 +10218,324 @@ mod tests {
                 && new.iter().any(|uri| uri.contains("-b0-14-"))
                 && new.iter().any(|uri| uri.contains("-b28-42-")),
             "only the failed window and the appended lines are new objects: {new:?}"
+        );
+    }
+
+    /// The invariant the `verification-failed` DR drill checks from the
+    /// objects: one range has one committed object. Every SOURCE_COMMITTED row
+    /// over the same range of the same unit names the same object (a held row
+    /// and its rebuild may both commit, naming one object between them), so
+    /// no record of the range is committed twice.
+    async fn assert_one_object_per_range(case: &str, engine: &Engine) {
+        let mut by_range: HashMap<(String, i128, i128), Vec<(String, Option<String>)>> =
+            HashMap::new();
+        for row in engine.store.list_batches().await.unwrap() {
+            if row.state != BatchState::SourceCommitted {
+                continue;
+            }
+            let (start, end) = unit_range(&row);
+            by_range
+                .entry((unit_key(&row.progress_start), start, end))
+                .or_default()
+                .push((row.batch_id.clone(), row.object_uri.clone()));
+        }
+        for ((unit, start, end), rows) in &by_range {
+            let objects: std::collections::BTreeSet<_> =
+                rows.iter().map(|(_, object)| object.clone()).collect();
+            assert_eq!(
+                objects.len(),
+                1,
+                "{case}: range [{start}, {end}) of {unit} has {} committed row(s) naming {} \
+                 objects, so each of its records is committed {} times; one object is wanted: \
+                 {rows:?}",
+                rows.len(),
+                objects.len(),
+                objects.len(),
+            );
+        }
+    }
+
+    /// The rows over `[14, 28)` in `state`.
+    async fn rows_over_second_window(engine: &Engine, state: BatchState) -> Vec<BatchRecord> {
+        engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.state == state && unit_range(b) == (14, 28))
+            .collect()
+    }
+
+    /// Arms the store fault the `verification-failed` DR drill met on
+    /// 2026-11-28 and 2026-12-07 (readback leg), for a file of two windows,
+    /// `[0, 14)` and `[14, 28)`. Every read-back of a data object fails, as a
+    /// faulty gateway's altered body fails the checksum the store sent with
+    /// it, until the counts run out:
+    ///
+    /// 1. Both windows are put under their derived keys and fail their
+    ///    verification; both are handed back.
+    /// 2. The re-read rebuilds both. Each finds its derived-key object and
+    ///    reads it back to reuse it; the read-back fails ("exists but its
+    ///    bytes differ"), so each is written under its attempt key, a second
+    ///    object. `[0, 14)` fails again. The fault ends for `[14, 28)` before
+    ///    its own verification, which passes, and its commit is held back
+    ///    above the failed range (`commit_held_back`).
+    /// 3. The next re-read rebuilds both again, finds the derived-key objects
+    ///    good, reuses them and commits.
+    ///
+    /// Then the held row: committing it too left two committed rows over
+    /// `[14, 28)` naming two objects.
+    fn arm_the_drills_read_back_fault(store: &GatedObjects) {
+        // `[0, 14)`: its verification (1), its probe and its fallback's
+        // verification (2).
+        store.fail_reads("b0-14", 3);
+        // `[14, 28)`: its verification (1) and its probe (2).
+        store.fail_reads("b14-28", 2);
+    }
+
+    /// The `verification-failed` DR drill, readback leg: "no record is
+    /// committed twice (got 20, want 0)". A window held VERIFIED above a
+    /// failed range had written its range under its attempt key; the re-read
+    /// committed the same range, with the same bytes, under the derived key;
+    /// and `settle_one` then committed the held row as well. The held row is
+    /// now retired as SUPERSEDED instead: the range is committed once, in one
+    /// object, and nothing is lost.
+    #[tokio::test]
+    async fn a_held_window_whose_range_was_committed_in_another_object_is_retired_not_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, store, input) = pipelined_file_engine(dir.path(), 4).await;
+        engine.set_seal_clock(|| in_hour(5));
+        arm_the_drills_read_back_fault(&store);
+        for _ in 0..40 {
+            let _ = engine.run_source(SourceType::File, true).await;
+            if engine.unsettled.is_empty()
+                && engine.inflight.values().all(VecDeque::is_empty)
+                && !rows_over_second_window(&engine, BatchState::SourceCommitted)
+                    .await
+                    .is_empty()
+            {
+                break;
+            }
+        }
+
+        assert_one_object_per_range("held row above a failed range", &engine).await;
+        let len = std::fs::metadata(&input).unwrap().len() as i128;
+        assert_committed_without_a_gap("held row above a failed range", &engine, len).await;
+        // The drill's sequence was reached: the held row named its attempt
+        // key, the rebuild the derived key, with the same bytes.
+        let committed = rows_over_second_window(&engine, BatchState::SourceCommitted).await;
+        let retired = rows_over_second_window(&engine, BatchState::Superseded).await;
+        assert!(
+            committed.len() == 1 && retired.len() == 1,
+            "the rebuild committed and the held row was retired: committed {committed:?}, \
+             retired {retired:?}"
+        );
+        assert_ne!(
+            committed[0].object_uri, retired[0].object_uri,
+            "the held row wrote its own object"
+        );
+        assert_eq!(
+            committed[0].object_sha256, retired[0].object_sha256,
+            "with the same bytes as the rebuild's"
+        );
+        assert!(
+            retired[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains(&committed[0].batch_id)),
+            "the retired row names the row that committed its range: {:?}",
+            retired[0].error_message
+        );
+        assert!(
+            engine.unsettled.is_empty(),
+            "no VERIFIED row is left uncommitted"
+        );
+    }
+
+    /// The same sequence, with a crash between the rebuild's commit and the
+    /// held row's settling: the held row is still VERIFIED at the restart,
+    /// and its rebuild is committed in another object. Recovery retries a
+    /// VERIFIED row's commit; it now finds the committed copy first and
+    /// retires the row instead.
+    #[tokio::test]
+    async fn a_verified_row_whose_range_was_committed_in_another_object_is_retired_by_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.log");
+        std::fs::write(&input, "").unwrap();
+        append_lines(&input, 1..=4);
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            &format!("sqlite://{}", dir.path().join("state.db").display()),
+            vec![input.to_string_lossy().into_owned()],
+            "mock",
+        );
+        cfg.batching.max_records = 2;
+        cfg.batching.max_batch_age_seconds = 3_600;
+        cfg.batching.idle_poll_interval_ms = 20;
+        let store = GatedObjects::new();
+        arm_the_drills_read_back_fault(&store);
+
+        let held = {
+            let mut first = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            first.backend = store.clone();
+            first.set_seal_clock(|| in_hour(5));
+            // Until the window above the failed range is held: the failure
+            // below it, and its FAILED write, are behind us then.
+            for _ in 0..200 {
+                if first.unsettled.iter().any(|row| row.held_back) {
+                    break;
+                }
+                let _ = first.run_source(SourceType::File, false).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let held = rows_over_second_window(&first, BatchState::Verified).await;
+            assert_eq!(
+                (held.len(), first.unsettled.len()),
+                (1, 1),
+                "the window above the failed range is held: {held:?}"
+            );
+            // The process dies before the held row's fate is recorded: the
+            // next FAILED write fails, and the retirement is the only one
+            // left to make. (Before this fix nothing was written FAILED:
+            // the held row committed here, beside its rebuild.)
+            FaultyLedger::install(&mut first, &[LedgerWrite::To(BatchState::Failed)]).await;
+            pass_until(&mut first, 14, BatchState::SourceCommitted).await;
+            held.into_iter().next().unwrap()
+        };
+
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = store.clone();
+        engine.set_seal_clock(|| in_hour(5));
+        let summary = engine.recover().await.unwrap();
+        for _ in 0..6 {
+            let _ = engine.run_source(SourceType::File, true).await;
+        }
+
+        assert_one_object_per_range("after a restart", &engine).await;
+        let len = std::fs::metadata(&input).unwrap().len() as i128;
+        assert_committed_without_a_gap("after a restart", &engine, len).await;
+        assert_eq!(
+            engine
+                .store
+                .get_batch(&held.batch_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            BatchState::Superseded,
+            "the held row is retired, not committed: {summary:?}"
+        );
+        assert_eq!(
+            summary.committed, 0,
+            "recovery committed nothing a second time: {summary:?}"
+        );
+        assert!(
+            engine.unsettled.is_empty(),
+            "no VERIFIED row is left uncommitted"
+        );
+    }
+
+    /// What counts as a committed copy of a VERIFIED row's range: the same
+    /// unit and exact range, the same digest, another object; anything else
+    /// is not, and the row commits as before (a duplicate at worst, never a
+    /// loss).
+    #[test]
+    fn a_committed_copy_is_the_same_range_with_the_same_bytes_in_another_object() {
+        let marker = |inode: u64, at: u64| ProgressMarker::File {
+            path: "/in.log".into(),
+            inode: Some(inode),
+            start_byte: at,
+            end_byte: at,
+            file_size: 28,
+            mtime: String::new(),
+            content_fingerprint: None,
+            tail_fingerprint: None,
+            ctime: None,
+        };
+        let row = |id: &str, state: BatchState, object: &str, digest: &str| {
+            let mut r = vtop_state::test_battery::sample_record(id);
+            r.source_type = SourceType::File;
+            r.source_name = "/in.log".into();
+            r.state = state;
+            r.progress_start = marker(9, 14);
+            r.progress_end = marker(9, 28);
+            r.object_uri = Some(object.into());
+            r.object_sha256 = Some(digest.into());
+            r
+        };
+        let held = row("held", BatchState::Verified, "s3://b/attempt", "d1");
+        let copy = row(
+            "rebuild",
+            BatchState::SourceCommitted,
+            "s3://b/derived",
+            "d1",
+        );
+        assert!(is_committed_copy(&held, &copy));
+
+        let differs = |change: &dyn Fn(&mut BatchRecord), why: &str| {
+            let mut other = copy.clone();
+            change(&mut other);
+            assert!(!is_committed_copy(&held, &other), "{why}");
+        };
+        differs(
+            &|r: &mut BatchRecord| r.object_uri = held.object_uri.clone(),
+            "the same object: committing the row names no second object",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.object_sha256 = Some("d2".into()),
+            "other bytes: the copy may not hold the row's records",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.object_sha256 = None,
+            "no digest proves nothing",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.object_uri = None,
+            "no object to compare",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.state = BatchState::Verified,
+            "a row that has not committed",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.batch_id = "held".into(),
+            "the row itself",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.tenant = "other".into(),
+            "another tenant",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.progress_start = marker(9, 0),
+            "a wider range: not the same range",
+        );
+        differs(
+            &|r: &mut BatchRecord| r.progress_end = marker(9, 21),
+            "a shorter range: not the same range",
+        );
+        differs(
+            &|r: &mut BatchRecord| {
+                r.progress_start = marker(10, 14);
+                r.progress_end = marker(10, 28);
+            },
+            "another file at the path",
+        );
+        let mut unrecorded = held.clone();
+        unrecorded.object_sha256 = None;
+        assert!(
+            !is_committed_copy(&unrecorded, &copy),
+            "a row with no digest of its own cannot be proven the same"
+        );
+        let mut no_object = held.clone();
+        no_object.object_uri = Some(String::new());
+        assert!(
+            !is_committed_copy(&no_object, &copy),
+            "a row with no object of its own"
         );
     }
 

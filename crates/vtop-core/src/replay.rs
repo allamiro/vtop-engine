@@ -32,7 +32,10 @@ pub enum RecoveryAction {
     /// Re-run verification; on failure the batch becomes REPLAY_REQUIRED.
     RetryVerification,
     /// Object & manifest are verified but progress was never committed —
-    /// safe to retry the source commit.
+    /// safe to retry the source commit. The engine first asks whether another
+    /// row has already committed the same range with the same bytes in
+    /// another object; then the row is retired as SUPERSEDED instead, so one
+    /// range never names two committed objects.
     RetrySourceCommit,
     /// The batch failed and must be replayed from its source marker.
     ReplayFromSource,
