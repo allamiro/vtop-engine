@@ -61,7 +61,13 @@ def fields(env: dict[str, Any]) -> list[list[tuple[str, str]]]:
                    f"volumes {c['volume_filesystem']}"),
         ("per node", f"{limits['cpus']} CPUs, {limits['mem_limit']} RAM"),
     ]
-    second = [("Kafka", kafka), ("VTOP", vtop), ("client", client), ("profile", profile)]
+    second = [("Kafka", kafka), ("VTOP", vtop)]
+    # An overlay run (#596): the harness checkout is not the engine's commit. Only the top-level key is read; the
+    # failover and crash kinds keep theirs in `comparable`, and their committed pages do not show it.
+    harness = str(env.get("harness_commit") or "")
+    if harness and harness != c["vtop_commit"]:
+        second.append(("harness", harness[:12]))
+    second += [("client", client), ("profile", profile)]
     # A run that varied VTOP's group commit (#752) says so; Kafka has no such setting.
     settings = list((c.get("vtop_group_commit") or {}).get("settings") or {})
     if settings:

@@ -53,6 +53,7 @@ from typing import Any, NamedTuple
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
+from compare_common import environment as cenv  # noqa: E402
 from compare_common import hostmeta  # noqa: E402
 from kafka_compare import e2e, perftool, plan, resources, schema, stats  # noqa: E402
 
@@ -577,7 +578,8 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
         "client_limits": {"cpus": CLIENT_CPUS, "memory": CLIENT_MEMORY, "heap": CLIENT_HEAP},
         "kafka_image": KAFKA_IMAGE,
         "kafka_image_id": kafka_inspect["Id"],
-        "vtop_commit": git("rev-parse", "HEAD"),
+        # The engine, not the checkout: an overlay's HEAD is the harness (top-level `harness_commit`).
+        "vtop_commit": cenv.engine_commit(),
         "vtop_engine_tree": git("rev-parse", "HEAD:crates"),
         "vtop_image": vtop_image,
         "vtop_image_id": vtop_inspect["Id"],
@@ -610,13 +612,16 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
         "run_id": run_id,
         "run_state": "running",
         "started_at": utc_now(),
-        "label": "single host, Docker Desktop; indicative, not a production benchmark",
+        "label": cenv.host_label(comparable.get("docker_platform", "")),
         "comparable": comparable,
         # Which machine this was (#737): the instance type, the CPU model, the kernel. Beside `comparable`, not in
         # it, so it is not part of the fingerprint and a run recorded without it loads as before.
         "host_metadata": hostmeta.collect(),
+        # The checkout that ran (#596); beside `comparable`, so not fingerprinted and not a resume key.
+        "harness_commit": cenv.harness_commit(),
         "matrix": matrix,
-        "worktree_dirty": bool(git("status", "--porcelain")),
+        # Another run's untracked results directory does not count (#599).
+        "worktree_dirty": cenv.worktree_dirty(),
         # A count, not names: the names are other people's projects and do not
         # belong in a committed result; the count says the VM was not idle.
         "other_containers_at_start_count": len(others),

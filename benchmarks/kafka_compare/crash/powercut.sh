@@ -25,6 +25,9 @@
 # Usage: powercut.sh <command> <root> [args]     (root is the data root every node's directory is under)
 #   setup <root> <size-mib>    create the image, the flakey device, an ext4 filesystem, mount it at <root>
 #   teardown <root>            unmount and remove all of it
+#   leftovers <root>           print what `setup` made for <root> that still exists, one line each, and exit 1
+#                              if anything does (the teardown check: a grep for "kc599" also matches
+#                              anything else under a /var/lib/kc599 the operator made, such as a data volume)
 #   status <root>              print "flakey" if <root> is the mounted flakey device, "plain" otherwise
 #   describe <root>            key=value lines for environment.json
 #   sync <root>                flush that filesystem (before a crash, so only the load's data is at risk)
@@ -91,6 +94,31 @@ teardown)
     dmsetup remove "$name" 2>/dev/null || true
     losetup -d "$loopdev" 2>/dev/null || true
     rm -f "$image" "$state"
+    ;;
+leftovers)
+    # Only this script's own names for <root>: the device-mapper device, a loop device backed by the image,
+    # a mount of the device, the image and the state file. Run as root (dmsetup needs it); a tool that is
+    # not installed has nothing of ours to show.
+    left=()
+    if command -v dmsetup >/dev/null 2>&1 && dmsetup info "$name" >/dev/null 2>&1; then
+        left+=("device-mapper device /dev/mapper/${name}")
+    fi
+    if command -v findmnt >/dev/null 2>&1; then
+        while IFS= read -r target; do
+            if [[ -n "$target" ]]; then left+=("mount of /dev/mapper/${name} at ${target}"); fi
+        done < <(findmnt -n -o TARGET --source "/dev/mapper/${name}" 2>/dev/null || true)
+    fi
+    if command -v losetup >/dev/null 2>&1 && [[ -e "$image" ]]; then
+        while IFS= read -r line; do
+            if [[ -n "$line" ]]; then left+=("loop device ${line%%:*} backed by ${image}"); fi
+        done < <(losetup -j "$image" 2>/dev/null || true)
+    fi
+    if [[ -e "$image" ]]; then left+=("image file ${image}"); fi
+    if [[ -e "$state" ]]; then left+=("state file ${state}"); fi
+    if ((${#left[@]} > 0)); then
+        printf '%s\n' "${left[@]}"
+        exit 1
+    fi
     ;;
 status)
     if [[ -f "$state" ]] && findmnt -n -o SOURCE "$root" 2>/dev/null | grep -q "/dev/mapper/${name}"; then
