@@ -128,11 +128,13 @@ applies, the engine's startup line about it is a warning naming
 `write_version: "0.3"`, the setting that keeps the old writer; setting the
 key either way is the acknowledgement. `write_version: "0.3"` stays accepted
 through 1.x with a deprecation warning (below). Every release from v0.8.0
-reads `0.4`, so every release a supported upgrade or downgrade reaches
-(N-1 and N-2 of v0.12.0 are v0.11.x and v0.10.x) reads what v0.12.0 writes;
-only a reader on v0.7.0 or earlier does not, and an operator who still has
-one sets `"0.3"` before upgrading the engine. Verification receipts stay
-opt-in for 1.0.
+reads `0.4`, v0.10.x and v0.11.x included (this says what they read, not
+that a downgrade to them is supported; see [downgrade](#downgrade)); only a
+reader on v0.7.0 or earlier does not, and an operator who still has one sets
+`"0.3"` before upgrading the engine. `"0.3"` cannot be combined with a
+`manifest.mac` keyring, which config load refuses: such an operator keeps
+the single `manifest_mac_key_env` key (or no MAC) until that reader is gone.
+Verification receipts stay opt-in for 1.0.
 
 ## Upgrade
 

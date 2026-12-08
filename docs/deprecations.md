@@ -73,4 +73,6 @@ Today that is one value:
   Replacement: remove the key, or set `"0.4"`, once every engine,
   `vtopctl scrub` and auditor that reads the archive runs v0.8.0 or later.
   Keep `"0.3"` only while a reader on v0.7.0 or earlier remains, since those
-  report a `0.4` manifest as tampered.
+  report a `0.4` manifest as tampered. `"0.3"` cannot be combined with a
+  `manifest.mac` keyring: config load refuses it, so keep the single
+  `manifest_mac_key_env` key (or no MAC) while you need `"0.3"`.
