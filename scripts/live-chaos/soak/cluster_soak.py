@@ -56,11 +56,16 @@ FAULT_KINDS = (
 )
 
 # Per-node series the evaluator holds to a trend limit (and, for the data
-# directory, to an absolute ceiling).
+# directory, to an absolute ceiling). `scope` has the engine soak's meaning
+# (benchmarks/soak/soak_profile.TREND_SERIES): `lifetime` for what belongs to
+# one process and starts again with the next (memory, open files), judged by
+# comparing each process's peak across the window; `run` for what outlives a
+# process (the data directory, on the node's own tmpfs), fitted across the
+# whole window, restarts included.
 TREND_SERIES = {
-    "rss_bytes": {"label": "resident memory", "unit": "bytes", "nodes": ("meta", "data")},
-    "open_fds": {"label": "open files", "unit": "files", "nodes": ("meta", "data")},
-    "data_dir_bytes": {"label": "data directory", "unit": "bytes", "nodes": ("data",)},
+    "rss_bytes": {"label": "resident memory", "unit": "bytes", "nodes": ("meta", "data"), "scope": "lifetime"},
+    "open_fds": {"label": "open files", "unit": "files", "nodes": ("meta", "data"), "scope": "lifetime"},
+    "data_dir_bytes": {"label": "data directory", "unit": "bytes", "nodes": ("data",), "scope": "run"},
 }
 
 REQUIRED_KEYS = (
@@ -184,6 +189,10 @@ def validate(profile: dict) -> dict:
             value = entry.get(key)
             if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
                 raise ProfileError(f"criteria.trend.{series}.{key} must be a non-negative number")
+    # Optional, as in the engine soak's profile (default 8): the fewest
+    # comparable processes memory and open files are compared across.
+    if "trend_min_lifetimes" in criteria:
+        soak_profile._positive_int(criteria, "trend_min_lifetimes", minimum=2)
     if criteria["max_data_dir_bytes"] < profile["retention_bytes"]:
         raise ProfileError("criteria.max_data_dir_bytes must be at least retention_bytes")
     plan = build_plan(profile)

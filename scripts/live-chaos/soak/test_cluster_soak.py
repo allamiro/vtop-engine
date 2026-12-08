@@ -287,6 +287,119 @@ class Evaluator(unittest.TestCase):
                 self.assertEqual(ce.main(["--profile", "smoke", "--run-dir", str(run_dir)]), 2)
 
 
+MiB = 2**20
+
+
+def one_node_samples(profile, node):
+    """Samples of one data node, every `sample_interval_s` over the run, where
+    `node(t)` gives (lifetime, rss_bytes, open_fds, data_dir_bytes)."""
+    samples = []
+    t = 0.0
+    while t <= profile["duration_s"]:
+        life, rss, fds, data_dir = node(t)
+        entry = {
+            "kind": "data",
+            "lifetime": life,
+            "up": True,
+            "rss_bytes": rss,
+            "open_fds": fds,
+            "data_dir_bytes": data_dir,
+            "metrics": {},
+        }
+        samples.append({"elapsed_s": t, "nodes": {"data-2": entry}})
+        t += profile["sample_interval_s"]
+    return samples
+
+
+def trends(profile, samples):
+    return {c.id: c for c in ce.check_trends(profile, samples)}
+
+
+class TrendsAcrossProcesses(unittest.TestCase):
+    """Memory and open files are judged per process, the data directory across
+    the run (the engine soak's fit, #973). The old fit took the slope inside
+    one process and multiplied it by the whole window, so a warm-up repeated
+    after every restart read as growth, and growth that only showed from one
+    process to the next read as none."""
+
+    LIFETIME_S = 6 * 3600  # a restart every six hours: 22 processes in the 7d window
+
+    def setUp(self):
+        self.profile = cs.load("7d")
+
+    def wobble(self, t):
+        return (int(t) * 7919 % 13) * 4096
+
+    def test_a_warm_up_repeated_after_every_restart_is_not_a_trend(self):
+        # Every process climbs from 75 MiB to the same 230 MiB peak over its
+        # first three hours, and its open files from 40 to 70 over five.
+        def node(t):
+            age = t % self.LIFETIME_S
+            rss = 75 * MiB + int(155 * MiB * min(age / 10800, 1.0)) + self.wobble(t)
+            return 1 + int(t // self.LIFETIME_S), rss, 40 + min(int(age // 600), 30), 2_000_000 + self.wobble(t)
+
+        result = trends(self.profile, one_node_samples(self.profile, node))
+        for series in ("trend_rss_bytes", "trend_open_fds", "trend_data_dir_bytes"):
+            self.assertTrue(result[series].passed, result[series].observed)
+        self.assertIn("processes compared", result["trend_rss_bytes"].observed)
+
+    def test_growth_from_one_process_to_the_next_fails(self):
+        # Flat inside every process, 8 MiB and 2 files more in each new one.
+        def node(t):
+            life = 1 + int(t // self.LIFETIME_S)
+            return life, 100 * MiB + 8 * MiB * life + self.wobble(t), 40 + 2 * life + int(t) % 3, 2_000_000
+
+        result = trends(self.profile, one_node_samples(self.profile, node))
+        self.assertFalse(result["trend_rss_bytes"].passed, result["trend_rss_bytes"].observed)
+        self.assertFalse(result["trend_open_fds"].passed, result["trend_open_fds"].observed)
+        self.assertTrue(result["trend_data_dir_bytes"].passed, result["trend_data_dir_bytes"].observed)
+
+    def test_a_data_directory_that_steps_up_at_each_restart_fails(self):
+        # The directory outlives the process: flat inside each one and 2 MiB
+        # larger after every restart is growth, which a fit inside one process
+        # scores as zero.
+        def node(t):
+            life = 1 + int(t // self.LIFETIME_S)
+            return life, 100 * MiB + self.wobble(t), 40 + int(t) % 3, 2_000_000 + 2 * MiB * life
+
+        result = trends(self.profile, one_node_samples(self.profile, node))
+        self.assertFalse(result["trend_data_dir_bytes"].passed, result["trend_data_dir_bytes"].observed)
+        self.assertTrue(result["trend_rss_bytes"].passed, result["trend_rss_bytes"].observed)
+
+    def test_a_short_run_projects_a_ramp_over_the_longest_process_not_the_window(self):
+        # The smoke run's processes are too short to compare (none lives ten
+        # minutes), so memory is fitted inside each, a 200 MiB warm-up over a
+        # three minute process. Projected over the 576 s window it read as
+        # 640 MiB, over the 256 MiB limit; no process grew for longer than it
+        # lived.
+        profile = cs.load("smoke")
+
+        def node(t):
+            age = t % 180
+            return 1 + int(t // 180), 50 * MiB + int(200 * MiB * age / 180), 40, 2_000_000
+
+        result = trends(profile, one_node_samples(profile, node))
+        self.assertTrue(result["trend_rss_bytes"].passed, result["trend_rss_bytes"].observed)
+        self.assertIn("within each process", result["trend_rss_bytes"].observed)
+
+    def test_a_leak_inside_one_long_process_still_fails_in_a_short_run(self):
+        profile = cs.load("smoke")
+
+        def node(t):
+            return 1, 50 * MiB + int(t * MiB), 40, 2_000_000
+
+        result = trends(profile, one_node_samples(profile, node))
+        self.assertFalse(result["trend_rss_bytes"].passed, result["trend_rss_bytes"].observed)
+
+    def test_trend_min_lifetimes_is_optional_and_checked(self):
+        profile = copy.deepcopy(cs.load("smoke"))
+        profile["criteria"]["trend_min_lifetimes"] = 1
+        with self.assertRaisesRegex(cs.ProfileError, "trend_min_lifetimes"):
+            cs.validate(profile)
+        profile["criteria"]["trend_min_lifetimes"] = 3
+        cs.validate(profile)
+
+
 def shell_function(script, name):
     """The text of `name() { ... }` in the shell script (it ends at a line that is just `}`)."""
     found = re.search(r"^%s\(\) \{\n.*?^\}\n" % re.escape(name), script, re.S | re.M)
