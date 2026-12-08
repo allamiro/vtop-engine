@@ -756,7 +756,9 @@ Limits, stated plainly:
     position, which is the page ending at the cursor's read position (at or
     above the committed point) or, failing that, the one ending at the
     committed point; and the file at least as long as it was last seen. It
-    is made through the descriptor the read kept on the file it found. The
+    is made through the descriptor the read kept on the file it found,
+    where the read kept one; otherwise (a failed read, for one) the path is
+    opened again and the inode checked before the proof. The
     old path must no longer name the file and must be on its filesystem, so
     a hard link or symlink beside it stays a source of its own (#378). The
     smallest committed point wins. The read that found the file, from byte
