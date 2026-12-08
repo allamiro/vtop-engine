@@ -33,6 +33,7 @@ fn marker() -> ProgressMarker {
         content_fingerprint: None,
         tail_fingerprint: None,
         ctime: None,
+        prefix_digest: None,
     }
 }
 

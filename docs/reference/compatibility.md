@@ -356,6 +356,15 @@ the two kinds are never ranked against each other. An older release ignores the
 key, resumes by the older rule and prunes by it; going back to it restores
 that rule and the duplicate it allows after a failed source commit.
 
+The file marker's `prefix_digest` (`block`, `chain`, `sha256`: the digest of
+every byte below `end_byte`, chained over 64 KiB blocks) is optional and
+**ledger only** in the same way: `for_manifest` clears it, and it is omitted
+when absent. It proves that a `copytruncate` copy made while the engine was
+stopped holds exactly the archived bytes (#748). A row written before the
+field has none, and neither does a stored value with another block size or a
+malformed digest; such a copy is read from byte 0, as before. An older release
+ignores the key and reads every such copy from byte 0.
+
 The table is generated from the format registry,
 [`scripts/compat/formats.yaml`](../../scripts/compat/formats.yaml), which also
 names the source constants behind each format.
