@@ -207,6 +207,8 @@ nav:
       - Backup and recovery: operate/backup-and-recovery.md
       - Disaster recovery: operate/disaster-recovery.md
       - S3 compatibility matrix: operate/s3-compatibility-matrix.md
+      - Pilot readiness checklist: operate/pilot-readiness.md
+      - Pilot report template: operate/pilot-report-template.md
       - Troubleshooting: operate/troubleshooting.md
   - Reference:
       - reference/index.md
@@ -219,6 +221,7 @@ nav:
       - Data-safety register: reference/data-safety-register.md
       - Component status: reference/component-status.md
       - 1.0 release gate: reference/release-gate.md
+      - Security review scope and brief: reference/security-review-brief.md
       - Tamper evidence: reference/tamper-evidence.md
       - Protocol (normative draft): VTOP_PROTOCOL_DRAFT.md
       - Design documents:
