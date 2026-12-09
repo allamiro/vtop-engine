@@ -403,7 +403,7 @@ If you use VTOP Engine in research, please cite it. GitHub's **Cite this reposit
   author  = {Suliman, Tamir},
   title   = {{VTOP Engine: Verified Telemetry Object Protocol Engine}},
   year    = {2026},
-  version = {0.12.0-rc.1},
+  version = {0.12.0-rc.2},
   url     = {https://github.com/allamiro/vtop-engine},
   license = {AGPL-3.0-only}
 }

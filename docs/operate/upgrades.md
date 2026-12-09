@@ -20,6 +20,31 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.0-rc.1 to v0.12.0-rc.2
+
+A release candidate, published as a pre-release: the image's `latest` tag
+stays on v0.11.2, so pull `0.12.0-rc.2` by name. Coming from v0.11.2, follow
+the v0.12.0-rc.1 steps below first. Replace the binaries or the image of every
+engine, metadata voter and data node, in any order. No config key, feature
+level, schema marker or default changes, nothing is one-way, and the Helm
+chart (0.7.4) changes only its `appVersion`.
+
+- **The licence changes.** This release is AGPL-3.0-only; v0.12.0-rc.1 and
+  earlier stay MIT. Running it needs nothing. Distributing it, or offering a
+  modified version to users over a network, means offering the corresponding
+  source under the AGPL, or a commercial license instead.
+- **`vtopctl meta audit-tail` and request ids on membership commands need
+  upgraded metadata voters.** Against a voter on v0.12.0-rc.1 or earlier,
+  `meta audit-tail` reads nothing and says the tier predates it, and `meta
+  init`, `add-learner` and `change-membership` fall back to the older request
+  and say the client's and the endpoint's audit records cannot be joined by
+  request id. The change itself is made either way.
+- **`vtopctl audit list --actor`** also matches applied records whose
+  `requested_by` names that actor, so it can return more records.
+
+The notes are in
+[v0.12.0-rc.2](../ROADMAP.md#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back).
+
 ## Upgrading from v0.11.2 to v0.12.0-rc.1
 
 A release candidate, published as a pre-release: the image's `latest` tag
