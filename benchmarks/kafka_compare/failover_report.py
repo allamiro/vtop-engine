@@ -18,7 +18,7 @@ import os
 from typing import Any
 
 from kafka_compare import failover_schema as fschema
-from kafka_compare import footer, profiles, stats
+from kafka_compare import footer, profiles, reply_note, stats
 from kafka_compare import report as base
 from kafka_compare.failover_stats import FAULT_LABELS, SCENARIO_IDS, classify_vtop_reason
 
@@ -402,6 +402,8 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         f"production benchmark.** Both clusters ran as Linux containers {where}, one at a "
         "time, with identical per-node limits.")
     add("")
+    lines.extend(reply_note.lines(reply_note.KAFKA_TOOLS["failover"], reply_note.prefix_for(doc_path),
+                                  reply_note.rules_href(doc_path)))
     add("[#597](https://github.com/allamiro/vtop-engine/issues/597), part of "
         "[#595](https://github.com/allamiro/vtop-engine/issues/595); charts per "
         "[#600](https://github.com/allamiro/vtop-engine/issues/600). Raw data: "

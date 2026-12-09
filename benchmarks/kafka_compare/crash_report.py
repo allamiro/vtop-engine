@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 from typing import Any, NamedTuple
 
-from kafka_compare import colours, footer, schema, stats
+from kafka_compare import colours, footer, reply_note, schema, stats
 from kafka_compare import crash_analysis as ca
 from kafka_compare import crash_schema as cs
 from kafka_compare import extra_charts as ec
@@ -539,6 +539,8 @@ def write_markdown(run: cs.CrashRun, images: dict[str, str], csv_rel: dict[str, 
         "Each crash brings up a fresh three-node cluster, kills all three nodes at once and reads back what the "
         "producer had been told was safe.")
     add("")
+    lines.extend(reply_note.lines(reply_note.KAFKA_TOOLS["crash"], reply_note.prefix_for(doc_path),
+                                  reply_note.rules_href(doc_path)))
     add("[#599](https://github.com/allamiro/vtop-engine/issues/599), part of "
         "[#595](https://github.com/allamiro/vtop-engine/issues/595); charts per "
         "[#600](https://github.com/allamiro/vtop-engine/issues/600). Raw data: "

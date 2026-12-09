@@ -31,7 +31,7 @@ from typing import Any, NamedTuple
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from kafka_compare import colours, footer, run_outputs, schema, stats  # noqa: E402
+from kafka_compare import colours, footer, reply_note, run_outputs, schema, stats  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_IMG_DIR = os.path.join(REPO, "docs", "benchmarks", "img")
@@ -503,6 +503,8 @@ def write_markdown(rows, env, run_id, csv_rel: str, env_rel: str, images: dict[s
         "containers in the same Docker Desktop VM, one at a time, with identical per-node limits. Treat the "
         "numbers as a relative reading on a laptop, not as capacity figures for either system.")
     add("")
+    lines.extend(reply_note.lines(reply_note.KAFKA_TOOLS["throughput"], reply_note.prefix_for(doc_path),
+                                  reply_note.rules_href(doc_path)))
     add(f"Phase 1 of [#595](https://github.com/allamiro/vtop-engine/issues/595) "
         f"([#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency, "
         f"[#600](https://github.com/allamiro/vtop-engine/issues/600) charts). Raw data: [`{os.path.basename(csv_rel)}`]"

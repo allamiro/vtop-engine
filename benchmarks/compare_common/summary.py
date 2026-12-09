@@ -45,6 +45,7 @@ if BENCH not in sys.path:
 
 from compare_common import registry, schema  # noqa: E402
 from compare_common import report as creport  # noqa: E402
+from kafka_compare import reply_note  # noqa: E402
 
 DOC_NAME = "comparison-summary"
 IMG_DIR = "summary/img"
@@ -166,7 +167,7 @@ RULES: tuple[tuple[int, str], ...] = (
     (19, "Telemetry off, recorded: each tool's usage reporting is disabled and the setting is written to the "
          "environment block."),
     (20, "Right of reply: the configuration files and the method are posted for the maintainers of each "
-         "open-source tool to review before a report is published."),
+         "open-source tool to review, and each page says at the top whether that review has happened."),
     (21, "Host class on every row: `laptop`, `hosted` or `dedicated`; a run mixing host classes is refused, and "
          "a performance row from a hosted host is refused."),
 )
@@ -400,6 +401,11 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
         "Do not edit; regenerate. -->",
         "# VTOP against other telemetry and archive products",
         "",
+        *reply_note.lines(
+            reply_note.merge([tool for m in measured.values()
+                              for tool in reply_note.tools_from_configs(m.names, m.env.get("configs") or {},
+                                                                        m.systems)]),
+            reply_note.prefix_for(doc_path, repo), reply_note.rules_href(doc_path, repo)),
         "How does VTOP's actual job, archiving telemetry to object storage under the commit rule (a source's "
         "progress moves only after the object is stored and verified), compare with the other products people "
         "use for it, per use case? Every figure on this page is generated from a committed run's CSV, and "

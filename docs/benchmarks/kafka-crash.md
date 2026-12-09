@@ -4,6 +4,13 @@
 
 > **Single host, Amazon EC2 c6i.4xlarge, Docker Engine - Community; indicative, not a production benchmark.** Each crash brings up a fresh three-node cluster, kills all three nodes at once and reads back what the producer had been told was safe.
 
+> **Not yet reviewed by the other tools' maintainers.** The configurations and results on this page have not been reviewed by the maintainers of the other tools named here. The VTOP project chose each configuration and ran each tool; a setting may be wrong for a tool, or a better one missed. Corrections are welcome: open an issue or a pull request on [the VTOP repository](https://github.com/allamiro/vtop-engine). This is the right of reply in [fairness rule 20](comparison-summary.md#fairness-rules).
+>
+> Where each tool's exact configuration, as run, is committed (each run's `environment.json` also records it verbatim):
+>
+> - Apache Kafka: [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml), [`benchmarks/kafka_compare/crash/compose.kafka.crash.yml`](../../benchmarks/kafka_compare/crash/compose.kafka.crash.yml), [`benchmarks/kafka_compare/crash/compose.kafka.fsync-parity.yml`](../../benchmarks/kafka_compare/crash/compose.kafka.fsync-parity.yml)
+> - VTOP: [`benchmarks/kafka_compare/compose.vtop.yml`](../../benchmarks/kafka_compare/compose.vtop.yml), [`benchmarks/kafka_compare/crash/compose.vtop.crash.yml`](../../benchmarks/kafka_compare/crash/compose.vtop.crash.yml), [`benchmarks/kafka_compare/crash/leader-group-commit-off.yaml`](../../benchmarks/kafka_compare/crash/leader-group-commit-off.yaml), [`benchmarks/kafka_compare/crash/leader-group-commit-on.yaml`](../../benchmarks/kafka_compare/crash/leader-group-commit-on.yaml)
+
 [#599](https://github.com/allamiro/vtop-engine/issues/599), part of [#595](https://github.com/allamiro/vtop-engine/issues/595); charts per [#600](https://github.com/allamiro/vtop-engine/issues/600). Raw data: [`crash.csv`](../../benchmarks/kafka_compare/results/crash-v0111-c6i4x-30-r200/crash.csv) and [`environment.json`](../../benchmarks/kafka_compare/results/crash-v0111-c6i4x-30-r200/environment.json), run `crash-v0111-c6i4x-30-r200`. Every number below is generated from those files by `benchmarks/kafka_compare/crash_report.py`.
 
 ## What was measured
