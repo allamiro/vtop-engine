@@ -281,18 +281,17 @@ pub fn client_record(command: &vtop_meta::MetadataCommand, outcome: Outcome) -> 
 /// `log_index` carry the rest. The time is the entry's own `issued_at_ms`
 /// when the proposer stamped one, else the leader's clock when it wrapped
 /// the command; never the time of the export.
+///
+/// `None` for a command kind this build does not know: a newer release's,
+/// whose action it cannot name, so it is left out rather than guessed at
+/// (review of #996).
 pub fn tail_event(
     apply_index: u64,
     entry: &vtop_meta::AuditEntryRecord,
     served_by: u64,
-) -> AuditEvent {
-    let (action, command) = match vtop_meta::audit::tail_subject(entry.subject_kind) {
-        Some((action, name)) => (action_of(action), name.to_owned()),
-        None => (
-            Action::ClusterPropose,
-            format!("kind {}", entry.subject_kind),
-        ),
-    };
+) -> Option<AuditEvent> {
+    let (action, command) = vtop_meta::audit::tail_subject(entry.subject_kind)?;
+    let action = action_of(action);
     let outcome = match entry.outcome {
         vtop_meta::AttributedOutcome::Applied => Outcome::Success,
         vtop_meta::AttributedOutcome::Rejected { .. } => Outcome::Failure,
@@ -328,7 +327,7 @@ pub fn tail_event(
     if at > 0 {
         event = event.time_ms(at);
     }
-    event
+    Some(event)
 }
 
 /// The client's record of a bootstrap or membership request.
@@ -900,7 +899,7 @@ mod tests {
         );
         for (entry, apply_index, line) in [(&applied, 812, &lines[2]), (&rejected, 815, &lines[3])]
         {
-            let mut event = tail_event(apply_index, entry, 1);
+            let mut event = tail_event(apply_index, entry, 1).unwrap();
             let committed: serde_json::Value = serde_json::from_str(line).unwrap();
             event.audit_id = committed["audit_id"].as_str().unwrap().to_owned();
             let exported: serde_json::Value = serde_json::from_str(&event.to_json()).unwrap();
@@ -910,6 +909,23 @@ mod tests {
                 ReadRecord::V1(_)
             ));
         }
+    }
+
+    /// Review of #996: an entry whose command kind this build does not know
+    /// is a newer release's; its action cannot be named, so it is not
+    /// exported under a guessed one.
+    #[test]
+    fn a_tail_entry_of_an_unknown_command_kind_is_not_exported() {
+        let entry = tail_entry(
+            "9a1f3c11-7e0b-4a51-b8ad-2b1f6c3d4e53",
+            "ops-alice",
+            None,
+            0,
+            1_794_657_600_250,
+            u16::MAX,
+            vtop_meta::AttributedOutcome::Applied,
+        );
+        assert!(tail_event(816, &entry, 1).is_none());
     }
 
     #[test]

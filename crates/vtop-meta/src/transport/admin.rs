@@ -1461,8 +1461,11 @@ impl AdminClient {
     /// A node that predates a read refuses it with a plain error, not a
     /// redirect, so the walk in `round_trip` stops at it: an older learner
     /// or a stale endpoint listed first would fail a read the leader can
-    /// serve (review of #634). Every member that answered predating it is
-    /// the only case that returns the refusal.
+    /// serve (review of #634). The refusal is returned only when every other
+    /// member was asked and predated it too; when one could not be asked
+    /// (unreachable, or mid-election with no leader to name), the tier was
+    /// not fully checked and the error says so instead, so it is never
+    /// taken for "the tier predates the request" (review of #996).
     async fn round_trip_past_older<T>(
         &self,
         request: VtpmFrame,
@@ -1479,10 +1482,11 @@ impl AdminClient {
         let mut asked = vec![false; candidates];
         asked[first] = true;
         let mut next = (0..candidates).find(|index| !asked[*index]);
+        let mut unanswered: Option<TransportError> = None;
         while let Some(index) = next {
             asked[index] = true;
-            if let Ok(frame) = self.attempt(index, &request).await {
-                match redirect_of(&frame) {
+            match self.attempt(index, &request).await {
+                Ok(frame) => match redirect_of(&frame) {
                     Some(hint) => {
                         let named = hint
                             .leader
@@ -1493,6 +1497,7 @@ impl AdminClient {
                             next = named;
                             continue;
                         }
+                        unanswered = decode(frame).err().or(unanswered);
                     }
                     None => {
                         let answer = decode(frame);
@@ -1506,12 +1511,20 @@ impl AdminClient {
                             return answer;
                         }
                     }
-                }
+                },
+                Err(error) => unanswered = Some(error),
             }
             next = (0..candidates).find(|index| !asked[*index]);
         }
-        // Every member that answered predates the request.
-        refusal
+        match (refusal, unanswered) {
+            // A member that could not be asked may not predate it.
+            (Err(refused), Some(error)) => Err(TransportError::Protocol(format!(
+                "{refused}; another metadata member could not be asked ({error}), so whether \
+                 the tier predates this request is not known"
+            ))),
+            // Every member predates the request.
+            (refusal, _) => refusal,
+        }
     }
 
     /// Linearizable read of a range's recorded replica set (#553).
@@ -2808,6 +2821,36 @@ mod tests {
         let only_old = candidates(&[(1, predating)]);
         let error = only_old.read_cluster_versions(false).await.unwrap_err();
         assert!(predates_cluster_versions_read(&error), "{error}");
+    }
+
+    /// Review of #996: a predating answer is taken for the tier's only when
+    /// every other member was asked; one that cannot be reached may serve
+    /// the read, so the error then says the tier was not fully checked.
+    #[tokio::test]
+    async fn a_predating_answer_with_a_member_unreached_is_not_the_tiers() {
+        let predating = answering(VtpmFrame {
+            kind: KIND_ADMIN_ERROR,
+            payload: AdminError {
+                message: TransportError::UnexpectedKind(
+                    crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+                )
+                .to_string(),
+                not_leader: None,
+            }
+            .encode()
+            .unwrap(),
+        })
+        .await;
+        let gone = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let error = candidates(&[(1, predating), (2, gone)])
+            .read_audit_tail(0, 256)
+            .await
+            .unwrap_err();
+        assert!(!predates_audit_tail_read(&error), "{error}");
+        assert!(error.to_string().contains("could not be asked"), "{error}");
     }
 
     fn candidates(endpoints: &[(u64, SocketAddr)]) -> AdminClient {

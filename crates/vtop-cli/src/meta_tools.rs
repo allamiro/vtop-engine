@@ -1124,8 +1124,8 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             })
             .await?;
             note_redirects(&client);
-            print_audit_tail(&tail, json, &mut std::io::stdout().lock());
-            Ok(())
+            print_audit_tail(&tail, json, &mut std::io::stdout().lock())
+                .map_err(|error| format!("the audit tail could not be written out: {error}"))
         }
         MetaCommand::Membership { common } => {
             let config = load_admin_config(&common.config)?;
@@ -2492,11 +2492,19 @@ fn placement_json(
 #[derive(Debug, Default)]
 struct AuditTailRead {
     feature_level: u32,
+    /// The node that served the first page; [`Self::entries`] name the node
+    /// that served each.
     served_by: u64,
     held: u32,
     oldest_index: Option<u64>,
     after_index: u64,
-    entries: Vec<vtop_meta::transport::AdminAuditTailEntry>,
+    /// Each entry with the node that served its page: a leader change
+    /// between pages moves the read to another node.
+    entries: Vec<(u64, vtop_meta::transport::AdminAuditTailEntry)>,
+    /// A later page found the tail's oldest entry above the last one read:
+    /// `(last read, oldest now)`. Entries in between may have been evicted
+    /// while the read was paging.
+    evicted_while_paging: Option<(u64, u64)>,
 }
 
 /// Read every page of the tail above `after_index`. Each page starts after
@@ -2538,6 +2546,13 @@ where
             read.served_by = response.served_by;
             read.held = response.held;
             read.oldest_index = response.oldest_index;
+        } else if let Some(oldest) = response.oldest_index {
+            // `after` is an entry the previous page returned: if the tail no
+            // longer holds it, eviction passed the read, and entries just
+            // above it may have gone unread (review of #996).
+            if oldest > after && read.evicted_while_paging.is_none() {
+                read.evicted_while_paging = Some((after, oldest));
+            }
         }
         let Some(last) = response.entries.last().map(|entry| entry.apply_index()) else {
             if response.truncated {
@@ -2548,7 +2563,9 @@ where
             }
             return Ok(read);
         };
-        read.entries.extend(response.entries);
+        let served_by = response.served_by;
+        read.entries
+            .extend(response.entries.into_iter().map(|entry| (served_by, entry)));
         if !response.truncated {
             return Ok(read);
         }
@@ -2563,8 +2580,13 @@ where
 /// What `vtopctl meta audit-tail` prints: with `json`, one audit record per
 /// entry and nothing else on stdout; otherwise a table. What the operator
 /// should know about the read (the level, what the tail no longer holds, an
-/// entry this build cannot show) goes to stderr in both forms.
-fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Write) {
+/// entry this build cannot show) goes to stderr in both forms. A failed
+/// write to `out` is an error: a cut export must not read as a whole one.
+fn print_audit_tail(
+    tail: &AuditTailRead,
+    json: bool,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     use vtop_meta::transport::AdminAuditTailEntry;
     if tail.feature_level < vtop_meta::ATTRIBUTED_COMMANDS_FEATURE_LEVEL {
         eprintln!(
@@ -2591,15 +2613,23 @@ fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Wri
             );
         }
     }
+    if let Some((last, oldest)) = tail.evicted_while_paging {
+        eprintln!(
+            "warning: while this read was paging, the tail evicted the entry at log index \
+             {last} (its oldest is now at {oldest}): entries attributed between them may have \
+             been evicted unread. The metadata nodes' audit files hold their applied records"
+        );
+    }
     if !json {
-        let _ = writeln!(
+        writeln!(
             out,
             "{:<10} {:<24} {:<26} {:<9} {:<32} {:<16} {:<10} REQUEST_ID",
             "LOG_INDEX", "TIME", "COMMAND", "OUTCOME", "REQUESTED_BY", "FROM", "VOUCHED_BY"
-        );
+        )?;
     }
-    let mut unreadable = 0;
-    for entry in &tail.entries {
+    let mut shown = 0usize;
+    let mut servers = std::collections::BTreeSet::new();
+    for (served_by, entry) in &tail.entries {
         let (apply_index, record) = match entry {
             AdminAuditTailEntry::Known {
                 apply_index,
@@ -2610,7 +2640,6 @@ fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Wri
                 reason,
                 ..
             } => {
-                unreadable += 1;
                 eprintln!(
                     "warning: the entry at log index {apply_index} was written by a newer \
                      release ({reason}) and is not shown; upgrade vtopctl to read it"
@@ -2618,9 +2647,19 @@ fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Wri
                 continue;
             }
         };
-        let event = crate::audit::tail_event(apply_index, record, tail.served_by);
+        let Some(event) = crate::audit::tail_event(apply_index, record, *served_by) else {
+            eprintln!(
+                "warning: the entry at log index {apply_index} names command kind {}, which \
+                 this vtopctl does not know (a newer release's), and is not shown; upgrade \
+                 vtopctl to read it",
+                record.subject_kind
+            );
+            continue;
+        };
+        shown += 1;
+        servers.insert(*served_by);
         if json {
-            let _ = writeln!(out, "{}", event.to_json());
+            writeln!(out, "{}", event.to_json())?;
         } else {
             let param = |name: &str| {
                 event
@@ -2633,7 +2672,7 @@ fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Wri
                 vtop_meta::AttributedOutcome::Applied => "applied",
                 vtop_meta::AttributedOutcome::Rejected { .. } => "rejected",
             };
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{:<10} {:<24} {:<26} {:<9} {:<32} {:<16} {:<10} {}",
                 apply_index,
@@ -2644,24 +2683,32 @@ fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Wri
                 param("requested_from"),
                 param("vouched_by"),
                 record.request_id
-            );
+            )?;
         }
     }
-    let shown = tail.entries.len() - unreadable;
+    out.flush()?;
+    if servers.is_empty() {
+        servers.insert(tail.served_by);
+    }
     eprintln!(
-        "{shown} entr{} above log index {} read from meta-{} (the tail holds {}{}){}",
+        "{shown} entr{} above log index {} read from {} (the tail holds {}{}){}",
         if shown == 1 { "y" } else { "ies" },
         tail.after_index,
-        tail.served_by,
+        servers
+            .iter()
+            .map(|id| format!("meta-{id}"))
+            .collect::<Vec<_>>()
+            .join(", "),
         tail.held,
         tail.oldest_index
             .map(|oldest| format!(", the oldest at log index {oldest}"))
             .unwrap_or_default(),
         tail.entries
             .last()
-            .map(|last| format!("; next time pass --after-index {}", last.apply_index()))
+            .map(|(_, last)| format!("; next time pass --after-index {}", last.apply_index()))
             .unwrap_or_default()
     );
+    Ok(())
 }
 
 fn hex_lower(bytes: &[u8; 32]) -> String {
@@ -5289,7 +5336,7 @@ transport: plaintext
         .await
         .unwrap();
         assert_eq!(asked.into_inner(), vec![4, 7, 11]);
-        let read_indices: Vec<u64> = read.entries.iter().map(|e| e.apply_index()).collect();
+        let read_indices: Vec<u64> = read.entries.iter().map(|(_, e)| e.apply_index()).collect();
         assert_eq!(read_indices, vec![5, 7, 9, 11, 13]);
         assert_eq!(
             (read.served_by, read.held, read.oldest_index),
@@ -5347,16 +5394,19 @@ transport: plaintext
             held: 3,
             oldest_index: Some(5),
             after_index: 0,
-            entries: vec![tail_entry(5), tail_entry(9)],
+            entries: vec![(2, tail_entry(5)), (2, tail_entry(9))],
+            evicted_while_paging: None,
         };
-        read.entries
-            .push(vtop_meta::transport::AdminAuditTailEntry::Newer {
+        read.entries.push((
+            2,
+            vtop_meta::transport::AdminAuditTailEntry::Newer {
                 apply_index: 12,
                 bytes: vec![0; 8],
                 reason: "unknown attribution subject tag 2".to_owned(),
-            });
+            },
+        ));
         let mut out = Vec::new();
-        print_audit_tail(&read, true, &mut out);
+        print_audit_tail(&read, true, &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
@@ -5373,12 +5423,77 @@ transport: plaintext
         }
 
         let mut table = Vec::new();
-        print_audit_tail(&read, false, &mut table);
+        print_audit_tail(&read, false, &mut table).unwrap();
         let table = String::from_utf8(table).unwrap();
         assert!(table.starts_with("LOG_INDEX"), "{table}");
         assert_eq!(table.lines().count(), 3, "{table}");
         assert!(table.contains("CreateTopic"), "{table}");
         assert!(table.contains("certificate:ops-alice"), "{table}");
         assert!(table.contains("192.0.2.44"), "{table}");
+    }
+
+    /// Review of #996: entries evicted between two pages are not skipped
+    /// silently - the read notes where eviction passed it - and each entry
+    /// keeps the node that served its page across a leader change.
+    #[tokio::test]
+    async fn eviction_and_a_leader_change_between_pages_are_kept() {
+        let read = read_whole_audit_tail(0, |after| {
+            let page = if after == 0 {
+                tail_page(&[3, 5, 7], 0, 2)
+            } else {
+                // Between the pages, 5 and 7 were evicted and 9 and 11
+                // attributed; another node now leads.
+                let mut page = tail_page(&[9, 11], after, 2);
+                page.served_by = 2;
+                page
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(read.evicted_while_paging, Some((5, 9)));
+        let served: Vec<(u64, u64)> = read
+            .entries
+            .iter()
+            .map(|(by, e)| (*by, e.apply_index()))
+            .collect();
+        assert_eq!(served, vec![(1, 3), (1, 5), (2, 9), (2, 11)]);
+
+        let mut out = Vec::new();
+        print_audit_tail(&read, true, &mut out).unwrap();
+        let engines: Vec<String> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                event["engine"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(engines, ["meta-1", "meta-1", "meta-2", "meta-2"]);
+    }
+
+    /// Review of #996: an export cut by a failed write is an error, not a
+    /// whole export.
+    #[test]
+    fn a_failed_write_fails_the_export() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let read = AuditTailRead {
+            feature_level: vtop_meta::ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
+            served_by: 1,
+            held: 1,
+            oldest_index: Some(5),
+            after_index: 0,
+            entries: vec![(1, tail_entry(5))],
+            evicted_while_paging: None,
+        };
+        assert!(print_audit_tail(&read, true, &mut Broken).is_err());
     }
 }

@@ -272,13 +272,16 @@ machine applied or rejected it, `requested_by`, `requested_from`,
 `vouched_by` and request id, oldest first. With `--json`, stdout carries one
 `audit_version` 1 record per entry and nothing else: `stage: applied`, the
 metadata node that served the read as the actor (`meta-<id>`, `source:
-raft`), the action the command is recorded under (`cluster.create_topic`,
+raft`; the node that served each page, if leadership moved while the read
+paged), the action the command is recorded under (`cluster.create_topic`,
 `cluster.enable_features`, `promotion.attest`, else `cluster.propose`),
 target `cluster`, `params.command` and the three attribution parameters,
 `correlation.request_id` and `log_index`. Its `time` is the entry's
 `issued_at_ms`, or the leader's clock when the proposer stamped none; never
 the time of the export. A rejected entry is `outcome: failure` with the error
-kind in `reason`. The tail keeps no parameters: the applied records with the
+kind in `reason`. An entry naming a command kind this `vtopctl` does not
+know is a newer release's: it is named on stderr and left out. A failed
+write to stdout fails the command, so a cut export never reads as whole. The tail keeps no parameters: the applied records with the
 same `request_id` and `log_index` carry them.
 
 What the read stands on goes to stderr: the number of entries read, the node
@@ -298,13 +301,17 @@ time. It writes no audit record of its own.
   asked.
 * The tail is 1024 entries, evicted oldest first. When it is full and its
   oldest entry lies above `--after-index`, the command warns that entries in
-  between may have been evicted; their applied records are in the metadata
+  between may have been evicted; it warns too when eviction passes the read
+  between two of its pages. Their applied records are in the metadata
   nodes' audit files. Export before 1024 more commands are attributed.
 * An entry written by a newer release is named on stderr and left out, never
   guessed at: upgrade `vtopctl` to read it.
-* A metadata tier older than this read answers `this metadata tier predates
-  the audit tail read (frame 34): nothing was read`. Upgrade the metadata
-  nodes, or read their audit files with `vtopctl audit list --file`.
+* An older metadata node refuses the read as an unknown kind. `vtopctl`
+  then asks every other member, and only when each refuses it too does it
+  say `this metadata tier predates the audit tail read (frame 34): nothing
+  was read`; upgrade the metadata nodes, or read their audit files with
+  `vtopctl audit list --file`. When a member cannot be asked at all, it
+  says so instead, since that member may serve the read.
 
 ## Tamper evidence
 

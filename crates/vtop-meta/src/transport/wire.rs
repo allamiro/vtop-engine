@@ -2801,8 +2801,11 @@ mod tests {
         assert_eq!(response.encode().unwrap(), bytes);
 
         // A short or padded entry is malformed, not newer.
-        let short = newer[..newer.len() - 1].to_vec();
-        let mut padded = newer.clone();
+        // Built from a known entry (review of #996): one built from `newer`
+        // stops on its unknown tag first and is kept as newer.
+        let known = unhex(TAIL_ENTRY_HEX);
+        let short = known[..known.len() - 1].to_vec();
+        let mut padded = known.clone();
         padded.push(0);
         for body in [short, padded] {
             let mut bad = unhex(
