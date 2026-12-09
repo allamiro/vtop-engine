@@ -248,13 +248,16 @@ to a pair once the matrix records a downgrade result for it.
   setting a write version. No binary takes one on its own on first open. A
   future exception needs a written sign-off in that release's notes. Each
   one-way step is justified in its pull request and has a refusal test.
-- **After a feature level is raised,** the metadata tier can go back only by
+- **After a feature level is raised,** a release that implements the raised
+  level still opens the metadata tier's directories and takes writes, and
+  the matrix and live-chaos scenario 22 test that for the previous release.
+  Going back to a release below the raised level is possible only by
   restoring a backup taken before the raise. The ledger's restore is
   documented and drilled
   ([#734](https://github.com/allamiro/vtop-engine/issues/734),
   [Backup and recovery](../operate/backup-and-recovery.md)); the metadata
-  tier's is not, so there is no tested way back after a raise, and there is no
-  export tool.
+  tier's is not, so there is no tested way back to a release below a raised
+  level, and there is no export tool.
 
 Today the matrix records downgrade results for these formats, against the
 **previous release** (the older releases down to v0.7.0 are run too, and
@@ -265,7 +268,7 @@ what they do is recorded, not promised):
 | State ledger, SQLite | Runs `status`, `list-batches` and `process-once`, then (`scripts/ledger-compat.sh`) archives, audits coverage over the digests and writes the nullable columns it knows, and the current build carries on over what it wrote. | `ledger-sqlite` forward |
 | Prune digest and audit trail | Reads the digest (`audit-coverage`, `scrub`) with the `sealed_at` key it does not know, and verifies and lists the audit chain. | `digests-audit` forward |
 | State ledger, PostgreSQL | After the current build ran `vtopctl migrate` and wrote, runs `status`, `list-batches` and `process-once`. Nightly. | `ledger-postgres` forward |
-| Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. Below the raised level it reports a lower level instead of refusing (see the table below): there is no supported way back after a raise. From level 9 the raised directory holds a command kind no published release decodes, and a release before v0.11.0 refuses it (below). | `meta` forward; a tier of mixed voters in live-chaos scenario 22 |
+| Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. A release below the raised level reports a lower level instead of refusing (see the table below): there is no supported way back to a release below a raised level. From level 9 the raised directory holds a command kind no published release decodes, and a release before v0.11.0 refuses it (below). | `meta` forward; a tier of mixed voters in live-chaos scenario 22 |
 
 Each is `pass` in `expected.yaml` for the previous release, with two recorded
 refusals: **a release before v0.8.0 stops on a ledger that holds a

@@ -109,7 +109,11 @@ NEW_RELEASE="$("$NEW_VTOP_NODE" --version | awk '{print $NF}')"
 # applied indexes alone cannot show it: an entry no quorum accepts is applied
 # nowhere.)
 commit_write() { # <label> <uuid-suffix (2 hex)> [request-id]
-  write_via "$(wait_meta_leader 1 2 3)" "$@"
+  # Assigned first: a lookup that fails must stop here, not send the write
+  # to an empty leader (review).
+  local leader
+  leader="$(wait_meta_leader 1 2 3)"
+  write_via "$leader" "$@"
 }
 
 # The same write, sent to voter <leader>; with a request id when one is given,
@@ -419,11 +423,12 @@ assert_bare() { # <request id> <voter ids...>
 # a report of <release>, polled for the progress deadline (a data node reports
 # on its lease renewal cadence). Echoes the reported level.
 await_report() { # <node uuid> <release>
-  local uuid="$1" release="$2" deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) seen="no answer"
+  local uuid="$1" release="$2" deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) seen="no answer" leader
   while true; do
+    leader="$(wait_meta_leader 1 2 3)"
     # A read the tier cannot serve this instant (#326) is asked again.
     seen="$(timeout --kill-after=1 5 "$VTOPCTL" --json meta node-versions \
-        --config "$(emit_admin_config "$(wait_meta_leader 1 2 3)")" 2> /dev/null \
+        --config "$(emit_admin_config "$leader")" 2> /dev/null \
         | python3 -c '
 import json, sys
 try:
@@ -445,7 +450,9 @@ print(report["release"], report["supported_feature_level"]) if report else print
 }
 
 level_in_force() {
-  meta_admin_read "$WORKDIR/level-in-force.json" "$(wait_meta_leader 1 2 3)" node-versions \
+  local leader
+  leader="$(wait_meta_leader 1 2 3)"
+  meta_admin_read "$WORKDIR/level-in-force.json" "$leader" node-versions \
     || fail "the tier did not answer node-versions within ${PROGRESS_TIMEOUT_SECONDS}s"
   json_field "$WORKDIR/level-in-force.json" 'd["feature_level"]'
 }
