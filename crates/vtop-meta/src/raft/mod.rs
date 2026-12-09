@@ -42,6 +42,7 @@
 pub mod audit_delivery;
 pub mod consensus;
 pub mod convert;
+pub mod election_jitter;
 pub mod log_store;
 pub mod network;
 pub mod node;
@@ -55,6 +56,7 @@ pub use consensus::{
     CommitReceipt, Consensus, ConsensusError, ConsensusResult, MemberVersionProbe,
     OpenraftConsensus, ReadFence, MEMBER_VERSION_ASK_TIMEOUT,
 };
+pub use election_jitter::spawn_election_jitter;
 pub use log_store::MetaRaftLogStore;
 pub use network::{PeerDirectory, PeerEndpoint, RaftPeerHandler, TlsRaftNetworkFactory};
 pub use node::{start_meta_node, MetaNode, MetaNodeTimers};

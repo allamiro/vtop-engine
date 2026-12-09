@@ -94,7 +94,14 @@ pub async fn start_meta_node(
             .await;
         }
     });
-    let network = TlsRaftNetworkFactory::new(node_id, directory, material);
+    // A peer that could not be reached is tried again a heartbeat later, not
+    // after openraft's 500 ms default, which with the failed exchange and the
+    // next tick silenced a follower past its election timeout (see
+    // `DEFAULT_UNREACHABLE_BACKOFF`).
+    let network = TlsRaftNetworkFactory::new(node_id, directory, material)
+        .with_unreachable_backoff(std::time::Duration::from_millis(
+            timers.heartbeat_interval_ms,
+        ));
     // Asked before a raise to a level every member must implement (#706).
     let member_probe = network.member_probe();
     let config = Arc::new(
@@ -111,14 +118,26 @@ pub async fn start_meta_node(
     let raft = Raft::new(node_id, config, network, log_store, state_machine)
         .await
         .map_err(|error| format!("start raft node {node_id}: {error}"))?;
+    // The store is attached so this node can serve linearizable lease
+    // reads (#223); the Raft handle alone cannot see applied state.
+    let consensus = Arc::new(
+        OpenraftConsensus::new(raft.clone())
+            .with_store(read_store)
+            .with_member_probe(member_probe),
+    );
+    // openraft 0.9 draws the election timeout once per process; this draws a
+    // fresh delay for every campaign, so two members that campaigned together
+    // once do not keep doing it (see `election_jitter`).
+    super::election_jitter::spawn_election_jitter(&consensus, timers, jitter_seed(node_id));
     Ok(MetaNode {
-        // The store is attached so this node can serve linearizable lease
-        // reads (#223); the Raft handle alone cannot see applied state.
-        consensus: Arc::new(
-            OpenraftConsensus::new(raft.clone())
-                .with_store(read_store)
-                .with_member_probe(member_probe),
-        ),
+        consensus,
         peer_handler: Arc::new(RaftPeerHandler::new(raft)),
     })
+}
+
+/// A seed for the election jitter, fresh in every process: members that drew
+/// the same delays would stay in step exactly as they do without it.
+fn jitter_seed(node_id: u64) -> u64 {
+    let (high, low) = Uuid::new_v4().as_u64_pair();
+    high ^ low ^ node_id
 }
