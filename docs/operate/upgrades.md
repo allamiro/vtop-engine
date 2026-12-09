@@ -20,6 +20,46 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.11.2 to v0.12.0-rc.1
+
+A release candidate, published as a pre-release: the image's `latest` tag
+stays on v0.11.2, so pull `0.12.0-rc.1` by name. Replace the binaries or the
+image of every engine, metadata voter and data node, in any order. No feature
+level, schema marker or wire frame changes, and there is no feature level to
+raise. The Helm chart (0.7.3) changes only its `appVersion`.
+
+- **Manifest `0.4` is the default writer.** If any engine, `vtopctl scrub`,
+  auditor or other reader of the archive is on v0.7.0 or earlier, set
+  `manifest.write_version: "0.3"` in every engine's config before upgrading
+  it. The key only stops new `0.4` manifests: `0.4` manifests already in the
+  archive from an earlier opt-in stay unreadable to those readers, so upgrade
+  them to v0.8.0 or later, then remove the key. `"0.3"` cannot be combined with a
+  `manifest.mac` keyring, which config load refuses: keep
+  `manifest_mac_key_env`, or no MAC, until then. Otherwise nothing is needed:
+  every release from v0.8.0 reads `0.4`, and going back to `"0.3"` is a
+  config change, not a one-way step.
+- **TLS on the cluster planes offers X25519MLKEM768 first.** v0.11.2 peers
+  still connect with X25519; nothing to configure.
+- **`config_version` and `vtopctl validate --strict` are new.** Run
+  `vtopctl validate --strict` to find keys your config sets that loading
+  ignores.
+- **A new SQLite ledger gives its space back after a prune.** An existing
+  ledger keeps its mode; the one-off conversion is in
+  [Backup and recovery](backup-and-recovery.md#the-files-size-after-a-prune).
+
+The notes are in
+[v0.12.0-rc.1](../ROADMAP.md#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice).
+
+## Upgrading from v0.11.1 to v0.11.2
+
+A patch release: replace the binaries, in any order. No config key, schema
+marker, feature level or default changes, and the Helm chart (0.7.2) changes
+only its `appVersion`. Before upgrading, check that no lease agent is
+configured with a lease above 120 s (it now refuses to start) and that, on a
+TLS replica plane, every node replicating to a candidate is in that
+candidate's `peers` list (other writers are now refused). The notes are in
+[v0.11.2](../ROADMAP.md#v0112--a-replay-reuses-a-verified-object-and-hardening).
+
 ## Upgrading from v0.11.0 to v0.11.1
 
 A patch release: replace the binaries, in any order. Nothing to configure, no
