@@ -115,15 +115,20 @@ commit_write() { # <label> <uuid-suffix (2 hex)> [request-id]
 # The same write, sent to voter <leader>; with a request id when one is given,
 # so the voters' applied audit records of it can be found.
 write_via() { # <leader> <label> <uuid-suffix (2 hex)> [request-id]
-  local leader="$1" label="$2" suffix="$3" id_flag=()
+  local leader="$1" label="$2" suffix="$3" id_flag=() code=0
+  local err="$WORKDIR/logs/write-$suffix.err"
   [[ -z "${4:-}" ]] || id_flag=(--request-id "$4")
   timeout --kill-after=1 "$PROGRESS_TIMEOUT_SECONDS" \
     "$VTOPCTL" --json meta register-node \
     --node-uuid "cccccccc-0000-0000-0000-0000000000$suffix" \
     --addr "$REGISTER_HOST_PREFIX.$((16#$suffix)):$REGISTER_PORT" \
     ${id_flag[@]+"${id_flag[@]}"} \
-    --config "$(emit_admin_config "$leader")" > /dev/null \
-    || fail "$label: a write did not commit within ${PROGRESS_TIMEOUT_SECONDS}s (leader $leader): the tier stopped committing"
+    --config "$(emit_admin_config "$leader")" > /dev/null 2> "$err" || code=$?
+  case "$code" in
+    0) ;;
+    124|137) fail "$label: a write did not commit within ${PROGRESS_TIMEOUT_SECONDS}s (leader $leader): the tier stopped committing" ;;
+    *) fail "$label: a write through leader $leader was refused (exit $code): $(grep -v '^{' "$err" | tail -3)" ;;
+  esac
 }
 
 # A node's applied index, asked for within <seconds>: a status request a
@@ -253,6 +258,7 @@ AGAIN="$(meta_admin "$LEADER" enable-features --level 3)"
 [[ "$AGAIN" == *'"generation": 4'* || "$AGAIN" == *'"generation":4'* ]] \
   || fail "a lower level must leave 4 in force: $AGAIN"
 commit_write "restart after the raise" "$(printf '%02x' "$suffix")"
+suffix=$((suffix + 1))
 await_converged "restart after the raise"
 log "rolled the metadata tier from the previous release and raised the feature level"
 
