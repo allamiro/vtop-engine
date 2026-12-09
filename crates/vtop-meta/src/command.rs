@@ -422,6 +422,76 @@ impl MetadataCommand {
     }
 }
 
+/// The name [`crate::audit::command_name`] gives a command of wire kind
+/// `kind`, or `None` for a kind this build does not know (#706).
+///
+/// The tail of attributed commands keeps a command's kind and a digest of
+/// its bytes, never the command, so this is how an exported tail entry names
+/// what was asked. `every_kind_is_named_as_its_command_is` keeps the two
+/// names in step.
+pub fn command_kind_name(kind: u16) -> Option<&'static str> {
+    Some(match kind {
+        COMMAND_KIND_REGISTER_NODE => "RegisterNode",
+        COMMAND_KIND_SET_NODE_STATE => "SetNodeState",
+        COMMAND_KIND_CREATE_TOPIC => "CreateTopic",
+        COMMAND_KIND_GRANT_RANGE_LEASE => "GrantRangeLease",
+        COMMAND_KIND_RELEASE_RANGE_LEASE => "ReleaseRangeLease",
+        COMMAND_KIND_REGISTER_SEALED_SEGMENT => "RegisterSealedSegment",
+        COMMAND_KIND_MARK_SEGMENT_VERIFIED => "MarkSegmentVerified",
+        COMMAND_KIND_PUT_KEY_RECORD => "PutKeyRecord",
+        COMMAND_KIND_CREATE_CONSUMER_GROUP => "CreateConsumerGroup",
+        COMMAND_KIND_JOIN_CONSUMER_GROUP => "JoinConsumerGroup",
+        COMMAND_KIND_LEAVE_CONSUMER_GROUP => "LeaveConsumerGroup",
+        COMMAND_KIND_ASSIGN_MEMBER_RANGES => "AssignMemberRanges",
+        COMMAND_KIND_COMMIT_GROUP_CURSOR => "CommitGroupCursor",
+        COMMAND_KIND_HEARTBEAT_MEMBER => "HeartbeatMember",
+        COMMAND_KIND_EXPIRE_STALE_MEMBER => "ExpireStaleMember",
+        COMMAND_KIND_SET_NODE_PLACEMENT_ATTRS => "SetNodePlacementAttrs",
+        COMMAND_KIND_COMMIT_SEGMENT_PLACEMENT => "CommitSegmentPlacement",
+        COMMAND_KIND_COMMIT_REPLACEMENT_PROOF => "CommitReplacementProof",
+        COMMAND_KIND_PLAN_REPLICA_RETIREMENT => "PlanReplicaRetirement",
+        COMMAND_KIND_CONFIRM_REPLICA_RETIRED => "ConfirmReplicaRetired",
+        COMMAND_KIND_PROPOSE_REBALANCE => "ProposeRebalance",
+        COMMAND_KIND_CANCEL_REBALANCE => "CancelRebalance",
+        COMMAND_KIND_COMMIT_TIER_EVIDENCE => "CommitTierEvidence",
+        COMMAND_KIND_SET_TOPIC_RETENTION_POLICY => "SetTopicRetentionPolicy",
+        COMMAND_KIND_PLAN_RETENTION => "PlanRetention",
+        COMMAND_KIND_CONFIRM_RETENTION_EXPIRED => "ConfirmRetentionExpired",
+        COMMAND_KIND_CANCEL_RETENTION => "CancelRetention",
+        COMMAND_KIND_ACQUIRE_RANGE_LEASE => "AcquireRangeLease",
+        COMMAND_KIND_RENEW_RANGE_LEASE => "RenewRangeLease",
+        COMMAND_KIND_REPORT_PROMOTION_OUTCOME => "ReportPromotionOutcome",
+        COMMAND_KIND_COMMIT_GROUP_CURSOR_FENCED => "CommitGroupCursorFenced",
+        COMMAND_KIND_ENSURE_GROUP_MEMBER_FOR_RANGE => "EnsureGroupMemberForRange",
+        COMMAND_KIND_COMMIT_GROUP_CURSOR_COORDINATED => "CommitGroupCursorCoordinated",
+        COMMAND_KIND_ENSURE_GROUP_MEMBER_COORDINATED => "EnsureGroupMemberCoordinated",
+        COMMAND_KIND_SPLIT_RANGE => "SplitRange",
+        COMMAND_KIND_SET_FEATURE_LEVEL => "SetFeatureLevel",
+        COMMAND_KIND_SET_RANGE_REPLICA_SET => "SetRangeReplicaSet",
+        COMMAND_KIND_REPORT_NODE_VERSION => "ReportNodeVersion",
+        COMMAND_KIND_ATTEST_UNPROVEN_PROMOTION => "AttestUnprovenPromotion",
+        COMMAND_KIND_ATTRIBUTED => "Attributed",
+        COMMAND_KIND_RELEASE_RANGE_LEASE_AS_HOLDER => "ReleaseRangeLeaseAsHolder",
+        _ => return None,
+    })
+}
+
+/// A short name for a rejection's wire kind (`MetadataError::wire_kind`), or
+/// `None` for a kind this build does not know: what an exported tail entry
+/// says a rejected command was refused for (#706).
+pub fn error_kind_name(kind: u16) -> Option<&'static str> {
+    Some(match kind {
+        ERROR_KIND_GENERATION_MISMATCH => "generation mismatch",
+        ERROR_KIND_EPOCH_MISMATCH => "epoch mismatch",
+        ERROR_KIND_ALREADY_EXISTS => "already exists",
+        ERROR_KIND_NOT_FOUND => "not found",
+        ERROR_KIND_INVALID_TRANSITION => "invalid transition",
+        ERROR_KIND_LIMIT => "limit",
+        ERROR_KIND_LINEAGE_MISMATCH => "lineage mismatch",
+        _ => return None,
+    })
+}
+
 impl Attribution {
     /// `actor | peer | vouched_by | recorded_at_ms`, the part of kind 40
     /// before its subject.
@@ -5238,5 +5308,60 @@ pub(crate) mod tests {
                 "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
             )
         );
+    }
+
+    /// #706: an exported tail entry names its command by kind, and that name
+    /// is the one the command's own audit records carry. Every kind this
+    /// build writes is named, and nothing past the highest is.
+    #[test]
+    fn every_kind_is_named_as_its_command_is() {
+        let mut kinds = std::collections::BTreeSet::new();
+        for command in every_command() {
+            let encoded = command.encode().unwrap();
+            let kind = u16::from_be_bytes([encoded[0], encoded[1]]);
+            assert_eq!(
+                command_kind_name(kind),
+                Some(crate::audit::command_name(&command)),
+                "kind {kind}"
+            );
+            kinds.insert(kind);
+        }
+        let highest = *kinds.last().unwrap();
+        assert_eq!(command_kind_name(0), None);
+        assert_eq!(command_kind_name(highest + 1), None);
+        for kind in 1..=highest {
+            assert!(command_kind_name(kind).is_some(), "kind {kind} has no name");
+        }
+    }
+
+    /// #706: every rejection's wire kind has a name, and no other kind does.
+    #[test]
+    fn every_error_kind_is_named() {
+        let errors = [
+            MetadataError::GenerationMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetadataError::EpochMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetadataError::LineageMismatch {
+                expected: 1,
+                actual: 2,
+            },
+            MetadataError::AlreadyExists,
+            MetadataError::NotFound,
+            MetadataError::invalid_transition("x"),
+            MetadataError::limit("x"),
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for error in &errors {
+            let name = error_kind_name(error.wire_kind())
+                .unwrap_or_else(|| panic!("{error:?} has no name"));
+            assert!(names.insert(name), "{name} names two kinds");
+        }
+        assert_eq!(error_kind_name(0), None);
+        assert_eq!(error_kind_name(errors.len() as u16 + 1), None);
     }
 }

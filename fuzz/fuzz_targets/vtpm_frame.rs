@@ -6,8 +6,9 @@
 //!
 //! The input goes through the frame decoder as sent and with its checksum
 //! repaired; a frame that decodes has its payload decoded by its kind, the
-//! way the peer and admin servers dispatch it. The new frames #706 adds are
-//! fuzzed by its `meta_decode` target, not here.
+//! way the peer and admin servers dispatch it, the audit-tail read #706 adds
+//! (kinds 34 and 35) included: an admin client decodes that reply from
+//! whichever node answers.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -71,7 +72,23 @@ fn decode_payload(kind: u16, payload: &[u8]) {
         KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP => {
             drop(AdminReadPromotionAttestationResponse::decode(payload))
         }
+        KIND_ADMIN_READ_AUDIT_TAIL_REQ => drop(AdminReadAuditTailRequest::decode(payload)),
+        KIND_ADMIN_READ_AUDIT_TAIL_RESP => check_audit_tail(payload),
         _ => {}
+    }
+}
+
+/// An audit-tail reply that decodes re-encodes to the same bytes, entries
+/// from a newer release included: a relay must not lose them.
+fn check_audit_tail(payload: &[u8]) {
+    if let Ok(response) = AdminReadAuditTailResponse::decode(payload) {
+        let encoded = response
+            .encode()
+            .expect("an audit-tail reply that decodes also encodes");
+        assert_eq!(
+            encoded, payload,
+            "an audit-tail reply re-encoded differently"
+        );
     }
 }
 

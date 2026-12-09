@@ -114,6 +114,22 @@ pub const MAX_CLUSTER_VERSION_NODES: usize = 4096;
 pub const KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ: u16 = 31;
 pub const KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP: u16 = 32;
 
+// The tail of attributed commands (#706): who asked for each of the last
+// audited operator commands, as the replicated state keeps them. Operator
+// certificates only: it names operators and the addresses they came from.
+// 33 is left for the request-id membership request #706 also adds.
+pub const KIND_ADMIN_READ_AUDIT_TAIL_REQ: u16 = 34;
+pub const KIND_ADMIN_READ_AUDIT_TAIL_RESP: u16 = 35;
+
+/// The most tail entries one audit-tail read returns (#706); the tail is
+/// paged with `after_index`.
+pub const MAX_AUDIT_TAIL_PER_READ: usize = 256;
+
+/// The most bytes one tail entry may take on the wire: the snapshot's own
+/// bound for a record value, which every entry the state holds is under (the
+/// largest is about 230 bytes).
+const MAX_AUDIT_TAIL_ENTRY_BYTES: usize = 2048;
+
 /// The most transition records one read returns; a longer chain is paged
 /// with `from_epoch`.
 pub const MAX_TRANSITIONS_PER_READ: usize = 256;
@@ -1608,6 +1624,218 @@ impl AdminReadClusterVersionsResponse {
     }
 }
 
+/// Read the tail of attributed commands above a log index (#706).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminReadAuditTailRequest {
+    /// Only entries recorded above this log index: 0 for the whole tail, or
+    /// the last index an earlier page (or an earlier export) ended at.
+    pub after_index: u64,
+    /// The most entries to return. The server clamps it to
+    /// [`MAX_AUDIT_TAIL_PER_READ`]; zero is zero.
+    pub limit: u32,
+}
+
+impl AdminReadAuditTailRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        put_u64(&mut out, self.after_index);
+        put_u32(&mut out, self.limit);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let request = Self {
+            after_index: reader.u64("audit tail after index")?,
+            limit: reader.u32("audit tail limit")?,
+        };
+        reader.finish()?;
+        Ok(request)
+    }
+}
+
+/// One entry of an audit-tail read, at the log index its command applied at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminAuditTailEntry {
+    Known {
+        apply_index: u64,
+        record: crate::state::AuditEntryRecord,
+    },
+    /// An entry this build cannot read because a newer release wrote a shape
+    /// it does not know (an unknown tag inside it): kept, with its bytes and
+    /// why, so a reader can say which index it could not show instead of
+    /// failing the whole read or dropping the entry without a word. Each
+    /// entry is length-prefixed for exactly this.
+    Newer {
+        apply_index: u64,
+        bytes: Vec<u8>,
+        reason: String,
+    },
+}
+
+impl AdminAuditTailEntry {
+    pub fn apply_index(&self) -> u64 {
+        match self {
+            AdminAuditTailEntry::Known { apply_index, .. }
+            | AdminAuditTailEntry::Newer { apply_index, .. } => *apply_index,
+        }
+    }
+}
+
+/// The tail above the index asked for, oldest first, with what a reader
+/// needs to say what it is looking at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminReadAuditTailResponse {
+    /// The cluster's feature level. Below
+    /// [`crate::ATTRIBUTED_COMMANDS_FEATURE_LEVEL`] nothing is recorded, and
+    /// the tail is empty.
+    pub feature_level: u32,
+    /// The metadata node that served the read, from its own applied state.
+    pub served_by: u64,
+    /// How many entries the tail holds in all, and the log index of the
+    /// oldest (`None` when it holds none). A full tail whose oldest entry is
+    /// above where a reader stopped may have evicted entries it never read.
+    pub held: u32,
+    pub oldest_index: Option<u64>,
+    /// More entries lie above the last one returned: ask again after it.
+    pub truncated: bool,
+    pub read_at_applied_index: u64,
+    /// Strictly ascending by log index, at most [`MAX_AUDIT_TAIL_PER_READ`].
+    pub entries: Vec<AdminAuditTailEntry>,
+}
+
+impl AdminReadAuditTailResponse {
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        if self.entries.len() > MAX_AUDIT_TAIL_PER_READ {
+            return Err(CodecError::BoundExceeded {
+                what: "audit tail entries",
+                actual: self.entries.len(),
+                maximum: MAX_AUDIT_TAIL_PER_READ,
+            });
+        }
+        let mut out = Vec::new();
+        put_u32(&mut out, self.feature_level);
+        put_u64(&mut out, self.served_by);
+        put_u32(&mut out, self.held);
+        match self.oldest_index {
+            None => put_u8(&mut out, 0),
+            Some(index) => {
+                put_u8(&mut out, 1);
+                put_u64(&mut out, index);
+            }
+        }
+        put_u8(&mut out, u8::from(self.truncated));
+        put_u64(&mut out, self.read_at_applied_index);
+        put_u16(&mut out, self.entries.len() as u16);
+        let mut previous = 0;
+        for entry in &self.entries {
+            let apply_index = entry.apply_index();
+            if apply_index <= previous {
+                return Err(CodecError::InvalidValue {
+                    what: "audit tail entries",
+                    reason: "log indexes must be above 0 and strictly ascending",
+                });
+            }
+            previous = apply_index;
+            let bytes = match entry {
+                AdminAuditTailEntry::Known { record, .. } => {
+                    let mut bytes = Vec::new();
+                    record.encode_into(&mut bytes)?;
+                    bytes
+                }
+                AdminAuditTailEntry::Newer { bytes, .. } => bytes.clone(),
+            };
+            if bytes.is_empty() || bytes.len() > MAX_AUDIT_TAIL_ENTRY_BYTES {
+                return Err(CodecError::BoundExceeded {
+                    what: "audit tail entry",
+                    actual: bytes.len(),
+                    maximum: MAX_AUDIT_TAIL_ENTRY_BYTES,
+                });
+            }
+            put_u64(&mut out, apply_index);
+            put_u16(&mut out, bytes.len() as u16);
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let feature_level = reader.u32("feature level")?;
+        let served_by = reader.u64("audit tail served by")?;
+        let held = reader.u32("audit tail held")?;
+        let oldest_index = match reader.u8("audit tail oldest flag")? {
+            0 => None,
+            1 => Some(reader.u64("audit tail oldest index")?),
+            _ => {
+                return Err(CodecError::InvalidValue {
+                    what: "audit tail oldest flag",
+                    reason: "must be 0 or 1",
+                })
+            }
+        };
+        let truncated = reader.flag("truncated")?;
+        let read_at_applied_index = reader.u64("read at applied index")?;
+        let count = usize::from(reader.u16("audit tail entry count")?);
+        if count > MAX_AUDIT_TAIL_PER_READ {
+            return Err(CodecError::BoundExceeded {
+                what: "audit tail entries",
+                actual: count,
+                maximum: MAX_AUDIT_TAIL_PER_READ,
+            });
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut previous = 0;
+        for _ in 0..count {
+            let apply_index = reader.u64("audit tail entry index")?;
+            if apply_index <= previous {
+                return Err(CodecError::InvalidValue {
+                    what: "audit tail entries",
+                    reason: "log indexes must be above 0 and strictly ascending",
+                });
+            }
+            previous = apply_index;
+            let length = usize::from(reader.u16("audit tail entry length")?);
+            if length == 0 || length > MAX_AUDIT_TAIL_ENTRY_BYTES {
+                return Err(CodecError::BoundExceeded {
+                    what: "audit tail entry",
+                    actual: length,
+                    maximum: MAX_AUDIT_TAIL_ENTRY_BYTES,
+                });
+            }
+            let body = reader.take(length, "audit tail entry")?;
+            let mut inner = Reader::new(body);
+            let decoded = crate::state::AuditEntryRecord::decode_from(&mut inner);
+            let decoded = decoded.and_then(|record| inner.finish().map(|()| record));
+            entries.push(match decoded {
+                Ok(record) => AdminAuditTailEntry::Known {
+                    apply_index,
+                    record,
+                },
+                // A tag this build does not know is a newer writer's shape;
+                // anything else (a short body, trailing bytes, an invalid
+                // value) is a malformed reply, and fails the read.
+                Err(error @ CodecError::UnknownTag { .. }) => AdminAuditTailEntry::Newer {
+                    apply_index,
+                    bytes: body.to_vec(),
+                    reason: error.to_string(),
+                },
+                Err(error) => return Err(error),
+            });
+        }
+        reader.finish()?;
+        Ok(Self {
+            feature_level,
+            served_by,
+            held,
+            oldest_index,
+            truncated,
+            read_at_applied_index,
+            entries,
+        })
+    }
+}
+
 /// Which segment to read the placement for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AdminReadSegmentPlacementRequest {
@@ -2450,6 +2678,221 @@ mod tests {
 
     use crate::command::{CommandEnvelope, NodeState};
     use uuid::Uuid;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        digits
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn tail_record() -> crate::state::AuditEntryRecord {
+        crate::state::AuditEntryRecord {
+            request_id: Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff),
+            issued_at_ms: 0x0102_0304_0506_0708,
+            attribution: crate::command::Attribution {
+                actor: crate::command::CommandActor::Named("ops".to_owned()),
+                peer: Some("192.0.2.1".parse().unwrap()),
+                vouched_by: 1,
+                recorded_at_ms: 0x0a0b_0c0d_0e0f_1011,
+            },
+            subject_kind: 36,
+            subject_digest: [0x5a; 32],
+            outcome: crate::state::AttributedOutcome::Applied,
+        }
+    }
+
+    /// The tail entry `tail_record` encodes to, derived by hand from the
+    /// snapshot's layout for value tag 26 (without the tag).
+    const TAIL_ENTRY_HEX: &str = "
+        00112233445566778899aabbccddeeff  0102030405060708
+        01 0003 6f7073  04 c0000201  0000000000000001  0a0b0c0d0e0f1011
+        01 0024  5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a  01";
+
+    /// #706: the audit-tail read, derived by hand from its layout - request
+    /// `u64 after_index | u32 limit`; response `u32 level | u64 served_by |
+    /// u32 held | u8 flag + u64 oldest | u8 truncated | u64 read-at | u16
+    /// count`, then per entry `u64 index | u16 len | the snapshot's bytes of
+    /// the entry` - so a change to either shape fails here before an older
+    /// client meets it.
+    #[test]
+    fn the_audit_tail_read_matches_its_golden_bytes() {
+        let request = AdminReadAuditTailRequest {
+            after_index: 0x0102_0304_0506_0708,
+            limit: 256,
+        };
+        assert_eq!(request.encode(), unhex("0102030405060708 00000100"));
+        assert_eq!(
+            AdminReadAuditTailRequest::decode(&request.encode()).unwrap(),
+            request
+        );
+
+        let response = AdminReadAuditTailResponse {
+            feature_level: 9,
+            served_by: 1,
+            held: 1,
+            oldest_index: Some(5),
+            truncated: false,
+            read_at_applied_index: 9,
+            entries: vec![AdminAuditTailEntry::Known {
+                apply_index: 5,
+                record: tail_record(),
+            }],
+        };
+        let mut golden = unhex(
+            "00000009 0000000000000001 00000001 01 0000000000000005 00 0000000000000009 0001
+             0000000000000005 0057",
+        );
+        golden.extend(unhex(TAIL_ENTRY_HEX));
+        assert_eq!(response.encode().unwrap(), golden);
+        assert_eq!(
+            AdminReadAuditTailResponse::decode(&golden).unwrap(),
+            response
+        );
+
+        // The entry is the snapshot's record, byte for byte.
+        let mut snapshot_entry = Vec::new();
+        tail_record().encode_into(&mut snapshot_entry).unwrap();
+        assert_eq!(snapshot_entry, unhex(TAIL_ENTRY_HEX));
+    }
+
+    /// #706: an entry a newer release shaped (here a subject tag this build
+    /// does not know) is kept as such, with its index and why, and the
+    /// entries around it still read; a malformed entry fails the read.
+    #[test]
+    fn an_audit_tail_entry_from_a_newer_release_is_kept_and_named() {
+        let mut newer = unhex(TAIL_ENTRY_HEX);
+        // The subject tag: after uuid 16, i64 8, actor 1+2+3, peer 1+4,
+        // vouched_by 8 and recorded-at 8.
+        let subject_at = 16 + 8 + 6 + 5 + 8 + 8;
+        assert_eq!(newer[subject_at], 1);
+        newer[subject_at] = 2;
+        let mut bytes = unhex(
+            "00000009 0000000000000002 00000002 01 0000000000000004 01 000000000000000a 0002",
+        );
+        bytes.extend(unhex("0000000000000004 0057"));
+        bytes.extend(&newer);
+        bytes.extend(unhex("0000000000000006 0057"));
+        bytes.extend(unhex(TAIL_ENTRY_HEX));
+        let response = AdminReadAuditTailResponse::decode(&bytes).unwrap();
+        assert!(response.truncated);
+        assert_eq!(response.entries.len(), 2);
+        match &response.entries[0] {
+            AdminAuditTailEntry::Newer {
+                apply_index,
+                bytes,
+                reason,
+            } => {
+                assert_eq!(*apply_index, 4);
+                assert_eq!(bytes, &newer);
+                assert_eq!(reason, "unknown attribution subject tag 2");
+            }
+            other => panic!("read as {other:?}"),
+        }
+        assert_eq!(
+            response.entries[1],
+            AdminAuditTailEntry::Known {
+                apply_index: 6,
+                record: tail_record(),
+            }
+        );
+        // It re-encodes as it came, so a relay keeps the newer bytes.
+        assert_eq!(response.encode().unwrap(), bytes);
+
+        // A short or padded entry is malformed, not newer.
+        // Built from a known entry (review of #996): one built from `newer`
+        // stops on its unknown tag first and is kept as newer.
+        let known = unhex(TAIL_ENTRY_HEX);
+        let short = known[..known.len() - 1].to_vec();
+        let mut padded = known.clone();
+        padded.push(0);
+        for body in [short, padded] {
+            let mut bad = unhex(
+                "00000009 0000000000000002 00000001 00 00 000000000000000a 0001 0000000000000004",
+            );
+            bad.extend((body.len() as u16).to_be_bytes());
+            bad.extend(&body);
+            assert!(
+                AdminReadAuditTailResponse::decode(&bad).is_err(),
+                "{} bytes read",
+                body.len()
+            );
+        }
+    }
+
+    /// #706: every length and order in the response is checked before it is
+    /// trusted: the entry count, each entry's length, ascending indexes, the
+    /// flags, and trailing bytes.
+    #[test]
+    fn an_audit_tail_response_refuses_what_its_bounds_forbid() {
+        let header = |count: u16| {
+            let mut out = unhex("00000009 0000000000000001 00000000 00 00 0000000000000009");
+            out.extend(count.to_be_bytes());
+            out
+        };
+        let entry = |index: u64| {
+            let mut out = index.to_be_bytes().to_vec();
+            out.extend(0x57u16.to_be_bytes());
+            out.extend(unhex(TAIL_ENTRY_HEX));
+            out
+        };
+        // More entries than one read carries, before reading any.
+        assert!(matches!(
+            AdminReadAuditTailResponse::decode(&header(MAX_AUDIT_TAIL_PER_READ as u16 + 1)),
+            Err(CodecError::BoundExceeded { .. })
+        ));
+        // Indexes out of order, repeated, or 0.
+        for indexes in [[6u64, 5], [5, 5], [0, 5]] {
+            let mut bytes = header(2);
+            for index in indexes {
+                bytes.extend(entry(index));
+            }
+            assert!(
+                AdminReadAuditTailResponse::decode(&bytes).is_err(),
+                "{indexes:?} read"
+            );
+        }
+        // An entry of no bytes, or more than the bound, before taking it.
+        for length in [0u16, MAX_AUDIT_TAIL_ENTRY_BYTES as u16 + 1] {
+            let mut bytes = header(1);
+            bytes.extend(5u64.to_be_bytes());
+            bytes.extend(length.to_be_bytes());
+            assert!(matches!(
+                AdminReadAuditTailResponse::decode(&bytes),
+                Err(CodecError::BoundExceeded { .. })
+            ));
+        }
+        // Flags are 0 or 1.
+        let mut flag = header(0);
+        flag[16] = 2;
+        assert!(AdminReadAuditTailResponse::decode(&flag).is_err());
+        // Trailing bytes after the last entry.
+        let mut trailing = header(1);
+        trailing.extend(entry(5));
+        assert!(AdminReadAuditTailResponse::decode(&trailing).is_ok());
+        trailing.push(0);
+        assert!(AdminReadAuditTailResponse::decode(&trailing).is_err());
+        // And the request: trailing or short.
+        assert!(AdminReadAuditTailRequest::decode(&[0; 11]).is_err());
+        assert!(AdminReadAuditTailRequest::decode(&[0; 13]).is_err());
+        // An encoder refuses what a decoder would.
+        let too_many = AdminReadAuditTailResponse {
+            feature_level: 9,
+            served_by: 1,
+            held: 0,
+            oldest_index: None,
+            truncated: false,
+            read_at_applied_index: 0,
+            entries: (1..=MAX_AUDIT_TAIL_PER_READ as u64 + 1)
+                .map(|apply_index| AdminAuditTailEntry::Known {
+                    apply_index,
+                    record: tail_record(),
+                })
+                .collect(),
+        };
+        assert!(too_many.encode().is_err());
+    }
 
     fn sample_vote() -> HardState {
         HardState {
@@ -3438,6 +3881,31 @@ mod tests {
                 }
                 .encode(),
             ),
+            (
+                KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+                AdminReadAuditTailRequest {
+                    after_index: 4,
+                    limit: 256,
+                }
+                .encode(),
+            ),
+            (
+                KIND_ADMIN_READ_AUDIT_TAIL_RESP,
+                AdminReadAuditTailResponse {
+                    feature_level: 9,
+                    served_by: 1,
+                    held: 1,
+                    oldest_index: Some(5),
+                    truncated: false,
+                    read_at_applied_index: 9,
+                    entries: vec![AdminAuditTailEntry::Known {
+                        apply_index: 5,
+                        record: tail_record(),
+                    }],
+                }
+                .encode()
+                .unwrap(),
+            ),
         ];
         let bare = [
             KIND_ADMIN_PROPOSE_RESP,
@@ -3528,12 +3996,20 @@ mod tests {
                 KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ => {
                     AdminReadClusterVersionsRequest::decode(payload).map(drop)
                 }
+                KIND_ADMIN_READ_AUDIT_TAIL_REQ => {
+                    AdminReadAuditTailRequest::decode(payload).map(drop)
+                }
+                KIND_ADMIN_READ_AUDIT_TAIL_RESP => {
+                    AdminReadAuditTailResponse::decode(payload).map(drop)
+                }
                 other => panic!("{name}: kind {other} has no payload check here"),
             };
             decoded.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
-        // The closed list of kinds: 1-6 (peer) and 10-32 (admin).
-        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=32).collect();
+        // The closed list of kinds: 1-6 (peer), 10-32 and 34-35 (admin; 33 is
+        // reserved for the request-id membership request of #706).
+        let expected: std::collections::BTreeSet<u16> =
+            (1..=6).chain(10..=32).chain(34..=35).collect();
         assert_eq!(
             kinds, expected,
             "a VTPM kind has no seed; run write_fuzz_seeds"
