@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -170,6 +171,45 @@ def test_space_needed_covers_sources_store_and_sidecars():
     assert need_inodes >= 1000 * 5 + 10
 
 
+def test_space_needed_counts_each_sources_partition_directories():
+    # Every file is its own source, and the default partition template gives each its own
+    # source=/format=/year=/month=/day=/hour= chain in the store: six directories a file, each an inode and a
+    # block. Five files' worth of inodes (source, object, manifest, two sidecars) plus six directories.
+    files = 1_000_000
+    need_bytes, need_inodes = harness.space_needed(files, 4096, 1000)
+    assert "source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/" in open(
+        os.path.join(harness.REPO, "crates", "vtop-core", "src", "partitioning.rs"), encoding="utf-8"
+    ).read(), "the default template changed: recount the per-source directories"
+    assert "partitioning: {}" in harness.engine_config("/w"), "the harness no longer runs the default template"
+    assert need_inodes >= files * (5 + 6)
+    assert need_bytes >= 2 * files * 4096 + files * 4 * 4096 + files * 6 * 4096
+
+
+def test_measured_processes_get_no_vtop_or_otel_switches():
+    env = harness._child_env(
+        {
+            "PATH": "/bin",
+            "HOME": "/h",
+            "RUST_LOG": "debug",
+            "VTOP_LOG_FORMAT": "json",
+            "VTOP_METRICS_ADDR": "127.0.0.1:9100",
+            "VTOP_STATE_STORE": "postgres://elsewhere",
+            "VTOP_FAILPOINT": "x",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
+            "SCALE_STUB_MODE": "ok",
+        }
+    )
+    assert env == {"PATH": "/bin", "HOME": "/h", "SCALE_STUB_MODE": "ok"}
+
+
+def test_the_poll_interval_is_fine_for_small_points_and_bounded_for_large():
+    assert harness.poll_seconds(20) == 0.1
+    assert harness.poll_seconds(10_000) == 0.1
+    assert harness.poll_seconds(50_000) == 0.5
+    assert harness.poll_seconds(100_000) == 1.0
+    assert harness.poll_seconds(1_000_000) == 10.0
+
+
 def test_refuses_a_python_whose_sqlite_has_no_json_functions():
     def connect(_):
         class Conn:
@@ -265,6 +305,17 @@ def m(code=0, timed_out=False):
     return harness.Measured(code, 1.0, 1024, 0.5, 0.1, timed_out)
 
 
+def test_judge_needs_an_idle_pass_to_find_nothing(tmp_path):
+    out = tmp_path / "out"
+    out.write_text("no records available for source type File\n")
+    assert harness.judge("idle_pass", m(), str(out), 10, 10) == (True, "nothing new to archive")
+    out.write_text("b1  state=source_committed  committed=true  records=3\n")
+    ok, detail = harness.judge("idle_pass", m(), str(out), 10, 10)
+    assert not ok and "found work after the archive" in detail
+    out.write_text("")
+    assert not harness.judge("idle_pass", m(), str(out), 10, 10)[0]
+
+
 def test_judge_needs_every_file_accounted_for(tmp_path):
     out = tmp_path / "out"
     out.write_text("scrubbed 10 of 10 committed batch(es) (10 ...); mode all\n")
@@ -308,7 +359,8 @@ def test_an_engine_that_exits_early_fails_its_point_and_the_run_goes_on(tmp_path
     assert [p["outcome"] for p in loaded["points"]] == ["failed", "failed"]
     archive = [s for s in loaded["steps"] if s["step"] == "archive"]
     assert all("exited 3 before every file was committed" in s["detail"] for s in archive)
-    later = [s for s in loaded["steps"] if schema.STEPS_ORDER.index(s["step"]) > 1]
+    after_archive = schema.STEPS_ORDER.index("archive")
+    later = [s for s in loaded["steps"] if schema.STEPS_ORDER.index(s["step"]) > after_archive]
     assert later and all(s["outcome"] == "skipped" for s in later)
     assert os.path.isfile(os.path.join(run_dir, "logs", "point-0-archive.txt"))
     assert harness.check(run_dir) == 0
@@ -325,7 +377,12 @@ def test_an_archive_that_never_finishes_times_out(tmp_path, vtopctl, monkeypatch
 
 @pytest.mark.parametrize(
     "mode, step",
-    [("scrub-short", "scrub"), ("audit-short", "audit_coverage"), ("no-storage", "audit_coverage_storage")],
+    [
+        ("scrub-short", "scrub"),
+        ("audit-short", "audit_coverage"),
+        ("no-storage", "audit_coverage_storage"),
+        ("idle-work", "idle_pass"),
+    ],
 )
 def test_a_check_that_misses_a_file_fails_its_step(tmp_path, vtopctl, monkeypatch, mode, step):
     monkeypatch.setenv("SCALE_STUB_MODE", mode)
@@ -334,6 +391,49 @@ def test_a_check_that_misses_a_file_fails_its_step(tmp_path, vtopctl, monkeypatc
     by_step = {s["step"]: s for s in schema.load_run(run_dir)["steps"]}
     assert by_step[step]["outcome"] == "failed"
     assert by_step["archive"]["outcome"] == "ok"
+    # Only a failed archive skips the point's later steps; any other failure leaves them to run.
+    assert all(s["outcome"] != "skipped" and s["wall_seconds"] is not None for s in by_step.values())
+
+
+def stalled_archive(tmp_path, vtopctl, timeout, files=4):
+    work = tmp_path / "work"
+    harness.seed(str(work / "src"), files, 256, 2)
+    cfg = work / "config.yaml"
+    cfg.write_text(harness.engine_config(str(work)))
+    return harness.archive(
+        vtopctl,
+        str(cfg),
+        str(work / "state.db"),
+        files,
+        256,
+        timeout,
+        10,
+        str(work / "run.stdout"),
+        str(work / "run.stderr"),
+    )
+
+
+def test_the_archive_poll_never_sleeps_past_its_deadline(tmp_path, vtopctl, monkeypatch):
+    monkeypatch.setenv("SCALE_STUB_MODE", "stall")
+    monkeypatch.setattr(harness, "poll_seconds", lambda _files: 30.0)
+    started = time.monotonic()
+    measured, detail, ok = stalled_archive(tmp_path, vtopctl, timeout=1)
+    assert time.monotonic() - started < 15, "slept a whole 30 s interval past a 1 s deadline"
+    assert not ok and measured.timed_out
+    assert "timed out after 1 s with 2 of 4 files committed" in detail
+
+
+def test_a_completion_first_seen_after_the_deadline_is_a_timeout(tmp_path, vtopctl, monkeypatch):
+    monkeypatch.setenv("SCALE_STUB_MODE", "ok")
+
+    def slow_poll(_db, _file_bytes):
+        time.sleep(1.5)  # a GROUP BY over a large ledger that runs past the deadline
+        return 4
+
+    monkeypatch.setattr(harness, "covered_files", slow_poll)
+    measured, detail, ok = stalled_archive(tmp_path, vtopctl, timeout=1)
+    assert not ok and measured.timed_out
+    assert "every file committed, but first seen after the deadline" in detail
 
 
 def test_check_refuses_an_incomplete_run(tmp_path, vtopctl, monkeypatch, capsys):

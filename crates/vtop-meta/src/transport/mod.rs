@@ -31,10 +31,10 @@ pub mod tls;
 pub mod wire;
 
 pub use admin::{
-    predates_cluster_change_request, predates_cluster_versions_read, refuses_holder_release,
-    refuses_lineage_verdicts, refuses_promote_unproven, refuses_version_report, resolve_endpoint,
-    stub_status, AdminCandidate, AdminClient, AdminHandler, AdminServer, ClusterChangeDone,
-    ClusterChangeSent, ProposalCaller,
+    predates_audit_tail_read, predates_cluster_change_request, predates_cluster_versions_read,
+    refuses_holder_release, refuses_lineage_verdicts, refuses_promote_unproven,
+    refuses_version_report, resolve_endpoint, stub_status, AdminCandidate, AdminClient,
+    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeSent, ProposalCaller,
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{
@@ -51,11 +51,12 @@ pub use tls::{
     meta_node_id_from_cert, server_name, TlsMaterial,
 };
 pub use wire::{
-    read_frame, write_frame, AdminAddLearnerRequest, AdminChangeMembershipRequest,
-    AdminClusterChange, AdminClusterChangeRequest, AdminError, AdminGroupCursorView,
-    AdminInitRequest, AdminLeaseView, AdminMembershipResponse, AdminProposeRequest,
-    AdminProposeResponse, AdminRangeReplicaSetView, AdminReadClusterVersionsRequest,
-    AdminReadClusterVersionsResponse, AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
+    read_frame, write_frame, AdminAddLearnerRequest, AdminAuditTailEntry,
+    AdminChangeMembershipRequest, AdminClusterChange, AdminClusterChangeRequest, AdminError,
+    AdminGroupCursorView, AdminInitRequest, AdminLeaseView, AdminMembershipResponse,
+    AdminProposeRequest, AdminProposeResponse, AdminRangeReplicaSetView, AdminReadAuditTailRequest,
+    AdminReadAuditTailResponse, AdminReadClusterVersionsRequest, AdminReadClusterVersionsResponse,
+    AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationRequest, AdminReadPromotionAttestationResponse,
     AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaSetRequest,
     AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsRequest,
@@ -67,6 +68,7 @@ pub use wire::{
     VtpmFrame, WireLogId, KIND_ADMIN_ADD_LEARNER_REQ, KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
     KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ERROR, KIND_ADMIN_INIT_REQ,
     KIND_ADMIN_MEMBERSHIP_RESP, KIND_ADMIN_PROPOSE_REQ, KIND_ADMIN_PROPOSE_RESP,
+    KIND_ADMIN_READ_AUDIT_TAIL_REQ, KIND_ADMIN_READ_AUDIT_TAIL_RESP,
     KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ, KIND_ADMIN_READ_CLUSTER_VERSIONS_RESP,
     KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
     KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ, KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
@@ -76,6 +78,6 @@ pub use wire::{
     KIND_ADMIN_READ_SEGMENT_PLACEMENT_REQ, KIND_ADMIN_READ_SEGMENT_PLACEMENT_RESP,
     KIND_ADMIN_STATUS_REQ, KIND_ADMIN_STATUS_RESP, KIND_APPEND_REQ, KIND_APPEND_RESP,
     KIND_INSTALL_REQ, KIND_INSTALL_RESP, KIND_PEER_VERSION_REQ, KIND_PEER_VERSION_RESP,
-    KIND_VOTE_REQ, KIND_VOTE_RESP, MAX_ADMIN_MEMBERSHIP_NODES, MAX_CLUSTER_VERSION_NODES,
-    MAX_FRAME_BYTES, VTPM_MAGIC, VTPM_VERSION,
+    KIND_VOTE_REQ, KIND_VOTE_RESP, MAX_ADMIN_MEMBERSHIP_NODES, MAX_AUDIT_TAIL_PER_READ,
+    MAX_CLUSTER_VERSION_NODES, MAX_FRAME_BYTES, VTPM_MAGIC, VTPM_VERSION,
 };

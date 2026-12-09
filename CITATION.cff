@@ -11,9 +11,9 @@ authors:
     given-names: Tamir
 repository-code: "https://github.com/allamiro/vtop-engine"
 url: "https://github.com/allamiro/vtop-engine"
-license: MIT
-version: "0.11.1"
-date-released: "2026-11-23"
+license: AGPL-3.0-only
+version: "0.12.0-rc.1"
+date-released: "2026-12-09"
 keywords:
   - telemetry
   - object storage

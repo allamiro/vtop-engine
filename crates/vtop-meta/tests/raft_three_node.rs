@@ -2412,6 +2412,139 @@ async fn a_follower_and_a_leader_below_the_level_never_wrap() {
     assert_eq!(logged_kinds(cluster.leader()).len(), before);
 }
 
+/// #706: the tail is read back through the leader (frames 34 and 35). Below
+/// level 9 the read answers an empty tail and names the level; from level 9
+/// it returns exactly what the leader's state holds, oldest first, in pages
+/// that join to the whole, and a follower redirects rather than answer from
+/// its own copy.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_tail_is_read_back_through_the_leader_in_pages() {
+    use vtop_meta::transport::admin::ProposalCaller;
+    use vtop_meta::transport::authz::AdminIdentity;
+    use vtop_meta::transport::wire::{AdminAuditTailEntry, AdminReadAuditTailRequest};
+    use vtop_meta::{AdminHandler, OpenraftConsensus, ATTRIBUTED_COMMANDS_FEATURE_LEVEL};
+
+    let seed = SEED ^ 0x7061;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader_id = cluster.leader_id();
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone())
+        .with_member_probe(this_build());
+    consensus.set_leader_clock(|| 1_750_000_000_777);
+    async fn read(
+        consensus: &OpenraftConsensus,
+        after_index: u64,
+        limit: u32,
+    ) -> vtop_meta::TransportResult<vtop_meta::transport::wire::AdminReadAuditTailResponse> {
+        AdminHandler::read_audit_tail(consensus, AdminReadAuditTailRequest { after_index, limit })
+            .await
+    }
+
+    // Below level 9: nothing is recorded, and the read says at which level
+    // the cluster runs.
+    let below = read(&consensus, 0, 256)
+        .await
+        .unwrap_or_else(|e| panic!("read below level 9 (seed={seed:#x}): {e}"));
+    assert!(below.feature_level < ATTRIBUTED_COMMANDS_FEATURE_LEVEL);
+    assert_eq!(below.served_by, leader_id);
+    assert_eq!((below.held, below.oldest_index), (0, None));
+    assert!(below.entries.is_empty() && !below.truncated);
+
+    let env = cluster.envelope();
+    let raised = consensus
+        .propose(MetadataCommand::SetFeatureLevel {
+            env,
+            feature_level: ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("raise to level 9 (seed={seed:#x}): {e}"));
+    let mut last = raised.log_id.index;
+    let alice = ProposalCaller {
+        identity: AdminIdentity::Named("ops-alice".to_owned()),
+        peer: Some("192.0.2.44".parse().unwrap()),
+    };
+    for node in 0x7101..=0x7103u128 {
+        let env = cluster.envelope();
+        let committed =
+            AdminHandler::propose_as(&consensus, register_cmd(env, Uuid::from_u128(node)), &alice)
+                .await
+                .unwrap_or_else(|e| panic!("propose_as seed={seed:#x}: {e}"));
+        last = committed.log_id.index;
+    }
+    let _ = cluster.leader().raft.trigger().heartbeat().await;
+    cluster.wait_applied_at_least(last - 1).await;
+
+    let held = audit_tail_of(cluster.leader());
+    assert_eq!(held.len(), 3, "seed={seed:#x}");
+    let whole = read(&consensus, 0, 256).await.unwrap();
+    assert_eq!(whole.feature_level, ATTRIBUTED_COMMANDS_FEATURE_LEVEL);
+    assert_eq!(whole.served_by, leader_id);
+    assert_eq!(whole.held, 3);
+    assert_eq!(whole.oldest_index, Some(held[0].0));
+    assert!(!whole.truncated);
+    assert!(whole.read_at_applied_index >= held[2].0);
+    let as_read: Vec<_> = whole
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            AdminAuditTailEntry::Known {
+                apply_index,
+                record,
+            } => (*apply_index, record.clone()),
+            other => panic!("this build wrote an entry it cannot read: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        as_read, held,
+        "the read is the leader's tail (seed={seed:#x})"
+    );
+
+    // Pages of two join to the whole; the last says nothing is left.
+    let first = read(&consensus, 0, 2).await.unwrap();
+    assert_eq!(first.entries.len(), 2);
+    assert!(first.truncated);
+    let next = read(&consensus, first.entries[1].apply_index(), 2)
+        .await
+        .unwrap();
+    assert_eq!(next.entries.len(), 1);
+    assert!(!next.truncated);
+    let joined: Vec<_> = first.entries.into_iter().chain(next.entries).collect();
+    assert_eq!(joined, whole.entries);
+    // A limit of zero reads nothing and says more is there; a limit above
+    // the page bound is clamped, not refused.
+    let none = read(&consensus, 0, 0).await.unwrap();
+    assert!(none.entries.is_empty() && none.truncated);
+    assert_eq!(
+        read(&consensus, 0, u32::MAX).await.unwrap().entries,
+        whole.entries
+    );
+    assert!(read(&consensus, held[2].0, 256)
+        .await
+        .unwrap()
+        .entries
+        .is_empty());
+
+    // A follower does not answer from its own copy: it names the leader.
+    let follower_id = [1u64, 2, 3]
+        .into_iter()
+        .find(|id| *id != leader_id)
+        .unwrap();
+    let follower = OpenraftConsensus::new(cluster.nodes[&follower_id].raft.clone())
+        .with_store(cluster.nodes[&follower_id].store.clone());
+    let refused = AdminHandler::read_audit_tail(
+        &follower,
+        AdminReadAuditTailRequest {
+            after_index: 0,
+            limit: 256,
+        },
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(vtop_meta::TransportError::NotLeader { .. })),
+        "a follower answered the tail read (seed={seed:#x}): {refused:?}"
+    );
+}
+
 /// #706: from level 9 an operator's raise of the level is attributed like any
 /// audited command, and the wrapper must not carry it past the check of the
 /// metadata members that a bare raise gets.

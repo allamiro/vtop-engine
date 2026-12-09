@@ -866,6 +866,75 @@ impl AdminReadClusterVersions for OpenraftConsensus {
     }
 }
 
+/// Linearizable read of the tail of attributed commands (#706), its own
+/// trait as the other reads are.
+#[async_trait]
+pub trait AdminReadAuditTail: Send + Sync {
+    async fn read_audit_tail(
+        &self,
+        after_index: u64,
+        limit: u32,
+    ) -> ConsensusResult<crate::transport::wire::AdminReadAuditTailResponse>;
+}
+
+#[async_trait]
+impl AdminReadAuditTail for OpenraftConsensus {
+    async fn read_audit_tail(
+        &self,
+        after_index: u64,
+        limit: u32,
+    ) -> ConsensusResult<crate::transport::wire::AdminReadAuditTailResponse> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(ConsensusError::Message(
+                "this node was built without applied state and cannot serve reads".to_owned(),
+            ));
+        };
+        // Fence FIRST, as every admin read does: an export from a lagging
+        // copy would end before the newest entries, and the next export,
+        // starting where this one ended, would never ask for them again.
+        self.raft
+            .ensure_linearizable()
+            .await
+            .map_err(classify_read_error)?;
+        let served_by = self.raft.metrics().borrow().id;
+        // The caller's maximum, capped at the page bound; zero is zero, as
+        // for the transition read.
+        let limit = usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .min(crate::transport::wire::MAX_AUDIT_TAIL_PER_READ);
+        Ok(store.with_storage(|storage| {
+            let read_at_applied_index = storage.last_applied();
+            let state = storage.state();
+            let mut held = 0u32;
+            let mut oldest_index = None;
+            for (index, _) in state.audit_tail() {
+                held = held.saturating_add(1);
+                oldest_index.get_or_insert(index);
+            }
+            let mut above = state.audit_tail_after(after_index);
+            let entries = above
+                .by_ref()
+                .take(limit)
+                .map(
+                    |(apply_index, record)| crate::transport::wire::AdminAuditTailEntry::Known {
+                        apply_index,
+                        record: record.clone(),
+                    },
+                )
+                .collect();
+            crate::transport::wire::AdminReadAuditTailResponse {
+                feature_level: state.feature_level(),
+                served_by,
+                held,
+                oldest_index,
+                truncated: above.next().is_some(),
+                read_at_applied_index,
+                entries,
+            }
+        }))
+    }
+}
+
 /// Linearizable read of a range's recorded replica set (#553), its own
 /// trait as the other reads are.
 #[async_trait]
@@ -1475,6 +1544,15 @@ impl AdminHandler for OpenraftConsensus {
         request: crate::transport::wire::AdminReadClusterVersionsRequest,
     ) -> TransportResult<crate::transport::wire::AdminReadClusterVersionsResponse> {
         AdminReadClusterVersions::read_cluster_versions(self, request.include_nodes)
+            .await
+            .map_err(to_transport_error)
+    }
+
+    async fn read_audit_tail(
+        &self,
+        request: crate::transport::wire::AdminReadAuditTailRequest,
+    ) -> TransportResult<crate::transport::wire::AdminReadAuditTailResponse> {
+        AdminReadAuditTail::read_audit_tail(self, request.after_index, request.limit)
             .await
             .map_err(to_transport_error)
     }

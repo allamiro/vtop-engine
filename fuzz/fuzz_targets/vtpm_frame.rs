@@ -6,9 +6,10 @@
 //!
 //! The input goes through the frame decoder as sent and with its checksum
 //! repaired; a frame that decodes has its payload decoded by its kind, the
-//! way the peer and admin servers dispatch it, the request-id membership
-//! request #706 adds (kind 33) included: any client on the admin port sends
-//! it.
+//! way the peer and admin servers dispatch it, the frames #706 adds included:
+//! the request-id membership request (kind 33), which any client on the admin
+//! port sends, and the audit-tail read (kinds 34 and 35), whose reply an admin
+//! client decodes from whichever node answers.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -73,7 +74,23 @@ fn decode_payload(kind: u16, payload: &[u8]) {
             drop(AdminReadPromotionAttestationResponse::decode(payload))
         }
         KIND_ADMIN_CLUSTER_CHANGE_REQ => drop(AdminClusterChangeRequest::decode(payload)),
+        KIND_ADMIN_READ_AUDIT_TAIL_REQ => drop(AdminReadAuditTailRequest::decode(payload)),
+        KIND_ADMIN_READ_AUDIT_TAIL_RESP => check_audit_tail(payload),
         _ => {}
+    }
+}
+
+/// An audit-tail reply that decodes re-encodes to the same bytes, entries
+/// from a newer release included: a relay must not lose them.
+fn check_audit_tail(payload: &[u8]) {
+    if let Ok(response) = AdminReadAuditTailResponse::decode(payload) {
+        let encoded = response
+            .encode()
+            .expect("an audit-tail reply that decodes also encodes");
+        assert_eq!(
+            encoded, payload,
+            "an audit-tail reply re-encoded differently"
+        );
     }
 }
 

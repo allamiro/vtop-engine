@@ -619,6 +619,78 @@ pub struct AuditEntryRecord {
     pub outcome: AttributedOutcome,
 }
 
+impl AuditEntryRecord {
+    /// The entry's bytes after its value tag: what a snapshot stores under
+    /// value tag 26, and what the audit-tail read carries for each entry
+    /// (#706), so the two can never drift apart.
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        put_uuid(out, self.request_id);
+        put_i64(out, self.issued_at_ms);
+        self.attribution.encode_into(out)?;
+        put_u8(out, SUBJECT_COMMAND);
+        put_u16(out, self.subject_kind);
+        put_bytes32(out, &self.subject_digest);
+        match self.outcome {
+            AttributedOutcome::Applied => put_u8(out, OUTCOME_APPLIED),
+            AttributedOutcome::Rejected { error_kind } => {
+                put_u8(out, OUTCOME_REJECTED);
+                put_u16(out, error_kind);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_from(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+        let request_id = reader.uuid("audit entry request id")?;
+        let issued_at_ms = reader.i64("audit entry issued-at millis")?;
+        let attribution = Attribution::decode_from(reader)?;
+        let subject_tag = reader.u8("attribution subject")?;
+        if subject_tag != SUBJECT_COMMAND {
+            return Err(CodecError::UnknownTag {
+                what: "attribution subject",
+                tag: u32::from(subject_tag),
+            });
+        }
+        let subject_kind = reader.u16("audit entry subject kind")?;
+        // Depth one, as in the log: apply never attributes an attribution,
+        // so a record naming one was not written by it.
+        if subject_kind == 0 || subject_kind == COMMAND_KIND_ATTRIBUTED {
+            return Err(CodecError::InvalidValue {
+                what: "audit entry",
+                reason: "the attributed command's kind is not a command's",
+            });
+        }
+        let subject_digest = reader.bytes32("audit entry subject digest")?;
+        let outcome = match reader.u8("audit outcome")? {
+            OUTCOME_APPLIED => AttributedOutcome::Applied,
+            OUTCOME_REJECTED => {
+                let error_kind = reader.u16("audit entry error kind")?;
+                if error_kind == 0 {
+                    return Err(CodecError::InvalidValue {
+                        what: "audit entry",
+                        reason: "a rejection names no error kind",
+                    });
+                }
+                AttributedOutcome::Rejected { error_kind }
+            }
+            other => {
+                return Err(CodecError::UnknownTag {
+                    what: "audit outcome",
+                    tag: u32::from(other),
+                });
+            }
+        };
+        Ok(AuditEntryRecord {
+            request_id,
+            issued_at_ms,
+            attribution,
+            subject_kind,
+            subject_digest,
+            outcome,
+        })
+    }
+}
+
 /// The digest an [`AuditEntryRecord`] keeps of its command, and the command's
 /// wire kind; `None` for a command that cannot be encoded (never one a log
 /// holds).
@@ -988,19 +1060,7 @@ impl MetaValue {
             }
             MetaValue::AuditEntry(entry) => {
                 put_u8(&mut out, VALUE_TAG_AUDIT_ENTRY);
-                put_uuid(&mut out, entry.request_id);
-                put_i64(&mut out, entry.issued_at_ms);
-                entry.attribution.encode_into(&mut out)?;
-                put_u8(&mut out, SUBJECT_COMMAND);
-                put_u16(&mut out, entry.subject_kind);
-                put_bytes32(&mut out, &entry.subject_digest);
-                match entry.outcome {
-                    AttributedOutcome::Applied => put_u8(&mut out, OUTCOME_APPLIED),
-                    AttributedOutcome::Rejected { error_kind } => {
-                        put_u8(&mut out, OUTCOME_REJECTED);
-                        put_u16(&mut out, error_kind);
-                    }
-                }
+                entry.encode_into(&mut out)?;
             }
         }
         Ok(out)
@@ -1420,53 +1480,7 @@ impl MetaValue {
                 MetaValue::NodeVersion(report)
             }
             VALUE_TAG_AUDIT_ENTRY => {
-                let request_id = reader.uuid("audit entry request id")?;
-                let issued_at_ms = reader.i64("audit entry issued-at millis")?;
-                let attribution = Attribution::decode_from(&mut reader)?;
-                let subject_tag = reader.u8("attribution subject")?;
-                if subject_tag != SUBJECT_COMMAND {
-                    return Err(CodecError::UnknownTag {
-                        what: "attribution subject",
-                        tag: u32::from(subject_tag),
-                    });
-                }
-                let subject_kind = reader.u16("audit entry subject kind")?;
-                // Depth one, as in the log: apply never attributes an
-                // attribution, so a record naming one was not written by it.
-                if subject_kind == 0 || subject_kind == COMMAND_KIND_ATTRIBUTED {
-                    return Err(CodecError::InvalidValue {
-                        what: "audit entry",
-                        reason: "the attributed command's kind is not a command's",
-                    });
-                }
-                let subject_digest = reader.bytes32("audit entry subject digest")?;
-                let outcome = match reader.u8("audit outcome")? {
-                    OUTCOME_APPLIED => AttributedOutcome::Applied,
-                    OUTCOME_REJECTED => {
-                        let error_kind = reader.u16("audit entry error kind")?;
-                        if error_kind == 0 {
-                            return Err(CodecError::InvalidValue {
-                                what: "audit entry",
-                                reason: "a rejection names no error kind",
-                            });
-                        }
-                        AttributedOutcome::Rejected { error_kind }
-                    }
-                    other => {
-                        return Err(CodecError::UnknownTag {
-                            what: "audit outcome",
-                            tag: u32::from(other),
-                        });
-                    }
-                };
-                MetaValue::AuditEntry(AuditEntryRecord {
-                    request_id,
-                    issued_at_ms,
-                    attribution,
-                    subject_kind,
-                    subject_digest,
-                    outcome,
-                })
+                MetaValue::AuditEntry(AuditEntryRecord::decode_from(&mut reader)?)
             }
             other => {
                 return Err(CodecError::UnknownTag {
@@ -2112,6 +2126,31 @@ impl MetaStateMachine {
                 }
                 .encode(),
             )
+            .filter_map(|(key, value)| match (MetaKey::decode(key), value) {
+                (Ok(MetaKey::AuditEntry { apply_index }), MetaValue::AuditEntry(entry)) => {
+                    Some((apply_index, entry))
+                }
+                _ => None,
+            })
+    }
+
+    /// The tail's entries recorded above `after_index`, oldest first (#706):
+    /// what the audit-tail read pages through. Starts at the key, so a page
+    /// near the top of the tail does not walk the entries below it.
+    pub fn audit_tail_after(
+        &self,
+        after_index: u64,
+    ) -> impl Iterator<Item = (u64, &AuditEntryRecord)> {
+        // Above u64::MAX there is nothing: an empty range, not a wrap to 0.
+        let low = after_index
+            .checked_add(1)
+            .map(|apply_index| MetaKey::AuditEntry { apply_index }.encode());
+        let high = MetaKey::AuditEntry {
+            apply_index: u64::MAX,
+        }
+        .encode();
+        low.into_iter()
+            .flat_map(move |low| self.records.range(low..=high.clone()))
             .filter_map(|(key, value)| match (MetaKey::decode(key), value) {
                 (Ok(MetaKey::AuditEntry { apply_index }), MetaValue::AuditEntry(entry)) => {
                     Some((apply_index, entry))
@@ -12240,6 +12279,33 @@ mod attributed_tail_tests {
         assert_eq!(
             machine.encode_snapshot().unwrap(),
             twin.encode_snapshot().unwrap()
+        );
+    }
+
+    /// The audit-tail read pages by log index (#706): what lies above the
+    /// index asked for, oldest first, whatever other entries the log holds in
+    /// between, and nothing above the top of the index space.
+    #[test]
+    fn the_tail_is_read_above_an_index_oldest_first() {
+        let mut machine = MetaStateMachine::new();
+        machine.apply(3, &by("ops-alice", register(1, 10)));
+        machine.apply(4, &register(2, 10));
+        machine.apply(7, &by("ops-bob", register(3, 10)));
+        machine.apply(9, &by("ops-carol", register(4, 10)));
+        let above = |after: u64| {
+            machine
+                .audit_tail_after(after)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(above(0), vec![3, 7, 9]);
+        assert_eq!(above(3), vec![7, 9], "the index asked for is not repeated");
+        assert_eq!(above(5), vec![7, 9]);
+        assert_eq!(above(9), Vec::<u64>::new());
+        assert_eq!(above(u64::MAX), Vec::<u64>::new());
+        assert_eq!(
+            machine.audit_tail_after(0).collect::<Vec<_>>(),
+            machine.audit_tail().collect::<Vec<_>>()
         );
     }
 
