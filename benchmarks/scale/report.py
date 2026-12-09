@@ -64,7 +64,8 @@ ELSEWHERE = (
     ("Records per second per engine core", "no committed run reports throughput per core"),
     (
         "Memory per Kafka partition or per stream at steady state",
-        "the scale runs record each command's peak memory against the file count, not memory per stream over time",
+        "the scale runs record each command's peak memory against file count and data volume, "
+        "not memory per stream over time",
     ),
     ("Ledger growth with pruning (`vtopctl prune-ledger`) over time", "no run prunes"),
     ("Kafka partitions per engine", "no run varies the partition count against one engine"),
@@ -322,10 +323,15 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
         "section 11 of [Production HA](../PRODUCTION_HA.md); where a row here and a starting point there "
         "disagree, the row is the measurement.",
         "",
+        "The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval "
+        "and the poll's own query time; the interval is "
+        "0.1 s at 10,000 files or fewer, growing with the ledger to 10 s at a million. Each archive step's "
+        "detail names the interval it was polled at.",
+        "",
         "## Measured",
         "",
     ]
-    if not rows:
+    if not runs:
         out += [
             "> [!NOTE]",
             "> Nothing is measured yet: no run is committed under "
@@ -335,7 +341,17 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
             "the maintainer's to take and commit.",
             "",
         ]
-    else:
+    elif not rows:
+        # A committed run in which nothing passed is still a measurement: the per-point table below says where
+        # and why each step failed, which is the evidence for the limit.
+        out += [
+            "> [!NOTE]",
+            f"> No step finished cleanly at any point of the {len(runs)} committed run(s), so no figure is "
+            "stated. Every point's outcome and the reason it failed are under "
+            "[Every measured point](#every-measured-point).",
+            "",
+        ]
+    if rows:
         out += [
             "| what | measured | conditions | tested up to | not tested | measurement |",
             "|---|---|---|---|---|---|",
@@ -349,6 +365,7 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
                 + f" | {link(row.source)}, point {row.point} |"
             )
         out.append("")
+    if runs:
         out += ["## Every measured point", ""]
         for run in runs:
             env = run["environment"]
@@ -398,7 +415,12 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
     if not rows:
         out.append(
             "- **File count and data volume** (discovery, archive, coverage audit and scrub cost, "
-            "ledger size, memory): the harness exists, no run is committed."
+            "ledger size, memory): "
+            + (
+                "the harness exists, no run is committed."
+                if not runs
+                else "the committed runs have no point at which a step finished cleanly."
+            )
         )
     for what, why in ELSEWHERE:
         out.append(f"- **{what}**: {why}.")

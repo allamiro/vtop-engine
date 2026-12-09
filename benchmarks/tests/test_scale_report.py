@@ -53,7 +53,9 @@ POINTS = ((1000, 4096), (10000, 4096), (100000, 4096))
 
 
 def write_run(repo, run_id="scale-files-a", points=POINTS, fail_from=None, complete=True, fail_step="scrub"):
-    """A run directory in the harness's own format. Point `fail_from` and later fail at `fail_step`."""
+    """A run directory in the harness's own format. Point `fail_from` and later fail at `fail_step` (a step, or a
+    tuple of steps)."""
+    fail_steps = (fail_step,) if isinstance(fail_step, str) else tuple(fail_step)
     run_dir = os.path.join(repo, report.RESULTS, run_id)
     os.makedirs(run_dir)
     env = {
@@ -82,7 +84,7 @@ def write_run(repo, run_id="scale-files-a", points=POINTS, fail_from=None, compl
         for step in schema.STEPS_ORDER:
             if blocked:
                 outcome = "skipped"
-            elif failing and step == fail_step:
+            elif failing and step in fail_steps:
                 outcome = "failed"
                 blocked = step == "archive"
             else:
@@ -104,7 +106,7 @@ def write_run(repo, run_id="scale-files-a", points=POINTS, fail_from=None, compl
                 }
             )
         harness.append_csv(os.path.join(run_dir, schema.STEPS), schema.STEP_COLUMNS, steps)
-        archived = not (failing and fail_step == "archive")
+        archived = not (failing and "archive" in fail_steps)
         harness.append_csv(
             os.path.join(run_dir, schema.POINTS),
             schema.POINT_COLUMNS,
@@ -123,7 +125,7 @@ def write_run(repo, run_id="scale-files-a", points=POINTS, fail_from=None, compl
                     "state_wal_bytes": 4096 if archived else "",
                     "store_files": files * 4 if archived else "",
                     "store_bytes": files * 9000 if archived else "",
-                    "detail": f"not ok: {fail_step}" if failing else "every step ok",
+                    "detail": f"not ok: {', '.join(fail_steps)}" if failing else "every step ok",
                 }
             ],
         )
@@ -244,6 +246,79 @@ def test_refuses_a_committed_run_with_a_foreign_header(repo):
         report.write_page(repo)
 
 
+def rewrite(path, edit):
+    with open(path, encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(edit(text))
+
+
+def last_line_cut(text):
+    lines = text.rstrip("\n").split("\n")
+    lines[-1] = ",".join(lines[-1].split(",")[:4])
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize(
+    "name, edit, why",
+    [
+        # A truncated last line: DictReader fills the missing fields with None.
+        (schema.STEPS, last_line_cut, "fewer fields than the header"),
+        (schema.POINTS, last_line_cut, "fewer fields than the header"),
+        # A stray delimiter: DictReader files the extra field under the key None.
+        (schema.STEPS, lambda t: t.rstrip("\n") + ",extra\n", "more fields than the header"),
+        (schema.POINTS, lambda t: t.replace("every step ok", "every step ok,extra", 1), "more fields than the header"),
+        (schema.POINTS, lambda t: t.replace(",1.000,", ",soon,", 1), "seed_seconds='soon' is not a finite"),
+        (
+            schema.STEPS,
+            lambda t: t.replace(",100,", ",never,", 1),
+            "timeout_seconds='never' is not a finite, non-negative number",
+        ),
+        (schema.POINTS, lambda t: t.replace(",1.000,", ",nan,", 1), "seed_seconds='nan' is not a finite"),
+        (schema.STEPS, lambda t: t.replace(",100,", ",inf,", 1), "timeout_seconds='inf' is not a finite"),
+        (schema.STEPS, lambda t: t.replace(",0.400,", ",-0.400,", 1), "user_cpu_seconds='-0.400' is not a finite"),
+        # A broken quote: without strict parsing the first two fold the rest of the file into one field.
+        (schema.STEPS, lambda t: t.rstrip("\n") + ',"unterminated\n', "cannot be read"),
+        (schema.STEPS, lambda t: t.replace(",ok detail", ',"ok" detail', 1), "cannot be read"),
+    ],
+)
+def test_refuses_a_damaged_row_naming_it(repo, name, edit, why):
+    run_dir = write_run(repo)
+    rewrite(os.path.join(run_dir, name), edit)
+    with pytest.raises(schema.RunRefused, match=re.escape(why)):
+        schema.load_run(run_dir)
+    assert harness.check(run_dir) == 2
+
+
+@pytest.mark.parametrize("data", [b"\xff\xfe not utf-8\n", b"point,files\x00\n"])
+def test_refuses_a_csv_that_is_not_utf8_text_or_holds_a_nul(repo, data):
+    run_dir = write_run(repo)
+    path = os.path.join(run_dir, schema.STEPS)
+    with open(path, "rb") as handle:
+        original = handle.read()
+    with open(path, "wb") as handle:
+        handle.write(data + original if data.startswith(b"\xff") else original + data)
+    with pytest.raises(schema.RunRefused, match="steps.csv"):
+        schema.load_run(run_dir)
+    assert harness.check(run_dir) == 2
+
+
+@pytest.mark.parametrize("code", ["1", ""])
+def test_refuses_an_ok_step_that_did_not_exit_0(repo, code):
+    run_dir = write_run(repo, points=((1000, 4096),))
+    path = os.path.join(run_dir, schema.STEPS)
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.read().split("\n")
+    cells = lines[1].split(",")
+    assert cells[3] == "discover" and cells[9] == "0"
+    cells[9] = code
+    lines[1] = ",".join(cells)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+    with pytest.raises(schema.RunRefused, match="step discover is ok but exit_code is"):
+        schema.load_run(run_dir)
+
+
 def test_render_refuses_a_row_whose_csv_is_not_committed(repo):
     run = schema.load_run(write_run(repo))
     with pytest.raises(report.Refused, match="no committed CSV behind them"):
@@ -309,6 +384,33 @@ def test_a_step_that_never_passed_draws_no_row(repo):
     commit(repo)
     rows = report.rows_for(report.load_committed(repo)[0])
     assert [row.what for row in rows] == ["File discovery (`vtopctl discover`)"]
+
+
+def test_a_committed_run_in_which_nothing_passed_still_shows_every_point(repo):
+    # Discovery and the archive fail at every point, so no step passed anywhere and no row is drawn; the run
+    # is still committed, and its failures are the evidence for where the tested range ends.
+    write_run(repo, fail_from=0, fail_step=("discover", "archive"))
+    commit(repo)
+    assert report.rows_for(report.load_committed(repo)[0]) == []
+    report.write_page(repo)
+    text = page(repo)
+    assert "Nothing is measured yet" not in text
+    assert "no run is committed" not in text
+    assert "No step finished cleanly at any point of the 1 committed run(s)" in text
+    points = text.split("## Every measured point", 1)[1].split("## Not measured yet", 1)[0]
+    assert "### scale-files-a" in points
+    for index in range(len(POINTS)):
+        assert f"| {index} | " in points
+    assert points.count("| failed |") == 2 * len(POINTS)
+    assert points.count("| skipped |") == (len(schema.STEPS_ORDER) - 2) * len(POINTS)
+    assert "the committed runs have no point at which a step finished cleanly" in text
+
+
+def test_the_page_states_the_archive_poll_resolution(repo):
+    report.write_page(repo)
+    text = page(repo)
+    assert "late by up to one poll interval" in text
+    assert harness.poll_seconds(10_000) == 0.1 and harness.poll_seconds(1_000_000) == 10.0
 
 
 def test_the_archive_row_states_its_throughput_from_the_same_point(repo):
@@ -377,3 +479,24 @@ def test_ci_fails_on_a_stale_sizing_page():
     assert "scale/report.py" in job and "git status --porcelain -- ../docs/operate/sizing.md" in job
     filt = re.search(r"^ +benchmarks:\n((?: +- .*\n| +#.*\n)+)", text, re.M).group(1)
     assert "'docs/operate/sizing.md'" in filt, "a hand edit to the page alone must run the drift check"
+
+
+def _workspace_deps(crate):
+    """The workspace crates `crate` links (its [dependencies], not dev-dependencies)."""
+    with open(os.path.join(REPO, "crates", crate, "Cargo.toml"), encoding="utf-8") as handle:
+        text = handle.read()
+    deps = re.search(r"^\[dependencies\]\n(.*?)(?=^\[|\Z)", text, re.S | re.M).group(1)
+    return set(re.findall(r"^(vtop-[a-z0-9-]+)\s*=", deps, re.M))
+
+
+def test_the_smoke_runs_on_a_change_to_any_crate_linked_into_vtopctl():
+    # A crate missing from the filter changes the vtopctl the smoke runs without running it.
+    linked, todo = set(), ["vtop-cli"]
+    while todo:
+        crate = todo.pop()
+        if crate not in linked:
+            linked.add(crate)
+            todo.extend(_workspace_deps(crate))
+    filt = re.search(r"^ +scale_smoke:\n((?: +- .*\n| +#.*\n)+)", ci_text(), re.M).group(1)
+    missing = sorted(c for c in linked if f"'crates/{c}/**'" not in filt)
+    assert not missing, f"scale_smoke's path filter does not cover {missing}"

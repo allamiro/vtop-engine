@@ -493,14 +493,22 @@ jobs:
               - 'scripts/restore-drill.sh'
               - 'docs/operate/backup-and-recovery.md'
               - '.github/workflows/ci.yml'
-            # The scale harness's smoke (#736): the engine code its commands
-            # run, as for the restore drill, and the harness itself.
+            # The scale harness's smoke (#736): every crate linked into the
+            # vtopctl it runs (vtop-cli and its workspace dependencies, direct
+            # and through vtop-core), so a change to any of them runs it, and
+            # the harness itself.
             scale_smoke:
               - 'crates/vtop-state/**'
               - 'crates/vtop-core/**'
               - 'crates/vtop-adapters/**'
               - 'crates/vtop-upload/**'
               - 'crates/vtop-cli/**'
+              - 'crates/vtop-log/**'
+              - 'crates/vtop-meta/**'
+              - 'crates/vtop-broker/**'
+              - 'crates/vtop-observe/**'
+              - 'crates/vtop-protocol/**'
+              - 'crates/vtop-surface/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'

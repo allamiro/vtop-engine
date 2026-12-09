@@ -5,7 +5,9 @@
     results/<run-id>/steps.csv          one row per point and measured step: wall time, peak RSS, CPU, outcome
 
 `load_run` refuses (RunRefused, with every problem listed) a directory that is not a complete run: a missing
-file, a header that is not this schema's, a value that does not parse, a planned point or step with no row.
+file, a file that is not UTF-8 text or not CSV, a header that is not this schema's, a row with more or fewer
+fields than the header, a value that does not parse, an `ok` step that did not exit 0, a planned point or step
+with no row.
 `run.py --check` and `report.py` call it, so a run the harness wrote and the page the generator draws from it
 cannot disagree about what a row means.
 """
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 from typing import Any
 
@@ -73,6 +76,7 @@ STEP_COLUMNS = (
 )
 
 _POINT_INTS = ("point", "files", "file_bytes", "total_bytes", "files_per_dir")
+_POINT_FLOATS = ("seed_seconds",)
 # Measured after the archive; empty when the archive failed before anything could be counted.
 _POINT_OPTIONAL_INTS = (
     "ledger_rows",
@@ -82,6 +86,7 @@ _POINT_OPTIONAL_INTS = (
     "store_files",
     "store_bytes",
 )
+_STEP_FLOATS = ("timeout_seconds",)
 _STEP_OPTIONAL_FLOATS = ("wall_seconds", "user_cpu_seconds", "sys_cpu_seconds")
 _STEP_OPTIONAL_INTS = ("peak_rss_bytes", "exit_code")
 
@@ -108,36 +113,58 @@ def _int(value: str) -> int:
     return int(value)
 
 
+def _seconds(value: str) -> float:
+    # float() also takes "nan", "inf" and "-1", none of which the harness writes for a time or a limit.
+    out = float(value)
+    if not math.isfinite(out) or out < 0:
+        raise ValueError(value)
+    return out
+
+
 def _parse(
-    row: dict[str, str],
+    row: dict[str, Any],
     ints: tuple[str, ...],
     optional_ints: tuple[str, ...],
     optional_floats: tuple[str, ...],
     where: str,
     problems: list[str],
+    floats: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    out: dict[str, Any] = dict(row)
+    # csv.DictReader fills a short row's missing fields with None and files a long row's extra fields under
+    # the key None: either is a damaged row (a truncated last line, a stray delimiter), named as such rather
+    # than left to fail as a TypeError in the conversions below.
+    if None in row:
+        problems.append(f"{where}: more fields than the header")
+    short = [key for key, value in row.items() if key is not None and value is None]
+    if short:
+        problems.append(f"{where}: fewer fields than the header (no {', '.join(short)})")
+    out: dict[str, Any] = {key: value for key, value in row.items() if key is not None}
     for key in ints:
         try:
             out[key] = _int(row[key])
         except (TypeError, ValueError):
             problems.append(f"{where}: {key}={row.get(key)!r} is not an integer")
+    for key in floats:
+        try:
+            out[key] = _seconds(row[key])
+        except (TypeError, ValueError):
+            problems.append(f"{where}: {key}={row.get(key)!r} is not a finite, non-negative number")
     for key in optional_ints:
-        if row.get(key, "") == "":
+        if row.get(key, "") in ("", None):
             out[key] = None
             continue
         try:
             out[key] = _int(row[key])
-        except ValueError:
+        except (TypeError, ValueError):
             problems.append(f"{where}: {key}={row[key]!r} is not an integer")
     for key in optional_floats:
-        if row.get(key, "") == "":
+        if row.get(key, "") in ("", None):
             out[key] = None
             continue
         try:
-            out[key] = float(row[key])
-        except ValueError:
-            problems.append(f"{where}: {key}={row[key]!r} is not a number")
+            out[key] = _seconds(row[key])
+        except (TypeError, ValueError):
+            problems.append(f"{where}: {key}={row[key]!r} is not a finite, non-negative number")
     return out
 
 
@@ -145,13 +172,22 @@ def _read_csv(path: str, columns: tuple[str, ...], problems: list[str]) -> list[
     name = os.path.basename(path)
     try:
         with open(path, newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
+            # strict: a broken quote (an unterminated last field, text after a closing quote) is a csv.Error
+            # rather than a field that silently swallows the rest of the file.
+            reader = csv.DictReader(handle, strict=True)
             header = tuple(reader.fieldnames or ())
             if header != columns:
                 problems.append(f"{name}: the header is {list(header)}, not this schema's {list(columns)}")
                 return []
-            return list(reader)
-    except OSError as exc:
+            rows = list(reader)
+        # Python 3.11 and later read a NUL byte into the field instead of raising; the harness never writes one.
+        for i, row in enumerate(rows):
+            if any(isinstance(value, str) and "\0" in value for value in row.values()):
+                problems.append(f"{name} row {i + 2}: holds a NUL byte")
+        return rows
+    except (OSError, ValueError, csv.Error) as exc:
+        # ValueError covers a file that is not UTF-8 (UnicodeDecodeError); csv.Error a broken quote, or a NUL byte
+        # before Python 3.11.
         problems.append(f"{name}: cannot be read ({exc})")
         return []
 
@@ -183,7 +219,7 @@ def load_run(run_dir: str) -> dict[str, Any]:
         problems.append(f"{ENVIRONMENT}: run_id {env.get('run_id')!r} is not the directory's name")
 
     points = [
-        _parse(row, _POINT_INTS, _POINT_OPTIONAL_INTS, (), f"{POINTS} row {i + 2}", problems)
+        _parse(row, _POINT_INTS, _POINT_OPTIONAL_INTS, (), f"{POINTS} row {i + 2}", problems, _POINT_FLOATS)
         for i, row in enumerate(_read_csv(os.path.join(run_dir, POINTS), POINT_COLUMNS, problems))
     ]
     steps = [
@@ -194,6 +230,7 @@ def load_run(run_dir: str) -> dict[str, Any]:
             _STEP_OPTIONAL_FLOATS,
             f"{STEPS} row {i + 2}",
             problems,
+            _STEP_FLOATS,
         )
         for i, row in enumerate(_read_csv(os.path.join(run_dir, STEPS), STEP_COLUMNS, problems))
     ]
@@ -251,6 +288,9 @@ def load_run(run_dir: str) -> dict[str, Any]:
             )
         if s["outcome"] == "ok" and (s["wall_seconds"] is None or s["peak_rss_bytes"] is None):
             problems.append(f"{STEPS}: point {s['point']} step {s['step']} is ok but has no wall time or peak RSS")
+        if s["outcome"] == "ok" and s["exit_code"] != 0:
+            # The harness writes `ok` only for a process that exited 0.
+            problems.append(f"{STEPS}: point {s['point']} step {s['step']} is ok but exit_code is {s['exit_code']!r}")
     for p in points:
         for step in STEPS_ORDER:
             if (p["point"], step) not in seen:

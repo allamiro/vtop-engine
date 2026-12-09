@@ -9,6 +9,7 @@ output parsing, failure paths and CSVs be tested without a Rust build. `SCALE_ST
     scrub-short   `scrub` reports one batch fewer checked than committed
     audit-short   `audit-coverage` reports one source unit fewer than there are files
     no-storage    `audit-coverage --check-storage` omits the storage line
+    idle-work     `process-once` reports a batch, as if the archive had left work behind
     version-fails `--version` exits 1
 """
 
@@ -44,6 +45,10 @@ def ledger(db):
 
 
 def run(cfg):
+    # Before the first commit: the harness sends SIGTERM as soon as its poll sees every file committed, and a
+    # handler installed after the commit would leave a window in which SIGTERM kills the stub (exit -15).
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     files = sorted(glob.glob(cfg["glob"]))
     if MODE in ("exit-early", "stall"):
         files = files[: len(files) // 2]
@@ -63,8 +68,6 @@ def run(cfg):
     if MODE == "exit-early":
         print("engine: stopped", file=sys.stderr)
         return 3
-    stop = []
-    signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     while not stop:
         time.sleep(0.05)
     return 0
@@ -98,7 +101,10 @@ def main(argv):
     if command == "run":
         return run(cfg)
     if command == "process-once":
-        print("no records available for source type File")
+        if MODE == "idle-work":
+            print("b-late  state=source_committed  committed=true  records=1")
+        else:
+            print("no records available for source type File")
         return 0
     if command == "audit-coverage":
         units = len(glob.glob(cfg["glob"])) - (MODE == "audit-short")
