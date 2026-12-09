@@ -54,6 +54,8 @@ than `VERIFIED` is refused. The normative statement is
 - **Any S3-compatible store,** through the native S3 client, or a local
   directory for air-gapped sites.
 
-VTOP is a prototype and reference implementation, published under the MIT
-license. The [known limitations](../reference/limitations.md) list what it
-does not do yet.
+VTOP is a prototype and reference implementation. From v0.12.0-rc.2 its core
+is published under the GNU Affero General Public License v3.0 only
+(AGPL-3.0-only), and is also offered under a commercial license; releases up
+to v0.12.0-rc.1 were published under the MIT license and stay under it. The
+[known limitations](../reference/limitations.md) list what it does not do yet.
