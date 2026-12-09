@@ -1195,8 +1195,28 @@ pub enum ReadRecord {
     /// version 1 record with an action or value from a newer release. Shown
     /// raw with a warning, never dropped.
     Unknown { raw: serde_json::Value, why: String },
-    /// Not JSON at all.
+    /// Not JSON at all, or JSON holding a key serde_json reserves
+    /// ([`RESERVED_JSON_KEY`]), which this build could not write back as
+    /// JSON. Kept as the line's text, never dropped.
     Malformed { line: String, error: String },
+}
+
+/// The map key serde_json uses to carry a raw JSON token through its
+/// serializer. A map holding it is written out as that key's value, unquoted
+/// and unescaped, so a line carrying it would read and then write back as
+/// something that is not JSON (#1003). VTOP never writes it; a line that holds
+/// it is kept as text.
+pub const RESERVED_JSON_KEY: &str = "$serde_json::private::RawValue";
+
+/// Whether `value` holds [`RESERVED_JSON_KEY`] as a key at any depth.
+fn holds_reserved_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .any(|(key, inner)| key == RESERVED_JSON_KEY || holds_reserved_key(inner)),
+        serde_json::Value::Array(items) => items.iter().any(holds_reserved_key),
+        _ => false,
+    }
 }
 
 /// Read one record.
@@ -1210,6 +1230,15 @@ pub fn read_record(line: &str) -> ReadRecord {
             }
         }
     };
+    if holds_reserved_key(&raw) {
+        return ReadRecord::Malformed {
+            line: line.to_owned(),
+            error: format!(
+                "the line holds the key {RESERVED_JSON_KEY:?}, which serde_json reserves; this \
+                 build cannot write such a record back as JSON, so it is kept as text"
+            ),
+        };
+    }
     let version = raw.get("audit_version").and_then(serde_json::Value::as_u64);
     match version {
         Some(v) if v == u64::from(AUDIT_VERSION) => {
@@ -1902,6 +1931,36 @@ mod tests {
         assert!(matches!(
             read_record("not json"),
             ReadRecord::Malformed { .. }
+        ));
+    }
+
+    /// #1003, found by the `audit_record` fuzz target: serde_json writes a
+    /// map holding its reserved raw-value key as that key's value, unquoted,
+    /// so such a line read as a record would write back as something that is
+    /// not JSON. It is kept as text instead, at any depth.
+    #[test]
+    fn a_line_holding_serde_jsons_reserved_key_is_kept_as_text() {
+        let line = r#"{"audit_version":1,"audit_id":"6","time":"2","actor":{"kind":"os","source":""},"action":"ledger.prune","stage":"local","target":{"kind":"l"},"params":{"d":"","$serde_json::private::RawValue":"c"},"outcome":"attempt"}"#;
+        match read_record(line) {
+            ReadRecord::Malformed { line: kept, error } => {
+                assert_eq!(kept, line);
+                assert!(error.contains(RESERVED_JSON_KEY), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut nested: serde_json::Value = serde_json::from_str(&prune_event().to_json()).unwrap();
+        nested["params"]["deep"] = serde_json::json!([{ RESERVED_JSON_KEY: "x" }]);
+        assert!(matches!(
+            read_record(&nested.to_string()),
+            ReadRecord::Malformed { .. }
+        ));
+        // The key's text as a value, not a key, is an ordinary string.
+        let mut as_value: serde_json::Value =
+            serde_json::from_str(&prune_event().to_json()).unwrap();
+        as_value["params"]["note"] = RESERVED_JSON_KEY.into();
+        assert!(matches!(
+            read_record(&as_value.to_string()),
+            ReadRecord::V1(_)
         ));
     }
 
