@@ -2377,11 +2377,15 @@ async fn audited_membership<F, Fut>(
 ) -> Result<vtop_meta::transport::AdminMembershipResponse, String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<
-        Output = Result<vtop_meta::transport::ClusterChangeSent, vtop_meta::TransportError>,
-    >,
+    Fut: std::future::Future<Output = vtop_meta::transport::ClusterChangeSent>,
 {
-    let result = run().await;
+    let sent = run().await;
+    // Said whether the older form then succeeded or not: either way the
+    // endpoint's record has no request id (review of #998).
+    if !sent.request_id_carried {
+        eprintln!("{OLDER_MEMBERSHIP_REQUEST}");
+    }
+    let result = sent.result;
     let outcome = match &result {
         Ok(_) => vtop_observe::audit::Outcome::Success,
         Err(error) if is_refusal(error) => vtop_observe::audit::Outcome::Refused,
@@ -2393,11 +2397,7 @@ where
         event = event.reason(error);
     }
     crate::audit::record_best_effort(&event);
-    let sent = result.map_err(|error| error.to_string())?;
-    if !sent.request_id_carried {
-        eprintln!("{}", OLDER_MEMBERSHIP_REQUEST);
-    }
-    Ok(sent.response)
+    result.map_err(|error| error.to_string())
 }
 
 /// What the operator is told when the metadata node predates request-id

@@ -193,12 +193,13 @@ pub struct ClusterChangeDone {
 }
 
 /// What [`AdminClient::cluster_change_or_older`] sent and got back.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ClusterChangeSent {
-    pub response: AdminMembershipResponse,
+    /// The membership as the answering node sees it, or why it failed.
+    pub result: TransportResult<AdminMembershipResponse>,
     /// `false` when the metadata node predates kind 33 and the operation went
-    /// in its older form: the endpoint's record then has no request id to
-    /// join the client's on.
+    /// in its older form, whether that then succeeded or not: the endpoint's
+    /// record has no request id to join the client's on.
     pub request_id_carried: bool,
 }
 
@@ -1895,29 +1896,28 @@ impl AdminClient {
         &self,
         request_id: uuid::Uuid,
         change: AdminClusterChange,
-    ) -> TransportResult<ClusterChangeSent> {
+    ) -> ClusterChangeSent {
         match self.cluster_change(request_id, change.clone()).await {
-            Ok(response) => Ok(ClusterChangeSent {
-                response,
-                request_id_carried: true,
-            }),
             Err(error) if predates_cluster_change_request(&error) => {
-                let response = match change {
-                    AdminClusterChange::Init(request) => self.init(request.members).await?,
+                let result = match change {
+                    AdminClusterChange::Init(request) => self.init(request.members).await,
                     AdminClusterChange::AddLearner(request) => {
-                        self.add_learner(request.node_id).await?
+                        self.add_learner(request.node_id).await
                     }
                     AdminClusterChange::ChangeMembership(request) => {
                         self.change_membership(request.voters, request.retain_removed_as_learners)
-                            .await?
+                            .await
                     }
                 };
-                Ok(ClusterChangeSent {
-                    response,
+                ClusterChangeSent {
+                    result,
                     request_id_carried: false,
-                })
+                }
             }
-            Err(error) => Err(error),
+            result => ClusterChangeSent {
+                result,
+                request_id_carried: true,
+            },
         }
     }
 
@@ -3029,9 +3029,9 @@ mod tests {
                 Uuid::from_u128(0x706),
                 AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
             )
-            .await
-            .unwrap();
+            .await;
         assert!(!sent.request_id_carried);
+        sent.result.unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             vec![KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ADD_LEARNER_REQ]
@@ -3041,13 +3041,14 @@ mod tests {
             admin_error("unauthorized: ops-mallory is not a configured operator".to_owned())
         })
         .await;
-        let error = candidates(&[(1, refusing)])
+        let sent = candidates(&[(1, refusing)])
             .cluster_change_or_older(
                 Uuid::from_u128(0x707),
                 AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
             )
-            .await
-            .unwrap_err();
+            .await;
+        assert!(sent.request_id_carried);
+        let error = sent.result.unwrap_err();
         assert!(error.to_string().contains("ops-mallory"), "{error}");
         assert_eq!(*seen.lock().unwrap(), vec![KIND_ADMIN_CLUSTER_CHANGE_REQ]);
     }

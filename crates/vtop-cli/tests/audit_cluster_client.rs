@@ -296,7 +296,9 @@ async fn a_membership_request_to_an_older_node_goes_in_the_older_form_and_says_s
     assert_eq!(file[0]["outcome"], "success");
     assert_eq!(file[0]["params"]["node_id"], "4");
     assert!(
-        file[0]["correlation"]["request_id"].is_string(),
+        file[0]["correlation"]["request_id"]
+            .as_str()
+            .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok()),
         "{file:#?}"
     );
     task.abort();

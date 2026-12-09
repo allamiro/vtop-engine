@@ -243,7 +243,11 @@ In Loki, with JSON logs:
 
 A cluster command is read from each metadata node's audit file (or log
 stream): the edge record of the node that served the request and the applied
-records of every replica, joined by `correlation.request_id`.
+records of every replica, joined by `correlation.request_id`. A bootstrap or
+membership change is the exception: its client and edge records share the
+request id, and its edge record and the replicas' applied records share
+`correlation.log_index` and `log_term` (the membership entry has no request
+id).
 
 `--actor ops-alice` matches a record whose actor is `ops-alice` and an applied
 record whose `requested_by` is `certificate:ops-alice` (#706), so one filter

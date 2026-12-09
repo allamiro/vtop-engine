@@ -1643,12 +1643,15 @@ impl AdminHandler for OpenraftConsensus {
         match change {
             AdminClusterChange::Init(request) => {
                 let response = self.init(request.members).await?;
-                // `initialize` answers with no log id: the membership it
-                // wrote is the one the metrics publish once it is accepted,
-                // which `init` has waited for.
-                let log_id =
-                    (*self.raft.metrics().borrow().membership_config.log_id()).map(audit_log_id);
-                Ok(ClusterChangeDone { response, log_id })
+                // `initialize` answers with no log id, but the entry it
+                // appends always has the default one (term 0, index 0):
+                // named directly, not read back from the metrics, where a
+                // membership change committed since would show instead
+                // (review of #998).
+                Ok(ClusterChangeDone {
+                    response,
+                    log_id: Some(audit_log_id(openraft::LogId::default())),
+                })
             }
             AdminClusterChange::AddLearner(request) => {
                 self.add_learner_logged(request.node_id).await
