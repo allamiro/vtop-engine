@@ -1550,98 +1550,128 @@ A patch release: no schema, wire format, feature level, config key, default or o
 - **Helm chart 0.7.1** (from 0.7.0; `appVersion` 0.11.1). No template or values change.
 - **Known open.** Memory grows with the number of windows in flight (297 to 420 MiB at width 8 against about 170 MiB for v0.10.4 in the same run), which fits width times `max_bytes` in flight with a residual not yet explained. Everything listed as known open for v0.11.0 still is.
 
+## v0.11.2 — a replay reuses a verified object, and hardening
+
+A patch release built on v0.11.1 from the `release/v0.11.x` branch: two fixes and nothing else. No schema marker, wire format, feature level, config key, default or one-way step changes. Changes merged to `main` after v0.11.1 that are not fixes (an optional `config_version` and `vtopctl validate --strict` (#942), new drills and tests) are not in this release; they ship with v0.12.0.
+
+- **A verified window above a replayed one is rebuilt to its recorded cut, not cut again (bug, duplicates) (#936).** With several windows in flight (#892), a window could reach VERIFIED while a lower window of the same source had to be read again, after a kill or a failed upload. The held VERIFIED window had no recorded cut, so its re-read was cut again by the batch thresholds, under new keys, and the same records were archived a second time. Seen on v0.11.1 after a SIGKILL of a Kafka-source engine with eight windows in flight: 118,318 records written into two new objects beside the verified one. Nothing was lost and the commit rule held. The held window is now recorded like a window handed back: its re-read stops at its recorded end and is sealed at its recorded instant, so it derives the same key and reuses the object. Nothing commits earlier than before.
+- **Hardening (security) (#938, refs #730).**
+  - A lease-election command asking for a lease above 120 s (`MAX_LEASE_DURATION_MS`; the default is 15 s) is refused before it is replicated, and the lease agent refuses that value at start.
+  - The Kafka gateway clamps one Fetch response to 50 MiB (Kafka's own `fetch.max.bytes` default), serves record timestamps clamped to -1 .. 2^52 ms so a batch with widely spread stored timestamps no longer panics the encoder (stored data is unchanged), and closes a session whose client does not take its reply within the idle limit.
+  - The metadata, replica and native listeners log and retry a failed `accept()` after 500 ms instead of stopping the process.
+  - The file and syslog-spool sources open with `O_NONBLOCK` and refuse anything that is not a regular file, so a FIFO at a source path no longer blocks archiving.
+  - On a TLS replica plane, a candidate node accepts an append, fence or high-water-mark update only from a peer in its `peers` list. Before, any certificate chained to the plane's CA with a UUID common name passed, which includes client certificates when one CA signs both (the chart's default).
+  - The release workflow restores no cargo or BuildKit cache, and passes versions and digests to scripts through `env:`.
+
+**Upgrading from v0.11.1.** Replace the binaries; v0.11.1 and v0.11.2 nodes can run side by side. No config key or default changes (`scripts/config-keys-since.py v0.11.1` lists none), and no schema marker or feature level. Check two settings before upgrading:
+
+- A lease agent configured with a lease duration above 120 s now refuses to start. Set it at or below 120 s first.
+- On a TLS replica plane, every node that replicates to a candidate must be in that candidate's `peers` list, as the documented configuration already requires. A writer that is not is now refused.
+
+Downgrade to v0.11.1 is as safe as running v0.11.1: nothing this release writes differs.
+
+- **Helm chart 0.7.2** (from 0.7.1; `appVersion` 0.11.2). No template or values change.
+- **Known open.** Everything listed as known open for v0.11.1 still is. The follower fix for a restarted leader behind its followers (#937) is on `main` for v0.12.0, not in this release. A replica-plane write is bound to the replica set, not yet to the node holding the range's lease. The 50 MiB Fetch ceiling is not configurable. The duplicate fix (#936) does not cover a window recorded while still uploading through a command backend (`awscli`, `minio`, `s3cmd`), which may still write a second object.
+
+## v0.12.0-rc.1 — manifest 0.4 by default, a post-quantum key exchange on the cluster planes, and rotated files that are not archived twice
+
+The first release candidate of v0.12.0, published as a GitHub pre-release: the container image's `latest` tag stays on v0.11.2. It carries what was merged to `main` after v0.11.1 and is not in v0.11.2. v0.11.2 shipped #936 and #938 from the `release/v0.11.x` branch. VTOP is still a prototype: the bar for calling it more is #714. The [release gate](reference/release-gate.md), evaluated for this candidate, says where each criterion stands.
+
+- **Archive engine.**
+  - Manifest version `0.4` is the default writer (#985). `manifest.write_version: "0.3"` is deprecated. See the upgrade notes below.
+  - A file whose bytes the engine already committed is no longer archived again from byte 0 in these cases (#748):
+    - it was renamed away while the engine was stopped (#977);
+    - it was renamed while the engine runs (#980);
+    - it was copied and truncated (logrotate `copytruncate`) while the engine was stopped (#984). The ledger marker records `prefix_digest`, a digest of the archived prefix, so a copy is resumed only when every byte below the committed end is proven the same.
+
+    Anything the engine cannot prove is still read from byte 0: a duplicate, never a loss.
+  - A range that waited behind a failed one is no longer committed a second time beside its rebuild (#986). The verification-failed drill found the bug: a store fault made a batch write its range under its attempt key, the rebuild reused the derived-key object, and both rows committed, so the range's records were committed twice in two objects. Nothing was lost.
+
+    Before it commits a `VERIFIED` row that waited, the engine now asks the ledger whether a committed row of the same unit holds the same range, with the same digest, in another object that still verifies. If one does, the row is retired as `SUPERSEDED` instead. The engine logs a WARN with `event=verified_range_already_committed` and counts the row in `vtop_batches_total{state="superseded"}`.
+  - A pruned SQLite ledger gives its space back (#972, refs #726). A new ledger file is created in `auto_vacuum = INCREMENTAL` mode. Each prune that deletes rows moves up to 2,048 freed pages (8 MiB) out of the file and runs a passive checkpoint, and every connection caps the `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger created by an earlier release keeps `NONE`. The one-off conversion is in [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
+  - `config.yaml` may declare `config_version`, and `vtopctl validate --strict` fails on every key that loading ignores, in `config.yaml` and the `streams.yaml` beside it (#942). Loading stays lenient: an engine still starts with an unknown key.
+- **Cluster plane and Kafka gateway.**
+  - TLS on the cluster, metadata, native and observability planes now uses the aws-lc-rs provider and offers the hybrid post-quantum key exchange X25519MLKEM768 first; peers on older versions still connect with X25519. The key-exchange order is pinned as X25519MLKEM768, X25519, P-256, P-384, and the cipher suites are unchanged (#975).
+  - Two replication fixes for a restarted leader. Neither changes the wire, and both are in the [data-safety register](reference/data-safety-register.md):
+    - A follower discards the tail that a restarted leader's append conflicts with, unless that tail was acknowledged (#937). Before, the follower could acknowledge an append at an offset where it held other bytes.
+    - A committed mark never reaches a follower ahead of the append it covers, and every round is queued on every follower before the quorum is awaited (#957).
+  - The next commit group's local append and fsync overlap the previous group's replication. Rounds still go one at a time, in offset order, with at most two groups in flight (#948). Group commit stays off by default (#752).
+  - From metadata feature level 9, each replica's applied audit record of an attributed cluster command carries `requested_by`, `requested_from` and `vouched_by`, read from the committed entry (#940).
+  - Metadata-leader elections no longer stall (#991). Two survivors of a lost leader could split the vote in lock-step for tens of seconds, because each node's election timeout was drawn once per process. Each campaign is now followed by a freshly drawn hold before the node may campaign again. A heartbeat that misses its 60 ms deadline is now a timeout retried on the next heartbeat, not an unreachable peer backed off for 500 ms, so a follower no longer goes quiet long enough to campaign and depose a healthy leader. Vote granting is unchanged. In a before/after campaign of scenarios 06 and 07 (about 3,000 runs each), the slowest elections, 8 to 22 s on the old build, did not occur.
+  - A Kafka client follows a failover in every shape the chart deploys (#945, #947). A Fetch to a promoted node whose boundary is not yet proven is answered `OFFSET_NOT_AVAILABLE`, which consumers retry. It used to be `REQUEST_TIMED_OUT`, on which the JVM consumer ended.
+- **Drills, tests and measurements.**
+  - Disaster-recovery drills, each following its runbook against a lab of real parts, run nightly (#943): a lost ledger with no backup, a lost bucket, a lost region, a full disk, a verification failure and a key rotation. Runbook corrections came from a desk run (#944).
+  - The history checker flags each of #611, #641, #261 and #640 when the bug is re-introduced (#954). The first 24-hour campaign recorded 0 history violations in 8,945 runs. Three runs failed their own liveness assertion on metadata-leader elections that stalled ([Live chaos](LIVE_CHAOS_VALIDATION.md#the-long-campaign)).
+  - Compatibility: a byte lock on golden files, a freeze state for each format in the registry, and N-2 in the nightly matrix (#941).
+  - The soak evaluator judges memory and open files across processes, and the soak loops its prune until it drains (#973, #979).
+  - A scale harness for file count and data volume, with a sizing page drawn from committed runs only. No run is committed yet (#982).
+  - The failover comparison's cells, with a matched-timeouts profile (#983).
+  - The v0.11.1 AWS round's report and harness fixes (#946, #949, #955, #959, #976).
+  - The S3 matrix probes a locked PUT with no integrity header (#939).
+  - Nightly test fixes (#981).
+  - A pilot readiness checklist, a pilot report template and a security review brief (#987, #988).
+
+**Upgrading from v0.11.2.** Downgrade is not supported beyond what the compatibility matrix records (below).
+
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker or wire frame changes from v0.11.2, so v0.11.2 and v0.12.0-rc.1 nodes can run side by side. There is no feature level to raise.
+- **Default and one-way changes.** Installing the binary takes no one-way step. These change what the release writes or offers:
+  - **Manifest `0.4` is the default writer (#985).** An engine whose config does not set `manifest.write_version` now writes `0.4` manifests. They carry `verification_plan` and are hashed over the stored document. Every release from v0.8.0 reads them, which is every release a supported upgrade or downgrade reaches. v0.7.0 and earlier report them as tampered, and such an engine recovering one of their batches replays it (duplicates, not loss).
+    - **If any engine, `vtopctl scrub`, auditor or other consumer of the archive is still on v0.7.0 or earlier, set `manifest.write_version: "0.3"` in every engine's config before upgrading it.** v0.10.0 and later honour the key. Earlier engines ignore it and write `0.3` or older anyway, so it can go in ahead of the upgrade.
+    - The key only stops new `0.4` manifests. `0.4` manifests already in the archive from an earlier opt-in stay unreadable to those readers: upgrade them to v0.8.0 or later, then remove the key.
+    - `"0.3"` cannot be combined with a `manifest.mac` keyring, which config load refuses. Keep `manifest_mac_key_env`, or no MAC, until those readers are upgraded.
+    - `write_version: "0.3"` is deprecated. It still writes `0.3` through 1.x, with a WARN at every start and a `vtopctl validate` warning, and is removed no earlier than 2.0. `manifest.mac` no longer needs `write_version` set.
+    - Going back to `0.3` is a config change at the next start, not a one-way step. The `0.4` manifests already written stay readable by every release from v0.8.0.
+    - While the default applies, the startup line naming the manifest version is a WARN that names the opt-out. Setting `"0.4"` acknowledges it.
+  - **`prefix_digest` is a new ledger field (#984).** It is an optional field in a file source's progress marker, the unhashed JSON beside `ctime` and `topic_id`, and is omitted when unset and cleared from manifests. An older release ignores it. It needs no schema marker bump and no migration, and is not one-way.
+  - **TLS on the cluster, metadata, native and observability planes now uses the aws-lc-rs provider and offers the hybrid post-quantum key exchange X25519MLKEM768 first; peers on older versions still connect with X25519.** It is not one-way: a v0.11.2 peer completes the handshake on X25519 with no HelloRetryRequest. This TLS is not a FIPS-validated module. ring remains in the graph through the opt-in `postgres` feature.
+  - **A new SQLite ledger is created in `auto_vacuum = INCREMENTAL` mode (#972).** It is not one-way. An older release opens, reads and writes such a ledger, and leaves its freed pages for reuse. PostgreSQL stays at marker 3 and SQLite at `user_version` 1.
+- **Config keys an engine older than v0.12.0-rc.1 ignores** (`scripts/config-keys-since.py v0.11.2`):
+  - `config_version`: ignored by an older engine. Only `1` exists, so setting it changes nothing today. A file that declares a version newer than the binary reads is refused, naming both versions.
+  - No node config key changes. The cluster-plane role configs are as in v0.11.2.
+- **Behaviour changes to check before upgrading.**
+  - `vtopctl validate --strict` is new. Plain `validate` and engine start are unchanged.
+  - A held `VERIFIED` row whose range another committed row already holds is retired as `SUPERSEDED` (#986). Each one logs `event=verified_range_already_committed` at WARN. Its own object stays in the store, and `vtopctl audit-coverage` reports it as unreferenced: storage cost, not loss.
+  - A file renamed or copied by rotation resumes at its committed point (#977, #980, #984). Duplicates from rotation drop, and the cases the engine cannot prove still read from byte 0.
+  - A Fetch to a promoted node whose boundary is not yet proven is answered `OFFSET_NOT_AVAILABLE` (#947).
+- **Deprecations.** `manifest.write_version: "0.3"`, deprecated in v0.12.0. It is accepted and honoured through 1.x with a WARN at every start and a `vtopctl validate` warning, and is removed no earlier than 2.0 ([deprecations](deprecations.md)).
+- **Not in this release.** Group commit on by default (#752).
+- **Helm chart 0.7.3** (from 0.7.2; `appVersion` 0.12.0-rc.1). No template or values change.
+- **Known open.**
+  - The [release gate](reference/release-gate.md) evaluated for this candidate: 17 met, 9 partial, 4 not met.
+    - A4: the 24-hour campaign's metadata-leader election stalls are fixed (#991), and stay partial until a full campaign with the fix is green.
+    - A5: the `vtop-state` mutation gate fell below its threshold after #972.
+    - B4: a gateway test on the macOS x86_64 nightly leg times out.
+  - #726: a new 72-hour engine soak against this candidate is to run. #727: the 7-day cluster-plane soak has not run.
+  - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
+  - #743: no format is frozen yet.
+  - #752: group commit is off; its A/B on a release has not run.
+  - #706: the tail of the audit trail cannot be read back with a command, and bootstrap and membership requests carry no request ids.
+  - #596, #744, #746 and #747: the head-to-head and cross-product comparisons are not complete.
+  - #714: VTOP remains a prototype.
+- **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. A v0.11.2 engine verifies the `0.4` manifests this release wrote. Nothing else is promised.
+
 ## v0.12.0 and beyond
 
-The theme is **the road to 1.0**: turn group commit on by default for the data
-node's quorum write (#752; it is wired and off until the A/B gates hold. On
-`main` after v0.11.1, the next group's local append and fsync overlap the
-previous group's replication, with the rounds still one at a time in offset
-order and at most two groups in flight, and the Kafka comparison runs the
-ablation at 1, 2, 4 and 16 producers on one partition with the leader's group
-and phase counters. A single producer cannot show group commit, since it never
-has two requests in the broker; the A/B on a release has not run);
-finish the format inventory and the tested upgrade and downgrade matrix (#743),
-and make `0.4` the default manifest writer; and work the criteria in #714 that
-must be met before VTOP is called anything but a prototype (the 72 hour engine
-soak and the 7 day cluster-plane soak against a release candidate, real S3
-targets, the history checker's remaining scenarios, a pilot). Failover and
-crash-durability measurements against Apache Kafka stay open (#597, #599), as
-does the head-to-head throughput run (#596).
-
-On `main` for v0.12.0 (#751, #945, #947): a Kafka client follows a failover in
-every shape the chart deploys. Live-chaos scenarios 30 and 31 run the producer
-failover on co-located `vtop-node node` processes, 32 pauses the leader past its
-lease (it acknowledges nothing and refuses by name), and 33 runs a stock
-consumer group through a kill of its coordinator; `kafka-failover-release.yml`
-measures them with release binaries and the chart's 15 s lease on a hosted
-runner (producers back 12.5 s to 15.9 s after the kill, a group 13.0 s to
-14.4 s). A Fetch to a promoted node whose boundary is not yet proven is now
-answered `OFFSET_NOT_AVAILABLE`, which consumers retry, instead of
-`REQUEST_TIMED_OUT`, on which the JVM consumer ended. Group membership is still
-not carried across a failover; members rejoin from their committed offset.
-
-In v0.12.0 so far:
-
-- **A pruned SQLite ledger gives its space back (#726).** A ledger file is
-  now created in `auto_vacuum = INCREMENTAL` mode, and each prune that
-  deletes rows moves up to 2,048 freed pages (8 MiB) out of the file and
-  runs a passive checkpoint, so the file shrinks with the rows it holds
-  instead of staying at its largest size; every connection also caps the
-  `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger
-  created by an earlier release keeps `NONE` and plateaus as before; the
-  one-off conversion (`VACUUM`, engine stopped) is in
-  [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
-  No schema version moves and nothing is one-way: an earlier release reads
-  and writes a new ledger and leaves its freed pages for reuse. PostgreSQL is
-  unchanged (autovacuum makes deleted rows' space reusable; the files do not
-  shrink).
-
-- **Manifest version `0.4` is the default writer (#743).** An engine whose
-  config does not set `manifest.write_version` now writes `0.4` manifests,
-  which carry `verification_plan` and are hashed over the stored document.
-  Every release from v0.8.0 reads them (`verify-manifest`, `scrub` and an
-  engine's recovery), which is every release a supported upgrade or
-  downgrade reaches; v0.7.0 and earlier report them as tampered, and such an
-  engine recovering one of their batches replays it (duplicates, not loss).
-  `write_version: "0.3"` is deprecated: it still writes `0.3`, through 1.x,
-  with a WARN at every start and a `vtopctl validate` warning, and is
-  removed no earlier than 2.0. While the default applies, the startup line
-  naming the manifest version is a WARN that names the opt-out; setting
-  `"0.4"` acknowledges it and makes the line INFO. `manifest.mac` no longer
-  needs `write_version` set. Upgrade note:
-  - **If any engine, `vtopctl scrub`, auditor or other consumer of the
-    archive is still on v0.7.0 or earlier, set
-    `manifest.write_version: "0.3"` in every engine's config before
-    upgrading it to v0.12.0.** v0.10.0 and later honour the key; earlier
-    engines ignore it and write `0.3` (or older) anyway, so it can go in
-    ahead of the upgrade. The key only stops new `0.4` manifests: any the
-    archive already holds (from an earlier opt-in) stay unreadable to those
-    readers. `"0.3"` cannot be combined with a `manifest.mac` keyring, which
-    config load refuses; keep `manifest_mac_key_env` (or no MAC) until then.
-    Upgrade those readers to v0.8.0 or later, then remove the key.
-  - Otherwise nothing is needed. Manifests already written are never
-    rewritten, and going back to `0.3` (without a keyring, which requires
-    `0.4`) is a config change at the next start, not a one-way step: every
-    binary from v0.8.0 on, v0.11.x after a downgrade included, verifies
-    the `0.4` manifests this release wrote.
-
-- **Applied audit records name the actor from the log (#706).** From
-  metadata feature level 9, each replica's applied record of an attributed
-  cluster command carries `requested_by`, `requested_from` and `vouched_by`,
-  read from the committed entry rather than from what the replica observed,
-  so every replica writes the same three values for one entry and a replica
-  that lost the edge record still names the actor. A command committed bare
-  (below level 9, or a node's own release) has none of them. Reading the
-  tail back with a command and request ids for bootstrap and membership are
-  the rest of #706.
+The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
+against this release candidate (#726); a fix for the metadata-leader elections
+that stalled in the first 24-hour campaign, which is being investigated; and
+the A/B of group commit on a release, which decides whether it turns on by
+default for the data node's quorum write (#752). Beyond v0.12.0, the criteria
+in #714 that must be met before VTOP is called anything but a prototype: the
+7-day cluster-plane soak (#727), the format freeze (#743), an independent
+security review (#730), the runbooks completed by someone who did not write
+them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
+pilot (#738). The head-to-head throughput run against Apache Kafka stays open
+(#596). Where each criterion stands is in the
+[release gate](reference/release-gate.md).
 
 ---
 
 ## Versioning
 
-0.x. Minor versions may break compatibility. Every release so far is published
-as a full GitHub release; only a hyphenated version such as `1.0.0-rc.1` would
-be published as a pre-release. What each format promises, the rules for
+0.x. Minor versions may break compatibility. A release is published as a full
+GitHub release; a hyphenated version such as `0.12.0-rc.1` is published as a
+pre-release, and the container image's `latest` tag does not move to it. What each format promises, the rules for
 changing one, the deprecation notice and the path to 1.0 are in the
 [compatibility policy](reference/compatibility.md) (#743). **Upgrades are
 tested** (#291): CI proves a data directory written by the newest patch of
