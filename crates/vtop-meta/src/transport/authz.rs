@@ -287,7 +287,9 @@ impl AdminAuthorizer {
     }
 
     /// Authorize an RPC that changes the cluster regardless of any payload —
-    /// bootstrap and membership changes.
+    /// bootstrap and membership changes — and the one read kept to operators,
+    /// the tail of attributed commands (#706), which names operators and the
+    /// addresses they came from.
     ///
     /// These carry no [`MetadataCommand`] to classify, so they are checked by
     /// their frame kind at the dispatch site instead.

@@ -26,10 +26,17 @@ Wall time is the harness's monotonic clock around the process. Peak memory is th
 set as the kernel counted it (`wait4`'s `ru_maxrss`), not a sample; CPU is its user and system time. After the
 archive the ledger's rows and file sizes and the store's files and bytes are recorded (objects, manifests and
 the localfs backend's checksum sidecars). A step counts as `ok`
-only when it exits 0 and its output accounts for every file (the sources discovered, the audit's units, the
-scrub's checked batches); otherwise it is a `failed` row with the reason, and the point's later steps are
-`skipped`. A failed point is a measurement too (it is where the tested range ends), so the run goes on to the
-next point and exits 1 at the end.
+only when it exits 0 and its output shows the step did its whole job: every source discovered, every file
+committed to its end, a pass that found nothing new, every file's source unit audited (and every object
+present), every committed batch scrubbed. Otherwise it is a `failed` row with the reason. A failed archive
+leaves nothing for the later steps to read, so they are `skipped`; any other failed step does not stop the
+point's later steps, which measure independent things. A failed point is kept, and the run still attempts
+the plan's later points and exits 1 at the end; the page's "tested up to" is the largest point at which a
+step passed, and a larger failed point is named beside it.
+
+The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
+poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing with the ledger to 10 s at a
+million (`poll_seconds`); each archive row's detail names its interval.
 
 Refused, exit 2, before any file is written: no executable `vtopctl`, or one whose `--version` fails; an
 unknown profile; a point above 1,000,000 files or 4 GiB a file, or a size that is not a whole number of lines;
@@ -81,8 +88,15 @@ LOG_LEVEL = "warn"
 PER_FILE_OVERHEAD_BYTES = 4 * 4096 + 2048
 SPACE_MARGIN_BYTES = 512 * 1024**2
 # Per file: the source, the object, the manifest, their two sidecars and one spare; plus a directory per
-# `files_per_dir` (the store's key directories are under the margin).
+# `files_per_dir`.
 INODES_PER_FILE = 6
+# Every file is its own source, and the default partition template (`partitioning: {}` in `engine_config`,
+# `DEFAULT_TEMPLATE` in crates/vtop-core/src/partitioning.rs) gives each source its own
+# `source=/format=/year=/month=/day=/hour=` chain under the shared `tenant=` directory: six directories,
+# each an inode and at least one 4 KiB block. At a million files that is six million inodes, more than the
+# files themselves need, so the space check counts them.
+PARTITION_DIRS_PER_SOURCE = 6
+DIR_BLOCK_BYTES = 4096
 INODE_MARGIN = 10_000
 TAIL_LINES = 40
 
@@ -155,10 +169,12 @@ def plan(
 
 
 def space_needed(files: int, file_bytes: int, files_per_dir: int) -> tuple[int, int]:
-    """(bytes, inodes) one point needs at most: the sources, a store as large again, the per-file overhead."""
+    """(bytes, inodes) one point needs at most: the sources, a store as large again, the per-file overhead,
+    and each source's partition directories in the store."""
     total = files * file_bytes
-    needed_bytes = 2 * total + files * PER_FILE_OVERHEAD_BYTES + SPACE_MARGIN_BYTES
-    needed_inodes = files * INODES_PER_FILE + -(-files // files_per_dir) + INODE_MARGIN
+    dirs = files * PARTITION_DIRS_PER_SOURCE + -(-files // files_per_dir)
+    needed_bytes = 2 * total + files * PER_FILE_OVERHEAD_BYTES + dirs * DIR_BLOCK_BYTES + SPACE_MARGIN_BYTES
+    needed_inodes = files * INODES_PER_FILE + dirs + INODE_MARGIN
     return needed_bytes, needed_inodes
 
 
@@ -302,10 +318,17 @@ def _kill(pid: int, fired: list[bool]) -> None:
         pass
 
 
-def _child_env() -> dict[str, str]:
-    # RUST_LOG would override --log-level, and a JSON log format changes what the output parsers read.
-    env = {k: v for k, v in os.environ.items() if k not in ("RUST_LOG", "VTOP_LOG_FORMAT")}
-    return env
+# Removed from every measured process's environment, and recorded in the run's conditions. RUST_LOG would
+# override --log-level; VTOP_LOG_FORMAT changes what the output parsers read; the other VTOP_* and OTEL_*
+# variables switch on work the run does not record (a metrics listener with VTOP_METRICS_ADDR, an OTLP
+# export, a failpoint with VTOP_FAILPOINT) and would skew it. Removing the whole prefix rather than a list
+# keeps a variable added to the engine later from reaching the measured process unnoticed.
+CHILD_ENV_REMOVED = "RUST_LOG and every VTOP_* and OTEL_* variable"
+
+
+def _child_env(environ: dict[str, str] | None = None) -> dict[str, str]:
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if k != "RUST_LOG" and not k.startswith(("VTOP_", "OTEL_"))}
 
 
 def reap(pid: int, timeout: float) -> tuple[int, Any, bool]:
@@ -353,10 +376,11 @@ def covered_files(db: str, file_bytes: int) -> int:
 
 
 def poll_seconds(files: int) -> float:
-    """The completion poll's interval: the poll is a GROUP BY over the whole ledger, so it slows as the ledger
-    grows; 1 s up to 100,000 files, then 1 s per 100,000, at most 10 s. The archive's wall time is late by at
-    most one interval, and the interval is in the CSV's detail."""
-    return float(min(10, max(1, files // 100_000)))
+    """The completion poll's interval: the poll is a GROUP BY over the whole ledger, so its cost grows with the
+    ledger and the interval grows with it, files / 100,000 s, kept between 0.1 s (10,000 files or fewer) and
+    10 s (a million). The archive's wall time is late by at most one interval plus one poll, and the interval
+    is in the CSV's detail."""
+    return min(10.0, max(0.1, round(files / 100_000, 1)))
 
 
 def archive(
@@ -386,12 +410,16 @@ def archive(
                 early = (status, usage)
                 break
             covered = covered_files(db, file_bytes)
-            if covered >= files:
-                done_at = time.monotonic()
+            now = time.monotonic()
+            # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
+            # over the ledger) can run past it.
+            if covered >= files and now - start <= timeout:
+                done_at = now
                 break
-            if time.monotonic() - start >= timeout:
+            if now - start >= timeout:
                 break
-            time.sleep(interval)
+            # Never sleep past the deadline, so the last poll is at the deadline and not up to an interval after.
+            time.sleep(min(interval, timeout - (now - start)))
         stop_seconds = 0.0
         if early is None:
             stopping = time.monotonic()
@@ -421,9 +449,13 @@ def archive(
             False,
         )
     if done_at is None:
+        late = "every file committed, but first seen after the deadline" if covered >= files else ""
         return (
             measured,
-            (f"timed out after {timeout:g} s with {covered} of {files} files committed (poll every {interval:g} s)"),
+            (
+                f"timed out after {timeout:g} s with {late or f'{covered} of {files} files committed'} "
+                f"(poll every {interval:g} s)"
+            ),
             False,
         )
     if killed:
@@ -460,6 +492,8 @@ _AUDIT = re.compile(
     r"(\d+) source unit\(s\)"
 )
 _SCRUB = re.compile(r"^scrubbed (\d+) of (\d+) committed batch\(es\)")
+# `vtopctl process-once` prints this, and nothing else on stdout, when the pass produced no batch.
+_IDLE = re.compile(r"^no records available for source type ")
 _STORAGE_OK = "storage: every committed object and manifest is present"
 
 
@@ -475,6 +509,11 @@ def audit_summary(path: str) -> dict[str, Any] | None:
     if found is not None:
         found["storage_ok"] = storage
     return found
+
+
+def idle(path: str) -> bool:
+    """Whether `vtopctl process-once` reported a pass with no batch."""
+    return any(_IDLE.match(text) for text in _lines(path))
 
 
 def scrub_summary(path: str) -> dict[str, int] | None:
@@ -495,7 +534,10 @@ def judge(step: str, m: Measured, stdout_path: str, files: int, committed_rows: 
         n = discovered(stdout_path)
         return n == files, f"{n} of {files} sources discovered"
     if step == "idle_pass":
-        return True, "nothing new to archive"
+        # With every file committed, the pass must find nothing; a batch here means the archive was not done.
+        if idle(stdout_path):
+            return True, "nothing new to archive"
+        return False, "the pass did not report `no records available`: it found work after the archive"
     if step in ("audit_coverage", "audit_coverage_storage"):
         got = audit_summary(stdout_path)
         if got is None:
@@ -739,6 +781,7 @@ def environment(
             "archive_timeout_seconds": the_plan["archive_timeout_seconds"],
             "step_timeout_seconds": the_plan["step_timeout_seconds"],
             "peak_rss": "wait4 ru_maxrss: the process's own peak resident set, as the kernel counted it",
+            "child_env_removed": CHILD_ENV_REMOVED,
             "wall": "the harness's monotonic clock from process start to exit (the archive: to the poll that "
             "saw every file committed)",
         },

@@ -1,5 +1,5 @@
 {
-  "_comment": "What each scale profile measures (#736). A point is a fresh work directory: `files` source files of `file_bytes` each (128-byte lines), `files_per_dir` to a directory, a new SQLite ledger and a new localfs store. The timeouts are limits, not estimates: a step that passes one is a failed row, and the point's later steps are skipped.",
+  "_comment": "What each scale profile measures (#736). A point is a fresh work directory: `files` source files of `file_bytes` each (128-byte lines), `files_per_dir` to a directory, a new SQLite ledger and a new localfs store. The timeouts are limits, not estimates: a step that passes one is a failed row; an archive that passes its timeout also skips the point's later steps.",
   "profiles": {
     "smoke": {
       "_comment": "Seconds on a laptop or a hosted runner, with a debug build: proves the harness, the engine's commands and the CSVs end to end. Not a sizing measurement.",
