@@ -363,8 +363,8 @@ fn sealed_prefix_transfers_byte_identically_and_discovers_clean() {
 }
 
 /// The first exchange of every replica session (#634), on a new TLS
-/// connection through `config`: `Ok` when the leader answered it, or where
-/// the attempt died. Raw, so a client with no certificate can try it too.
+/// connection through `config`: `Ok` when the leader answered it, and `Err`
+/// naming where the attempt died. Raw, so a client with no certificate can try it too.
 fn raw_session(
     runtime: &Runtime,
     addr: SocketAddr,

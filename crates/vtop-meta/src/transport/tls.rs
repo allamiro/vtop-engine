@@ -464,9 +464,11 @@ mod tests {
             .with_root_certificates(trusts_server.clone())
             .with_no_client_auth();
         let refused = server_verdict(acceptor.clone(), TlsConnector::from(Arc::new(bare))).await;
+        // Refused for the reason named, not for any handshake failure:
+        // rustls's `NoCertificatesPresented`.
         assert!(
-            refused.is_err(),
-            "a client with no certificate completed the server's handshake"
+            matches!(&refused, Err(error) if error.contains("peer sent no certificates")),
+            "a client with no certificate must be refused for presenting none: {refused:?}"
         );
 
         // CN "2" is the trusted client's name; the key and issuer are not.
@@ -477,10 +479,12 @@ mod tests {
             trust_roots: trusts_server,
         };
         let refused = server_verdict(acceptor, build_client_connector(stranger).unwrap()).await;
+        // rustls's `InvalidCertificate`: the chain does not lead to a root
+        // the server trusts.
         assert!(
-            refused.is_err(),
-            "a client certificate from a CA the server does not trust completed the server's \
-             handshake"
+            matches!(&refused, Err(error) if error.contains("invalid peer certificate")),
+            "a client certificate from a CA the server does not trust must be refused as an \
+             invalid certificate: {refused:?}"
         );
     }
 

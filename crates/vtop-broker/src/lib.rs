@@ -5244,7 +5244,7 @@ mod tests {
     /// slots. With the cap at two and two sessions open, the third socket is
     /// closed at accept without a frame and counted on
     /// `sessions_refused_at_capacity_total` (the node exports it as
-    /// `vtop_broker_sessions_refused_total{reason="at_capacity"}`); a slot an
+    /// `vtop_broker_sessions_refused_total{reason="capacity"}`); a slot an
     /// open session gives back then serves the next client. The cap is taken
     /// at accept, before the TLS handshake, so a plaintext plane exercises
     /// the same path a TLS one does.

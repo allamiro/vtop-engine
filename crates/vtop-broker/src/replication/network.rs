@@ -3998,9 +3998,11 @@ mod tests {
                 .with_root_certificates(trusts_server.clone())
                 .with_no_client_auth();
         let verdict = server_verdict(acceptor.clone(), TlsConnector::from(Arc::new(bare))).await;
+        // Refused for the reason named, not for any handshake failure:
+        // rustls's `NoCertificatesPresented`.
         assert!(
-            verdict.is_err(),
-            "a client with no certificate completed the replica plane's handshake"
+            matches!(&verdict, Err(error) if error.contains("peer sent no certificates")),
+            "a client with no certificate must be refused for presenting none: {verdict:?}"
         );
 
         let stranger = build_client_connector(ReplicaTlsMaterial {
@@ -4010,10 +4012,12 @@ mod tests {
         })
         .unwrap();
         let verdict = server_verdict(acceptor, stranger).await;
+        // rustls's `InvalidCertificate`: the chain does not lead to a root
+        // the replica plane trusts.
         assert!(
-            verdict.is_err(),
-            "a client certificate from a CA the replica plane does not trust completed its \
-             handshake"
+            matches!(&verdict, Err(error) if error.contains("invalid peer certificate")),
+            "a client certificate from a CA the replica plane does not trust must be refused \
+             as an invalid certificate: {verdict:?}"
         );
     }
 

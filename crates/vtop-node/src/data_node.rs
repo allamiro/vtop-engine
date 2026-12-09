@@ -6104,6 +6104,77 @@ mod transfer_authorization_tests {
             .map_err(|error| error.to_string())
     }
 
+    /// One sealed-segment chunk request over the TLS replica plane, as
+    /// `who`, written as a raw frame after the session's version exchange
+    /// (the transfer client only fetches chunks a listing named, and the
+    /// outsider's listing is refused): the leader's reply.
+    async fn chunk_over_the_wire(
+        who: &Identity,
+        leader: &Identity,
+        addr: std::net::SocketAddr,
+    ) -> vtop_protocol::Message {
+        let limits = vtop_protocol::ProtocolLimits {
+            max_frame_bytes: vtop_protocol::DEFAULT_MAX_FRAME_BYTES,
+            max_records: vtop_protocol::DEFAULT_MAX_RECORDS,
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(leader.cert.clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(
+            vtop_meta::transport::tls::crypto_provider(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![who.cert.clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(who.key.clone())),
+        )
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        vtop_broker::replication::version::open_session(
+            &mut stream,
+            &vtop_broker::replication::ReplicaVersionPolicy::default(),
+        )
+        .await
+        .unwrap();
+        vtop_protocol::write_frame(
+            &mut stream,
+            &vtop_protocol::WireFrame {
+                request_id: 1,
+                stream_id: 0,
+                message: vtop_protocol::Message::FetchSegmentChunkRequest(
+                    vtop_protocol::FetchSegmentChunkRequest {
+                        range: range(),
+                        fencing_epoch: EPOCH,
+                        segment_id: Uuid::from_u128(0xE1),
+                        artifact: vtop_protocol::SegmentArtifact::Segment,
+                        offset: 0,
+                        length: 1,
+                    },
+                ),
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            vtop_protocol::read_frame(&mut stream, limits),
+        )
+        .await
+        .expect("the leader answers a chunk request within 5 s")
+        .unwrap()
+        .expect("the leader answers a chunk request rather than closing")
+        .message
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_tls_peer_outside_the_followers_and_transfer_peers_is_refused_a_transfer() {
         let dir = tempfile::tempdir().unwrap();
@@ -6181,21 +6252,17 @@ mod transfer_authorization_tests {
             "the outsider must be refused a seal of the leader's tail: {sealed:?}"
         );
         // A chunk is a separate request on a connection that may be reused,
-        // so it is checked on its own: refused whatever segment it names.
-        let chunk = leader.fetch_segment_chunk(
-            OUTSIDER,
-            &vtop_protocol::FetchSegmentChunkRequest {
-                range: range(),
-                fencing_epoch: EPOCH,
-                segment_id: Uuid::from_u128(0xE1),
-                artifact: vtop_protocol::SegmentArtifact::Segment,
-                offset: 0,
-                length: 1,
-            },
-        );
-        match chunk {
-            Err((vtop_protocol::ErrorCode::InvalidRequest, message))
-                if message.contains("not authorized to pull sealed segments") => {}
+        // so it is checked on its own: sent over the wire as the outsider,
+        // after the session's version exchange, it is refused whatever
+        // segment it names.
+        let chunk = chunk_over_the_wire(&outsider_id, &leader_id, addr).await;
+        match &chunk {
+            vtop_protocol::Message::Error(error)
+                if error.code == vtop_protocol::ErrorCode::InvalidRequest
+                    && error
+                        .message
+                        .contains("not authorized to pull sealed segments")
+                    && error.message.contains(&OUTSIDER.to_string()) => {}
             other => panic!("the outsider must be refused a segment chunk: {other:?}"),
         }
     }
