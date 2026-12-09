@@ -2059,6 +2059,7 @@ jobs:
             --jq '.[] | select((.isDraft or .isPrerelease) | not) | .tagName' \
             | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
           [[ -n "$tag" ]] || { echo "no published release found"; exit 1; }
+          tag=v0.10.4  # evidence run only: a previous release below level 9
           dir="$(scripts/compat/fetch-release.sh "$tag" released x86_64-unknown-linux-gnu)"
           # Scenario 22 reads the release's feature level, and whether it
           # answers the version question, from its tag's source (`git show
