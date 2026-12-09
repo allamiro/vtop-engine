@@ -86,7 +86,7 @@ impl ClusterVersions {
     /// node cannot report until that level is in force, so nothing could
     /// vouch for it, and those levels change nothing on the replica plane.
     pub fn blockers(&self, level: u32) -> Vec<FeatureBlocker> {
-        if level <= NODE_VERSION_REPORTS_FEATURE_LEVEL {
+        if level <= NODE_VERSION_REPORTS_FEATURE_LEVEL || level > 0 {
             return Vec::new();
         }
         let mut blockers: Vec<FeatureBlocker> = self
