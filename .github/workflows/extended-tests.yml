@@ -141,7 +141,16 @@ jobs:
         env:
           VTOP_DELETE_STRESS_SECS: ${{ inputs.secs || '120' }}
         run: |
-          set -uo pipefail
+          # The runner starts this shell with -e (bash -e {0}); without
+          # set +e a failure on one filesystem would end the step before its
+          # status is read and the others run.
+          set +e -uo pipefail
+          if ! [[ "$VTOP_DELETE_STRESS_SECS" =~ ^[1-9][0-9]*$ ]]; then
+            # The test falls back to 20 s on a value it cannot parse, which
+            # the summary would then misreport.
+            echo "::error::VTOP_DELETE_STRESS_SECS must be a positive whole number of seconds, got '$VTOP_DELETE_STRESS_SECS'"
+            exit 1
+          fi
           test=file_source::tests::delete_race_stress
           listed=$(cargo test -p vtop-adapters --lib --locked -- --ignored --list --exact "$test" 2>/dev/null)
           if [ "$(grep -c ': test$' <<< "$listed" || true)" -ne 1 ]; then
