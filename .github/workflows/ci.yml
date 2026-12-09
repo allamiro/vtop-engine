@@ -319,6 +319,8 @@ jobs:
               - 'scripts/k8s-smoke.sh'
               # Its port-forward helpers, sourced by it (#786).
               - 'scripts/k8s-forward.sh'
+              # The pod security check reads every render (#730).
+              - 'scripts/check-chart-security.py'
               - '.github/workflows/ci.yml'
               # The chart's appVersion has to track the workspace version, and
               # the workspace version can only change HERE. Without this the
@@ -706,6 +708,20 @@ jobs:
           docker run --rm --entrypoint curl vtop-engine:ci --version \
             || { echo "::error::curl is present but will not run"; exit 1; }
           echo "image carries curl, nc, getent and openssl"
+
+      # The image runs as the unprivileged `vtop` user (docker/Dockerfile
+      # USER), so a compromised process outside Kubernetes, where the chart's
+      # securityContext does not apply, is not root in its container (#730).
+      - name: The image runs as a non-root user
+        run: |
+          set -euo pipefail
+          user="$(docker image inspect --format '{{.Config.User}}' vtop-engine:ci)"
+          uid="$(docker run --rm --entrypoint id vtop-engine:ci -u)"
+          if [ -z "$user" ] || [ "$user" = root ] || [ "$user" = 0 ] || [ "$uid" = 0 ]; then
+            echo "::error::the image runs as user '$user' (uid $uid); docker/Dockerfile must end with an unprivileged USER"
+            exit 1
+          fi
+          echo "the image runs as $user (uid $uid)"
 
   audit:
     name: supply-chain (cargo audit)
@@ -1565,6 +1581,36 @@ jobs:
           print(f'{checked} named manifests, {len(services)} Services, all distinct and in limits')
           PYEOF
 
+      # THE POD'S SECURITY CONTEXT (#730). values.yaml asks for a non-root
+      # user, a read-only root filesystem, no privilege escalation and every
+      # capability dropped, but values are intent: a template that stopped
+      # including them, or a new container added without them, would render
+      # and install. This reads the rendered pods of every shape CI renders.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned PyYAML
+        run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+      - name: Every rendered pod runs non-root, read-only, with every capability dropped
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/podsec
+          helm template vtop helm/vtop -f helm/vtop/ci/default-values.yaml > /tmp/podsec/default.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/separated-values.yaml > /tmp/podsec/separated.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/plaintext-values.yaml > /tmp/podsec/plaintext.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/external-secret-values.yaml > /tmp/podsec/external-secret.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/replicated-values.yaml -f helm/vtop/ci/replicated-kafka-values.yaml > /tmp/podsec/replicated-kafka.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/separated-values.yaml -f helm/vtop/ci/replicated-kafka-values.yaml > /tmp/podsec/separated-kafka.yaml
+          python scripts/check-chart-security.py /tmp/podsec/*.yaml
+          # The check can fail on this chart: an override that turns one
+          # setting off must be refused, or the step above proves nothing.
+          helm template vtop helm/vtop -f helm/vtop/ci/default-values.yaml \
+            --set containerSecurityContext.readOnlyRootFilesystem=false > /tmp/podsec-writable.yaml
+          if python scripts/check-chart-security.py /tmp/podsec-writable.yaml; then
+            echo "::error::the pod security check passed a render with a writable root filesystem"
+            exit 1
+          fi
+
       - name: helm package
         run: helm package helm/vtop --destination /tmp/chart
 
@@ -1715,6 +1761,18 @@ jobs:
         run: python -m unittest discover -s scripts/tests -p 'test_check_threat_map.py' -v
       - name: threat map (every named control and test exists)
         run: python scripts/check-threat-map.py
+      # Every workflow action is pinned to a commit (#730): a tag or a branch
+      # is a name the action's owner can move, and the next run would execute
+      # whatever it points at with this repository's token. Here, not in a
+      # path-filtered job, so a new workflow file cannot skip it.
+      - name: the action pin check can fail for each unpinned form
+        run: python -m unittest discover -s scripts/tests -p 'test_check_action_pins.py' -v
+      - name: every workflow action is pinned to a commit SHA
+        run: python scripts/check-action-pins.py
+      # The helm job runs the check on every render; its own tests run here,
+      # on every pull request, because they need PyYAML and not helm.
+      - name: the chart pod security check can fail for each setting it reads
+        run: python -m unittest discover -s scripts/tests -p 'test_check_chart_security.py' -v
       # The release workflow restores no build cache and interpolates no
       # outside text into a script (#730).
       - name: the release workflow keeps caches out and untrusted text in env
