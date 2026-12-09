@@ -30,6 +30,9 @@ vtopctl meta
 vtopctl meta add-learner
 vtopctl meta add-learner --config value=<CONFIG> required
 vtopctl meta add-learner --node-id value=<NODE_ID> required
+vtopctl meta audit-tail
+vtopctl meta audit-tail --after-index value=<AFTER_INDEX> default=0
+vtopctl meta audit-tail --config value=<CONFIG> required
 vtopctl meta cancel-rebalance
 vtopctl meta cancel-rebalance --config value=<CONFIG> required
 vtopctl meta cancel-rebalance --expected-placement-generation value=<EXPECTED_PLACEMENT_GENERATION> required

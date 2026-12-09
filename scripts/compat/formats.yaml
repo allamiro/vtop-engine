@@ -173,7 +173,9 @@ formats:
     state: unfrozen
     constants:
       - {file: crates/vtop-observe/src/audit.rs, name: AUDIT_VERSION, value: '1'}
-    fixtures: [crates/vtop-cli/tests/fixtures/audit/audit-v1.jsonl]
+    fixtures:
+      - crates/vtop-cli/tests/fixtures/audit/audit-v1.jsonl
+      - crates/vtop-cli/tests/fixtures/audit/audit-v1-attributed.jsonl
     fuzz: [audit_record]
 
   - id: 10

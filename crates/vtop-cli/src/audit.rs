@@ -269,6 +269,67 @@ pub fn client_record(command: &vtop_meta::MetadataCommand, outcome: Outcome) -> 
     Some(event)
 }
 
+/// The record `vtopctl meta audit-tail` exports for one entry of the tail of
+/// attributed commands (#706): `audit_version` 1, `stage: applied`, the node
+/// that served the read as the actor (`source: raft`), and who asked as the
+/// applied records name it (`requested_by`, `requested_from`,
+/// `vouched_by`), so `vtopctl audit list --file` reads it and `--actor`
+/// finds it beside the applied records of the same command.
+///
+/// The tail keeps no parameters, only the command's kind: the target is the
+/// cluster, and the applied records with the same `request_id` and
+/// `log_index` carry the rest. The time is the entry's own `issued_at_ms`
+/// when the proposer stamped one, else the leader's clock when it wrapped
+/// the command; never the time of the export.
+///
+/// `None` for a command kind this build does not know: a newer release's,
+/// whose action it cannot name, so it is left out rather than guessed at
+/// (review of #996).
+pub fn tail_event(
+    apply_index: u64,
+    entry: &vtop_meta::AuditEntryRecord,
+    served_by: u64,
+) -> Option<AuditEvent> {
+    let (action, command) = vtop_meta::audit::tail_subject(entry.subject_kind)?;
+    let action = action_of(action);
+    let outcome = match entry.outcome {
+        vtop_meta::AttributedOutcome::Applied => Outcome::Success,
+        vtop_meta::AttributedOutcome::Rejected { .. } => Outcome::Failure,
+    };
+    let node = format!("meta-{served_by}");
+    let mut event = AuditEvent::new(
+        action,
+        Stage::Applied,
+        Actor::replica(&node),
+        Target::new("cluster", None),
+        outcome,
+    )
+    .engine(&node)
+    .request_id(entry.request_id)
+    .log_index(apply_index)
+    .param("command", command);
+    for (name, value) in vtop_meta::audit::attribution_params(&entry.attribution) {
+        event = event.param(name, value);
+    }
+    if let vtop_meta::AttributedOutcome::Rejected { error_kind } = entry.outcome {
+        event = event.reason(format!(
+            "the state machine rejected it at log index {apply_index} ({})",
+            vtop_meta::command::error_kind_name(error_kind)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("error kind {error_kind}"))
+        ));
+    }
+    let at = if entry.issued_at_ms > 0 {
+        entry.issued_at_ms
+    } else {
+        entry.attribution.recorded_at_ms
+    };
+    if at > 0 {
+        event = event.time_ms(at);
+    }
+    Some(event)
+}
+
 /// The client's record of a bootstrap or membership request.
 pub fn membership_record(
     action: Action,
@@ -370,10 +431,21 @@ impl ListArgs {
             }
         }
         if let Some(actor) = &self.actor {
+            // Who asked, as an applied record or an exported tail entry names
+            // it (#706): `certificate:ops-alice` matches as written and as
+            // `ops-alice`, so one filter finds the edge record and the
+            // replicas' records of the same command.
+            let requested_by = text(&["params", "requested_by"]);
+            let requested_name = requested_by
+                .as_deref()
+                .and_then(|value| value.split_once(':'))
+                .map(|(_, name)| name.to_owned());
             let names = [
                 text(&["actor", "name"]),
                 text(&["actor", "uid"]),
                 text(&["actor", "sudo_user"]),
+                requested_by,
+                requested_name,
             ];
             if !names.iter().any(|n| n.as_deref() == Some(actor)) {
                 return false;
@@ -624,7 +696,7 @@ pub fn print_records(args: &ListArgs, lines: &[String], json: bool, out: &mut dy
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default(),
-                event.actor.describe(),
+                actor_column(&event),
                 target,
                 event.audit_id,
                 event
@@ -634,6 +706,15 @@ pub fn print_records(args: &ListArgs, lines: &[String], json: bool, out: &mut dy
                     .unwrap_or_default()
             );
         }
+    }
+}
+
+/// Who the table names: the record's actor, and for an applied record of an
+/// attributed command who asked for it (#706), first.
+fn actor_column(event: &AuditEvent) -> String {
+    match event.params.get("requested_by") {
+        Some(requested_by) => format!("{requested_by} via {}", event.actor.describe()),
+        None => event.actor.describe(),
     }
 }
 
@@ -754,6 +835,155 @@ mod tests {
         let out = listed(&args(&["--limit", "1"]), true);
         assert_eq!(out.lines().count(), 1);
         assert!(out.contains("audit_version\":2"), "the newest: {out}");
+    }
+
+    /// #706: the records of one attributed command - the edge record, an
+    /// applied record and the tail entries `vtopctl meta audit-tail --json`
+    /// exports - as this release writes them.
+    fn attributed() -> Vec<String> {
+        include_str!("../tests/fixtures/audit/audit-v1-attributed.jsonl")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn tail_entry(
+        request_id: &str,
+        name: &str,
+        peer: Option<&str>,
+        issued_at_ms: i64,
+        recorded_at_ms: i64,
+        subject_kind: u16,
+        outcome: vtop_meta::AttributedOutcome,
+    ) -> vtop_meta::AuditEntryRecord {
+        vtop_meta::AuditEntryRecord {
+            request_id: request_id.parse().unwrap(),
+            issued_at_ms,
+            attribution: vtop_meta::Attribution {
+                actor: vtop_meta::CommandActor::Named(name.to_owned()),
+                peer: peer.map(|p| p.parse().unwrap()),
+                vouched_by: 1,
+                recorded_at_ms,
+            },
+            subject_kind,
+            subject_digest: [0x5a; 32],
+            outcome,
+        }
+    }
+
+    /// #706: an exported tail entry is the committed record: `audit_version`
+    /// 1, `stage: applied`, the serving node as actor, who asked in the same
+    /// parameters the applied records carry, and the entry's own time - the
+    /// proposer's clock, else the leader's when the proposer stamped none. A
+    /// rejected entry is a failure that says why. Read it back as v1.
+    #[test]
+    fn an_exported_tail_entry_is_the_committed_record() {
+        let lines = attributed();
+        let applied = tail_entry(
+            "9a1f3c11-7e0b-4a51-b8ad-2b1f6c3d4e51",
+            "ops-alice",
+            Some("192.0.2.44"),
+            1_794_657_600_000,
+            1_794_657_600_250,
+            3,
+            vtop_meta::AttributedOutcome::Applied,
+        );
+        let rejected = tail_entry(
+            "9a1f3c11-7e0b-4a51-b8ad-2b1f6c3d4e52",
+            "ops-bob",
+            None,
+            0,
+            1_794_657_900_125,
+            2,
+            vtop_meta::AttributedOutcome::Rejected { error_kind: 1 },
+        );
+        for (entry, apply_index, line) in [(&applied, 812, &lines[2]), (&rejected, 815, &lines[3])]
+        {
+            let mut event = tail_event(apply_index, entry, 1).unwrap();
+            let committed: serde_json::Value = serde_json::from_str(line).unwrap();
+            event.audit_id = committed["audit_id"].as_str().unwrap().to_owned();
+            let exported: serde_json::Value = serde_json::from_str(&event.to_json()).unwrap();
+            assert_eq!(exported, committed, "log index {apply_index}");
+            assert!(matches!(
+                audit::read_record(&event.to_json()),
+                ReadRecord::V1(_)
+            ));
+        }
+    }
+
+    /// Review of #996: an entry whose command kind this build does not know
+    /// is a newer release's; its action cannot be named, so it is not
+    /// exported under a guessed one.
+    #[test]
+    fn a_tail_entry_of_an_unknown_command_kind_is_not_exported() {
+        let entry = tail_entry(
+            "9a1f3c11-7e0b-4a51-b8ad-2b1f6c3d4e53",
+            "ops-alice",
+            None,
+            0,
+            1_794_657_600_250,
+            u16::MAX,
+            vtop_meta::AttributedOutcome::Applied,
+        );
+        assert!(tail_event(816, &entry, 1).is_none());
+    }
+
+    #[test]
+    fn every_attributed_record_reads_as_version_1() {
+        for line in attributed() {
+            assert!(
+                matches!(audit::read_record(&line), ReadRecord::V1(_)),
+                "{line}"
+            );
+        }
+    }
+
+    /// #706: `--actor` finds who asked on every stage: the edge record names
+    /// the certificate as its actor, the applied records and the exported
+    /// tail as `requested_by`. The name alone matches all of them, the
+    /// `requested_by` value as written the applied ones; another operator
+    /// matches none of them.
+    #[test]
+    fn actor_finds_who_asked_on_the_edge_and_applied_records_alike() {
+        let lines = attributed();
+        let list = |extra: &[&str]| {
+            let mut out = Vec::new();
+            print_records(&args(extra), &lines, true, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let out = list(&["--actor", "ops-alice"]);
+        assert_eq!(out.lines().count(), 3, "{out}");
+        let out = list(&["--actor", "certificate:ops-alice"]);
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(out.lines().all(|l| l.contains(r#""stage":"applied""#)));
+        let out = list(&["--actor", "ops-bob"]);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.contains("generation mismatch"), "{out}");
+        let out = list(&["--actor", "ops-carol"]);
+        assert_eq!(out.lines().count(), 0, "{out}");
+        // The replica that wrote an applied record still matches by name.
+        let out = list(&["--actor", "meta-2"]);
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
+
+    /// #706: the table names who asked before the replica that applied it,
+    /// so an applied record does not read as the replica's own act.
+    #[test]
+    fn the_table_names_who_asked_before_the_replica() {
+        let mut out = Vec::new();
+        print_records(&args(&[]), &attributed(), false, &mut out);
+        let out = String::from_utf8(out).unwrap();
+        let applied = out
+            .lines()
+            .find(|l| l.contains("6f1c0a52-2a43-4d87-9b8e-1b2f5d0c7a12"))
+            .unwrap();
+        assert!(applied.contains("certificate:ops-alice via"), "{applied}");
+        assert!(applied.contains("meta-2"), "{applied}");
+        let edge = out
+            .lines()
+            .find(|l| l.contains("6f1c0a52-2a43-4d87-9b8e-1b2f5d0c7a11"))
+            .unwrap();
+        assert!(!edge.contains(" via "), "{edge}");
     }
 
     /// `--json` prints each record exactly as stored, so a script reads the

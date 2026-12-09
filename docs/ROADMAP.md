@@ -1707,7 +1707,8 @@ change in its notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
 against this release candidate (#726); a fix for the metadata-leader elections
-that stalled in the first 24-hour campaign, which is being investigated; and
+that stalled in the first 24-hour campaign (#991, in rc.1), proven by a
+full campaign with the fix; and
 the A/B of group commit on a release, which decides whether it turns on by
 default for the data node's quorum write (#752). Beyond v0.12.0, the criteria
 in #714 that must be met before VTOP is called anything but a prototype: the
@@ -1717,6 +1718,17 @@ them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
 pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
+
+On `main` since v0.12.0-rc.1:
+
+- **The cluster's audit tail can be read back (#706).** `vtopctl meta
+  audit-tail` reads the cluster's tail of the last 1024 attributed commands
+  back through the leader, with an operator certificate, and with `--json`
+  exports it as `audit_version` 1 records that `vtopctl audit list --file`
+  reads; `--after-index` continues an earlier export. It is two new admin
+  frames (34 and 35): an older metadata tier is told apart and named, and
+  nothing else changes on the wire or on disk. Request ids for bootstrap and
+  membership are the rest of #706.
 
 ---
 
