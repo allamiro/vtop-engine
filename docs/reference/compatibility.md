@@ -186,7 +186,11 @@ What is tested today:
   Kafka gateway's advertised APIs and version ranges are pinned the same way:
   a range may widen, and narrowing one, or withdrawing an API, fails a test.
 - The metadata tier rolls from the newest release to the current build, one
-  voter at a time (live-chaos scenario 22).
+  voter at a time, is raised to the current build's highest feature level
+  once every voter and counted data node can run it, and is rolled back: a
+  newest release that implements that level rejoins and leads, and the
+  current build reads its attributed (kind 40) entries; one that does not
+  refuses the directory and changes nothing (live-chaos scenario 22).
 - A metadata voter's directory (the Raft log, the snapshot, the applied,
   purged and hard-state files), written by the published `vtop-node` of
   v0.8.0, v0.9.0 and v0.10.1 at the highest feature level each accepts, must
@@ -261,7 +265,7 @@ what they do is recorded, not promised):
 | State ledger, SQLite | Runs `status`, `list-batches` and `process-once`, then (`scripts/ledger-compat.sh`) archives, audits coverage over the digests and writes the nullable columns it knows, and the current build carries on over what it wrote. | `ledger-sqlite` forward |
 | Prune digest and audit trail | Reads the digest (`audit-coverage`, `scrub`) with the `sealed_at` key it does not know, and verifies and lists the audit chain. | `digests-audit` forward |
 | State ledger, PostgreSQL | After the current build ran `vtopctl migrate` and wrote, runs `status`, `list-batches` and `process-once`. Nightly. | `ledger-postgres` forward |
-| Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. Below the raised level it reports a lower level instead of refusing (see the table below): there is no supported way back after a raise. From level 9 the raised directory holds a command kind no published release decodes, and a release before v0.11.0 refuses it (below). | `meta` forward |
+| Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. Below the raised level it reports a lower level instead of refusing (see the table below): there is no supported way back after a raise. From level 9 the raised directory holds a command kind no published release decodes, and a release before v0.11.0 refuses it (below). | `meta` forward; a tier of mixed voters in live-chaos scenario 22 |
 
 Each is `pass` in `expected.yaml` for the previous release, with two recorded
 refusals: **a release before v0.8.0 stops on a ledger that holds a

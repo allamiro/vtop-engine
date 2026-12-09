@@ -26,6 +26,21 @@
 # follower on the previous release - which predates the replica version
 # handshake - as well as to one on this build.
 #
+# Last, this build's highest feature level, which includes the level that
+# commits an operator's command together with its actor (kind 40, #706):
+# - a data node on the previous release reports what it runs, and the raise
+#   waits for it when that release does not implement the level (#634);
+# - below that level a command is committed bare, and from it every voter's
+#   applied audit record names the actor the leader verified, the same on
+#   every replica (#850, #940);
+# - then a rollback. When the previous release implements the level, two
+#   voters go back to it, only they can lead, and an attributed entry their
+#   leader commits must reach a voter on this build, which names the same
+#   actor (kind 40 written by one release, read by the other). When it does
+#   not, a voter rolled back refuses the directory as written by a newer
+#   release and changes nothing (the one-way step of
+#   docs/reference/compatibility.md, #743). The tier ends on this build.
+#
 # Required: CHAOS_OLD_VTOP_NODE, the previous release's vtop-node. This
 # scenario does not fetch it; CI's upgrade job runs the published binary
 # (scripts/compat/fetch-release.sh, #743).
@@ -62,13 +77,30 @@ OLD_COMMAND_RS="$(git -C "$REPO_ROOT" show "$OLD_TAG:crates/vtop-meta/src/comman
   || fail "the previous release's tag $OLD_TAG is not in this clone (fetch tags): it decides what a raise past it must do"
 OLD_LEVEL="$(feature_level_in "$OLD_COMMAND_RS")"
 [[ -n "$OLD_LEVEL" ]] || OLD_LEVEL=0
-if git -C "$REPO_ROOT" show "$OLD_TAG:crates/vtop-meta/src/raft/network.rs" 2>/dev/null \
-    | grep -q 'PeerVersionRequest'; then
+# Read whole, not piped into `grep -q`: grep exits at the first match, and
+# under pipefail the writer's SIGPIPE would turn a match into "no".
+if grep -q 'PeerVersionRequest' \
+    <<< "$(git -C "$REPO_ROOT" show "$OLD_TAG:crates/vtop-meta/src/raft/network.rs" 2>/dev/null)"; then
   OLD_ANSWERS=1
 else
   OLD_ANSWERS=0
 fi
 log "previous release $OLD_TAG: feature level $OLD_LEVEL, answers the version question: $OLD_ANSWERS; this build: level $NEW_LEVEL"
+
+# This build's own levels and release, for the last part of the scenario.
+level_const() { # <constant name>: its value in this build's command.rs
+  sed -n "s/^pub const $1: u32 = \([0-9][0-9]*\);.*/\1/p" "$REPO_ROOT/crates/vtop-meta/src/command.rs"
+}
+REPORT_LEVEL="$(level_const NODE_VERSION_REPORTS_FEATURE_LEVEL)"
+ATTRIBUTED_LEVEL="$(level_const ATTRIBUTED_COMMANDS_FEATURE_LEVEL)"
+[[ -n "$REPORT_LEVEL" && -n "$ATTRIBUTED_LEVEL" ]] \
+  || fail "could not read NODE_VERSION_REPORTS_FEATURE_LEVEL and ATTRIBUTED_COMMANDS_FEATURE_LEVEL"
+[[ "$NEW_LEVEL" -ge "$ATTRIBUTED_LEVEL" ]] \
+  || fail "this build's level $NEW_LEVEL is below the attributed-commands level $ATTRIBUTED_LEVEL"
+# A data node on the previous release must be able to report what it runs.
+[[ "$OLD_LEVEL" -ge "$REPORT_LEVEL" ]] \
+  || fail "the previous release $OLD_TAG (level $OLD_LEVEL) predates version reports (level $REPORT_LEVEL); roll from a newer one"
+NEW_RELEASE="$("$NEW_VTOP_NODE" --version | awk '{print $NF}')"
 
 # A write must COMMIT within the progress deadline. Bounded, because the
 # failure this scenario exists to catch - voters that cannot decode an entry
@@ -76,13 +108,20 @@ log "previous release $OLD_TAG: feature level $OLD_LEVEL, answers the version qu
 # unbounded call would hang instead of failing with a reason. (Converged
 # applied indexes alone cannot show it: an entry no quorum accepts is applied
 # nowhere.)
-commit_write() { # <label> <uuid-suffix (2 hex)>
-  local label="$1" suffix="$2" leader
-  leader="$(wait_meta_leader 1 2 3)"
+commit_write() { # <label> <uuid-suffix (2 hex)> [request-id]
+  write_via "$(wait_meta_leader 1 2 3)" "$@"
+}
+
+# The same write, sent to voter <leader>; with a request id when one is given,
+# so the voters' applied audit records of it can be found.
+write_via() { # <leader> <label> <uuid-suffix (2 hex)> [request-id]
+  local leader="$1" label="$2" suffix="$3" id_flag=()
+  [[ -z "${4:-}" ]] || id_flag=(--request-id "$4")
   timeout --kill-after=1 "$PROGRESS_TIMEOUT_SECONDS" \
     "$VTOPCTL" --json meta register-node \
     --node-uuid "cccccccc-0000-0000-0000-0000000000$suffix" \
     --addr "$REGISTER_HOST_PREFIX.$((16#$suffix)):$REGISTER_PORT" \
+    ${id_flag[@]+"${id_flag[@]}"} \
     --config "$(emit_admin_config "$leader")" > /dev/null \
     || fail "$label: a write did not commit within ${PROGRESS_TIMEOUT_SECONDS}s (leader $leader): the tier stopped committing"
 }
@@ -115,12 +154,27 @@ await_converged() { # <label>
   log "$label: all voters at applied index >= $target"
 }
 
+# Start voter <id> on <vtop-node> with the other two as its peers. Each voter
+# writes its audit records to a file of its own (VTOP_AUDIT_LOG): from the
+# attributed-commands level its applied record of an operator's command names
+# the actor read from the log entry (#940), which is how the last part of this
+# scenario reads back what a leader committed. Call it inside $(...): the
+# release and the variable it sets stay in that subshell.
+start_voter() { # <vtop-node> <id>
+  local id="$2" peer peers=()
+  for peer in 1 2 3; do
+    [[ "$peer" == "$id" ]] || peers+=("$peer")
+  done
+  VTOP_NODE="$1"
+  export VTOP_AUDIT_LOG="$WORKDIR/audit-meta-$id.jsonl"
+  start_meta_node "$id" "${peers[@]}"
+}
+
 # --- the previous release ----------------------------------------------------
 declare -A PID
-VTOP_NODE="$OLD_VTOP_NODE"
-PID[1]=$(start_meta_node 1 2 3)
-PID[2]=$(start_meta_node 2 1 3)
-PID[3]=$(start_meta_node 3 1 2)
+PID[1]=$(start_voter "$OLD_VTOP_NODE" 1)
+PID[2]=$(start_voter "$OLD_VTOP_NODE" 2)
+PID[3]=$(start_voter "$OLD_VTOP_NODE" 3)
 meta_admin 1 init --members 1,2,3 > /dev/null
 commit_write "previous release" 01
 await_converged "previous release"
@@ -150,13 +204,7 @@ raise_refused_past_old_voter() { # <old voter id>
     # leadership straight back (review of #758).
     leader="$(wait_meta_leader_except "$old" "${live[@]}")"
     log "node $leader leads with the old voter $old stopped"
-    VTOP_NODE="$OLD_VTOP_NODE"
-    case "$old" in
-      1) PID[1]=$(start_meta_node 1 2 3) ;;
-      2) PID[2]=$(start_meta_node 2 1 3) ;;
-      3) PID[3]=$(start_meta_node 3 1 2) ;;
-    esac
-    VTOP_NODE="$NEW_VTOP_NODE"
+    PID[$old]=$(start_voter "$OLD_VTOP_NODE" "$old")
     await_converged "old voter $old restarted"
   done
   [[ "$leader" != "$old" ]] || fail "the old voter $old kept the leadership through 5 restarts"
@@ -175,15 +223,10 @@ raise_refused_past_old_voter() { # <old voter id>
 }
 
 # --- replace each voter with this build ---------------------------------------
-VTOP_NODE="$NEW_VTOP_NODE"
 suffix=2
 for id in 1 2 3; do
   stop_node_now "${PID[$id]}"
-  case "$id" in
-    1) PID[1]=$(start_meta_node 1 2 3) ;;
-    2) PID[2]=$(start_meta_node 2 1 3) ;;
-    3) PID[3]=$(start_meta_node 3 1 2) ;;
-  esac
+  PID[$id]=$(start_voter "$NEW_VTOP_NODE" "$id")
   # A write through whichever node leads now - old or new - must commit
   # and reach every voter, old ones included.
   commit_write "node $id upgraded" "$(printf '%02x' "$suffix")"
@@ -204,7 +247,7 @@ await_converged "feature level raised"
 # The cluster-config record is now in every log; a node restarted on it must
 # open it, and asking again is a no-op, not an error.
 stop_node_now "${PID[2]}"
-PID[2]=$(start_meta_node 2 1 3)
+PID[2]=$(start_voter "$NEW_VTOP_NODE" 2)
 LEADER="$(wait_meta_leader 1 2 3)"
 AGAIN="$(meta_admin "$LEADER" enable-features --level 3)"
 [[ "$AGAIN" == *'"generation": 4'* || "$AGAIN" == *'"generation":4'* ]] \
@@ -264,3 +307,275 @@ if grep -q "protocol error" "$WORKDIR/logs/data-follower-1.log"; then
   fail "the previous release's follower dropped a session: $(grep "protocol error" "$WORKDIR/logs/data-follower-1.log" | head -1)"
 fi
 log "a leader on this build replicated to followers on both releases"
+
+# --- this build's highest level: attributed commands (#706, #743) -------------
+# The attributed-commands level is the first whose entries an operator's
+# routine commands carry (kind 40), so it is the first a voter rolled back past
+# it cannot read: the raise waits for every voter (#758, above) and every
+# counted data node (#634), and after it a rollback is either a normal
+# downgrade or a refusal, never a misread.
+
+# The actor this harness's operator commands carry: the admin certificate's
+# common name (scripts/live-chaos/gen-certs.sh mints it as vtop-admin), or
+# `anonymous` on a plaintext admin endpoint.
+if transport_plaintext; then
+  WANT_ACTOR="anonymous"
+else
+  WANT_ACTOR="certificate:vtop-admin"
+fi
+
+# The actor voter <id>'s applied record of <request-id> names, as
+# "requested_by requested_from vouched_by", "-" for a field it does not carry.
+# Polled, because a voter writes the record after it applies the entry. Two
+# records of one request that disagree fail at once: a record delivered again
+# (`replayed`) is built from the same log entry.
+ACTOR_PY="$(cat <<'PY'
+import json, sys
+path, request = sys.argv[1], sys.argv[2]
+try:
+    lines = open(path, encoding="utf-8").read().splitlines()
+except FileNotFoundError:
+    sys.exit(1)
+seen = set()
+for line in lines:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue  # a record still being appended
+    if record.get("stage") != "applied":
+        continue
+    if (record.get("correlation") or {}).get("request_id") != request:
+        continue
+    params = record.get("params") or {}
+    seen.add(" ".join(params.get(k, "-") for k in ("requested_by", "requested_from", "vouched_by")))
+if not seen:
+    sys.exit(1)
+if len(seen) > 1:
+    print(sorted(seen))
+    sys.exit(2)
+print(seen.pop())
+PY
+)"
+actor_on() { # <voter id> <request id>
+  local file="$WORKDIR/audit-meta-$1.jsonl" deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) out code
+  while true; do
+    code=0
+    out="$(python3 -c "$ACTOR_PY" "$file" "$2" 2>&1)" || code=$?
+    case "$code" in
+      0) echo "$out"; return 0 ;;
+      1) ;;
+      *) fail "voter $1's applied records of request $2 disagree on its actor: $out" ;;
+    esac
+    [[ $SECONDS -lt $deadline ]] \
+      || fail "voter $1 wrote no applied audit record of request $2 within ${PROGRESS_TIMEOUT_SECONDS}s ($file)"
+    sleep 0.2
+  done
+}
+
+# Every listed voter's applied record of <request-id> names WANT_ACTOR, an
+# address, and a voucher matching <voucher-pattern> (a glob over the voter
+# id), and all of them name the same three values: they read them from one
+# committed entry, never from what each replica saw.
+assert_attributed() { # <request id> <voucher-pattern> <voter ids...>
+  local request="$1" voucher="$2" first="" id got by from vouched
+  shift 2
+  for id in "$@"; do
+    got="$(actor_on "$id" "$request")"
+    read -r by from vouched <<< "$got"
+    [[ "$by" == "$WANT_ACTOR" ]] \
+      || fail "voter $id's applied record of request $request names requested_by=$by, not $WANT_ACTOR, the identity the leader verified (record: $got)"
+    [[ "$from" != "-" ]] \
+      || fail "voter $id's applied record of request $request names no requested_from (record: $got)"
+    # shellcheck disable=SC2053 # the voucher is a glob on purpose
+    [[ "$vouched" == meta-$voucher ]] \
+      || fail "voter $id's applied record of request $request is vouched_by=$vouched, not a leader matching meta-$voucher (record: $got)"
+    [[ -z "$first" || "$got" == "$first" ]] \
+      || fail "the voters disagree on the actor of request $request: '$first', and '$got' on voter $id"
+    first="$got"
+  done
+  log "request $request: the applied record on voter(s) $* names $first"
+}
+
+# Every listed voter's applied record of <request-id> names no actor: the
+# command was committed bare, below the attributed-commands level.
+assert_bare() { # <request id> <voter ids...>
+  local request="$1" id got
+  shift
+  for id in "$@"; do
+    got="$(actor_on "$id" "$request")"
+    [[ "$got" == "- - -" ]] \
+      || fail "voter $id's applied record of request $request, committed below level $ATTRIBUTED_LEVEL, names an actor: $got"
+  done
+  log "request $request, committed below level $ATTRIBUTED_LEVEL: no voter's applied record names an actor"
+}
+
+# What metadata holds for data node <uuid>: "<release> <level>" once it holds
+# a report of <release>, polled for the progress deadline (a data node reports
+# on its lease renewal cadence). Echoes the reported level.
+await_report() { # <node uuid> <release>
+  local uuid="$1" release="$2" deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) seen="no answer"
+  while true; do
+    # A read the tier cannot serve this instant (#326) is asked again.
+    seen="$(timeout --kill-after=1 5 "$VTOPCTL" --json meta node-versions \
+        --config "$(emit_admin_config "$(wait_meta_leader 1 2 3)")" 2> /dev/null \
+        | python3 -c '
+import json, sys
+try:
+    view = json.load(sys.stdin)
+except ValueError:
+    sys.exit("no answer")
+node = next((n for n in view["nodes"] if n["node_uuid"] == sys.argv[1]), None)
+report = node["report"] if node else None
+print(report["release"], report["supported_feature_level"]) if report else print("no report")
+' "$uuid" 2>&1)" || true
+    if [[ "$seen" == "$release "* ]]; then
+      echo "${seen#* }"
+      return 0
+    fi
+    [[ $SECONDS -lt $deadline ]] \
+      || fail "data node $uuid did not report release $release within ${PROGRESS_TIMEOUT_SECONDS}s (metadata holds: $seen)"
+    sleep 0.5
+  done
+}
+
+level_in_force() {
+  meta_admin_read "$WORKDIR/level-in-force.json" "$(wait_meta_leader 1 2 3)" node-versions \
+    || fail "the tier did not answer node-versions within ${PROGRESS_TIMEOUT_SECONDS}s"
+  json_field "$WORKDIR/level-in-force.json" 'd["feature_level"]'
+}
+
+# A hash of every file in a directory, names included.
+dir_digest() { # <dir>
+  (cd "$1" && find . -type f | LC_ALL=C sort | while read -r f; do
+    printf '%s ' "$f"
+    shasum -a 256 "$f" | awk '{ print $1 }'
+  done) | shasum -a 256 | awk '{ print $1 }'
+}
+
+# 1. A data node on the previous release reports what it runs (#634): a
+# follower that watches metadata for its epoch, so it has a lease block and
+# reports, on replica port 3, apart from the range above.
+LEADER="$(wait_meta_leader 1 2 3)"
+meta_admin "$LEADER" create-topic --name "$TOPIC" --topic-uuid "$TOPIC_UUID" \
+  --root-range-uuid "$RANGE_ID" > /dev/null \
+  || fail "could not create the topic the reporting data node watches"
+meta_admin "$LEADER" register-node --node-uuid "$SPARE_UUID" \
+  --addr "$REGISTER_HOST_PREFIX.200:$REGISTER_PORT" > /dev/null \
+  || fail "could not register the reporting data node $SPARE_UUID"
+REPORTER=$(CHAOS_LEASE_ADMIN_PEERS=1 VTOP_NODE="$OLD_VTOP_NODE" start_follower 3 "" "" "$LEADER")
+REPORTED_LEVEL="$(await_report "$SPARE_UUID" "$OLD_RELEASE")"
+[[ "$REPORTED_LEVEL" == "$OLD_LEVEL" ]] \
+  || fail "data node $SPARE_UUID on $OLD_RELEASE reports level $REPORTED_LEVEL; its tag's source says $OLD_LEVEL"
+log "data node $SPARE_UUID on the previous release reports $OLD_RELEASE, level $OLD_LEVEL"
+
+if [[ "$OLD_LEVEL" -lt "$NEW_LEVEL" ]]; then
+  # The raise waits for the data node, and names it.
+  LEVEL_BEFORE="$(level_in_force)"
+  LEADER="$(wait_meta_leader 1 2 3)"
+  if out="$("$VTOPCTL" --json meta enable-features --level "$NEW_LEVEL" \
+      --config "$(emit_admin_config "$LEADER")" 2>&1)"; then
+    fail "a raise to $NEW_LEVEL was accepted while data node $SPARE_UUID runs $OLD_RELEASE (level $OLD_LEVEL): $out"
+  fi
+  [[ "$out" == *"feature level $NEW_LEVEL needs every counted node to report it"* \
+    && "$out" == *"$SPARE_UUID (release $OLD_RELEASE, supports level $OLD_LEVEL)"* ]] \
+    || fail "the refused raise did not name data node $SPARE_UUID on $OLD_RELEASE: $out"
+  LEVEL_AFTER="$(level_in_force)"
+  [[ "$LEVEL_AFTER" == "$LEVEL_BEFORE" ]] \
+    || fail "the refused raise changed the feature level from $LEVEL_BEFORE to $LEVEL_AFTER"
+  log "a raise to $NEW_LEVEL was refused while data node $SPARE_UUID runs the previous release"
+  stop_node_now "$REPORTER"
+  REPORTER=$(CHAOS_LEASE_ADMIN_PEERS=1 VTOP_NODE="$NEW_VTOP_NODE" start_follower 3 "" "" "$LEADER")
+  await_report "$SPARE_UUID" "$NEW_RELEASE" > /dev/null
+  log "data node $SPARE_UUID upgraded: it reports $NEW_RELEASE"
+else
+  # The previous release implements the level: its report counts the node,
+  # and it holds nothing back.
+  LEADER="$(wait_meta_leader 1 2 3)"
+  VERSIONS="$(meta_admin "$LEADER" node-versions --level "$NEW_LEVEL")" \
+    || fail "node-versions held a raise to $NEW_LEVEL back although data node $SPARE_UUID runs $OLD_RELEASE, which implements level $OLD_LEVEL: $VERSIONS"
+  python3 -c '
+import json, sys
+view, uuid = json.loads(sys.argv[1]), sys.argv[2]
+node = next(n for n in view["nodes"] if n["node_uuid"] == uuid)
+assert node["counted"], node
+assert view["blockers"] == [], view["blockers"]
+' "$VERSIONS" "$SPARE_UUID" || fail "node-versions did not count data node $SPARE_UUID or named a blocker: $VERSIONS"
+  log "data node $SPARE_UUID on the previous release is counted and holds no raise to $NEW_LEVEL back"
+fi
+
+# 2. Below the level a command is committed bare; the raise; from the level
+# on every voter names the actor.
+BARE_REQUEST="dddddddd-0000-0000-0000-000000000001"
+commit_write "below level $ATTRIBUTED_LEVEL" "$(printf '%02x' "$suffix")" "$BARE_REQUEST"
+suffix=$((suffix + 1))
+LEADER="$(wait_meta_leader 1 2 3)"
+RAISED="$(meta_admin "$LEADER" enable-features --level "$NEW_LEVEL")" \
+  || fail "a raise to $NEW_LEVEL was refused with every voter and counted data node on a release that implements it: $RAISED"
+[[ "$RAISED" == *"\"generation\": $NEW_LEVEL"* || "$RAISED" == *"\"generation\":$NEW_LEVEL"* ]] \
+  || fail "enable-features did not report level $NEW_LEVEL: $RAISED"
+await_converged "feature level $NEW_LEVEL raised"
+ATTRIBUTED_REQUEST="dddddddd-0000-0000-0000-000000000002"
+commit_write "at level $NEW_LEVEL" "$(printf '%02x' "$suffix")" "$ATTRIBUTED_REQUEST"
+suffix=$((suffix + 1))
+await_converged "an attributed write"
+assert_bare "$BARE_REQUEST" 1 2 3
+assert_attributed "$ATTRIBUTED_REQUEST" "[123]" 1 2 3
+stop_node_now "$REPORTER"
+
+# 3. The rollback.
+if [[ "$OLD_LEVEL" -ge "$NEW_LEVEL" ]]; then
+  # A normal downgrade: the previous release opens this build's directories,
+  # attributed entries included. Two voters go back to it, so that with the
+  # third stopped only the previous release can lead.
+  for id in 3 2; do
+    stop_node_now "${PID[$id]}"
+    PID[$id]=$(start_voter "$OLD_VTOP_NODE" "$id") \
+      || fail "voter $id on the previous release (level $OLD_LEVEL) did not open this build's level-$NEW_LEVEL directory"
+    await_converged "voter $id back on the previous release"
+  done
+  stop_node_now "${PID[1]}"
+  OLD_LEADER="$(wait_meta_leader_except 1 2 3)"
+  ROLLBACK_REQUEST="dddddddd-0000-0000-0000-000000000003"
+  write_via "$OLD_LEADER" "a leader on the previous release at level $NEW_LEVEL" \
+    "$(printf '%02x' "$suffix")" "$ROLLBACK_REQUEST"
+  suffix=$((suffix + 1))
+  # The voter on this build appends the previous release's kind-40 entry and
+  # names the actor that leader verified.
+  PID[1]=$(start_voter "$NEW_VTOP_NODE" 1)
+  await_converged "voter 1 back on this build"
+  assert_attributed "$ROLLBACK_REQUEST" "[23]" 1
+  log "an attributed entry a leader on the previous release committed reads the same on this build"
+  for id in 2 3; do
+    stop_node_now "${PID[$id]}"
+    PID[$id]=$(start_voter "$NEW_VTOP_NODE" "$id")
+    await_converged "voter $id upgraded again"
+  done
+else
+  # One-way: the previous release must refuse the directory as written by a
+  # newer release, exit non-zero, and change nothing.
+  stop_node_now "${PID[3]}"
+  BEFORE="$(dir_digest "$WORKDIR/meta-3")"
+  code=0
+  timeout --kill-after=1 "$READY_TIMEOUT_SECONDS" \
+    "$OLD_VTOP_NODE" meta --config "$(emit_meta_config 3 1 2)" \
+    > "$WORKDIR/logs/meta-3-previous-release.log" 2>&1 || code=$?
+  case "$code" in
+    0) fail "the previous release exited 0 on this build's level-$NEW_LEVEL directory; a refusal exits non-zero" ;;
+    124|137) fail "the previous release (level $OLD_LEVEL) kept running for ${READY_TIMEOUT_SECONDS}s on this build's level-$NEW_LEVEL directory instead of refusing it: $(tail -3 "$WORKDIR/logs/meta-3-previous-release.log")" ;;
+  esac
+  grep -q "was written by a newer release" "$WORKDIR/logs/meta-3-previous-release.log" \
+    || fail "the previous release's refusal (exit $code) does not say the directory was written by a newer release: $(tail -5 "$WORKDIR/logs/meta-3-previous-release.log")"
+  [[ "$(dir_digest "$WORKDIR/meta-3")" == "$BEFORE" ]] \
+    || fail "the previous release's refusal changed voter 3's directory"
+  log "voter 3 rolled back to the previous release refused the level-$NEW_LEVEL directory (exit $code) and changed nothing"
+  PID[3]=$(start_voter "$NEW_VTOP_NODE" 3)
+  await_converged "voter 3 back on this build"
+fi
+
+# 4. The tier ends on this build and keeps committing.
+commit_write "after the rollback" "$(printf '%02x' "$suffix")"
+await_converged "after the rollback"
+LEVEL_AFTER="$(level_in_force)"
+[[ "$LEVEL_AFTER" == "$NEW_LEVEL" ]] \
+  || fail "the feature level is $LEVEL_AFTER after the rollback, not $NEW_LEVEL"
+log "level $NEW_LEVEL: raised past the previous release's data node, attributed on every voter, and rolled back as the policy says"
