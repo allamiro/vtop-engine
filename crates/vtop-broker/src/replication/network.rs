@@ -3914,6 +3914,109 @@ mod tests {
         );
     }
 
+    /// A self-signed certificate with Common Name `cn`, and its key.
+    fn self_signed(cn: &str) -> (CertificateDer<'static>, Vec<u8>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let cert = params.self_signed(&key).unwrap();
+        (cert.der().clone(), key.serialize_der())
+    }
+
+    fn pkcs8(key: &[u8]) -> PrivateKeyDer<'static> {
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.to_vec()).into()
+    }
+
+    /// One handshake over loopback: the SERVER's verdict, with its error.
+    /// Under TLS 1.3 a client finishes its side before the server has
+    /// judged its certificate, so the client's result is not the verdict;
+    /// its stream is held until the server is done.
+    async fn server_verdict(acceptor: TlsAcceptor, connector: TlsConnector) -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor
+                .accept(tcp)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let client = async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+        };
+        let (verdict, _client) = timeout(Duration::from_secs(10), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("the handshake did not finish within 10 s");
+        verdict
+    }
+
+    /// Threat T1 (#730), on the replica plane: the acceptor
+    /// `ReplicaPeerServer::new` builds refuses, in the handshake, a client
+    /// with no certificate and one whose certificate its trust roots did
+    /// not issue, under the Common Name of a trusted node. The trusted
+    /// node's certificate is accepted by the same acceptor, so a refusal is
+    /// the certificate and not a broken listener.
+    #[tokio::test]
+    async fn the_replica_acceptor_refuses_no_client_certificate_and_one_from_another_ca() {
+        let peer = Uuid::from_u128(0xA9).to_string();
+        let (server_cert, server_key) = self_signed(&Uuid::from_u128(0xA1).to_string());
+        let (client_cert, client_key) = self_signed(&peer);
+        let (stranger_cert, stranger_key) = self_signed(&peer);
+        let mut trusts_client = RootCertStore::empty();
+        trusts_client.add(client_cert.clone()).unwrap();
+        let mut trusts_server = RootCertStore::empty();
+        trusts_server.add(server_cert.clone()).unwrap();
+        let acceptor = build_server_acceptor(ReplicaTlsMaterial {
+            certificate_chain: vec![server_cert],
+            private_key: pkcs8(&server_key),
+            trust_roots: trusts_client,
+        })
+        .unwrap();
+
+        let trusted = build_client_connector(ReplicaTlsMaterial {
+            certificate_chain: vec![client_cert],
+            private_key: pkcs8(&client_key),
+            trust_roots: trusts_server.clone(),
+        })
+        .unwrap();
+        let verdict = server_verdict(acceptor.clone(), trusted).await;
+        assert!(verdict.is_ok(), "the trusted node is accepted: {verdict:?}");
+
+        let bare =
+            ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(trusts_server.clone())
+                .with_no_client_auth();
+        let verdict = server_verdict(acceptor.clone(), TlsConnector::from(Arc::new(bare))).await;
+        assert!(
+            verdict.is_err(),
+            "a client with no certificate completed the replica plane's handshake"
+        );
+
+        let stranger = build_client_connector(ReplicaTlsMaterial {
+            certificate_chain: vec![stranger_cert],
+            private_key: pkcs8(&stranger_key),
+            trust_roots: trusts_server,
+        })
+        .unwrap();
+        let verdict = server_verdict(acceptor, stranger).await;
+        assert!(
+            verdict.is_err(),
+            "a client certificate from a CA the replica plane does not trust completed its \
+             handshake"
+        );
+    }
+
     /// Fencing is refused on a plaintext plane (#294 slice 3, review).
     ///
     /// This was the privileged verb the first version left ungated, and it is
