@@ -1683,8 +1683,18 @@ On `main` since v0.12.0-rc.1:
   exports it as `audit_version` 1 records that `vtopctl audit list --file`
   reads; `--after-index` continues an earlier export. It is two new admin
   frames (34 and 35): an older metadata tier is told apart and named, and
-  nothing else changes on the wire or on disk. Request ids for bootstrap and
-  membership are the rest of #706.
+  nothing else changes on the wire or on disk.
+
+- **Bootstrap and membership requests carry the client's request id
+  (#706).** `vtopctl meta init`, `add-learner` and `change-membership` send
+  it to the endpoint in a new admin frame (33), so the client's audit record
+  and the endpoint's share it, and the endpoint's record of a change names
+  the membership entry it committed, which every replica's applied record
+  names too. A metadata node that predates the frame is sent the older form,
+  and `vtopctl` says the two records cannot be joined by request id; nothing
+  else changes on the wire or on disk. Who asked for a membership change
+  stays in the endpoint's record only: putting it in the replicated log
+  needs a new feature level.
 
 ---
 

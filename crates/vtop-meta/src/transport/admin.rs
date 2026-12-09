@@ -9,18 +9,19 @@ use super::limit::{ConnectionLimit, DEFAULT_MAX_ADMIN_CONNECTIONS};
 use super::maybe_tls::{judge_dialect, tls_handshake_hint, DialectVerdict, MaybeTls};
 use super::tls::{server_name, TlsMaterial};
 use super::wire::{
-    read_frame, write_frame, AdminAddLearnerRequest, AdminChangeMembershipRequest, AdminError,
-    AdminInitRequest, AdminMembershipResponse, AdminProposeRequest, AdminProposeResponse,
+    read_frame, write_frame, AdminAddLearnerRequest, AdminChangeMembershipRequest,
+    AdminClusterChange, AdminClusterChangeRequest, AdminError, AdminInitRequest,
+    AdminMembershipResponse, AdminProposeRequest, AdminProposeResponse,
     AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationRequest, AdminReadPromotionAttestationResponse,
     AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaSetRequest,
     AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsRequest,
     AdminReadRangeTransitionsResponse, AdminReadSegmentPlacementRequest,
     AdminReadSegmentPlacementResponse, AdminStatusRequest, AdminStatusResponse, NotLeaderHint,
-    TransportError, TransportResult, VtpmFrame, KIND_ADMIN_ADD_LEARNER_REQ,
-    KIND_ADMIN_CHANGE_MEMBERSHIP_REQ, KIND_ADMIN_ERROR, KIND_ADMIN_INIT_REQ,
-    KIND_ADMIN_MEMBERSHIP_RESP, KIND_ADMIN_PROPOSE_REQ, KIND_ADMIN_PROPOSE_RESP,
-    KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
+    TransportError, TransportResult, VtpmFrame, WireLogId, KIND_ADMIN_ADD_LEARNER_REQ,
+    KIND_ADMIN_CHANGE_MEMBERSHIP_REQ, KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ERROR,
+    KIND_ADMIN_INIT_REQ, KIND_ADMIN_MEMBERSHIP_RESP, KIND_ADMIN_PROPOSE_REQ,
+    KIND_ADMIN_PROPOSE_RESP, KIND_ADMIN_READ_GROUP_CURSOR_REQ, KIND_ADMIN_READ_GROUP_CURSOR_RESP,
     KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ, KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
     KIND_ADMIN_READ_RANGE_LEASE_REQ, KIND_ADMIN_READ_RANGE_LEASE_RESP,
     KIND_ADMIN_READ_RANGE_REPLICA_SET_REQ, KIND_ADMIN_READ_RANGE_REPLICA_SET_RESP,
@@ -74,6 +75,27 @@ pub trait AdminHandler: Send + Sync {
         voters: Vec<u64>,
         retain_removed_as_learners: bool,
     ) -> TransportResult<AdminMembershipResponse>;
+    /// Run one bootstrap or membership operation, and say which log entry
+    /// it committed when the handler knows (#706): what the endpoint's
+    /// record names, so it joins the replicas' applied records of that
+    /// entry. Defaulted to the three methods above, with no log id.
+    async fn cluster_change(
+        &self,
+        change: AdminClusterChange,
+    ) -> TransportResult<ClusterChangeDone> {
+        let response = match change {
+            AdminClusterChange::Init(request) => self.init(request.members).await?,
+            AdminClusterChange::AddLearner(request) => self.add_learner(request.node_id).await?,
+            AdminClusterChange::ChangeMembership(request) => {
+                self.change_membership(request.voters, request.retain_removed_as_learners)
+                    .await?
+            }
+        };
+        Ok(ClusterChangeDone {
+            response,
+            log_id: None,
+        })
+    }
     /// Linearizable read of a range's lease (#223).
     ///
     /// Linearizable, not best-effort: a candidate deciding whether to take a
@@ -157,6 +179,28 @@ pub trait AdminHandler: Send + Sync {
             "this admin handler does not serve audit tail reads".to_owned(),
         ))
     }
+}
+
+/// A bootstrap or membership operation that succeeded (#706): the reply the
+/// client gets, and the log id of the membership entry it committed, which
+/// only the endpoint's record carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterChangeDone {
+    pub response: AdminMembershipResponse,
+    /// The membership entry this operation committed; `None` when the
+    /// handler cannot say.
+    pub log_id: Option<WireLogId>,
+}
+
+/// What [`AdminClient::cluster_change_or_older`] sent and got back.
+#[derive(Debug)]
+pub struct ClusterChangeSent {
+    /// The membership as the answering node sees it, or why it failed.
+    pub result: TransportResult<AdminMembershipResponse>,
+    /// `false` when the metadata node predates kind 33 and the operation went
+    /// in its older form, whether that then succeeded or not: the endpoint's
+    /// record has no request id to join the client's on.
+    pub request_id_carried: bool,
 }
 
 /// Admin server, with or without TLS.
@@ -460,6 +504,15 @@ async fn serve_admin_connection(
         };
         write_frame(&mut stream, &response).await?;
     }
+}
+
+/// Whether `error` is a metadata node refusing a bootstrap or membership
+/// request with a request id because it predates it (#706): its
+/// dispatcher's unknown-kind refusal, which is all an older node can say
+/// about kind 33. It ran nothing.
+pub fn predates_cluster_change_request(error: &TransportError) -> bool {
+    matches!(error, TransportError::Protocol(message)
+        if *message == TransportError::UnexpectedKind(KIND_ADMIN_CLUSTER_CHANGE_REQ).to_string())
 }
 
 /// What a metadata node that predates the replica-set read answers it with:
@@ -861,62 +914,48 @@ async fn dispatch_admin(
         }
         KIND_ADMIN_INIT_REQ => {
             let request = AdminInitRequest::decode(&frame.payload)?;
-            let members = request
-                .members
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let record = membership_record(
+            audited_cluster_change(
+                handler,
+                authorizer,
                 identity,
-                crate::audit::AuditAction::ClusterInit,
-                vec![("members", members)],
-            );
-            audited_membership(record, authorizer.authorize_cluster(identity), async {
-                handler.init(request.members).await
-            })
+                AdminClusterChange::Init(request),
+                None,
+            )
             .await
         }
         KIND_ADMIN_ADD_LEARNER_REQ => {
             let request = AdminAddLearnerRequest::decode(&frame.payload)?;
-            let record = membership_record(
+            audited_cluster_change(
+                handler,
+                authorizer,
                 identity,
-                crate::audit::AuditAction::ClusterMembership,
-                vec![
-                    ("operation", "add_learner".to_owned()),
-                    ("node_id", request.node_id.to_string()),
-                ],
-            );
-            audited_membership(record, authorizer.authorize_cluster(identity), async {
-                handler.add_learner(request.node_id).await
-            })
+                AdminClusterChange::AddLearner(request),
+                None,
+            )
             .await
         }
         KIND_ADMIN_CHANGE_MEMBERSHIP_REQ => {
             let request = AdminChangeMembershipRequest::decode(&frame.payload)?;
-            let voters = request
-                .voters
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let record = membership_record(
+            audited_cluster_change(
+                handler,
+                authorizer,
                 identity,
-                crate::audit::AuditAction::ClusterMembership,
-                vec![
-                    ("operation", "change_membership".to_owned()),
-                    ("voters", voters),
-                    (
-                        "retain_removed_as_learners",
-                        request.retain_removed_as_learners.to_string(),
-                    ),
-                ],
-            );
-            audited_membership(record, authorizer.authorize_cluster(identity), async {
-                handler
-                    .change_membership(request.voters, request.retain_removed_as_learners)
-                    .await
-            })
+                AdminClusterChange::ChangeMembership(request),
+                None,
+            )
+            .await
+        }
+        // The same three operations with the client's request id (#706): the
+        // endpoint's record carries it, so it joins the client's record.
+        KIND_ADMIN_CLUSTER_CHANGE_REQ => {
+            let request = AdminClusterChangeRequest::decode(&frame.payload)?;
+            audited_cluster_change(
+                handler,
+                authorizer,
+                identity,
+                request.change,
+                Some(request.request_id),
+            )
             .await
         }
         other => Err(TransportError::UnexpectedKind(other)),
@@ -927,13 +966,40 @@ fn authorize(outcome: Result<(), Refusal>) -> TransportResult<()> {
     outcome.map_err(|refusal| TransportError::Unauthorized(refusal.message()))
 }
 
-/// The edge record of a bootstrap or membership request (#694); its outcome
-/// is filled in by [`audited_membership`].
-fn membership_record(
+/// The edge record of a bootstrap or membership request (#694): its action
+/// and parameters, and the client's request id when it sent one (kind 33,
+/// #706). Its outcome, and the log id of the membership entry, are filled in
+/// by [`audited_cluster_change`].
+fn cluster_change_record(
     identity: &AdminIdentity,
-    action: crate::audit::AuditAction,
-    params: Vec<(&'static str, String)>,
+    change: &AdminClusterChange,
+    request_id: Option<uuid::Uuid>,
 ) -> crate::audit::AuditRecord {
+    let join = |ids: &[u64]| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let (action, params) = match change {
+        AdminClusterChange::Init(request) => (
+            crate::audit::AuditAction::ClusterInit,
+            vec![("members", join(&request.members))],
+        ),
+        AdminClusterChange::AddLearner(request) => (
+            crate::audit::AuditAction::ClusterMembership,
+            vec![
+                ("operation", "add_learner".to_owned()),
+                ("node_id", request.node_id.to_string()),
+            ],
+        ),
+        AdminClusterChange::ChangeMembership(request) => (
+            crate::audit::AuditAction::ClusterMembership,
+            vec![
+                ("operation", "change_membership".to_owned()),
+                ("voters", join(&request.voters)),
+                (
+                    "retain_removed_as_learners",
+                    request.retain_removed_as_learners.to_string(),
+                ),
+            ],
+        ),
+    };
     crate::audit::AuditRecord {
         stage: crate::audit::AuditStage::Edge,
         action,
@@ -943,7 +1009,7 @@ fn membership_record(
         params,
         outcome: crate::audit::AuditOutcome::Success,
         reason: None,
-        request_id: None,
+        request_id,
         log_index: None,
         log_term: None,
         issued_at_ms: None,
@@ -952,19 +1018,24 @@ fn membership_record(
 }
 
 /// Authorize a bootstrap or membership request, run it, and audit what
-/// happened: refused, failed, or done.
-async fn audited_membership(
-    mut record: crate::audit::AuditRecord,
-    authorized: Result<(), Refusal>,
-    run: impl std::future::Future<Output = TransportResult<AdminMembershipResponse>>,
+/// happened: refused, failed, or done. A done record names the log id of
+/// the membership entry the change committed, when the handler knows it
+/// (#706), so it joins every replica's applied record of that entry.
+async fn audited_cluster_change(
+    handler: &dyn AdminHandler,
+    authorizer: &AdminAuthorizer,
+    identity: &AdminIdentity,
+    change: AdminClusterChange,
+    request_id: Option<uuid::Uuid>,
 ) -> TransportResult<VtpmFrame> {
-    if let Err(refusal) = authorized {
+    let mut record = cluster_change_record(identity, &change, request_id);
+    if let Err(refusal) = authorizer.authorize_cluster(identity) {
         record.outcome = crate::audit::AuditOutcome::Refused;
         record.reason = Some(format!("{}; nothing was changed", refusal.message()));
         crate::audit::emit(&record);
         return Err(TransportError::Unauthorized(refusal.message()));
     }
-    let result = run.await;
+    let result = handler.cluster_change(change).await;
     match &result {
         // The leader the client is sent to writes the record (review of #705).
         Err(TransportError::NotLeader { .. }) => {}
@@ -973,12 +1044,18 @@ async fn audited_membership(
             record.reason = Some(error.to_string());
             crate::audit::emit(&record);
         }
-        Ok(_) => crate::audit::emit(&record),
+        Ok(done) => {
+            if let Some(log_id) = done.log_id {
+                record.log_index = Some(log_id.index);
+                record.log_term = Some(log_id.term);
+            }
+            crate::audit::emit(&record);
+        }
     }
-    let response = result?;
+    let done = result?;
     Ok(VtpmFrame {
         kind: KIND_ADMIN_MEMBERSHIP_RESP,
-        payload: response.encode()?,
+        payload: done.response.encode()?,
     })
 }
 
@@ -1795,6 +1872,53 @@ impl AdminClient {
             .encode()?,
         })
         .await
+    }
+
+    /// Send a bootstrap or membership operation with the client's request id
+    /// (kind 33, #706), so the endpoint's record carries it.
+    pub async fn cluster_change(
+        &self,
+        request_id: uuid::Uuid,
+        change: AdminClusterChange,
+    ) -> TransportResult<AdminMembershipResponse> {
+        self.membership_round_trip(VtpmFrame {
+            kind: KIND_ADMIN_CLUSTER_CHANGE_REQ,
+            payload: AdminClusterChangeRequest { request_id, change }.encode()?,
+        })
+        .await
+    }
+
+    /// [`Self::cluster_change`], and when the metadata node that answers
+    /// predates kind 33, the same operation in its older form (kinds 15 to
+    /// 17), which carries no request id. The older node refused kind 33
+    /// before running anything, so the operation runs at most once.
+    pub async fn cluster_change_or_older(
+        &self,
+        request_id: uuid::Uuid,
+        change: AdminClusterChange,
+    ) -> ClusterChangeSent {
+        match self.cluster_change(request_id, change.clone()).await {
+            Err(error) if predates_cluster_change_request(&error) => {
+                let result = match change {
+                    AdminClusterChange::Init(request) => self.init(request.members).await,
+                    AdminClusterChange::AddLearner(request) => {
+                        self.add_learner(request.node_id).await
+                    }
+                    AdminClusterChange::ChangeMembership(request) => {
+                        self.change_membership(request.voters, request.retain_removed_as_learners)
+                            .await
+                    }
+                };
+                ClusterChangeSent {
+                    result,
+                    request_id_carried: false,
+                }
+            }
+            result => ClusterChangeSent {
+                result,
+                request_id_carried: true,
+            },
+        }
     }
 
     async fn membership_round_trip(
@@ -2821,6 +2945,232 @@ mod tests {
         let only_old = candidates(&[(1, predating)]);
         let error = only_old.read_cluster_versions(false).await.unwrap_err();
         assert!(predates_cluster_versions_read(&error), "{error}");
+    }
+
+    /// #706: an older metadata node refuses kind 33 the way its dispatcher
+    /// refuses every kind it does not know, and only that text is taken
+    /// for "predates the request"; any other refusal is the answer.
+    #[test]
+    fn an_older_servers_refusal_of_the_cluster_change_request_is_recognized() {
+        assert!(predates_cluster_change_request(&TransportError::Protocol(
+            "unexpected response kind 33".to_owned()
+        )));
+        assert!(!predates_cluster_change_request(&TransportError::Protocol(
+            "unexpected response kind 29".to_owned()
+        )));
+        assert!(!predates_cluster_change_request(
+            &TransportError::Unauthorized("unexpected response kind 33".to_owned())
+        ));
+    }
+
+    /// A membership endpoint that answers each request kind as `answer`
+    /// says, and keeps the kinds it was sent.
+    async fn membership_endpoint(
+        answer: fn(u16) -> VtpmFrame,
+    ) -> (SocketAddr, Arc<Mutex<Vec<u16>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let kinds = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kinds = Arc::clone(&kinds);
+                tokio::spawn(async move {
+                    while let Ok(request) = read_frame(&mut stream).await {
+                        kinds.lock().unwrap().push(request.kind);
+                        if write_frame(&mut stream, &answer(request.kind))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    fn admin_error(message: String) -> VtpmFrame {
+        VtpmFrame {
+            kind: KIND_ADMIN_ERROR,
+            payload: AdminError {
+                message,
+                not_leader: None,
+            }
+            .encode()
+            .unwrap(),
+        }
+    }
+
+    /// #706: a metadata node that predates kind 33 refuses it before it runs
+    /// anything, and the client sends the same operation in its older form,
+    /// once, and says the request id did not travel. A node that refuses
+    /// the request for any other reason is not asked again.
+    #[tokio::test]
+    async fn a_membership_request_an_older_node_refuses_goes_again_in_the_older_form() {
+        let (older, seen) = membership_endpoint(|kind| {
+            if kind == KIND_ADMIN_ADD_LEARNER_REQ {
+                VtpmFrame {
+                    kind: KIND_ADMIN_MEMBERSHIP_RESP,
+                    payload: AdminMembershipResponse {
+                        membership: crate::storage::log::MetaMembership::default(),
+                    }
+                    .encode()
+                    .unwrap(),
+                }
+            } else {
+                admin_error(TransportError::UnexpectedKind(kind).to_string())
+            }
+        })
+        .await;
+        let sent = candidates(&[(1, older)])
+            .cluster_change_or_older(
+                Uuid::from_u128(0x706),
+                AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
+            )
+            .await;
+        assert!(!sent.request_id_carried);
+        sent.result.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ADD_LEARNER_REQ]
+        );
+
+        let (refusing, seen) = membership_endpoint(|_| {
+            admin_error("unauthorized: ops-mallory is not a configured operator".to_owned())
+        })
+        .await;
+        let sent = candidates(&[(1, refusing)])
+            .cluster_change_or_older(
+                Uuid::from_u128(0x707),
+                AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
+            )
+            .await;
+        assert!(sent.request_id_carried);
+        let error = sent.result.unwrap_err();
+        assert!(error.to_string().contains("ops-mallory"), "{error}");
+        assert_eq!(*seen.lock().unwrap(), vec![KIND_ADMIN_CLUSTER_CHANGE_REQ]);
+    }
+
+    /// A handler that commits every membership operation at log index 57,
+    /// term 3, as the Raft handler reports the entry it wrote.
+    #[derive(Default)]
+    struct LoggedMembership;
+
+    #[async_trait]
+    impl AdminHandler for LoggedMembership {
+        async fn status(&self) -> TransportResult<AdminStatusResponse> {
+            Ok(stub_status(MetaNodeId(1)))
+        }
+        async fn propose(&self, _: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn init(&self, _: Vec<u64>) -> TransportResult<AdminMembershipResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn add_learner(&self, _: u64) -> TransportResult<AdminMembershipResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn change_membership(
+            &self,
+            _: Vec<u64>,
+            _: bool,
+        ) -> TransportResult<AdminMembershipResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn cluster_change(
+            &self,
+            _: AdminClusterChange,
+        ) -> TransportResult<ClusterChangeDone> {
+            Ok(ClusterChangeDone {
+                response: AdminMembershipResponse {
+                    membership: crate::storage::log::MetaMembership::default(),
+                },
+                log_id: Some(WireLogId { term: 3, index: 57 }),
+            })
+        }
+        async fn read_range_lease(
+            &self,
+            _: AdminReadRangeLeaseRequest,
+        ) -> TransportResult<AdminReadRangeLeaseResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn read_segment_placement(
+            &self,
+            _: AdminReadSegmentPlacementRequest,
+        ) -> TransportResult<AdminReadSegmentPlacementResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+    }
+
+    /// #706: the endpoint's record of a membership request names the
+    /// client's request id when kind 33 carried one, and the log id of the
+    /// membership entry the change committed, which every replica's applied
+    /// record of that entry carries; the older form still records the
+    /// entry. A refused request keeps its request id too.
+    #[tokio::test]
+    async fn the_edge_record_of_a_membership_change_carries_its_request_id_and_entry() {
+        let audit = crate::audit::Recording::installed();
+        let (client, _handler, task) = live_endpoint_with(
+            AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
+            "ops-alice",
+            Arc::new(LoggedMembership),
+        )
+        .await;
+        let request_id = Uuid::new_v4();
+        client
+            .cluster_change(
+                request_id,
+                AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 9_706_033 }),
+            )
+            .await
+            .unwrap();
+        let records = audit.for_request(request_id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0].action,
+            crate::audit::AuditAction::ClusterMembership
+        );
+        assert_eq!(records[0].outcome, crate::audit::AuditOutcome::Success);
+        assert_eq!(
+            (records[0].log_index, records[0].log_term),
+            (Some(57), Some(3))
+        );
+        assert!(records[0]
+            .params
+            .contains(&("node_id", "9706033".to_owned())));
+
+        client.add_learner(9_706_034).await.unwrap();
+        let older: Vec<_> = audit
+            .all()
+            .into_iter()
+            .filter(|r| r.params.contains(&("node_id", "9706034".to_owned())))
+            .collect();
+        assert_eq!(older.len(), 1, "{older:?}");
+        assert_eq!(older[0].request_id, None);
+        assert_eq!(older[0].log_index, Some(57));
+        task.abort();
+
+        let (client, _handler, task) =
+            live_endpoint(AdminAuthorizer::with_operators([]), "ops-alice").await;
+        let refused = Uuid::new_v4();
+        client
+            .cluster_change(
+                refused,
+                AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+                    voters: vec![1, 2],
+                    retain_removed_as_learners: false,
+                }),
+            )
+            .await
+            .unwrap_err();
+        let records = audit.for_request(refused);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].outcome, crate::audit::AuditOutcome::Refused);
+        assert_eq!(records[0].log_index, None);
+        assert!(records[0].params.contains(&("voters", "1,2".to_owned())));
+        task.abort();
     }
 
     /// Review of #996: a predating answer is taken for the tier's only when

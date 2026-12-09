@@ -3075,3 +3075,81 @@ async fn with_the_jitter_two_survivors_in_step_elect_a_leader() {
         "the new leader must lead a term after the isolated leader's seed={seed:#x}"
     );
 }
+
+/// #706: a membership change through the admin handler says which log entry
+/// it committed, and that is the entry every replica's applied membership
+/// record names: the endpoint's record, which carries the client's request
+/// id, joins the replicas' records on it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_membership_change_names_the_entry_the_replicas_record() {
+    use vtop_meta::audit::{AuditAction, AuditActor, AuditStage, Recording};
+    use vtop_meta::transport::wire::{AdminChangeMembershipRequest, AdminClusterChange};
+    use vtop_meta::{AdminHandler, OpenraftConsensus};
+
+    let audit = Recording::installed();
+    let seed = SEED ^ 0x7033;
+    let cluster = Cluster::boot(seed).await;
+    let leader = cluster.leader_id();
+    let removed = [1u64, 2, 3].into_iter().find(|id| *id != leader).unwrap();
+    let voters: Vec<u64> = [1u64, 2, 3]
+        .into_iter()
+        .filter(|id| *id != removed)
+        .collect();
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone());
+    let done = AdminHandler::cluster_change(
+        &consensus,
+        AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+            voters: voters.clone(),
+            retain_removed_as_learners: true,
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("change membership (seed={seed:#x}): {e}"));
+    let log_id = done
+        .log_id
+        .unwrap_or_else(|| panic!("the change names no entry (seed={seed:#x})"));
+    let listed = voters
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // The recording auditor is process-wide and other clusters in this
+    // process write membership records too: look for this one's, on every
+    // replica (the removed one stays as a learner and applies it too).
+    let recorded_by = |replica: u64| {
+        audit.all().into_iter().any(|r| {
+            r.action == AuditAction::ClusterMembership
+                && r.stage == AuditStage::Applied
+                && r.actor == AuditActor::Replica(Some(replica))
+                && r.log_index == Some(log_id.index)
+                && r.log_term == Some(log_id.term)
+                && r.params.contains(&("voters", listed.clone()))
+        })
+    };
+    let mut waited = 0;
+    while ![1u64, 2, 3].into_iter().all(recorded_by) && waited < 100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    for replica in [1u64, 2, 3] {
+        assert!(
+            recorded_by(replica),
+            "meta-{replica} has no applied record of entry {log_id:?} with voters {listed} \
+             (seed={seed:#x})"
+        );
+    }
+    // A bootstrap's entry is always openraft's default log id, which the
+    // endpoint's record names for an init: every replica applied it at
+    // metadata index 1, term 0.
+    assert!(
+        audit
+            .all()
+            .into_iter()
+            .any(|r| r.action == AuditAction::ClusterMembership
+                && r.stage == AuditStage::Applied
+                && r.actor == AuditActor::Replica(Some(leader))
+                && (r.log_index, r.log_term) == (Some(1), Some(0))),
+        "no applied record of the bootstrap entry at index 1, term 0 (seed={seed:#x})"
+    );
+}
