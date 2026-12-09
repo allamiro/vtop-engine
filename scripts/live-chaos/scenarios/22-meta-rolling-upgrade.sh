@@ -112,7 +112,7 @@ commit_write() { # <label> <uuid-suffix (2 hex)> [request-id]
   # Assigned first: a lookup that fails must stop here, not send the write
   # to an empty leader (review).
   local leader
-  leader="$(wait_meta_leader 1 2 3)"
+  leader="$(wait_meta_leader 1 2 3)" || return 1
   write_via "$leader" "$@"
 }
 
@@ -425,7 +425,7 @@ assert_bare() { # <request id> <voter ids...>
 await_report() { # <node uuid> <release>
   local uuid="$1" release="$2" deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) seen="no answer" leader
   while true; do
-    leader="$(wait_meta_leader 1 2 3)"
+    leader="$(wait_meta_leader 1 2 3)" || return 1
     # A read the tier cannot serve this instant (#326) is asked again.
     seen="$(timeout --kill-after=1 5 "$VTOPCTL" --json meta node-versions \
         --config "$(emit_admin_config "$leader")" 2> /dev/null \
@@ -451,7 +451,7 @@ print(report["release"], report["supported_feature_level"]) if report else print
 
 level_in_force() {
   local leader
-  leader="$(wait_meta_leader 1 2 3)"
+  leader="$(wait_meta_leader 1 2 3)" || return 1
   meta_admin_read "$WORKDIR/level-in-force.json" "$leader" node-versions \
     || fail "the tier did not answer node-versions within ${PROGRESS_TIMEOUT_SECONDS}s"
   json_field "$WORKDIR/level-in-force.json" 'd["feature_level"]'
