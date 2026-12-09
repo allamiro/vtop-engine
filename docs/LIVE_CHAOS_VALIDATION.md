@@ -631,7 +631,32 @@ twice in 07 (clock skew), a setup proposal found no metadata leader, and a
 sample saw no leader where it expected one; once in 06 (partitioned metadata
 leader), the survivors did not elect a leader within the scenario's window.
 These are metadata-leader elections that stalled, in about 0.03% of the
-runs. They are not fixed yet; until a campaign with the fix is green, the
+runs. All three were engine defects rather than tight windows:
+
+- 06, run 430: the leader was isolated and the two survivors split the vote
+  in 58 terms in a row over 31 seconds, campaigning 546 ms apart each time
+  and within 4 ms of each other; no leader in the 30 s the scenario allows.
+  openraft 0.9.26 draws a node's election timeout once, at start, and checks
+  it on a 90 ms tick, so two members that drew the same number of ticks and
+  lost the leader together stay in step for ever. Each node now holds off its
+  next campaign for a delay drawn afresh for every campaign
+  (`crates/vtop-meta/src/raft/election_jitter.rs`); the paused-clock tests in
+  `crates/vtop-meta/tests/raft_three_node.rs` show the split never resolving
+  without it and a leader elected with it.
+- 07, runs 865 and 1383: a heartbeat that missed its 60 ms deadline on a
+  loaded runner was reported to openraft as an unreachable peer, so nothing
+  was sent to that follower for openraft's 500 ms backoff. With the missed
+  deadline and up to one 90 ms tick before the next heartbeat, the follower
+  heard nothing for up to 650 ms, past its 300 to 600 ms election timeout. It
+  campaigned with a log it could not win on and, openraft 0.9 having no
+  pre-vote, its higher term deposed the leader: a proposal found no leader
+  (865) and a sample found none (1383).
+  The node with the skewed clock was the one that campaigned in 865 and not
+  in 1383; elections run on monotonic time and the skew played no part. A
+  missed deadline is now a timeout, which openraft retries on the next
+  heartbeat, and an unreachable peer is retried after one heartbeat interval.
+
+Until a campaign with these fixes is green, the
 [release gate](reference/release-gate.md) holds criterion A4 at partial.
 
 ## Engine crash sweep (#725)

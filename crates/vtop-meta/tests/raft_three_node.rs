@@ -2785,3 +2785,160 @@ async fn a_membership_change_during_the_check_refuses_the_raise() {
         FIRST_MEMBER_CHECKED_FEATURE_LEVEL
     );
 }
+
+// ---------------------------------------------------------------------------
+// openraft's own election timers: the split vote that never resolved
+// ---------------------------------------------------------------------------
+//
+// Chaos campaign run 48055993244, scenario 06, run 430: the metadata leader
+// was cut off from both peers and the two survivors campaigned 58 times in 31
+// seconds, always within 4 ms of each other, each voting for itself, and
+// never elected anyone. openraft 0.9.26 draws a node's election timeout once,
+// when the node starts, and checks it on a tick of one and a half heartbeat
+// intervals, so two members that drew the same number of ticks and lost the
+// leader together stay in step for ever. The harness below reproduces that
+// exactly: every node runs openraft's real tick, heartbeat and election
+// timers, and the timeout range is pinned so every node draws the same one.
+
+/// Advance paused time by `ms`, a millisecond at a time, letting the tasks a
+/// timer or a message woke run in between.
+async fn run_for(ms: u64) {
+    for _ in 0..ms {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Three nodes on openraft's own timers with identical election timeouts;
+/// node 1 leads, then is cut off from both peers. Returns the survivor that
+/// leads within `limit_ms` of paused time, if any, and the highest term the
+/// survivors reached.
+async fn survivors_of_an_isolated_leader(
+    seed: u64,
+    jitter: bool,
+    limit_ms: u64,
+) -> (Option<NodeId>, u64) {
+    use vtop_meta::raft::{spawn_election_jitter, OpenraftConsensus};
+    let router = Router::new(seed);
+    let config = Arc::new(
+        Config {
+            cluster_name: "vtop-meta-raft".into(),
+            // openraft draws from `min..max` once per node: 300..301 makes
+            // every node draw exactly 300 ms, the collision a quarter of real
+            // three-node groups draw with the default 300..600.
+            election_timeout_min: 300,
+            election_timeout_max: 301,
+            heartbeat_interval: 60,
+            snapshot_policy: SnapshotPolicy::Never,
+            ..Default::default()
+        }
+        .validate()
+        .expect("raft config"),
+    );
+    let mut nodes = BTreeMap::new();
+    // Held for the whole run: the jitter holds each façade weakly and stops
+    // when it is dropped.
+    let mut facades = Vec::new();
+    for id in [1u64, 2, 3] {
+        let handle = spawn_node(id, seed, router.clone(), config.clone())
+            .await
+            .unwrap_or_else(|e| panic!("spawn node {id} seed={seed:#x}: {e}"));
+        if jitter {
+            let consensus = Arc::new(OpenraftConsensus::new(handle.raft.clone()));
+            spawn_election_jitter(&consensus, vtop_meta::MetaNodeTimers::default(), seed ^ id);
+            facades.push(consensus);
+        }
+        nodes.insert(id, handle);
+    }
+    let members: BTreeSet<NodeId> = [1, 2, 3].into_iter().collect();
+    nodes[&1]
+        .raft
+        .initialize(members)
+        .await
+        .unwrap_or_else(|e| panic!("initialize seed={seed:#x}: {e}"));
+
+    let mut waited_ms = 0u64;
+    loop {
+        let led = nodes[&1].raft.metrics().borrow().state == ServerState::Leader
+            && [2u64, 3]
+                .iter()
+                .all(|id| nodes[id].raft.metrics().borrow().current_leader == Some(1));
+        if led {
+            break;
+        }
+        assert!(
+            waited_ms < 10_000,
+            "node 1 did not lead with both followers knowing it within 10 s seed={seed:#x}"
+        );
+        run_for(1).await;
+        waited_ms += 1;
+    }
+    // A few heartbeats, so both followers last heard from the leader on the
+    // same tick, as followers of a crashed or partitioned leader do.
+    run_for(300).await;
+    router.isolate(1);
+
+    let mut leader = None;
+    for _ in 0..limit_ms {
+        run_for(1).await;
+        leader = [2u64, 3]
+            .into_iter()
+            .find(|id| nodes[id].raft.metrics().borrow().state == ServerState::Leader);
+        if leader.is_some() {
+            break;
+        }
+    }
+    let term = [2u64, 3]
+        .iter()
+        .map(|id| nodes[id].raft.metrics().borrow().current_term)
+        .max()
+        .unwrap_or(0);
+    drop(facades);
+    (leader, term)
+}
+
+/// The defect, on openraft alone: two survivors with the same election
+/// timeout split the vote in every term and nobody leads.
+///
+/// This asserts openraft 0.9.26's behaviour, not ours. If it starts electing
+/// a leader, openraft draws a fresh timeout per election now and the jitter in
+/// `vtop_meta::raft::election_jitter` can be reconsidered.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn without_the_jitter_two_survivors_in_step_split_every_vote() {
+    let seed = SEED ^ 0x430;
+    let (leader, term) = survivors_of_an_isolated_leader(seed, false, 20_000).await;
+    assert_eq!(
+        leader, None,
+        "survivor {leader:?} was elected in term {term}: openraft no longer keeps two \
+         members with one election timeout in step seed={seed:#x}"
+    );
+    assert!(
+        term > 10,
+        "the survivors reached only term {term} in 20 s: they were not campaigning, so \
+         this did not reproduce the split vote seed={seed:#x}"
+    );
+}
+
+/// The fix: with a fresh hold drawn for every campaign, the survivors that
+/// collided once separate on a later round and one of them leads.
+///
+/// Before the jitter this is the test above: no leader in 20 s of paused time
+/// (the chaos scenario allows 30 s). The bound here is a few campaigns: the
+/// first, which collides, starts 630 ms after the last heartbeat; each later
+/// one waits a hold of 600 to 900 ms plus at most one 90 ms tick.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn with_the_jitter_two_survivors_in_step_elect_a_leader() {
+    let seed = SEED ^ 0x430;
+    let (leader, term) = survivors_of_an_isolated_leader(seed, true, 10_000).await;
+    assert!(
+        leader.is_some(),
+        "no survivor led within 10 s of paused time; the survivors reached term {term} \
+         seed={seed:#x}"
+    );
+    assert!(
+        term > 1,
+        "the new leader must lead a term after the isolated leader's seed={seed:#x}"
+    );
+}
