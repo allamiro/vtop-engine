@@ -3,7 +3,8 @@
 The report a site and the maintainer publish at the end of a pilot of the
 archive engine. It is the evidence for criterion G1 of the
 production-readiness bar (#714, tracked in #738): one deployment outside the
-lab runs 30 days or more, archives at least 1 TB, and ends with a clean scrub
+lab runs 30 days or more, archives at least 1 TB of source bytes (10^12
+bytes committed, before compression), and ends with a clean scrub
 and a coverage audit with zero holes; the report covers topology, incidents,
 operator effort, what broke and what changed, anonymised if the site asks.
 Before the pilot starts, work through the
@@ -52,7 +53,7 @@ the maintainer fills it in from the section named.
 |---|---|---|
 | One deployment outside the lab | [1](#1-deployment-and-topology) | |
 | Runs 30 days or more | [2](#2-duration) | |
-| Archives at least 1 TB | [3](#3-volume) | |
+| Archives at least 1 TB of source bytes | [3](#3-volume) | |
 | Ends with a clean scrub | [4](#4-final-scrub) | |
 | Ends with a coverage audit with zero holes | [5](#5-final-coverage-audit) | |
 | Report covers the topology | [1](#1-deployment-and-topology) | |
@@ -121,7 +122,7 @@ them and which links use TLS.
 | p95 ledger write time per batch, seconds | | `histogram_quantile(0.95, sum by (le) (increase(vtop_stage_duration_seconds_bucket{stage="state_write"}[<D>d])))`. |
 | Ledger rows by state at the end | | `vtopctl status --config <config>`. Rows pruned during the pilot are not in it. |
 | Objects no committed row names, at the end | | `vtop_coverage_audit_unreferenced_objects` and `vtop_coverage_audit_unreferenced_object_bytes` from the final audit's metrics file. Storage cost, not loss. |
-| 1 TB reached, and against which count | | The count agreed before day 1 (readiness checklist, "Data volume and capacity"). |
+| 1 TB of source bytes reached | | Yes when "Source bytes committed" above is at least 10^12. G1 is read against source bytes, not the bytes written to the store (readiness checklist, "Data volume and capacity"). |
 
 ### 4. Final scrub
 
