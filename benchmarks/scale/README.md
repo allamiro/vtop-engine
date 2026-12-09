@@ -25,9 +25,11 @@ the largest point at which a step passed, and a larger failed point is named bes
 
 The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
 poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing with the ledger (files / 100,000 s)
-to 10 s at a million. Each archive row's detail names its interval. The measured processes run without `RUST_LOG` or any `VTOP_*` or `OTEL_*`
-variable from the caller's environment (a metrics listener, an OTLP export or a failpoint would be load the
-run does not record); `environment.json` says so.
+to 10 s at a million. Each archive row's detail names its interval.
+
+The measured processes run without `RUST_LOG` or any `VTOP_*` or `OTEL_*` variable from the caller's
+environment: a metrics listener, an OTLP export or a failpoint would add load that the run does not record, and
+`VTOP_STATE_STORE` would point the engine at another ledger. `environment.json` says so.
 
 ## Run it
 

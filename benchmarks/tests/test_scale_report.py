@@ -268,8 +268,18 @@ def last_line_cut(text):
         # A stray delimiter: DictReader files the extra field under the key None.
         (schema.STEPS, lambda t: t.rstrip("\n") + ",extra\n", "more fields than the header"),
         (schema.POINTS, lambda t: t.replace("every step ok", "every step ok,extra", 1), "more fields than the header"),
-        (schema.POINTS, lambda t: t.replace(",1.000,", ",soon,", 1), "seed_seconds='soon' is not a number"),
-        (schema.STEPS, lambda t: t.replace(",100,", ",never,", 1), "timeout_seconds='never' is not a number"),
+        (schema.POINTS, lambda t: t.replace(",1.000,", ",soon,", 1), "seed_seconds='soon' is not a finite"),
+        (
+            schema.STEPS,
+            lambda t: t.replace(",100,", ",never,", 1),
+            "timeout_seconds='never' is not a finite, non-negative number",
+        ),
+        (schema.POINTS, lambda t: t.replace(",1.000,", ",nan,", 1), "seed_seconds='nan' is not a finite"),
+        (schema.STEPS, lambda t: t.replace(",100,", ",inf,", 1), "timeout_seconds='inf' is not a finite"),
+        (schema.STEPS, lambda t: t.replace(",0.400,", ",-0.400,", 1), "user_cpu_seconds='-0.400' is not a finite"),
+        # A broken quote: without strict parsing the first two fold the rest of the file into one field.
+        (schema.STEPS, lambda t: t.rstrip("\n") + ',"unterminated\n', "cannot be read"),
+        (schema.STEPS, lambda t: t.replace(",ok detail", ',"ok" detail', 1), "cannot be read"),
     ],
 )
 def test_refuses_a_damaged_row_naming_it(repo, name, edit, why):

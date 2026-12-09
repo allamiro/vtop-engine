@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 from typing import Any
 
@@ -112,6 +113,14 @@ def _int(value: str) -> int:
     return int(value)
 
 
+def _seconds(value: str) -> float:
+    # float() also takes "nan", "inf" and "-1", none of which the harness writes for a time or a limit.
+    out = float(value)
+    if not math.isfinite(out) or out < 0:
+        raise ValueError(value)
+    return out
+
+
 def _parse(
     row: dict[str, Any],
     ints: tuple[str, ...],
@@ -137,9 +146,9 @@ def _parse(
             problems.append(f"{where}: {key}={row.get(key)!r} is not an integer")
     for key in floats:
         try:
-            out[key] = float(row[key])
+            out[key] = _seconds(row[key])
         except (TypeError, ValueError):
-            problems.append(f"{where}: {key}={row.get(key)!r} is not a number")
+            problems.append(f"{where}: {key}={row.get(key)!r} is not a finite, non-negative number")
     for key in optional_ints:
         if row.get(key, "") in ("", None):
             out[key] = None
@@ -153,9 +162,9 @@ def _parse(
             out[key] = None
             continue
         try:
-            out[key] = float(row[key])
+            out[key] = _seconds(row[key])
         except (TypeError, ValueError):
-            problems.append(f"{where}: {key}={row[key]!r} is not a number")
+            problems.append(f"{where}: {key}={row[key]!r} is not a finite, non-negative number")
     return out
 
 
@@ -163,14 +172,22 @@ def _read_csv(path: str, columns: tuple[str, ...], problems: list[str]) -> list[
     name = os.path.basename(path)
     try:
         with open(path, newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
+            # strict: a broken quote (an unterminated last field, text after a closing quote) is a csv.Error
+            # rather than a field that silently swallows the rest of the file.
+            reader = csv.DictReader(handle, strict=True)
             header = tuple(reader.fieldnames or ())
             if header != columns:
                 problems.append(f"{name}: the header is {list(header)}, not this schema's {list(columns)}")
                 return []
-            return list(reader)
+            rows = list(reader)
+        # Python 3.11 and later read a NUL byte into the field instead of raising; the harness never writes one.
+        for i, row in enumerate(rows):
+            if any(isinstance(value, str) and "\0" in value for value in row.values()):
+                problems.append(f"{name} row {i + 2}: holds a NUL byte")
+        return rows
     except (OSError, ValueError, csv.Error) as exc:
-        # ValueError covers a file that is not UTF-8 (UnicodeDecodeError); csv.Error a NUL byte or a broken quote.
+        # ValueError covers a file that is not UTF-8 (UnicodeDecodeError); csv.Error a broken quote, or a NUL byte
+        # before Python 3.11.
         problems.append(f"{name}: cannot be read ({exc})")
         return []
 
