@@ -24,17 +24,32 @@ has not made. This check reads the table and fails when:
     and each claim in a sentence is judged on its own;
   - the README does not link to the status page.
 
-Usage: scripts/check-component-status.py [REPO_ROOT]
-Exit status: 0 consistent, 1 inconsistent, 2 the page cannot be read.
+With --online it also asks the GitHub API (GH_TOKEN or GITHUB_TOKEN) about
+every reference on an "Open criteria" line, and fails when a bare `#N` is not
+an open issue (it is closed, a pull request, or does not exist), or a
+`PR #N` is not a merged pull request. An open criterion is something still
+to do: a fixed bug or a closed issue named there tells the reader it is not
+done. Offline, the references are not checked; the docs workflow runs it
+online.
+
+Usage: scripts/check-component-status.py [--online] [REPO_ROOT]
+Exit status: 0 consistent, 1 inconsistent, 2 the page cannot be read or the
+API cannot be reached.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import re
 import sys
+import urllib.error
+import urllib.request
+from typing import Callable
 
 PAGE = "docs/reference/component-status.md"
+REPO = "allamiro/vtop-engine"
 LABELS = ("experimental", "preview", "production")  # lowest first
 RANK = {label: i for i, label in enumerate(LABELS)}
 DECISIONS = ("PROPOSED", "CONFIRMED")
@@ -374,23 +389,118 @@ def claim_problems(root: pathlib.Path, today: dict[str, str]) -> list[str]:
     return problems
 
 
-def check(root: pathlib.Path) -> list[str]:
+# A reference on an "Open criteria" line: `#N` names an open issue, `PR #N` a
+# merged pull request cited as evidence. A link's fragment (`/issues/740`) or
+# an HTML entity (`&#8230;`) is not one.
+OPEN_REF = re.compile(r"(?<![\w/&#])(PR\s+)?#(\d+)\b")
+OPEN_LINE = re.compile(r"^- \*\*Open criteria:\*\*\s*(.+)$")
+
+Fetch = Callable[[str], "dict | None"]
+
+
+class ApiError(Exception):
+    """The GitHub API could not be asked."""
+
+
+def github_fetch(path: str) -> dict | None:
+    """GET api.github.com/<path>; None on a 404. Other failures raise ApiError."""
+    req = urllib.request.Request(f"https://api.github.com/{path}",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "User-Agent": "check-component-status"})
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise ApiError(f"GitHub API {path}: HTTP {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        raise ApiError(f"GitHub API {path}: {e}") from None
+
+
+def open_criteria_refs(text: str) -> list[tuple[str, int, bool, int]]:
+    """(component, line, cited as a pull request, number) for each reference
+    on an "Open criteria" line of the page."""
+    refs = []
+    current = None
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.startswith("### "):
+            current = line[4:].strip()
+        elif line.startswith("## "):
+            current = None
+        elif current is not None:
+            m = OPEN_LINE.match(line)
+            if m:
+                visible, _ = strip_comments(m.group(1), False)
+                for ref in OPEN_REF.finditer(visible):
+                    refs.append((current, number, bool(ref.group(1)), int(ref.group(2))))
+    return refs
+
+
+def open_criteria_problems(text: str, fetch: Fetch) -> list[str]:
+    """Each "Open criteria" reference that is not what it says it is.
+
+    The issues endpoint answers for an issue and a pull request alike; a pull
+    request carries `pull_request.merged_at`. Each number is asked once."""
+    problems: list[str] = []
+    seen: dict[int, dict | None] = {}
+    for component, line, as_pr, n in open_criteria_refs(text):
+        if n not in seen:
+            seen[n] = fetch(f"repos/{REPO}/issues/{n}")
+        data = seen[n]
+        where = f"{PAGE}:{line}: {component}: Open criteria"
+        if data is None:
+            problems.append(f"{where} names #{n}, which does not exist")
+            continue
+        pr = data.get("pull_request")
+        if as_pr:
+            if pr is None:
+                problems.append(f"{where} cites PR #{n}, which is an issue: name it as #{n} if it is open")
+            elif not pr.get("merged_at"):
+                problems.append(f"{where} cites PR #{n}, which is not merged: a criterion cannot rest on it")
+        elif pr is not None:
+            problems.append(f"{where} names #{n}, a pull request: cite it as 'PR #{n}' if it is "
+                            "evidence, or name the open issue that tracks what is left")
+        elif data.get("state") != "open":
+            problems.append(f"{where} names #{n}, which is {data.get('state')}: move it off the line "
+                            "(a fixed data-safety bug goes on the 'Data-safety bugs' line) or "
+                            "name what is still open")
+    return problems
+
+
+def check(root: pathlib.Path, fetch: Fetch | None = None) -> list[str]:
     page = root / PAGE
     if not page.is_file():
         raise PageError(f"{PAGE} does not exist")
-    problems, today = check_page(page.read_text())
+    text = page.read_text()
+    problems, today = check_page(text)
     problems += claim_problems(root, today)
+    if fetch is not None:
+        problems += open_criteria_problems(text, fetch)
     readme = root / "README.md"
     if not readme.is_file() or "reference/component-status.md" not in readme.read_text():
         problems.append("README.md: does not link to docs/reference/component-status.md")
     return problems
 
 
-def main(argv: list[str]) -> int:
-    root = pathlib.Path(argv[1] if len(argv) > 1 else ".").resolve()
+def main(argv: list[str], fetch: Fetch | None = None) -> int:
+    args = argv[1:]
+    online = "--online" in args
+    rest = [a for a in args if a != "--online"]
+    if any(a.startswith("-") for a in rest) or len(rest) > 1:
+        print("usage: check-component-status.py [--online] [REPO_ROOT]")
+        return 2
+    root = pathlib.Path(rest[0] if rest else ".").resolve()
+    if not online:
+        fetch = None
+    elif fetch is None:
+        fetch = github_fetch
     try:
-        problems = check(root)
-    except PageError as e:
+        problems = check(root, fetch)
+    except (PageError, ApiError) as e:
         print(e)
         return 2
     if problems:
@@ -398,7 +508,9 @@ def main(argv: list[str]) -> int:
             print(p)
         print(f"{len(problems)} component-status problem(s): the table is the claim, so change the page or the table")
         return 1
-    print("component status: the table is well formed, and the README and the docs claim no more than it says")
+    print("component status: the table is well formed, and the README and the docs claim no more than it says"
+          + ("; every Open criteria reference is an open issue or a merged pull request" if fetch
+             else " (offline: the Open criteria references are not checked)"))
     return 0
 
 
