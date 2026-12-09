@@ -68,6 +68,7 @@ fn file_builder() -> ManifestBuilder {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         },
         object_uri: "s3://telemetry-jsonl/tenant=default/source=_data_input_app.log/format=jsonl/year=2026/month=01/day=01/hour=00/obj.jsonl.gz".into(),
         manifest_uri: "s3://telemetry-jsonl/tenant=default/source=_data_input_app.log/format=jsonl/year=2026/month=01/day=01/hour=00/obj.manifest.json".into(),

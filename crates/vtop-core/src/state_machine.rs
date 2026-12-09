@@ -16,9 +16,13 @@
 //! has since committed past. It commits nothing - no source progress moves
 //! when a row is retired this way - so it is not a second way into
 //! `SOURCE_COMMITTED`. It is entered only from `FAILED` or `REPLAY_REQUIRED`:
-//! a `VERIFIED` row can reach it only by being failed first, which recovery
-//! does only to a row whose stored object no longer verifies (its commit is
-//! otherwise retried, never retired).
+//! a `VERIFIED` row can reach it only by being failed first. The engine does
+//! that to a row whose stored object no longer verifies, to one whose
+//! manifest is from a newer release and whose source committed past it
+//! (#671), and to one whose exact range another row has already committed
+//! with the same bytes in another object (committing it too would name two
+//! objects for one range); every other `VERIFIED` row's commit is retried,
+//! never retired.
 
 use crate::errors::VtopError;
 use serde::{Deserialize, Serialize};

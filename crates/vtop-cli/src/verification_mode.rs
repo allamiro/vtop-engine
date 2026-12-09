@@ -47,11 +47,13 @@ pub(crate) fn announce(config: &VtopConfig, streams: &StreamsConfig) {
             "stream verification settings"
         );
     }
-    tracing::info!(
-        manifest_version = config.manifest.write_version.as_str(),
-        "{}",
-        manifest_version_notice(config)
-    );
+    let (warn, notice) = manifest_version_notice(config);
+    let manifest_version = config.manifest.write_version.as_str();
+    if warn {
+        tracing::warn!(manifest_version, "{notice}");
+    } else {
+        tracing::info!(manifest_version, "{notice}");
+    }
     if let Some(notice) = receipts_notice(config) {
         tracing::info!(verification_receipts = true, "{notice}");
     }
@@ -181,28 +183,42 @@ fn announce_encryption(config: &VtopConfig) {
 
 /// The startup line naming the manifest version new batches are written in,
 /// and why (#671 release B): what it adds, who can read it, and how to go
-/// back. `0.4` is never the default because a reader before v0.8.0 reports
-/// it as tampered, and the engine cannot see which releases read the
-/// archive, so the setting is the operator's acknowledgement.
-pub(crate) fn manifest_version_notice(config: &VtopConfig) -> String {
-    match config.manifest.write_version {
-        ManifestWriteVersion::V0_3 => {
-            let origin = if config.configured_fields.contains("manifest.write_version") {
-                "set by manifest.write_version"
-            } else {
-                "the default"
-            };
-            format!(
-                "manifest.write_version = \"0.3\" ({origin}): new manifests are readable by every \
-                 release and carry no verification_plan. Set \"0.4\" to record the verification \
-                 plan, once every engine, scrub and auditor of this archive runs v0.8.0 or later"
-            )
-        }
-        ManifestWriteVersion::V0_4 => "manifest.write_version = \"0.4\": new manifests carry \
-             verification_plan; every engine, scrub and auditor of this archive must run v0.8.0 \
-             or later (older readers report these manifests as tampered). Set \"0.3\" to go back; \
-             0.4 manifests already written stay readable"
-            .to_owned(),
+/// back, with whether to say it as a WARN. `0.4` is the default from v0.12.0
+/// (#743); a reader before v0.8.0 reports it as tampered, and the engine
+/// cannot see which releases read the archive. So while the default applies
+/// the line is a WARN naming the setting that keeps the old version, as the
+/// compatibility policy's reader-first rule asks of a changed default.
+/// Setting the key is the operator's acknowledgement and makes it INFO;
+/// `"0.3"` has its own deprecation WARN from `VtopConfig::warnings`, which
+/// `announce` logs just before this line.
+pub(crate) fn manifest_version_notice(config: &VtopConfig) -> (bool, String) {
+    let configured = config.configured_fields.contains("manifest.write_version");
+    match (config.manifest.write_version, configured) {
+        (ManifestWriteVersion::V0_3, _) => (
+            false,
+            "manifest.write_version = \"0.3\" (deprecated): new manifests are readable by every \
+             release and carry no verification_plan"
+                .to_owned(),
+        ),
+        (ManifestWriteVersion::V0_4, true) => (
+            false,
+            "manifest.write_version = \"0.4\" (set by manifest.write_version): new manifests \
+             carry verification_plan; every engine, scrub and auditor of this archive must run \
+             v0.8.0 or later (older readers report these manifests as tampered). Set \"0.3\" to \
+             keep writing 0.3 while such a reader remains; 0.4 manifests already written stay \
+             readable"
+                .to_owned(),
+        ),
+        (ManifestWriteVersion::V0_4, false) => (
+            true,
+            "manifest.write_version is not set, so new manifests are version 0.4, the default \
+             since v0.12.0 (it was 0.3): they carry verification_plan, and every engine, scrub \
+             and auditor of this archive must run v0.8.0 or later (older readers report these \
+             manifests as tampered). Set \"0.3\" to keep writing 0.3 while such a reader \
+             remains, or set \"0.4\" to acknowledge this and silence the warning; 0.4 manifests \
+             already written stay readable"
+                .to_owned(),
+        ),
     }
 }
 
@@ -601,29 +617,48 @@ mod tests {
         );
     }
 
-    /// #671 release B: the startup line names the version new manifests get
-    /// and why: where 0.3 came from and how to opt in, or, for 0.4, the
-    /// minimum reader release, what older readers do, and how to go back.
+    /// The startup line names the version new manifests get and why (#671
+    /// release B): for 0.4, whether the default applied, the minimum reader
+    /// release, what older readers do and how to keep writing 0.3. While the
+    /// default applies it is a WARN (#743: the reader-first rule asks for a
+    /// startup warning naming the setting that keeps the old version), and
+    /// setting the key makes it INFO. For 0.3 it says the value is
+    /// deprecated; the WARN itself is `VtopConfig::warnings`, tested in
+    /// vtop-core.
     #[test]
     fn the_startup_notice_names_the_manifest_version_and_why() {
-        let default = manifest_version_notice(&config(""));
-        assert!(default.contains("\"0.3\" (the default)"), "{default}");
-        assert!(default.contains("v0.8.0"), "{default}");
-        let explicit = manifest_version_notice(&config("manifest:\n  write_version: \"0.3\"\n"));
+        let (default_warns, default) = manifest_version_notice(&config(""));
+        let (set_warns, set) =
+            manifest_version_notice(&config("manifest:\n  write_version: \"0.4\"\n"));
+        assert!(default_warns, "{default}");
+        assert!(!set_warns, "{set}");
         assert!(
-            explicit.contains("set by manifest.write_version"),
+            default.contains("manifest.write_version is not set")
+                && default.contains("the default since v0.12.0")
+                && default.contains("set \"0.4\" to acknowledge"),
+            "{default}"
+        );
+        assert!(
+            set.contains("\"0.4\" (set by manifest.write_version)"),
+            "{set}"
+        );
+        for notice in [&default, &set] {
+            for needle in [
+                "verification_plan",
+                "v0.8.0 or later",
+                "tampered",
+                "Set \"0.3\" to keep writing 0.3",
+            ] {
+                assert!(notice.contains(needle), "{needle}: {notice}");
+            }
+        }
+        let (explicit_warns, explicit) =
+            manifest_version_notice(&config("manifest:\n  write_version: \"0.3\"\n"));
+        assert!(!explicit_warns, "its WARN is the deprecation: {explicit}");
+        assert!(
+            explicit.contains("\"0.3\" (deprecated)") && explicit.contains("no verification_plan"),
             "{explicit}"
         );
-        let opted_in = manifest_version_notice(&config("manifest:\n  write_version: \"0.4\"\n"));
-        for needle in [
-            "\"0.4\"",
-            "verification_plan",
-            "v0.8.0 or later",
-            "tampered",
-            "Set \"0.3\" to go back",
-        ] {
-            assert!(opted_in.contains(needle), "{needle}: {opted_in}");
-        }
     }
 
     /// #671 release B: with receipts on, one startup line says what is

@@ -9,11 +9,14 @@
 //!
 //! - Identity is CN-only in this slice (no SAN URI / SPIFFE). Operators must
 //!   issue peer certs with `CN=<meta-node-id>`.
-//! - The crypto provider is pinned to `ring` because workspace feature
-//!   unification can enable more than one rustls backend.
+//! - The crypto provider is named explicitly ([`crypto_provider`], aws-lc-rs)
+//!   because workspace feature unification can compile in more than one
+//!   rustls backend (ring comes with the opt-in Postgres client), and rustls
+//!   then cannot choose one implicitly.
 
 use super::wire::{TransportError, TransportResult};
 use crate::keys::MetaNodeId;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -72,9 +75,46 @@ fn load_private_key(path: &Path) -> TransportResult<PrivateKeyDer<'static>> {
         .map_err(|error| TransportError::Tls(format!("parse key {}: {error}", path.display())))
 }
 
+/// The crypto provider every first-party TLS endpoint in the cluster planes
+/// is built with: rustls's aws-lc-rs provider with the key-exchange order
+/// below. vtop-observe keeps its own copy (`tls::crypto_provider`) because it
+/// does not depend on this crate; the two must stay the same.
+///
+/// The provider is passed to each config explicitly and never installed as
+/// the process default: more than one rustls backend can be compiled in
+/// (ring comes with the opt-in Postgres client), and a process default would
+/// change what third-party callers get as well.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: kx_groups(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
+/// Key-exchange groups, most preferred first. The order is set here rather
+/// than taken from rustls because rustls's own default moves with crate
+/// features and versions: on 0.23.46 the hybrid group is first only when
+/// some crate in the build turns on `prefer-post-quantum` (the AWS SDK does,
+/// so `vtop-node` built on its own would have offered it last), and 0.23.48
+/// moves P-384 ahead of X25519. The hybrid group goes first; X25519 second,
+/// which also makes rustls send an X25519 share beside the hybrid one, so a
+/// peer without X25519MLKEM768 (a release on ring) completes the handshake
+/// on X25519 without a HelloRetryRequest. The classical groups keep the order
+/// the ring provider offered.
+fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
+}
+
 /// Build a TLS 1.3 mTLS server acceptor.
 pub fn build_server_acceptor(material: TlsMaterial) -> TransportResult<TlsAcceptor> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    server_acceptor_with(material, crypto_provider())
+}
+
+fn server_acceptor_with(
+    material: TlsMaterial,
+    provider: Arc<CryptoProvider>,
+) -> TransportResult<TlsAcceptor> {
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(material.trust_roots),
         Arc::clone(&provider),
@@ -92,7 +132,13 @@ pub fn build_server_acceptor(material: TlsMaterial) -> TransportResult<TlsAccept
 
 /// Build a TLS 1.3 mTLS client connector.
 pub fn build_client_connector(material: TlsMaterial) -> TransportResult<TlsConnector> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    client_connector_with(material, crypto_provider())
+}
+
+fn client_connector_with(
+    material: TlsMaterial,
+    provider: Arc<CryptoProvider>,
+) -> TransportResult<TlsConnector> {
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| TransportError::Tls(error.to_string()))?
@@ -191,6 +237,174 @@ mod tests {
             meta_node_id_from_cert(&der),
             Err(TransportError::Identity(_))
         ));
+    }
+
+    /// The provider the docs describe: the three TLS 1.3 suites, and the
+    /// hybrid post-quantum group offered first with X25519 right behind it.
+    /// A rustls bump that changes its defaults must not change what the
+    /// cluster planes offer without this test being edited.
+    #[test]
+    fn the_provider_offers_the_hybrid_group_first_and_the_tls13_suites() {
+        use rustls::{CipherSuite, NamedGroup};
+        let provider = crypto_provider();
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ],
+            "key-exchange groups in preference order"
+        );
+        let tls13: Vec<CipherSuite> = provider
+            .cipher_suites
+            .iter()
+            .filter(|suite| suite.version().version == rustls::ProtocolVersion::TLSv1_3)
+            .map(|suite| suite.suite())
+            .collect();
+        assert_eq!(
+            tls13,
+            [
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            "TLS 1.3 cipher suites in preference order"
+        );
+        assert!(
+            !provider.fips(),
+            "the default aws-lc-rs build is not the FIPS module"
+        );
+    }
+
+    /// Two nodes that trust each other's self-signed leaf.
+    fn mutual_material() -> (TlsMaterial, TlsMaterial) {
+        let (server_leaf, server_key) = cert_for_cn("1");
+        let (client_leaf, client_key) = cert_for_cn("2");
+        let mut server_roots = RootCertStore::empty();
+        server_roots.add(client_leaf.clone()).unwrap();
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(server_leaf.clone()).unwrap();
+        (
+            TlsMaterial {
+                certificate_chain: vec![server_leaf],
+                private_key: server_key,
+                trust_roots: server_roots,
+            },
+            TlsMaterial {
+                certificate_chain: vec![client_leaf],
+                private_key: client_key,
+                trust_roots: client_roots,
+            },
+        )
+    }
+
+    /// What a peer on the previous release offers: the ring provider's
+    /// classical groups and no hybrid one. Built on aws-lc-rs here, which
+    /// puts the same group ids on the wire.
+    fn classical_only() -> Arc<CryptoProvider> {
+        use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+        Arc::new(CryptoProvider {
+            kx_groups: vec![X25519, SECP256R1, SECP384R1],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        })
+    }
+
+    /// One mutual-TLS handshake over loopback TCP; the group each side
+    /// reports it negotiated, server first.
+    async fn negotiated_groups(
+        acceptor: TlsAcceptor,
+        connector: TlsConnector,
+    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = acceptor
+                .accept(tcp)
+                .await
+                .expect("server side of the handshake");
+            let (_, conn) = stream.get_ref();
+            assert!(
+                conn.peer_certificates()
+                    .is_some_and(|certs| !certs.is_empty()),
+                "the server saw no client certificate: the handshake was not mutual"
+            );
+            conn.negotiated_key_exchange_group()
+                .expect("server reports no key-exchange group")
+                .name()
+        };
+        let client = async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stream = connector
+                .connect(server_name("localhost").unwrap(), tcp)
+                .await
+                .expect("client side of the handshake");
+            let (_, conn) = stream.get_ref();
+            conn.negotiated_key_exchange_group()
+                .expect("client reports no key-exchange group")
+                .name()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("handshake did not finish within 10 s")
+    }
+
+    /// Two nodes on this release agree on the hybrid post-quantum group.
+    #[tokio::test]
+    async fn two_current_nodes_negotiate_x25519mlkem768() {
+        let (server, client) = mutual_material();
+        let groups = negotiated_groups(
+            build_server_acceptor(server).unwrap(),
+            build_client_connector(client).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            groups,
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519MLKEM768
+            ),
+            "(server, client) negotiated groups"
+        );
+    }
+
+    /// Rolling upgrade, new client to old server: the old side does not know
+    /// the hybrid group and the handshake completes on X25519.
+    #[tokio::test]
+    async fn a_current_client_reaches_a_classical_only_server_on_x25519() {
+        let (server, client) = mutual_material();
+        let groups = negotiated_groups(
+            server_acceptor_with(server, classical_only()).unwrap(),
+            build_client_connector(client).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            groups,
+            (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519),
+            "(server, client) negotiated groups"
+        );
+    }
+
+    /// Rolling upgrade, old client to new server: the new side still accepts
+    /// a ClientHello without the hybrid group and settles on X25519.
+    #[tokio::test]
+    async fn a_classical_only_client_reaches_a_current_server_on_x25519() {
+        let (server, client) = mutual_material();
+        let groups = negotiated_groups(
+            build_server_acceptor(server).unwrap(),
+            client_connector_with(client, classical_only()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            groups,
+            (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519),
+            "(server, client) negotiated groups"
+        );
     }
 
     #[test]

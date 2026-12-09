@@ -167,6 +167,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         TelemetryBatch {
             batch_id: "vtop-test".into(),

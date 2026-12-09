@@ -724,12 +724,127 @@ Limits, stated plainly:
   process holds the file, the rename fails) is said once, then at debug.
 
 - The **unread tail of a rotated-away file** is not read through the old path.
-  If the rotated name (`app.log.1`) also matches a configured pattern it is
-  discovered as its own source, with a fresh cursor, and is archived again from
-  byte 0 — a duplicate, never a hole. Archiving the unread tail without the
-  duplicate would need cursors keyed by inode rather than path. (A failed
-  range re-read from the rotated file, below, reads on to its end, as a rewind
-  of a file still at its path does: in that case the tail is archived.)
+  If the rotated name (`app.log.1`) also matches a configured pattern, it is
+  discovered as a source of its own. What it is read from depends on when the
+  rotation happened:
+  - **While the engine was stopped, by rename (#748).** At startup, after
+    every path's own seed, a matched file whose path's seed does not name its
+    inode is resumed at the end of a committed row of *another* path. That
+    happens only when the file is proven to be the row's file
+    (`FileSource::recognise_rotated`). The row must name the file's inode and
+    carry both fingerprints, the first page and the page ending at the row's
+    end, and the file must hold both and be at least that long. The row's own
+    path must no longer name the file: it is gone or holds another file. A
+    hard link or symlink beside the file is an alias, not a rotation, and
+    stays a source of its own (#378). When several rows prove the file, the
+    smallest end wins. Each resumed file is logged at INFO, naming both paths
+    and the byte. This covers a logrotate-style shift too: `app.log.1` resumes
+    from `app.log`'s row and `app.log.2` from `app.log.1`'s. Such a file's
+    archive is split across two units of the coverage audit: (old path,
+    inode) holds `[0, E)` and (new path, inode) holds `[E, end)`.
+  - **While the engine runs, by rename (#748).** A cursor is per path, but
+    the source remembers what its cursors read. When a read finds a path's
+    first file, or another file renamed onto a path that has a cursor (a
+    logrotate shift onto `app.log.1`), and that file is one another path's
+    cursor read, the path resumes at that file's committed point
+    (`FileSource::adopt_renamed`). The old cursor either still names the
+    file (it has not read since the rename, or its path is gone) or recorded
+    it when it moved on to the file that replaced it (at most 1024 such
+    records, oldest forgotten first). The proof is the same test as the
+    restart's (`continuity::proves`), with the evidence the old cursor holds:
+    the file's inode, its first page, and one page below the old cursor's
+    position, which is the page ending at the cursor's read position (at or
+    above the committed point) or, failing that, the one ending at the
+    committed point; and the file at least as long as it was last seen. It
+    is made through the descriptor the read kept on the file it found,
+    where the read kept one; otherwise (a failed read, for one) the path is
+    opened again and the inode checked before the proof. The
+    old path must no longer name the file and must be on its filesystem, so
+    a hard link or symlink beside it stays a source of its own (#378). The
+    smallest committed point wins. The read that found the file, from byte
+    0, is set aside, and the path is read again from the committed point in
+    the same pass. Each resumed file
+    is logged at INFO, naming both paths and the byte. The audit units are
+    split as above.
+
+    The resume point is the old cursor's **committed** point, never its read
+    position. A window read under the old name but not yet committed when
+    the file was renamed (a batch in flight, or a window the engine still
+    buffers) is read again under the new name. It is archived twice when its
+    batch commits, and still archived when the batch fails or the engine
+    stops before the window becomes a ledger row. Resuming at the read
+    position would skip it in that last case: a restart seeds the new path
+    from its own rows, which would start above the window.
+  - **While the engine was stopped, by `copytruncate` (#748).** The copy
+    (`app.log.1`) is a new inode holding a byte copy of the old content, and
+    the original (`app.log`) keeps its inode but is truncated. The inode does
+    not follow the bytes, and a matching first page and page at the end do
+    not prove the copy holds the same bytes in between: two files can share a
+    header and a page and differ in the middle, and resuming such a
+    lookalike would skip bytes nobody archived. So a file marker also records
+    a digest of every byte below its end (`prefix_digest`, ledger only, never
+    in a manifest), which the file source keeps as it reads: the bytes are
+    hashed with SHA-256 in 64 KiB blocks, each block's hash chained to the
+    one before, and the digest at a position covers the chain value after
+    the last whole block, the bytes after it and the position itself. After
+    the renamed files, the source resumes a matched file at the end `E` of a
+    committed row of another path (`FileSource::recognise_copies`) only when:
+    its path's cursor does not already name its inode; exactly one row
+    passes the cheap tests (another path and another inode, the row carries
+    both pages and the digest, the file is at least `E` long and at least as
+    long as the original was when the row was read, it starts with the
+    row's first page, and the row's own path no longer holds those bytes:
+    gone, another file, or the same file truncated or rewritten); the file
+    holds both pages; every byte of it below `E` hashes to the row's digest;
+    and its length, mtime and ctime did not change while it was hashed. The
+    hash is one sequential read of the file up to `E`, on the blocking pool,
+    once per such file and restart, only for a file that passed the cheap
+    tests; a resumed file is not read below `E`, so it costs no more than
+    the re-read it saves. Each resumed copy is logged at INFO, naming both
+    paths and the byte, and its archive is split across two audit units as
+    for a rename: (old path, old inode) holds `[0, E)` and (new path, new
+    inode) holds `[E, end)`. The truncated original is read from byte 0, as
+    before, when its own seed sees it shorter than `E` or not starting with
+    its first page. One that regrew past `E` before the restart with the same
+    first page and the same page below `E` is the same-inode limit stated
+    below (`copytruncate` is racy by nature): its seed proves it, so the
+    original resumes at `E`, and because its row's path still holds those
+    bytes the copy is not resumed and is read from byte 0.
+
+    Keeping the digest costs one SHA-256 pass over every byte the file
+    source reads, and per cursor a hash state and a position. A restart
+    carries a file's digest on from its committed row: the first read from
+    the seed reads the bytes after the last whole block below it again
+    (under 64 KiB) and checks that they, after the row's chain value, give
+    the row's digest; when they do not, or the row has none, that cursor
+    records no digest until it reads the file from byte 0 again. A re-read
+    of a rotated file, and a file adopted by a running rename, record none
+    either.
+  - **Still a re-read from byte 0** (a duplicate, never a hole): a
+    `copytruncate` copy made while the engine runs (recognition is a startup
+    step); a copy whose row has no digest (every row written before #748, and
+    those of a cursor that does not know every byte below its position, as
+    above); a partial copy, shorter than the row's end or than the original
+    was seen to be; a copy two or more rows could be of; a copy that changed
+    while it was hashed (still being written); a plain copy whose original
+    still holds the archived bytes, which is a source of its own, as an alias
+    is; a copy resumed at its end with nothing new to read, which commits no
+    row of its own, so a later restart, once the original's newer rows have
+    replaced the row that proved it, reads it again; a row written before the
+    fingerprints (#578, #620); a row that history pruning removed; any file
+    under `delete_after_commit`, where recognition (of renamed files and of
+    copies) and the running handover are all off because a file already
+    archived to its end would never be read, so never committed, so never
+    deleted; a file renamed while the engine runs that the source has
+    forgotten (more than 1024 others left their paths since); and a renamed
+    file the old cursor holds no first page or page below its position for (a
+    cursor seeded from a row written before the fingerprints, which has not
+    read since). The window in flight at a running rename is the duplicate
+    described above.
+
+  A failed range re-read from the rotated file, described below, reads on to
+  the file's end, as a rewind of a file still at its path does, so in that
+  case the tail is archived.
 - `copytruncate` is racy by nature: lines written between the copy and the
   truncate are lost by the rotation tool before the engine can see them. If the
   file also regrows beyond the old read position before the next read, the
@@ -881,7 +996,10 @@ Limits:
   never a skip. So does a current file whose rows pruning removed (pruning
   keeps the newest row per path, which can be the re-read's). Likewise, if
   pruning removes the re-read's rows while the rotated file still exists,
-  the next restart re-reads it.
+  the next restart re-reads it. A file seeded this way keeps its seed. A
+  rotated file's own new path has no seed of its own, and is resumed from
+  its old path's row by the same proof, or, in a running engine, from the
+  old path's cursor (#748, the bullet on the unread tail above).
 - Without inodes (non-Unix platforms) nothing can be proven, and the rewind is
   refused as before. Syslog-spool sources are unchanged: a spool rotated away
   is still refused.
@@ -1255,7 +1373,7 @@ Crucially, every backend's `update_batch_state` routes **every** state change th
 
 On startup, the `replay` module inspects `vtop-state` and maps each incomplete batch to a recovery action (`Engine::recover()`):
 
-1. A batch in **`VERIFIED`** but not yet committed (object and manifest durably stored and verified) has its **source commit retried** (`VERIFIED → SOURCE_COMMITTED`). The verified object is never discarded.
+1. A batch in **`VERIFIED`** but not yet committed (object and manifest durably stored and verified) has its **source commit retried** (`VERIFIED → SOURCE_COMMITTED`). The verified object is never discarded. The one exception is a row whose exact range another row has already committed with the same bytes in another object (item 3): it is retired `FAILED` then `SUPERSEDED` (`SUPERSEDED` is entered only from `FAILED` or `REPLAY_REQUIRED`), so the range names one committed object, and its own object stays in the store.
 2. A batch in any state **before `VERIFIED`** is transitioned `... → FAILED → REPLAY_REQUIRED` and its range is handed back to the source adapter (`replay_from_marker`) so it is read again. The replay decision is persisted first — if the `FAILED` or the `REPLAY_REQUIRED` write fails, no rewind is recorded for the row and it is counted as pending (a failure of the second write leaves the row `FAILED`, not untouched; the next recovery decides again). Recovery then collects the rewinds and applies the **lowest start per source unit** (one file or spool file at one inode, or one Kafka topic-partition) once, after the scan: each rewind overwrites the adapter's read position, so applying them row by row let the last row visited decide where the source resumed and skipped every earlier range. A rewind that fails, or that has no adapter to apply it to, is logged as an error and counted in the summary as still pending.
 
    A `VERIFIED` row is committed only after that, and not at all while a range of the same source unit that **starts below it** is about to be re-read: a commit moves the unit's committed point to the end of the committed range, the file adapters clamp a rewind to the committed point, and a `VERIFIED` range archives only its own bytes — so pending bytes below its start would be skipped. Such a row stays `VERIFIED` (its object is in the archive) until a later pass commits it.
@@ -1310,7 +1428,7 @@ On startup, the `replay` module inspects `vtop-state` and maps each incomplete b
    **What stays per attempt, and why.** The `batch_id` keeps its stamp and random suffix: it names the ledger row and the manifest (`{batch_id}.manifest.json`). A ledger row is one attempt: a FAILED or `REPLAY_REQUIRED` row and the row of the replay that succeeded are both kept, and a unique id per attempt keeps their transitions and claims apart (`batch_id` is the primary key of both stores). A manifest is per attempt for the same reason: it carries the `batch_id`, its own `created_at` and the self-hash and version id its row pinned (#135), so one attempt's manifest written over another's would break the pinned row's binding. Several manifests can therefore name one object, and they are always attempts at one unit's range with the same bytes, so a reader can dedupe them by the object URI. Batches of different units never share an object.
 
    **Where a replay still writes a second object.**
-   - The batch boundaries differ, where the replay could not rebuild the window as first cut. Since #626 a file, spool or Kafka range handed back (by the running engine from memory, by recovery from its row) is re-read up to its recorded end and no further: the adapter stops the read there (`SourceAdapter::bound_replays`; for Kafka, the partition's offsets above the window's last are rejected without counting against the topic's budget, and the partition is paused for the rest of the pass), file and spool sources read on from it in the same pass as the next window (Kafka in the next pass), and the engine seals the rebuilt window exactly at its end, not by a threshold, its age or a forced flush (`process-once`, the shutdown flush). So a replay over a file that has grown since rebuilds the bytes the failed attempt uploaded and names its object. What still reads to the current end, as before: a range whose re-read cannot stop at its end (`refused`: a line crosses the recorded end, the file under the range was replaced, a rotated file re-read through its kept descriptor, whole-file mode, a Kafka partition whose log no longer holds the range because retention or compaction moved past it); a Kafka range read under another consumer group; a range over 4x the current `batching.max_records` or `max_bytes` (`too_large`, so the window it would hold stays bounded); and a range whose row a power loss rolled back, which leaves nothing to rebuild from. A power loss still archives again at most what was in flight (§12, `ledger_power_loss.rs`). A stop inside a rebuild drops the partial window (`dropped_at_stop`): flushing it would name another object, and its range, never committed, is read again at the next start. A rebuilt window and the bytes after it can be two windows of one unit in the same cycle; when the rebuilt one fails again and the later one verifies, the later one is held VERIFIED (`commit_held_back`, WARN) rather than committed, since its commit would move the committed point past the failed range and clamp that range's rewind. It settles once the failed range has been read again and committed. A window held `VERIFIED` above a range being read again, by recovery (item 2) or in a pass (`commit_held_back`), is recorded like a window handed back, because the re-read below it runs on through its range: its re-read stops at its recorded end and is sealed at its recorded instant, so it names the object it already has (`replay_rebuilt`, which says it was sealed above a range that was handed back), and the held row commits after the rebuilt window has committed through its end, which moves no source. The held row and its rebuild are two `SOURCE_COMMITTED` rows, with a manifest each, naming one object. Before, the re-read cut that range again by the thresholds and in the hour it ran, under new keys, and archived it a second time beside the verified object (118,318 records of one Kafka partition after a SIGKILL under pipelined archiving). A window buffered above a range handed back (the bytes read on after a rebuilt window that then fails again) is dropped at the rewind, since the source reads it again, so it cannot be flushed and committed on its own while that range is rebuilt over several passes.
+   - The batch boundaries differ, where the replay could not rebuild the window as first cut. Since #626 a file, spool or Kafka range handed back (by the running engine from memory, by recovery from its row) is re-read up to its recorded end and no further: the adapter stops the read there (`SourceAdapter::bound_replays`; for Kafka, the partition's offsets above the window's last are rejected without counting against the topic's budget, and the partition is paused for the rest of the pass), file and spool sources read on from it in the same pass as the next window (Kafka in the next pass), and the engine seals the rebuilt window exactly at its end, not by a threshold, its age or a forced flush (`process-once`, the shutdown flush). So a replay over a file that has grown since rebuilds the bytes the failed attempt uploaded and names its object. What still reads to the current end, as before: a range whose re-read cannot stop at its end (`refused`: a line crosses the recorded end, the file under the range was replaced, a rotated file re-read through its kept descriptor, whole-file mode, a Kafka partition whose log no longer holds the range because retention or compaction moved past it); a Kafka range read under another consumer group; a range over 4x the current `batching.max_records` or `max_bytes` (`too_large`, so the window it would hold stays bounded); and a range whose row a power loss rolled back, which leaves nothing to rebuild from. A power loss still archives again at most what was in flight (§12, `ledger_power_loss.rs`). A stop inside a rebuild drops the partial window (`dropped_at_stop`): flushing it would name another object, and its range, never committed, is read again at the next start. A rebuilt window and the bytes after it can be two windows of one unit in the same cycle; when the rebuilt one fails again and the later one verifies, the later one is held VERIFIED (`commit_held_back`, WARN) rather than committed, since its commit would move the committed point past the failed range and clamp that range's rewind. It settles once the failed range has been read again and committed. A window held `VERIFIED` above a range being read again, by recovery (item 2) or in a pass (`commit_held_back`), is recorded like a window handed back, because the re-read below it runs on through its range: its re-read stops at its recorded end and is sealed at its recorded instant, so it names the object it already has (`replay_rebuilt`, which says it was sealed above a range that was handed back), and the held row commits after the rebuilt window has committed through its end, which moves no source. The held row and its rebuild are two `SOURCE_COMMITTED` rows, with a manifest each, naming one object. That holds when the held row wrote its range under the derived key. When it did not (its check of the derived key failed while it was written, a read-back that failed the store's checksum during a store fault, say, so it went to its attempt key), the rebuild names the derived-key object and the held row its own: committing both put every record of the range in two committed objects, which the `verification-failed` DR drill found. So before a row that waited is committed (a row held back in a pass or by recovery, settled by `settle_one`, and every `VERIFIED` row recovery commits), the engine asks the ledger for a `SOURCE_COMMITTED` row of the same unit over exactly the same range, with the same object digest, in another object (`StateStore::committed_batches_with_digest`). The copy's row says only that its object verified when it committed, so its stored batch is checked first, as `vtopctl scrub` checks a committed row: a copy whose object or manifest is gone or no longer verifies is not trusted with the range (`committed_copy_not_confirmed`, WARN), and the row, verified, commits as before; a store that cannot be read leaves the row `VERIFIED` for a later pass. If there is a copy that checks out, the row is retired `FAILED` then `SUPERSEDED` instead of committed (`verified_range_already_committed`, WARN), after the same source commit as before, which moves nothing: the copy committed the source through the same end. If the `SUPERSEDED` write fails after the `FAILED` one, the next pass finishes the retirement (and a restart retires the row as a range its source has committed past). Nothing is lost, since the copy's object holds the same bytes, verified; the row's own object stays in the store, named by no committed row, and `vtopctl audit-coverage` reports it as unreferenced (storage cost, not loss). Without the same digest nothing proves the copy holds the row's records (the same range with other bytes: a file rewritten in place, a compression library that changed its output), and the row commits as before, a duplicate at worst. A ledger that cannot answer leaves the row `VERIFIED` for a later pass. The pipeline's commit of a window it has just read is not checked, which keeps a ledger query off every batch: a read resumes at or above its unit's committed point, so a fresh window covers a committed range only after that point was lost (a ledger rolled back, a consumer group reset). Before, the re-read cut that range again by the thresholds and in the hour it ran, under new keys, and archived it a second time beside the verified object (118,318 records of one Kafka partition after a SIGKILL under pipelined archiving). A window buffered above a range handed back (the bytes read on after a rebuilt window that then fails again) is dropped at the rewind, since the source reads it again, so it cannot be flushed and committed on its own while that range is rebuilt over several passes.
    - The partition prefix differs, for a row that recorded no seal instant. Under `partitioning.time_source = seal` (the default) the time partition comes from the instant the window was sealed. Since #626 a window that covers exactly a range an earlier attempt sealed and handed back is sealed at that attempt's instant, read from memory while the engine runs and from the row's `sealed_at` after a restart, so a replay in a later hour names the same key. What is left: a row written before v0.10.0 (no `sealed_at`), a range whose row a power loss rolled back (no row at all), and a window that does not cover exactly the recorded range (the item above). `event` keeps the original hour for Kafka in every case.
    - No digest names the object: with `checksum.algorithm = none`, every attempt uses its attempt key, as before. On a backend whose HEAD cannot tell an absent key from a refused request (the command backends: `awscli`, `minio`, `s3cmd`; native S3 answers `NotFound` only for a 404, and a 403 from a caller without list permission falls back), every attempt also uses its attempt key, but a replay that rebuilds exactly the window of a failed attempt whose object the ledger recorded adopts that object when it verifies (#773, above). What still writes a second object there: a replay with no recorded object (the earlier attempt's upload never reached its ledger write, or a power loss rolled the row back), a recorded object that does not verify, and a window that could not be rebuilt as first cut. An object of an attempt that was not replayed is not found by name.
    - An archive written before #626 used attempt keys only; a replay of one of its ranges does not find that object by name and writes a derived one beside it. Recovery, scrub and the coverage audit read object locations from the ledger and the manifests, never from the shape of a key, so archives with either kind of key, or both, are recovered, scrubbed and audited as before.

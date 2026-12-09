@@ -387,18 +387,7 @@ pub(crate) fn read_at_most(file: &std::fs::File, from: u64, len: u64) -> std::io
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX)];
-        let mut filled = 0;
-        while filled < bytes.len() {
-            match file.read_at(&mut bytes[filled..], from + filled as u64) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        bytes.truncate(filled);
-        Ok(bytes)
+        fill_at(|buf, at| file.read_at(buf, at), from, len)
     }
     #[cfg(not(unix))]
     {
@@ -407,6 +396,32 @@ pub(crate) fn read_at_most(file: &std::fs::File, from: u64, len: u64) -> std::io
         let _ = (file, from, len);
         Ok(Vec::new())
     }
+}
+
+/// The loop under [`read_at_most`], over any positional read. A read a
+/// signal interrupts is retried, a short one is carried on from where it
+/// stopped, and the loop stops at the end of the data or once `len` bytes
+/// are in. It takes the read as a function because a regular file's
+/// `pread` cannot be made to return `Interrupted` on demand, and the nightly
+/// mutation run found that no test failed when that retry was removed.
+#[cfg(unix)]
+fn fill_at(
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    from: u64,
+    len: u64,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX)];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match read(&mut bytes[filled..], from + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    bytes.truncate(filled);
+    Ok(bytes)
 }
 
 fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
@@ -1070,6 +1085,99 @@ mod tests {
         assert_eq!(past, b"", "past the end");
         assert_eq!(nothing, b"", "nothing asked");
         assert!(unreadable.is_err(), "{unreadable:?}");
+    }
+
+    /// A positional read over `data` that returns at most `chunk` bytes a
+    /// call, fails with `Interrupted` on the calls numbered in `interrupted`
+    /// (from 0), and counts its calls in `calls`. It panics on its 17th call,
+    /// so a loop that stops advancing fails here instead of spinning until
+    /// the test run times out.
+    #[cfg(unix)]
+    fn scripted_read<'a>(
+        data: &'a [u8],
+        chunk: usize,
+        interrupted: &'a [usize],
+        calls: &'a std::cell::Cell<usize>,
+    ) -> impl FnMut(&mut [u8], u64) -> std::io::Result<usize> + 'a {
+        move |buf: &mut [u8], at: u64| -> std::io::Result<usize> {
+            let call = calls.get();
+            calls.set(call + 1);
+            assert!(
+                call < 16,
+                "the read was called {} times for {} bytes of data: the loop is not advancing",
+                call + 1,
+                data.len()
+            );
+            if interrupted.contains(&call) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let rest = data.get(usize::try_from(at).unwrap()..).unwrap_or(&[]);
+            let n = rest.len().min(chunk).min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        }
+    }
+
+    /// A read a signal interrupts (`EINTR`, which `read_at` reports as
+    /// `Interrupted`) is retried at the same offset: it is neither the end
+    /// of the file nor a failed read. Treating it as a failure would make a
+    /// tail that matches look unproven, and the file would be judged
+    /// replaced.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_read_is_retried_not_taken_for_an_error_or_the_end() {
+        let calls = std::cell::Cell::new(0);
+        // Interrupted before any byte is read, and again between two reads.
+        let read = scripted_read(b"0123456789", 3, &[0, 2], &calls);
+        let bytes = fill_at(read, 2, 6);
+        assert_eq!(
+            bytes.as_deref().ok(),
+            Some(&b"234567"[..]),
+            "two interrupted reads must be retried, got {bytes:?}"
+        );
+        assert_eq!(
+            calls.get(),
+            4,
+            "two interrupted calls and two reads of 3 bytes"
+        );
+        // Any other error is returned at once, not retried (and a loop that
+        // retried it would fail here, not spin).
+        let calls = std::cell::Cell::new(0);
+        let failing = |_: &mut [u8], _: u64| -> std::io::Result<usize> {
+            calls.set(calls.get() + 1);
+            assert!(
+                calls.get() < 16,
+                "a failed read was retried {} times",
+                calls.get()
+            );
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        };
+        let failed = fill_at(failing, 0, 4);
+        assert_eq!(
+            failed.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(calls.get(), 1, "a failed read is not retried");
+    }
+
+    /// Short reads are carried on from where they stopped, the loop stops
+    /// once the buffer is full (no zero-length read after it), and it stops
+    /// at the end of the data with what it has.
+    #[cfg(unix)]
+    #[test]
+    fn short_reads_are_carried_on_and_the_loop_stops_when_full_or_at_the_end() {
+        let calls = std::cell::Cell::new(0);
+        let full = fill_at(scripted_read(b"0123456789", 4, &[], &calls), 0, 8).unwrap();
+        assert_eq!(full, b"01234567");
+        assert_eq!(
+            calls.get(),
+            2,
+            "two reads of 4 bytes fill 8; a third, empty read means the loop did not stop when full"
+        );
+        let calls = std::cell::Cell::new(0);
+        let short = fill_at(scripted_read(b"0123456789", 4, &[], &calls), 5, 8).unwrap();
+        assert_eq!(short, b"56789", "fewer at the end of the data");
+        assert_eq!(calls.get(), 3, "4 bytes, 1 byte, then the end");
     }
 
     #[test]

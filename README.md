@@ -403,7 +403,7 @@ If you use VTOP Engine in research, please cite it. GitHub's **Cite this reposit
   author  = {Suliman, Tamir},
   title   = {{VTOP Engine: Verified Telemetry Object Protocol Engine}},
   year    = {2026},
-  version = {0.11.1},
+  version = {0.12.0-rc.1},
   url     = {https://github.com/allamiro/vtop-engine},
   license = {AGPL-3.0-only}
 }
@@ -415,8 +415,8 @@ If you use VTOP Engine in research, please cite it. GitHub's **Cite this reposit
 
 VTOP Engine is open source under the **[GNU Affero General Public License v3.0
 only](LICENSE)** (AGPL-3.0-only) from v0.12.0, © 2026 Tamir Suliman. Releases
-v0.1.0 through v0.11.2 were published under the MIT License, and those copies
-stay under MIT.
+v0.1.0 through v0.11.2, and the pre-release v0.12.0-rc.1, were published under
+the MIT License, and those copies stay under MIT.
 
 | Edition | License | Use |
 |---|---|---|

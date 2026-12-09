@@ -66,6 +66,7 @@ jobs:
       chaos: ${{ steps.filter.outputs.chaos }}
       upgrade: ${{ steps.filter.outputs.upgrade }}
       restore_drill: ${{ steps.filter.outputs.restore_drill }}
+      scale_smoke: ${{ steps.filter.outputs.scale_smoke }}
       helm: ${{ steps.filter.outputs.helm }}
       file_source: ${{ steps.filter.outputs.file_source }}
       s3_report: ${{ steps.filter.outputs.s3_report }}
@@ -245,6 +246,9 @@ jobs:
               - '.github/workflows/ci.yml'
             benchmarks:
               - 'benchmarks/**'
+              # Generated from the committed scale runs (#736): a hand edit
+              # to the page alone must run the drift check.
+              - 'docs/operate/sizing.md'
             # The Kafka-comparison charts and reports: their generators, the
             # committed runs they are drawn from, the pinned plotting stack,
             # and the output itself (a hand edit to a generated file is drift).
@@ -489,6 +493,21 @@ jobs:
               - 'scripts/restore-drill.sh'
               - 'docs/operate/backup-and-recovery.md'
               - '.github/workflows/ci.yml'
+            # The scale harness's smoke (#736): the engine code its commands
+            # run, as for the restore drill, and the harness itself.
+            scale_smoke:
+              - 'crates/vtop-state/**'
+              - 'crates/vtop-core/**'
+              - 'crates/vtop-adapters/**'
+              - 'crates/vtop-upload/**'
+              - 'crates/vtop-cli/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - 'rust-toolchain*'
+              - 'benchmarks/scale/**'
+              - 'benchmarks/compare_common/hostmeta.py'
+              - '.github/workflows/ci.yml'
   build-and-test:
     name: fmt + clippy + test + build
     needs: changes
@@ -690,7 +709,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Prebuilt cargo-audit binary (fast; no compile).
       - name: Install cargo-audit
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-audit
       # Reads .cargo/audit.toml: fails on any advisory NOT documented there,
@@ -1849,7 +1868,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-deny
       - run: cargo deny check
@@ -2024,7 +2043,7 @@ jobs:
 
       # cosign v3: releases are signed in the new Sigstore bundle format
       # (see compat.yml).
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: 'v3.0.2'
 
@@ -2164,7 +2183,7 @@ jobs:
         with:
           toolchain: stable
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-llvm-cov
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2225,6 +2244,21 @@ jobs:
 
       - name: pytest
         run: python -m pytest
+
+      # docs/operate/sizing.md is drawn from the committed scale runs (#736)
+      # by a standard-library generator: regenerate it and fail when it
+      # differs from the committed page. --porcelain also reports the page
+      # as untracked if it were ever deleted and regenerated.
+      - name: sizing page (regenerate + no drift)
+        run: |
+          python scale/report.py
+          drift="$(git status --porcelain -- ../docs/operate/sizing.md)"
+          if [ -n "$drift" ]; then
+            echo "::error::docs/operate/sizing.md differs from what the committed scale runs produce. Run 'python3 benchmarks/scale/report.py' and commit the result."
+            echo "$drift"
+            git diff -- ../docs/operate/sizing.md
+            exit 1
+          fi
 
       # The harness must keep working where PyYAML is absent - that fallback is
       # the whole reason load_scenario() has two code paths - so prove the suite
@@ -2313,7 +2347,7 @@ jobs:
           # triple explicitly - otherwise a musl default fails with
           # "sanitizer is incompatible with statically linked libc".
           targets: x86_64-unknown-linux-gnu
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-fuzz
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2437,7 +2471,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-mutants
       - name: Install librdkafka build dependencies
@@ -2489,7 +2523,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-mutants
       - name: Install librdkafka build dependencies
@@ -2761,6 +2795,55 @@ jobs:
           path: |
             ${{ runner.temp }}/restore-drill-sqlite/result.json
             ${{ runner.temp }}/restore-drill-sqlite/logs
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # The scale harness (#736) end to end against a real vtopctl: the smoke
+  # profile's two small points through every measured step (discover, run,
+  # process-once, audit-coverage with and without storage, scrub), then the
+  # run directory must be complete and readable by the page generator's own
+  # loader. A debug build on a hosted runner: the numbers prove the harness,
+  # are not committed, and never reach docs/operate/sizing.md, which is drawn
+  # from committed runs only.
+  scale-smoke:
+    name: scale harness smoke
+    needs: changes
+    if: needs.changes.outputs.scale_smoke == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      # The upgrade-compat job's key, as the restore drill uses: the same
+      # `vtopctl` build, so a hit costs a relink and adds no cache entry.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+      - name: Build vtopctl
+        run: cargo build -p vtop-cli --no-default-features --bin vtopctl
+      - name: Run the smoke profile
+        run: >-
+          python benchmarks/scale/run.py --profile smoke --vtopctl target/debug/vtopctl
+          --results "$RUNNER_TEMP/scale-results" --run-id scale-smoke --work-root "$RUNNER_TEMP"
+      - name: The run is complete, and the page generator reads it
+        run: |
+          python benchmarks/scale/run.py --check "$RUNNER_TEMP/scale-results/scale-smoke"
+          python benchmarks/scale/report.py --check-run "$RUNNER_TEMP/scale-results/scale-smoke"
+      - name: Keep the run
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scale-smoke
+          path: ${{ runner.temp }}/scale-results
           if-no-files-found: ignore
           retention-days: 30
 

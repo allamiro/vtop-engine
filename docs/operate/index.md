@@ -93,6 +93,16 @@ archive is complete, then the procedures you will need less often.
 
     [:octicons-arrow-right-24: Disaster recovery](disaster-recovery.md)
 
+-   **Pilot readiness and report**
+
+    ---
+
+    What a site needs before a 30-day pilot, and the report it publishes
+    afterwards, every number with its source.
+
+    [:octicons-arrow-right-24: Readiness checklist](pilot-readiness.md) ·
+    [Report template](pilot-report-template.md)
+
 -   **Troubleshooting**
 
     ---

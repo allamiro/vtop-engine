@@ -13,7 +13,7 @@ use std::io::Write;
 use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
 use vtop_core::config::StreamsConfig;
-use vtop_core::manifest::VtopManifest;
+use vtop_core::manifest::ParsedManifest;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::SourceType;
 
@@ -139,9 +139,13 @@ async fn configured_manifest_key_authenticates_the_stored_manifest() {
         .unwrap();
     let manifest_uri = row.manifest_uri.unwrap();
     let stored = engine.backend.get_object(&manifest_uri).await.unwrap();
-    let manifest: VtopManifest = serde_json::from_slice(&stored).unwrap();
-    assert_eq!(manifest.version, "0.3");
-    assert_eq!(manifest.manifest.mac.as_deref().map(str::len), Some(64));
+    let manifest = ParsedManifest::from_slice(&stored).unwrap();
+    // The default writer since v0.12.0 (#743), hashed over the stored bytes.
+    assert_eq!(manifest.fields().version, "0.4");
+    assert_eq!(
+        manifest.fields().manifest.mac.as_deref().map(str::len),
+        Some(64)
+    );
     manifest.verify_authentication(Some(&key)).unwrap();
     assert!(manifest.verify_authentication(Some(&wrong_key)).is_err());
     assert!(!stored

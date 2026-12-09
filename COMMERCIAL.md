@@ -2,8 +2,9 @@
 
 VTOP Engine is licensed under the **GNU Affero General Public License v3.0
 only** (AGPL-3.0-only) from v0.12.0, and the whole engine that exists today is
-covered by that licence. Releases v0.1.0 through v0.11.2 were published under
-the MIT License; those published copies stay under MIT. This document exists
+covered by that licence. Releases v0.1.0 through v0.11.2, and the pre-release
+v0.12.0-rc.1, were published under the MIT License; those published copies
+stay under MIT. This document exists
 so that the boundary is written down *before* there is anything on the other
 side of it — a project that decides where the line runs after it has code to
 put there tends to move the line instead.
@@ -17,7 +18,7 @@ put there tends to move the line instead.
 
 **There is no `ee/` directory today.** Nothing in the repository is currently
 licensed under LICENSE-EE, so today the practical answer to "what licence is
-this?" is: AGPL-3.0-only, all of it (MIT for v0.11.2 and earlier).
+this?" is: AGPL-3.0-only, all of it (MIT for v0.11.2 and earlier, and for v0.12.0-rc.1).
 
 ## The rules this boundary follows
 
@@ -27,7 +28,7 @@ These are constraints on the project, not on you.
    licence. The core moved from MIT to AGPL-3.0-only in v0.12.0, discussed in
    the open in the pull request that made the change before it merged, as this
    rule required. A licence change cannot be applied retroactively to a
-   published version: v0.1.0 through v0.11.2 remain MIT. Any further change to
+   published version: v0.1.0 through v0.11.2, and v0.12.0-rc.1, remain MIT. Any further change to
    the core's licence gets the same treatment.
 
 2. **The core never depends on `ee/`.** The dependency arrow points one way:

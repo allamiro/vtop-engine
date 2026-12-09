@@ -3881,10 +3881,23 @@ mod tests {
         transactional: Option<&str>,
         records: &[u8],
     ) -> Vec<u8> {
+        produce_body_within(topic, partition, acks, transactional, records, 1_500)
+    }
+
+    /// [`produce_body`] with the client's `timeout_ms` given: for a test
+    /// whose request does more work than the 1.5 s default is meant for.
+    fn produce_body_within(
+        topic: &str,
+        partition: i32,
+        acks: i16,
+        transactional: Option<&str>,
+        records: &[u8],
+        timeout_ms: i32,
+    ) -> Vec<u8> {
         let mut e = Encoder::new();
         e.nullable_string(transactional);
         e.i16(acks);
-        e.i32(1_500);
+        e.i32(timeout_ms);
         e.array_len(1);
         e.string(topic);
         e.array_len(1);
@@ -8084,8 +8097,17 @@ mod tests {
     /// well under the cap, that together expand past it are refused whole
     /// with MESSAGE_TOO_LARGE, and nothing is appended. The field is over
     /// the inline bound, so this also runs the blocking-pool path.
+    ///
+    /// The requests carry a 30 s `timeout_ms` (the gateway's default cap),
+    /// as the two budget tests below do, not `produce_body`'s 1.5 s: the
+    /// first one decompresses about 16 MiB of zstd, which in a debug build
+    /// beside the rest of the suite took longer than 1.5 s on the macOS
+    /// x86_64 nightly runner (2026-12-08, run 48112592100), and the request's
+    /// deadline answered REQUEST_TIMED_OUT before the budget was reached.
+    /// The deadline is not what this test is about.
     #[tokio::test]
     async fn compressed_batches_share_one_expansion_budget_per_request() {
+        const TIMEOUT_MS: i32 = 30_000;
         let (addr, _stop) = start(Arc::new(MemoryBridge::with_topics(["events"]))).await;
         // Each batch: one record of 6 MiB of zeros, a few KiB compressed.
         let big = "\0".repeat(6 * 1024 * 1024);
@@ -8095,9 +8117,15 @@ mod tests {
             set.extend_from_slice(&one);
         }
         assert!(super::any_compressed(&set));
-        let reply = call(addr, 0, 8, 1, &produce_body("events", 0, -1, None, &set))
-            .await
-            .unwrap();
+        let reply = call(
+            addr,
+            0,
+            8,
+            1,
+            &produce_body_within("events", 0, -1, None, &set, TIMEOUT_MS),
+        )
+        .await
+        .unwrap();
         let (error, _, message) = read_produce(&reply, 8);
         assert_eq!(error, ErrorCode::MessageTooLarge.as_i16(), "{message:?}");
         let message = message.unwrap();
@@ -8109,9 +8137,15 @@ mod tests {
         assert_eq!(read_fetch(&reply, 4).1, 0, "refused whole");
         // Two of them fit: each is under the cap and so is their sum.
         let two = [one.clone(), one].concat();
-        let reply = call(addr, 0, 8, 3, &produce_body("events", 0, -1, None, &two))
-            .await
-            .unwrap();
+        let reply = call(
+            addr,
+            0,
+            8,
+            3,
+            &produce_body_within("events", 0, -1, None, &two, TIMEOUT_MS),
+        )
+        .await
+        .unwrap();
         assert_eq!(read_produce(&reply, 8).0, 0);
     }
 

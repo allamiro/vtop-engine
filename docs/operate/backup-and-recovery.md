@@ -185,6 +185,39 @@ not belong to the restored file. Recovery reconciles what was in flight, and
 the engine reads again whatever the source holds past the restored ledger's
 newest commit. Then [check the result](#check-the-result).
 
+### The file's size after a prune
+
+A SQLite file does not shrink when rows are deleted: the pages go on the
+file's free list and later writes reuse them. A ledger this release creates
+is in `auto_vacuum = INCREMENTAL` mode, and every prune that deletes rows
+(`vtopctl prune-ledger`, or `engine.ledger_retention_days`) then moves up to
+2,048 pages (8 MiB) from the end of the file into free slots and cuts the
+file by as many, so a pruned backlog is given back over a few prunes. Each
+connection also caps the `-wal` file at 8 MiB once a checkpoint has copied
+it back (`journal_size_limit`). A prune deletes at most `--limit` rows
+(default 500) a run: if rows arrive faster than the schedule prunes them,
+the ledger grows whatever the mode, so run it often enough, or again until a
+run deletes fewer than its limit.
+
+A ledger created by an earlier release keeps the mode it was created with
+(`NONE`, check with `sqlite3 /var/lib/vtop/state.db 'PRAGMA auto_vacuum'`,
+which prints `0`): it plateaus at its largest size and stays there, which is
+harmless. To convert it once and get the space back, with every engine
+stopped and after a [backup](#sqlite):
+
+```bash
+sqlite3 /var/lib/vtop/state.db ".timeout 10000" \
+  "PRAGMA auto_vacuum = INCREMENTAL" "VACUUM" "PRAGMA auto_vacuum"   # prints: 2
+sqlite3 /var/lib/vtop/state.db 'PRAGMA integrity_check'               # prints: ok
+```
+
+`VACUUM` rewrites the whole file, needs free disk space of about its size,
+and holds an exclusive lock while it runs. It keeps every row and the schema
+version; the file's mode and owner are kept too. A release that does not
+run `incremental_vacuum` (every one before this) reads and writes a
+converted or a newly created ledger as before, and its prunes leave the
+freed pages on the free list.
+
 ## PostgreSQL
 
 Two procedures, which the drill runs separately. A dump is simple and loses

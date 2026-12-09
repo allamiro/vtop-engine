@@ -1703,6 +1703,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         }
     }
 
@@ -1726,6 +1727,7 @@ mod tests {
             content_fingerprint: None,
             tail_fingerprint: None,
             ctime: None,
+            prefix_digest: None,
         };
         row(id, state, marker(start), marker(end))
     }
@@ -1841,6 +1843,7 @@ mod tests {
                 content_fingerprint: None,
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             };
             row(id, Committed, marker(start), marker(start))
         };
@@ -2951,6 +2954,7 @@ mod tests {
                     content_fingerprint: content.clone(),
                     tail_fingerprint: None,
                     ctime: None,
+                    prefix_digest: None,
                 }
             }
         };

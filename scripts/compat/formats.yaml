@@ -57,7 +57,7 @@ formats:
   - id: 1
     name: Manifest
     class: A
-    marker: "`version` `0.1` to `0.4`; writes `0.3`, `0.4` opt-in"
+    marker: "`version` `0.1` to `0.4`; writes `0.4` (the default from v0.12.0), `0.3` when set (deprecated)"
     status: stable reader, evolving writer
     at_1_0: reads `0.1` to `0.4` forever, writes `0.4`
     state: unfrozen
@@ -73,7 +73,7 @@ formats:
     fuzz: [manifest_parse]
     cells: [manifest]
     one_way:
-      - "manifest.write_version: \"0.4\" (operator setting, v0.10.0): readers before v0.8.0 report a 0.4 manifest as tampered"
+      - "manifest.write_version: \"0.4\" (operator setting from v0.10.0; the default from v0.12.0, which an operator keeps out of by setting \"0.3\" before upgrading): readers before v0.8.0 report a 0.4 manifest as tampered. Every release a supported upgrade or downgrade can reach (v0.8.0 and later) reads it"
 
   - id: 2
     name: Verification receipt
@@ -110,6 +110,11 @@ formats:
     cells: [digests-audit]
     fuzz: [ledger_rows]
 
+  # The file-header vacuum mode is not a marker of this format (#726): from
+  # v0.12.0 a new ledger is created in auto_vacuum = INCREMENTAL, which every
+  # SQLite 3 reader honours, and an existing ledger keeps the mode it has. A
+  # release that never runs incremental_vacuum reads and writes either mode
+  # (the ledger-sqlite forward cell runs one on an INCREMENTAL ledger).
   - id: 5
     name: State ledger, SQLite
     class: B

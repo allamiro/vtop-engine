@@ -78,17 +78,18 @@ pub struct SecurityConfig {
 /// The `manifest:` section (#671 release B).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ManifestConfig {
-    /// The manifest version new batches get: `"0.3"` (default) or `"0.4"`,
-    /// which adds `verification_plan`. Anything else is refused at load,
-    /// naming the accepted values. Enable `"0.4"` only once every engine,
-    /// `vtopctl scrub` and auditor reading the archive runs v0.8.0 or later:
-    /// an earlier reader reports a `0.4` manifest as tampered.
+    /// The manifest version new batches get: `"0.4"` (default from v0.12.0,
+    /// #743), which adds `verification_plan`, or `"0.3"`. Anything else is
+    /// refused at load, naming the accepted values. `0.4` is read by v0.8.0
+    /// and later; v0.7.0 and earlier report it as tampered, so an archive one
+    /// of those still reads sets `"0.3"`, which is deprecated: it is accepted
+    /// through 1.x with a warning at startup and from `vtopctl validate`.
     #[serde(default)]
     pub write_version: ManifestWriteVersion,
     /// The manifest MAC keyring (#685): several keys by id, one of them
-    /// signing. Needs `write_version: "0.4"`, the only version that can
-    /// record a key id. Absent means `manifest_mac_key_env` (one key, no id)
-    /// or no key at all.
+    /// signing. Needs `write_version` at `"0.4"` (the default), the only
+    /// version that can record a key id. Absent means `manifest_mac_key_env`
+    /// (one key, no id) or no key at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<ManifestMacConfig>,
     /// Write a verification receipt, `<batch_id>.receipt.json`, beside each
@@ -1869,6 +1870,18 @@ pub const SIZE_ONLY_VERIFICATION_WARNING: &str =
      upload.require_strong_verification: true unless this is a lab or a backend \
      with no content digest";
 
+/// Said on every start and by `vtopctl validate` while `manifest.write_version`
+/// is `"0.3"` (#743): the deprecation notice the compatibility policy asks
+/// for where a deprecated config value is used. What the engine does, why
+/// the value is deprecated, what to do, and until when it keeps working.
+pub const MANIFEST_03_DEPRECATION_WARNING: &str =
+    "manifest.write_version is \"0.3\", which is deprecated since v0.12.0 (the default is now \
+     \"0.4\"): new manifests are still written as version 0.3, without verification_plan, and \
+     every release reads them. Once every engine, vtopctl scrub and auditor that reads this \
+     archive runs v0.8.0 or later, remove the key or set \"0.4\"; keep \"0.3\" only while a \
+     reader on v0.7.0 or earlier remains, since those report a 0.4 manifest as tampered. \
+     \"0.3\" stays accepted through 1.x and is removed no earlier than 2.0";
+
 /// Said on every start and by `vtopctl validate` when a file source deletes
 /// on the quiet period alone where it cannot check for open writers (#619).
 pub const DELETE_WITHOUT_OPEN_CHECK_WARNING: &str =
@@ -1972,6 +1985,10 @@ impl VtopConfig {
             .and_then(kafka_plaintext_warning)
         {
             warnings.push(warning);
+        }
+        // The default is 0.4 (#743), so 0.3 here is the operator's setting.
+        if self.manifest.write_version == ManifestWriteVersion::V0_3 {
+            warnings.push(MANIFEST_03_DEPRECATION_WARNING.to_string());
         }
         warnings
     }
@@ -3069,15 +3086,15 @@ upload:
             .contains("upload.transports.tcp_tls.max_concurrency"));
     }
 
-    /// #671 release B: `manifest.write_version` is "0.3" when absent, "0.4"
-    /// only when set, and anything else is refused at load, naming the key
-    /// and the accepted values. An unquoted YAML number is refused too, so
-    /// `0.40` can never pass for a version.
+    /// `manifest.write_version` is "0.4" when absent (#743; "0.3" before
+    /// v0.12.0), "0.3" only when set, and anything else is refused at load,
+    /// naming the key and the accepted values. An unquoted YAML number is
+    /// refused too, so `0.40` can never pass for a version.
     #[test]
-    fn manifest_write_version_defaults_to_03_and_refuses_other_values() {
+    fn manifest_write_version_defaults_to_04_and_refuses_other_values() {
         let base = tuning_base();
         let parsed = VtopConfig::from_yaml_str(base).unwrap();
-        assert_eq!(parsed.manifest.write_version, ManifestWriteVersion::V0_3);
+        assert_eq!(parsed.manifest.write_version, ManifestWriteVersion::V0_4);
         assert!(!parsed.configured_fields.contains("manifest.write_version"));
         for (value, expected) in [
             (r#""0.3""#, ManifestWriteVersion::V0_3),
@@ -3093,11 +3110,11 @@ upload:
         }
         // An empty section is every default.
         let cfg = VtopConfig::from_yaml_str(&format!("{base}manifest: {{}}\n")).unwrap();
-        assert_eq!(cfg.manifest.write_version, ManifestWriteVersion::V0_3);
+        assert_eq!(cfg.manifest.write_version, ManifestWriteVersion::V0_4);
         // The mechanism that lets a v0.8.0 engine start on this section: an
         // unknown top-level key is ignored, and so is a later release's key
-        // inside the section (#685 plans `manifest.mac_key_id`). Ignoring
-        // leaves 0.3, the safe direction.
+        // inside the section (#685 plans `manifest.mac_key_id`). An engine
+        // before v0.10.0 ignores `write_version` itself and writes 0.3.
         let cfg = VtopConfig::from_yaml_str(&format!(
             "{base}future_section:\n  anything: 1\nmanifest:\n  write_version: \"0.4\"\n  mac_key_id: k1\n"
         ))
@@ -3122,6 +3139,48 @@ upload:
                     .to_string();
             assert!(err.contains("manifest.write_version"), "{value}: {err}");
             assert!(err.contains(r#""0.3" or "0.4""#), "{value}: {err}");
+        }
+    }
+
+    /// #743: `manifest.write_version: "0.3"` still loads and is honoured, and
+    /// it is the one value of the key that is warned about, on every start
+    /// and by `vtopctl validate` (both print [`VtopConfig::warnings`]). The
+    /// notice says what is deprecated, what the engine keeps doing, what to
+    /// do, and when the value goes. The default and "0.4" say nothing.
+    #[test]
+    fn manifest_write_version_03_is_accepted_with_a_deprecation_warning() {
+        let base = tuning_base();
+        let mentions = |cfg: &VtopConfig| -> Vec<String> {
+            cfg.warnings()
+                .into_iter()
+                .filter(|w| w.contains("manifest.write_version"))
+                .collect()
+        };
+        for quiet in ["", "manifest:\n  write_version: \"0.4\"\n"] {
+            let cfg = VtopConfig::from_yaml_str(&format!("{base}{quiet}")).unwrap();
+            assert_eq!(mentions(&cfg), Vec::<String>::new(), "{quiet:?}");
+        }
+        let cfg =
+            VtopConfig::from_yaml_str(&format!("{base}manifest:\n  write_version: \"0.3\"\n"))
+                .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.manifest.write_version, ManifestWriteVersion::V0_3);
+        assert_eq!(
+            mentions(&cfg),
+            vec![MANIFEST_03_DEPRECATION_WARNING.to_string()]
+        );
+        for needle in [
+            "deprecated since v0.12.0",
+            "still written as version 0.3",
+            "v0.8.0 or later",
+            "remove the key or set \"0.4\"",
+            "v0.7.0 or earlier",
+            "no earlier than 2.0",
+        ] {
+            assert!(
+                MANIFEST_03_DEPRECATION_WARNING.contains(needle),
+                "{needle}: {MANIFEST_03_DEPRECATION_WARNING}"
+            );
         }
     }
 
@@ -3589,25 +3648,29 @@ upload:
     }
 
     /// #685: a keyring needs `write_version: "0.4"`, because a key id can
-    /// only be recorded in a 0.4 manifest. Refused at load, naming both keys
-    /// and the reason, whether 0.3 is set or the default.
+    /// only be recorded in a 0.4 manifest. Refused at load when "0.3" is set,
+    /// naming both keys and the reason. Since the default became "0.4"
+    /// (#743), a keyring with no `write_version` loads.
     #[test]
     fn a_keyring_with_write_version_03_is_refused_naming_the_reason() {
-        for version in ["  write_version: \"0.3\"\n", ""] {
-            let section = KEYRING.replace("  write_version: \"0.4\"\n", version);
-            let cfg = VtopConfig::from_yaml_str(&with_manifest(&section)).unwrap();
-            let err = cfg.validate().unwrap_err().to_string();
-            for needle in [
-                "manifest.mac needs manifest.write_version: \"0.4\"",
-                "(it is \"0.3\")",
-                "a key id can only be recorded in a version 0.4 manifest",
-                "would report the manifest as tampered",
-            ] {
-                assert!(err.contains(needle), "{needle}: {err}");
-            }
-            // The engine resolves through the same check.
-            assert!(cfg.resolve_manifest_keyring().is_err());
+        let section = KEYRING.replace("  write_version: \"0.4\"\n", "");
+        let cfg = VtopConfig::from_yaml_str(&with_manifest(&section)).unwrap();
+        assert_eq!(cfg.manifest.write_version, ManifestWriteVersion::V0_4);
+        cfg.validate().unwrap();
+
+        let section = KEYRING.replace("  write_version: \"0.4\"\n", "  write_version: \"0.3\"\n");
+        let cfg = VtopConfig::from_yaml_str(&with_manifest(&section)).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        for needle in [
+            "manifest.mac needs manifest.write_version: \"0.4\"",
+            "(it is \"0.3\")",
+            "a key id can only be recorded in a version 0.4 manifest",
+            "would report the manifest as tampered",
+        ] {
+            assert!(err.contains(needle), "{needle}: {err}");
         }
+        // The engine resolves through the same check.
+        assert!(cfg.resolve_manifest_keyring().is_err());
     }
 
     /// #685: every inconsistent keyring is refused at load with a message

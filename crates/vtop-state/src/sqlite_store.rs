@@ -96,6 +96,41 @@ const _: () = assert!(
     "SQLITE_SCHEMA_VERSION must be the newest version ONE_WAY_STEPS reach"
 );
 
+/// What a prune that deleted rows runs next to give the freed pages back to
+/// the filesystem (#726). A SQLite file never shrinks by itself: a DELETE
+/// puts its pages on the file's freelist, where later writes reuse them, so
+/// a ledger stays at its largest size for ever after a backlog is pruned.
+///
+/// `incremental_vacuum` moves at most 2,048 pages (8 MiB at the default
+/// 4 KiB page) from the end of the file into free slots and truncates the
+/// file by as many; a larger backlog is returned over several prunes. It is
+/// one write transaction, so the engine's writers wait for it (up to the
+/// busy timeout) and a crash in it is recovered by the WAL like any other
+/// write. It frees one page per row it returns: sqlx steps the statement to
+/// the end, and a client that stopped after the first row would free one
+/// page (`pruning_returns_freed_pages_to_the_file_of_a_new_ledger` is what
+/// shows it drains). It does nothing on a file created without
+/// `auto_vacuum = INCREMENTAL`, which is every ledger an earlier release
+/// created ([`ledger_creation_opts`]).
+///
+/// In WAL mode the file is cut only when a checkpoint copies the vacuum's
+/// pages back, so a PASSIVE checkpoint follows: it never waits for a reader
+/// or a writer, it copies what it can and leaves the rest to the next one.
+/// Not TRUNCATE: that waits for every reader and would stall the engine's
+/// pool; `journal_size_limit` ([`WAL_SIZE_LIMIT_BYTES`]) shrinks the WAL
+/// instead.
+const RETURN_FREED_PAGES: [&str; 2] = [
+    "PRAGMA incremental_vacuum(2048)",
+    "PRAGMA wal_checkpoint(PASSIVE)",
+];
+
+/// `PRAGMA journal_size_limit`, per connection (#726): when a checkpoint has
+/// copied the whole WAL back and the next write starts it again, SQLite cuts
+/// the `-wal` file to this size instead of keeping it at its largest burst.
+/// 8 MiB, twice the WAL's usual auto-checkpoint size of 1,000 pages. Not
+/// stored in the file: it changes nothing an older release reads.
+const WAL_SIZE_LIMIT_BYTES: &str = "8388608";
+
 /// Whether a migration may take the one-way steps ([`OneWayStep`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opening {
@@ -430,7 +465,7 @@ fn map_sqlx(e: sqlx::Error) -> VtopError {
     VtopError::State(e.to_string())
 }
 
-/// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime)` row of a cursor
+/// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix)` row of a cursor
 /// query. The inode is read as the JSON token and parsed here: `json_extract`
 /// turns a u64 above i64::MAX into a lossy REAL, and an unparseable value must
 /// read as "unknown", not as a wrong identity. So must a malformed stored
@@ -444,6 +479,7 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
     let mtime: Option<String> = r.get("mtime");
     let tail: Option<String> = r.get("tail");
     let ctime: Option<String> = r.get("ctime");
+    let prefix: Option<String> = r.get("prefix");
     Some(CommittedCursor {
         path: path?,
         inode: inode.and_then(|i| i.parse().ok()),
@@ -453,6 +489,9 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
         observed_mtime: mtime.filter(|m| !m.is_empty()),
         tail_fingerprint: tail.as_deref().and_then(parse_content_fingerprint),
         observed_ctime: ctime.filter(|c| vtop_core::types::plausible_timestamp(c)),
+        prefix_digest: prefix
+            .as_deref()
+            .and_then(crate::models::parse_prefix_digest),
     })
 }
 
@@ -478,10 +517,11 @@ impl SqliteStateStore {
             return Ok(());
         }
         let opts = parse_sqlite_opts(conn_str)?;
-        if let Some(file) = vtop_core::config::sqlite_ledger_file(conn_str) {
-            create_owner_only(&file);
+        let file = vtop_core::config::sqlite_ledger_file(conn_str);
+        if let Some(file) = &file {
+            create_owner_only(file);
         }
-        let mut conn = sqlx::ConnectOptions::connect(&opts)
+        let mut conn = sqlx::ConnectOptions::connect(&ledger_creation_opts(&opts, file.as_deref()))
             .await
             .map_err(map_sqlx)?;
         migrate(&mut conn, Opening::Migrate, steps).await?;
@@ -491,8 +531,9 @@ impl SqliteStateStore {
     async fn connect_with_steps(conn_str: &str, steps: &[OneWayStep]) -> Result<Self, VtopError> {
         let opts = parse_sqlite_opts(conn_str)?;
         let in_memory = is_in_memory(conn_str);
-        if let Some(file) = vtop_core::config::sqlite_ledger_file(conn_str) {
-            create_owner_only(&file);
+        let file = vtop_core::config::sqlite_ledger_file(conn_str);
+        if let Some(file) = &file {
+            create_owner_only(file);
         }
         // A file is migrated on a connection of its own, closed before the
         // pools that serve requests open (#664). Migrating through the pool,
@@ -503,11 +544,13 @@ impl SqliteStateStore {
         // `batch_columns!` for why reads now name their columns, which also
         // covers a column another process adds). An in-memory database is
         // new, so its `ALTER`s add nothing, and it lives only as long as its
-        // pool.
+        // pool. This connection is also the one that creates a new file, so
+        // it alone sets the file's vacuum mode (`ledger_creation_opts`).
         if !in_memory {
-            let mut conn = sqlx::ConnectOptions::connect(&opts)
-                .await
-                .map_err(map_sqlx)?;
+            let mut conn =
+                sqlx::ConnectOptions::connect(&ledger_creation_opts(&opts, file.as_deref()))
+                    .await
+                    .map_err(map_sqlx)?;
             migrate(&mut conn, Opening::Open, steps).await?;
             sqlx::Connection::close(conn).await.map_err(map_sqlx)?;
         }
@@ -547,6 +590,26 @@ impl SqliteStateStore {
             .await
             .map_err(map_sqlx)?;
         Ok(())
+    }
+
+    /// Give the pages a prune freed back to the filesystem
+    /// ([`RETURN_FREED_PAGES`], #726). Best effort: the rows are deleted, and
+    /// recorded in a digest, before this runs, so a failure here (or a crash
+    /// in it) loses nothing; the pages stay on the freelist for reuse and the
+    /// next prune returns them. It is logged, and the prune still succeeds.
+    async fn return_freed_pages(&self) {
+        for sql in RETURN_FREED_PAGES {
+            if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
+                tracing::warn!(
+                    backend = "SQLite",
+                    "state store: could not return freed ledger pages to the filesystem after a \
+                     prune ({sql}): {e}. The pruned rows are deleted and the prune succeeded; the \
+                     ledger file keeps its size, its free pages are reused by later writes, and \
+                     the next prune tries again"
+                );
+                return;
+            }
+        }
     }
 
     async fn get_state(&self, batch_id: &str) -> Result<BatchState, VtopError> {
@@ -1014,14 +1077,15 @@ impl StateStore for SqliteStateStore {
                         CAST(progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
+                        CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
                         created_at, batch_id \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, ROW_NUMBER() OVER ( \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime FROM latest WHERE rn = 1",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest WHERE rn = 1",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
@@ -1048,15 +1112,16 @@ impl StateStore for SqliteStateStore {
                         CAST(progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
+                        CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
                         created_at, batch_id \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime FROM latest \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest \
              WHERE rn = 1 ORDER BY path, created_at DESC, batch_id DESC",
         )
         .bind(BatchState::SourceCommitted.as_str())
@@ -1091,6 +1156,28 @@ impl StateStore for SqliteStateStore {
             Some(BatchState::Failed.as_str().to_string()),
         )
         .await
+    }
+
+    async fn committed_batches_with_digest(
+        &self,
+        source_type: SourceType,
+        source_name: &str,
+        object_sha256: &str,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM batches WHERE source_type = ? AND source_name = ? AND state = ? \
+             AND object_sha256 = ? ORDER BY created_at ASC, batch_id ASC"
+        ))
+        .bind(source_type.as_str())
+        .bind(source_name)
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(object_sha256)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
     }
 
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
@@ -1137,7 +1224,11 @@ impl StateStore for SqliteStateStore {
             .execute(&self.pool)
             .await
             .map_err(map_sqlx)?;
-        Ok(result.rows_affected())
+        let deleted = result.rows_affected();
+        if deleted > 0 {
+            self.return_freed_pages().await;
+        }
+        Ok(deleted)
     }
 
     async fn prune_candidates(
@@ -1168,7 +1259,11 @@ impl StateStore for SqliteStateStore {
             .execute(&self.pool)
             .await
             .map_err(map_sqlx)?;
-        Ok(result.rows_affected())
+        let deleted = result.rows_affected();
+        if deleted > 0 {
+            self.return_freed_pages().await;
+        }
+        Ok(deleted)
     }
 
     async fn append_audit(
@@ -1570,8 +1665,48 @@ fn parse_sqlite_opts(conn_str: &str) -> Result<SqliteConnectOptions, VtopError> 
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .pragma("journal_size_limit", WAL_SIZE_LIMIT_BYTES)
     };
     Ok(opts.busy_timeout(std::time::Duration::from_secs(10)))
+}
+
+/// The options of the connection that opens a ledger file first and
+/// migrates it: `opts`, plus `auto_vacuum = INCREMENTAL` when the file is
+/// new (#726), so a prune can give pages back ([`RETURN_FREED_PAGES`]).
+///
+/// The mode is part of the file's header, which SQLite writes when it
+/// creates the first table: the pragma must run before anything is written,
+/// and sqlx runs it ahead of `journal_mode` (switching a new file to WAL
+/// writes its header). On a file that has tables SQLite reads the mode from
+/// the header and ignores the pragma, so an existing ledger keeps the mode
+/// it was created with (`NONE`, for every ledger an earlier release made);
+/// only `VACUUM` converts one, which this code never runs. Every SQLite 3
+/// release reads either mode, and a release that never runs
+/// `incremental_vacuum` writes an INCREMENTAL file as it writes any other:
+/// freed pages wait on the freelist for reuse.
+///
+/// Only here, not on every connection: on a file already in INCREMENTAL
+/// mode the pragma is a write transaction of its own (it stores the mode
+/// again, and the change counter moves), which would take the write lock
+/// once per pool connection opened, and fail on a file opened read only.
+/// "New" is a file that is missing or empty (`create_owner_only` creates it
+/// empty). An empty file whose content is still only in a WAL left by a
+/// crash is not misread: SQLite takes the mode from the header the WAL holds.
+fn ledger_creation_opts(
+    opts: &SqliteConnectOptions,
+    file: Option<&std::path::Path>,
+) -> SqliteConnectOptions {
+    let new = file.is_some_and(|file| {
+        std::fs::metadata(file)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true)
+    });
+    if new {
+        opts.clone()
+            .auto_vacuum(sqlx::sqlite::SqliteAutoVacuum::Incremental)
+    } else {
+        opts.clone()
+    }
 }
 
 fn row_to_record(row: sqlx::sqlite::SqliteRow) -> Result<BatchRecord, VtopError> {
@@ -2631,6 +2766,439 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "{} rows over two incarnations took {elapsed:?}: the prune predicate is not linear",
             2 * n
+        );
+    }
+
+    /// One integer PRAGMA of a ledger file, on a connection of its own with
+    /// the ordinary options (which never set the vacuum mode).
+    async fn pragma_of(url: &str, pragma: &'static str) -> i64 {
+        let mut conn = sqlx::ConnectOptions::connect(&parse_sqlite_opts(url).unwrap())
+            .await
+            .unwrap();
+        sqlx::query_scalar(pragma)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    async fn pool_pragma(store: &SqliteStateStore, pragma: &'static str) -> i64 {
+        sqlx::query_scalar(pragma)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    }
+
+    /// #726: a ledger file this code creates is in `auto_vacuum =
+    /// INCREMENTAL` (2), whether `connect` or `migrate` creates it, and from
+    /// an empty file as `create_owner_only` leaves it; it stays so across a
+    /// reopen. An in-memory store is as before (0, `NONE`): it has no file
+    /// to give pages back to.
+    #[tokio::test]
+    async fn a_new_ledger_is_created_with_incremental_auto_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("connect.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 2);
+        drop(store);
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        assert_eq!(
+            pool_pragma(&store, "PRAGMA auto_vacuum").await,
+            2,
+            "the reopen"
+        );
+        drop(store);
+
+        let url = format!("sqlite://{}", dir.path().join("migrate.db").display());
+        SqliteStateStore::migrate(&url).await.unwrap();
+        assert_eq!(pragma_of(&url, "PRAGMA auto_vacuum").await, 2, "migrate");
+
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, "").unwrap();
+        let url = format!("sqlite://{}", empty.display());
+        SqliteStateStore::connect(&url).await.unwrap();
+        assert_eq!(
+            pragma_of(&url, "PRAGMA auto_vacuum").await,
+            2,
+            "an empty file"
+        );
+
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        assert_eq!(
+            pool_pragma(&store, "PRAGMA auto_vacuum").await,
+            0,
+            "in memory"
+        );
+    }
+
+    /// #726: a prune gives the pages it freed back to the filesystem. 4,000
+    /// rows of about 2 KiB make a file of several MiB; pruning all but the
+    /// row the Kafka resume is read from, in passes of 500 as `vtopctl
+    /// prune-ledger` runs them, leaves a file under half that size, with
+    /// almost no free pages left inside it, intact, and resuming from the same
+    /// offset. Before #726 the file kept its size (every freed page stayed on
+    /// the freelist).
+    #[tokio::test]
+    async fn pruning_returns_freed_pages_to_the_file_of_a_new_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("reclaim.db");
+        let url = format!("sqlite://{}", db.display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let n = 4000u32;
+        let pad = "x".repeat(2000);
+        let id = |i: u32| format!("b{i:06}");
+        let mut tx = store.pool.begin().await.unwrap();
+        for i in 0..n {
+            let m = format!(
+                r#"{{"source_type":"kafka","topic":"t","partition":0,"start_offset":{},"end_offset":{},"consumer_group":"g"}}"#,
+                i * 10,
+                i * 10 + 9
+            );
+            sqlx::query(
+                "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, \
+                 state, progress_start_json, progress_end_json, error_message, created_at, \
+                 updated_at, claim_gen) VALUES (?, 'd', 'kafka', 't', 'raw', 'batching', ?, ?, \
+                 ?, ?, '2020-01-01T00:00:00Z', 0)",
+            )
+            .bind(id(i))
+            .bind(&m)
+            .bind(&m)
+            .bind(&pad)
+            .bind(format!(
+                "2030-01-01T{:02}:{:02}:{:02}.000Z",
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        // Every row but the newest was handed back and retired (prunable on
+        // age alone); the newest is the committed row the resume reads.
+        sqlx::query("UPDATE batches SET state = 'superseded' WHERE batch_id <> ?")
+            .bind(id(n - 1))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE batches SET state = 'source_committed' WHERE batch_id = ?")
+            .bind(id(n - 1))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let resume = store.committed_kafka_offsets().await.unwrap();
+        assert_eq!(resume.len(), 1, "{resume:?}");
+        store
+            .execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .unwrap();
+        let before = std::fs::metadata(&db).unwrap().len();
+        assert!(
+            before > 4 << 20,
+            "{n} rows made a file of only {before} bytes: too small to show pages coming back"
+        );
+
+        let ids: Vec<String> = (0..n - 1).map(id).collect();
+        for chunk in ids.chunks(500) {
+            let deleted = store
+                .prune_listed("2031-01-01T00:00:00Z", chunk)
+                .await
+                .unwrap();
+            assert_eq!(deleted, chunk.len() as u64);
+        }
+        store
+            .execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .unwrap();
+        let after = std::fs::metadata(&db).unwrap().len();
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert!(
+            after < before / 2,
+            "pruning {} of {n} rows left the file at {after} bytes, from {before}: freed pages \
+             were not given back ({free} of {pages} pages free)",
+            n - 1
+        );
+        assert!(
+            free * 20 < pages,
+            "{free} of {pages} pages are still free inside the file"
+        );
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(store.committed_kafka_offsets().await.unwrap(), resume);
+        assert_eq!(store.list_batches().await.unwrap().len(), 1);
+    }
+
+    /// `n` rows of about 2 KiB (one page each at the default page size) in
+    /// `state`, last written in 2020, ids `r000000` upwards, in a ledger that
+    /// holds no other row: a SUPERSEDED row is prunable on age alone, a
+    /// BATCHING row never is.
+    async fn fill_ledger(store: &SqliteStateStore, n: u32, state: BatchState) -> Vec<String> {
+        let pad = "x".repeat(2000);
+        let ids: Vec<String> = (0..n).map(|i| format!("r{i:06}")).collect();
+        let mut tx = store.pool.begin().await.unwrap();
+        for (i, id) in (0u32..).zip(&ids) {
+            let m = format!(
+                r#"{{"source_type":"kafka","topic":"t","partition":0,"start_offset":{},"end_offset":{},"consumer_group":"g"}}"#,
+                i * 10,
+                i * 10 + 9
+            );
+            sqlx::query(
+                "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, \
+                 state, progress_start_json, progress_end_json, error_message, created_at, \
+                 updated_at, claim_gen) VALUES (?, 'd', 'kafka', 't', 'raw', 'batching', ?, ?, \
+                 ?, ?, '2020-01-01T00:00:00Z', 0)",
+            )
+            .bind(id)
+            .bind(&m)
+            .bind(&m)
+            .bind(&pad)
+            .bind(format!(
+                "2020-01-01T{:02}:{:02}:{:02}.000Z",
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        // A row is born BATCHING (trg_batches_insert_as_batching).
+        sqlx::query("UPDATE batches SET state = ?")
+            .bind(state.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        ids
+    }
+
+    /// #726, through `prune_committed_history` (the existing test above
+    /// prunes through `prune_listed` only): a prune that deletes rows gives
+    /// the pages it freed back. 600 one-page rows pruned in one call leave
+    /// no free page in the file and a file of under half the pages. Without
+    /// the reclaim, every freed page stays on the freelist and the page
+    /// count does not move.
+    #[tokio::test]
+    async fn prune_committed_history_returns_freed_pages_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("history.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let n = 600u32;
+        fill_ledger(&store, n, BatchState::Superseded).await;
+        let before = pool_pragma(&store, "PRAGMA page_count").await;
+        assert!(
+            before > i64::from(n),
+            "{n} rows of 2 KiB take only {before} pages: too few to show pages coming back"
+        );
+
+        let deleted = store
+            .prune_committed_history("2031-01-01T00:00:00Z", 1000)
+            .await
+            .unwrap();
+        assert_eq!(deleted, u64::from(n));
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert_eq!(
+            free, 0,
+            "pruning {n} rows through prune_committed_history left {free} of {pages} pages on \
+             the freelist: the freed pages were not given back"
+        );
+        assert!(
+            pages * 2 < before,
+            "pruning {n} rows through prune_committed_history left {pages} pages, from {before}"
+        );
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+
+    /// #726: the reclaim follows only a prune that deleted rows. A prune
+    /// pass that matches nothing (nothing old enough yet, or every listed
+    /// row gained a reason to stay) changes no row, so it takes no vacuum
+    /// write transaction for the engine's writers to wait on and leaves the
+    /// file as it was. Pages already on the freelist (here deleted directly,
+    /// standing in for a backlog larger than one `incremental_vacuum` step
+    /// returns, or a reclaim that lost the busy timeout) stay there for the
+    /// next prune that deletes rows, which then returns them.
+    #[tokio::test]
+    async fn a_prune_that_deletes_nothing_does_not_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("idle.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let ids = fill_ledger(&store, 600, BatchState::Batching).await;
+        // A contiguous run of rows, so whole pages go to the freelist.
+        sqlx::query("DELETE FROM batches WHERE batch_id < 'r000400'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let kept: Vec<String> = ids[400..].to_vec();
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        assert!(
+            free > 100,
+            "deleting 400 one-page rows put only {free} pages on the freelist"
+        );
+
+        // Nothing is older than the cutoff.
+        let deleted = store
+            .prune_committed_history("2000-01-01T00:00:00Z", 1000)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(
+            (
+                pool_pragma(&store, "PRAGMA freelist_count").await,
+                pool_pragma(&store, "PRAGMA page_count").await
+            ),
+            (free, pages),
+            "prune_committed_history deleted no row and changed the file's (free, total) pages"
+        );
+        // Every listed row is still BATCHING: the re-check keeps them all.
+        let deleted = store
+            .prune_listed("2031-01-01T00:00:00Z", &kept)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(
+            (
+                pool_pragma(&store, "PRAGMA freelist_count").await,
+                pool_pragma(&store, "PRAGMA page_count").await
+            ),
+            (free, pages),
+            "prune_listed deleted no row and changed the file's (free, total) pages"
+        );
+
+        // The pages were reclaimable all along: the next prune that deletes
+        // a row returns them with its own.
+        sqlx::query("UPDATE batches SET state = ? WHERE batch_id = ?")
+            .bind(BatchState::Superseded.as_str())
+            .bind(&kept[0])
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let deleted = store
+            .prune_listed("2031-01-01T00:00:00Z", &kept)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let after = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert_eq!(
+            after, 0,
+            "a prune that deleted a row left {after} pages on the freelist, from {free}"
+        );
+    }
+
+    /// #726: a ledger an earlier release created (`auto_vacuum = NONE`)
+    /// keeps its mode: this code never converts a file. A prune of it
+    /// succeeds (the `incremental_vacuum` after it does nothing on such a
+    /// file) and every other row reads as before. The v0.10.1 fixture,
+    /// copied: the fixture itself is never written.
+    #[tokio::test]
+    async fn an_existing_ledger_in_none_mode_prunes_and_is_not_converted() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/state.db");
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        std::fs::copy(&fixture, &db).unwrap();
+        let url = format!("sqlite://{}", db.display());
+        assert_eq!(
+            pragma_of(&url, "PRAGMA auto_vacuum").await,
+            0,
+            "the fixture"
+        );
+
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let rows = store.list_batches().await.unwrap();
+        let retired = rows
+            .iter()
+            .find(|r| r.state == BatchState::Superseded)
+            .expect("the v0.10.1 fixture holds a retired row")
+            .batch_id
+            .clone();
+        let deleted = store
+            .prune_listed("2100-01-01T00:00:00Z", std::slice::from_ref(&retired))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 0);
+        let left = store.list_batches().await.unwrap();
+        let expected: Vec<_> = rows.into_iter().filter(|r| r.batch_id != retired).collect();
+        assert_eq!(left.len(), expected.len());
+        for row in &expected {
+            let read = store
+                .get_batch(&row.batch_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} is gone after the prune", row.batch_id));
+            assert_eq!(read.state, row.state, "{}", row.batch_id);
+            assert_eq!(read.progress_end, row.progress_end, "{}", row.batch_id);
+        }
+        drop(store);
+        assert_eq!(
+            pragma_of(&url, "PRAGMA auto_vacuum").await,
+            0,
+            "after a reopen"
+        );
+    }
+
+    /// #726: after a write burst grows the WAL past `journal_size_limit`,
+    /// the first write once a checkpoint has copied it all back cuts the
+    /// `-wal` file to the limit instead of keeping it at the burst's size.
+    #[tokio::test]
+    async fn the_wal_is_cut_to_the_journal_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wal.db");
+        let store = SqliteStateStore::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let wal = dir.path().join("wal.db-wal");
+        let limit: u64 = WAL_SIZE_LIMIT_BYTES.parse().unwrap();
+        // One transaction of about 12 MiB: a checkpoint cannot run inside it,
+        // so the WAL holds all of it.
+        let pad = "x".repeat(3000);
+        let mut tx = store.pool.begin().await.unwrap();
+        for i in 0..3000u32 {
+            let rec = test_battery::sample_record(&format!("burst-{i:05}"));
+            sqlx::query(
+                "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, \
+                 state, progress_start_json, progress_end_json, error_message, created_at, \
+                 updated_at, claim_gen) VALUES (?, 'd', 'kafka', 't', 'raw', 'batching', ?, ?, \
+                 ?, ?, ?, 0)",
+            )
+            .bind(&rec.batch_id)
+            .bind(serde_json::to_string(&rec.progress_start).unwrap())
+            .bind(serde_json::to_string(&rec.progress_end).unwrap())
+            .bind(&pad)
+            .bind(&rec.created_at)
+            .bind(&rec.updated_at)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let burst = std::fs::metadata(&wal).unwrap().len();
+        assert!(
+            burst > limit,
+            "the burst left a WAL of {burst} bytes, not above the {limit} byte limit"
+        );
+        sqlx::raw_sql("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .save_batch_state(&test_battery::sample_record("after-the-burst"))
+            .await
+            .unwrap();
+        let cut = std::fs::metadata(&wal).unwrap().len();
+        assert!(
+            cut <= limit,
+            "the WAL is {cut} bytes after a checkpoint and one write; the limit is {limit}"
         );
     }
 }

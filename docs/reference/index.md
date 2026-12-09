@@ -72,6 +72,15 @@ The guides link here; these pages do not repeat the guides.
 
     [:octicons-arrow-right-24: Release gate](release-gate.md)
 
+-   **Security review brief**
+
+    ---
+
+    The scope, threat model, test setup and findings process for the
+    independent security review.
+
+    [:octicons-arrow-right-24: Scope and brief](security-review-brief.md)
+
 -   **Tamper evidence**
 
     ---

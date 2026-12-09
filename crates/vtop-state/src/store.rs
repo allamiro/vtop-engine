@@ -334,6 +334,39 @@ pub trait StateStore: Send + Sync {
     /// Batches in the `FAILED` terminal state.
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
 
+    /// The `SOURCE_COMMITTED` rows of one source (`source_type`,
+    /// `source_name`) whose object has the digest `object_sha256`.
+    ///
+    /// Before a VERIFIED row that waited is committed, the engine asks
+    /// whether another row has already committed its exact range with the
+    /// same bytes in another object: committing it too would leave two
+    /// committed rows over one range naming two objects, and every record of
+    /// the range archived twice (the `verification-failed` DR drill). Only
+    /// rows that waited are asked about (held back, or left by recovery), so
+    /// this is not on the pipeline's path.
+    ///
+    /// The default filters [`StateStore::list_batches`], which is right for
+    /// any store and reads the whole ledger; the SQL stores answer it with
+    /// one query on the `(source_type, source_name)` index.
+    async fn committed_batches_with_digest(
+        &self,
+        source_type: SourceType,
+        source_name: &str,
+        object_sha256: &str,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        Ok(self
+            .list_batches()
+            .await?
+            .into_iter()
+            .filter(|b| {
+                b.state == BatchState::SourceCommitted
+                    && b.source_type == source_type
+                    && b.source_name == source_name
+                    && b.object_sha256.as_deref() == Some(object_sha256)
+            })
+            .collect())
+    }
+
     /// Mark a batch `FAILED` with an error message (legal from any state).
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError>;
 
@@ -503,6 +536,133 @@ mod tests {
                 msg.contains("postgres") && msg.contains("feature"),
                 "unexpected error for {conn}: {msg}"
             );
+        }
+    }
+
+    /// A store that answers every required method through a SQLite store
+    /// and leaves every provided one to the trait's default.
+    struct Defaults(SqliteStateStore);
+
+    #[async_trait]
+    impl StateStore for Defaults {
+        async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
+            self.0.save_batch_state(rec).await
+        }
+        async fn update_batch_state(
+            &self,
+            batch_id: &str,
+            to: BatchState,
+            patch: &BatchPatch,
+        ) -> Result<(), VtopError> {
+            self.0.update_batch_state(batch_id, to, patch).await
+        }
+        async fn get_batch(&self, batch_id: &str) -> Result<Option<BatchRecord>, VtopError> {
+            self.0.get_batch(batch_id).await
+        }
+        async fn claim_incomplete_batches(
+            &self,
+            owner: &str,
+            now: &str,
+            lease_until: &str,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0
+                .claim_incomplete_batches(owner, now, lease_until)
+                .await
+        }
+        async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
+            self.0.renew_claim(batch_id, lease_until).await
+        }
+        async fn max_committed_end_bytes(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<(String, u64)>, VtopError> {
+            self.0.max_committed_end_bytes(source_type).await
+        }
+        async fn committed_cursors(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<CommittedCursor>, VtopError> {
+            self.0.committed_cursors(source_type).await
+        }
+        async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
+            self.0.committed_kafka_offsets().await
+        }
+        async fn committed_cursors_by_file(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<CommittedCursor>, VtopError> {
+            self.0.committed_cursors_by_file(source_type).await
+        }
+        async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.list_batches().await
+        }
+        async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.list_incomplete_batches().await
+        }
+        async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.list_failed_batches().await
+        }
+        async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
+            self.0.mark_failed(batch_id, message).await
+        }
+        async fn mark_verified(
+            &self,
+            batch_id: &str,
+            class: VerificationClass,
+        ) -> Result<(), VtopError> {
+            self.0.mark_verified(batch_id, class).await
+        }
+        async fn mark_source_committed(&self, batch_id: &str) -> Result<(), VtopError> {
+            self.0.mark_source_committed(batch_id).await
+        }
+        async fn prune_committed_history(
+            &self,
+            older_than: &str,
+            limit: u32,
+        ) -> Result<u64, VtopError> {
+            self.0.prune_committed_history(older_than, limit).await
+        }
+        async fn prune_candidates(
+            &self,
+            older_than: &str,
+            limit: u32,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.prune_candidates(older_than, limit).await
+        }
+        async fn prune_listed(
+            &self,
+            older_than: &str,
+            batch_ids: &[String],
+        ) -> Result<u64, VtopError> {
+            self.0.prune_listed(older_than, batch_ids).await
+        }
+    }
+
+    /// The default `committed_batches_with_digest` (#986), the answer of any
+    /// store without its own query, finds the same rows the SQL stores'
+    /// query does: both SQL stores override it, so the battery run against
+    /// them never reached the default's filter.
+    #[tokio::test]
+    async fn the_default_committed_batches_with_digest_filters_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::committed_batches_with_digest_are_the_committed_rows_of_one_source(
+            &store,
+        )
+        .await;
+    }
+
+    /// A store with no audit table refuses an audit read by name instead of
+    /// answering an empty trail, which `vtopctl audit` would show as "no
+    /// action was recorded".
+    #[tokio::test]
+    async fn the_default_list_audit_refuses_rather_than_answering_empty() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        match store.list_audit(0, 10).await {
+            Err(VtopError::State(message)) => assert!(
+                message.contains("keeps no audit_events table"),
+                "the refusal does not name the missing table: {message}"
+            ),
+            other => panic!("a store with no audit table answered {other:?}"),
         }
     }
 }

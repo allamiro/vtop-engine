@@ -278,6 +278,26 @@ pub enum ProgressMarker {
             skip_serializing_if = "Option::is_none"
         )]
         ctime: Option<String>,
+        /// A digest of EVERY byte below `end_byte`, as this read and the
+        /// reads of the same file before it saw them from byte 0 (#748,
+        /// [`PrefixDigest`]). The two fingerprints above say nothing about the
+        /// bytes between the first page and the page below the end; this does,
+        /// and it is what proves that a copy of the file - a `copytruncate`
+        /// copy, with a new inode - holds exactly the bytes that were
+        /// archived, so it is resumed here instead of archived again.
+        ///
+        /// LEDGER ONLY: [`ProgressMarker::for_manifest`] clears it. `None` on a
+        /// row written before the field (such a copy is read from byte 0, as
+        /// before), for a read whose cursor does not know every byte below it
+        /// (a seed from a row without one, a re-read from a rotated file), and
+        /// for a stored value this build could not have written. Omitted when
+        /// `None`, so such a marker serializes as the code before it wrote it.
+        #[serde(
+            default,
+            deserialize_with = "plausible_prefix_digest",
+            skip_serializing_if = "Option::is_none"
+        )]
+        prefix_digest: Option<PrefixDigest>,
     },
     SyslogSpool {
         spool_id: String,
@@ -388,6 +408,65 @@ impl ContentFingerprint {
     pub fn same_content(&self, other: &Self) -> Option<bool> {
         (self.len == other.len).then(|| self.sha256 == other.sha256)
     }
+}
+
+/// A digest of EVERY byte of a file below a file marker's `end_byte`, as the
+/// file adapter read them from byte 0 (#748). A first page and the page below
+/// the end prove nothing about the bytes between them; this does. It is what
+/// lets a copy of the file - logrotate's `copytruncate` makes one, with a new
+/// inode - be resumed at the end of what was archived of the original instead
+/// of archived again from byte 0.
+///
+/// [`crate::checksum::PrefixChain`] computes it: the bytes are hashed in
+/// blocks of `block` bytes, each chained to the one before. `chain` is the
+/// value after the last whole block below `end_byte`, and `sha256` covers
+/// that value, the bytes after it up to `end_byte`, and `end_byte` itself. A
+/// restart carries the chain on from `chain` by reading at most one block
+/// again, not the whole file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrefixDigest {
+    /// The block the chain is taken over, [`crate::checksum::PREFIX_BLOCK`].
+    pub block: u64,
+    /// Lowercase hex SHA-256: the chain value after the last whole block.
+    pub chain: String,
+    /// Lowercase hex SHA-256: the digest of every byte below `end_byte`.
+    pub sha256: String,
+}
+
+impl PrefixDigest {
+    /// Whether this build could have written it: the block it chains over,
+    /// and two digests of 64 LOWERCASE hex digits. Anything else (a corrupted
+    /// row, or a block size a later release chose) proves nothing and reads
+    /// as unknown.
+    pub fn is_plausible(&self) -> bool {
+        let hex64 = |text: &str| {
+            text.len() == 64
+                && text
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        self.block == crate::checksum::PREFIX_BLOCK && hex64(&self.chain) && hex64(&self.sha256)
+    }
+}
+
+/// A marker's stored prefix digest, or `None` - "unknown" - when it is not one
+/// this build could have written ([`PrefixDigest::is_plausible`]) or is not a
+/// prefix digest at all (#748). Unknown forgoes the copy proof: the copy is
+/// read from byte 0.
+fn plausible_prefix_digest<'de, D>(deserializer: D) -> Result<Option<PrefixDigest>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Digest(PrefixDigest),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Stored>::deserialize(deserializer)? {
+        Some(Stored::Digest(digest)) => Some(digest).filter(PrefixDigest::is_plausible),
+        Some(Stored::Other(_)) | None => None,
+    })
 }
 
 /// A marker's stored fingerprint, or `None` - "unknown" - when it is not one
@@ -643,11 +722,13 @@ impl ProgressMarker {
                 content_fingerprint,
                 tail_fingerprint,
                 ctime,
+                prefix_digest,
                 ..
             } => {
                 *content_fingerprint = None;
                 *tail_fingerprint = None;
                 *ctime = None;
+                *prefix_digest = None;
             }
             ProgressMarker::SyslogSpool {
                 file_size,
@@ -687,6 +768,24 @@ impl ProgressMarker {
         }
     }
 
+    /// The digest of every byte below `end_byte` a file marker carries, if
+    /// any (#748).
+    pub fn prefix_digest(&self) -> Option<&PrefixDigest> {
+        match self {
+            ProgressMarker::File { prefix_digest, .. } => prefix_digest.as_ref(),
+            ProgressMarker::Kafka { .. } | ProgressMarker::SyslogSpool { .. } => None,
+        }
+    }
+
+    /// This marker with `digest` as a file marker's prefix digest (#748); any
+    /// other marker unchanged.
+    pub fn with_prefix_digest(mut self, digest: Option<PrefixDigest>) -> Self {
+        if let ProgressMarker::File { prefix_digest, .. } = &mut self {
+            *prefix_digest = digest;
+        }
+        self
+    }
+
     /// The ctime a file marker's read saw, if it recorded one (#619).
     pub fn ctime(&self) -> Option<&str> {
         match self {
@@ -705,6 +804,52 @@ mod tests {
     const OLD_FILE_ROW: &str = r#"{"source_type":"file","path":"/var/log/app.log","inode":877,"start_byte":0,"end_byte":100,"file_size":8192,"mtime":"2026-01-01T00:00:30Z"}"#;
     const OLD_SPOOL_ROW: &str = r#"{"source_type":"syslog_spool","spool_id":"spool.log","path":"/var/spool/rsyslog/spool.log","inode":4242,"start_byte":0,"end_byte":100,"received_time_start":null,"received_time_end":null}"#;
 
+    /// #748: a file marker's prefix digest is kept in the ledger, read back
+    /// as written, left out of the manifest, and read as unknown when it is
+    /// not one this build writes. A row without it (every row before #748)
+    /// reads as `None`, and is still written byte for byte as before (the
+    /// test above).
+    #[test]
+    fn a_prefix_digest_is_ledger_only_and_unknown_unless_plausible() {
+        let mut chain = crate::checksum::PrefixChain::new();
+        chain.update(b"one\ntwo\n");
+        let digest = chain.digest();
+        assert!(digest.is_plausible(), "{digest:?}");
+        let old: ProgressMarker = serde_json::from_str(OLD_FILE_ROW).unwrap();
+        assert_eq!(old.prefix_digest(), None);
+        let marker = old.clone().with_prefix_digest(Some(digest.clone()));
+        let stored = serde_json::to_string(&marker).unwrap();
+        assert!(stored.contains("\"prefix_digest\""), "{stored}");
+        let back: ProgressMarker = serde_json::from_str(&stored).unwrap();
+        assert_eq!(back.prefix_digest(), Some(&digest));
+        assert_eq!(marker.for_manifest().prefix_digest(), None);
+        assert_eq!(marker.for_manifest(), old.for_manifest());
+
+        let with = |value: serde_json::Value| {
+            let mut json: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            json["prefix_digest"] = value;
+            serde_json::from_value::<ProgressMarker>(json)
+                .unwrap()
+                .prefix_digest()
+                .cloned()
+        };
+        let mut other_block = digest.clone();
+        other_block.block = 4096;
+        let mut upper = digest.clone();
+        upper.sha256 = upper.sha256.to_uppercase();
+        let mut short = digest.clone();
+        short.chain.truncate(63);
+        for (what, value) in [
+            ("another block", serde_json::to_value(&other_block).unwrap()),
+            ("an uppercase digest", serde_json::to_value(&upper).unwrap()),
+            ("a short chain value", serde_json::to_value(&short).unwrap()),
+            ("not an object", serde_json::json!("abc")),
+            ("null", serde_json::Value::Null),
+        ] {
+            assert_eq!(with(value), None, "{what}");
+        }
+    }
+
     /// #578: rows written before the fingerprint decode, with no fingerprint
     /// and (spool) no size - "unknown", which every reader judges as before.
     #[test]
@@ -722,6 +867,7 @@ mod tests {
                 content_fingerprint: None,
                 tail_fingerprint: None,
                 ctime: None,
+                prefix_digest: None,
             }
         );
         let spool: ProgressMarker = serde_json::from_str(OLD_SPOOL_ROW).unwrap();
@@ -950,6 +1096,7 @@ mod tests {
                 .then(|| ContentFingerprint::of_tail(format!("below {end}").as_bytes()))
                 .flatten(),
             ctime: None,
+            prefix_digest: None,
         }
     }
 

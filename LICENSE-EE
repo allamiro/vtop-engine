@@ -9,7 +9,7 @@ This license governs ONLY the software in directories named `ee/` and in any
 file that carries the header "VTOP Engine Enterprise Edition" (together, the
 "EE Software"). Everything else in this repository is licensed under the GNU
 Affero General Public License v3.0 only in the file LICENSE (AGPL-3.0-only;
-releases v0.11.2 and earlier: the MIT License), and nothing in this document
+releases v0.11.2 and earlier, and v0.12.0-rc.1: the MIT License), and nothing in this document
 alters, limits, or adds conditions to those files. If a file is not EE
 Software, that license is your entire license for it.
 
