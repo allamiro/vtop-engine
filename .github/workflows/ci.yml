@@ -321,6 +321,8 @@ jobs:
               - 'scripts/k8s-forward.sh'
               # The pod security check reads every render (#730).
               - 'scripts/check-chart-security.py'
+              # The PyYAML the check runs on.
+              - 'scripts/compat/requirements.txt'
               - '.github/workflows/ci.yml'
               # The chart's appVersion has to track the workspace version, and
               # the workspace version can only change HERE. Without this the
@@ -1606,8 +1608,17 @@ jobs:
           # setting off must be refused, or the step above proves nothing.
           helm template vtop helm/vtop -f helm/vtop/ci/default-values.yaml \
             --set containerSecurityContext.readOnlyRootFilesystem=false > /tmp/podsec-writable.yaml
-          if python scripts/check-chart-security.py /tmp/podsec-writable.yaml; then
+          # Exit 1 naming the setting, not any failure: exit 2 (an unreadable
+          # render) would pass a bare "it failed" and prove nothing.
+          status=0
+          python scripts/check-chart-security.py /tmp/podsec-writable.yaml > /tmp/podsec-writable.out 2>&1 || status=$?
+          cat /tmp/podsec-writable.out
+          if [ "$status" -eq 0 ]; then
             echo "::error::the pod security check passed a render with a writable root filesystem"
+            exit 1
+          fi
+          if [ "$status" -ne 1 ] || ! grep -q 'readOnlyRootFilesystem is False' /tmp/podsec-writable.out; then
+            echo "::error::the pod security check failed the writable render for another reason (exit $status)"
             exit 1
           fi
 

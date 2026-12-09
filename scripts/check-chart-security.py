@@ -38,6 +38,7 @@ POD_PATHS = {
     "Deployment": ("spec", "template", "spec"),
     "DaemonSet": ("spec", "template", "spec"),
     "ReplicaSet": ("spec", "template", "spec"),
+    "ReplicationController": ("spec", "template", "spec"),
     "Job": ("spec", "template", "spec"),
     "CronJob": ("spec", "jobTemplate", "spec", "template", "spec"),
 }
@@ -124,7 +125,7 @@ def main(argv: list[str]) -> int:
         try:
             with open(file, encoding="utf-8") as f:
                 docs = list(yaml.safe_load_all(f))
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, UnicodeError, yaml.YAMLError) as e:
             print(f"chart security check: cannot read {file}: {e}")
             return 2
         problems, workloads = check_documents(docs)

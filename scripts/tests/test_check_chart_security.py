@@ -119,18 +119,36 @@ class ChartSecurity(unittest.TestCase):
         self.assert_refused(doc, "privileged: true")
 
     def test_a_new_container_without_a_security_context_is_refused(self):
-        for list_name in ("containers", "initContainers"):
+        for list_name in ("containers", "initContainers", "ephemeralContainers"):
             doc = copy.deepcopy(GOOD)
             pod(doc).setdefault(list_name, []).append({"name": "sidecar"})
             with self.subTest(list_name=list_name):
                 self.assert_refused(doc, f"{list_name}[sidecar]")
 
     def test_every_workload_kind_is_read(self):
-        deployment = {"kind": "Deployment", "metadata": {"name": "d"}, "spec": {"template": {"spec": {"containers": [{"name": "c"}]}}}}
-        self.assert_refused(deployment, "Deployment/d")
-        cronjob = {"kind": "CronJob", "metadata": {"name": "j"},
-                   "spec": {"jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "c"}]}}}}}}
-        self.assert_refused(cronjob, "CronJob/j")
+        bare_pod = {"containers": [{"name": "c"}]}
+        for kind, path in MOD.POD_PATHS.items():
+            doc = {"kind": kind, "metadata": {"name": "w"}}
+            node = doc
+            for key in path[:-1]:
+                node = node.setdefault(key, {})
+            node[path[-1]] = copy.deepcopy(bare_pod)
+            with self.subTest(kind=kind):
+                self.assert_refused(doc, f"{kind}/w")
+        for kind in ("Pod", "StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "ReplicationController", "Job", "CronJob"):
+            self.assertIn(kind, MOD.POD_PATHS, f"{kind} is a workload the check must read")
+
+    def test_an_unreadable_render_exits_2(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile(suffix=".yaml") as f:
+            f.write(b"kind: Pod\nmetadata: {name: \xff\xfe}\n")
+            f.flush()
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(MOD.main([f.name]), 2, out.getvalue())
+            self.assertIn("cannot read", out.getvalue())
 
     def test_a_render_with_no_workload_fails_rather_than_passing_empty(self):
         problems, workloads = MOD.check_documents([{"kind": "Service"}, None])

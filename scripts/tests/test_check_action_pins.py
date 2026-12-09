@@ -1,8 +1,8 @@
 """Tests for scripts/check-action-pins.py.
 
-Each case is a workflow line the check must refuse or accept; a final test
-runs the check on the real repository. Standard library only. Run from the
-repository root:
+Each case is a workflow line or tree the check must refuse or accept; a final
+test runs the check on the real repository. Needs PyYAML
+(scripts/compat/requirements.txt). Run from the repository root:
 
     python3 -m unittest discover -s scripts/tests -p 'test_check_action_pins.py' -v
 """
@@ -60,8 +60,48 @@ class ActionPins(unittest.TestCase):
         self.assertIsNone(MOD.check_line("      # the restore drill uses: actions/cache@v4"))
         self.assertIsNone(MOD.check_line("        run: echo uses: actions/checkout@v7"))
 
-    def test_an_unreadable_uses_line_is_refused_not_skipped(self):
-        self.assertIsNotNone(MOD.check_line("      - uses: {a: b}"))
+    def run_tree(self, files: dict[str, str]) -> tuple[int, str]:
+        """Run the check over a temporary tree holding `files`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = MOD.main(["--root", str(root)])
+            return code, out.getvalue()
+
+    def test_a_flow_mapping_or_a_quoted_key_is_read_not_skipped(self):
+        good = f"      - uses: actions/checkout@{SHA} # v7\n"
+        for step in ("      - {uses: actions/setup-python@v6}\n",
+                     "      - \"uses\": actions/cache@v4\n",
+                     "      - 'uses': actions/cache@v4\n",
+                     f"      - {{uses: actions/checkout@{SHA}}}\n"):
+            with self.subTest(step=step):
+                code, out = self.run_tree({".github/workflows/w.yml": f"jobs:\n  a:\n    steps:\n{good}{step}"})
+                self.assertEqual(code, 1, out)
+
+    def test_a_local_action_is_read_wherever_it_lives(self):
+        workflow = f"jobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7\n      - uses: ./tools/setup\n"
+        code, out = self.run_tree({
+            ".github/workflows/w.yml": workflow,
+            "tools/setup/action.yml": "runs:\n  using: composite\n  steps:\n    - uses: actions/cache@v4\n",
+        })
+        self.assertEqual(code, 1, out)
+        self.assertIn("tools/setup/action.yml:4", out)
+        code, out = self.run_tree({
+            ".github/workflows/w.yml": workflow,
+            "tools/setup/action.yml": f"runs:\n  using: composite\n  steps:\n    - uses: actions/cache@{SHA} # v4\n",
+        })
+        self.assertEqual(code, 0, out)
+
+    def test_a_local_reference_to_nothing_is_refused(self):
+        code, out = self.run_tree({
+            ".github/workflows/w.yml": f"jobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7\n      - uses: ./missing\n",
+        })
+        self.assertEqual(code, 1, out)
+        self.assertIn("names no workflow or action", out)
 
     def test_a_new_workflow_with_a_tag_fails_the_check(self):
         with tempfile.TemporaryDirectory() as tmp:
