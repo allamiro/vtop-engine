@@ -1631,9 +1631,14 @@ In v0.12.0 so far:
   read from the committed entry rather than from what the replica observed,
   so every replica writes the same three values for one entry and a replica
   that lost the edge record still names the actor. A command committed bare
-  (below level 9, or a node's own release) has none of them. Reading the
-  tail back with a command and request ids for bootstrap and membership are
-  the rest of #706.
+  (below level 9, or a node's own release) has none of them.
+  `vtopctl meta init`, `add-learner` and `change-membership` send the
+  client's request id to the endpoint (a new admin frame, 33), so the
+  client's record and the endpoint's share it, and the endpoint's record of a
+  change names the membership entry it committed, which every replica's
+  applied record names too. A metadata node that predates the frame is sent
+  the older form, and `vtopctl` says the two records cannot be joined by
+  request id; nothing else changes on the wire or on disk.
 
 ---
 

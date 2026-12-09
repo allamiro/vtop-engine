@@ -14,17 +14,17 @@ use crate::raft::observation::{RaftObservation, RaftServerState};
 use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use crate::state::MetaValue;
-use crate::transport::admin::{AdminHandler, ProposalCaller};
+use crate::transport::admin::{AdminHandler, ClusterChangeDone, ProposalCaller};
+use crate::transport::wire::{
+    AdminClusterChange, AdminMembershipResponse, AdminProposeResponse, AdminStatusResponse,
+    TransportError, TransportResult, WireLogId,
+};
 use crate::transport::wire::{
     AdminGroupCursorView, AdminLeaseView, AdminRangeReplicaSetView, AdminReadGroupCursorResponse,
     AdminReadPromotionAttestationResponse, AdminReadRangeLeaseResponse,
     AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsResponse,
     AdminReadSegmentPlacementResponse, AdminRebalanceIntentView, AdminSegmentView,
     AdminTransitionView, MAX_TRANSITIONS_PER_READ,
-};
-use crate::transport::wire::{
-    AdminMembershipResponse, AdminProposeResponse, AdminStatusResponse, TransportError,
-    TransportResult, WireLogId,
 };
 use async_trait::async_trait;
 use openraft::Raft;
@@ -1544,16 +1544,7 @@ impl AdminHandler for OpenraftConsensus {
     }
 
     async fn add_learner(&self, node_id: u64) -> TransportResult<AdminMembershipResponse> {
-        // A membership change is a WRITE and redirects like any other. This
-        // flattened to a protocol error until now, so `vtopctl meta add-learner`
-        // against a follower failed outright while `propose` against the same
-        // node was quietly redirected — the inconsistency being invisible
-        // because both look like "the command failed" from the outside.
-        self.raft
-            .add_learner(node_id, openraft::EmptyNode {}, true)
-            .await
-            .map_err(|error| to_transport_error(classify_write_error(error)))?;
-        self.current_membership()
+        Ok(self.add_learner_logged(node_id).await?.response)
     }
 
     async fn change_membership(
@@ -1561,14 +1552,85 @@ impl AdminHandler for OpenraftConsensus {
         voters: Vec<u64>,
         retain_removed_as_learners: bool,
     ) -> TransportResult<AdminMembershipResponse> {
+        Ok(self
+            .change_membership_logged(voters, retain_removed_as_learners)
+            .await?
+            .response)
+    }
+
+    async fn cluster_change(
+        &self,
+        change: AdminClusterChange,
+    ) -> TransportResult<ClusterChangeDone> {
+        match change {
+            AdminClusterChange::Init(request) => {
+                let response = self.init(request.members).await?;
+                // `initialize` answers with no log id: the membership it
+                // wrote is the one the metrics publish once it is accepted,
+                // which `init` has waited for.
+                let log_id =
+                    (*self.raft.metrics().borrow().membership_config.log_id()).map(audit_log_id);
+                Ok(ClusterChangeDone { response, log_id })
+            }
+            AdminClusterChange::AddLearner(request) => {
+                self.add_learner_logged(request.node_id).await
+            }
+            AdminClusterChange::ChangeMembership(request) => {
+                self.change_membership_logged(request.voters, request.retain_removed_as_learners)
+                    .await
+            }
+        }
+    }
+}
+
+/// A Raft log id as the audit records name it (#706): the metadata log index
+/// (openraft's plus one, as the applied records count it) and the term.
+fn audit_log_id(log_id: openraft::LogId<NodeId>) -> WireLogId {
+    WireLogId {
+        term: log_id.leader_id.term,
+        index: to_meta_index(log_id.index),
+    }
+}
+
+impl OpenraftConsensus {
+    /// Add a learner, and say which membership entry did it (#706).
+    async fn add_learner_logged(&self, node_id: u64) -> TransportResult<ClusterChangeDone> {
+        // A membership change is a WRITE and redirects like any other. This
+        // flattened to a protocol error until now, so `vtopctl meta add-learner`
+        // against a follower failed outright while `propose` against the same
+        // node was quietly redirected — the inconsistency being invisible
+        // because both look like "the command failed" from the outside.
+        let written = self
+            .raft
+            .add_learner(node_id, openraft::EmptyNode {}, true)
+            .await
+            .map_err(|error| to_transport_error(classify_write_error(error)))?;
+        Ok(ClusterChangeDone {
+            response: self.current_membership()?,
+            log_id: Some(audit_log_id(written.log_id)),
+        })
+    }
+
+    /// Change the voters, and say which membership entry did it (#706): the
+    /// last one, which holds the new voter set alone; a joint change writes
+    /// the joint configuration before it.
+    async fn change_membership_logged(
+        &self,
+        voters: Vec<u64>,
+        retain_removed_as_learners: bool,
+    ) -> TransportResult<ClusterChangeDone> {
         let voters: std::collections::BTreeSet<u64> = voters.into_iter().collect();
         // Same as `add_learner`: a write, and a redirect is the answer a
         // follower owes the caller.
-        self.raft
+        let written = self
+            .raft
             .change_membership(voters, retain_removed_as_learners)
             .await
             .map_err(|error| to_transport_error(classify_write_error(error)))?;
-        self.current_membership()
+        Ok(ClusterChangeDone {
+            response: self.current_membership()?,
+            log_id: Some(audit_log_id(written.log_id)),
+        })
     }
 }
 

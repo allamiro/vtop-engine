@@ -199,7 +199,7 @@ those of #714.
 
 - **Why:** `preview`, `production` at 1.0: one attributable record for every state-changing command, with a hash chain in the ledger's `audit_events` table; the cluster-command half is not durable yet.
 - **Tests and CI:** `crates/vtop-cli/tests/audit_trail.rs`, `audit_cluster_client.rs`; the `audit_events` trigger in `pg_battery`; the `audit_record` fuzz target.
-- **Open criteria:** #706 (below feature level 9 the actor of a cluster command is in the admin endpoint's record only, from level 9 it is in the replicated log, #850; the applied records are delivered at least once, #767, but do not yet carry `requested_by`); a mixed fleet's trail is only as complete as its least-upgraded node.
+- **Open criteria:** #706 (below feature level 9 the actor of a cluster command is in the admin endpoint's record only; from level 9 it is in the replicated log, #850, and every applied record carries it as `requested_by`, #940; the applied records are delivered at least once, #767; a bootstrap or membership request carries the client's request id to the endpoint, whose record names the membership entry, but who asked for a membership change is in the endpoint's record only, since the replicated log has no entry for it below a new feature level); a mixed fleet's trail is only as complete as its least-upgraded node.
 - **Docs:** `operate/auditing.md`, `operate/logs-and-auditing.md`.
 
 ### Prometheus metrics, alert rules and dashboards

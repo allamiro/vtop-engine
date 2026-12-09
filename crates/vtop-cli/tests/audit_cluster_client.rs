@@ -199,5 +199,105 @@ async fn a_refused_or_failed_cluster_command_is_recorded_as_such() {
     assert_eq!(file[1]["action"], "cluster.init");
     assert_eq!(file[1]["outcome"], "failure");
     assert_eq!(file[1]["params"]["members"], "1,2,3");
+    // #706: the bootstrap carried a request id, the one the client recorded.
+    assert!(
+        file[1]["correlation"]["request_id"]
+            .as_str()
+            .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok()),
+        "{:#?}",
+        file[1]
+    );
+    task.abort();
+}
+
+/// #706: a metadata node that predates request-id membership requests
+/// refuses kind 33 before it runs anything; `vtopctl` sends the same request
+/// in the older form, once, says the records cannot be joined by request
+/// id, and still records the change under its own id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_request_to_an_older_node_goes_in_the_older_form_and_says_so() {
+    use vtop_meta::transport::{
+        read_frame, write_frame, AdminError, VtpmFrame, KIND_ADMIN_ADD_LEARNER_REQ,
+        KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ERROR, KIND_ADMIN_MEMBERSHIP_RESP,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kinds = Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let kinds = Arc::clone(&kinds);
+            tokio::spawn(async move {
+                while let Ok(request) = read_frame(&mut stream).await {
+                    kinds.lock().unwrap().push(request.kind);
+                    let reply = if request.kind == KIND_ADMIN_ADD_LEARNER_REQ {
+                        VtpmFrame {
+                            kind: KIND_ADMIN_MEMBERSHIP_RESP,
+                            payload: AdminMembershipResponse {
+                                membership: vtop_meta::MetaMembership {
+                                    voters: vec![MetaNodeId(1), MetaNodeId(2), MetaNodeId(3)],
+                                    ..vtop_meta::MetaMembership::default()
+                                },
+                            }
+                            .encode()
+                            .unwrap(),
+                        }
+                    } else {
+                        VtpmFrame {
+                            kind: KIND_ADMIN_ERROR,
+                            payload: AdminError {
+                                message: TransportError::UnexpectedKind(request.kind).to_string(),
+                                not_leader: None,
+                            }
+                            .encode()
+                            .unwrap(),
+                        }
+                    };
+                    if write_frame(&mut stream, &reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let config = dir.path().join("meta.yaml");
+    std::fs::write(
+        &config,
+        format!("endpoint: \"{addr}\"\ntransport: plaintext\n"),
+    )
+    .unwrap();
+    let audit_log = dir.path().join("audit.jsonl");
+    let out = vtopctl(
+        vec![
+            "meta".into(),
+            "add-learner".into(),
+            "--config".into(),
+            config.display().to_string(),
+            "--node-id".into(),
+            "4".into(),
+        ],
+        &audit_log,
+    )
+    .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("predates request-id membership requests (frame 33)"),
+        "{stderr}"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ADD_LEARNER_REQ]
+    );
+    let file = records(&audit_log);
+    assert_eq!(file.len(), 1, "{file:#?}");
+    assert_eq!(file[0]["action"], "cluster.membership");
+    assert_eq!(file[0]["outcome"], "success");
+    assert_eq!(file[0]["params"]["node_id"], "4");
+    assert!(
+        file[0]["correlation"]["request_id"].is_string(),
+        "{file:#?}"
+    );
     task.abort();
 }

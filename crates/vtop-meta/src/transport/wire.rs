@@ -114,6 +114,13 @@ pub const MAX_CLUSTER_VERSION_NODES: usize = 4096;
 pub const KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ: u16 = 31;
 pub const KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP: u16 = 32;
 
+// A bootstrap or membership request that carries the client's request id
+// (#706): the same three operations as kinds 15 to 17, so the client's
+// record and the endpoint's can be joined on it. The reply is kind 18, as
+// theirs is. A node that predates it answers with an unknown-kind error, and
+// the client sends the older form instead.
+pub const KIND_ADMIN_CLUSTER_CHANGE_REQ: u16 = 33;
+
 /// The most transition records one read returns; a longer chain is paged
 /// with `from_epoch`.
 pub const MAX_TRANSITIONS_PER_READ: usize = 256;
@@ -2108,6 +2115,87 @@ impl AdminChangeMembershipRequest {
     }
 }
 
+/// One bootstrap or membership operation, as kind 33 carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminClusterChange {
+    /// Tag 1: kind 15's payload.
+    Init(AdminInitRequest),
+    /// Tag 2: kind 16's payload.
+    AddLearner(AdminAddLearnerRequest),
+    /// Tag 3: kind 17's payload.
+    ChangeMembership(AdminChangeMembershipRequest),
+}
+
+const CLUSTER_CHANGE_INIT: u8 = 1;
+const CLUSTER_CHANGE_ADD_LEARNER: u8 = 2;
+const CLUSTER_CHANGE_MEMBERSHIP: u8 = 3;
+
+/// A bootstrap or membership request with the client's request id (#706,
+/// kind 33): `uuid request_id | u8 operation | the operation's kind-15, -16
+/// or -17 payload`. The operation set is closed: an unknown tag is a newer
+/// client's operation and is refused as such, and a nil request id, which
+/// would join nothing, is refused too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminClusterChangeRequest {
+    pub request_id: Uuid,
+    pub change: AdminClusterChange,
+}
+
+impl AdminClusterChangeRequest {
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        if self.request_id.is_nil() {
+            return Err(CodecError::InvalidValue {
+                what: "cluster change request id",
+                reason: "must not be nil",
+            });
+        }
+        let mut out = Vec::new();
+        put_uuid(&mut out, self.request_id);
+        let (tag, body) = match &self.change {
+            AdminClusterChange::Init(request) => (CLUSTER_CHANGE_INIT, request.encode()?),
+            AdminClusterChange::AddLearner(request) => {
+                (CLUSTER_CHANGE_ADD_LEARNER, request.encode()?)
+            }
+            AdminClusterChange::ChangeMembership(request) => {
+                (CLUSTER_CHANGE_MEMBERSHIP, request.encode()?)
+            }
+        };
+        put_u8(&mut out, tag);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let mut reader = Reader::new(bytes);
+        let request_id = reader.uuid("cluster change request id")?;
+        if request_id.is_nil() {
+            return Err(CodecError::InvalidValue {
+                what: "cluster change request id",
+                reason: "must not be nil",
+            });
+        }
+        let tag = reader.u8("cluster change operation")?;
+        let body = reader.take(reader.remaining(), "cluster change body")?;
+        reader.finish()?;
+        let change = match tag {
+            CLUSTER_CHANGE_INIT => AdminClusterChange::Init(AdminInitRequest::decode(body)?),
+            CLUSTER_CHANGE_ADD_LEARNER => {
+                AdminClusterChange::AddLearner(AdminAddLearnerRequest::decode(body)?)
+            }
+            CLUSTER_CHANGE_MEMBERSHIP => {
+                AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest::decode(body)?)
+            }
+            other => {
+                return Err(CodecError::UnknownTag {
+                    what: "cluster change operation",
+                    tag: u32::from(other),
+                })
+            }
+        };
+        Ok(Self { request_id, change })
+    }
+}
+
 /// Shared success reply for init/add-learner/change-membership: the
 /// membership as the proposing node now sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2315,6 +2403,132 @@ mod tests {
         assert_eq!(response.encode().unwrap(), golden);
         assert_eq!(PeerVersionResponse::decode(&golden).unwrap(), response);
         assert_eq!((KIND_PEER_VERSION_REQ, KIND_PEER_VERSION_RESP), (7, 8));
+    }
+
+    /// #706: kind 33, derived by hand from the layout - `uuid request_id |
+    /// u8 operation | the kind-15, -16 or -17 payload` - so a change to it
+    /// fails here before an older client or server meets it.
+    #[test]
+    fn the_cluster_change_request_matches_its_golden_bytes() {
+        let request_id = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        let id: &[u8] = &[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let cases = [
+            (
+                AdminClusterChange::Init(AdminInitRequest {
+                    members: vec![1, 2, 3],
+                }),
+                [
+                    id,
+                    &[1],
+                    &[0, 0, 0, 3],
+                    &[0, 0, 0, 0, 0, 0, 0, 1],
+                    &[0, 0, 0, 0, 0, 0, 0, 2],
+                    &[0, 0, 0, 0, 0, 0, 0, 3],
+                ]
+                .concat(),
+            ),
+            (
+                AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
+                [id, &[2], &[0, 0, 0, 0, 0, 0, 0, 4]].concat(),
+            ),
+            (
+                AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+                    voters: vec![1, 4],
+                    retain_removed_as_learners: true,
+                }),
+                [
+                    id,
+                    &[3],
+                    &[0, 0, 0, 2],
+                    &[0, 0, 0, 0, 0, 0, 0, 1],
+                    &[0, 0, 0, 0, 0, 0, 0, 4],
+                    &[1],
+                ]
+                .concat(),
+            ),
+        ];
+        for (change, golden) in cases {
+            let request = AdminClusterChangeRequest { request_id, change };
+            assert_eq!(request.encode().unwrap(), golden, "{request:?}");
+            assert_eq!(AdminClusterChangeRequest::decode(&golden).unwrap(), request);
+        }
+        assert_eq!(KIND_ADMIN_CLUSTER_CHANGE_REQ, 33);
+    }
+
+    /// #706: an unknown operation is a newer client's and is refused as
+    /// such; a nil request id, more than 64 voters, a short body and a
+    /// trailing byte are refused; nothing is guessed.
+    #[test]
+    fn the_cluster_change_request_refuses_what_its_layout_forbids() {
+        let request_id = Uuid::from_u128(7);
+        let learner = AdminClusterChangeRequest {
+            request_id,
+            change: AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
+        }
+        .encode()
+        .unwrap();
+
+        let mut newer = learner.clone();
+        newer[16] = 4;
+        assert_eq!(
+            AdminClusterChangeRequest::decode(&newer).unwrap_err(),
+            CodecError::UnknownTag {
+                what: "cluster change operation",
+                tag: 4
+            }
+        );
+
+        let mut nil = learner.clone();
+        nil[..16].fill(0);
+        assert!(matches!(
+            AdminClusterChangeRequest::decode(&nil),
+            Err(CodecError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            AdminClusterChangeRequest {
+                request_id: Uuid::nil(),
+                change: AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id: 4 }),
+            }
+            .encode(),
+            Err(CodecError::InvalidValue { .. })
+        ));
+
+        let mut trailing = learner.clone();
+        trailing.push(0);
+        assert_eq!(
+            AdminClusterChangeRequest::decode(&trailing).unwrap_err(),
+            CodecError::Trailing(1)
+        );
+        assert!(matches!(
+            AdminClusterChangeRequest::decode(&learner[..learner.len() - 1]),
+            Err(CodecError::Truncated(_))
+        ));
+        assert!(matches!(
+            AdminClusterChangeRequest::decode(&learner[..10]),
+            Err(CodecError::Truncated(_))
+        ));
+
+        let too_many = AdminClusterChangeRequest {
+            request_id,
+            change: AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+                voters: (1..=65).collect(),
+                retain_removed_as_learners: false,
+            }),
+        };
+        assert!(matches!(
+            too_many.encode(),
+            Err(CodecError::BoundExceeded { maximum: 64, .. })
+        ));
+        let mut forged = learner[..16].to_vec();
+        forged.push(3);
+        forged.extend_from_slice(&65u32.to_be_bytes());
+        assert!(matches!(
+            AdminClusterChangeRequest::decode(&forged),
+            Err(CodecError::BoundExceeded { maximum: 64, .. })
+        ));
     }
 
     /// Every length is bounded before it is trusted, trailing bytes are
@@ -3438,6 +3652,18 @@ mod tests {
                 }
                 .encode(),
             ),
+            (
+                KIND_ADMIN_CLUSTER_CHANGE_REQ,
+                AdminClusterChangeRequest {
+                    request_id: Uuid::from_u128(0x33),
+                    change: AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+                        voters: vec![1, 2, 3],
+                        retain_removed_as_learners: false,
+                    }),
+                }
+                .encode()
+                .unwrap(),
+            ),
         ];
         let bare = [
             KIND_ADMIN_PROPOSE_RESP,
@@ -3528,12 +3754,15 @@ mod tests {
                 KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ => {
                     AdminReadClusterVersionsRequest::decode(payload).map(drop)
                 }
+                KIND_ADMIN_CLUSTER_CHANGE_REQ => {
+                    AdminClusterChangeRequest::decode(payload).map(drop)
+                }
                 other => panic!("{name}: kind {other} has no payload check here"),
             };
             decoded.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
-        // The closed list of kinds: 1-6 (peer) and 10-32 (admin).
-        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=32).collect();
+        // The closed list of kinds: 1-6 (peer) and 10-33 (admin).
+        let expected: std::collections::BTreeSet<u16> = (1..=6).chain(10..=33).collect();
         assert_eq!(
             kinds, expected,
             "a VTPM kind has no seed; run write_fuzz_seeds"

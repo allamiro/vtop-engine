@@ -6,8 +6,9 @@
 //!
 //! The input goes through the frame decoder as sent and with its checksum
 //! repaired; a frame that decodes has its payload decoded by its kind, the
-//! way the peer and admin servers dispatch it. The new frames #706 adds are
-//! fuzzed by its `meta_decode` target, not here.
+//! way the peer and admin servers dispatch it, the request-id membership
+//! request #706 adds (kind 33) included: any client on the admin port sends
+//! it.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -71,6 +72,7 @@ fn decode_payload(kind: u16, payload: &[u8]) {
         KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP => {
             drop(AdminReadPromotionAttestationResponse::decode(payload))
         }
+        KIND_ADMIN_CLUSTER_CHANGE_REQ => drop(AdminClusterChangeRequest::decode(payload)),
         _ => {}
     }
 }
