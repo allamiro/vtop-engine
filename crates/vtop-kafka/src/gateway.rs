@@ -3599,6 +3599,126 @@ mod tests {
         );
     }
 
+    /// A silent session is closed at `idle_timeout` and its slot freed
+    /// (threat K5, #730). Without the limit a client that connects and says
+    /// nothing holds a session slot for as long as it likes, and
+    /// `max_sessions` such clients hold the gateway. Both shapes are tried:
+    /// a session that never sent a request, and one that sent one and went
+    /// quiet. With one slot, the next client is served only if the silent one
+    /// was really closed.
+    #[tokio::test]
+    async fn a_silent_session_is_closed_at_the_idle_timeout_and_its_slot_freed() {
+        let idle = Duration::from_millis(300);
+        let (addr, _stop) = start_with(Arc::new(MemoryBridge::with_topics(["events"])), |c| {
+            c.max_sessions = 1;
+            c.idle_timeout = idle;
+        })
+        .await;
+        for spoke_first in [false, true] {
+            let mut silent = TcpStream::connect(addr).await.unwrap();
+            if spoke_first {
+                assert!(
+                    exchange(&mut silent, &request(18, 0, 1, &[]))
+                        .await
+                        .is_some(),
+                    "the first request is answered before the session goes quiet"
+                );
+            }
+            let started = std::time::Instant::now();
+            let mut rest = Vec::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(5), silent.read_to_end(&mut rest)).await;
+            let waited = started.elapsed();
+            assert!(
+                matches!(read, Ok(Ok(0))),
+                "a silent session (spoke first: {spoke_first}) is closed by the gateway, \
+                 not held: {read:?} after {waited:?}"
+            );
+            // Not before the limit: a close for another reason (the slot
+            // refused, a decode error) would also read as EOF here.
+            assert!(
+                waited >= idle - Duration::from_millis(50),
+                "closed after {waited:?}, before the {idle:?} idle limit (spoke first: {spoke_first})"
+            );
+            assert!(
+                waited < Duration::from_secs(3),
+                "closed after {waited:?}, long past the {idle:?} idle limit (spoke first: {spoke_first})"
+            );
+            // The slot is back: the next session is served. The accept loop
+            // releases it when the session task ends, so allow it a moment.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut next = TcpStream::connect(addr).await.unwrap();
+            assert!(
+                exchange(&mut next, &request(18, 0, 2, &[]))
+                    .await
+                    .is_some(),
+                "the slot the silent session held serves the next client (spoke first: {spoke_first})"
+            );
+            drop(next);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A Metadata request that names one topic many times gets one entry for
+    /// it (threat K9, #730). Each entry carries the topic's partitions and
+    /// leaders, so a request repeating a name up to the decoder's 1 024-name
+    /// cap would otherwise multiply the answer by that much for one small
+    /// unauthenticated frame. First-occurrence order is kept.
+    #[tokio::test]
+    async fn a_metadata_request_repeating_a_topic_returns_one_entry_per_name() {
+        let (addr, _stop) = start(Arc::new(MemoryBridge::with_topics(["events", "audit"]))).await;
+        let mut names = vec!["events"; crate::api::MAX_TOPICS];
+        names[1] = "audit";
+        names[crate::api::MAX_TOPICS - 1] = "audit";
+        let mut body = Encoder::new();
+        body.array_len(names.len());
+        for name in &names {
+            body.string(name);
+        }
+        body.bool(false); // allow_auto_topic_creation (v4)
+        let reply = call(addr, 3, 4, 7, body.as_slice())
+            .await
+            .expect("a repeated-name Metadata is answered, not refused");
+        let mut d = Decoder::new(&reply);
+        d.i32("throttle").unwrap();
+        let brokers = d.array_len("brokers").unwrap().unwrap();
+        for _ in 0..brokers {
+            d.i32("node").unwrap();
+            d.string("host").unwrap();
+            d.i32("port").unwrap();
+            d.nullable_string("rack").unwrap();
+        }
+        d.nullable_string("cluster").unwrap();
+        d.i32("controller").unwrap();
+        let count = d.array_len("topics").unwrap();
+        let mut answered = Vec::new();
+        for _ in 0..count.unwrap_or(0) {
+            assert_eq!(d.i16("error").unwrap(), 0);
+            answered.push(d.string("name").unwrap().to_owned());
+            d.bool("internal").unwrap();
+            for _ in 0..d.array_len("partitions").unwrap().unwrap_or(0) {
+                d.i16("partition error").unwrap();
+                d.i32("index").unwrap();
+                d.i32("leader").unwrap();
+                for _ in 0..d.array_len("replicas").unwrap().unwrap_or(0) {
+                    d.i32("replica").unwrap();
+                }
+                for _ in 0..d.array_len("isr").unwrap().unwrap_or(0) {
+                    d.i32("isr").unwrap();
+                }
+            }
+        }
+        assert!(d.is_empty(), "{} bytes after the last topic", d.remaining());
+        assert_eq!(
+            answered,
+            ["events", "audit"],
+            "{} names asked ({} distinct); expected one entry per distinct name, in \
+             first-occurrence order",
+            names.len(),
+            2
+        );
+    }
+
     /// Shutdown drains (review): a request in flight is answered, an idle
     /// session is closed, and `serve` returns only after both.
     #[tokio::test]
