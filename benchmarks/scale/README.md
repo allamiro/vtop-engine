@@ -28,8 +28,8 @@ poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing w
 to 10 s at a million. Each archive row's detail names its interval.
 
 The measured processes run without `RUST_LOG` or any `VTOP_*` or `OTEL_*` variable from the caller's
-environment: a metrics listener, an OTLP export or a failpoint would add load that the run does not record, and
-`VTOP_STATE_STORE` would point the engine at another ledger. `environment.json` says so.
+environment: a metrics listener, an OTLP export or a failpoint would add load that the run does not record.
+`environment.json` says so.
 
 ## Run it
 

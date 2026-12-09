@@ -321,7 +321,8 @@ def _kill(pid: int, fired: list[bool]) -> None:
 # Removed from every measured process's environment, and recorded in the run's conditions. RUST_LOG would
 # override --log-level; VTOP_LOG_FORMAT changes what the output parsers read; the other VTOP_* and OTEL_*
 # variables switch on work the run does not record (a metrics listener with VTOP_METRICS_ADDR, an OTLP
-# export, a failpoint) or point the engine somewhere else (VTOP_STATE_STORE), and would skew or void it.
+# export, a failpoint with VTOP_FAILPOINT) and would skew it. Removing the whole prefix rather than a list
+# keeps a variable added to the engine later from reaching the measured process unnoticed.
 CHILD_ENV_REMOVED = "RUST_LOG and every VTOP_* and OTEL_* variable"
 
 
