@@ -1652,6 +1652,15 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
 
 ## v0.12.0 and beyond
 
+**Licence change.** From v0.12.0 the core is licensed under the GNU Affero
+General Public License v3.0 only (AGPL-3.0-only) instead of MIT, and is also
+offered under a commercial license (see [COMMERCIAL.md](https://github.com/allamiro/vtop-engine/blob/main/COMMERCIAL.md)).
+Releases v0.1.0 through v0.11.2, and the pre-release v0.12.0-rc.1, stay under
+MIT. Running VTOP is unaffected; the AGPL's conditions apply when you
+distribute it or let users interact with a modified version over a network.
+Outside code contributions now need a signed contributor license agreement
+(see CONTRIBUTING.md).
+
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
 against this release candidate (#726); a fix for the metadata-leader elections
 that stalled in the first 24-hour campaign, which is being investigated; and
