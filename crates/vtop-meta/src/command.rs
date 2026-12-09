@@ -209,7 +209,7 @@ pub const MAX_ACTOR_NAME_BYTES: usize = 128;
 const ACTOR_NAMED: u8 = 1;
 const ACTOR_NODE: u8 = 2;
 const ACTOR_META_NODE: u8 = 3;
-const ACTOR_ANONYMOUS: u8 = 4;
+const ACTOR_ANONYMOUS: u8 = 5;
 
 const PEER_NONE: u8 = 0;
 const PEER_V4: u8 = 4;
