@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # The cluster-plane soak (#727, criterion A3 of #714).
 #
-#   scripts/live-chaos/soak/cluster-soak.sh PROFILE RUN_DIR
+#   scripts/live-chaos/soak/cluster-soak.sh [--release TAG] PROFILE RUN_DIR
+#
+# With --release (or CHAOS_SOAK_RELEASE=TAG), the run uses that published
+# release's vtop-node and vtopctl, not a build: scripts/compat/fetch-release.sh
+# downloads the archive for this host into RUN_DIR/release/, checks it against
+# the release's SHA256SUMS and its Sigstore bundle against release.yml at TAG,
+# and checks what is inside before anything runs. That is the run that is a
+# release's gate evidence (#727). It needs `gh` (signed in, or GH_TOKEN) and
+# cosign v3, and the tag in this clone (`git fetch --tags`): the feature level
+# the cluster is raised to is read from the tag's source, not this checkout's.
 #
 # Three metadata nodes and three data nodes (candidates, as scenario 14) from
 # the live-chaos library, under a producer that never stops and a reader that
@@ -39,8 +48,13 @@
 #   leaders.jsonl     every `role=leader` a data node logged, with its epoch
 #   finals.json       after the load stops: `vtopctl segment verify` on every
 #                     segment of every replica
+#   binaries.json     what ran: a release's tag, archive and its SHA-256 (as
+#                     SHA256SUMS lists it), or a build's paths; each binary's
+#                     SHA-256 and --version; this harness's commit; the
+#                     feature level and where it was read
 #   history-check.json, verdict.json, verdict.txt: the checker's and the
-#                     evaluator's answers
+#                     evaluator's answers (verdict.json carries binaries.json
+#                     as `soaked`)
 #   work/             the nodes' configs, logs and data
 #
 # The verdict is cluster_soak_eval.py over those files; re-run it over an
@@ -49,18 +63,120 @@
 #
 # Needs Linux with unprivileged user, mount and network namespaces (as live-chaos
 # scenarios 05 and 06 do), iptables, gcc (the clock shim), python3, and the
-# harness binaries (see run-all.sh). See docs/CLUSTER_SOAK_VALIDATION.md.
+# harness binaries (see run-all.sh) or, with --release, `gh` and cosign v3.
+# See docs/CLUSTER_SOAK_VALIDATION.md.
 SCENARIO=cluster-soak
 # shellcheck source=../lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 SOAK_DIR="$SCRIPT_DIR/soak"
 SOAK_PY=(python3 "$SOAK_DIR/cluster_soak.py")
 
-PROFILE_ARG="${1:-}"
-RUN_DIR="${2:-}"
-[[ -n "$PROFILE_ARG" && -n "$RUN_DIR" ]] || { echo "usage: $0 PROFILE RUN_DIR" >&2; exit 2; }
+# parse_soak_args [--release TAG] PROFILE RUN_DIR: sets RELEASE, PROFILE_ARG
+# and RUN_DIR; returns 2, saying why, on anything else. RELEASE starts from
+# CHAOS_SOAK_RELEASE. The tag's form is checked here, before anything is
+# downloaded or created.
+parse_soak_args() {
+  RELEASE="${CHAOS_SOAK_RELEASE:-}"
+  PROFILE_ARG="" RUN_DIR=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --release)
+        [[ $# -ge 2 && -n "$2" ]] || { echo "--release needs a tag (v0.12.0-rc.2)" >&2; return 2; }
+        RELEASE="$2"; shift 2 ;;
+      --release=*) RELEASE="${1#--release=}"; shift ;;
+      --) shift; break ;;
+      -*) echo "unknown option $1" >&2; return 2 ;;
+      *) break ;;
+    esac
+  done
+  [[ $# -eq 2 && -n "$1" && -n "$2" ]] \
+    || { echo "usage: cluster-soak.sh [--release TAG] PROFILE RUN_DIR" >&2; return 2; }
+  PROFILE_ARG="$1" RUN_DIR="$2"
+  if [[ -n "$RELEASE" ]] \
+    && ! [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+    echo "--release '$RELEASE' is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)" >&2
+    return 2
+  fi
+  return 0
+}
+
+# require_soak_commands — every subcommand and option this harness passes to
+# vtop-node and vtopctl, asked of the binaries' own --help before the run.
+# Any build serves (vtopctl's default `kafka` feature or --no-default-features
+# alike: nothing here uses a Kafka source), and so does a release's archive;
+# what a binary must have is these commands, and a harness newer than the
+# binaries finds out here, not hours in. Prints what is missing; returns 1.
+SOAK_COMMANDS=(
+  "VTOP_NODE meta:--config"
+  "VTOP_NODE data:--config"
+  "VTOP_NODE produce:--client-config --addr --records --batch --value-bytes --rate --durability --request-timeout-ms --acked-file --history"
+  "VTOP_NODE verify:--client-config --addr --expect-at-least --verify-content-through --max-offset-gaps --value-bytes --from-offset --dump"
+  "VTOP_NODE seal-active:--path"
+  "VTOPCTL :--json"
+  "VTOPCTL meta range-lease:--config --topic-uuid --range-uuid"
+  "VTOPCTL meta init:--config --members"
+  "VTOPCTL meta enable-features:--config --level"
+  "VTOPCTL meta create-topic:--config --name --topic-uuid --root-range-uuid"
+  "VTOPCTL meta register-node:--config --node-uuid --addr"
+  "VTOPCTL segment verify:--require"
+)
+require_soak_commands() {
+  local entry binary words flags help flag missing=() argv
+  for entry in "${SOAK_COMMANDS[@]}"; do
+    words="${entry%%:*}" flags="${entry#*:}"
+    binary="${words%% *}" words="${words#"$binary"}"
+    binary="${!binary}"
+    # shellcheck disable=SC2206 # the subcommand's words, split on purpose
+    argv=($words)
+    if ! help="$("$binary" ${argv[@]+"${argv[@]}"} --help 2>&1)"; then
+      missing+=("$(basename "$binary")${words} (its --help failed)")
+      continue
+    fi
+    for flag in $flags; do
+      grep -qE -- "(^|[^A-Za-z0-9-])${flag}([^A-Za-z0-9-]|\$)" <<< "$help" \
+        || missing+=("$(basename "$binary")${words} ${flag}")
+    done
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    printf '%s does not have: %s\n' "these binaries" "${missing[*]}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# fetch_soak_release <tag> <run-dir>: the release's verified binaries for this
+# host's architecture, through the compatibility matrix's fetcher (one place
+# that verifies a release). Sets RELEASE_BIN, RELEASE_ARCHIVE, RELEASE_SUMS and
+# RELEASE_TARGET.
+fetch_soak_release() {
+  local tag="$1" run_dir="$2" arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64 | aarch64) ;;
+    arm64) arch=aarch64 ;;
+    *) echo "no release archive for $arch" >&2; return 1 ;;
+  esac
+  RELEASE_TARGET="${CHAOS_SOAK_RELEASE_TARGET:-$arch-unknown-linux-gnu}"
+  RELEASE_BIN="$(FETCH_RELEASE_ALLOW_PRERELEASE=1 \
+    "$REPO_ROOT/scripts/compat/fetch-release.sh" "$tag" "$run_dir/release" "$RELEASE_TARGET")" || return 1
+  RELEASE_ARCHIVE="$run_dir/release/$tag/vtop-engine-${tag#v}-$RELEASE_TARGET.tar.gz"
+  RELEASE_SUMS="$run_dir/release/$tag/SHA256SUMS"
+}
+
+# feature_level_of <ref>: SUPPORTED_FEATURE_LEVEL in crates/vtop-meta/src/command.rs,
+# at a git ref, or in the working tree when <ref> is empty.
+feature_level_of() {
+  local source
+  if [[ -n "$1" ]]; then
+    source="$(git -C "$REPO_ROOT" show "$1:crates/vtop-meta/src/command.rs" 2> /dev/null)" || return 1
+  else
+    source="$(cat "$REPO_ROOT/crates/vtop-meta/src/command.rs")" || return 1
+  fi
+  sed -n 's/^pub const SUPPORTED_FEATURE_LEVEL: u32 = \([0-9][0-9]*\);.*/\1/p' <<< "$source"
+}
 
 if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
+  parse_soak_args "$@" || exit 2
   # The outer half: check what can be checked before the namespace, run the
   # soak inside one, then judge what it recorded whatever became of it.
   "${SOAK_PY[@]}" field "$PROFILE_ARG" name > /dev/null || exit 2
@@ -68,12 +184,31 @@ if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
   RUN_DIR="$(cd "$RUN_DIR" && pwd)"
   [[ ! -e "$RUN_DIR/events.jsonl" ]] \
     || { echo "$RUN_DIR already holds a run; give each run its own directory" >&2; exit 2; }
+  record=()
+  if [[ -n "$RELEASE" ]]; then
+    require_command gh "Install the GitHub CLI and sign in (or set GH_TOKEN); --release downloads with it."
+    FEATURE_LEVEL="$(feature_level_of "$RELEASE")" && [[ -n "$FEATURE_LEVEL" ]] \
+      || { echo "cannot read SUPPORTED_FEATURE_LEVEL at $RELEASE: is the tag in this clone (git fetch --tags)?" >&2; exit 2; }
+    fetch_soak_release "$RELEASE" "$RUN_DIR" \
+      || { echo "the release $RELEASE did not verify; nothing was run" >&2; exit 2; }
+    VTOP_NODE="$RELEASE_BIN/vtop-node" VTOPCTL="$RELEASE_BIN/vtopctl"
+    record=(--release "$RELEASE" --target "$RELEASE_TARGET" --archive "$RELEASE_ARCHIVE" --sums "$RELEASE_SUMS"
+      --feature-level-source "$RELEASE:crates/vtop-meta/src/command.rs")
+  else
+    FEATURE_LEVEL="$(feature_level_of "")" && [[ -n "$FEATURE_LEVEL" ]] \
+      || { echo "cannot read this checkout's SUPPORTED_FEATURE_LEVEL" >&2; exit 2; }
+    record=(--feature-level-source "working tree:crates/vtop-meta/src/command.rs")
+  fi
   require_binaries
+  require_soak_commands || { echo "the binaries cannot run this harness; nothing was run" >&2; exit 2; }
+  "${SOAK_PY[@]}" binaries "$RUN_DIR/binaries.json" --vtop-node "$VTOP_NODE" --vtopctl "$VTOPCTL" \
+    --feature-level "$FEATURE_LEVEL" "${record[@]}" || exit 2
   require_network_namespace
   WORKDIR="$RUN_DIR" require_mount_namespace
   require_command gcc "Install GCC; the clock step builds scenario 07's shim."
   code=0
-  unshare -Urnm env VTOP_SOAK_INNER=1 bash "$0" "$PROFILE_ARG" "$RUN_DIR" || code=$?
+  unshare -Urnm env VTOP_SOAK_INNER=1 CHAOS_VTOP_NODE="$VTOP_NODE" CHAOS_VTOPCTL="$VTOPCTL" \
+    CHAOS_SOAK_FEATURE_LEVEL="$FEATURE_LEVEL" bash "$0" "$PROFILE_ARG" "$RUN_DIR" || code=$?
   log "the soak's driver exited with status $code; judging what it recorded"
   # From the logs, which outlive the run's namespace, so a run that ended
   # early is judged on the leaderships it did log.
@@ -100,6 +235,9 @@ if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
 fi
 
 # --- inside the user, mount and network namespace ------------------------------
+PROFILE_ARG="${1:-}"
+RUN_DIR="${2:-}"
+[[ -n "$PROFILE_ARG" && -n "$RUN_DIR" ]] || { echo "usage: $0 PROFILE RUN_DIR" >&2; exit 2; }
 export CHAOS_WORKDIR="$RUN_DIR/work"
 export CHAOS_LEASE_ADMIN_PEERS=1
 export CHAOS_SEGMENT_FORMAT=v2
@@ -565,7 +703,8 @@ cat > "$RUN_DIR/nodes.json" <<EOF
   "data-3": {"kind": "data", "metrics": "$(data_metrics_addr 13)", "data_dir": "$WORKDIR/disk-3/data", "disk": "$WORKDIR/disk-3"}
 }
 EOF
-event run_start "profile=\"$(field name)\"" "duration_s=$DURATION" "host=\"$(uname -srm)\""
+event run_start "profile=\"$(field name)\"" "duration_s=$DURATION" "host=\"$(uname -srm)\"" \
+  "binaries=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); print(json.dumps((b.get("release") or {}).get("tag") or "build"))' "$RUN_DIR/binaries.json" 2> /dev/null || echo null)"
 
 for id in 1 2 3; do start_soak_meta "$id"; done
 ADMIN_LOG="$WORKDIR/logs/admin.log"
@@ -575,8 +714,9 @@ META_LEADER="$(wait_meta_leader 1 2 3 2>> "$ADMIN_LOG")"
 # what the build supports, and the soak runs what production would. Below
 # level 6 a promotion records no lineage verdicts, and below 7 a node cannot
 # report its release (#634).
-FEATURE_LEVEL="$(sed -n 's/^pub const SUPPORTED_FEATURE_LEVEL: u32 = \([0-9][0-9]*\);.*/\1/p' \
-  "$REPO_ROOT/crates/vtop-meta/src/command.rs")"
+# The outer half read it from the source the binaries were built from (the
+# release's tag, or this checkout) and recorded it in binaries.json.
+FEATURE_LEVEL="${CHAOS_SOAK_FEATURE_LEVEL:-$(feature_level_of "")}"
 [[ -n "$FEATURE_LEVEL" ]] || fail "could not read this build's SUPPORTED_FEATURE_LEVEL"
 meta_admin "$META_LEADER" enable-features --level "$FEATURE_LEVEL" > /dev/null 2>> "$ADMIN_LOG" \
   || fail "could not raise the metadata feature level to $FEATURE_LEVEL (see $ADMIN_LOG)"

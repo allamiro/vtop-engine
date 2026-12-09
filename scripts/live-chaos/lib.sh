@@ -16,9 +16,12 @@
 #   CHAOS_SHIM_DIR  writable directory for compiled fault shims (default:
 #                   target/live-chaos)
 #   CHAOS_VTOPCTL   the vtopctl to run (default: target/$CHAOS_PROFILE/vtopctl).
-#                   The engine crash sweep (#725) needs a build with the
-#                   `failpoints` feature, which can live beside the
-#                   --no-default-features build the cluster scenarios use.
+#                   The cluster scenarios use no Kafka-source command, so a
+#                   build with the default features (as a release archive's
+#                   is) serves as well as --no-default-features, which only
+#                   skips building librdkafka. The engine crash sweep (#725)
+#                   needs a build with the `failpoints` feature, which can
+#                   live beside the build the cluster scenarios use.
 #   CHAOS_VTOP_NODE the vtop-node to run (default: target/$CHAOS_PROFILE/vtop-node);
 #                   the bug re-introduction runner (#728) points both at a patched build.
 #   CHAOS_NO_CERTS=1 skip the TLS material init_workdir generates; the
@@ -362,7 +365,7 @@ require_binaries() {
   preflight_settings
   preflight_common_tools
   [[ -x "$VTOP_NODE" ]] || fail "missing $VTOP_NODE — build vtop-node with the Cargo profile selected by CHAOS_PROFILE (release uses --release; debug uses the default dev profile)"
-  [[ -x "$VTOPCTL" ]] || fail "missing $VTOPCTL — build vtop-cli --no-default-features with the Cargo profile selected by CHAOS_PROFILE (release uses --release; debug uses the default dev profile)"
+  [[ -x "$VTOPCTL" ]] || fail "missing $VTOPCTL — build vtop-cli (--no-default-features skips librdkafka; the default features serve too) with the Cargo profile selected by CHAOS_PROFILE (release uses --release; debug uses the default dev profile)"
   "$VTOP_NODE" --help > /dev/null 2>&1 \
     || fail "cannot execute $VTOP_NODE. Its filesystem may be mounted noexec; rebuild with CARGO_TARGET_DIR on an exec-enabled filesystem."
   "$VTOPCTL" --help > /dev/null 2>&1 \

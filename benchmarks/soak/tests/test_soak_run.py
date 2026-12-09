@@ -322,3 +322,58 @@ def test_a_run_without_a_disk_full_fault_never_mounts_anything(healthy):
     _, lab, _, _ = healthy
     assert "enospc" in soak_profile.FAULT_KINDS and "enospc" not in TINY["fault_cycle"]
     assert "mount tmpfs" not in lab.log
+
+
+# --- what was soaked (#726) ---------------------------------------------------
+
+
+def test_a_release_run_builds_over_the_pinned_digest_and_records_it(profile, tmp_path, monkeypatch):
+    record = {
+        "source": "release",
+        "tag": "v0.12.0-rc.2",
+        "image": "ghcr.io/allamiro/vtop-engine:0.12.0-rc.2",
+        "digest": "sha256:" + "ab" * 32,
+        "pinned": "ghcr.io/allamiro/vtop-engine@sha256:" + "ab" * 32,
+        "signature": "verified: release.yml@refs/tags/v0.12.0-rc.2",
+    }
+    asked, built = [], []
+    monkeypatch.setattr(
+        soak_driver, "resolve_release", lambda lab, tag, cosign=None: asked.append((tag, cosign)) or record
+    )
+    monkeypatch.setattr(soak_driver, "build_engine_image", lambda lab, base, tag, p: built.append(base))
+    lab = FakeLab()
+    out = tmp_path / "out"
+    out.mkdir()
+    run_dir = soak_driver.prepare_run_dir(profile, out, None)
+    soak_driver.run_soak(profile, lab, run_dir, out, tmp_path, release="v0.12.0-rc.2", cosign="cosign", poll_s=0.05)
+    assert asked == [("v0.12.0-rc.2", "cosign")]
+    assert built == [record["pinned"]]  # the soak layer goes over the digest, never the tag
+    host = json.loads((run_dir / "host.json").read_text())
+    assert host["engine"] == record
+    assert set(host["harness"]) == {"commit", "dirty"}
+    assert verdict(run_dir)["engine"] == record
+    with tarfile.open(out / f"{run_dir.name}.tar.gz") as tar:
+        inside = json.load(tar.extractfile(f"{run_dir.name}/host.json"))
+    assert inside["engine"]["digest"] == record["digest"]
+
+
+def test_a_local_image_run_records_which_image(healthy):
+    _, _, run_dir, _ = healthy
+    engine = json.loads((run_dir / "host.json").read_text())["engine"]
+    assert engine["source"] == "image" and engine["image"] == "fake:1"
+    assert verdict(run_dir)["engine"] == engine
+
+
+def test_a_release_that_does_not_resolve_starts_nothing(profile, tmp_path, monkeypatch):
+    def refuse(lab, tag, cosign=None):
+        raise soak_driver.soak_lab.LabError("the signature does not verify")
+
+    monkeypatch.setattr(soak_driver, "resolve_release", refuse)
+    lab = FakeLab()
+    out = tmp_path / "out"
+    out.mkdir()
+    run_dir = soak_driver.prepare_run_dir(profile, out, None)
+    code = soak_driver.run_soak(profile, lab, run_dir, out, tmp_path, release="v0.12.0-rc.2", poll_s=0.05)
+    assert code == 2
+    assert not [entry for entry in lab.log if entry.startswith("up ")]
+    assert json.loads((run_dir / "host.json").read_text())["engine"] is None

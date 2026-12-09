@@ -312,6 +312,80 @@ raw_tar() {
     [[ "$output" == *"not a final release tag"* ]]
 }
 
+# --- FETCH_RELEASE_ALLOW_PRERELEASE: the soaks run a release candidate -------
+
+# A pre-release v9.8.7-rc.1, laid out as the release workflow publishes it.
+make_prerelease() {
+    TAG=v9.8.7-rc.1
+    ASSET="vtop-engine-9.8.7-rc.1-$TARGET.tar.gz"
+    local root="$WORK/build" top="vtop-engine-9.8.7-rc.1-$TARGET"
+    rm -rf "$root" "$RELEASE"/*
+    mkdir -p "$root/$top"
+    for f in vtop-node vtopctl; do
+        printf '#!/bin/sh\necho "%s 9.8.7-rc.1"\n' "$f" > "$root/$top/$f"
+        chmod +x "$root/$top/$f"
+    done
+    tar -czf "$RELEASE/$ASSET" -C "$root" "$top"
+    echo bundle > "$RELEASE/$ASSET.sigstore.json"
+    reseal
+    export FAKE_PRERELEASE=true
+}
+
+@test "with FETCH_RELEASE_ALLOW_PRERELEASE=1 a published pre-release checks out like a release" {
+    make_prerelease
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 0 ]
+    [ -x "${lines[-1]}/vtopctl" ]
+    # Signed by the release workflow at the candidate's own tag.
+    grep -q -- "--certificate-identity https://github.com/allamiro/vtop-engine/.github/workflows/release.yml@refs/tags/v9.8.7-rc.1" "$WORK/cosign-args"
+}
+
+@test "without FETCH_RELEASE_ALLOW_PRERELEASE a pre-release tag is still refused" {
+    make_prerelease
+    run bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not a final release tag"* ]]
+    [ ! -e "$CACHE/$TAG" ]
+}
+
+@test "with FETCH_RELEASE_ALLOW_PRERELEASE=1 a pre-release's checks still fail closed" {
+    make_prerelease
+    printf 'swapped' >> "$RELEASE/$ASSET"
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"SHA256SUMS says"* ]]
+}
+
+@test "with FETCH_RELEASE_ALLOW_PRERELEASE=1 a suffixed tag must be a published pre-release" {
+    make_prerelease
+    export FAKE_PRERELEASE=false
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not a published pre-release"* ]]
+    export FAKE_PRERELEASE=true FAKE_DRAFT=true
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not a published pre-release"* ]]
+    [ ! -e "$CACHE/$TAG/$ASSET" ]
+}
+
+@test "with FETCH_RELEASE_ALLOW_PRERELEASE=1 a final tag must still be a final release" {
+    make_release vtop-node vtopctl
+    export FAKE_PRERELEASE=true
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not a published final release"* ]]
+}
+
+@test "FETCH_RELEASE_ALLOW_PRERELEASE takes 0 or 1 only, and a malformed tag is refused" {
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=yes bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"must be 0 or 1"* ]]
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" v9.8.7-rc..1 "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not a release tag (vX.Y.Z or vX.Y.Z-rc.N)"* ]]
+}
+
 @test "usage errors exit 2" {
     run bash "$FETCH" "$TAG"
     [ "$status" -eq 2 ]

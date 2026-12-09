@@ -4,11 +4,17 @@ watch it, and decide.
 
     python3 benchmarks/soak/soak_driver.py --profile ci-smoke --out /tmp/soak
     python3 benchmarks/soak/soak_driver.py --profile 72h --out /srv/soak \\
-        --data-dir /srv/soak/data --build-engine-from vtop-engine:local
+        --data-dir /srv/soak/data --engine-release v0.12.0-rc.2 --cosign cosign
+
+`--engine-release` soaks the published release image, pinned by the digest
+the pull resolves, and is what a release's gate evidence comes from;
+`--build-engine-from` soaks any local image (a build of the checkout).
 
 What it does, in order:
 
-  1. preflight: Docker, free disk, the profile, the engine image
+  1. preflight: the engine image (the release's, pulled and pinned by digest,
+     or a local one), Docker, free disk, the profile; what is soaked is
+     recorded in host.json and verdict.json under `engine`
   2. the lab: Kafka, MinIO and toxiproxy up; the topic created; the producer
      started at the profile's rate; the engine started
   3. the run, for `duration_s`: a sampler records the engine's memory, open
@@ -34,6 +40,7 @@ import json
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -527,6 +534,133 @@ def build_engine_image(lab: soak_lab.Lab, base: str, tag: str, profile: dict) ->
         )
 
 
+# The release image (#726): the release workflow publishes every tag vX.Y.Z or
+# vX.Y.Z-rc.N as ghcr.io/allamiro/vtop-engine:X.Y.Z[-rc.N] (metadata-action's
+# semver pattern drops the `v`), signed keyless by release.yml at that tag.
+RELEASE_IMAGE = "ghcr.io/allamiro/vtop-engine"
+RELEASE_WORKFLOW = "https://github.com/allamiro/vtop-engine/.github/workflows/release.yml"
+RELEASE_ISSUER = "https://token.actions.githubusercontent.com"
+RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)$")
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+LABEL_VERSION = "org.opencontainers.image.version"
+LABEL_REVISION = "org.opencontainers.image.revision"
+
+
+def release_image(tag: str) -> str:
+    """The image reference a release tag publishes; refuses what is not a tag."""
+    match = RELEASE_TAG.match(tag)
+    if not match:
+        raise soak_lab.LabError(f"{tag!r} is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)")
+    return f"{RELEASE_IMAGE}:{match[1]}"
+
+
+def _inspect(lab: soak_lab.Lab, ref: str, template: str, what: str) -> str:
+    result = lab.require(lab.docker("image", "inspect", "--format", template, ref, timeout=60), what)
+    return result.out.strip()
+
+
+def _labels(lab: soak_lab.Lab, ref: str) -> dict:
+    text = _inspect(lab, ref, "{{json .Config.Labels}}", f"reading the labels of {ref}")
+    try:
+        labels = json.loads(text or "null")
+    except json.JSONDecodeError:
+        raise soak_lab.LabError(f"docker printed labels for {ref} that are not JSON: {text[:200]}") from None
+    return labels if isinstance(labels, dict) else {}
+
+
+def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str | None = None) -> dict:
+    """Pull the release's image and pin it by the digest the registry served,
+    so the soak layer is built over exactly that manifest, and say what was
+    soaked. With `cosign`, the signature is verified against release.yml at
+    this tag before anything runs; a failure refuses the run."""
+    ref = release_image(tag)
+    lab.require(lab.docker("pull", ref, timeout=1800), f"pulling {ref}")
+    text = _inspect(lab, ref, "{{json .RepoDigests}}", f"reading the digest of {ref}")
+    try:
+        repo_digests = json.loads(text or "null") or []
+    except json.JSONDecodeError:
+        raise soak_lab.LabError(f"docker printed digests for {ref} that are not JSON: {text[:200]}") from None
+    ours = [entry for entry in repo_digests if isinstance(entry, str) and entry.startswith(RELEASE_IMAGE + "@")]
+    digests = sorted({entry.split("@", 1)[1] for entry in ours})
+    if len(digests) != 1 or not DIGEST.match(digests[0]):
+        raise soak_lab.LabError(
+            f"{ref} has {len(digests)} digests from {RELEASE_IMAGE} after the pull ({', '.join(digests) or 'none'}); "
+            "expected exactly one to pin the run to"
+        )
+    digest = digests[0]
+    pinned = f"{RELEASE_IMAGE}@{digest}"
+    labels = _labels(lab, pinned)
+    version = ref.rsplit(":", 1)[1]
+    labelled = labels.get(LABEL_VERSION)
+    # The release workflow writes the tag (v0.12.0-rc.1) into the image
+    # config's label and the bare version into the index annotation.
+    if labelled is not None and str(labelled).lstrip("v") != version:
+        raise soak_lab.LabError(f"{pinned} is labelled version {labelled!r}, not {tag}")
+    record = {
+        "source": "release",
+        "tag": tag,
+        "image": ref,
+        "digest": digest,
+        "pinned": pinned,
+        "version_label": labelled,
+        "revision": labels.get(LABEL_REVISION),
+        "signature": "not checked (no --cosign)",
+    }
+    if cosign:
+        identity = f"{RELEASE_WORKFLOW}@refs/tags/{tag}"
+        result = lab.run(
+            [
+                cosign,
+                "verify",
+                pinned,
+                "--certificate-identity",
+                identity,
+                "--certificate-oidc-issuer",
+                RELEASE_ISSUER,
+            ],
+            300,
+        )
+        if not result.ok:
+            raise soak_lab.LabError(
+                f"the signature of {pinned} does not verify against {identity} "
+                f"(exit {result.code}): {result.text()[-400:]}"
+            )
+        record["signature"] = f"verified: {identity}"
+    return record
+
+
+def describe_image(lab: soak_lab.Lab, ref: str) -> dict:
+    """What a soak of a local image ran: the image's id and the commit its
+    labels name (a local `docker build` sets none), with the harness's own
+    commit, which built it when the workflow did."""
+    record: dict = {"source": "image", "image": ref, "image_id": None, "revision": None}
+    result = lab.docker("image", "inspect", "--format", "{{.Id}}", ref, timeout=60)
+    if result.ok:
+        record["image_id"] = result.out.strip() or None
+        try:
+            record["revision"] = _labels(lab, ref).get(LABEL_REVISION)
+        except soak_lab.LabError:
+            pass
+    return record
+
+
+def harness_commit() -> dict:
+    """The checkout the driver runs from: its commit, and whether it differs from it."""
+
+    def git(*args: str) -> str | None:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(HERE), *args], capture_output=True, text=True, timeout=30, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    commit = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"commit": commit, "dirty": None if status is None else bool(status)}
+
+
 def preflight(profile: dict, lab: soak_lab.Lab, disk_path: Path) -> None:
     info = lab.docker("info", "--format", "{{.ServerVersion}}", timeout=30)
     if not info.ok:
@@ -594,10 +728,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--engine-image", default="vtop-engine:soak", help="the engine image the lab runs (default vtop-engine:soak)"
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
         "--build-engine-from",
         metavar="IMAGE",
         help="build --engine-image from this engine image plus the soak layer (shim, entrypoint) before starting",
+    )
+    source.add_argument(
+        "--engine-release",
+        metavar="TAG",
+        help=f"soak a published release: pull {RELEASE_IMAGE}:<version> for TAG (vX.Y.Z or vX.Y.Z-rc.N), pin it by "
+        "digest and build --engine-image from it plus the soak layer; this is the release gate's evidence",
+    )
+    parser.add_argument(
+        "--cosign",
+        metavar="PATH",
+        help="with --engine-release: verify the image's signature against release.yml at TAG with this cosign "
+        "before the run, and refuse the run if it does not verify",
     )
     parser.add_argument(
         "--project", default="vtop-soak", help="compose project and container-name prefix (default vtop-soak)"
@@ -614,7 +761,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="give the lab's network this subnet, for a host whose Docker address pools are used up",
     )
     parser.add_argument("--keep-lab", action="store_true", help="leave the containers and volumes up at the end")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.cosign and not args.engine_release:
+        parser.error("--cosign verifies a release's image: give --engine-release TAG with it")
+    if args.engine_release and not RELEASE_TAG.match(args.engine_release):
+        parser.error(f"--engine-release {args.engine_release!r} is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)")
+    return args
 
 
 def prepare_run_dir(profile: dict, out: Path, data_dir: Path | None) -> Path:
@@ -641,14 +793,26 @@ def run_soak(
     disk_path: Path,
     *,
     build_from: str | None = None,
+    release: str | None = None,
+    cosign: str | None = None,
     keep_lab: bool = False,
     poll_s: float | None = None,
 ) -> int:
     """One run, start to evidence. Returns the exit status: 0 passed, 1 did not
-    pass, 2 could not start."""
-    (run_dir / "host.json").write_text(
-        json.dumps({**lab.host_info(), "profile": profile["name"], "engine_image": lab.engine_image}, indent=2) + "\n"
-    )
+    pass, 2 could not start. `release` soaks that release's published image
+    (see resolve_release) in place of `build_from`."""
+    host = {
+        **lab.host_info(),
+        "profile": profile["name"],
+        "engine_image": lab.engine_image,
+        "harness": harness_commit(),
+    }
+
+    def write_host(engine: dict | None) -> None:
+        (run_dir / "host.json").write_text(json.dumps({**host, "engine": engine}, indent=2) + "\n")
+
+    write_host(None)
+    engine: dict | None = None
     rec = Recorder(run_dir)
     state = RunState()
     driver = Driver(profile, lab, run_dir, rec, state, disk_path)
@@ -658,6 +822,14 @@ def run_soak(
     threads: list[threading.Thread] = []
     started = False
     try:
+        # What is soaked is settled, and written down, before anything runs.
+        if release:
+            engine = resolve_release(lab, release, cosign)
+            build_from = engine["pinned"]
+        else:
+            engine = describe_image(lab, build_from or lab.engine_image)
+        write_host(engine)
+        print(f"soak: engine {json.dumps(engine, sort_keys=True)}", flush=True)
         if build_from:
             build_engine_image(lab, build_from, lab.engine_image, profile)
         preflight(profile, lab, disk_path)
@@ -712,6 +884,8 @@ def run_soak(
     (run_dir / "finals.json").write_text(json.dumps(driver.finals, indent=2) + "\n")
     collect_logs(lab, run_dir)
     verdict = soak_eval.evaluate_run_dir(profile, run_dir)
+    # What the verdict is about: a release's image by digest, or a local image.
+    verdict["engine"] = engine
     (run_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
     print(soak_eval.render(verdict))
     evidence = write_evidence(run_dir, out / f"{run_dir.name}.tar.gz")
@@ -749,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
         args.out,
         args.data_dir or run_dir,
         build_from=args.build_engine_from,
+        release=args.engine_release,
+        cosign=args.cosign,
         keep_lab=args.keep_lab,
     )
 

@@ -6,7 +6,10 @@ decides pass or fail from what the run recorded. It is the engine's answer to
 "does it stay up, stay flat and stay correct for as long as a release
 candidate would be deployed before anyone looks at it".
 
-It is run by a maintainer before each release candidate. A 72 hour run needs a
+It is run by a maintainer before each release candidate, against that
+candidate's published image: a soak of the release is the release's gate
+evidence, and a soak of a build from source is not
+([Soaking a release](#soaking-a-release)). A 72 hour run needs a
 dedicated host for three days, so no pull request and no scheduled job starts
 one. A short profile, `ci-smoke`, runs the same machinery in about ten
 minutes and proves the harness works.
@@ -294,16 +297,32 @@ the runner.
 
 ## Running it
 
-From the Actions tab, run the **soak** workflow and choose the profile `72h`.
-The job `72 hour soak (self-hosted, vtop-soak)` builds the engine image,
-runs the unit tests, runs the soak, writes the verdict to the job summary and
-uploads the evidence tarball as the artifact `soak-72h-evidence`.
+From the Actions tab, run the **soak** workflow, choose the profile `72h` and
+give `release_tag` the release candidate's tag (for example `v0.12.0-rc.2`).
+The job `72 hour soak (self-hosted, vtop-soak)` runs the unit tests, pulls
+and verifies the release's image (see below), runs the soak, writes the
+verdict and what was soaked to the job summary, and uploads the evidence
+tarball as the artifact `soak-72h-evidence`. With `release_tag` empty it
+builds the engine image from the dispatched commit instead, and says in a
+warning that the run is not a release's gate evidence.
 
-By hand, on the same host:
+```bash
+gh workflow run soak.yml -f profile=72h -f release_tag=v0.12.0-rc.2
+```
+
+By hand, on the same host or any host that meets the requirements (Docker,
+`python3`, and cosign v3 for the signature check):
+
+```bash
+docker compose build minio
+python3 benchmarks/soak/soak_driver.py --profile 72h --out /srv/soak \
+    --data-dir /srv/soak/data --engine-release v0.12.0-rc.2 --cosign cosign
+```
+
+To soak a build of a checkout instead, build the image and name it:
 
 ```bash
 docker build -f docker/Dockerfile -t vtop-engine:local .
-docker compose build minio
 python3 benchmarks/soak/soak_driver.py --profile 72h --out /srv/soak \
     --data-dir /srv/soak/data --build-engine-from vtop-engine:local
 ```
@@ -317,6 +336,37 @@ machine; leave them unset on the host that produces the evidence. `--subnet`
 gives the lab's network an explicit subnet, for a host whose Docker address
 pools are used up.
 
+### Soaking a release
+
+`--engine-release TAG` (the workflow's `release_tag`) soaks what the release
+published, not a rebuild of its source:
+
+1. The tag must look like a release tag, `vX.Y.Z` or `vX.Y.Z-rc.N`.
+2. The driver pulls `ghcr.io/allamiro/vtop-engine:X.Y.Z[-rc.N]`, the tag the
+   release workflow publishes (without the `v`), and reads the digest the
+   registry served. It refuses an image with no digest, or with more than one,
+   from that repository, and one whose version label is another release's.
+3. With `--cosign PATH` (the workflow always passes it), the image's signature
+   is verified on that digest against the release workflow at that tag
+   (`.github/workflows/release.yml@refs/tags/TAG`), the stricter check in
+   [Installing and verifying a release](RELEASE_VERIFICATION.md#container-image).
+   A signature that does not verify stops the run before anything starts.
+4. The soak's layer (the clock shim and its entrypoint) is built over
+   `ghcr.io/allamiro/vtop-engine@sha256:...`, the digest, never the tag, so
+   the tag cannot move under the run.
+
+What was soaked goes into `host.json` and `verdict.json` under `engine`: the
+tag, the image, the digest, the commit the image's label names, and whether
+the signature was verified. For a local image it is the image's name and id.
+`host.json` also records the commit of the harness that ran (`harness`).
+
+The harness comes from the checkout the driver runs from, which can be newer
+than the release (a fix to the soak after the tag). Run the `ci-smoke`
+profile against the release first (`-f profile=ci-smoke -f release_tag=...`
+in the workflow, or `--profile ci-smoke --engine-release ...` by hand): it
+proves, in about ten minutes, that this harness drives that release's image,
+before three days go into it.
+
 ### The `ci-smoke` profile
 
 `ci-smoke` runs the same driver in about ten minutes: 300 records a
@@ -329,7 +379,7 @@ reaches a verdict and the evidence tarball is written. **It is not evidence
 that the engine does not leak.**
 
 It runs on a GitHub-hosted runner when dispatched with the profile
-`ci-smoke`, and on a pull request that changes only the soak's own files (the
+`ci-smoke` (with `release_tag`, against that release's image), and on a pull request that changes only the soak's own files (the
 soak directory, the workflow, this page, and the docs navigation, limitations
 table, benchmark test paths and actionlint label file that a soak change also edits).
 
@@ -394,12 +444,12 @@ it. Everything the verdict rests on is in it:
 | `profile.json` | the profile the run used, which holds the thresholds |
 | `config/config.yaml` | the engine's configuration |
 | `docker-compose.soak.yml` | the lab |
-| `host.json` | the host: Docker version, operating system, CPUs and memory, the engine image |
+| `host.json` | the host: Docker version, operating system, CPUs and memory; what was soaked (`engine`: a release's tag, image digest and signature check, or a local image's id) and the harness's commit |
 | `samples.jsonl` | one record per sample: the raw series |
 | `events.jsonl` | every engine start and exit, fault, recovery, prune, audit and scrub, with times |
 | `raw/metrics-*.txt.gz` | the engine's full `/metrics`, hourly |
 | `finals.json` | the checks after the load stopped |
-| `verdict.json` | the evaluator's verdict, with the hashes of the three input files |
+| `verdict.json` | the evaluator's verdict, with the hashes of the three input files and, under `engine`, what was soaked |
 | `logs/*.log.gz` | the engine's, the producer's, Kafka's, MinIO's and the proxy's container logs |
 | `SHA256SUMS` | the checksum of every other file |
 
@@ -413,11 +463,18 @@ python3 benchmarks/soak/soak_eval.py --profile 72h --run-dir soak-72h-*/ \
 
 ### What to attach to a release
 
-When a 72 hour run passes on a release candidate, attach to the release:
+When a 72 hour run of a release candidate passes, attach to the release:
 
 1. the evidence tarball (`soak-72h-evidence`, from the workflow run);
-2. its `verdict.json`, and the line "72 hour soak: passed, run `<id>`, engine
-   image built from `<commit>`" in the release notes' verification section.
+2. its `verdict.json`, and the line "72 hour soak: passed, run `<id>`, image
+   `ghcr.io/allamiro/vtop-engine@<digest>` (`<tag>`, signature verified)" in
+   the release notes' verification section, with the digest and tag copied
+   from `verdict.json`'s `engine`.
+
+Only a run whose `engine.source` is `release`, whose tag is the release's (or
+its candidate's) and whose signature was verified is the gate's evidence. A
+soak of a build from source tells the maintainer something about that
+commit; it is not attached.
 
 Issue #726 closes at that point: its acceptance is a 72 hour run's host,
 config, raw metrics and verdict attached to a release. A run that fails is

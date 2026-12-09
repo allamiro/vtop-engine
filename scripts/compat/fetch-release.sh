@@ -7,6 +7,10 @@
 # Checks, in order, each failing closed:
 #   1. the tag is a final release (vX.Y.Z) with a published release (not a
 #      draft or a pre-release), and that release has an archive for TARGET;
+#      with FETCH_RELEASE_ALLOW_PRERELEASE=1, a release candidate's tag
+#      (vX.Y.Z-rc.N) and its published GitHub pre-release are accepted too,
+#      for the soaks that gate a release (#726, #727), which run the
+#      candidate itself; the compatibility cells never set it;
 #   2. the archive is listed in the release's SHA256SUMS, and its digest
 #      matches (a corrupted or swapped download);
 #   3. its Sigstore bundle verifies against the release workflow AT THAT TAG
@@ -28,7 +32,8 @@
 # Environment: GH_TOKEN for `gh`; COSIGN (default `cosign`) names the
 # binary, which must be cosign v3 or later: releases are signed in the new
 # bundle format, which cosign v2 cannot read; FETCH_RELEASE_REPO (default
-# allamiro/vtop-engine).
+# allamiro/vtop-engine); FETCH_RELEASE_ALLOW_PRERELEASE=1 accepts a
+# pre-release tag (see check 1).
 set -euo pipefail
 
 usage() { echo "usage: fetch-release.sh <tag> <cache-dir> [target]" >&2; exit 2; }
@@ -42,8 +47,21 @@ COSIGN="${COSIGN:-cosign}"
 log() { echo "[fetch-release/$TAG] $*" >&2; }
 fail() { echo "[fetch-release/$TAG] FAIL: $*" >&2; exit 1; }
 
-[[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] \
-  || fail "$TAG is not a final release tag (vX.Y.Z)"
+ALLOW_PRERELEASE="${FETCH_RELEASE_ALLOW_PRERELEASE:-0}"
+[[ "$ALLOW_PRERELEASE" == 0 || "$ALLOW_PRERELEASE" == 1 ]] \
+  || fail "FETCH_RELEASE_ALLOW_PRERELEASE must be 0 or 1, not '$ALLOW_PRERELEASE'"
+# The release workflow publishes a tag with a suffix (-rc.1) as a GitHub
+# pre-release and a bare vX.Y.Z as a final release, so the tag says which
+# state its release must be in.
+if [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+  WANT_STATE="draft=false prerelease=false"
+elif [[ "$ALLOW_PRERELEASE" == 1 && "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*$ ]]; then
+  WANT_STATE="draft=false prerelease=true"
+elif [[ "$ALLOW_PRERELEASE" == 1 ]]; then
+  fail "$TAG is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)"
+else
+  fail "$TAG is not a final release tag (vX.Y.Z)"
+fi
 VERSION="${TAG#v}"
 ASSET="vtop-engine-$VERSION-$TARGET.tar.gz"
 BUNDLE="$ASSET.sigstore.json"
@@ -59,8 +77,12 @@ download() {
   state="$(gh release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease \
     --jq '"draft=\(.isDraft) prerelease=\(.isPrerelease)"')" \
     || fail "cannot read the release of $TAG"
-  [[ "$state" == "draft=false prerelease=false" ]] \
-    || fail "$TAG is not a published final release ($state)"
+  if [[ "$state" != "$WANT_STATE" ]]; then
+    if [[ "$WANT_STATE" == *"prerelease=true" ]]; then
+      fail "$TAG is not a published pre-release ($state)"
+    fi
+    fail "$TAG is not a published final release ($state)"
+  fi
   names="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')" \
     || fail "cannot read the assets of $TAG"
   if ! grep -qxF "$ASSET" <<< "$names"; then
