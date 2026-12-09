@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use vtop_meta::command::{CommandEnvelope, NodeState, MAX_NODE_ADDR_BYTES};
+use vtop_meta::transport::MAX_AUDIT_TAIL_PER_READ;
 use vtop_meta::{
     resolve_endpoint, AdminCandidate, AdminClient, AdminStatusResponse, MetaNodeId,
     MetadataCommand, MetadataResponse, TlsMaterial, WireLogId,
@@ -153,6 +154,22 @@ pub enum MetaCommand {
         /// refused.
         #[arg(long, default_value_t = 5_000, value_parser = clap::value_parser!(u64).range(1..))]
         replica_timeout_ms: u64,
+    },
+    /// The tail of attributed commands (#706): who asked for each of the
+    /// last 1024 audited operator commands committed from metadata feature
+    /// level 9, as the replicated state keeps them - the verified
+    /// certificate identity, the address the leader saw, the node that
+    /// checked the certificate, the command's kind and request id, and
+    /// whether it applied. Read through the leader with an operator
+    /// certificate. With --json, one audit record per line (audit_version
+    /// 1, stage applied), which `vtopctl audit list --file` reads; keep the
+    /// output and pass its last log index as --after-index next time.
+    AuditTail {
+        #[command(flatten)]
+        common: MetaCommonArgs,
+        /// Only entries above this log index: where an earlier export ended.
+        #[arg(long, default_value_t = 0)]
+        after_index: u64,
     },
     /// Raise the metadata feature level (#554), enabling the command kinds up
     /// to it. Run it ONLY once every metadata voter runs a release that
@@ -1092,6 +1109,23 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             .await?;
             note_redirects(&client);
             print_membership_change(&response.membership, "membership changed", json)
+        }
+        MetaCommand::AuditTail {
+            common,
+            after_index,
+        } => {
+            let config = load_admin_config(&common.config)?;
+            let client = connect(&config)?;
+            let client_ref = &client;
+            let tail = read_whole_audit_tail(after_index, move |after| async move {
+                client_ref
+                    .read_audit_tail(after, MAX_AUDIT_TAIL_PER_READ as u32)
+                    .await
+            })
+            .await?;
+            note_redirects(&client);
+            print_audit_tail(&tail, json, &mut std::io::stdout().lock());
+            Ok(())
         }
         MetaCommand::Membership { common } => {
             let config = load_admin_config(&common.config)?;
@@ -2452,6 +2486,182 @@ fn placement_json(
         },
         "read_at_applied_index": placement.read_at_applied_index,
     })
+}
+
+/// The whole tail above `after_index`, read page after page (#706).
+#[derive(Debug, Default)]
+struct AuditTailRead {
+    feature_level: u32,
+    served_by: u64,
+    held: u32,
+    oldest_index: Option<u64>,
+    after_index: u64,
+    entries: Vec<vtop_meta::transport::AdminAuditTailEntry>,
+}
+
+/// Read every page of the tail above `after_index`. Each page starts after
+/// the last entry of the one before, so the read moves forward or stops: a
+/// page that is cut short yet carries nothing new is an error, never a loop.
+async fn read_whole_audit_tail<F, Fut>(
+    after_index: u64,
+    mut page: F,
+) -> Result<AuditTailRead, String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<
+            vtop_meta::transport::AdminReadAuditTailResponse,
+            vtop_meta::TransportError,
+        >,
+    >,
+{
+    let mut read = AuditTailRead {
+        after_index,
+        ..AuditTailRead::default()
+    };
+    let mut after = after_index;
+    // The most pages a tail the readers accept can fill (16384 entries at
+    // 256 a page), and one more.
+    for page_number in 0..65 {
+        let response = page(after).await.map_err(|error| {
+            if vtop_meta::transport::predates_audit_tail_read(&error) {
+                "this metadata tier predates the audit tail read (frame 34): nothing was read. \
+                 Upgrade the metadata nodes, or read their audit files (VTOP_AUDIT_LOG) with \
+                 `vtopctl audit list --file`"
+                    .to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+        if page_number == 0 {
+            read.feature_level = response.feature_level;
+            read.served_by = response.served_by;
+            read.held = response.held;
+            read.oldest_index = response.oldest_index;
+        }
+        let Some(last) = response.entries.last().map(|entry| entry.apply_index()) else {
+            if response.truncated {
+                return Err(format!(
+                    "the metadata node said more of the tail lies above log index {after} but \
+                     sent none of it; nothing after that index was read"
+                ));
+            }
+            return Ok(read);
+        };
+        read.entries.extend(response.entries);
+        if !response.truncated {
+            return Ok(read);
+        }
+        after = last;
+    }
+    Err(format!(
+        "the tail did not end after 65 pages; the read stopped at log index {after}. Run it \
+         again with --after-index {after}"
+    ))
+}
+
+/// What `vtopctl meta audit-tail` prints: with `json`, one audit record per
+/// entry and nothing else on stdout; otherwise a table. What the operator
+/// should know about the read (the level, what the tail no longer holds, an
+/// entry this build cannot show) goes to stderr in both forms.
+fn print_audit_tail(tail: &AuditTailRead, json: bool, out: &mut dyn std::io::Write) {
+    use vtop_meta::transport::AdminAuditTailEntry;
+    if tail.feature_level < vtop_meta::ATTRIBUTED_COMMANDS_FEATURE_LEVEL {
+        eprintln!(
+            "note: the cluster runs at feature level {}, so no actor is recorded in the \
+             replicated log and the tail is empty. The admin endpoints' audit files hold who \
+             asked. To record it durably, upgrade every metadata voter, data node and engine, \
+             then run vtopctl meta enable-features --level {}",
+            tail.feature_level,
+            vtop_meta::ATTRIBUTED_COMMANDS_FEATURE_LEVEL
+        );
+    }
+    // A full tail whose oldest entry lies above where this read started
+    // may have evicted entries no export read.
+    if let Some(oldest) = tail.oldest_index {
+        if tail.after_index > 0
+            && oldest > tail.after_index.saturating_add(1)
+            && tail.held as usize >= vtop_meta::AUDIT_TAIL_ENTRIES
+        {
+            eprintln!(
+                "warning: the tail is full and its oldest entry is at log index {oldest}, above \
+                 --after-index {}: entries attributed in between may have been evicted. The \
+                 metadata nodes' audit files hold their applied records",
+                tail.after_index
+            );
+        }
+    }
+    if !json {
+        let _ = writeln!(
+            out,
+            "{:<10} {:<24} {:<26} {:<9} {:<32} {:<16} {:<10} REQUEST_ID",
+            "LOG_INDEX", "TIME", "COMMAND", "OUTCOME", "REQUESTED_BY", "FROM", "VOUCHED_BY"
+        );
+    }
+    let mut unreadable = 0;
+    for entry in &tail.entries {
+        let (apply_index, record) = match entry {
+            AdminAuditTailEntry::Known {
+                apply_index,
+                record,
+            } => (*apply_index, record),
+            AdminAuditTailEntry::Newer {
+                apply_index,
+                reason,
+                ..
+            } => {
+                unreadable += 1;
+                eprintln!(
+                    "warning: the entry at log index {apply_index} was written by a newer \
+                     release ({reason}) and is not shown; upgrade vtopctl to read it"
+                );
+                continue;
+            }
+        };
+        let event = crate::audit::tail_event(apply_index, record, tail.served_by);
+        if json {
+            let _ = writeln!(out, "{}", event.to_json());
+        } else {
+            let param = |name: &str| {
+                event
+                    .params
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "-".into())
+            };
+            let outcome = match record.outcome {
+                vtop_meta::AttributedOutcome::Applied => "applied",
+                vtop_meta::AttributedOutcome::Rejected { .. } => "rejected",
+            };
+            let _ = writeln!(
+                out,
+                "{:<10} {:<24} {:<26} {:<9} {:<32} {:<16} {:<10} {}",
+                apply_index,
+                event.time,
+                param("command"),
+                outcome,
+                param("requested_by"),
+                param("requested_from"),
+                param("vouched_by"),
+                record.request_id
+            );
+        }
+    }
+    let shown = tail.entries.len() - unreadable;
+    eprintln!(
+        "{shown} entr{} above log index {} read from meta-{} (the tail holds {}{}){}",
+        if shown == 1 { "y" } else { "ies" },
+        tail.after_index,
+        tail.served_by,
+        tail.held,
+        tail.oldest_index
+            .map(|oldest| format!(", the oldest at log index {oldest}"))
+            .unwrap_or_default(),
+        tail.entries
+            .last()
+            .map(|last| format!("; next time pass --after-index {}", last.apply_index()))
+            .unwrap_or_default()
+    );
 }
 
 fn hex_lower(bytes: &[u8; 32]) -> String {
@@ -5020,5 +5230,155 @@ transport: plaintext
         std::env::remove_var(name);
         assert!(mac_key_from_env(name).unwrap_err().contains("missing"));
         assert!(mac_key_from_env(" ").unwrap_err().contains("non-empty"));
+    }
+
+    fn tail_entry(apply_index: u64) -> vtop_meta::transport::AdminAuditTailEntry {
+        vtop_meta::transport::AdminAuditTailEntry::Known {
+            apply_index,
+            record: vtop_meta::AuditEntryRecord {
+                request_id: Uuid::from_u128(u128::from(apply_index)),
+                issued_at_ms: 1_794_657_600_000,
+                attribution: vtop_meta::Attribution {
+                    actor: vtop_meta::CommandActor::Named("ops-alice".to_owned()),
+                    peer: Some("192.0.2.44".parse().unwrap()),
+                    vouched_by: 1,
+                    recorded_at_ms: 1_794_657_600_250,
+                },
+                subject_kind: 3,
+                subject_digest: [0x5a; 32],
+                outcome: vtop_meta::AttributedOutcome::Applied,
+            },
+        }
+    }
+
+    /// A tail of `indices` served `per_page` at a time above `after`, as a
+    /// level-9 leader answers.
+    fn tail_page(
+        indices: &[u64],
+        after: u64,
+        per_page: usize,
+    ) -> vtop_meta::transport::AdminReadAuditTailResponse {
+        let above: Vec<u64> = indices.iter().copied().filter(|i| *i > after).collect();
+        vtop_meta::transport::AdminReadAuditTailResponse {
+            feature_level: vtop_meta::ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
+            served_by: 1,
+            held: indices.len() as u32,
+            oldest_index: indices.first().copied(),
+            truncated: above.len() > per_page,
+            read_at_applied_index: 900,
+            entries: above
+                .iter()
+                .take(per_page)
+                .map(|i| tail_entry(*i))
+                .collect(),
+        }
+    }
+
+    /// #706: the export reads every page, each starting after the last entry
+    /// of the one before, and takes what the read stands on from the first.
+    #[tokio::test]
+    async fn the_whole_tail_is_read_page_after_page() {
+        use std::cell::RefCell;
+        let indices = [3, 5, 7, 9, 11, 13];
+        let asked = RefCell::new(Vec::new());
+        let read = read_whole_audit_tail(4, |after| {
+            asked.borrow_mut().push(after);
+            let page = tail_page(&indices, after, 2);
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(asked.into_inner(), vec![4, 7, 11]);
+        let read_indices: Vec<u64> = read.entries.iter().map(|e| e.apply_index()).collect();
+        assert_eq!(read_indices, vec![5, 7, 9, 11, 13]);
+        assert_eq!(
+            (read.served_by, read.held, read.oldest_index),
+            (1, 6, Some(3))
+        );
+        assert_eq!(read.after_index, 4);
+    }
+
+    /// #706: a page cut short that carries nothing is an error, never a
+    /// loop; an older tier is told apart from any other failure and the
+    /// operator is told where the actors still are.
+    #[tokio::test]
+    async fn an_empty_cut_page_and_an_older_tier_stop_the_read() {
+        let stuck = read_whole_audit_tail(0, |_| async {
+            let mut page = tail_page(&[], 0, 0);
+            page.truncated = true;
+            Ok(page)
+        })
+        .await
+        .unwrap_err();
+        assert!(stuck.contains("sent none of it"), "{stuck}");
+
+        let old = read_whole_audit_tail(0, |_| async {
+            Err(vtop_meta::TransportError::Protocol(
+                vtop_meta::TransportError::UnexpectedKind(
+                    vtop_meta::transport::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+                )
+                .to_string(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(old.contains("predates the audit tail read"), "{old}");
+        assert!(old.contains("vtopctl audit list --file"), "{old}");
+
+        let other = read_whole_audit_tail(0, |_| async {
+            Err(vtop_meta::TransportError::Unauthorized(
+                "unauthorized".to_owned(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(!other.contains("predates"), "{other}");
+    }
+
+    /// #706: `--json` writes one `audit_version` 1 record per entry and
+    /// nothing else to stdout, so `vtopctl audit list --file` reads the
+    /// export; an entry from a newer release is left out, not guessed at.
+    #[test]
+    fn the_json_export_is_one_version_1_record_per_entry() {
+        use vtop_observe::audit::{read_record, ReadRecord};
+        let mut read = AuditTailRead {
+            feature_level: vtop_meta::ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
+            served_by: 2,
+            held: 3,
+            oldest_index: Some(5),
+            after_index: 0,
+            entries: vec![tail_entry(5), tail_entry(9)],
+        };
+        read.entries
+            .push(vtop_meta::transport::AdminAuditTailEntry::Newer {
+                apply_index: 12,
+                bytes: vec![0; 8],
+                reason: "unknown attribution subject tag 2".to_owned(),
+            });
+        let mut out = Vec::new();
+        print_audit_tail(&read, true, &mut out);
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        for (line, index) in lines.iter().zip([5u64, 9]) {
+            let ReadRecord::V1(event) = read_record(line) else {
+                panic!("not a v1 record: {line}");
+            };
+            assert_eq!(event.correlation.log_index, Some(index));
+            assert_eq!(
+                event.params.get("requested_by").map(String::as_str),
+                Some("certificate:ops-alice")
+            );
+            assert_eq!(event.engine.as_deref(), Some("meta-2"));
+        }
+
+        let mut table = Vec::new();
+        print_audit_tail(&read, false, &mut table);
+        let table = String::from_utf8(table).unwrap();
+        assert!(table.starts_with("LOG_INDEX"), "{table}");
+        assert_eq!(table.lines().count(), 3, "{table}");
+        assert!(table.contains("CreateTopic"), "{table}");
+        assert!(table.contains("certificate:ops-alice"), "{table}");
+        assert!(table.contains("192.0.2.44"), "{table}");
     }
 }

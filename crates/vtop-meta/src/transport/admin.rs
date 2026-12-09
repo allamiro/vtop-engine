@@ -146,6 +146,17 @@ pub trait AdminHandler: Send + Sync {
             "this admin handler does not serve cluster version reads".to_owned(),
         ))
     }
+    /// Linearizable read of the tail of attributed commands (#706): who asked
+    /// for each of the last audited operator commands. Defaulted to a
+    /// refusal, as the others are.
+    async fn read_audit_tail(
+        &self,
+        _request: crate::transport::wire::AdminReadAuditTailRequest,
+    ) -> TransportResult<crate::transport::wire::AdminReadAuditTailResponse> {
+        Err(TransportError::Protocol(
+            "this admin handler does not serve audit tail reads".to_owned(),
+        ))
+    }
 }
 
 /// Admin server, with or without TLS.
@@ -467,6 +478,17 @@ pub fn predates_cluster_versions_read(error: &TransportError) -> bool {
         .to_string())
 }
 
+/// Whether `error` is a metadata node refusing the audit-tail read because
+/// it predates it (#706): its dispatcher's unknown-kind refusal, which is all
+/// an older node can say about kind 34.
+pub fn predates_audit_tail_read(error: &TransportError) -> bool {
+    matches!(error, TransportError::Protocol(message)
+        if *message == TransportError::UnexpectedKind(
+            crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ
+        )
+        .to_string())
+}
+
 /// Whether metadata refused a promotion report BECAUSE it carries lineage
 /// verdicts (#577), so the same report without them is the one to send.
 ///
@@ -740,6 +762,20 @@ async fn dispatch_admin(
             let response = handler.read_cluster_versions(request).await?;
             Ok(VtpmFrame {
                 kind: crate::transport::wire::KIND_ADMIN_READ_CLUSTER_VERSIONS_RESP,
+                payload: response.encode()?,
+            })
+        }
+        crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ => {
+            let request =
+                crate::transport::wire::AdminReadAuditTailRequest::decode(&frame.payload)?;
+            // Operator-only, unlike the other reads (#706): the tail names
+            // operators and the addresses they came from, and no node needs
+            // it. A refused read changes nothing and is not replicated; the
+            // caller is told why.
+            authorize(authorizer.authorize_cluster(identity))?;
+            let response = handler.read_audit_tail(request).await?;
+            Ok(VtpmFrame {
+                kind: crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_RESP,
                 payload: response.encode()?,
             })
         }
@@ -1368,7 +1404,6 @@ impl AdminClient {
         &self,
         include_nodes: bool,
     ) -> TransportResult<crate::transport::wire::AdminReadClusterVersionsResponse> {
-        use std::sync::atomic::Ordering;
         let request = VtpmFrame {
             kind: crate::transport::wire::KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ,
             payload: crate::transport::wire::AdminReadClusterVersionsRequest { include_nodes }
@@ -1383,13 +1418,61 @@ impl AdminClient {
             )),
             other => Err(TransportError::UnexpectedKind(other)),
         };
+        self.round_trip_past_older(request, decode, predates_cluster_versions_read)
+            .await
+    }
+
+    /// Linearizable read of the tail of attributed commands above
+    /// `after_index` (#706), at most `limit` entries (the server clamps it to
+    /// [`crate::transport::wire::MAX_AUDIT_TAIL_PER_READ`]). Operator
+    /// certificates only.
+    ///
+    /// A metadata node that predates the read refuses its kind; every other
+    /// member is asked before that is believed, as for the cluster-versions
+    /// read, and then it arrives as an error [`predates_audit_tail_read`]
+    /// recognizes.
+    pub async fn read_audit_tail(
+        &self,
+        after_index: u64,
+        limit: u32,
+    ) -> TransportResult<crate::transport::wire::AdminReadAuditTailResponse> {
+        let request = VtpmFrame {
+            kind: crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+            payload: crate::transport::wire::AdminReadAuditTailRequest { after_index, limit }
+                .encode(),
+        };
+        let decode = |frame: VtpmFrame| match frame.kind {
+            crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_RESP => Ok(
+                crate::transport::wire::AdminReadAuditTailResponse::decode(&frame.payload)?,
+            ),
+            KIND_ADMIN_ERROR => Err(TransportError::Protocol(
+                AdminError::decode(&frame.payload)?.message,
+            )),
+            other => Err(TransportError::UnexpectedKind(other)),
+        };
+        self.round_trip_past_older(request, decode, predates_audit_tail_read)
+            .await
+    }
+
+    /// Send `request` as [`Self::round_trip`] does, and when the node that
+    /// answers refuses it because it predates the request (`predates`), ask
+    /// every other member before believing that.
+    ///
+    /// A node that predates a read refuses it with a plain error, not a
+    /// redirect, so the walk in `round_trip` stops at it: an older learner
+    /// or a stale endpoint listed first would fail a read the leader can
+    /// serve (review of #634). Every member that answered predating it is
+    /// the only case that returns the refusal.
+    async fn round_trip_past_older<T>(
+        &self,
+        request: VtpmFrame,
+        decode: impl Fn(VtpmFrame) -> TransportResult<T>,
+        predates: fn(&TransportError) -> bool,
+    ) -> TransportResult<T> {
+        use std::sync::atomic::Ordering;
         let (first, frame) = self.round_trip_indexed(request.clone()).await?;
         let refusal = decode(frame);
-        // A node that predates the read refuses it with a plain error, not a
-        // redirect, so the walk above stops at it - an older learner or a
-        // stale endpoint listed first would fail the read the leader can
-        // serve (review). Ask every other member before believing it.
-        if !matches!(&refusal, Err(error) if predates_cluster_versions_read(error)) {
+        if !matches!(&refusal, Err(error) if predates(error)) {
             return refusal;
         }
         let candidates = self.candidates.len();
@@ -1413,7 +1496,7 @@ impl AdminClient {
                     }
                     None => {
                         let answer = decode(frame);
-                        if !matches!(&answer, Err(error) if predates_cluster_versions_read(error)) {
+                        if !matches!(&answer, Err(error) if predates(error)) {
                             if answer.is_ok() {
                                 // Prefer the member that could answer, not
                                 // the one that refused.
@@ -1427,7 +1510,7 @@ impl AdminClient {
             }
             next = (0..candidates).find(|index| !asked[*index]);
         }
-        // Every member that answered predates the read.
+        // Every member that answered predates the request.
         refusal
     }
 
@@ -2094,6 +2177,104 @@ mod tests {
         assert_eq!(predates_replica_set_read(), "unexpected response kind 27");
     }
 
+    /// The refusal a metadata node that predates the audit-tail read sends
+    /// for it (#706), pinned to the text released servers emit for an
+    /// unknown request kind, so `vtopctl meta audit-tail` can say the tier
+    /// is older instead of printing a bare protocol error.
+    #[test]
+    fn an_older_servers_refusal_of_the_audit_tail_read_is_recognized() {
+        assert!(predates_audit_tail_read(&TransportError::Protocol(
+            "unexpected response kind 34".to_owned()
+        )));
+        assert!(!predates_audit_tail_read(&TransportError::Protocol(
+            "unexpected response kind 29".to_owned()
+        )));
+        assert!(!predates_audit_tail_read(&TransportError::Unauthorized(
+            "unexpected response kind 34".to_owned()
+        )));
+    }
+
+    /// #706: the tail names operators and the addresses they came from, so
+    /// it is read with an operator certificate only. A node's certificate
+    /// and a named non-operator are refused before the handler is entered;
+    /// a configured operator reads it.
+    #[tokio::test]
+    async fn the_audit_tail_is_read_by_operators_only() {
+        for refused in [NODE_A.to_string(), "ops-mallory".to_owned()] {
+            let (client, handler, task) = live_endpoint(
+                AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
+                &refused,
+            )
+            .await;
+            let message = client
+                .read_audit_tail(0, 256)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("unauthorized"), "{refused}: {message}");
+            assert_eq!(handler.tail_reads.load(Ordering::SeqCst), 0, "{refused}");
+            // An ordinary read on the same connection is still served.
+            client.status().await.unwrap();
+            task.abort();
+        }
+
+        let (client, handler, task) = live_endpoint(
+            AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
+            "ops-alice",
+        )
+        .await;
+        let read = client.read_audit_tail(7, 256).await.unwrap();
+        assert_eq!(
+            read.read_at_applied_index, 7,
+            "the request reached the handler"
+        );
+        assert_eq!(handler.tail_reads.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    /// #706: like the cluster-versions read, an audit-tail read moves past a
+    /// node that predates it to one that serves it, and reports the tier as
+    /// older only when every node refuses.
+    #[tokio::test]
+    async fn an_audit_tail_read_walks_past_a_node_that_predates_it() {
+        let predating = answering(VtpmFrame {
+            kind: KIND_ADMIN_ERROR,
+            payload: AdminError {
+                message: TransportError::UnexpectedKind(
+                    crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+                )
+                .to_string(),
+                not_leader: None,
+            }
+            .encode()
+            .unwrap(),
+        })
+        .await;
+        let current = answering(VtpmFrame {
+            kind: crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_RESP,
+            payload: crate::transport::wire::AdminReadAuditTailResponse {
+                feature_level: 9,
+                served_by: 2,
+                held: 0,
+                oldest_index: None,
+                truncated: false,
+                read_at_applied_index: 3,
+                entries: Vec::new(),
+            }
+            .encode()
+            .unwrap(),
+        })
+        .await;
+
+        let client = candidates(&[(1, predating), (2, current)]);
+        let read = client.read_audit_tail(0, 256).await.unwrap();
+        assert_eq!(read.served_by, 2);
+
+        let only_old = candidates(&[(1, predating)]);
+        let error = only_old.read_audit_tail(0, 256).await.unwrap_err();
+        assert!(predates_audit_tail_read(&error), "{error}");
+    }
+
     /// #732 (M6): the admin plane serves at most `max_admin_connections`;
     /// the connection over the cap is closed at accept and counted.
     #[tokio::test]
@@ -2139,6 +2320,7 @@ mod tests {
     struct CountingHandler {
         proposals: AtomicUsize,
         membership_changes: AtomicUsize,
+        tail_reads: AtomicUsize,
     }
 
     #[async_trait]
@@ -2213,6 +2395,22 @@ mod tests {
                 fencing_epoch: 0,
                 lease: None,
                 read_at_applied_index: 0,
+            })
+        }
+
+        async fn read_audit_tail(
+            &self,
+            request: crate::transport::wire::AdminReadAuditTailRequest,
+        ) -> TransportResult<crate::transport::wire::AdminReadAuditTailResponse> {
+            self.tail_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::transport::wire::AdminReadAuditTailResponse {
+                feature_level: 8,
+                served_by: 1,
+                held: 0,
+                oldest_index: None,
+                truncated: false,
+                read_at_applied_index: request.after_index,
+                entries: Vec::new(),
             })
         }
     }

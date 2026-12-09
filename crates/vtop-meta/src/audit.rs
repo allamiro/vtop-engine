@@ -35,8 +35,12 @@
 //!   purged past a frontier that fell behind) cannot be re-derived on that
 //!   replica: one `audit.gap` record names the range instead.
 //!
-//! The actor is in the edge record only: making it durable in the
-//! replicated log is a format change of its own (a later issue).
+//! Below feature level 9 the actor is in the edge record only. From level 9
+//! the leader commits it with the command (#850), every applied record
+//! carries it ([`attribution_params`]), and the cluster state keeps the last
+//! [`crate::AUDIT_TAIL_ENTRIES`] of them, which an operator reads back with
+//! the audit-tail read ([`tail_subject`] names what each entry is recorded
+//! under).
 //!
 //! # Why a hook
 //!
@@ -712,6 +716,21 @@ pub fn is_attributed_when_audited(identity: &AdminIdentity, command: &MetadataCo
     )
 }
 
+/// The action and the command name an exported tail entry (#706) of a
+/// command of wire kind `kind` is recorded under: those [`command_audit`]
+/// gives the command itself, so an exported entry and the applied records of
+/// the same command agree. `None` for a kind this build does not know.
+pub fn tail_subject(kind: u16) -> Option<(AuditAction, &'static str)> {
+    let name = crate::command::command_kind_name(kind)?;
+    let action = match name {
+        "SetFeatureLevel" => AuditAction::ClusterEnableFeatures,
+        "CreateTopic" => AuditAction::ClusterCreateTopic,
+        "AttestUnprovenPromotion" => AuditAction::PromotionAttest,
+        _ => AuditAction::ClusterPropose,
+    };
+    Some((action, name))
+}
+
 /// The parameters an applied record carries when its entry was attributed
 /// (#706): who asked, from where, and which node checked the certificate.
 ///
@@ -874,5 +893,33 @@ mod attribution_param_tests {
         for (attribution, expected) in cases {
             assert_eq!(attribution_params(&attribution), expected);
         }
+    }
+
+    /// #706: an exported tail entry is recorded under the action and the
+    /// command name the command's own records carry, for every audited
+    /// command, so `audit list --action` finds both.
+    #[test]
+    fn a_tail_entry_is_recorded_as_its_command_is() {
+        let mut audited = 0;
+        for command in crate::command::tests::every_command() {
+            let Some(audit) = command_audit(&command) else {
+                continue;
+            };
+            if matches!(command, MetadataCommand::Attributed { .. }) {
+                continue;
+            }
+            let encoded = command.encode().unwrap();
+            let kind = u16::from_be_bytes([encoded[0], encoded[1]]);
+            assert_eq!(
+                tail_subject(kind),
+                Some((audit.action, audit.command)),
+                "{}",
+                audit.command
+            );
+            audited += 1;
+        }
+        assert!(audited > 10, "only {audited} audited commands were checked");
+        assert_eq!(tail_subject(0), None);
+        assert_eq!(tail_subject(u16::MAX), None);
     }
 }

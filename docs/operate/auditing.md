@@ -225,8 +225,9 @@ Every failure is counted on `vtop_audit_write_failures_total{sink}`.
 vtopctl audit list --config /etc/vtop/config.yaml
 # An audit file a node or an engine wrote:
 vtopctl audit list --file /var/log/vtop/audit.jsonl --action cluster.membership
-# Filters: --since/--until (RFC 3339), --actor (name, uid or sudo user),
-# --action, --target (id or kind), --outcome; --limit (the newest N, default 100).
+# Filters: --since/--until (RFC 3339), --actor (name, uid, sudo user, or who
+# asked on an applied record), --action, --target (id or kind), --outcome;
+# --limit (the newest N, default 100).
 vtopctl --json audit list --config /etc/vtop/config.yaml --outcome refused
 ```
 
@@ -243,6 +244,67 @@ In Loki, with JSON logs:
 A cluster command is read from each metadata node's audit file (or log
 stream): the edge record of the node that served the request and the applied
 records of every replica, joined by `correlation.request_id`.
+
+`--actor ops-alice` matches a record whose actor is `ops-alice` and an applied
+record whose `requested_by` is `certificate:ops-alice` (#706), so one filter
+finds the edge record and every replica's applied records of the same
+command; `--actor certificate:ops-alice` matches the applied ones only. The
+table's ACTOR column names who asked first on an applied record:
+`certificate:ops-alice via node meta-2 (applying replica)`.
+
+### Reading the tail from the cluster
+
+From level 9 the cluster state itself holds who asked for each of the last
+1024 attributed commands (see "The actor in the replicated log" above). Read
+it through the leader with an operator certificate:
+
+```bash
+vtopctl meta audit-tail --config /etc/vtop/admin.yaml
+# Keep it as audit records, and read them like any audit file:
+vtopctl --json meta audit-tail --config /etc/vtop/admin.yaml > tail-$(date +%F).jsonl
+vtopctl audit list --file tail-$(date +%F).jsonl --actor ops-alice
+# Next time, only what was attributed since:
+vtopctl --json meta audit-tail --config /etc/vtop/admin.yaml --after-index 812
+```
+
+The table shows each entry's log index, time, command, whether the state
+machine applied or rejected it, `requested_by`, `requested_from`,
+`vouched_by` and request id, oldest first. With `--json`, stdout carries one
+`audit_version` 1 record per entry and nothing else: `stage: applied`, the
+metadata node that served the read as the actor (`meta-<id>`, `source:
+raft`), the action the command is recorded under (`cluster.create_topic`,
+`cluster.enable_features`, `promotion.attest`, else `cluster.propose`),
+target `cluster`, `params.command` and the three attribution parameters,
+`correlation.request_id` and `log_index`. Its `time` is the entry's
+`issued_at_ms`, or the leader's clock when the proposer stamped none; never
+the time of the export. A rejected entry is `outcome: failure` with the error
+kind in `reason`. The tail keeps no parameters: the applied records with the
+same `request_id` and `log_index` carry them.
+
+What the read stands on goes to stderr: the number of entries read, the node
+that served them, how many the tail holds, the oldest log index, and the
+`--after-index` to pass next time. The read is linearizable: a follower
+redirects it to the leader, and it pages through the tail 256 entries at a
+time. It writes no audit record of its own.
+
+* It is authorized like bootstrap and membership changes: the tail names
+  operators and the addresses they came from, so under an enforcing
+  `admin_authorization` only a Common Name in `operator_common_names` reads
+  it. A data node's certificate or any other name is refused (`... is not a
+  configured operator ...`). Without `admin_authorization`, every CA-signed
+  client may, as with every other admin command.
+* Below level 9 the tail is empty and the command says so, naming the level
+  and the `enable-features` step. The admin endpoints' audit files hold who
+  asked.
+* The tail is 1024 entries, evicted oldest first. When it is full and its
+  oldest entry lies above `--after-index`, the command warns that entries in
+  between may have been evicted; their applied records are in the metadata
+  nodes' audit files. Export before 1024 more commands are attributed.
+* An entry written by a newer release is named on stderr and left out, never
+  guessed at: upgrade `vtopctl` to read it.
+* A metadata tier older than this read answers `this metadata tier predates
+  the audit tail read (frame 34): nothing was read`. Upgrade the metadata
+  nodes, or read their audit files with `vtopctl audit list --file`.
 
 ## Tamper evidence
 
@@ -331,6 +393,13 @@ worth a look only when no node was added or replaced.
   releases ignore it. The record gains `replayed` and `correlation.log_term`
   and the action `audit.gap`, all additions to `audit_version` 1: an older
   `vtopctl audit list` prints an `audit.gap` record as stored, with a warning.
+* The audit-tail read (#706) is two new admin frames, kind 34 (request) and 35
+  (response), on the metadata admin endpoint. An older metadata node answers
+  kind 34 as an unknown kind, and `vtopctl meta audit-tail` says the tier
+  predates the read instead of failing obscurely; no other command changes.
+  Each entry in the response carries the bytes the snapshot stores for it,
+  each with its own length, so an entry a newer release writes is skipped
+  and named, not misread. No Raft entry or snapshot changes.
 * An older engine or node writes no audit records: in a mixed fleet the trail
   is only as complete as its least-upgraded node.
 * An older release opening an upgraded SQLite file or PostgreSQL database
