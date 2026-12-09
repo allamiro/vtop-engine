@@ -19,7 +19,8 @@ table DML only.
 Each major is a leg of the job `postgres backend (battery)` in
 `.github/workflows/postgres-matrix.yml`, run against the official
 `postgres:<major>` image pinned by digest there, in one place. All four run
-every night (00:47 UTC) on `main`, and on a manual dispatch. A pull request
+every night (00:47 UTC) on `main`, and on a manual dispatch that names no
+majors (a dispatch may name a subset). A pull request
 whose change the `postgres` path filter in `.github/workflows/ci.yml` matches
 (the state store, `vtop-core`, the two test files, the build files and
 `ci.yml`) runs the oldest and the newest major, 15 and 18, as the checks
@@ -47,13 +48,16 @@ last refreshed; other minors of the same major are not run. The end dates
 are PostgreSQL's own [versioning policy](https://www.postgresql.org/support/versioning/),
 read on 2026-11-14.
 
-PostgreSQL 15 is the oldest supported major. PostgreSQL 14 left upstream
-support on 2026-11-12; v0.11.0 kept it, and v0.12.0 drops it: its CI leg and
-its row were removed together, and the v0.12.0 upgrade notes say so.
-PostgreSQL 14 and older are not supported: no CI leg runs them. The engine
-does not check the server's major when it connects, so it does not refuse a
-PostgreSQL 14 server; it is untested there. Move such a ledger to a supported
-major before upgrading VTOP (outside the matrix, see below).
+From v0.12.0, PostgreSQL 15 is the oldest supported major. PostgreSQL 14
+left upstream support on 2026-11-12; v0.11.0 kept it, and v0.12.0 drops it:
+its CI leg and its row were removed together on `main`, and the v0.12.0
+upgrade notes say so. Until v0.12.0 is released, v0.11.x stays supported
+([support policy](SUPPORT.md)) and stays supported on PostgreSQL 14, which
+its release was tested on. For v0.12.0, PostgreSQL 14 and older are not
+supported: no CI leg runs them. The engine does not check the server's major
+when it connects, so it does not refuse a PostgreSQL 14 server; it is
+untested there. Move such a ledger to a supported major before upgrading to
+v0.12.0 (outside the matrix, see below).
 
 A major is added to the CI matrix first and listed here once its leg passes.
 One is dropped in the first release after its upstream end of life, named in
