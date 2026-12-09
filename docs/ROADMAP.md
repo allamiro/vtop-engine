@@ -1597,6 +1597,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
     - A committed mark never reaches a follower ahead of the append it covers, and every round is queued on every follower before the quorum is awaited (#957).
   - The next commit group's local append and fsync overlap the previous group's replication. Rounds still go one at a time, in offset order, with at most two groups in flight (#948). Group commit stays off by default (#752).
   - From metadata feature level 9, each replica's applied audit record of an attributed cluster command carries `requested_by`, `requested_from` and `vouched_by`, read from the committed entry (#940).
+  - Metadata-leader elections no longer stall (#991). Two survivors of a lost leader could split the vote in lock-step for tens of seconds, because each node's election timeout was drawn once per process. Each campaign is now followed by a freshly drawn hold before the node may campaign again. A heartbeat that misses its 60 ms deadline is now a timeout retried on the next heartbeat, not an unreachable peer backed off for 500 ms, so a follower no longer goes quiet long enough to campaign and depose a healthy leader. Vote granting is unchanged. In a before/after campaign of scenarios 06 and 07 (about 3,000 runs each), the slowest elections, 8 to 22 s on the old build, did not occur.
   - A Kafka client follows a failover in every shape the chart deploys (#945, #947). A Fetch to a promoted node whose boundary is not yet proven is answered `OFFSET_NOT_AVAILABLE`, which consumers retry. It used to be `REQUEST_TIMED_OUT`, on which the JVM consumer ended.
 - **Drills, tests and measurements.**
   - Disaster-recovery drills, each following its runbook against a lab of real parts, run nightly (#943): a lost ledger with no backup, a lost bucket, a lost region, a full disk, a verification failure and a key rotation. Runbook corrections came from a desk run (#944).
@@ -1637,7 +1638,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
 - **Helm chart 0.7.3** (from 0.7.2; `appVersion` 0.12.0-rc.1). No template or values change.
 - **Known open.**
   - The [release gate](reference/release-gate.md) evaluated for this candidate: 17 met, 9 partial, 4 not met.
-    - A4: the 24-hour campaign's metadata-leader election stalls are not fixed yet.
+    - A4: the 24-hour campaign's metadata-leader election stalls are fixed (#991), and stay partial until a full campaign with the fix is green.
     - A5: the `vtop-state` mutation gate fell below its threshold after #972.
     - B4: a gateway test on the macOS x86_64 nightly leg times out.
   - #726: a new 72-hour engine soak against this candidate is to run. #727: the 7-day cluster-plane soak has not run.
