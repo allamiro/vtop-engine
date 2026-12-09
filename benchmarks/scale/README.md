@@ -16,8 +16,18 @@ or builds engine code.
 
 After the archive the ledger's row count and file sizes (`state.db` and its WAL) and the store's files and
 bytes are recorded. Peak memory is `wait4`'s `ru_maxrss` for the process: the kernel's own peak, not a sample.
-A step is `ok` only if it exits 0 and its output accounts for every file; otherwise it is a `failed` row with
-the reason and the point's later steps are `skipped`. A failed point is kept: it is where the tested range ends.
+A step is `ok` only if it exits 0 and its output shows it did its whole job (every source discovered, every
+file committed to its end, an idle pass that reports `no records available`, every file's source unit audited,
+every committed batch scrubbed); otherwise it is a `failed` row with the reason. A failed archive leaves the
+point's later steps nothing to read, so they are `skipped`; any other failed step does not stop the rest. A
+failed point is kept, and the harness still attempts the plan's later points: "tested up to" on the page is
+the largest point at which a step passed, and a larger failed point is named beside it.
+
+The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
+poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing with the ledger (files / 100,000 s)
+to 10 s at a million. Each archive row's detail names its interval. The measured processes run without `RUST_LOG` or any `VTOP_*` or `OTEL_*`
+variable from the caller's environment (a metrics listener, an OTLP export or a failpoint would be load the
+run does not record); `environment.json` says so.
 
 ## Run it
 
@@ -36,8 +46,8 @@ engine's file, ledger, upload or CLI code), `files` (1,000 to 1,000,000 files of
 
 Refused, exit 2, before anything is written: no executable `vtopctl` or one whose `--version` fails; an unknown
 profile; more than 1,000,000 files or 4 GiB a file, or a size that is not a whole number of lines; an existing
-run directory; less free space or fewer free inodes than the largest point may need; a Python whose SQLite
-has no JSON functions.
+run directory; less free space or fewer free inodes than the largest point may need (counting each source's
+six partition directories in the store); a Python whose SQLite has no JSON functions.
 
 ## Output
 

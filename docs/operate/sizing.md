@@ -5,6 +5,8 @@ What file count and data volume cost the engine, as measured, with the range eac
 
 The unmeasured starting points for the engine, the state store, the object store and Kafka are in section 11 of [Production HA](../PRODUCTION_HA.md); where a row here and a starting point there disagree, the row is the measurement.
 
+The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing with the ledger to 10 s at a million. Each archive step's detail names the interval it was polled at.
+
 ## Measured
 
 > [!NOTE]
@@ -16,7 +18,7 @@ No figure is given for these; each needs a measurement committed before this pag
 
 - **File count and data volume** (discovery, archive, coverage audit and scrub cost, ledger size, memory): the harness exists, no run is committed.
 - **Records per second per engine core**: no committed run reports throughput per core.
-- **Memory per Kafka partition or per stream at steady state**: the scale runs record each command's peak memory against the file count, not memory per stream over time.
+- **Memory per Kafka partition or per stream at steady state**: the scale runs record each command's peak memory against file count and data volume, not memory per stream over time.
 - **Ledger growth with pruning (`vtopctl prune-ledger`) over time**: no run prunes.
 - **Kafka partitions per engine**: no run varies the partition count against one engine.
 - **Cluster disk and network per range**: no run measures the cluster plane's per-range cost.
