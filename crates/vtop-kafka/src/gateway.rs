@@ -3599,6 +3599,27 @@ mod tests {
         );
     }
 
+    /// A connection that a request was answered on, opened again and again
+    /// until one is, or `None` once `limit` has passed. For a slot a closed
+    /// session gives back: the permit is released when the session's task
+    /// ends, not when the client sees the close.
+    async fn served_within(addr: SocketAddr, limit: Duration) -> Option<TcpStream> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            if exchange(&mut socket, &request(18, 0, 2, &[]))
+                .await
+                .is_some()
+            {
+                return Some(socket);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// A silent session is closed at `idle_timeout` and its slot freed
     /// (threat K5, #730). Without the limit a client that connects and says
     /// nothing holds a session slot for as long as it likes, and
@@ -3609,12 +3630,14 @@ mod tests {
     #[tokio::test]
     async fn a_silent_session_is_closed_at_the_idle_timeout_and_its_slot_freed() {
         let idle = Duration::from_millis(300);
-        let (addr, _stop) = start_with(Arc::new(MemoryBridge::with_topics(["events"])), |c| {
-            c.max_sessions = 1;
-            c.idle_timeout = idle;
-        })
-        .await;
         for spoke_first in [false, true] {
+            // A gateway per case, so no slot from the previous case is
+            // still being given back when this one connects.
+            let (addr, _stop) = start_with(Arc::new(MemoryBridge::with_topics(["events"])), |c| {
+                c.max_sessions = 1;
+                c.idle_timeout = idle;
+            })
+            .await;
             let mut silent = TcpStream::connect(addr).await.unwrap();
             if spoke_first {
                 assert!(
@@ -3644,18 +3667,15 @@ mod tests {
                 waited < Duration::from_secs(3),
                 "closed after {waited:?}, long past the {idle:?} idle limit (spoke first: {spoke_first})"
             );
-            // The slot is back: the next session is served. The accept loop
-            // releases it when the session task ends, so allow it a moment.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut next = TcpStream::connect(addr).await.unwrap();
+            // The slot is back: the next session is served. The permit is
+            // released when the session task ends, a moment after the close
+            // the client saw, so retry until served, within a bound.
+            let freed = served_within(addr, Duration::from_secs(3)).await;
             assert!(
-                exchange(&mut next, &request(18, 0, 2, &[]))
-                    .await
-                    .is_some(),
-                "the slot the silent session held serves the next client (spoke first: {spoke_first})"
+                freed.is_some(),
+                "the slot the silent session held serves the next client within 3 s \
+                 (spoke first: {spoke_first})"
             );
-            drop(next);
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
