@@ -6,10 +6,11 @@
 
 > **Not yet reviewed by the other tools' maintainers.** The configurations and results on this page have not been reviewed by the maintainers of the other tools named here. The VTOP project chose each configuration and ran each tool; a setting may be wrong for a tool, or a better one missed. Corrections are welcome: open an issue or a pull request on [the VTOP repository](https://github.com/allamiro/vtop-engine). This is the right of reply in [fairness rule 20](comparison-summary.md#fairness-rules).
 >
-> Where each tool's exact configuration, as run, is committed (each run's `environment.json` also records it verbatim):
+> The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
 >
-> - Apache Kafka: [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml)
-> - VTOP: [`benchmarks/kafka_compare/compose.vtop.yml`](../../benchmarks/kafka_compare/compose.vtop.yml), [`benchmarks/kafka_compare/vtop/leader.yaml`](../../benchmarks/kafka_compare/vtop/leader.yaml), [`benchmarks/kafka_compare/vtop/follower-1.yaml`](../../benchmarks/kafka_compare/vtop/follower-1.yaml), [`benchmarks/kafka_compare/vtop/follower-2.yaml`](../../benchmarks/kafka_compare/vtop/follower-2.yaml)
+> - Apache Kafka: files [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml)
+> - VTOP: files [`benchmarks/kafka_compare/compose.vtop.yml`](../../benchmarks/kafka_compare/compose.vtop.yml), [`benchmarks/kafka_compare/vtop/follower-1.yaml`](../../benchmarks/kafka_compare/vtop/follower-1.yaml), [`benchmarks/kafka_compare/vtop/follower-2.yaml`](../../benchmarks/kafka_compare/vtop/follower-2.yaml), [`benchmarks/kafka_compare/vtop/leader.yaml`](../../benchmarks/kafka_compare/vtop/leader.yaml)
+> - Load client (both systems): files [`benchmarks/kafka_compare/run.py`](../../benchmarks/kafka_compare/run.py)
 
 Phase 1 of [#595](https://github.com/allamiro/vtop-engine/issues/595) ([#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency, [#600](https://github.com/allamiro/vtop-engine/issues/600) charts). Raw data: [`results.csv`](../../benchmarks/kafka_compare/results/20261109T232328Z/results.csv) and [`environment.json`](../../benchmarks/kafka_compare/results/20261109T232328Z/environment.json), run `20261109T232328Z`. Every measured number on this page and in the images (tables, charts, ratios) is generated from that CSV, and the stated conditions (machine, limits, images, commit, matrix, dates) from that `environment.json`, by `benchmarks/kafka_compare/report.py`.
 

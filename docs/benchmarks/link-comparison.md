@@ -3,12 +3,13 @@
 
 > **Not yet reviewed by the other tools' maintainers.** The configurations and results on this page have not been reviewed by the maintainers of the other tools named here. The VTOP project chose each configuration and ran each tool; a setting may be wrong for a tool, or a better one missed. Corrections are welcome: open an issue or a pull request on [the VTOP repository](https://github.com/allamiro/vtop-engine). This is the right of reply in [fairness rule 20](comparison-summary.md#fairness-rules).
 >
-> Where each tool's exact configuration, as run, is committed (each run's `environment.json` also records it verbatim):
+> The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
 >
-> - aws-cli: [`benchmarks/link_compare/tools/aws-cli/`](../../benchmarks/link_compare/tools/aws-cli/) (files run: `config`)
-> - VTOP: [`benchmarks/link_compare/tools/vtop/`](../../benchmarks/link_compare/tools/vtop/) (files run: `config.yaml.in`)
-> - rclone: [`benchmarks/link_compare/tools/rclone/`](../../benchmarks/link_compare/tools/rclone/) (files run: `rclone.conf`)
-> - s5cmd: [`benchmarks/link_compare/tools/s5cmd/`](../../benchmarks/link_compare/tools/s5cmd/) (files run: `defaults.args`)
+> - aws-cli: files [`benchmarks/link_compare/tools/aws-cli/config`](../../benchmarks/link_compare/tools/aws-cli/config); and everything in [`benchmarks/link_compare/tools/aws-cli/`](../../benchmarks/link_compare/tools/aws-cli/)
+> - VTOP: files [`benchmarks/link_compare/tools/vtop/config.yaml.in`](../../benchmarks/link_compare/tools/vtop/config.yaml.in); and everything in [`benchmarks/link_compare/tools/vtop/`](../../benchmarks/link_compare/tools/vtop/)
+> - rclone: files [`benchmarks/link_compare/tools/rclone/rclone.conf`](../../benchmarks/link_compare/tools/rclone/rclone.conf); and everything in [`benchmarks/link_compare/tools/rclone/`](../../benchmarks/link_compare/tools/rclone/)
+> - s5cmd: files [`benchmarks/link_compare/tools/s5cmd/defaults.args`](../../benchmarks/link_compare/tools/s5cmd/defaults.args); and everything in [`benchmarks/link_compare/tools/s5cmd/`](../../benchmarks/link_compare/tools/s5cmd/)
+> - As rendered for each cell (all tools): all files in [`benchmarks/link_compare/results/link-hosted-v0111/configs/`](../../benchmarks/link_compare/results/link-hosted-v0111/configs/)
 
 The same seeded, incompressible files, from the same local volume, to the same lab MinIO, through the same netem middlebox (#477), by each tool in turn, in an order rotated per repetition (#747). Links: 100 ms and 10 Mbit/s with one BDP of buffer (`wan100`), the same with 1% bursty loss (`wan100-loss1`), and a 10 Mbit/s token-bucket policer with no queue (`wan100-policed`). Objects committed of N is the harness's own read-back of every object by sha256, never a tool's exit code. Goodput is committed payload over the tool's whole run, against the iperf3 calibration that brackets it (the policed link: its token rate). VTOP's goodput includes its own read-back verification; the other tools do none, and VTOP's upload-only goodput is a separate CSV column (`vtop_upload_goodput_fraction`), never drawn in its place.
 

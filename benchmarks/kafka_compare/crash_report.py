@@ -539,7 +539,7 @@ def write_markdown(run: cs.CrashRun, images: dict[str, str], csv_rel: dict[str, 
         "Each crash brings up a fresh three-node cluster, kills all three nodes at once and reads back what the "
         "producer had been told was safe.")
     add("")
-    lines.extend(reply_note.lines(reply_note.KAFKA_TOOLS["crash"], reply_note.prefix_for(doc_path),
+    lines.extend(reply_note.lines(reply_note.kafka_tools("crash", env), reply_note.prefix_for(doc_path),
                                   reply_note.rules_href(doc_path)))
     add("[#599](https://github.com/allamiro/vtop-engine/issues/599), part of "
         "[#595](https://github.com/allamiro/vtop-engine/issues/595); charts per "

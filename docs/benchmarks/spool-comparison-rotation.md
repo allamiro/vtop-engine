@@ -3,11 +3,11 @@
 
 > **Not yet reviewed by the other tools' maintainers.** The configurations and results on this page have not been reviewed by the maintainers of the other tools named here. The VTOP project chose each configuration and ran each tool; a setting may be wrong for a tool, or a better one missed. Corrections are welcome: open an issue or a pull request on [the VTOP repository](https://github.com/allamiro/vtop-engine). This is the right of reply in [fairness rule 20](comparison-summary.md#fairness-rules).
 >
-> Where each tool's exact configuration, as run, is committed (each run's `environment.json` also records it verbatim):
+> The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
 >
-> - Fluent Bit: [`benchmarks/spool_compare/tools/fluent-bit/`](../../benchmarks/spool_compare/tools/fluent-bit/) (files run: `durable.conf`)
-> - VTOP: [`benchmarks/spool_compare/tools/vtop/`](../../benchmarks/spool_compare/tools/vtop/) (files run: `strong.yaml`)
-> - Vector: [`benchmarks/spool_compare/tools/vector/`](../../benchmarks/spool_compare/tools/vector/) (files run: `acks.yaml`, `disk-buffer.yaml`)
+> - Fluent Bit: files [`benchmarks/spool_compare/tools/fluent-bit/durable.conf`](../../benchmarks/spool_compare/tools/fluent-bit/durable.conf); and everything in [`benchmarks/spool_compare/tools/fluent-bit/`](../../benchmarks/spool_compare/tools/fluent-bit/)
+> - VTOP: files [`benchmarks/spool_compare/tools/vtop/strong.yaml`](../../benchmarks/spool_compare/tools/vtop/strong.yaml); and everything in [`benchmarks/spool_compare/tools/vtop/`](../../benchmarks/spool_compare/tools/vtop/)
+> - Vector: files [`benchmarks/spool_compare/tools/vector/acks.yaml`](../../benchmarks/spool_compare/tools/vector/acks.yaml), [`benchmarks/spool_compare/tools/vector/disk-buffer.yaml`](../../benchmarks/spool_compare/tools/vector/disk-buffer.yaml); and everything in [`benchmarks/spool_compare/tools/vector/`](../../benchmarks/spool_compare/tools/vector/)
 
 A generator appends RFC 5424 lines, each with a unique seeded id, to size-rotated files (rename or copytruncate; rotated files are kept); each tool reads the same directory read-only in 2 CPUs and 2 GiB and writes to the same lab MinIO, one object per about 32 MiB or 60 s, gzip (#748). Every gap and duplicate is counted by an independent checker against the seeded ids after the tool has run to quiescence with no further fault. Fluent Bit's tail offsets may trail or lead delivery by its own documentation: a gap there is a measured consequence of its documented cursor, shown beside the settings that decide it (`storage.type`, `db.sync`), not a statement about speed.
 

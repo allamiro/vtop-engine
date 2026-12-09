@@ -6,11 +6,11 @@
 
 > **Not yet reviewed by the other tools' maintainers.** The configurations and results on this page have not been reviewed by the maintainers of the other tools named here. The VTOP project chose each configuration and ran each tool; a setting may be wrong for a tool, or a better one missed. Corrections are welcome: open an issue or a pull request on [the VTOP repository](https://github.com/allamiro/vtop-engine). This is the right of reply in [fairness rule 20](comparison-summary.md#fairness-rules).
 >
-> Where each tool's exact configuration, as run, is committed (each run's `environment.json` also records it verbatim):
+> The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
 >
-> - Apache Kafka: [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml)
-> - VTOP: [`benchmarks/kafka_compare/compose.vtop-ha.yml`](../../benchmarks/kafka_compare/compose.vtop-ha.yml), [`benchmarks/kafka_compare/vtop/ha-node-1.yaml`](../../benchmarks/kafka_compare/vtop/ha-node-1.yaml), [`benchmarks/kafka_compare/vtop/ha-node-2.yaml`](../../benchmarks/kafka_compare/vtop/ha-node-2.yaml), [`benchmarks/kafka_compare/vtop/ha-node-3.yaml`](../../benchmarks/kafka_compare/vtop/ha-node-3.yaml), [`benchmarks/kafka_compare/vtop/failover-driver.sh`](../../benchmarks/kafka_compare/vtop/failover-driver.sh)
-> - Timeout profiles (both systems): [`benchmarks/kafka_compare/profiles.py`](../../benchmarks/kafka_compare/profiles.py)
+> - Apache Kafka: files [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml)
+> - VTOP: files [`benchmarks/kafka_compare/compose.vtop-ha.yml`](../../benchmarks/kafka_compare/compose.vtop-ha.yml), [`benchmarks/kafka_compare/vtop/failover-driver.sh`](../../benchmarks/kafka_compare/vtop/failover-driver.sh), [`benchmarks/kafka_compare/vtop/ha-node-1.yaml`](../../benchmarks/kafka_compare/vtop/ha-node-1.yaml), [`benchmarks/kafka_compare/vtop/ha-node-2.yaml`](../../benchmarks/kafka_compare/vtop/ha-node-2.yaml), [`benchmarks/kafka_compare/vtop/ha-node-3.yaml`](../../benchmarks/kafka_compare/vtop/ha-node-3.yaml)
+> - Load client, fault driver and timeout profiles (both systems): files [`benchmarks/kafka_compare/failover.py`](../../benchmarks/kafka_compare/failover.py), [`benchmarks/kafka_compare/profiles.py`](../../benchmarks/kafka_compare/profiles.py)
 
 [#597](https://github.com/allamiro/vtop-engine/issues/597), part of [#595](https://github.com/allamiro/vtop-engine/issues/595); charts per [#600](https://github.com/allamiro/vtop-engine/issues/600). Raw data: [`failover.csv`](../../benchmarks/kafka_compare/results/failover-v0111-c6i4x/failover.csv), [`timeline.csv`](../../benchmarks/kafka_compare/results/failover-v0111-c6i4x/timeline.csv) and [`environment.json`](../../benchmarks/kafka_compare/results/failover-v0111-c6i4x/environment.json), run `failover-v0111-c6i4x`. Every number below is generated from those files by `benchmarks/kafka_compare/report.py`.
 

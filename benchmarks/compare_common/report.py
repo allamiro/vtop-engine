@@ -443,7 +443,8 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
         f"# {spec.title}",
         "",
         *reply_note.lines(
-            reply_note.tools_from_configs(names, env.get("configs") or {}, systems),
+            reply_note.tools_from_configs(names, env.get("configs") or {}, systems)
+            + reply_note.rendered(run_dir, repo),
             reply_note.prefix_for(doc_path, repo), reply_note.rules_href(doc_path, repo)),
         spec.intro,
         "",

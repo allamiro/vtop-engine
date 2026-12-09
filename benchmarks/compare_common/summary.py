@@ -167,7 +167,8 @@ RULES: tuple[tuple[int, str], ...] = (
     (19, "Telemetry off, recorded: each tool's usage reporting is disabled and the setting is written to the "
          "environment block."),
     (20, "Right of reply: the configuration files and the method are posted for the maintainers of each "
-         "open-source tool to review, and each page says at the top whether that review has happened."),
+         "open-source tool to review, and each page says at its top whether that review has happened. "
+         "Corrections are accepted at any time."),
     (21, "Host class on every row: `laptop`, `hosted` or `dedicated`; a run mixing host classes is refused, and "
          "a performance row from a hosted host is refused."),
 )
@@ -403,8 +404,9 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
         "",
         *reply_note.lines(
             reply_note.merge([tool for m in measured.values()
-                              for tool in reply_note.tools_from_configs(m.names, m.env.get("configs") or {},
-                                                                        m.systems)]),
+                              for tool in [*reply_note.tools_from_configs(m.names, m.env.get("configs") or {},
+                                                                          m.systems),
+                                           *reply_note.rendered(m.run_dir, repo)]]),
             reply_note.prefix_for(doc_path, repo), reply_note.rules_href(doc_path, repo)),
         "How does VTOP's actual job, archiving telemetry to object storage under the commit rule (a source's "
         "progress moves only after the object is stored and verified), compare with the other products people "

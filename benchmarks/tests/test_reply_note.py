@@ -10,6 +10,7 @@ stack is needed.
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 
@@ -58,10 +59,11 @@ def test_page_carries_the_note_near_the_top(path):
     assert any(reply_note.HEADING in line for line in head), (
         f"{os.path.basename(path)}: the review-status note is not in the first 16 lines")
     note = note_of(path)
-    assert "have not been reviewed by the maintainers of the other tools" in note
-    assert "open an issue or a pull request" in note
-    assert reply_note.REPO_URL in note
+    # The whole status text, read from the module, so changing it there changes the page and this test together.
+    assert reply_note.STATUS in note
+    assert "open an issue or a pull request" in reply_note.STATUS and reply_note.REPO_URL in note
     assert "fairness rule 20" in note
+    assert reply_note.SOURCE_NOTE in note
 
 
 @pytest.mark.parametrize("path", generated_pages(), ids=os.path.basename)
@@ -80,17 +82,49 @@ def test_each_tool_of_a_page_is_listed():
         note = note_of(path)
         with open(path, encoding="utf-8") as handle:
             title = re.search(r"^# (.+)$", handle.read(), re.M).group(1)
-        for name in ("Vector", "Fluent Bit", "aws-cli", "rclone", "s5cmd", "Apache Kafka"):
-            if name in title:
-                assert f"- {name}:" in note, f"{os.path.basename(path)} names {name} but the note does not list it"
-        assert "- VTOP:" in note or os.path.basename(path) == "comparison-summary.md"
+        expected = ["VTOP"]
+        if os.path.basename(path) == "comparison-summary.md":
+            expected += ["Vector", "Fluent Bit", "aws-cli", "rclone", "s5cmd", "Kafka Connect S3 (Lenses)"]
+        else:
+            expected += [n for n in ("Vector", "Fluent Bit", "aws-cli", "rclone", "s5cmd", "Apache Kafka")
+                         if n in title]
+        for name in expected:
+            assert f"- {name}:" in note, f"{os.path.basename(path)}: the note does not list {name}"
 
 
-def test_kafka_page_paths_exist():
-    for page, tools in reply_note.KAFKA_TOOLS.items():
-        for tool in tools:
-            for path in tool.paths:
-                assert os.path.exists(os.path.join(REPO, path)), f"{page}: {path} is not committed"
+KAFKA_RUNS = {
+    "throughput": "20261109T232328Z",
+    "failover": "failover-v0111-c6i4x",
+    "crash": "crash-v0111-c6i4x-30-r200",
+}
+
+
+def committed_env(page: str) -> dict:
+    path = os.path.join(REPO, "benchmarks", "kafka_compare", "results", KAFKA_RUNS[page], "environment.json")
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+@pytest.mark.parametrize("page", sorted(KAFKA_RUNS))
+def test_every_configuration_a_kafka_run_recorded_is_listed_and_committed(page):
+    """A key the run recorded under `configs` with no entry here would leave a file the run used out of the note."""
+    recorded = committed_env(page)["configs"]
+    known = reply_note.KAFKA_FILES[page]
+    for key in recorded:
+        assert key in known or any(key.startswith(prefix) for prefix in reply_note.GENERATED_PREFIXES), (
+            f"{page}: the run recorded configs.{key}, which reply_note.KAFKA_FILES does not map to a file")
+    for tool in reply_note.kafka_tools(page, committed_env(page)):
+        for path in (*tool.files, *tool.dirs):
+            assert os.path.exists(os.path.join(REPO, path)), f"{page}: {path} is not committed"
+
+
+def test_a_kafka_page_lists_only_the_files_its_run_recorded():
+    env = {"configs": {"kafka_compose": "x", "vtop_leader_group_commit_on": "y"}}
+    tools = {t.name: t for t in reply_note.kafka_tools("throughput", env)}
+    assert tools["Apache Kafka"].files == ("benchmarks/kafka_compare/compose.kafka.yml",)
+    # the generated leader config is the shipped leader.yaml with group_commit set
+    assert tools["VTOP"].files == ("benchmarks/kafka_compare/vtop/leader.yaml",)
+    assert "benchmarks/kafka_compare/run.py" in tools["Load client (both systems)"].files
 
 
 def test_tools_from_configs_names_the_directory_and_the_profile_files():
@@ -102,15 +136,23 @@ def test_tools_from_configs_names_the_directory_and_the_profile_files():
     }
     tools = reply_note.tools_from_configs(names, configs, ["vector", "vtop"])
     assert [t.name for t in tools] == ["Vector", "VTOP"]
-    assert tools[1].paths == ("benchmarks/x_compare/tools/vtop/",)
-    assert tools[1].files == ("strong.yaml", "verify-off.yaml")
+    assert tools[1].dirs == ("benchmarks/x_compare/tools/vtop/",)
+    assert tools[1].files == ("benchmarks/x_compare/tools/vtop/strong.yaml",
+                              "benchmarks/x_compare/tools/vtop/verify-off.yaml")
 
 
 def test_merge_joins_a_tool_read_from_two_runs():
-    a = reply_note.Tool("VTOP", ["a/"], ["x.yaml"])
-    b = reply_note.Tool("VTOP", ["b/"], ["y.yaml"])
+    a = reply_note.Tool("VTOP", ["a/x.yaml"], ["a/"])
+    b = reply_note.Tool("VTOP", ["b/y.yaml"], ["b/"])
     merged = reply_note.merge([a, b])
-    assert len(merged) == 1 and merged[0].paths == ("a/", "b/") and merged[0].files == ("x.yaml", "y.yaml")
+    assert len(merged) == 1 and merged[0].dirs == ("a/", "b/") and merged[0].files == ("a/x.yaml", "b/y.yaml")
+
+
+def test_a_page_below_some_other_docs_directory_is_not_read_as_the_repository_docs_tree(tmp_path):
+    page = tmp_path / "docs" / "elsewhere" / "page.md"
+    assert reply_note._under_docs(str(page)) is None
+    scratch = tmp_path / "docs" / "benchmarks" / "kafka-crash.md"
+    assert reply_note.prefix_for(str(scratch)) == "../../"
 
 
 def test_rules_href_is_an_anchor_on_the_summary_itself():

@@ -503,7 +503,7 @@ def write_markdown(rows, env, run_id, csv_rel: str, env_rel: str, images: dict[s
         "containers in the same Docker Desktop VM, one at a time, with identical per-node limits. Treat the "
         "numbers as a relative reading on a laptop, not as capacity figures for either system.")
     add("")
-    lines.extend(reply_note.lines(reply_note.KAFKA_TOOLS["throughput"], reply_note.prefix_for(doc_path),
+    lines.extend(reply_note.lines(reply_note.kafka_tools("throughput", env), reply_note.prefix_for(doc_path),
                                   reply_note.rules_href(doc_path)))
     add(f"Phase 1 of [#595](https://github.com/allamiro/vtop-engine/issues/595) "
         f"([#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency, "

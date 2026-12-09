@@ -402,7 +402,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         f"production benchmark.** Both clusters ran as Linux containers {where}, one at a "
         "time, with identical per-node limits.")
     add("")
-    lines.extend(reply_note.lines(reply_note.KAFKA_TOOLS["failover"], reply_note.prefix_for(doc_path),
+    lines.extend(reply_note.lines(reply_note.kafka_tools("failover", env), reply_note.prefix_for(doc_path),
                                   reply_note.rules_href(doc_path)))
     add("[#597](https://github.com/allamiro/vtop-engine/issues/597), part of "
         "[#595](https://github.com/allamiro/vtop-engine/issues/595); charts per "
