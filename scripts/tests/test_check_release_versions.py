@@ -80,11 +80,14 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("currently 1.1.0", problems[0])
 
-    def prerelease(self, currently: str) -> list[str]:
+    ROADMAP = "# Roadmap\n\n## v1.2.2 — a\n\n## v1.2.3 — b\n\n## v1.3.0-rc.1 — c\n\n## v1.3.0 and beyond\n"
+
+    def prerelease(self, currently: str, roadmap: str = ROADMAP) -> list[str]:
         """A repository at 1.3.0-rc.1 whose `latest` note says `currently`."""
         changes = {rel: text.replace("1.2.3", "1.3.0-rc.1") for rel, text in FILES.items()}
         changes["docs/install/container.md"] = changes["docs/install/container.md"].replace(
             "currently 1.3.0-rc.1", f"currently {currently}")
+        changes["docs/ROADMAP.md"] = roadmap
         return MOD.check(self.repo(**changes))
 
     def test_a_prerelease_names_the_newest_final_release_beside_latest(self):
@@ -100,6 +103,20 @@ class CheckTests(unittest.TestCase):
         problems = self.prerelease("1.3.0")
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("name the newest final release before 1.3.0", problems[0])
+
+    def test_a_prerelease_does_not_name_an_older_final_release_beside_latest(self):
+        problems = self.prerelease("1.2.2")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("name the newest final release before 1.3.0, 1.2.3", problems[0])
+
+    def test_a_prerelease_needs_a_roadmap_section_for_a_final_release(self):
+        problems = self.prerelease("1.2.3", roadmap="# Roadmap\n\n## v1.3.0-rc.1 — c\n")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs/ROADMAP.md has no section for a final release before 1.3.0", problems[0])
+
+    def test_a_colon_after_the_currently_version_is_not_part_of_it(self):
+        page = FILES["docs/install/container.md"].replace("currently 1.2.3", "currently 1.2.3: pinned")
+        self.assertEqual(MOD.check(self.repo(**{"docs/install/container.md": page})), [])
 
     def test_a_final_release_still_names_itself_beside_latest(self):
         page = FILES["docs/install/container.md"].replace("currently 1.2.3", "currently 1.2.2")

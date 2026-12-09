@@ -31,8 +31,13 @@ raise. The Helm chart (0.7.3) changes only its `appVersion`.
 - **Manifest `0.4` is the default writer.** If any engine, `vtopctl scrub`,
   auditor or other reader of the archive is on v0.7.0 or earlier, set
   `manifest.write_version: "0.3"` in every engine's config before upgrading
-  it. Otherwise nothing is needed: every release from v0.8.0 reads `0.4`, and
-  going back to `"0.3"` is a config change, not a one-way step.
+  it. The key only stops new `0.4` manifests: any the archive already holds
+  from an earlier opt-in stay unreadable to those readers, so upgrade them to
+  v0.8.0 or later, then remove the key. `"0.3"` cannot be combined with a
+  `manifest.mac` keyring, which config load refuses: keep
+  `manifest_mac_key_env`, or no MAC, until then. Otherwise nothing is needed:
+  every release from v0.8.0 reads `0.4`, and going back to `"0.3"` is a
+  config change, not a one-way step.
 - **TLS on the cluster planes offers X25519MLKEM768 first.** v0.11.2 peers
   still connect with X25519; nothing to configure.
 - **`config_version` and `vtopctl validate --strict` are new.** Run
