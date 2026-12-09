@@ -2932,6 +2932,168 @@ mod tests {
         assert_eq!(store.list_batches().await.unwrap().len(), 1);
     }
 
+    /// `n` rows of about 2 KiB (one page each at the default page size) in
+    /// `state`, last written in 2020, ids `r000000` upwards, in a ledger that
+    /// holds no other row: a SUPERSEDED row is prunable on age alone, a
+    /// BATCHING row never is.
+    async fn fill_ledger(store: &SqliteStateStore, n: u32, state: BatchState) -> Vec<String> {
+        let pad = "x".repeat(2000);
+        let ids: Vec<String> = (0..n).map(|i| format!("r{i:06}")).collect();
+        let mut tx = store.pool.begin().await.unwrap();
+        for (i, id) in (0u32..).zip(&ids) {
+            let m = format!(
+                r#"{{"source_type":"kafka","topic":"t","partition":0,"start_offset":{},"end_offset":{},"consumer_group":"g"}}"#,
+                i * 10,
+                i * 10 + 9
+            );
+            sqlx::query(
+                "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, \
+                 state, progress_start_json, progress_end_json, error_message, created_at, \
+                 updated_at, claim_gen) VALUES (?, 'd', 'kafka', 't', 'raw', 'batching', ?, ?, \
+                 ?, ?, '2020-01-01T00:00:00Z', 0)",
+            )
+            .bind(id)
+            .bind(&m)
+            .bind(&m)
+            .bind(&pad)
+            .bind(format!(
+                "2020-01-01T{:02}:{:02}:{:02}.000Z",
+                (i / 3600) % 24,
+                (i / 60) % 60,
+                i % 60
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        // A row is born BATCHING (trg_batches_insert_as_batching).
+        sqlx::query("UPDATE batches SET state = ?")
+            .bind(state.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        ids
+    }
+
+    /// #726, through `prune_committed_history` (the existing test above
+    /// prunes through `prune_listed` only): a prune that deletes rows gives
+    /// the pages it freed back. 600 one-page rows pruned in one call leave
+    /// no free page in the file and a file of under half the pages. Without
+    /// the reclaim, every freed page stays on the freelist and the page
+    /// count does not move.
+    #[tokio::test]
+    async fn prune_committed_history_returns_freed_pages_to_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("history.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let n = 600u32;
+        fill_ledger(&store, n, BatchState::Superseded).await;
+        let before = pool_pragma(&store, "PRAGMA page_count").await;
+        assert!(
+            before > i64::from(n),
+            "{n} rows of 2 KiB take only {before} pages: too few to show pages coming back"
+        );
+
+        let deleted = store
+            .prune_committed_history("2031-01-01T00:00:00Z", 1000)
+            .await
+            .unwrap();
+        assert_eq!(deleted, u64::from(n));
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert_eq!(
+            free, 0,
+            "pruning {n} rows through prune_committed_history left {free} of {pages} pages on \
+             the freelist: the freed pages were not given back"
+        );
+        assert!(
+            pages * 2 < before,
+            "pruning {n} rows through prune_committed_history left {pages} pages, from {before}"
+        );
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(check, "ok");
+    }
+
+    /// #726: the reclaim follows only a prune that deleted rows. A prune
+    /// pass that matches nothing (nothing old enough yet, or every listed
+    /// row gained a reason to stay) changes no row, so it takes no vacuum
+    /// write transaction for the engine's writers to wait on and leaves the
+    /// file as it was. Pages already on the freelist (here deleted directly,
+    /// standing in for a backlog larger than one `incremental_vacuum` step
+    /// returns, or a reclaim that lost the busy timeout) stay there for the
+    /// next prune that deletes rows, which then returns them.
+    #[tokio::test]
+    async fn a_prune_that_deletes_nothing_does_not_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("idle.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let ids = fill_ledger(&store, 600, BatchState::Batching).await;
+        // A contiguous run of rows, so whole pages go to the freelist.
+        sqlx::query("DELETE FROM batches WHERE batch_id < 'r000400'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let kept: Vec<String> = ids[400..].to_vec();
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        assert!(
+            free > 100,
+            "deleting 400 one-page rows put only {free} pages on the freelist"
+        );
+
+        // Nothing is older than the cutoff.
+        let deleted = store
+            .prune_committed_history("2000-01-01T00:00:00Z", 1000)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(
+            (
+                pool_pragma(&store, "PRAGMA freelist_count").await,
+                pool_pragma(&store, "PRAGMA page_count").await
+            ),
+            (free, pages),
+            "prune_committed_history deleted no row and changed the file's (free, total) pages"
+        );
+        // Every listed row is still BATCHING: the re-check keeps them all.
+        let deleted = store
+            .prune_listed("2031-01-01T00:00:00Z", &kept)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        assert_eq!(
+            (
+                pool_pragma(&store, "PRAGMA freelist_count").await,
+                pool_pragma(&store, "PRAGMA page_count").await
+            ),
+            (free, pages),
+            "prune_listed deleted no row and changed the file's (free, total) pages"
+        );
+
+        // The pages were reclaimable all along: the next prune that deletes
+        // a row returns them with its own.
+        sqlx::query("UPDATE batches SET state = ? WHERE batch_id = ?")
+            .bind(BatchState::Superseded.as_str())
+            .bind(&kept[0])
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let deleted = store
+            .prune_listed("2031-01-01T00:00:00Z", &kept)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let after = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert_eq!(
+            after, 0,
+            "a prune that deleted a row left {after} pages on the freelist, from {free}"
+        );
+    }
+
     /// #726: a ledger an earlier release created (`auto_vacuum = NONE`)
     /// keeps its mode: this code never converts a file. A prune of it
     /// succeeds (the `incremental_vacuum` after it does nothing on such a
