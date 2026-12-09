@@ -5,7 +5,8 @@ one real deployment, outside the project's lab, run for 30 days or more and
 written up afterwards with the [pilot report template](pilot-report-template.md).
 The pilot is the evidence for criterion G1 of the production-readiness bar
 (#714, tracked in #738; its row is on the [1.0 release gate](../reference/release-gate.md)).
-G1 passes when the deployment runs 30 days or more, archives at least 1 TB,
+G1 passes when the deployment runs 30 days or more, archives at least 1 TB
+of source bytes,
 and ends with a clean scrub and a coverage audit with zero holes.
 
 Go through the list with the maintainer before day 1. An item that cannot be
@@ -176,14 +177,16 @@ names who read them.
 
 ## Data volume and capacity
 
-G1 needs at least 1 TB archived in the pilot. 1 TB in 30 days is about
+G1 needs at least 1 TB of source bytes archived in the pilot: 10^12 bytes
+the engine committed, counted before compression (`vtop_bytes_in_total`).
+Source bytes measure the data the site trusted to the archive, and do not
+depend on the codec or the data's compressibility. 1 TB in 30 days is about
 33 GB a day, or about 0.39 MB/s on average (10^12 bytes over 2,592,000
-seconds). The report records both the source bytes the engine committed
-(`vtop_bytes_in_total`, before compression) and the bytes it wrote to the
-store (`vtop_bytes_out_total`, after compression).
+seconds). The report also records the bytes written to the store
+(`vtop_bytes_out_total`, after compression), but G1 is not read against them.
+`vtop_bytes_in_total` does not count a batch that recovery commits at
+startup, so it can only understate the total.
 
-- [ ] The site and the maintainer agree, before day 1, which of the two the
-      1 TB is read against. Source bytes are the default.
 - [ ] The expected source volume per day is written down, with how it was
       estimated. If it is under about 33 GB a day, the pilot is planned for
       longer than 30 days, long enough to reach 1 TB.
