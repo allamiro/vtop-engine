@@ -1688,9 +1688,10 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
 - **Not in this release.** Group commit on by default (#752).
 - **Helm chart 0.7.4** (from 0.7.3; `appVersion` 0.12.0-rc.2). No template or values change.
 - **Known open.**
-  - The [release gate](reference/release-gate.md) re-evaluated for this candidate: GATE_COUNTS.
+  - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
     - A4: the fix for the metadata-leader election stalls (#991) is in since v0.12.0-rc.1. The row stays partial until a full 24-hour campaign with the fix is green.
-    - A5 and B4: GATE_A5_B4
+    - B4 is met: the first nightly after #995 ran all three platform legs green.
+    - A5: the first nightly after #994 passed every mutation leg, but its `audit_record` fuzz target found a crash (#1003): a line holding serde_json's reserved raw-value key read as a record but did not write back as JSON. VTOP never writes that key. The row stays partial until the fix merges and a nightly runs every target clean.
   - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry. A membership-intent entry (subject 2) committed at level 9 would stop every v0.11.x voter in a cluster already at level 9, so it is deferred to a future feature level.
   - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run.
   - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
