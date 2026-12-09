@@ -41,8 +41,9 @@ IMAGE = "ghcr.io/allamiro/vtop-engine"
 # backtick or a closing bracket. `latest` is checked separately.
 PINNED = re.compile(re.escape(IMAGE) + r":([^\s`)\]]+)")
 CURRENTLY = re.compile(r"\bcurrently\s+`?(\d+\.\d+\.\d+[^\s`]*?)`?(?=[.,;:)]*(?:\s|$))")
-# A release section in docs/ROADMAP.md: "## vX.Y.Z — title" (a final release has no suffix).
-RELEASE_HEADING = re.compile(r"^## v(\d+\.\d+\.\d+)\s", re.MULTILINE)
+# A final release's section in docs/ROADMAP.md: "## vX.Y.Z — title". A pre-release
+# (vX.Y.Z-rc.N) and a planning heading ("## vX.Y.Z and beyond") do not match.
+RELEASE_HEADING = re.compile(r"^## v(\d+\.\d+\.\d+) — ", re.MULTILINE)
 WORKSPACE_VERSION = re.compile(r'^version\s*=\s*"([^"]+)"', re.M)
 BIBTEX = re.compile(r"^\s*version\s*=\s*\{([^}]*)\}", re.M)
 CITATION = re.compile(r'^version:\s*"?([^"\s]+)"?\s*$', re.M)

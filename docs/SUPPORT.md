@@ -26,6 +26,10 @@ rules in the next section.
 - **Backported:** data-safety and security fixes, to the latest minor's
   patch line, when `main` holds changes that should not ship in a patch.
   Nothing is backported to an earlier minor: upgrade to the latest one.
+- **Release candidates:** a minor whose only releases are candidates
+  (X.Y.0-rc.N) is not yet the latest. Until X.Y.0 is released, the minor
+  before it stays supported and gets the backports above, and a fix for a
+  candidate ships in the next candidate.
 
 ### What a minor may break
 

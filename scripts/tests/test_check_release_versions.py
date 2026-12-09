@@ -114,6 +114,10 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("docs/ROADMAP.md has no section for a final release before 1.3.0", problems[0])
 
+    def test_a_planning_heading_is_not_a_final_release(self):
+        roadmap = "# Roadmap\n\n## v1.2.3 — b\n\n## v1.2.4 and beyond\n\n## v1.3.0-rc.1 — c\n"
+        self.assertEqual(self.prerelease("1.2.3", roadmap=roadmap), [])
+
     def test_a_colon_after_the_currently_version_is_not_part_of_it(self):
         page = FILES["docs/install/container.md"].replace("currently 1.2.3", "currently 1.2.3: pinned")
         self.assertEqual(MOD.check(self.repo(**{"docs/install/container.md": page})), [])
