@@ -147,6 +147,47 @@ An older metadata voter cannot decode the entry: it reads kind 40 as a newer
 format ("written by a newer release ... downgrade is not supported"), not as
 corruption. Upgrade every voter before the raise.
 
+### Who asked for a membership change (feature level 10)
+
+A bootstrap or membership change is no command: openraft commits it as an
+entry of its own, which has no room for an actor. Below level 10 its actor is
+therefore in the endpoint's record only. From level 10 (`vtopctl meta
+enable-features --level 10`, after every metadata voter, data node and engine
+runs the release; the raise waits for every metadata member to show it
+implements the level) the leader commits who asked for an `add-learner` or a
+`change-membership` first, as an attributed membership intent, and only once
+it is committed starts the change:
+
+* The intent is one log entry (kind 40 with a membership-intent subject) with
+  the actor, the address and the voucher above, the client's request id (a
+  fresh one for a client that sends the older frames 15 to 17), and the
+  operation with its node id or voters. It changes nothing but the tail.
+* Every replica's applied record of the intent is a `cluster.membership`
+  record with `params.command` `MembershipIntent`, the `operation` (`add_learner`
+  or `change_membership`), its `node_id` or `voters` and
+  `retain_removed_as_learners`, and `requested_by`, `requested_from` and
+  `vouched_by`. Its `correlation.request_id` is the client's, so it joins the
+  client's and the endpoint's records like any command's.
+* The endpoint's record of the change names the intent's log index in
+  `params.intent_log_index` beside the membership entry's `log_index` and
+  `log_term`, so it joins the replicas' records of both entries.
+* The tail keeps the intent with the outcome `recorded`: whether the change
+  committed is the membership entry's to say, not the intent's.
+* If the intent cannot be committed, the change is not started and the
+  membership is unchanged: `add_learner was not started: its audit entry was
+  not confirmed committed (...). Membership is unchanged. Retry once a leader
+  is reachable`. If the intent commits and the change then fails, the tail
+  holds an intent with no membership entry after it: who asked is still true,
+  and the endpoint's record and the absent entry say the change did not
+  happen. A retry with the same request id records the intent once.
+* A bootstrap (`vtopctl meta init`) records no intent at any level: it runs
+  before any level exists. Its actor stays in the client's and endpoint's
+  records.
+
+A voter on a release before level 10 cannot decode a membership intent: it
+reads it as a newer format, not as corruption. The raise to 10 is refused
+while any metadata member is below it.
+
 ### Applied records: at least once
 
 Each metadata replica keeps an audit frontier, `meta.audited`, in its data
@@ -247,7 +288,9 @@ records of every replica, joined by `correlation.request_id`. A bootstrap or
 membership change is the exception: its client and edge records share the
 request id, and its edge record and the replicas' applied records share
 `correlation.log_index` and `log_term` (the membership entry has no request
-id).
+id). From level 10 the replicas' applied records of the change's intent carry
+the request id as well, and the edge record names the intent's log index
+(`params.intent_log_index`).
 
 `--actor ops-alice` matches a record whose actor is `ops-alice` and an applied
 record whose `requested_by` is `certificate:ops-alice` (#706), so one filter
@@ -259,8 +302,9 @@ table's ACTOR column names who asked first on an applied record:
 ### Reading the tail from the cluster
 
 From level 9 the cluster state itself holds who asked for each of the last
-1024 attributed commands (see "The actor in the replicated log" above). Read
-it through the leader with an operator certificate:
+1024 attributed commands (see "The actor in the replicated log" above), and
+from level 10 for each membership change (its intent). Read it through the
+leader with an operator certificate:
 
 ```bash
 vtopctl meta audit-tail --config /etc/vtop/admin.yaml
@@ -278,13 +322,17 @@ machine applied or rejected it, `requested_by`, `requested_from`,
 metadata node that served the read as the actor (`meta-<id>`, `source:
 raft`; the node that served each page, if leadership moved while the read
 paged), the action the command is recorded under (`cluster.create_topic`,
-`cluster.enable_features`, `promotion.attest`, else `cluster.propose`),
-target `cluster`, `params.command` and the three attribution parameters,
+`cluster.enable_features`, `promotion.attest`, else `cluster.propose`; a
+membership intent is `cluster.membership` with `params.command`
+`MembershipIntent`, its `params.operation`, and `outcome: success`, for what
+it records is that the leader was asked), target `cluster`, `params.command`
+and the three attribution parameters,
 `correlation.request_id` and `log_index`. Its `time` is the entry's
 `issued_at_ms`, or the leader's clock when the proposer stamped none; never
 the time of the export. A rejected entry is `outcome: failure` with the error
-kind in `reason`. An entry naming a command kind this `vtopctl` does not
-know is a newer release's: it is named on stderr and left out. A failed
+kind in `reason`. An entry naming a command kind (or a membership operation)
+this `vtopctl` does not know is a newer release's: it is named on stderr and
+left out. In the table a membership intent's outcome reads `recorded`. A failed
 write to stdout fails the command, so a cut export never reads as whole. The tail keeps no parameters: the applied records with the
 same `request_id` and `log_index` carry them.
 
@@ -418,6 +466,15 @@ worth a look only when no node was added or replaced.
   Each entry in the response carries the bytes the snapshot stores for it,
   each with its own length, so an entry a newer release writes is skipped
   and named, not misread. No Raft entry or snapshot changes.
+* The membership intent (#706) is feature level 10: a new subject of the
+  kind-40 entry (tag 2), a new outcome of the tail entry (3, recorded) and a
+  new admin-record parameter (`intent_log_index`). Nothing is written until
+  an operator raises the level, and the raise waits for every metadata member
+  to implement it; a voter that predates it refuses the entry as a newer
+  format, and an older `vtopctl meta audit-tail` names an intent entry on
+  stderr as a newer release's and leaves it out. The raise is one-way: a
+  metadata node on a release before level 10 refuses the raised directory at
+  open ("... downgrade is not supported") and changes nothing.
 * An older engine or node writes no audit records: in a mixed fleet the trail
   is only as complete as its least-upgraded node.
 * An older release opening an upgraded SQLite file or PostgreSQL database

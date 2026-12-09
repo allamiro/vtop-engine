@@ -278,6 +278,18 @@ mod tests {
                 range_uuid: Uuid::from_u128(2),
                 expected_fencing_epoch: 4,
             },
+            // #706, level 10: who asked for a membership change.
+            MetadataCommand::MembershipIntent {
+                env: env(),
+                change: vtop_meta::MembershipChange::AddLearner { node_id: 4 },
+            },
+            MetadataCommand::MembershipIntent {
+                env: env(),
+                change: vtop_meta::MembershipChange::ChangeMembership {
+                    voters: vec![1, 2, 3],
+                    retain_removed_as_learners: true,
+                },
+            },
         ];
         for command in &commands {
             let audit = vtop_meta::audit::command_audit(command).expect("audited");
@@ -314,6 +326,7 @@ mod tests {
                     ("voters", "1,2".to_owned()),
                     ("retain_removed_as_learners", "false".to_owned()),
                     ("node_id", "4".to_owned()),
+                    ("intent_log_index", "56".to_owned()),
                 ],
             ),
         ] {
@@ -354,6 +367,12 @@ mod tests {
                 node_uuid: Uuid::from_u128(1),
                 addr: "10.0.0.1:9200".into(),
                 expected_generation: None,
+            },
+            // #706, level 10: the intent's applied record names who asked
+            // for the membership change.
+            MetadataCommand::MembershipIntent {
+                env: env(),
+                change: vtop_meta::MembershipChange::AddLearner { node_id: 4 },
             },
         ];
         for command in &commands {

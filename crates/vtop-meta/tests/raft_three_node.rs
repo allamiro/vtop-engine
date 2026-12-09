@@ -58,6 +58,10 @@ struct RouterInner {
     /// higher kind fails to decode on such a voter, so it is answered as an
     /// unreachable peer and recorded in `undecodable`.
     old_voters: HashMap<NodeId, u16>,
+    /// Voters on a level-9 release (#706): they decode kind 40, but not one
+    /// whose subject is a membership intent (subject tag 2, level 10). Such
+    /// an entry is recorded in `undecodable` as kind 40.
+    pre_intent_voters: HashSet<NodeId>,
     undecodable: Vec<(NodeId, u16)>,
 }
 
@@ -70,6 +74,7 @@ impl Router {
                 delivery_seq: 0,
                 seed,
                 old_voters: HashMap::new(),
+                pre_intent_voters: HashSet::new(),
                 undecodable: Vec::new(),
             })),
         }
@@ -121,9 +126,17 @@ impl Router {
             .insert(id, highest_kind);
     }
 
+    /// Make `id` a voter on a level-9 release: kind 40 decodes, a
+    /// membership intent as its subject does not (#706).
+    fn make_pre_intent_voter(&self, id: NodeId) {
+        self.inner.lock().unwrap().pre_intent_voters.insert(id);
+    }
+
     /// The voter is upgraded: it decodes every kind this build writes.
     fn upgrade_voter(&self, id: NodeId) {
-        self.inner.lock().unwrap().old_voters.remove(&id);
+        let mut guard = self.inner.lock().unwrap();
+        guard.old_voters.remove(&id);
+        guard.pre_intent_voters.remove(&id);
     }
 
     /// Every (voter, kind) an old voter could not decode so far.
@@ -139,12 +152,21 @@ impl Router {
         entries: &[openraft::Entry<MetaRaftTypeConfig>],
     ) -> Option<u16> {
         let mut guard = self.inner.lock().unwrap();
-        let highest = *guard.old_voters.get(&target)?;
+        let highest = guard.old_voters.get(&target).copied();
+        let pre_intent = guard.pre_intent_voters.contains(&target);
+        if highest.is_none() && !pre_intent {
+            return None;
+        }
         for entry in entries {
             if let openraft::EntryPayload::Normal(command) = &entry.payload {
                 let bytes = command.encode().expect("a logged command encodes");
                 let kind = u16::from_be_bytes([bytes[0], bytes[1]]);
-                if kind > highest {
+                let intent = matches!(
+                    command,
+                    MetadataCommand::Attributed { subject, .. }
+                        if matches!(**subject, MetadataCommand::MembershipIntent { .. })
+                );
+                if highest.is_some_and(|highest| kind > highest) || (pre_intent && intent) {
                     guard.undecodable.push((target, kind));
                     return Some(kind);
                 }
@@ -3152,4 +3174,392 @@ async fn a_membership_change_names_the_entry_the_replicas_record() {
                 && (r.log_index, r.log_term) == (Some(1), Some(0))),
         "no applied record of the bootstrap entry at index 1, term 0 (seed={seed:#x})"
     );
+}
+
+/// Raise the cluster's feature level through `consensus` and wait until every
+/// replica has applied the raise.
+async fn raise_level(cluster: &mut Cluster, consensus: &vtop_meta::OpenraftConsensus, level: u32) {
+    use vtop_meta::Consensus;
+    let env = cluster.envelope();
+    let raised = consensus
+        .propose(MetadataCommand::SetFeatureLevel {
+            env,
+            feature_level: level,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("raise to {level}: {e}"));
+    assert_eq!(
+        raised.response,
+        MetadataResponse::Ack {
+            generation: u64::from(level)
+        }
+    );
+    let _ = cluster.leader().raft.trigger().heartbeat().await;
+    cluster.wait_applied_at_least(raised.log_id.index - 1).await;
+}
+
+/// The applied records of `request_id` that `replica` wrote, as the
+/// process-wide recording auditor holds them.
+fn applied_by(
+    audit: &vtop_meta::audit::Recording,
+    request_id: Uuid,
+    replica: u64,
+) -> Vec<vtop_meta::audit::AuditRecord> {
+    audit
+        .for_request(request_id)
+        .into_iter()
+        .filter(|r| {
+            r.stage == vtop_meta::audit::AuditStage::Applied
+                && r.actor == vtop_meta::audit::AuditActor::Replica(Some(replica))
+        })
+        .collect()
+}
+
+/// #706, feature level 10: who asked for a membership change is committed
+/// BEFORE the change, as an attributed membership intent carrying the
+/// client's request id. Every replica then holds the same tail entry
+/// (outcome recorded) and writes an applied `cluster.membership` record that
+/// names the actor; the intent's entry precedes the membership entry, and
+/// the endpoint's record joins the two through their log indexes. Below the
+/// level the same request writes no intent (the actor stays in the
+/// endpoint's record), and a bootstrap never writes one.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it() {
+    use vtop_meta::transport::admin::ProposalCaller;
+    use vtop_meta::transport::authz::AdminIdentity;
+    use vtop_meta::transport::wire::{
+        AdminChangeMembershipRequest, AdminClusterChange, AdminInitRequest,
+    };
+    use vtop_meta::{
+        AdminHandler, AttributedOutcome, AuditSubject, CommandActor, OpenraftConsensus,
+        ATTRIBUTED_COMMANDS_FEATURE_LEVEL, MEMBERSHIP_INTENT_FEATURE_LEVEL,
+    };
+
+    let audit = vtop_meta::audit::Recording::installed();
+    let seed = SEED ^ 0x7064;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader_id = cluster.leader_id();
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone())
+        .with_member_probe(this_build());
+    consensus.set_leader_clock(|| 1_750_000_000_777);
+    let alice = ProposalCaller {
+        identity: AdminIdentity::Named("ops-alice".to_owned()),
+        peer: Some("192.0.2.44".parse().unwrap()),
+    };
+    let same_voters = || {
+        AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+            voters: vec![1, 2, 3],
+            retain_removed_as_learners: false,
+        })
+    };
+    let intents = |node: &NodeHandle| {
+        audit_tail_of(node)
+            .into_iter()
+            .filter(|(_, entry)| matches!(entry.subject, AuditSubject::MembershipIntent { .. }))
+            .count()
+    };
+
+    // Level 9: the change runs as before, with no intent anywhere.
+    raise_level(&mut cluster, &consensus, ATTRIBUTED_COMMANDS_FEATURE_LEVEL).await;
+    let below = Uuid::new_v4();
+    let done = AdminHandler::cluster_change_as(&consensus, same_voters(), Some(below), &alice)
+        .await
+        .unwrap_or_else(|e| panic!("change at level 9 (seed={seed:#x}): {e}"));
+    assert_eq!(
+        done.intent_log_id, None,
+        "an intent below level 10 (seed={seed:#x})"
+    );
+    assert!(done.log_id.is_some());
+    for (id, node) in &cluster.nodes {
+        assert_eq!(intents(node), 0, "node {id} (seed={seed:#x})");
+    }
+
+    // Level 10: the intent commits first, then the change.
+    raise_level(&mut cluster, &consensus, MEMBERSHIP_INTENT_FEATURE_LEVEL).await;
+    let request_id = Uuid::new_v4();
+    let done = AdminHandler::cluster_change_as(&consensus, same_voters(), Some(request_id), &alice)
+        .await
+        .unwrap_or_else(|e| panic!("change at level 10 (seed={seed:#x}): {e}"));
+    let intent = done
+        .intent_log_id
+        .unwrap_or_else(|| panic!("no intent at level 10 (seed={seed:#x})"));
+    let change = done.log_id.expect("the change names its entry");
+    assert!(
+        intent.index < change.index,
+        "the intent ({intent:?}) is committed before the change ({change:?})"
+    );
+    let _ = cluster.leader().raft.trigger().heartbeat().await;
+    cluster.wait_applied_at_least(change.index - 1).await;
+    for (id, node) in &cluster.nodes {
+        let tail: Vec<_> = audit_tail_of(node)
+            .into_iter()
+            .filter(|(_, entry)| matches!(entry.subject, AuditSubject::MembershipIntent { .. }))
+            .collect();
+        assert_eq!(tail.len(), 1, "node {id} (seed={seed:#x}): {tail:?}");
+        let (index, entry) = &tail[0];
+        assert_eq!(*index, intent.index, "node {id}");
+        assert_eq!(entry.request_id, request_id, "the client's request id");
+        assert_eq!(
+            entry.subject,
+            AuditSubject::MembershipIntent { operation: 2 }
+        );
+        assert_eq!(entry.outcome, AttributedOutcome::Recorded);
+        assert_eq!(
+            entry.attribution.actor,
+            CommandActor::Named("ops-alice".to_owned())
+        );
+        assert_eq!(entry.attribution.peer, Some("192.0.2.44".parse().unwrap()));
+        assert_eq!(entry.attribution.vouched_by, leader_id);
+        assert_eq!(entry.attribution.recorded_at_ms, 1_750_000_000_777);
+    }
+    // Every replica's applied record of the intent names the actor, under
+    // the action and operation the endpoint's record carries.
+    let param = |record: &vtop_meta::audit::AuditRecord, name: &str| -> Option<String> {
+        record
+            .params
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let mut waited = 0;
+    while [1u64, 2, 3]
+        .into_iter()
+        .any(|replica| applied_by(&audit, request_id, replica).is_empty())
+        && waited < 100
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    for replica in [1u64, 2, 3] {
+        let records = applied_by(&audit, request_id, replica);
+        assert_eq!(
+            records.len(),
+            1,
+            "meta-{replica} wrote one applied record of the intent (seed={seed:#x}): {records:?}"
+        );
+        let record = &records[0];
+        assert_eq!(
+            record.action,
+            vtop_meta::audit::AuditAction::ClusterMembership
+        );
+        assert_eq!(record.log_index, Some(intent.index));
+        assert_eq!(
+            param(record, "command").as_deref(),
+            Some("MembershipIntent")
+        );
+        assert_eq!(
+            param(record, "operation").as_deref(),
+            Some("change_membership")
+        );
+        assert_eq!(param(record, "voters").as_deref(), Some("1,2,3"));
+        assert_eq!(
+            param(record, "requested_by").as_deref(),
+            Some("certificate:ops-alice"),
+            "meta-{replica}: {record:?}"
+        );
+        assert_eq!(
+            param(record, "vouched_by"),
+            Some(format!("meta-{leader_id}"))
+        );
+    }
+
+    // A retry with the same request id records the intent once (the dedup
+    // table) and runs the change again.
+    let retried =
+        AdminHandler::cluster_change_as(&consensus, same_voters(), Some(request_id), &alice)
+            .await
+            .unwrap_or_else(|e| panic!("retry (seed={seed:#x}): {e}"));
+    assert!(retried.intent_log_id.is_some());
+    let _ = cluster.leader().raft.trigger().heartbeat().await;
+    cluster
+        .wait_applied_at_least(retried.log_id.unwrap().index - 1)
+        .await;
+    for (id, node) in &cluster.nodes {
+        assert_eq!(
+            intents(node),
+            1,
+            "node {id}: a retry recorded a second intent (seed={seed:#x})"
+        );
+    }
+
+    // A bootstrap writes none, at any level: it runs before a level exists.
+    // (This cluster is bootstrapped already, so it is refused as well.)
+    let before = logged_kinds(cluster.leader()).len();
+    let _ = AdminHandler::cluster_change_as(
+        &consensus,
+        AdminClusterChange::Init(AdminInitRequest {
+            members: vec![1, 2, 3],
+        }),
+        Some(Uuid::new_v4()),
+        &alice,
+    )
+    .await;
+    assert_eq!(
+        logged_kinds(cluster.leader()).len(),
+        before,
+        "a bootstrap wrote a command (seed={seed:#x})"
+    );
+    cluster.assert_converged_snapshots();
+}
+
+/// #706, level 10, mixed versions: a voter on a level-9 release (it decodes
+/// kind 40 with a command subject, not with a membership intent) is never
+/// sent an intent while the level is 9; the raise to 10 is refused while a
+/// metadata member reports 9 (#758); and when the level is raised over it
+/// anyway (the contract violation that check guards), it is the one that
+/// stalls: the two upgraded voters commit the intent and the change, and the
+/// intent never reaches its log.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_level_9_voter_is_never_sent_an_intent_and_only_it_stalls_when_forced() {
+    use vtop_meta::transport::admin::ProposalCaller;
+    use vtop_meta::transport::authz::AdminIdentity;
+    use vtop_meta::transport::wire::{AdminChangeMembershipRequest, AdminClusterChange};
+    use vtop_meta::{
+        AdminHandler, AuditSubject, Consensus, ConsensusError, MemberVersion, MemberVersionProbe,
+        MetaNodeId, OpenraftConsensus, ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
+        MEMBERSHIP_INTENT_FEATURE_LEVEL,
+    };
+
+    /// One member answers as a level-9 release; the others as this build.
+    struct OneAtNine(u64);
+    #[async_trait::async_trait]
+    impl MemberVersionProbe for OneAtNine {
+        async fn ask(&self, member: MetaNodeId) -> MemberVersion {
+            let mine = vtop_meta::transport::local_version(member);
+            MemberVersion::Reported {
+                node_id: mine.node_id,
+                release: if member.0 == self.0 {
+                    "0.12.0".to_owned()
+                } else {
+                    mine.release
+                },
+                supported_feature_level: if member.0 == self.0 {
+                    ATTRIBUTED_COMMANDS_FEATURE_LEVEL
+                } else {
+                    mine.supported_feature_level
+                },
+            }
+        }
+    }
+
+    let seed = SEED ^ 0x7065;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader_id = cluster.leader_id();
+    let old_voter = [1u64, 2, 3]
+        .into_iter()
+        .find(|id| *id != leader_id)
+        .unwrap();
+    let upgraded = [1u64, 2, 3]
+        .into_iter()
+        .find(|id| *id != leader_id && *id != old_voter)
+        .unwrap();
+    cluster.router.make_pre_intent_voter(old_voter);
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone())
+        .with_member_probe(this_build());
+    let caller = ProposalCaller {
+        identity: AdminIdentity::Named("ops".to_owned()),
+        peer: None,
+    };
+    let same_voters = || {
+        AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+            voters: vec![1, 2, 3],
+            retain_removed_as_learners: false,
+        })
+    };
+    let intents = |node: &NodeHandle| {
+        audit_tail_of(node)
+            .into_iter()
+            .filter(|(_, entry)| matches!(entry.subject, AuditSubject::MembershipIntent { .. }))
+            .count()
+    };
+
+    // Level 9 with the level-9 voter in the group: a change writes no
+    // intent, and nothing it cannot decode is sent to it.
+    raise_level(&mut cluster, &consensus, ATTRIBUTED_COMMANDS_FEATURE_LEVEL).await;
+    let done =
+        AdminHandler::cluster_change_as(&consensus, same_voters(), Some(Uuid::new_v4()), &caller)
+            .await
+            .unwrap_or_else(|e| panic!("change at level 9 (seed={seed:#x}): {e}"));
+    assert_eq!(done.intent_log_id, None);
+    assert_eq!(
+        cluster.router.undecodable(),
+        Vec::new(),
+        "the level-9 voter was sent an intent below level 10 (seed={seed:#x})"
+    );
+
+    // The raise to 10 is refused while a member reports 9, naming it, and
+    // nothing reaches the log.
+    let checking = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone())
+        .with_member_probe(Arc::new(OneAtNine(old_voter)));
+    let before = cluster
+        .leader()
+        .raft
+        .metrics()
+        .borrow()
+        .last_log_index
+        .unwrap_or(0);
+    let env = cluster.envelope();
+    match Consensus::propose(
+        &checking,
+        MetadataCommand::SetFeatureLevel {
+            env,
+            feature_level: MEMBERSHIP_INTENT_FEATURE_LEVEL,
+        },
+    )
+    .await
+    {
+        Err(error @ ConsensusError::MembersNotReady { .. }) => {
+            let text = error.to_string();
+            assert!(text.contains("feature level 10 not raised"), "{text}");
+            assert!(text.contains(&format!("{old_voter} (")), "{text}");
+            assert!(!text.contains(&format!("{upgraded} (")), "{text}");
+        }
+        other => {
+            panic!("a raise past a level-9 member was not refused (seed={seed:#x}): {other:?}")
+        }
+    }
+    assert_eq!(
+        cluster
+            .leader()
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index
+            .unwrap_or(0),
+        before,
+        "the refused raise reached the log"
+    );
+
+    // Forced past the check: only the level-9 voter fails to decode the
+    // intent; the upgraded two commit it and the change.
+    raise_level(&mut cluster, &consensus, MEMBERSHIP_INTENT_FEATURE_LEVEL).await;
+    let done =
+        AdminHandler::cluster_change_as(&consensus, same_voters(), Some(Uuid::new_v4()), &caller)
+            .await
+            .unwrap_or_else(|e| panic!("change at level 10 (seed={seed:#x}): {e}"));
+    assert!(done.intent_log_id.is_some());
+    let _ = cluster.leader().raft.trigger().heartbeat().await;
+    cluster
+        .wait_until("the upgraded follower applied the intent", |cluster| {
+            intents(&cluster.nodes[&upgraded]) == 1
+        })
+        .await;
+    let undecodable = cluster.router.undecodable();
+    assert!(!undecodable.is_empty(), "seed={seed:#x}");
+    assert!(
+        undecodable
+            .iter()
+            .all(|(id, kind)| *id == old_voter && *kind == 40),
+        "only the level-9 voter, and only the attributed intent (seed={seed:#x}): {undecodable:?}"
+    );
+    assert_eq!(
+        intents(&cluster.nodes[&old_voter]),
+        0,
+        "the intent reached the level-9 voter's state (seed={seed:#x})"
+    );
+    assert_eq!(intents(&cluster.nodes[&upgraded]), 1, "seed={seed:#x}");
+    assert_eq!(intents(cluster.leader()), 1, "seed={seed:#x}");
 }

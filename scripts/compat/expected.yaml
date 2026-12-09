@@ -132,20 +132,26 @@ exceptions:
       audit-coverage reads the ledger beside the digest, and a release before
       v0.8.0 fails closed on its superseded rows.
   # From feature level 9 (#706) the leader commits an operator command
-  # wrapped in its actor, command kind 40, which no published release
+  # wrapped in its actor, command kind 40, which no release before v0.11.0
   # decodes; level 9 is the first raise that changes the encoding of the
   # commands meta-scenario.sh issues itself. The directory this build writes
   # raised to its highest level therefore holds kind-40 entries (every
   # re-registration after the raise), and a release before v0.11.0 (level 8
-  # at most) refuses it at open as a newer format and changes nothing. The
-  # baseline directory, written below level 9, still opens: meta.sh takes
-  # `refuse` for the raised directory only.
+  # at most) refuses it at open as a newer format. From level 10 (#706, the
+  # membership intent) the raised directory also holds a raise above 9, and
+  # v0.11.x and v0.12.x (level 9) refuse it at open as a newer feature level.
+  # Both refusals end "downgrade is not supported" in every release from
+  # v0.8.0, and neither changes anything. The baseline directory, written
+  # below level 9, still opens: meta.sh takes `refuse` for the raised
+  # directory only.
   - cell: meta
     direction: forward
-    older_than: v0.11.0
+    older_than: v0.13.0
     expect: refuse
-    message: was written by a newer release
+    message: downgrade is not supported
     why: >-
-      From feature level 9 every operator command is committed as command
-      kind 40, which a release before v0.11.0 does not decode, so it refuses
-      the raised directory as written by a newer release and changes nothing.
+      The raised directory is at feature level 10: a release before v0.11.0
+      cannot decode its kind-40 entries (a newer format), and v0.11.x and
+      v0.12.x stop at its raise above level 9 (a newer feature level). Each
+      refuses it at open, saying downgrade is not supported, and changes
+      nothing.

@@ -18,7 +18,10 @@ use crate::command::{
     MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES, MAX_TIER_OBJECT_URI_BYTES,
     MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM, NODE_VERSION_REPORTS_FEATURE_LEVEL,
 };
-use crate::command::{COMMAND_KIND_ATTRIBUTED, SUBJECT_COMMAND};
+use crate::command::{
+    encode_membership_intent, membership_operation_name, COMMAND_KIND_ATTRIBUTED, SUBJECT_COMMAND,
+    SUBJECT_MEMBERSHIP_INTENT,
+};
 use crate::keys::{validate_group_name, validate_topic_name, MetaKey};
 use crate::placement::{
     select_replicas, PlacementCandidate, DEFAULT_PLACEMENT_WEIGHT, MAX_FAILURE_DOMAIN_BYTES,
@@ -120,6 +123,9 @@ const VALUE_TAG_AUDIT_ENTRY: u8 = 26;
 
 const OUTCOME_APPLIED: u8 = 1;
 const OUTCOME_REJECTED: u8 = 2;
+/// A membership intent's outcome (#706, level 10): recorded. The change
+/// itself is the membership entry after it.
+const OUTCOME_RECORDED: u8 = 3;
 
 /// Derive-key context of the digest that binds an actor to exactly one
 /// command after the log entry is purged.
@@ -589,6 +595,21 @@ pub enum AttributedOutcome {
     /// rejection's wire kind. The actor is recorded all the same: an
     /// operator who tried is as much a fact as one who succeeded.
     Rejected { error_kind: u16 },
+    /// A membership intent was recorded (feature level 10): who asked for
+    /// the change the leader then started. Whether the change committed is
+    /// the membership entry's to say, not the intent's.
+    Recorded,
+}
+
+/// What an entry of the tail attributes (#706).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditSubject {
+    /// A command (subject tag 1), by its wire kind.
+    Command { kind: u16 },
+    /// A membership change the leader was asked for (subject tag 2, feature
+    /// level 10), by its operation: 1 add-learner, 2 change-membership
+    /// ([`crate::command::membership_operation_name`]).
+    MembershipIntent { operation: u8 },
 }
 
 /// One entry of the bounded tail of attributed commands (#706): who asked for
@@ -610,11 +631,12 @@ pub struct AuditEntryRecord {
     pub issued_at_ms: i64,
     /// Who asked, from where, who checked and when.
     pub attribution: Attribution,
-    /// The wire kind of the command that was attributed.
-    pub subject_kind: u16,
+    /// What was attributed: a command's wire kind, or a membership intent's
+    /// operation.
+    pub subject: AuditSubject,
     /// BLAKE3 derive-key (`vtop-meta attributed-subject v1`) of the command's
-    /// encoded bytes: the actor stays bound to exactly one command after the
-    /// log is purged.
+    /// encoded bytes (for an intent, of its bytes after the subject tag): the
+    /// actor stays bound to exactly one command after the log is purged.
     pub subject_digest: [u8; 32],
     pub outcome: AttributedOutcome,
 }
@@ -627,8 +649,18 @@ impl AuditEntryRecord {
         put_uuid(out, self.request_id);
         put_i64(out, self.issued_at_ms);
         self.attribution.encode_into(out)?;
-        put_u8(out, SUBJECT_COMMAND);
-        put_u16(out, self.subject_kind);
+        // `subject tag | u16 code`: a command's kind, or an intent's
+        // operation (#706, level 10), so both shapes have one layout.
+        match self.subject {
+            AuditSubject::Command { kind } => {
+                put_u8(out, SUBJECT_COMMAND);
+                put_u16(out, kind);
+            }
+            AuditSubject::MembershipIntent { operation } => {
+                put_u8(out, SUBJECT_MEMBERSHIP_INTENT);
+                put_u16(out, u16::from(operation));
+            }
+        }
         put_bytes32(out, &self.subject_digest);
         match self.outcome {
             AttributedOutcome::Applied => put_u8(out, OUTCOME_APPLIED),
@@ -636,6 +668,7 @@ impl AuditEntryRecord {
                 put_u8(out, OUTCOME_REJECTED);
                 put_u16(out, error_kind);
             }
+            AttributedOutcome::Recorded => put_u8(out, OUTCOME_RECORDED),
         }
         Ok(())
     }
@@ -644,25 +677,47 @@ impl AuditEntryRecord {
         let request_id = reader.uuid("audit entry request id")?;
         let issued_at_ms = reader.i64("audit entry issued-at millis")?;
         let attribution = Attribution::decode_from(reader)?;
-        let subject_tag = reader.u8("attribution subject")?;
-        if subject_tag != SUBJECT_COMMAND {
-            return Err(CodecError::UnknownTag {
-                what: "attribution subject",
-                tag: u32::from(subject_tag),
-            });
-        }
-        let subject_kind = reader.u16("audit entry subject kind")?;
-        // Depth one, as in the log: apply never attributes an attribution,
-        // so a record naming one was not written by it.
-        if subject_kind == 0 || subject_kind == COMMAND_KIND_ATTRIBUTED {
-            return Err(CodecError::InvalidValue {
-                what: "audit entry",
-                reason: "the attributed command's kind is not a command's",
-            });
-        }
+        let subject = match reader.u8("attribution subject")? {
+            SUBJECT_COMMAND => {
+                let kind = reader.u16("audit entry subject kind")?;
+                // Depth one, as in the log: apply never attributes an
+                // attribution, so a record naming one was not written by it.
+                if kind == 0 || kind == COMMAND_KIND_ATTRIBUTED {
+                    return Err(CodecError::InvalidValue {
+                        what: "audit entry",
+                        reason: "the attributed command's kind is not a command's",
+                    });
+                }
+                AuditSubject::Command { kind }
+            }
+            SUBJECT_MEMBERSHIP_INTENT => {
+                let code = reader.u16("audit entry membership operation")?;
+                // An operation this build does not know is a later level's,
+                // as in the log entry.
+                match u8::try_from(code)
+                    .ok()
+                    .filter(|operation| membership_operation_name(*operation).is_some())
+                {
+                    Some(operation) => AuditSubject::MembershipIntent { operation },
+                    None => {
+                        return Err(CodecError::UnknownTag {
+                            what: "membership operation",
+                            tag: u32::from(code),
+                        })
+                    }
+                }
+            }
+            other => {
+                return Err(CodecError::UnknownTag {
+                    what: "attribution subject",
+                    tag: u32::from(other),
+                });
+            }
+        };
         let subject_digest = reader.bytes32("audit entry subject digest")?;
         let outcome = match reader.u8("audit outcome")? {
             OUTCOME_APPLIED => AttributedOutcome::Applied,
+            OUTCOME_RECORDED => AttributedOutcome::Recorded,
             OUTCOME_REJECTED => {
                 let error_kind = reader.u16("audit entry error kind")?;
                 if error_kind == 0 {
@@ -680,29 +735,53 @@ impl AuditEntryRecord {
                 });
             }
         };
+        // Apply records an intent as recorded and a command as applied or
+        // rejected, never the other way: a record that pairs them was not
+        // written by it.
+        let intent = matches!(subject, AuditSubject::MembershipIntent { .. });
+        if intent != (outcome == AttributedOutcome::Recorded) {
+            return Err(CodecError::InvalidValue {
+                what: "audit entry",
+                reason: "only a membership intent is recorded, and an intent is only recorded",
+            });
+        }
         Ok(AuditEntryRecord {
             request_id,
             issued_at_ms,
             attribution,
-            subject_kind,
+            subject,
             subject_digest,
             outcome,
         })
     }
 }
 
-/// The digest an [`AuditEntryRecord`] keeps of its command, and the command's
-/// wire kind; `None` for a command that cannot be encoded (never one a log
-/// holds).
-fn attributed_subject(subject: &MetadataCommand) -> Option<(u16, [u8; 32])> {
-    if matches!(subject, MetadataCommand::Attributed { .. }) {
-        return None;
-    }
-    let encoded = subject.encode().ok()?;
-    let kind = u16::from_be_bytes([*encoded.first()?, *encoded.get(1)?]);
+/// The digest an [`AuditEntryRecord`] keeps of what it attributes, and what
+/// that is: a command's wire kind, or a membership intent's operation (#706,
+/// level 10), whose digest is over its bytes after the subject tag. `None`
+/// for a subject that cannot be encoded (never one a log holds).
+fn attributed_subject(subject: &MetadataCommand) -> Option<(AuditSubject, [u8; 32])> {
+    let (what, encoded) = match subject {
+        MetadataCommand::Attributed { .. } => return None,
+        MetadataCommand::MembershipIntent { env, change } => {
+            let mut encoded = Vec::new();
+            encode_membership_intent(&mut encoded, env, change).ok()?;
+            (
+                AuditSubject::MembershipIntent {
+                    operation: change.operation(),
+                },
+                encoded,
+            )
+        }
+        command => {
+            let encoded = command.encode().ok()?;
+            let kind = u16::from_be_bytes([*encoded.first()?, *encoded.get(1)?]);
+            (AuditSubject::Command { kind }, encoded)
+        }
+    };
     let mut hasher = blake3::Hasher::new_derive_key(AUDIT_SUBJECT_CONTEXT);
     hasher.update(&encoded);
-    Some((kind, *hasher.finalize().as_bytes()))
+    Some((what, *hasher.finalize().as_bytes()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2101,6 +2180,19 @@ impl MetaStateMachine {
             // who asked is recorded. A retry that hit the dedup table above
             // returned before this point: it records nothing, so a retry,
             // even one from another identity, never rewrites who acted.
+            // A membership intent (#706, level 10) changes nothing but the
+            // tail: the membership entry the leader commits after it is the
+            // change. Answered with the index it was recorded at.
+            MetadataCommand::Attributed {
+                attribution,
+                subject,
+            } if matches!(**subject, MetadataCommand::MembershipIntent { .. }) => {
+                let response = MetadataResponse::Ack {
+                    generation: apply_index,
+                };
+                self.record_attribution(apply_index, attribution, subject, &response);
+                response
+            }
             MetadataCommand::Attributed {
                 attribution,
                 subject,
@@ -2168,11 +2260,12 @@ impl MetaStateMachine {
     ) {
         // Apply records what a log can hold; a command that cannot encode
         // never reached one.
-        let Some((subject_kind, subject_digest)) = attributed_subject(subject) else {
+        let Some((what, subject_digest)) = attributed_subject(subject) else {
             return;
         };
-        let outcome = match response {
-            MetadataResponse::Rejected(error) => AttributedOutcome::Rejected {
+        let outcome = match (what, response) {
+            (AuditSubject::MembershipIntent { .. }, _) => AttributedOutcome::Recorded,
+            (_, MetadataResponse::Rejected(error)) => AttributedOutcome::Rejected {
                 error_kind: error.wire_kind(),
             },
             _ => AttributedOutcome::Applied,
@@ -2183,7 +2276,7 @@ impl MetaStateMachine {
                 request_id: subject.envelope().request_id,
                 issued_at_ms: subject.envelope().issued_at_ms,
                 attribution: attribution.clone(),
-                subject_kind,
+                subject: what,
                 subject_digest,
                 outcome,
             }),
@@ -2346,6 +2439,11 @@ impl MetaStateMachine {
             // log holds (the codec refuses it) and `apply` never builds.
             MetadataCommand::Attributed { .. } => reject(MetadataError::invalid_transition(
                 "an attributed command cannot carry an attributed command",
+            )),
+            // A bare intent: no log holds one (it has no encoding of its
+            // own), and `apply` handles the attributed one before here.
+            MetadataCommand::MembershipIntent { .. } => reject(MetadataError::invalid_transition(
+                "a membership intent is applied only as the subject of an attributed entry",
             )),
             MetadataCommand::AttestUnprovenPromotion {
                 env,
@@ -11049,7 +11147,7 @@ mod tests {
                 vouched_by: u64::MAX,
                 recorded_at_ms: i64::MAX,
             },
-            subject_kind: u16::MAX,
+            subject: AuditSubject::Command { kind: u16::MAX },
             subject_digest: [0xff; 32],
             outcome: AttributedOutcome::Rejected {
                 error_kind: u16::MAX,
@@ -12218,7 +12316,11 @@ mod attributed_tail_tests {
         assert_eq!(entry.request_id, Uuid::from_u128(1));
         assert_eq!(entry.issued_at_ms, 1_750_000_000_000);
         assert_eq!(entry.attribution, attribution("ops-alice"));
-        assert_eq!(entry.subject_kind, 1, "RegisterNode is kind 1");
+        assert_eq!(
+            entry.subject,
+            AuditSubject::Command { kind: 1 },
+            "RegisterNode is kind 1"
+        );
         assert_eq!(entry.outcome, AttributedOutcome::Applied);
         let (_, digest_of_same) = attributed_subject(&subjects[0]).unwrap();
         assert_eq!(entry.subject_digest, digest_of_same);
@@ -12338,12 +12440,130 @@ mod attributed_tail_tests {
         assert_eq!(machine.record_count(), 0);
     }
 
+    fn intent(request: u128, change: crate::command::MembershipChange) -> MetadataCommand {
+        MetadataCommand::MembershipIntent {
+            env: env(request),
+            change,
+        }
+    }
+
+    /// #706, level 10: an attributed membership intent changes nothing but
+    /// the tail, answers with the index it was recorded at, and is recorded
+    /// as an intent of its operation with a digest of its own bytes; a retry
+    /// of the same request records nothing; a bare intent (which no log can
+    /// hold) is rejected and records nothing.
+    #[test]
+    fn a_membership_intent_records_who_asked_and_changes_nothing_else() {
+        use crate::command::MembershipChange;
+        let mut machine = MetaStateMachine::new();
+        machine.apply(1, &register(1, 10));
+        let before = machine.clone();
+        let add = intent(2, MembershipChange::AddLearner { node_id: 4 });
+        let response = machine.apply(2, &by("ops-alice", add.clone()));
+        assert_eq!(response, MetadataResponse::Ack { generation: 2 });
+        assert_eq!(
+            without_tail(&machine).records,
+            before.records,
+            "an intent changes no record but the tail"
+        );
+        let change = intent(
+            3,
+            MembershipChange::ChangeMembership {
+                voters: vec![1, 2, 4],
+                retain_removed_as_learners: false,
+            },
+        );
+        machine.apply(3, &by("ops-bob", change.clone()));
+        let tail: Vec<_> = machine.audit_tail().collect();
+        assert_eq!(tail.len(), 2);
+        let (index, entry) = tail[0];
+        assert_eq!(index, 2);
+        assert_eq!(entry.request_id, Uuid::from_u128(2));
+        assert_eq!(entry.attribution, attribution("ops-alice"));
+        assert_eq!(
+            entry.subject,
+            AuditSubject::MembershipIntent { operation: 1 }
+        );
+        assert_eq!(entry.outcome, AttributedOutcome::Recorded);
+        assert_eq!(
+            Some((entry.subject, entry.subject_digest)),
+            attributed_subject(&add)
+        );
+        let (_, second) = tail[1];
+        assert_eq!(
+            second.subject,
+            AuditSubject::MembershipIntent { operation: 2 }
+        );
+        assert_ne!(second.subject_digest, entry.subject_digest);
+
+        // A retry of the same request, whoever sends it, is answered from
+        // the dedup table and records nothing.
+        let retried = machine.apply(4, &by("ops-mallory", add));
+        assert_eq!(retried, MetadataResponse::Ack { generation: 2 });
+        assert_eq!(machine.audit_tail().count(), 2);
+
+        // The tail travels in a snapshot, intents included.
+        let encoded = machine.encode_snapshot().unwrap();
+        assert_eq!(
+            MetaStateMachine::decode_snapshot(&encoded).unwrap(),
+            machine
+        );
+
+        // Bare, it is not applied as anything.
+        let mut bare = MetaStateMachine::new();
+        assert!(matches!(
+            bare.apply(1, &intent(5, MembershipChange::AddLearner { node_id: 4 })),
+            MetadataResponse::Rejected(MetadataError::InvalidTransition(_))
+        ));
+        assert_eq!(bare.audit_tail().count(), 0);
+    }
+
+    /// #706: a tail record of an intent round trips, and an operation this
+    /// build does not know is a later level's: a newer format.
+    #[test]
+    fn a_tail_record_of_an_intent_round_trips_and_an_unknown_operation_is_newer() {
+        let intent_entry = AuditEntryRecord {
+            subject: AuditSubject::MembershipIntent { operation: 2 },
+            outcome: AttributedOutcome::Recorded,
+            ..entry()
+        };
+        let bytes = MetaValue::AuditEntry(intent_entry.clone())
+            .encode()
+            .unwrap();
+        assert_eq!(
+            MetaValue::decode(&bytes).unwrap(),
+            MetaValue::AuditEntry(intent_entry)
+        );
+        // tag 1, request id 16, issued-at 8, the actor ("ops": 1 + 2 + 3),
+        // the peer (1 + 4), vouched 8, at 8: the subject tag, then the code.
+        let subject_at = 1 + 16 + 8 + 6 + 5 + 8 + 8;
+        assert_eq!(bytes[subject_at], 2, "the layout moved");
+        assert_eq!(&bytes[subject_at + 1..subject_at + 3], &[0, 2]);
+        assert_eq!(*bytes.last().unwrap(), 3, "outcome 3: recorded");
+        for code in [[0u8, 0], [0, 3], [1, 2]] {
+            let mut newer = bytes.clone();
+            newer[subject_at + 1..subject_at + 3].copy_from_slice(&code);
+            let error = MetaValue::decode(&newer).unwrap_err();
+            assert_eq!(
+                error,
+                CodecError::UnknownTag {
+                    what: "membership operation",
+                    tag: u32::from(u16::from_be_bytes(code)),
+                }
+            );
+            assert!(matches!(
+                reported(&error),
+                MetaStoreError::NewerFormat { .. }
+            ));
+        }
+    }
+
     fn entry() -> AuditEntryRecord {
         AuditEntryRecord {
             request_id: Uuid::from_u128(1),
             issued_at_ms: 2,
             attribution: attribution("ops"),
-            subject_kind: 3,
+            subject: AuditSubject::Command { kind: 3 },
             subject_digest: [4; 32],
             outcome: AttributedOutcome::Applied,
         }
@@ -12454,15 +12674,31 @@ mod attributed_tail_tests {
         let encode = |entry: AuditEntryRecord| MetaValue::AuditEntry(entry).encode().unwrap();
         for bad in [
             AuditEntryRecord {
-                subject_kind: 0,
+                subject: AuditSubject::Command { kind: 0 },
                 ..entry()
             },
             AuditEntryRecord {
-                subject_kind: COMMAND_KIND_ATTRIBUTED,
+                subject: AuditSubject::Command {
+                    kind: COMMAND_KIND_ATTRIBUTED,
+                },
                 ..entry()
             },
             AuditEntryRecord {
                 outcome: AttributedOutcome::Rejected { error_kind: 0 },
+                ..entry()
+            },
+            // An intent is only ever recorded, and only an intent is (#706).
+            AuditEntryRecord {
+                outcome: AttributedOutcome::Recorded,
+                ..entry()
+            },
+            AuditEntryRecord {
+                subject: AuditSubject::MembershipIntent { operation: 1 },
+                ..entry()
+            },
+            AuditEntryRecord {
+                subject: AuditSubject::MembershipIntent { operation: 2 },
+                outcome: AttributedOutcome::Rejected { error_kind: 1 },
                 ..entry()
             },
         ] {

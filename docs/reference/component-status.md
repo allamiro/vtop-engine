@@ -197,9 +197,9 @@ those of #714.
 
 ### Audit trail
 
-- **Why:** `preview`, `production` at 1.0: one attributable record for every state-changing command, with a hash chain in the ledger's `audit_events` table. On the cluster plane each replica delivers its applied records at least once (#767); from feature level 9 an attributed command's actor is in the replicated log (#850), on each of its applied records as `requested_by` (#940), and `vtopctl meta audit-tail` reads the last 1024 back.
+- **Why:** `preview`, `production` at 1.0: one attributable record for every state-changing command, with a hash chain in the ledger's `audit_events` table. On the cluster plane each replica delivers its applied records at least once (#767); from feature level 9 an attributed command's actor is in the replicated log (#850), on each of its applied records as `requested_by` (#940), and `vtopctl meta audit-tail` reads the last 1024 back; from feature level 10 so is who asked for an add-learner or a change of voters, committed as a membership intent before the change starts (#706).
 - **Tests and CI:** `crates/vtop-cli/tests/audit_trail.rs`, `audit_cluster_client.rs`; the `audit_events` trigger in `pg_battery`; the `audit_record` fuzz target.
-- **Open criteria:** #706 (below feature level 9 the actor of a cluster command is in the admin endpoint's record only; who asked for a bootstrap or membership change is in the endpoint's record only at every level, since the replicated log has no entry for it below a new feature level, though the request carries the client's request id and the endpoint's record names the membership entry); a mixed fleet's trail is only as complete as its least-upgraded node.
+- **Open criteria:** below feature level 9 the actor of a cluster command is in the admin endpoint's record only, and below level 10 so is the actor of a membership change; a bootstrap's actor is in the client's and the endpoint's records at every level, since it runs before any level exists; a mixed fleet's trail is only as complete as its least-upgraded node.
 - **Docs:** `operate/auditing.md`, `operate/logs-and-auditing.md`.
 
 ### Prometheus metrics, alert rules and dashboards

@@ -1696,6 +1696,39 @@ On `main` since v0.12.0-rc.1:
   stays in the endpoint's record only: putting it in the replicated log
   needs a new feature level.
 
+On `main` for v0.13.0 (merged after v0.12.0 was tagged):
+
+- **Who asked for a membership change is in the replicated log, from
+  feature level 10 (#706).** At level 10 the leader commits an attributed
+  membership intent (who asked, from where, the leader that checked the
+  certificate, the client's request id, and the add-learner node or the new
+  voters) before it starts an add-learner or a change of voters, and starts
+  the change only once the intent is committed. Every replica's applied
+  `cluster.membership` record of the intent names the actor
+  (`requested_by`, `requested_from`, `vouched_by`), the cluster's audit tail
+  keeps it, and `vtopctl meta audit-tail` exports it. The endpoint's record
+  of the change names the intent's log index (`intent_log_index`). A
+  bootstrap records none: it runs before any level exists. Below level 10
+  nothing changes. It is a new subject of the attributed entry (kind 40),
+  so it needs its own level: a v0.11.x or v0.12.x voter reads it as a
+  newer format.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Order.** Upgrade every metadata voter, data node and engine, then raise
+    the level with `vtopctl meta enable-features --level 10`. Nothing is
+    written differently until the raise. The raise waits for every metadata
+    member and every counted data node to show it implements level 10, and
+    names the ones holding it back.
+  - **One-way.** The raise is permanent. After it, a metadata node on
+    v0.12.x or earlier refuses the directory at open ("... downgrade is not
+    supported") and changes nothing; before it, rolling back to v0.12.x
+    works as for v0.12.0. Back up the metadata tier's data directories
+    before the raise if a way back may be needed.
+  - **What an older `vtopctl` does.** `vtopctl meta audit-tail` from v0.12.x
+    names an intent entry on stderr as a newer release's and leaves it out;
+    upgrade `vtopctl` to export it.
+  - No config key, schema marker or wire frame changes.
+
 ---
 
 ## Versioning

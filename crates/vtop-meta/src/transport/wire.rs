@@ -2910,7 +2910,7 @@ mod tests {
                 vouched_by: 1,
                 recorded_at_ms: 0x0a0b_0c0d_0e0f_1011,
             },
-            subject_kind: 36,
+            subject: crate::state::AuditSubject::Command { kind: 36 },
             subject_digest: [0x5a; 32],
             outcome: crate::state::AttributedOutcome::Applied,
         }
@@ -2980,7 +2980,9 @@ mod tests {
         // vouched_by 8 and recorded-at 8.
         let subject_at = 16 + 8 + 6 + 5 + 8 + 8;
         assert_eq!(newer[subject_at], 1);
-        newer[subject_at] = 2;
+        // Tag 2 is a membership intent's from level 10 (#706); 3 is no
+        // level's yet.
+        newer[subject_at] = 3;
         let mut bytes = unhex(
             "00000009 0000000000000002 00000002 01 0000000000000004 01 000000000000000a 0002",
         );
@@ -2999,7 +3001,7 @@ mod tests {
             } => {
                 assert_eq!(*apply_index, 4);
                 assert_eq!(bytes, &newer);
-                assert_eq!(reason, "unknown attribution subject tag 2");
+                assert_eq!(reason, "unknown attribution subject tag 3");
             }
             other => panic!("read as {other:?}"),
         }
@@ -3032,6 +3034,58 @@ mod tests {
                 body.len()
             );
         }
+    }
+
+    /// #706, level 10: a tail entry of a membership intent - subject tag 2
+    /// with the operation in the kind's place, outcome 3 (recorded) - has
+    /// the same length as a command's and reads back; an operation this
+    /// build does not know is a later level's, kept as newer, and a pre-10
+    /// reader keeps the whole entry as newer by its subject tag (above).
+    #[test]
+    fn an_audit_tail_entry_of_a_membership_intent_reads_back() {
+        let mut record = tail_record();
+        record.subject = crate::state::AuditSubject::MembershipIntent { operation: 2 };
+        record.outcome = crate::state::AttributedOutcome::Recorded;
+        let intent_hex = "
+            00112233445566778899aabbccddeeff  0102030405060708
+            01 0003 6f7073  04 c0000201  0000000000000001  0a0b0c0d0e0f1011
+            02 0002  5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a  03";
+        let mut encoded = Vec::new();
+        record.encode_into(&mut encoded).unwrap();
+        assert_eq!(encoded, unhex(intent_hex));
+        assert_eq!(encoded.len(), 0x57);
+
+        let mut bytes = unhex(
+            "0000000a 0000000000000001 00000002 01 0000000000000007 00 0000000000000009 0002",
+        );
+        bytes.extend(unhex("0000000000000007 0057"));
+        bytes.extend(&encoded);
+        let mut unknown_operation = encoded.clone();
+        let operation_at = 16 + 8 + 6 + 5 + 8 + 8 + 1;
+        assert_eq!(&unknown_operation[operation_at..operation_at + 2], &[0, 2]);
+        unknown_operation[operation_at + 1] = 0xfa;
+        bytes.extend(unhex("0000000000000008 0057"));
+        bytes.extend(&unknown_operation);
+        let response = AdminReadAuditTailResponse::decode(&bytes).unwrap();
+        assert_eq!(
+            response.entries[0],
+            AdminAuditTailEntry::Known {
+                apply_index: 7,
+                record,
+            }
+        );
+        match &response.entries[1] {
+            AdminAuditTailEntry::Newer {
+                apply_index,
+                reason,
+                ..
+            } => {
+                assert_eq!(*apply_index, 8);
+                assert_eq!(reason, "unknown membership operation tag 250");
+            }
+            other => panic!("read as {other:?}"),
+        }
+        assert_eq!(response.encode().unwrap(), bytes);
     }
 
     /// #706: every length and order in the response is checked before it is
@@ -4143,9 +4197,37 @@ mod tests {
             KIND_ADMIN_READ_CLUSTER_VERSIONS_RESP,
             KIND_ADMIN_READ_PROMOTION_ATTESTATION_RESP,
         ];
+        // A level-10 tail (#706): an entry of a membership intent (subject
+        // tag 2, outcome recorded), so the fuzzer starts inside that arm too.
+        let mut intent = tail_record();
+        intent.subject = crate::state::AuditSubject::MembershipIntent { operation: 2 };
+        intent.outcome = crate::state::AttributedOutcome::Recorded;
+        let named = [(
+            "kind-35-intent",
+            KIND_ADMIN_READ_AUDIT_TAIL_RESP,
+            AdminReadAuditTailResponse {
+                feature_level: 10,
+                served_by: 1,
+                held: 1,
+                oldest_index: Some(7),
+                truncated: false,
+                read_at_applied_index: 9,
+                entries: vec![AdminAuditTailEntry::Known {
+                    apply_index: 7,
+                    record: intent,
+                }],
+            }
+            .encode()
+            .unwrap(),
+        )];
         let frame = |kind: u16, payload: Vec<u8>| VtpmFrame { kind, payload }.encode().unwrap();
         full.into_iter()
             .map(|(kind, payload)| (format!("kind-{kind:02}"), frame(kind, payload)))
+            .chain(
+                named
+                    .into_iter()
+                    .map(|(name, kind, payload)| (name.to_owned(), frame(kind, payload))),
+            )
             .chain(
                 bare.into_iter()
                     .map(|kind| (format!("bare-kind-{kind:02}"), frame(kind, Vec::new()))),
