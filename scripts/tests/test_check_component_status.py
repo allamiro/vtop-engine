@@ -301,6 +301,11 @@ class OpenCriteriaTests(unittest.TestCase):
     def test_an_open_issue_and_a_merged_pull_request_pass(self):
         self.assertEqual(self.problems("A3 (#727); the matrix is built (PR #837).", {727: "open", 837: "merged"}), [])
 
+    def test_a_reference_in_parentheses_is_still_read(self):
+        out = self.problems("mutual TLS (#798).", {798: "closed"})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("#798, which is closed", out[0])
+
     def test_a_closed_issue_fails(self):
         out = self.problems("#798 (an intermittent failure); gRPC is not built.", {798: "closed"})
         self.assertEqual(len(out), 1, out)
@@ -328,9 +333,10 @@ class OpenCriteriaTests(unittest.TestCase):
         self.assertIn("#99999, which does not exist", out[0])
 
     def test_each_reference_on_the_line_is_judged(self):
-        out = self.problems("#1, #2 and #3; PR #4.", {1: "open", 2: "closed", 3: "open", 4: "merged"})
-        self.assertEqual(len(out), 1, out)
-        self.assertIn("#2", out[0])
+        out = self.problems("#1, #2 and #3; PR #4.", {1: "closed", 2: "closed", 3: "closed", 4: "pr"})
+        self.assertEqual(len(out), 4, out)
+        for n in (1, 2, 3, 4):
+            self.assertTrue(any(f"#{n}," in problem for problem in out), (n, out))
 
     def test_only_the_open_criteria_line_is_read(self):
         text = page(open_criteria={GATEWAY: "#727."}).replace(
@@ -342,10 +348,19 @@ class OpenCriteriaTests(unittest.TestCase):
         self.assertEqual(api.calls, ["repos/allamiro/vtop-engine/issues/727"])
 
     def test_a_link_fragment_or_an_entity_is_not_a_reference(self):
-        line = "the [scope](https://github.com/allamiro/vtop-engine/issues/740) and &#8230; #727."
+        line = ("the [scope](https://github.com/allamiro/vtop-engine/issues/740), "
+                "[an anchor](#740) and &#8230; #727.")
         api = FakeApi({727: "open"})
         self.assertEqual(MOD.check(self.repo(line), api), [])
         self.assertEqual(api.calls, ["repos/allamiro/vtop-engine/issues/727"])
+
+    def test_a_criterion_inside_a_multi_line_comment_is_not_read(self):
+        text = page(open_criteria={GATEWAY: "#727."}).replace(
+            "- **Docs:** README.\n",
+            "- **Docs:** README.\n<!--\n- **Open criteria:** #798 (an old draft).\n-->\n", 1)
+        api = FakeApi({727: "open", 798: "closed"})
+        self.assertEqual(MOD.check(self.repo("#727.", **{MOD.PAGE: text}), api), [])
+        self.assertNotIn("repos/allamiro/vtop-engine/issues/798", api.calls)
 
     def test_each_number_is_asked_once(self):
         api = FakeApi({727: "open"})

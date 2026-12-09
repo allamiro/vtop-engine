@@ -390,9 +390,9 @@ def claim_problems(root: pathlib.Path, today: dict[str, str]) -> list[str]:
 
 
 # A reference on an "Open criteria" line: `#N` names an open issue, `PR #N` a
-# merged pull request cited as evidence. A link's fragment (`/issues/740`) or
-# an HTML entity (`&#8230;`) is not one.
-OPEN_REF = re.compile(r"(?<![\w/&#])(PR\s+)?#(\d+)\b")
+# merged pull request cited as evidence. A link's path (`/issues/740`), an
+# in-page anchor (`[scope](#727)`) or an HTML entity (`&#8230;`) is not one.
+OPEN_REF = re.compile(r"(?<![\w/&#])(?<!\]\()(PR\s+)?#(\d+)\b")
 OPEN_LINE = re.compile(r"^- \*\*Open criteria:\*\*\s*(.+)$")
 
 Fetch = Callable[[str], "dict | None"]
@@ -426,7 +426,11 @@ def open_criteria_refs(text: str) -> list[tuple[str, int, bool, int]]:
     on an "Open criteria" line of the page."""
     refs = []
     current = None
-    for number, line in enumerate(text.splitlines(), 1):
+    in_comment = False
+    for number, raw in enumerate(text.splitlines(), 1):
+        # The comment state carries from line to line, so a criterion inside
+        # a multi-line HTML comment is not read (review of #1010).
+        line, in_comment = strip_comments(raw, in_comment)
         if line.startswith("### "):
             current = line[4:].strip()
         elif line.startswith("## "):
@@ -434,8 +438,7 @@ def open_criteria_refs(text: str) -> list[tuple[str, int, bool, int]]:
         elif current is not None:
             m = OPEN_LINE.match(line)
             if m:
-                visible, _ = strip_comments(m.group(1), False)
-                for ref in OPEN_REF.finditer(visible):
+                for ref in OPEN_REF.finditer(m.group(1)):
                     refs.append((current, number, bool(ref.group(1)), int(ref.group(2))))
     return refs
 
