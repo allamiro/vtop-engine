@@ -75,11 +75,11 @@ ever added to version 1, and a reader ignores what it does not know.
 | `stage` | `local` (a command that acted itself), `client` (a command that asked a cluster), `edge` (the admin endpoint, or a leader serving a transfer) or `applied` (a metadata replica applying the committed entry). |
 | `params` | An allowlist per action, never a dump of the command: a connection string, a key, a key variable's value or a URL is never on it. Every value and reason is redacted again (URLs cut to their host, long hex runs, access key ids, `password=` and `token=` values) and bounded to 1 KiB. |
 | `before`, `after` | What changed, where it is cheap to say. |
-| `correlation.request_id` | Joins the client, edge and applied records of one cluster command (its envelope's request id), and the attempt and outcome of a ledger command. Bootstrap and membership requests carry none on the wire: join their records by time and, for the applied ones, `log_index`. |
+| `correlation.request_id` | Joins the client, edge and applied records of one cluster command (its envelope's request id), and the attempt and outcome of a ledger command. A bootstrap or membership request from `vtopctl meta init`, `add-learner` or `change-membership` carries the client's request id to the endpoint (#706), so the client's record and the endpoint's share it; the replicas' applied records of a membership entry carry none (the entry has no room for one) and are joined on `log_index` and `log_term`, which the endpoint's record of a successful change names. A metadata node that predates the request is sent the older form, which carries no id: `vtopctl` says so, and those two records are joined by time. |
 | `correlation.attempt_id` | On an outcome, the `audit_id` of its attempt. |
 | `correlation.trace_id`, `span_id` | The OpenTelemetry trace the command ran in, when export is on (#683): the same ids its JSON log lines carry. |
-| `correlation.log_index` | The metadata log index a cluster command committed at. Dedupe applied records on the engine and this index: a replica delivers each of its applied records at least once (#706), so a crash can repeat one, marked `replayed`. A follower that redirects a request to the leader writes no edge record; the leader does. |
-| `correlation.log_term` | On an applied record, the entry's term (#706). With the index it names the entry, the same on every replica. |
+| `correlation.log_index` | The metadata log index a cluster command committed at. Dedupe applied records on the engine and this index: a replica delivers each of its applied records at least once (#706), so a crash can repeat one, marked `replayed`. A follower that redirects a request to the leader writes no edge record; the leader does. On the endpoint's record of a successful bootstrap or membership change, the membership entry it committed (#706); a joint change writes two entries and names the second, which holds the new voters alone. |
+| `correlation.log_term` | On an applied record, the entry's term (#706). With the index it names the entry, the same on every replica. The endpoint's record of a membership change names it with the index. |
 | `time` | When the record was written. On an applied record of a command, the entry's own `issued_at_ms` as its proposer stamped it, never the replica's clock, so every replica writes the same time (#706). That stamp is the proposer's claim, not checked against any clock. An entry stamped 0 carries no time: `vtopctl meta` sends 0 unless given `--issued-at-ms`, except for `enable-features`, which stamps the current time. Its applied records, membership records and `audit.gap` records are timed by the replica that writes them. |
 | `replayed` | `true` on a record delivered again after a crash, a refusing sink or a restart (#706); it may duplicate one this replica already wrote. Absent means false. |
 | `engine` | The engine's `engine.name`, `meta-<id>` for a metadata node, or a data node's UUID. |
@@ -243,7 +243,11 @@ In Loki, with JSON logs:
 
 A cluster command is read from each metadata node's audit file (or log
 stream): the edge record of the node that served the request and the applied
-records of every replica, joined by `correlation.request_id`.
+records of every replica, joined by `correlation.request_id`. A bootstrap or
+membership change is the exception: its client and edge records share the
+request id, and its edge record and the replicas' applied records share
+`correlation.log_index` and `log_term` (the membership entry has no request
+id).
 
 `--actor ops-alice` matches a record whose actor is `ops-alice` and an applied
 record whose `requested_by` is `certificate:ops-alice` (#706), so one filter
@@ -400,6 +404,13 @@ worth a look only when no node was added or replaced.
   releases ignore it. The record gains `replayed` and `correlation.log_term`
   and the action `audit.gap`, all additions to `audit_version` 1: an older
   `vtopctl audit list` prints an `audit.gap` record as stored, with a warning.
+* Bootstrap and membership requests with a request id (#706) are a new admin
+  frame, kind 33, carrying the same three operations as kinds 15 to 17,
+  which stay. A metadata node that predates it refuses kind 33 as an unknown
+  kind before it runs anything, and `vtopctl` sends the older form, once,
+  with `note: this metadata node predates request-id membership requests
+  (frame 33) ...` on stderr. No Raft entry or snapshot changes, and no
+  feature level is involved.
 * The audit-tail read (#706) is two new admin frames, kind 34 (request) and 35
   (response), on the metadata admin endpoint. An older metadata node answers
   kind 34 as an unknown kind, and `vtopctl meta audit-tail` says the tier

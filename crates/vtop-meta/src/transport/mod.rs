@@ -31,9 +31,10 @@ pub mod tls;
 pub mod wire;
 
 pub use admin::{
-    predates_audit_tail_read, predates_cluster_versions_read, refuses_holder_release,
-    refuses_lineage_verdicts, refuses_promote_unproven, refuses_version_report, resolve_endpoint,
-    stub_status, AdminCandidate, AdminClient, AdminHandler, AdminServer, ProposalCaller,
+    predates_audit_tail_read, predates_cluster_change_request, predates_cluster_versions_read,
+    refuses_holder_release, refuses_lineage_verdicts, refuses_promote_unproven,
+    refuses_version_report, resolve_endpoint, stub_status, AdminCandidate, AdminClient,
+    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeSent, ProposalCaller,
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{
@@ -51,20 +52,21 @@ pub use tls::{
 };
 pub use wire::{
     read_frame, write_frame, AdminAddLearnerRequest, AdminAuditTailEntry,
-    AdminChangeMembershipRequest, AdminError, AdminGroupCursorView, AdminInitRequest,
-    AdminLeaseView, AdminMembershipResponse, AdminProposeRequest, AdminProposeResponse,
-    AdminRangeReplicaSetView, AdminReadAuditTailRequest, AdminReadAuditTailResponse,
-    AdminReadClusterVersionsRequest, AdminReadClusterVersionsResponse, AdminReadGroupCursorRequest,
-    AdminReadGroupCursorResponse, AdminReadPromotionAttestationRequest,
-    AdminReadPromotionAttestationResponse, AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse,
-    AdminReadRangeReplicaSetRequest, AdminReadRangeReplicaSetResponse,
-    AdminReadRangeTransitionsRequest, AdminReadRangeTransitionsResponse,
-    AdminReadSegmentPlacementRequest, AdminReadSegmentPlacementResponse, AdminRebalanceIntentView,
-    AdminSegmentView, AdminStatusRequest, AdminStatusResponse, AdminTransitionView,
-    PeerAppendRequest, PeerAppendResponse, PeerInstallRequest, PeerInstallResponse,
-    PeerVersionRequest, PeerVersionResponse, PeerVoteRequest, PeerVoteResponse, TransportError,
-    TransportResult, VtpmFrame, WireLogId, KIND_ADMIN_ADD_LEARNER_REQ,
-    KIND_ADMIN_CHANGE_MEMBERSHIP_REQ, KIND_ADMIN_ERROR, KIND_ADMIN_INIT_REQ,
+    AdminChangeMembershipRequest, AdminClusterChange, AdminClusterChangeRequest, AdminError,
+    AdminGroupCursorView, AdminInitRequest, AdminLeaseView, AdminMembershipResponse,
+    AdminProposeRequest, AdminProposeResponse, AdminRangeReplicaSetView, AdminReadAuditTailRequest,
+    AdminReadAuditTailResponse, AdminReadClusterVersionsRequest, AdminReadClusterVersionsResponse,
+    AdminReadGroupCursorRequest, AdminReadGroupCursorResponse,
+    AdminReadPromotionAttestationRequest, AdminReadPromotionAttestationResponse,
+    AdminReadRangeLeaseRequest, AdminReadRangeLeaseResponse, AdminReadRangeReplicaSetRequest,
+    AdminReadRangeReplicaSetResponse, AdminReadRangeTransitionsRequest,
+    AdminReadRangeTransitionsResponse, AdminReadSegmentPlacementRequest,
+    AdminReadSegmentPlacementResponse, AdminRebalanceIntentView, AdminSegmentView,
+    AdminStatusRequest, AdminStatusResponse, AdminTransitionView, PeerAppendRequest,
+    PeerAppendResponse, PeerInstallRequest, PeerInstallResponse, PeerVersionRequest,
+    PeerVersionResponse, PeerVoteRequest, PeerVoteResponse, TransportError, TransportResult,
+    VtpmFrame, WireLogId, KIND_ADMIN_ADD_LEARNER_REQ, KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
+    KIND_ADMIN_CLUSTER_CHANGE_REQ, KIND_ADMIN_ERROR, KIND_ADMIN_INIT_REQ,
     KIND_ADMIN_MEMBERSHIP_RESP, KIND_ADMIN_PROPOSE_REQ, KIND_ADMIN_PROPOSE_RESP,
     KIND_ADMIN_READ_AUDIT_TAIL_REQ, KIND_ADMIN_READ_AUDIT_TAIL_RESP,
     KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ, KIND_ADMIN_READ_CLUSTER_VERSIONS_RESP,

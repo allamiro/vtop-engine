@@ -10,7 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use vtop_meta::command::{CommandEnvelope, NodeState, MAX_NODE_ADDR_BYTES};
-use vtop_meta::transport::MAX_AUDIT_TAIL_PER_READ;
+use vtop_meta::transport::{
+    AdminAddLearnerRequest, AdminChangeMembershipRequest, AdminClusterChange, AdminInitRequest,
+    MAX_AUDIT_TAIL_PER_READ,
+};
 use vtop_meta::{
     resolve_endpoint, AdminCandidate, AdminClient, AdminStatusResponse, MetaNodeId,
     MetadataCommand, MetadataResponse, TlsMaterial, WireLogId,
@@ -1062,10 +1065,17 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let listed = join_ids(&members);
+            let request_id = Uuid::new_v4();
             let response = audited_membership(
                 vtop_observe::audit::Action::ClusterInit,
                 vec![("members", listed)],
-                || client.init(members),
+                request_id,
+                || {
+                    client.cluster_change_or_older(
+                        request_id,
+                        AdminClusterChange::Init(AdminInitRequest { members }),
+                    )
+                },
             )
             .await?;
             note_redirects(&client);
@@ -1074,13 +1084,20 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
         MetaCommand::AddLearner { common, node_id } => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
+            let request_id = Uuid::new_v4();
             let response = audited_membership(
                 vtop_observe::audit::Action::ClusterMembership,
                 vec![
                     ("operation", "add_learner".to_owned()),
                     ("node_id", node_id.to_string()),
                 ],
-                || client.add_learner(node_id),
+                request_id,
+                || {
+                    client.cluster_change_or_older(
+                        request_id,
+                        AdminClusterChange::AddLearner(AdminAddLearnerRequest { node_id }),
+                    )
+                },
             )
             .await?;
             note_redirects(&client);
@@ -1094,6 +1111,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let listed = join_ids(&voters);
+            let request_id = Uuid::new_v4();
             let response = audited_membership(
                 vtop_observe::audit::Action::ClusterMembership,
                 vec![
@@ -1104,7 +1122,16 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
                         retain_removed_as_learners.to_string(),
                     ),
                 ],
-                || client.change_membership(voters, retain_removed_as_learners),
+                request_id,
+                || {
+                    client.cluster_change_or_older(
+                        request_id,
+                        AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+                            voters,
+                            retain_removed_as_learners,
+                        }),
+                    )
+                },
             )
             .await?;
             note_redirects(&client);
@@ -2338,31 +2365,46 @@ fn is_refusal(error: &vtop_meta::TransportError) -> bool {
 }
 
 /// Run a bootstrap or membership request and write the client's audit
-/// record of it (#694).
+/// record of it (#694), under `request_id`, the id the request carries to
+/// the endpoint (#706). A metadata node that predates that request is sent
+/// the older form, and the operator is told the two records cannot be
+/// joined by it.
 async fn audited_membership<F, Fut>(
     action: vtop_observe::audit::Action,
     params: Vec<(&'static str, String)>,
+    request_id: Uuid,
     run: F,
 ) -> Result<vtop_meta::transport::AdminMembershipResponse, String>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<
-        Output = Result<vtop_meta::transport::AdminMembershipResponse, vtop_meta::TransportError>,
-    >,
+    Fut: std::future::Future<Output = vtop_meta::transport::ClusterChangeSent>,
 {
-    let result = run().await;
+    let sent = run().await;
+    // Said whether the older form then succeeded or not: either way the
+    // endpoint's record has no request id (review of #998).
+    if !sent.request_id_carried {
+        eprintln!("{OLDER_MEMBERSHIP_REQUEST}");
+    }
+    let result = sent.result;
     let outcome = match &result {
         Ok(_) => vtop_observe::audit::Outcome::Success,
         Err(error) if is_refusal(error) => vtop_observe::audit::Outcome::Refused,
         Err(_) => vtop_observe::audit::Outcome::Failure,
     };
-    let mut event = crate::audit::membership_record(action, &params, outcome);
+    let mut event =
+        crate::audit::membership_record(action, &params, outcome).request_id(request_id);
     if let Err(error) = &result {
         event = event.reason(error);
     }
     crate::audit::record_best_effort(&event);
     result.map_err(|error| error.to_string())
 }
+
+/// What the operator is told when the metadata node predates request-id
+/// membership requests (#706).
+const OLDER_MEMBERSHIP_REQUEST: &str = "note: this metadata node predates request-id membership \
+     requests (frame 33); the request was sent in the older form, so the client record and the \
+     endpoint's record cannot be joined by request id. The membership change itself is unaffected.";
 
 fn join_ids(ids: &[u64]) -> String {
     ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")

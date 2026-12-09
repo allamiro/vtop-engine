@@ -199,6 +199,10 @@ pub(crate) const NEWER_FORMAT_WHATS: &[&str] = &[
     "attribution peer",
     "attribution subject",
     "audit outcome",
+    // The operation inside admin frame 33 (#706): init, add-learner and
+    // change-membership today. A later release may add one (a removal, say);
+    // a server that predates it must say "newer", not "corrupt".
+    "cluster change operation",
 ];
 
 /// The `UnknownTag` `what`s this review does not classify as newer, each
