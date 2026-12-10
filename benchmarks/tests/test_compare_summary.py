@@ -173,7 +173,7 @@ def test_a_private_run_is_never_drawn(tmp_path):
     assert not out.exists()
 
 
-def test_a_run_of_the_wrong_kind_a_kind_named_twice_and_an_unknown_kind_are_refused(tmp_path, capsys):
+def test_a_run_of_the_wrong_kind_a_run_named_twice_and_an_unknown_kind_are_refused(tmp_path, capsys):
     run = _fixture_run("spool", tmp_path)
     out = tmp_path / "out"
     base = ["--doc", str(out / "p.md"), "--img-dir", str(out / "img")]
@@ -185,11 +185,37 @@ def test_a_run_of_the_wrong_kind_a_kind_named_twice_and_an_unknown_kind_are_refu
     assert "summary refused" in capsys.readouterr().err
 
 
-def test_two_committed_runs_of_a_kind_are_refused(monkeypatch):
+def test_every_committed_run_of_a_kind_is_drawn(monkeypatch):
+    # A plan split over runs (hosted-crash and hosted-rotation) is drawn whole, not from its first run only.
     monkeypatch.setattr(regenerate, "committed_runs",
                         lambda kind, repo=REPO: ["/r/one", "/r/two"] if kind == "link" else [])
-    with pytest.raises(schema.RunRefused, match="2 committed link runs"):
-        summary.committed_runs_by_kind()
+    assert summary.committed_runs_by_kind() == {"link": ["/r/one", "/r/two"]}
+
+
+def test_the_committed_split_runs_are_all_on_the_summary():
+    with open(os.path.join(REPO, summary.DOC_REL), encoding="utf-8") as handle:
+        page = handle.read()
+    for kind in summary.KIND_ORDER:
+        for run in regenerate.committed_runs(kind):
+            name = os.path.basename(run)
+            assert f"`{name}`" in page.split("## Where VTOP is behind", 1)[0], f"{name} is not in the status table"
+            assert f"Source: `{name}`" in page, f"{name}: no chart is drawn from it"
+
+
+def test_two_runs_of_a_kind_that_measured_the_same_cell_are_refused(tmp_path):
+    one = importlib.import_module("spool_compare.fixture").write_run(str(tmp_path / "a"), "spool-a")
+    two = importlib.import_module("spool_compare.fixture").write_run(str(tmp_path / "b"), "spool-b")
+    out = tmp_path / "out"
+    with pytest.raises(schema.RunRefused, match="both measured"):
+        summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
+    assert not out.exists()
+
+
+def test_a_summary_names_each_run_s_environment_json(tmp_path):
+    # The review-status note says each run's environment.json is "linked below"; each source line links it.
+    line = summary.source_line(summary.load("spool", _fixture_run("spool", tmp_path), registry.load()),
+                               str(tmp_path / "docs"))
+    assert re.search(r"\[environment\.json\]\([^)]*spool-fixture/environment\.json\)", line)
 
 
 # ------------------------------------------------------------------ wiring
@@ -216,7 +242,7 @@ def test_regenerate_draws_the_summary_from_the_runs_it_found_and_checks_its_outp
     monkeypatch.setattr(regenerate, "orphans", orphans)
     monkeypatch.setattr(regenerate.kr, "keep_committed_pngs", lambda owner: [])
     assert regenerate.main([]) == 0
-    assert seen["runs"] == {"link": "/runs/link-1"}
+    assert seen["runs"] == {"link": ["/runs/link-1"]}
     assert seen["outputs"]["summary"] == (summary.IMG_REL, summary.DOC_REL)
     assert os.path.realpath("/out/summary.md") in seen["written"]
 

@@ -4,17 +4,25 @@
     python3 -m pip install --require-hashes -r benchmarks/kafka_compare/requirements-report.txt
     python3 benchmarks/compare_common/summary.py            # every committed run, as HEAD has them
     python3 benchmarks/compare_common/summary.py --run archive=benchmarks/archive_compare/results/<run-id>
+    #   (--run may name a kind more than once: a plan split over several runs is drawn from all of them)
 
 One page for the question #744 asks: how does VTOP's actual job, archiving
 telemetry to object storage under the commit rule, compare with the other
 products that do it. For each use case (a to e) it draws the headline metrics
 of the comparison kind that measures it (throughput, gaps and duplicates after
 a kill -9, what the verification does and costs, CPU-seconds and store requests
-per GiB, bytes on the wire), from the committed run of that kind, each chart
+per GiB, bytes on the wire), from the committed runs of that kind, each chart
 beside a table of the same numbers, a scoreboard in which VTOP's row is present
 whatever its place, and the run it came from (id, host class, plan, date, tool
 versions, config hashes, licences). It also states the 21 fairness rules and
 the limits of the evidence.
+
+A kind may have several committed runs: a plan split over runs (the hosted
+plans run the store-kill cells, the time-kill and fault cells, the crash cells
+and the rotation cells as runs of their own) is drawn from all of them. Each
+chart takes its rows from every run that measured one of its cells, names each
+of those runs as a source, and refuses (exit 2) two runs that both measured
+the same cell, since their repetitions are not one sample.
 
 It works with nothing measured, with some kinds measured and with all of them:
 a kind with no committed run is "not measured yet" in every one of its cells,
@@ -319,7 +327,9 @@ def score_rows(scores: Sequence[creport.Score], names: Mapping[str, str]) -> lis
 def source_line(m: Measured, doc_dir: str) -> str:
     c = m.env["comparable"]
     csv_rel = os.path.relpath(os.path.join(m.run_dir, f"{m.spec.kind.name}.csv"), doc_dir)
-    return (f"Source: `{m.env['run_id']}` ([{os.path.basename(csv_rel)}]({csv_rel})), the `{m.name}` kind, plan "
+    env_rel = os.path.relpath(os.path.join(m.run_dir, "environment.json"), doc_dir)
+    return (f"Source: `{m.env['run_id']}` ([{os.path.basename(csv_rel)}]({csv_rel}), "
+            f"[environment.json]({env_rel})), the `{m.name}` kind, plan "
             f"`{m.env['plan'].get('name')}`, host class `{c.get('host_class')}`, {m.env['started_at'][:10]}, "
             f"VTOP `{str(c.get('vtop_commit'))[:12]}`{creport.harness_note(m.env)}.")
 
@@ -327,6 +337,42 @@ def source_line(m: Measured, doc_dir: str) -> str:
 def chart_spec(chart: SummaryChart, m: Measured) -> creport.Chart:
     return creport.Chart(chart.name, chart.title, chart.subtitle,
                          tuple(metric_of(m.spec, metric_id) for metric_id in chart.metrics))
+
+
+def chart_runs(chart: SummaryChart, runs: Sequence[Measured]) -> list[Measured]:
+    """The runs of the chart's kind that measured one of its cells, in their given order; the first run when none
+    did (its tables are then empty, as a kind with one such run always drew them)."""
+    spec = report_spec(chart.kind)
+    cells = {cell for metric_id in chart.metrics for cell in metric_of(spec, metric_id).cells}
+    hit = [m for m in runs if any(row["cell"] in cells for row in m.rows)]
+    return hit or list(runs[:1])
+
+
+def combine(chart: SummaryChart, parts: Sequence[Measured]) -> Measured:
+    """One Measured to draw a chart from several runs of a kind (a split plan): their rows for the chart's cells
+    together, and every run's footer. RunRefused when two runs measured the same cell (their repetitions are not
+    one sample) or ran different systems or primary profiles (their bars would not be one comparison)."""
+    if len(parts) == 1:
+        return parts[0]
+    first = parts[0]
+    spec = report_spec(chart.kind)
+    cells = {cell for metric_id in chart.metrics for cell in metric_of(spec, metric_id).cells}
+    owner: dict[str, str] = {}
+    for m in parts:
+        if m.systems != first.systems or m.profiles != first.profiles:
+            raise schema.RunRefused(f"the {chart.kind} runs {first.env['run_id']} and {m.env['run_id']} ran "
+                                    "different systems or primary profiles; the summary draws one comparison "
+                                    f"per chart ({chart.name})")
+        for cell in sorted({row["cell"] for row in m.rows if row["cell"] in cells}):
+            if cell in owner:
+                raise schema.RunRefused(f"the {chart.kind} runs {owner[cell]} and {m.env['run_id']} both measured "
+                                        f"{cell}; the summary draws each cell from one run ({chart.name})")
+            owner[cell] = m.env["run_id"]
+    rows = [row for m in parts for row in m.rows if row["cell"] in cells]
+    footer: list[str] = []
+    for m in parts:  # each run's footer; a line the runs share (the same host) once
+        footer += [line for line in m.footer.split("\n") if line not in footer]
+    return first._replace(rows=rows, footer="\n".join(footer))
 
 
 def kind_page(kind: str, run_dir: str | None = None) -> str:
@@ -345,12 +391,13 @@ def kind_page(kind: str, run_dir: str | None = None) -> str:
 # ------------------------------------------------------------------------- build
 
 
-def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
+def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str | None = None,
           img_dir: str | None = None) -> list[str]:
     """Write the page, and a chart for every summary chart whose kind has a run; the paths written.
 
-    `runs` maps a kind to the directory of its (one) run; a kind missing from it is not measured yet.
-    RunRefused, before anything is written, for a run the loader refuses or a kind it does not know.
+    `runs` maps a kind to the directory of its run, or to the directories of its runs (a split plan); a kind
+    missing from it, or with none, is not measured yet. RunRefused, before anything is written, for a run the
+    loader refuses, a kind it does not know, or two runs of a kind that measured the same cell.
     """
     reg = registry.load()
     registry.check(reg)
@@ -361,7 +408,12 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
     doc_path = doc_path or os.path.join(repo, DOC_REL)
     img_dir = img_dir or os.path.join(repo, IMG_REL)
     doc_dir = os.path.dirname(doc_path)
-    measured = {kind: load(kind, runs[kind], reg) for kind in KIND_ORDER if kind in runs}
+    dirs = {kind: [runs[kind]] if isinstance(runs[kind], str) else list(runs[kind]) for kind in runs}
+    measured = {kind: [load(kind, run_dir, reg) for run_dir in dirs[kind]] for kind in KIND_ORDER if dirs.get(kind)}
+    sources = {chart.name: chart_runs(chart, measured[chart.kind])
+               for case in USE_CASES for chart in case.charts if chart.kind in measured}
+    drawn_from = {chart.name: combine(chart, sources[chart.name])
+                  for case in USE_CASES for chart in case.charts if chart.name in sources}
 
     plt = None
     written: list[str] = []
@@ -374,7 +426,7 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
     for case in USE_CASES:
         parts = [f"## ({case.id}) {case.title}", "", case.question, ""]
         for chart in case.charts:
-            m = measured.get(chart.kind)
+            m = drawn_from.get(chart.name)
             if m is None:
                 parts += [f"### {chart.title}", "", chart.subtitle, "",
                           f"{NOT_MEASURED.capitalize()}: no committed `{chart.kind}` run yet. Every cell below is "
@@ -385,8 +437,9 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
             written += creport.draw_chart(plt, drawn, m.rows, m.spec.kind, m.systems, m.profiles, m.names,
                                           m.spec.group_label, m.footer, img_dir)
             image = os.path.relpath(os.path.join(img_dir, f"{chart.name}.png"), doc_dir)
-            parts += [f"### {chart.title}", "", chart.subtitle, "", f"![{chart.title}]({image})", "",
-                      source_line(m, doc_dir), ""]
+            parts += [f"### {chart.title}", "", chart.subtitle, "", f"![{chart.title}]({image})", ""]
+            for part in sources[chart.name]:
+                parts += [source_line(part, doc_dir), ""]
             for metric in drawn.metrics:
                 parts += [metric_table(m, metric), ""]
             scores = creport.scoreboard(m.rows, m.spec.kind, list(drawn.metrics), m.systems, m.profiles,
@@ -403,7 +456,7 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
         "# VTOP against other telemetry and archive products",
         "",
         *reply_note.lines(
-            reply_note.merge([tool for m in measured.values()
+            reply_note.merge([tool for kind_runs in measured.values() for m in kind_runs
                               for tool in [*reply_note.tools_from_configs(m.names, m.env.get("configs") or {},
                                                                           m.systems),
                                            *reply_note.rendered(m.run_dir, repo)]]),
@@ -458,23 +511,24 @@ def build(runs: Mapping[str, str], repo: str, *, doc_path: str | None = None,
     return written
 
 
-def _status_table(measured: Mapping[str, Measured], doc_dir: str, reg: dict[str, Any]) -> str:
+def _status_table(measured: Mapping[str, Sequence[Measured]], doc_dir: str, reg: dict[str, Any]) -> str:
     body = []
     for kind in KIND_ORDER:
         spec = report_spec(kind)
         cases = ", ".join(f"({c})" for c in spec.kind.use_cases)
-        m = measured.get(kind)
-        if m is None:
+        if not measured.get(kind):
             body.append([kind, cases, NOT_MEASURED, "", "", "", ""])
             continue
-        c = m.env["comparable"]
-        body.append([kind, cases, f"`{m.env['run_id']}`", str(c.get("host_class")), str(m.env["plan"].get("name")),
-                     m.env["started_at"][:10], f"[full report]({kind_page(kind, m.run_dir)})"])
+        for m in measured[kind]:
+            c = m.env["comparable"]
+            body.append([kind, cases, f"`{m.env['run_id']}`", str(c.get("host_class")),
+                         str(m.env["plan"].get("name")), m.env["started_at"][:10],
+                         f"[full report]({kind_page(kind, m.run_dir)})"])
     return link_table(["comparison", "use cases", "run", "host class", "plan", "date", "page"], body)
 
 
 def _standing_section(scores_by_case: Mapping[str, Mapping[str, list[creport.Score]]],
-                      measured: Mapping[str, Measured]) -> list[str]:
+                      measured: Mapping[str, Sequence[Measured]]) -> list[str]:
     if not measured:
         return ["Nothing is measured yet, so this page makes no claim about VTOP. It is filled from the "
                 "scoreboard of each use case as soon as a run is committed."]
@@ -486,12 +540,13 @@ def _standing_section(scores_by_case: Mapping[str, Mapping[str, list[creport.Sco
             continue
         out.append(f"- **({case.id}) {case.title}**")
         for kind, scores in by_kind.items():
-            names = measured[kind].names
+            names = measured[kind][0].names
             out += [f"    - {kind}: {line}" for line in creport.standing_sentences(scores, names)]
     return out
 
 
-def _products_table(measured: Mapping[str, Measured], reg: dict[str, Any]) -> str:
+def _products_table(measured: Mapping[str, Sequence[Measured]], reg: dict[str, Any]) -> str:
+    every = [m for kind_runs in measured.values() for m in kind_runs]
     seen: list[str] = []
     cases: dict[str, set[str]] = {}
     for kind in KIND_ORDER:
@@ -505,15 +560,15 @@ def _products_table(measured: Mapping[str, Measured], reg: dict[str, Any]) -> st
     body = []
     for system in seen:
         p = registry.product(reg, system)
-        recorded = sorted({v for m in measured.values() for v in creport.recorded_versions(m.rows, system)})
-        commits = sorted({str(m.env["comparable"].get("vtop_commit"))[:12] for m in measured.values()})
+        recorded = sorted({v for m in every for v in creport.recorded_versions(m.rows, system)})
+        commits = sorted({str(m.env["comparable"].get("vtop_commit"))[:12] for m in every})
         if system == "vtop":
             version = ", ".join(f"commit {c}" for c in commits) if commits else "commit under test"
         elif recorded:
             version = ", ".join(recorded)
         else:
             version = f"{p['version']} (pinned, not run yet)"
-        profiles = sorted({m.profiles[system] for m in measured.values() if system in m.profiles})
+        profiles = sorted({m.profiles[system] for m in every if system in m.profiles})
         body.append([p["name"], p["role"], p["licence"], version, ", ".join(f"`{x}`" for x in profiles) or "",
                      ", ".join(f"({c})" for c in sorted(cases[system])),
                      f"[licence]({p['evidence_url']}), read {p['retrieved']}; publish_ok {str(p['publish_ok']).lower()}"
@@ -522,55 +577,51 @@ def _products_table(measured: Mapping[str, Measured], reg: dict[str, Any]) -> st
                        "use cases", "evidence"], body)
 
 
-def _run_limits(measured: Mapping[str, Measured]) -> list[str]:
+def _run_limits(measured: Mapping[str, Sequence[Measured]]) -> list[str]:
     out = []
     for kind in KIND_ORDER:
-        m = measured.get(kind)
-        if m is None:
-            continue
-        c = m.env["comparable"]
-        out.append(f"- **The `{kind}` run:** plan `{m.env['plan'].get('name')}`, host class "
-                   f"`{c.get('host_class')}`, store {m.env.get('store')}, host {c.get('host_cpu')} "
-                   f"({c.get('host_logical_cpus')} logical CPUs), per tool {c.get('tool_limits')}.")
+        for m in measured.get(kind) or ():
+            c = m.env["comparable"]
+            out.append(f"- **The `{kind}` run `{m.env['run_id']}`:** plan `{m.env['plan'].get('name')}`, host class "
+                       f"`{c.get('host_class')}`, store {m.env.get('store')}, host {c.get('host_cpu')} "
+                       f"({c.get('host_logical_cpus')} logical CPUs), per tool {c.get('tool_limits')}.")
     return out
 
 
 # --------------------------------------------------------------------------- main
 
 
-def committed_runs_by_kind(repo: str = REPO) -> dict[str, str]:
-    """{kind: its committed run}; more than one run of a kind is refused (each writes one page)."""
+def committed_runs_by_kind(repo: str = REPO) -> dict[str, list[str]]:
+    """{kind: its committed runs, sorted}: a plan split over several runs is drawn from all of them (each run
+    writes its own page, see run_outputs.py)."""
     from compare_common import regenerate
 
     out = {}
     for kind in KIND_ORDER:
         found = regenerate.committed_runs(kind, repo)
-        if len(found) > 1:
-            names = ", ".join(os.path.basename(r) for r in found)
-            raise schema.RunRefused(f"{len(found)} committed {kind} runs ({names}); the summary draws one per "
-                                    "kind, and the kind's own page can show only one")
         if found:
-            out[kind] = found[0]
+            out[kind] = list(found)
     return out
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", action="append", default=[], metavar="KIND=DIR",
-                        help="a run to draw for a kind; default: every kind's committed run")
+                        help="a run to draw for a kind (repeat a kind for a plan split over runs); default: every "
+                             "kind's committed runs")
     parser.add_argument("--doc", default=None)
     parser.add_argument("--img-dir", default=None)
     args = parser.parse_args(argv)
     try:
         if args.run:
-            runs = {}
+            runs: dict[str, list[str]] = {}
             for item in args.run:
                 kind, sep, directory = item.partition("=")
                 if not sep or not kind or not directory:
                     raise schema.RunRefused(f"--run {item!r} is not KIND=DIR")
-                if kind in runs:
-                    raise schema.RunRefused(f"--run names the {kind} kind twice")
-                runs[kind] = directory
+                if os.path.realpath(directory) in {os.path.realpath(d) for d in runs.get(kind, [])}:
+                    raise schema.RunRefused(f"--run names the {kind} run {directory} twice")
+                runs.setdefault(kind, []).append(directory)
         else:
             runs = committed_runs_by_kind()
         written = build(runs, REPO, doc_path=args.doc, img_dir=args.img_dir)

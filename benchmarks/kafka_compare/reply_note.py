@@ -164,12 +164,15 @@ def tools_from_configs(names: Mapping[str, str], configs: Mapping[str, Mapping[s
 
 
 def rendered(run_dir: str, repo: str) -> list[Tool]:
-    """The run's own `configs/` directory (the files as rendered for each cell), when it has one."""
+    """The run's own `configs/` directory (the files as rendered for each cell), when it has one. It is named by
+    its run: a page that reads several runs (the summary) lists only the runs that keep one, so "all tools" would
+    claim files the other runs' tools never had."""
     path = os.path.join(run_dir, "configs")
     if not os.path.isdir(path):
         return []
     rel = os.path.relpath(path, repo).replace(os.sep, "/") + "/"
-    return [Tool("As rendered for each cell (all tools)", dirs=[rel])]
+    run_id = os.path.basename(os.path.normpath(run_dir))
+    return [Tool(f"As rendered for each cell of run `{run_id}`", dirs=[rel])]
 
 
 def merge(tools: Sequence[Tool]) -> list[Tool]:

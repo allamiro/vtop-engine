@@ -143,3 +143,21 @@ def test_the_summary_draws_each_chart_with_the_family_colours_of_its_kind(tmp_pa
             order = registry.family_order(reg, kind.family)
             drawn = colours.series(order, summary.expected_systems(chart.kind, reg))
             assert drawn["vtop"] == colours.SLOTS[1][1], "VTOP is always slot 2, orange"
+
+
+def test_a_plan_split_over_two_runs_is_drawn_from_both(tmp_path):
+    # The hosted spool plans run the K1-K3 cells and the rotation cells as two runs; the summary's (d) chart
+    # draws both, names both as sources, and its scoreboard ranks the rotation cells too (#959 review).
+    fixture = importlib.import_module("spool_compare.fixture")
+    crash = fixture.write_run(str(tmp_path / "c"), "spool-crash", plan_name="hosted-crash")
+    rotation = fixture.write_run(str(tmp_path / "r"), "spool-rotation", plan_name="hosted-rotation")
+    page, _img, _ = _build(tmp_path, ("spool",), name="split", runs={"spool": [crash, rotation]})
+    block = page.split("### (d) Spool to object storage", 1)[1].split("\n## ", 1)[0]
+    assert "Source: `spool-crash`" in block and "Source: `spool-rotation`" in block
+    for cell in ("crash-K1", "crash-K4-rotation", "down-while-rotating"):
+        assert re.search(rf"^\| {cell}, ", block, re.M), cell
+        assert re.search(rf"^\| lines lost \(gaps\) \| {cell}, ", block, re.M), cell
+    status = page.split("## What is measured yet", 1)[1].split("\n## ", 1)[0]
+    assert "`spool-crash`" in status and "`spool-rotation`" in status
+    limits = page.split("## Limits of this evidence", 1)[1]
+    assert "The `spool` run `spool-crash`" in limits and "The `spool` run `spool-rotation`" in limits

@@ -523,9 +523,8 @@ def test_a_vtop_fault_row_that_read_back_none_of_its_selected_objects_is_not_sco
 
 
 def test_the_committed_fault_run_does_not_rank_vtop_on_a_fault_it_never_saw():
-    from compare_common import report as creport
-
     from archive_compare.report import REPORT
+    from compare_common import report as creport
 
     run_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "archive_compare",
                            "results", "archive-time-kills-fault-v0111")
