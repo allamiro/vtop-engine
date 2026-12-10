@@ -2306,3 +2306,203 @@ fn an_uncomparable_replica_is_left_as_it_is_and_says_so() {
         "the fence kept a dispute over records it cannot judge"
     );
 }
+
+/// A member of the replica set that does not hold the range's lease (R8).
+const MEMBER: Uuid = Uuid::from_u128(0xA3);
+
+/// R8: the fencing epoch in a replicated write is a number every member of the
+/// replica set can read from metadata and copy into a frame, so the epoch
+/// checks alone let a member without the lease write to a follower. Once the
+/// follower knows who metadata says holds the epoch, every write verb from
+/// anyone else is refused as fenced, counted, and changes nothing; the holder
+/// is served.
+#[test]
+fn a_member_without_the_lease_is_refused_and_the_holder_is_served() {
+    let h = follower();
+    // What a lease read publishes: the holder, then the grant.
+    h.meta.observe_holder(OLD_EPOCH, OLD_LEADER);
+    h.meta.set(OLD_EPOCH);
+
+    // At the current epoch, under its own identity.
+    let refused = h
+        .node
+        .apply_append_sent_by(
+            Some(MEMBER),
+            &append_request(&h.range, OLD_EPOCH, MEMBER, 0),
+        )
+        .expect_err("a member without the lease must not append");
+    assert_eq!(refused.0, ErrorCode::Fenced);
+    assert!(
+        refused.1.contains(&MEMBER.to_string()) && refused.1.contains(&OLD_LEADER.to_string()),
+        "the refusal names the sender and the holder: {}",
+        refused.1
+    );
+    // Naming the holder as its leader: the sender's identity decides, not
+    // what the frame declares.
+    let spoofed = h
+        .node
+        .apply_append_sent_by(
+            Some(MEMBER),
+            &append_request(&h.range, OLD_EPOCH, OLD_LEADER, 0),
+        )
+        .expect_err("a frame's leader id is not the sender's identity");
+    assert_eq!(spoofed.0, ErrorCode::Fenced);
+    // A group, refused whole.
+    let group = [
+        append_request(&h.range, OLD_EPOCH, OLD_LEADER, 0),
+        append_request(&h.range, OLD_EPOCH, OLD_LEADER, 1),
+    ];
+    assert_eq!(
+        h.node
+            .apply_append_batch_sent_by(Some(MEMBER), &group)
+            .unwrap_err()
+            .0,
+        ErrorCode::Fenced
+    );
+    // With no sender identity (an in-process caller, a plaintext plane), the
+    // frame's leader id stands for the sender.
+    assert_eq!(append_at(&h, OLD_EPOCH, MEMBER, 0), Err(ErrorCode::Fenced));
+    // A high-water mark and a fence, the other two write verbs.
+    let mark = CommittedHwmUpdate {
+        range: h.range.clone(),
+        fencing_epoch: OLD_EPOCH,
+        committed_high_watermark: 1,
+    };
+    assert_eq!(
+        h.node
+            .observe_hwm_sent_by(Some(MEMBER), &mark)
+            .unwrap_err()
+            .0,
+        ErrorCode::Fenced
+    );
+    assert_eq!(
+        h.node
+            .fence_sent_by(Some(MEMBER), OLD_EPOCH, &[])
+            .unwrap_err()
+            .0,
+        ErrorCode::Fenced
+    );
+
+    assert_eq!(
+        h.node.replication_status(),
+        (0, 0),
+        "no refused write reached the log"
+    );
+    assert_eq!(h.node.cluster_committed().get(), 0, "nor the mark");
+    assert_eq!(
+        h.meta.writes_refused_not_holder(),
+        6,
+        "each refusal counted"
+    );
+
+    // The holder writes, marks and fences as before.
+    h.node
+        .apply_append_sent_by(
+            Some(OLD_LEADER),
+            &append_request(&h.range, OLD_EPOCH, OLD_LEADER, 0),
+        )
+        .expect("the lease holder appends");
+    h.node
+        .fence_sent_by(Some(OLD_LEADER), OLD_EPOCH, &[])
+        .expect("the lease holder fences");
+    assert_eq!(h.node.next_offset(), 1);
+    assert_eq!(h.meta.writes_refused_not_holder(), 6);
+}
+
+/// R8 leaves a replica that has not been told the holder as it was: a static
+/// epoch from configuration, or a view no lease read feeds, is judged by the
+/// epoch alone. This is the documented limit of the check, pinned so it does
+/// not move silently.
+#[test]
+fn with_no_holder_observed_the_epoch_alone_decides_as_before() {
+    let h = follower();
+    h.node
+        .apply_append_sent_by(
+            Some(MEMBER),
+            &append_request(&h.range, OLD_EPOCH, MEMBER, 0),
+        )
+        .expect("no holder is known, so the epoch checks decide");
+    assert_eq!(h.meta.writes_refused_not_holder(), 0);
+}
+
+/// R8 across a lease handover: metadata grants the next epoch to another
+/// member. The follower learns the holder before the grant, so the old
+/// holder's write at its own epoch is superseded from that moment; after the
+/// grant the new holder fences and writes, and the old holder may do neither
+/// at the new epoch.
+#[test]
+fn a_lease_handover_moves_the_right_to_write_to_the_new_holder() {
+    let h = follower();
+    h.meta.observe_holder(OLD_EPOCH, OLD_LEADER);
+    h.meta.set(OLD_EPOCH);
+    h.node
+        .apply_append_sent_by(
+            Some(OLD_LEADER),
+            &append_request(&h.range, OLD_EPOCH, OLD_LEADER, 0),
+        )
+        .expect("the old holder writes under its lease");
+
+    // Metadata grants NEW_EPOCH to MEMBER: the holder is published first.
+    h.meta.observe_holder(NEW_EPOCH, MEMBER);
+    let superseded = h
+        .node
+        .apply_append_sent_by(
+            Some(OLD_LEADER),
+            &append_request(&h.range, OLD_EPOCH, OLD_LEADER, 1),
+        )
+        .expect_err("metadata has granted past the old holder's epoch");
+    assert_eq!(superseded.0, ErrorCode::Fenced);
+    assert!(superseded.1.contains("superseded"), "{}", superseded.1);
+    h.meta.set(NEW_EPOCH);
+
+    assert_eq!(
+        h.node
+            .fence_sent_by(Some(OLD_LEADER), NEW_EPOCH, &[])
+            .unwrap_err()
+            .0,
+        ErrorCode::Fenced,
+        "the old holder may not fence at the epoch granted to another"
+    );
+    let fenced = h
+        .node
+        .fence_sent_by(
+            Some(MEMBER),
+            NEW_EPOCH,
+            &[
+                EpochStart {
+                    epoch: OLD_EPOCH,
+                    start_offset: 0,
+                },
+                EpochStart {
+                    epoch: NEW_EPOCH,
+                    start_offset: 1,
+                },
+            ],
+        )
+        .expect("the new holder fences");
+    assert_eq!((fenced.fencing_epoch, fenced.next_offset), (NEW_EPOCH, 1));
+    h.node
+        .apply_append_sent_by(
+            Some(MEMBER),
+            &append_request(&h.range, NEW_EPOCH, MEMBER, 1),
+        )
+        .expect("the new holder writes");
+    assert_eq!(
+        h.node
+            .apply_append_sent_by(
+                Some(OLD_LEADER),
+                &append_request(&h.range, NEW_EPOCH, OLD_LEADER, 2),
+            )
+            .unwrap_err()
+            .0,
+        ErrorCode::Fenced,
+        "the old holder may not write at the new epoch either"
+    );
+    assert_eq!(h.node.next_offset(), 2);
+    assert_eq!(
+        h.meta.writes_refused_not_holder(),
+        2,
+        "the two writes at the new epoch by its non-holder; the superseded one is an \
+         ordinary fence, not counted"
+    );
+}

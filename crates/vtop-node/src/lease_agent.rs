@@ -69,6 +69,13 @@ pub trait LeasePublisher: Send + Sync {
     /// demotion records the epoch as finished, and a later promotion at the
     /// same epoch would be a permanent no-op.
     fn suspend(&self, fencing_epoch: u64);
+    /// Metadata names `holder` as holding the range at `fencing_epoch` (R8).
+    /// Called BEFORE the promote or demote that makes that epoch the one a
+    /// follower serves, so the follower can refuse a replicated write at it
+    /// from any other member of the replica set
+    /// ([`vtop_broker::MetaFencingEpoch::observe_holder`]). Defaults to
+    /// nothing: a holder's own publisher has no use for it.
+    fn observe_holder(&self, _fencing_epoch: u64, _holder: Uuid) {}
 }
 
 /// Asks the replica set where its disks actually are.
@@ -3677,6 +3684,19 @@ impl LeaseAgent {
                 }
             }
             LeaseDecision::Wait { fencing_epoch } => {
+                // Who holds it, before the demotion below makes the rival's
+                // epoch the one a following candidate serves (R8): its
+                // replica plane then takes writes at that epoch from the
+                // holder alone.
+                if let Some(lease) = view
+                    .lease
+                    .as_ref()
+                    .filter(|lease| lease.fencing_epoch == fencing_epoch)
+                {
+                    self.promoter
+                        .publisher
+                        .observe_holder(fencing_epoch, lease.holder_node_uuid);
+                }
                 if let LeaseState::Held {
                     fencing_epoch: ours,
                 } = self.state

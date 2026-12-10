@@ -22,7 +22,10 @@
 //! strictly monotonic — a grant always mints `epoch + 1`, so the previous
 //! holder is fenced by construction. A follower that adopts epoch `N` is
 //! therefore agreeing to serve whoever metadata says holds `N`, and refusing
-//! everyone else. Two properties keep that honest:
+//! everyone else: the epoch refuses every other leadership, and the holder
+//! this watcher reads with it (published first, R8) refuses a member of the
+//! replica set that copies `N` into its frames without holding the lease.
+//! Two properties keep that honest:
 //!
 //! * **Adoption only moves forward.** [`InProcessFollower::adopt_fencing_epoch`]
 //!   is a `fetch_max`, so a stale read is a no-op rather than a rewind. A
@@ -80,6 +83,15 @@ impl LeasePublisher for FollowerLeasePublisher {
         self.follower
             .meta_fencing_epoch()
             .clear_lease(fencing_epoch);
+    }
+
+    fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
+        // Recorded before `promote` publishes the epoch (R8), so there is no
+        // moment in which this follower serves the epoch without knowing who
+        // may write under it.
+        self.follower
+            .meta_fencing_epoch()
+            .observe_holder(fencing_epoch, holder);
     }
 
     fn suspend(&self, fencing_epoch: u64) {
@@ -199,14 +211,17 @@ impl LeaseWatcher {
                 }
             };
             match observed {
-                Ok(Some(epoch)) => {
+                Ok(Some((epoch, holder))) => {
                     if published != Some(epoch) {
                         tracing::info!(
                             range = %self.range_uuid,
                             fencing_epoch = epoch,
+                            %holder,
                             "follower adopting metadata's fencing epoch"
                         );
                     }
+                    // The holder first (R8): see `observe_holder`.
+                    self.publisher.observe_holder(epoch, holder);
                     self.publisher.promote(epoch, None);
                     published = Some(epoch);
                     if let Some(gate) = ready.take() {
@@ -272,8 +287,9 @@ impl LeaseWatcher {
         }
     }
 
-    /// `Ok(Some(epoch))` when a live lease exists, `Ok(None)` when none does.
-    async fn observe(&self) -> Result<Option<u64>, String> {
+    /// `Ok(Some((epoch, holder)))` when a live lease exists, `Ok(None)` when
+    /// none does.
+    async fn observe(&self) -> Result<Option<(u64, Uuid)>, String> {
         let view = tokio::time::timeout(
             self.config.request_timeout,
             self.admin
@@ -290,6 +306,8 @@ impl LeaseWatcher {
             // follower whose range uuid is simply wrong.
             return Err(format!("range {} is unknown to metadata", self.range_uuid));
         }
-        Ok(view.lease.map(|lease| lease.fencing_epoch))
+        Ok(view
+            .lease
+            .map(|lease| (lease.fencing_epoch, lease.holder_node_uuid)))
     }
 }

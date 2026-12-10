@@ -423,6 +423,12 @@ struct BrokerState {
 #[derive(Clone, Debug)]
 pub struct MetaFencingEpoch {
     state: Arc<Mutex<MetaLeaseState>>,
+    /// Replicated writes this view refused because the sender is not the
+    /// node metadata names as the lease holder at the write's epoch (R8).
+    /// Outside the mutex, so a scrape never waits on an append; shared by
+    /// every clone, so the count survives a candidate's role changes, which
+    /// rebuild the follower over the same view.
+    refused_not_holder: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -436,6 +442,14 @@ pub(crate) struct MetaLeaseState {
     /// that arrives before its matching grant still win when the grant is
     /// applied later.
     released_through: u64,
+    /// The node metadata named as holding the range's lease, and the epoch
+    /// it holds it at: the newest such observation (R8). Metadata mints a
+    /// fresh epoch for every grant and binds it to one holder
+    /// (`vtop_meta::state`, `acquire_range_lease` and `grant_range_lease`),
+    /// so an epoch names one writer. `None` until a lease read publishes one:
+    /// a static epoch from configuration, and a leader's view of its own
+    /// grant, never have a holder recorded.
+    pub(crate) holder: Option<(u64, Uuid)>,
 }
 
 impl MetaFencingEpoch {
@@ -446,7 +460,9 @@ impl MetaFencingEpoch {
                 fencing_epoch: epoch,
                 lease_active: true,
                 released_through: 0,
+                holder: None,
             })),
+            refused_not_holder: Arc::default(),
         }
     }
 
@@ -464,7 +480,9 @@ impl MetaFencingEpoch {
                 fencing_epoch: epoch,
                 lease_active: false,
                 released_through: 0,
+                holder: None,
             })),
+            refused_not_holder: Arc::default(),
         }
     }
 
@@ -573,6 +591,42 @@ impl MetaFencingEpoch {
             state.fencing_epoch = expected_epoch;
             state.lease_active = false;
         }
+    }
+
+    /// Record that metadata names `holder` as holding the range's lease at
+    /// `epoch` (R8), so a follower can refuse a replicated write at that
+    /// epoch from any other node.
+    ///
+    /// Publish it BEFORE the grant ([`Self::set`]) that makes `epoch` the one
+    /// this view serves. In that order no moment exists in which the view
+    /// serves an epoch whose holder it has been told and not recorded; and a
+    /// write at the previous epoch that arrives in between is refused as
+    /// superseded, because metadata has already granted a newer one.
+    ///
+    /// Monotonic like the epoch: an observation for an epoch below the
+    /// view's, or below the holder already recorded, is stale and ignored.
+    pub fn observe_holder(&self, epoch: u64, holder: Uuid) {
+        let mut state = self.lock();
+        if epoch < state.fencing_epoch || state.holder.is_some_and(|(seen, _)| epoch < seen) {
+            return;
+        }
+        state.holder = Some((epoch, holder));
+    }
+
+    /// The lease holder [`Self::observe_holder`] last recorded, with its
+    /// epoch; `None` if none was.
+    pub fn holder(&self) -> Option<(u64, Uuid)> {
+        self.lock().holder
+    }
+
+    /// How many replicated writes were refused because their sender is not
+    /// the node metadata names as the lease holder at their epoch (R8).
+    pub fn writes_refused_not_holder(&self) -> u64 {
+        self.refused_not_holder.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_refused_not_holder(&self) {
+        self.refused_not_holder.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, MetaLeaseState> {

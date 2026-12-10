@@ -539,6 +539,55 @@ pub trait ReplicaPeerHandler: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::apply_append`], with the connection's peer (R8).
+    ///
+    /// `peer` is what [`Self::authorize_writer`] is given. A replica that
+    /// knows which node holds the range's lease refuses a write from any
+    /// other; [`Self::authorize_writer`] only knows the replica set, and the
+    /// fencing epoch in the frame is a number any member can copy. The
+    /// server calls these `_from` forms. Each defaults to its peer-less form,
+    /// so a handler that keeps no lease view is unchanged; a handler that
+    /// DELEGATES to another must forward them, or the peer is lost on the way.
+    fn apply_append_from(
+        &self,
+        _peer: Option<Uuid>,
+        request: &ReplicaAppendRequest,
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.apply_append(request)
+    }
+
+    /// [`Self::apply_append_batch`], with the connection's peer (R8); see
+    /// [`Self::apply_append_from`].
+    fn apply_append_batch_from(
+        &self,
+        _peer: Option<Uuid>,
+        requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.apply_append_batch(requests)
+    }
+
+    /// [`Self::observe_hwm`], with the connection's peer (R8); see
+    /// [`Self::apply_append_from`].
+    fn observe_hwm_from(
+        &self,
+        _peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.observe_hwm(update)
+    }
+
+    /// [`Self::fence`], with the connection's peer (R8); see
+    /// [`Self::apply_append_from`].
+    fn fence_from(
+        &self,
+        _peer: Option<Uuid>,
+        range: &vtop_protocol::RangeIdentity,
+        fencing_epoch: u64,
+        leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
+    ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
+        self.fence(range, fencing_epoch, leader_epoch_starts)
+    }
+
     /// Which fencing epoch wrote each stretch of this replica's log (#240).
     ///
     /// Defaults to empty, which means UNKNOWN rather than "no leadership
@@ -652,6 +701,47 @@ impl ReplicaPeerHandler for InProcessFollower {
         InProcessFollower::observe_hwm(self, update)
     }
 
+    fn apply_append_from(
+        &self,
+        peer: Option<Uuid>,
+        request: &ReplicaAppendRequest,
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.apply_append_sent_by(peer, request)
+    }
+
+    fn apply_append_batch_from(
+        &self,
+        peer: Option<Uuid>,
+        requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.apply_append_batch_sent_by(peer, requests)
+    }
+
+    fn observe_hwm_from(
+        &self,
+        peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.observe_hwm_sent_by(peer, update)
+    }
+
+    fn fence_from(
+        &self,
+        peer: Option<Uuid>,
+        range: &vtop_protocol::RangeIdentity,
+        fencing_epoch: u64,
+        leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
+    ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
+        if range != self.range() {
+            return Err((
+                ErrorCode::WrongRange,
+                "fence range identity does not match this follower".to_owned(),
+            ));
+        }
+        let outcome = self.fence_sent_by(peer, fencing_epoch, leader_epoch_starts)?;
+        Ok(fence_response(outcome))
+    }
+
     fn status(
         &self,
         range: &vtop_protocol::RangeIdentity,
@@ -703,20 +793,24 @@ impl ReplicaPeerHandler for InProcessFollower {
             ));
         }
         let outcome = InProcessFollower::fence(self, fencing_epoch, leader_epoch_starts)?;
-        Ok(vtop_protocol::ReplicaFenceResponse {
-            fencing_epoch: outcome.fencing_epoch,
-            local_committed_offset: outcome.local_committed_offset,
-            next_offset: outcome.next_offset,
-            epoch_starts: outcome
-                .epoch_starts
-                .into_iter()
-                .map(|entry| vtop_protocol::ReplicaEpochStart {
-                    epoch: entry.epoch,
-                    start_offset: entry.start_offset,
-                })
-                .collect(),
-            truncated_records: outcome.truncated_records,
-        })
+        Ok(fence_response(outcome))
+    }
+}
+
+fn fence_response(outcome: super::FenceOutcome) -> vtop_protocol::ReplicaFenceResponse {
+    vtop_protocol::ReplicaFenceResponse {
+        fencing_epoch: outcome.fencing_epoch,
+        local_committed_offset: outcome.local_committed_offset,
+        next_offset: outcome.next_offset,
+        epoch_starts: outcome
+            .epoch_starts
+            .into_iter()
+            .map(|entry| vtop_protocol::ReplicaEpochStart {
+                epoch: entry.epoch,
+                start_offset: entry.start_offset,
+            })
+            .collect(),
+        truncated_records: outcome.truncated_records,
     }
 }
 
@@ -1172,7 +1266,7 @@ fn dispatch_replica_frame(
         match message {
             Message::ReplicaAppendRequest(request) => match handler
                 .authorize_writer(peer)
-                .and_then(|()| handler.apply_append(&request))
+                .and_then(|()| handler.apply_append_from(peer, &request))
             {
                 Ok(response) => Message::ReplicaAppendResponse(response),
                 Err((code, message)) => error_message(code, message),
@@ -1180,7 +1274,7 @@ fn dispatch_replica_frame(
             Message::ReplicaAppendBatchRequest(batch) => {
                 match handler
                     .authorize_writer(peer)
-                    .and_then(|()| handler.apply_append_batch(&batch.requests))
+                    .and_then(|()| handler.apply_append_batch_from(peer, &batch.requests))
                 {
                     Ok(response) => Message::ReplicaAppendResponse(response),
                     Err((code, message)) => error_message(code, message),
@@ -1189,7 +1283,7 @@ fn dispatch_replica_frame(
             Message::CommittedHwmUpdate(update) => {
                 // No answer to an update, so a refusal is silent too.
                 if handler.authorize_writer(peer).is_ok() {
-                    let _ = handler.observe_hwm(&update);
+                    let _ = handler.observe_hwm_from(peer, &update);
                 }
                 return None;
             }
@@ -1263,7 +1357,12 @@ fn dispatch_replica_frame(
                     })
                     .collect();
                 match handler.authorize_writer(peer).and_then(|()| {
-                    handler.fence(&request.range, request.fencing_epoch, &leader_epoch_starts)
+                    handler.fence_from(
+                        peer,
+                        &request.range,
+                        request.fencing_epoch,
+                        &leader_epoch_starts,
+                    )
                 }) {
                     Ok(response) => Message::ReplicaFenceResponse(response),
                     Err((code, message)) => error_message(code, message),
@@ -3847,6 +3946,122 @@ mod tests {
             committed_high_watermark: 5,
         });
         assert!(dispatch_replica_frame(&Gated, peer, frame(hwm)).is_none());
+    }
+
+    /// R8 at the server's dispatch: a member of the replica set that does not
+    /// hold the range's lease is refused an append, a high-water mark and a
+    /// fence, judged by the peer identity the TLS layer verified rather than
+    /// by the `leader_node_id` its frame declares; the holder is served.
+    #[test]
+    fn a_replica_set_member_without_the_lease_is_refused_by_its_verified_identity() {
+        use vtop_log::{ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor};
+        const HOLDER: Uuid = Uuid::from_u128(0xA1);
+        const MEMBER: Uuid = Uuid::from_u128(0xA3);
+        const EPOCH: u64 = 7;
+        let dir = tempfile::tempdir().unwrap();
+        let range = RangeIdentity {
+            topic: "events.v1".to_owned(),
+            topic_epoch: 1,
+            range_id: Uuid::from_u128(0xC1),
+            range_generation: 0,
+        };
+        let segment = ActiveSegment::create(
+            dir.path().join("range.active"),
+            SegmentDescriptor {
+                segment_id: Uuid::from_u128(0xE1),
+                topic: range.topic.clone(),
+                topic_epoch: 1,
+                lineage: RangeLineage {
+                    range_id: range.range_id,
+                    generation: 0,
+                    key_range: KeyRange::full(),
+                    parents: Vec::new(),
+                },
+                base_offset: 0,
+            },
+            SegmentConfig::default(),
+        )
+        .unwrap();
+        let meta = crate::MetaFencingEpoch::new(EPOCH);
+        let follower = InProcessFollower::new(
+            Uuid::from_u128(0xA2),
+            segment,
+            crate::ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+            range.clone(),
+            EPOCH,
+            meta.clone(),
+            crate::replication::ClusterCommittedOffset::new(0),
+        )
+        .unwrap();
+        follower.set_fencing_epoch_journal(
+            crate::fencing_epochs::FencingEpochJournal::open(dir.path().join("fencing-epochs"))
+                .unwrap(),
+        );
+        meta.observe_holder(EPOCH, HOLDER);
+
+        let frame = |message| WireFrame {
+            request_id: 1,
+            stream_id: 1,
+            message,
+        };
+        let append = Message::ReplicaAppendRequest(ReplicaAppendRequest {
+            range: range.clone(),
+            fencing_epoch: EPOCH,
+            // The member names the holder; its certificate names the member.
+            leader_node_id: HOLDER,
+            expected_base_offset: 0,
+            producer_id: Uuid::from_u128(0xB1),
+            producer_epoch: 1,
+            first_sequence: 0,
+            records: vec![ProduceRecord {
+                timestamp_millis: 1_000,
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        });
+        let reply = dispatch_replica_frame(&follower, Some(MEMBER), frame(append.clone()))
+            .expect("an append is answered");
+        match &reply.message {
+            Message::Error(error) => {
+                assert_eq!(error.code, ErrorCode::Fenced, "{error:?}");
+                assert!(error.message.contains(&HOLDER.to_string()), "{error:?}");
+            }
+            other => panic!("a member without the lease must be refused: {other:?}"),
+        }
+        let fence = Message::ReplicaFenceRequest(vtop_protocol::ReplicaFenceRequest {
+            range: range.clone(),
+            fencing_epoch: EPOCH,
+            leader_epoch_starts: Vec::new(),
+        });
+        let reply = dispatch_replica_frame(&follower, Some(MEMBER), frame(fence.clone()))
+            .expect("a fence is answered");
+        assert!(
+            matches!(&reply.message, Message::Error(error) if error.code == ErrorCode::Fenced),
+            "{reply:?}"
+        );
+        let hwm = Message::CommittedHwmUpdate(CommittedHwmUpdate {
+            range: range.clone(),
+            fencing_epoch: EPOCH,
+            committed_high_watermark: 1,
+        });
+        assert!(dispatch_replica_frame(&follower, Some(MEMBER), frame(hwm)).is_none());
+        assert_eq!(meta.writes_refused_not_holder(), 3);
+        assert_eq!(follower.next_offset(), 0, "nothing reached the log");
+
+        let reply = dispatch_replica_frame(&follower, Some(HOLDER), frame(append))
+            .expect("an append is answered");
+        assert!(
+            matches!(reply.message, Message::ReplicaAppendResponse(_)),
+            "the lease holder is served: {reply:?}"
+        );
+        let reply = dispatch_replica_frame(&follower, Some(HOLDER), frame(fence))
+            .expect("a fence is answered");
+        assert!(
+            matches!(reply.message, Message::ReplicaFenceResponse(_)),
+            "the lease holder fences: {reply:?}"
+        );
+        assert_eq!(follower.next_offset(), 1);
+        assert_eq!(meta.writes_refused_not_holder(), 3);
     }
 
     /// The plaintext status plane never evaluates TLS naming (#410): an
