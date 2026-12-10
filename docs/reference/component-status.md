@@ -112,7 +112,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period; the engine's most recent data-safety bug was found on 2026-11-22); A3 engine soak, #726; B4 (partial in the release gate: the macOS x86_64 leg of the platform nightly is red); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period; the engine's most recent data-safety bug was found on 2026-11-22); A3 engine soak, #726; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -128,7 +128,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: the source with the most data-safety bugs (seven register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
-- **Open criteria:** A1 (the quiet period, as for the engine, with the source-side residuals listed in `limitations.md`); B4 (partial in the release gate). The crash sweep has a file leg (A2 is met).
+- **Open criteria:** A1 (the quiet period, as for the engine, with the source-side residuals listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
 - **Data-safety bugs:** seven, all fixed: #65, #558, #578, #619, #620 and #621 labelled, #891 found in a pull request.
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
 
