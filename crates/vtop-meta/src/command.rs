@@ -249,8 +249,8 @@ pub(crate) const MEMBERSHIP_OP_ADD_LEARNER: u8 = 1;
 pub(crate) const MEMBERSHIP_OP_CHANGE_MEMBERSHIP: u8 = 2;
 
 /// A membership change, as an intent records it (#706): what the leader was
-/// asked to do, before openraft does it. The membership entry openraft then
-/// commits is the change itself; the intent is who asked for it.
+/// asked to do, before Raft does it. The membership entry Raft then commits
+/// is the change itself; the intent is who asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipChange {
     /// Add `node_id` as a learner.
@@ -1907,8 +1907,8 @@ pub enum MetadataCommand {
     /// (subject tag 2): it has no command kind of its own, so it cannot be
     /// encoded bare, and no client can send one (the admin endpoint refuses
     /// an attributed proposal). Applying it changes nothing but the tail of
-    /// attributed commands; the membership entry openraft commits after it
-    /// is the change. Its request id is the client's (admin frame 33), so a
+    /// attributed commands; the membership entry Raft commits after it is
+    /// the change. Its request id is the client's (admin frame 33), so a
     /// retry of the same request records the intent once.
     MembershipIntent {
         env: CommandEnvelope,
