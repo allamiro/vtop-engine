@@ -194,7 +194,10 @@ def main(argv: list[str] | None = None) -> int:
         backlog(out, args.seed, args.tag, args.start, args.count, args.size, args.partitions)
         return 0
     base = [int(x) for x in args.base_offsets.split(",") if x] or None
-    with open(args.log, "a", encoding="utf-8") as log:
+    # Truncated, not appended: a cell runs the live producer once, and a `--resume` reruns an unfinished cell
+    # on a fresh topic in the same logs directory. An appended log kept the earlier attempt's records, so the
+    # cell counted both attempts and waited for offsets the new topic never held (review finding on #925).
+    with open(args.log, "w", encoding="utf-8") as log:
         live(out, log, seed=args.seed, tag=args.tag, start=args.start, rate=args.rate, seconds=args.seconds,
              size=args.size, partitions=args.partitions, base_offsets=base)
     return 0
