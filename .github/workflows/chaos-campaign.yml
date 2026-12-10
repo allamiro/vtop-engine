@@ -72,8 +72,10 @@ concurrency:
   group: chaos-campaign-${{ inputs.reintroduce }}-${{ inputs.mode }}
   cancel-in-progress: false
 
-# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
-# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+# The fixed hosted Linux jobs are pinned to the ubuntu-24.04 release, as in
+# every other workflow; the campaign legs run on the `runner` input, which
+# defaults to ubuntu-24.04 and can name another label. Why, and how to move
+# the pin, is the note above `jobs:` in ci.yml.
 jobs:
   plan:
     name: plan the legs
