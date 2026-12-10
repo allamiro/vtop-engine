@@ -7,7 +7,8 @@
 //! their configs from scratch. This test reads the files themselves.
 //!
 //! - `examples/config.yaml` parses as an engine config and passes `validate`;
-//!   `examples/streams.yaml` parses as the per-source overrides.
+//!   `examples/streams.yaml` parses as the per-source overrides. So does every
+//!   profile in [`EXAMPLE_PROFILES`].
 //! - Every fenced `yaml` block in the Markdown (the docs, the README, the Helm
 //!   chart's README) is classified by what it is, and each kind is checked:
 //!   an engine config fragment (top-level keys are engine sections) is
@@ -126,6 +127,50 @@ fn parse_engine(text: &str, what: &str) {
 #[test]
 fn the_example_config_parses_and_validates() {
     parse_engine(&example_config_text(), "examples/config.yaml");
+}
+
+/// Complete engine configs a guide offers as a profile to start from, beside
+/// `examples/config.yaml`. Each must parse and validate as it stands.
+const EXAMPLE_PROFILES: &[&str] = &["examples/industrial-edge/config.yaml"];
+
+#[test]
+fn every_example_profile_parses_and_validates() {
+    for profile in EXAMPLE_PROFILES {
+        let text = std::fs::read_to_string(root().join(profile))
+            .unwrap_or_else(|error| panic!("{profile}: {error}"));
+        parse_engine(&text, profile);
+    }
+}
+
+/// The edge profile's claims about itself (docs/deploy/industrial-edge.md):
+/// SHA-256, and a multipart threshold above the largest object a batch can
+/// make, so every object is one PUT verified by the store's checksum; one or
+/// two batches in flight; an egress cap; finished files deleted only after
+/// their commit.
+#[test]
+fn the_edge_profile_keeps_every_object_below_the_multipart_threshold() {
+    let text = std::fs::read_to_string(root().join("examples/industrial-edge/config.yaml"))
+        .expect("examples/industrial-edge/config.yaml");
+    let config = VtopConfig::from_yaml_str(&text).expect("the edge profile parses");
+    assert_eq!(
+        config.checksum.algorithm,
+        vtop_core::ChecksumAlgorithm::Sha256
+    );
+    // A whole file is one record of at most max_bytes, and compression can
+    // add a little to data that does not compress: the threshold sits well
+    // above it, not at it.
+    let max_bytes = config.batching.max_bytes as u64;
+    assert!(
+        config.upload.multipart_threshold_bytes >= 2 * max_bytes,
+        "multipart_threshold_bytes {} is not well above batching.max_bytes {max_bytes}",
+        config.upload.multipart_threshold_bytes
+    );
+    assert!((1..=2).contains(&config.batching.max_concurrent_batches));
+    assert!(config.upload.max_egress_bytes_per_second.is_some());
+    assert!(config.upload.require_strong_verification);
+    let file = config.sources.file.as_ref().expect("a file source");
+    assert!(file.whole_file && file.delete_after_commit);
+    assert!(!file.delete_without_open_check);
 }
 
 #[test]
