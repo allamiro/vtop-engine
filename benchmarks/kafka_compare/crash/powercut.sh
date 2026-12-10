@@ -108,10 +108,15 @@ leftovers)
             if [[ -n "$target" ]]; then left+=("mount of /dev/mapper/${name} at ${target}"); fi
         done < <(findmnt -n -o TARGET --source "/dev/mapper/${name}" 2>/dev/null || true)
     fi
-    if command -v losetup >/dev/null 2>&1 && [[ -e "$image" ]]; then
-        while IFS= read -r line; do
-            if [[ -n "$line" ]]; then left+=("loop device ${line%%:*} backed by ${image}"); fi
-        done < <(losetup -j "$image" 2>/dev/null || true)
+    # Every loop device's backing file, not `losetup -j "$image"`: teardown removes the image even when
+    # `losetup -d` failed, and a device whose file was unlinked names it with " (deleted)" appended.
+    if command -v losetup >/dev/null 2>&1; then
+        while read -r dev back; do
+            back="${back%"${back##*[![:space:]]}"}"
+            if [[ "$back" == "$image" || "$back" == "${image} (deleted)" ]]; then
+                left+=("loop device ${dev} backed by ${back}")
+            fi
+        done < <(losetup --list --noheadings --output NAME,BACK-FILE 2>/dev/null || true)
     fi
     if [[ -e "$image" ]]; then left+=("image file ${image}"); fi
     if [[ -e "$state" ]]; then left+=("state file ${state}"); fi
