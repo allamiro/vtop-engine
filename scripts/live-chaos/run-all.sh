@@ -66,10 +66,13 @@ for scenario in "${SCENARIOS[@]}"; do
   fi
   # The switch reached a leader: some node of the scenario logged the line
   # every leader with group commit on writes at startup (data_node.rs,
-  # `with_configured_group_commit`).
+  # `with_configured_group_commit`). Every `.log` under the scenario's
+  # directory, not only its top-level `logs/`: a scenario that runs several
+  # clusters gives each its own directory (33 runs one per client, under
+  # `<client>/logs/`).
   if [[ "$code" == 0 && "${CHAOS_GROUP_COMMIT:-}" == "on" && -n "$scenario_workdir" ]] \
-    && ! grep -rqs "group commit on for range" "$scenario_workdir/logs"; then
-    echo "[$name] FAIL: passed, but no node log in $scenario_workdir/logs says \"group commit on for range\": CHAOS_GROUP_COMMIT=on did not reach a node that took produce requests, so this run is no evidence about group commit" >&2
+    && ! grep -rqs --include='*.log' "group commit on for range" "$scenario_workdir"; then
+    echo "[$name] FAIL: passed, but no log under $scenario_workdir says \"group commit on for range\": CHAOS_GROUP_COMMIT=on did not reach a node that took produce requests, so this run is no evidence about group commit" >&2
     code=1
   fi
   case "$code" in

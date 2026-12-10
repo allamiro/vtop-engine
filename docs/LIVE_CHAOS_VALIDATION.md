@@ -390,8 +390,9 @@ are 27 and 30 with the JVM producer, the same server path, and need the
 `apache/kafka` image this lane does not pull.
 
 Each scenario keeps its own assertions; nothing is loosened for the lane. On
-top of them `run-all.sh` fails a scenario that passed when no node in its
-logs said `group commit on for range`, the line every leader with group
+top of them `run-all.sh` fails a scenario that passed when no `.log` file
+under its directory (its `logs/`, or each cluster's when it runs several)
+says `group commit on for range`, the line every leader with group
 commit on writes at startup: a scenario whose configs the switch never
 reached is not evidence about group commit, and must not pass as it.
 
