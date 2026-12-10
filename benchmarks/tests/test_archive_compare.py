@@ -628,7 +628,8 @@ def test_each_tools_commit_rule_setting_is_the_one_the_profile_names():
 
 def test_the_licence_recorded_for_vtop_is_agpl():
     reg = registry.load()
-    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only"
+    # AGPL from v0.12.0-rc.2; the v0.11.x commits the committed runs measured are MIT (review of #958).
+    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only (MIT through v0.12.0-rc.1)"
     for rel in ("benchmarks/archive_compare/README.md",):
         assert "Apache-2.0" not in re.findall(r"(?m)^.*VTOP.*Apache-2\.0.*$", _read(rel)), rel
     assert re.search(r"VTOP[^\n]*\bAGPL-3\.0-only\b", _read("benchmarks/archive_compare/README.md"))
