@@ -206,6 +206,8 @@ nav:
       - Upgrades: operate/upgrades.md
       - Backup and recovery: operate/backup-and-recovery.md
       - Disaster recovery: operate/disaster-recovery.md
+      - Verified migration of a file estate: operate/verified-migration.md
+      - Science archive: operate/science-archive.md
       - S3 compatibility matrix: operate/s3-compatibility-matrix.md
       - Sizing from measurements: operate/sizing.md
       - Pilot readiness checklist: operate/pilot-readiness.md

@@ -1,0 +1,93 @@
+# VTOP Engine: verified migration of a finished file estate to S3-compatible
+# storage. The guide is docs/operate/verified-migration.md; every key is on
+# docs/configure/reference.md.
+#
+# What this profile gives: each file is archived as one object holding its
+# exact bytes, so the SHA-256 in the object's manifest is the `sha256sum` of
+# the source file (crates/vtop-cli/tests/whole_file_source_digest.rs). The
+# source position advances only after the store has proved it holds those
+# bytes. Nothing in the source is deleted.
+#
+# Check it without contacting anything:
+#   vtopctl validate --config examples/migration/config.yaml --strict --print-effective
+#
+# Secrets (access keys, the manifest key) are never placed in this file.
+config_version: 1
+
+engine:
+  name: vtop-migration
+  tenant: default
+  state_store: "sqlite:///var/lib/vtop/state/vtop-state.db"
+  work_dir: /var/lib/vtop/work
+  # Durable: the scrub and the coverage audit read pruned rows from here.
+  ledger_digest_dir: /var/lib/vtop/ledger-digests
+  log_level: INFO
+
+batching:
+  # In whole_file mode this is the largest file that can be archived: a file
+  # larger than it is refused on every pass and never archived. Each file is
+  # read into memory whole, and one pass reads every file that has unread
+  # bytes, so feed the watched directory in waves and size memory as the
+  # guide says before raising it.
+  max_bytes: 104857600
+  max_records: 10000
+  max_batch_age_seconds: 60
+  max_concurrent_batches: 4
+
+# Stored as read, so the manifest's SHA-256 is the file's own. gzip or zstd
+# would make it the compressed object's digest instead.
+compression:
+  type: none
+
+checksum:
+  algorithm: sha256
+
+manifest:
+  write_version: "0.4"
+  # A signed receipt beside each manifest naming how the store proved it.
+  verification_receipts: true
+  # The manifest MAC keyring: every manifest and receipt is signed with the
+  # active key. The file holds 64 hex characters (docs/operate/secrets.md).
+  mac:
+    active: migration-2026
+    keys:
+      - {id: migration-2026, file: /run/secrets/vtop-manifest-mac}
+
+sources:
+  file:
+    enabled: true
+    # Only finished files: write each one elsewhere on the same filesystem
+    # and rename it into this directory (the guide explains why).
+    paths:
+      - /srv/estate/outbox/**/*
+    whole_file: true
+    # Keep the source until the migration is signed off.
+    delete_after_commit: false
+
+upload:
+  backend: s3_native
+  bucket: estate-archive
+  prefix: ""
+  region: us-east-1
+  # For an S3-compatible store other than AWS, name its endpoint:
+  # endpoint_url: https://s3.storage.example.internal
+  # force_path_style: true
+  verify_tls: true
+  create_bucket: false
+  require_strong_verification: true
+  require_object_versioning: true
+  # Above batching.max_bytes, so every object is one PUT and the store's own
+  # SHA-256 verifies it (store_checksum). At the default 8 MiB, objects from
+  # 8 MiB up go in resumable parts and are verified by reading them back
+  # (read_back), which downloads each one again. The guide has the trade-off.
+  multipart_threshold_bytes: 134217728
+  # Optional: Object Lock (needs a bucket created with it; see
+  # docs/OBJECT_LOCK_DEPLOYMENT.md).
+  # object_lock:
+  #   mode: governance
+  #   retain_days: 365
+  # Optional: server-side encryption, checked at verification.
+  # server_side_encryption:
+  #   mode: sse-kms
+  #   kms_key_id: arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+  #   bucket_key: true
