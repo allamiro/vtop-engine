@@ -11,10 +11,12 @@ repository root:
 from __future__ import annotations
 
 import importlib.util
+import io
 import pathlib
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "check-component-status.py"
 REPO = SCRIPT.parent.parent
@@ -246,6 +248,156 @@ class CheckTests(unittest.TestCase):
 
     def test_the_real_repository_is_consistent(self):
         self.assertEqual(MOD.check(REPO), [])
+
+
+class FakeApi:
+    """The issues endpoint, answered from a table: number -> "open", "closed",
+    "merged" (a merged pull request) or "pr" (an open one). A missing number
+    is a 404. Counts the calls."""
+
+    def __init__(self, table: dict[int, str]):
+        self.table = table
+        self.calls: list[str] = []
+
+    def __call__(self, path: str):
+        self.calls.append(path)
+        n = int(path.rsplit("/", 1)[1])
+        kind = self.table.get(n)
+        if kind is None:
+            return None
+        if kind in ("open", "closed"):
+            return {"number": n, "state": kind}
+        merged = "2026-11-21T00:00:00Z" if kind == "merged" else None
+        return {"number": n, "state": "closed" if merged else "open",
+                "pull_request": {"merged_at": merged}}
+
+
+class OpenCriteriaTests(unittest.TestCase):
+    """--online: an Open criteria line names open issues as #N and merged pull
+    requests as PR #N, and nothing else."""
+
+    def repo(self, open_line: str, **extra: str) -> pathlib.Path:
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        files = {
+            MOD.PAGE: page(open_criteria={GATEWAY: open_line}),
+            "README.md": "# VTOP\n\nSee [status](docs/reference/component-status.md).\n",
+            **extra,
+        }
+        for rel, text in files.items():
+            path = tmp / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return tmp
+
+    def problems(self, open_line: str, table: dict[int, str]) -> list[str]:
+        return MOD.check(self.repo(open_line), FakeApi(table))
+
+    def run_main(self, root: pathlib.Path, *flags: str, fetch=None) -> tuple[int, str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = MOD.main(["check-component-status.py", *flags, str(root)], fetch=fetch)
+        return code, out.getvalue()
+
+    def test_an_open_issue_and_a_merged_pull_request_pass(self):
+        self.assertEqual(self.problems("A3 (#727); the matrix is built (PR #837).", {727: "open", 837: "merged"}), [])
+
+    def test_a_reference_in_parentheses_is_still_read(self):
+        out = self.problems("mutual TLS (#798).", {798: "closed"})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("#798, which is closed", out[0])
+
+    def test_a_closed_issue_fails(self):
+        out = self.problems("#798 (an intermittent failure); gRPC is not built.", {798: "closed"})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("names #798, which is closed", out[0])
+        self.assertIn(GATEWAY, out[0])
+
+    def test_a_bare_pull_request_fails_and_asks_for_pr(self):
+        out = self.problems("mutual TLS (#873).", {873: "merged"})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("cite it as 'PR #873'", out[0])
+
+    def test_pr_that_is_not_merged_fails(self):
+        out = self.problems("wired in PR #900.", {900: "pr"})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("PR #900, which is not merged", out[0])
+
+    def test_pr_that_is_an_issue_fails(self):
+        out = self.problems("see PR #727.", {727: "open"})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("PR #727, which is an issue", out[0])
+
+    def test_a_number_that_does_not_exist_fails(self):
+        out = self.problems("#99999.", {})
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("#99999, which does not exist", out[0])
+
+    def test_each_reference_on_the_line_is_judged(self):
+        out = self.problems("#1, #2 and #3; PR #4.", {1: "closed", 2: "closed", 3: "closed", 4: "pr"})
+        self.assertEqual(len(out), 4, out)
+        for n in (1, 2, 3, 4):
+            self.assertTrue(any(f"#{n}," in problem for problem in out), (n, out))
+
+    def test_only_the_open_criteria_line_is_read(self):
+        text = page(open_criteria={GATEWAY: "#727."}).replace(
+            "- **Why:** because.", "- **Why:** fixed in #798 and #873.", 1)
+        text = text.replace("- **Docs:** README.", "- **Docs:** README.\n- **Data-safety bugs:** #64, fixed.", 1)
+        api = FakeApi({727: "open"})
+        tmp = self.repo("#727.", **{MOD.PAGE: text})
+        self.assertEqual(MOD.check(tmp, api), [])
+        self.assertEqual(api.calls, ["repos/allamiro/vtop-engine/issues/727"])
+
+    def test_a_link_fragment_or_an_entity_is_not_a_reference(self):
+        line = ("the [scope](https://github.com/allamiro/vtop-engine/issues/740), "
+                "[an anchor](#740) and &#8230; #727.")
+        api = FakeApi({727: "open"})
+        self.assertEqual(MOD.check(self.repo(line), api), [])
+        self.assertEqual(api.calls, ["repos/allamiro/vtop-engine/issues/727"])
+
+    def test_a_criterion_inside_a_multi_line_comment_is_not_read(self):
+        text = page(open_criteria={GATEWAY: "#727."}).replace(
+            "- **Docs:** README.\n",
+            "- **Docs:** README.\n<!--\n- **Open criteria:** #798 (an old draft).\n-->\n", 1)
+        api = FakeApi({727: "open", 798: "closed"})
+        self.assertEqual(MOD.check(self.repo("#727.", **{MOD.PAGE: text}), api), [])
+        self.assertNotIn("repos/allamiro/vtop-engine/issues/798", api.calls)
+
+    def test_each_number_is_asked_once(self):
+        api = FakeApi({727: "open"})
+        text = page(open_criteria={GATEWAY: "#727.", ENGINE: "A3 (#727)."})
+        self.assertEqual(MOD.check(self.repo("#727.", **{MOD.PAGE: text}), api), [])
+        self.assertEqual(len(api.calls), 1, api.calls)
+
+    def test_offline_the_references_are_not_checked(self):
+        root = self.repo("#798 (closed).")
+        api = FakeApi({798: "closed"})
+        code, out = self.run_main(root, fetch=api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.calls, [])
+        self.assertIn("offline", out)
+
+    def test_online_main_fails_on_a_closed_issue(self):
+        code, out = self.run_main(self.repo("#798 (closed)."), "--online", fetch=FakeApi({798: "closed"}))
+        self.assertEqual(code, 1, out)
+        self.assertIn("#798, which is closed", out)
+
+    def test_online_main_passes_on_open_references(self):
+        code, out = self.run_main(self.repo("#727."), "--online", fetch=FakeApi({727: "open"}))
+        self.assertEqual(code, 0, out)
+        self.assertIn("every Open criteria reference", out)
+
+    def test_an_unreachable_api_is_an_error_not_a_pass(self):
+        def down(path):
+            raise MOD.ApiError(f"GitHub API {path}: HTTP 502")
+
+        code, out = self.run_main(self.repo("#727."), "--online", fetch=down)
+        self.assertEqual(code, 2, out)
+        self.assertIn("HTTP 502", out)
+
+    def test_an_unknown_flag_is_refused(self):
+        code, out = self.run_main(self.repo("#727."), "--onlin")
+        self.assertEqual(code, 2, out)
+        self.assertIn("usage", out)
 
 
 if __name__ == "__main__":
