@@ -79,7 +79,11 @@ docker run --rm --cpus=2 --memory=2g \
         bash /scripts/upgrade-compat.sh '"$TAG"' /bin-under-test/vtop-node /bin-under-test/vtop-node $profile
       port=$((port + 20))
     done
-    setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX /out
+    # What the scenario user wrote, not /out itself: on a Linux host /out
+    # belongs to whoever ran this, and that user cannot chmod it.
+    for profile in '"${profiles[*]}"'; do
+      setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX /out/$profile
+    done
   '
 
 dest="$root/crates/vtop-log/tests/fixtures/segments/$TAG"
