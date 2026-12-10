@@ -35,8 +35,9 @@ name: fuzz nightly
 # corpus restore and save, the minimization and the artifact path all run on
 # the PR head. The issue step runs there as a dry run: it performs the
 # duplicate search and prints which issue it would comment on and the
-# comment, and posts nothing. The real crash path (a comment on a real
-# finding) can only run on main.
+# comment, and posts nothing. So does a dispatch on any branch other than
+# main, whatever its dry_run input says. The real crash path (a comment on a
+# real finding) runs only on main.
 on:
   schedule:
     # 02:37 UTC: off the hour, because scheduled runs queue heavily at :00.
@@ -243,7 +244,9 @@ jobs:
           retention-days: 90
       # Runs on a crash; on a pull request or a dispatch with dry_run it also
       # runs WITHOUT one, as a dry run, so the duplicate search and the text
-      # of the comment are exercised before the workflow reaches main.
+      # of the comment are exercised before the workflow reaches main. Off
+      # the default branch it is always a dry run, so a dispatch on another
+      # branch never posts a comment.
       - name: Comment the crash on its issue
         if: >-
           steps.run.outputs.crashed == 'true'
@@ -255,7 +258,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ARTIFACT: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
           CRASHED: ${{ steps.run.outputs.crashed }}
-          DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
+          DRY_RUN: >-
+            ${{ github.event_name == 'pull_request' || inputs.dry_run
+            || github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -euo pipefail
           title="fuzz: $TARGET crashed"

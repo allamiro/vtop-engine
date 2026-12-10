@@ -126,8 +126,9 @@ targets are built once, then one job per target fuzzes for an hour
   workflow never opens an issue.
 - A pull request that changes the workflow or `fuzz/` runs the same workflow
   for 30 s per target, with the issue step as a dry run (it searches for the
-  open issue and prints which issue it would comment on and the comment). The
-  real comment is posted only on `main`.
+  open issue and prints which issue it would comment on and the comment). A
+  manual run on any branch other than `main` is a dry run too, whatever its
+  `dry_run` input says, so the real comment is posted only from `main`.
 
 ### Reproducing a nightly crash
 
