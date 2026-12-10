@@ -38,10 +38,16 @@ concurrency:
   group: spool-compare-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   spool:
     name: spool comparison (${{ inputs.plan || 'smoke' }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # hosted-rotation is projected at about 2.6 hours, plus the engine image build.
     timeout-minutes: 330
     env:

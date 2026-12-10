@@ -76,10 +76,16 @@ env:
   # step by hand).
   POSTGRES_IMAGE: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   changes:
     name: detect changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -169,7 +175,7 @@ jobs:
     name: failpoints absent from release builds
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.absent == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -183,7 +189,7 @@ jobs:
     name: engine crash sweep (real Kafka, MinIO) (${{ matrix.name }})
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.sweep == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       # One leg failing must not hide the result of another.

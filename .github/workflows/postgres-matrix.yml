@@ -59,10 +59,16 @@ concurrency:
 permissions:
   contents: read
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   majors:
     name: which majors
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       include: ${{ steps.pick.outputs.include }}
@@ -123,7 +129,7 @@ jobs:
   postgres:
     name: postgres backend (battery) (pg ${{ matrix.pg }})
     needs: majors
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # vtop-cli is built for the migrate, restore and recovery tests.
     timeout-minutes: 30
     strategy:
@@ -220,7 +226,7 @@ jobs:
       github.event_name == 'schedule'
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'pull_request' && inputs.majors == '')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false

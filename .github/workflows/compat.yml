@@ -75,10 +75,16 @@ env:
   # The archives every cell runs. The hosted runners are x86_64 Linux.
   COMPAT_TARGET: x86_64-unknown-linux-gnu
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   select:
     name: select the cells
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -118,7 +124,7 @@ jobs:
   # release's published binary, and its PROVENANCE says so checkably.
   provenance:
     name: released-binary fixtures carry their provenance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -134,7 +140,7 @@ jobs:
 
   build-head:
     name: build this commit's vtopctl
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -168,7 +174,7 @@ jobs:
   cell:
     name: ${{ matrix.cell }} ${{ matrix.direction }} ${{ matrix.tag }} (${{ matrix.age }}, expect ${{ matrix.expect }})
     needs: [select, build-head]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -280,7 +286,7 @@ jobs:
     name: compatibility matrix
     needs: [select, cell]
     if: always() && needs.select.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -313,7 +319,7 @@ jobs:
     name: report a nightly failure
     needs: [select, provenance, build-head, cell, report]
     if: failure() && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       issues: write

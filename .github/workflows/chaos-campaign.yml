@@ -46,7 +46,7 @@ on:
         required: true
       runner:
         description: "runs-on label for the legs (a label that does not start with ubuntu-, windows- or macos- is a self-hosted runner and lifts the 5.5-hour leg limit to 5 days)"
-        default: "ubuntu-latest"
+        default: "ubuntu-24.04"
         required: true
       reintroduce:
         description: "Instead of a campaign, re-introduce a fixed bug (or all four, one job each) and show the checkers catch it"
@@ -72,11 +72,17 @@ concurrency:
   group: chaos-campaign-${{ inputs.reintroduce }}-${{ inputs.mode }}
   cancel-in-progress: false
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   plan:
     name: plan the legs
     if: inputs.reintroduce == 'none'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       legs: ${{ steps.plan.outputs.legs }}
@@ -151,7 +157,7 @@ jobs:
     name: campaign report
     needs: campaign
     if: always() && needs.campaign.result != 'skipped'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

@@ -73,13 +73,19 @@ env:
   FUZZ_TOOLCHAIN: nightly-2026-07-22
   FUZZ_TRIPLE: x86_64-unknown-linux-gnu
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   # Build every target once and hand the binaries to the matrix: the fuzz
   # crate's closure is most of the workspace, and building it once per
   # target would spend the night compiling.
   build:
     name: build the fuzz targets
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
       targets: ${{ steps.targets.outputs.json }}
@@ -147,7 +153,7 @@ jobs:
   fuzz:
     name: fuzz ${{ matrix.target }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The budget plus the minimization and the cache save, with room to spare.
     timeout-minutes: 100
     permissions:
@@ -313,7 +319,7 @@ jobs:
   # has no score at all.
   mutants:
     name: mutation (${{ matrix.gate && 'gated' || 'report only' }}) ${{ matrix.package }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 200
     if: github.event_name != 'workflow_dispatch' || inputs.mutation
     strategy:

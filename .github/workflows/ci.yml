@@ -43,13 +43,19 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   # Detect what actually changed so heavy Rust jobs don't run for a docs- or
   # dashboard-only PR. Each downstream job gates on these outputs. This job is
   # seconds; the jobs it can skip are tens of minutes.
   changes:
     name: detect changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -524,7 +530,7 @@ jobs:
     name: fmt + clippy + test + build
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -621,7 +627,7 @@ jobs:
     name: docker image build
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -729,7 +735,7 @@ jobs:
     name: supply-chain (cargo audit)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -753,7 +759,7 @@ jobs:
     name: helm (deploy to kind)
     needs: changes
     if: needs.changes.outputs.helm == 'true' || needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -832,7 +838,7 @@ jobs:
     name: helm (lint + render + refusals)
     needs: changes
     if: needs.changes.outputs.helm == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1629,7 +1635,7 @@ jobs:
     name: shellcheck + bats
     needs: changes
     if: needs.changes.outputs.shell == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1703,7 +1709,7 @@ jobs:
   # job; this job is the enforcement itself.
   claims:
     name: naming + substantiation + format registry
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1806,7 +1812,7 @@ jobs:
     name: kafka integration (live broker)
     needs: changes
     if: needs.changes.outputs.kafka == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       kafka:
@@ -1920,7 +1926,7 @@ jobs:
     name: s3 compat report (regenerate + no drift)
     needs: changes
     if: needs.changes.outputs.s3_report == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1941,7 +1947,7 @@ jobs:
     name: supply-chain (cargo deny)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1965,7 +1971,7 @@ jobs:
     name: live chaos (real processes)
     needs: changes
     if: needs.changes.outputs.chaos == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The suite is ~13 scenarios, several of which sit through election and
     # lease timeouts by design. Generous, but bounded: a hang must fail rather
     # than occupy a runner.
@@ -1984,7 +1990,7 @@ jobs:
           key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
 
       # Fault injection needs unprivileged user and mount namespaces (05, 05b,
-      # 06). Ubuntu 24.04 — which `ubuntu-latest` now is — ships an AppArmor
+      # 06). Ubuntu 24.04 — the image these jobs are pinned to — ships an AppArmor
       # restriction on unprivileged userns that blocks them by default, so the
       # runner needs it lifted. The sysctl is best-effort: if a future image
       # drops the knob, the probe below is what decides, not the setting.
@@ -2096,7 +2102,7 @@ jobs:
     name: upgrade compat (old directories open under HEAD)
     needs: changes
     if: needs.changes.outputs.upgrade == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2218,7 +2224,7 @@ jobs:
     name: msrv (build on declared rust-version)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2252,7 +2258,7 @@ jobs:
     name: coverage (report only)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2299,7 +2305,7 @@ jobs:
     name: benchmarks (ruff + pytest)
     needs: changes
     if: needs.changes.outputs.benchmarks == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -2356,7 +2362,7 @@ jobs:
     name: e2e smoke (full compose lab)
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.scripts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2408,7 +2414,7 @@ jobs:
     name: fuzz smoke (every target)
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2494,7 +2500,7 @@ jobs:
     name: loom model (group commit)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2526,7 +2532,7 @@ jobs:
     name: mutation testing (commit path)
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.mutants_gate == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       # The maintainer's rule (#729): a gate is the measured score minus 5
@@ -2592,7 +2598,7 @@ jobs:
     name: mutation testing (report only)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     continue-on-error: true
     steps:
@@ -2636,7 +2642,7 @@ jobs:
     name: prometheus rules (promtool + runbooks)
     needs: changes
     if: needs.changes.outputs.prometheus_rules == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2696,7 +2702,7 @@ jobs:
     name: dashboards (generators + no drift)
     needs: changes
     if: needs.changes.outputs.dashboards == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2751,7 +2757,7 @@ jobs:
     name: benchmark charts (regenerate + no drift)
     needs: changes
     if: needs.changes.outputs.benchmark_charts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The chart tests alone took 7.5 min on main after #946 (the AWS ingest rehearsal regenerates a scratch
     # repository several times), the whole job 8.5 to 9.5, and one run was cancelled at the old 10.
     timeout-minutes: 20
@@ -2842,7 +2848,7 @@ jobs:
     name: restore drill (sqlite)
     needs: changes
     if: needs.changes.outputs.restore_drill == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2886,7 +2892,7 @@ jobs:
     name: scale harness smoke
     needs: changes
     if: needs.changes.outputs.scale_smoke == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2950,7 +2956,7 @@ jobs:
     name: postgres managed smoke (opt-in)
     needs: changes
     if: needs.changes.outputs.postgres == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Every run, from every branch, shares the one managed instance and the
     # fixed `vtop_test_*` databases and roles, and the workflow's concurrency

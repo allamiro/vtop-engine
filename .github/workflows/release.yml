@@ -41,13 +41,19 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false # never cancel a half-published release
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   # ---------------------------------------------------------------------------
   # Gate: nothing is published unless the workspace is clean and green.
   # ---------------------------------------------------------------------------
   verify:
     name: verify (fmt + clippy + test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -194,7 +200,7 @@ jobs:
         include:
           # manylinux2014 is CentOS 7 (glibc 2.17) with devtoolset-10 (gcc 10)
           # and a current cmake; one image per architecture, not an index.
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             build_image: quay.io/pypa/manylinux2014_x86_64@sha256:e6a785657009c612fe2a85fa933051d03a50ba62b1c5e47d62abcab546a2e423
           - os: ubuntu-24.04-arm
@@ -204,7 +210,7 @@ jobs:
           # runner's arch. The image's own Rust is not used: the build
           # installs the version the toolchain step below resolved, so every
           # archive comes from the same compiler.
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             build_image: rust:1-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33
           - os: ubuntu-24.04-arm
@@ -860,13 +866,13 @@ jobs:
         include:
           # The same six legs and the same build images (digests included) as
           # the `binaries` job's matrix.
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             build_image: quay.io/pypa/manylinux2014_x86_64@sha256:e6a785657009c612fe2a85fa933051d03a50ba62b1c5e47d62abcab546a2e423
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             build_image: quay.io/pypa/manylinux2014_aarch64@sha256:c2995cae5e2d433fbe757d1466486727b3edd68ba644cd60df253365f35fda9e
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             build_image: rust:1-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33
           - os: ubuntu-24.04-arm
@@ -1143,7 +1149,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - platform: linux/arm64
             os: ubuntu-24.04-arm
     permissions:
@@ -1229,7 +1235,7 @@ jobs:
     name: image manifest (multi-arch tags)
     needs: [verify, docker]
     if: github.event_name != 'workflow_dispatch' # dispatch = dry-run build only
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1416,7 +1422,7 @@ jobs:
   sbom:
     name: sbom (spdx)
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1458,7 +1464,7 @@ jobs:
     name: publish release
     needs: [verify, binaries, docker-manifest, sbom]
     if: github.event_name != 'workflow_dispatch' # dispatch = dry-run build only
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write

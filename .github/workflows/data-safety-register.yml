@@ -35,6 +35,12 @@ concurrency:
   group: data-safety-register-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
+# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
+# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
+# and `apt-get install cmake clang ...` stops at "Unable to locate package".
+# A pinned image also cannot change under the jobs unannounced; move the pin
+# on purpose, in one change across every workflow.
 jobs:
   check:
     name: register matches the data-safety label
@@ -45,7 +51,7 @@ jobs:
       github.event.label.name == 'data-safety' ||
       ((github.event.action == 'closed' || github.event.action == 'reopened') &&
         contains(github.event.issue.labels.*.name, 'data-safety'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
