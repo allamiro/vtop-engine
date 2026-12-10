@@ -4,8 +4,10 @@
 //! The same provider as `vtop_meta::transport::tls::crypto_provider`, which
 //! the cluster planes use. This crate does not depend on vtop-meta (it would
 //! bring the consensus stack into every process for one function), so the
-//! definition is repeated here; the two must stay the same, and each has a
-//! test pinning it.
+//! definition is repeated here; the two must stay the same. Each has a test
+//! pinning it, and `vtop-node`, which depends on both crates, has a test
+//! that the two offer the same groups and suites in the same order (review
+//! of #975): editing one copy and its own test fails there.
 
 use std::sync::Arc;
 
@@ -15,7 +17,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 /// to each config and never installed as the process default (more than one
 /// rustls backend can be compiled in; a process default would change what
 /// third-party callers get too).
-pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         kx_groups: kx_groups(),
         ..rustls::crypto::aws_lc_rs::default_provider()
@@ -68,6 +70,10 @@ mod tests {
                 CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
             ],
             "TLS 1.3 cipher suites in preference order"
+        );
+        assert!(
+            !provider.fips(),
+            "the default aws-lc-rs build is not the FIPS module"
         );
     }
 }
