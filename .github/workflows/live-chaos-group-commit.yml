@@ -4,8 +4,8 @@ name: live chaos (group commit on)
 # commit on (#752): `CHAOS_GROUP_COMMIT=on` makes every leader, standalone,
 # candidate and promoted-follower config the harness writes say
 # `group_commit: { enabled: true }` (scripts/live-chaos/lib.sh,
-# emit_group_commit_yaml), with the shipped settings otherwise (a window of 0,
-# natural batching). The live-chaos job in ci.yml runs the same scenarios at
+# emit_group_commit_yaml), with the data node config section's defaults
+# otherwise (a window of 0, natural batching). The live-chaos job in ci.yml runs the same scenarios at
 # the binary's default, which is off today; scenario 25 is the one that turns
 # group commit on there. One of #752's gates for making it the default is the
 # live-chaos suite passing with it on, and this lane is that run.
@@ -37,7 +37,8 @@ name: live chaos (group commit on)
 # minutes of ci.yml's run 48429853507).
 #
 # When: nightly, when dispatched, and on a pull request that changes this
-# file, the harness, or the group commit code. A scheduled run uses main's
+# file, the harness, the group commit code, or the data node code that
+# configures it. A scheduled run uses main's
 # copy of this file, so a change to the lane is proven on its own pull
 # request first.
 on:
@@ -53,11 +54,19 @@ on:
   pull_request:
     paths:
       - '.github/workflows/live-chaos-group-commit.yml'
-      - 'scripts/live-chaos/lib.sh'
-      - 'scripts/live-chaos/run-all.sh'
-      - 'scripts/live-chaos/scenarios/**'
+      # The whole harness: lib.sh, run-all.sh, the scenarios and what they
+      # call (gen-certs.sh, the history recorder), but not the cluster soak,
+      # which has its own workflow.
+      - 'scripts/live-chaos/**'
+      - '!scripts/live-chaos/soak/**'
       - 'crates/vtop-broker/src/group_commit.rs'
       - 'crates/vtop-broker/src/produce_phases.rs'
+      # Where the broker attaches the group committer to a range.
+      - 'crates/vtop-broker/src/lib.rs'
+      # Where a data node reads its group_commit section, builds the group
+      # committer and logs the line run-all.sh checks for.
+      - 'crates/vtop-node/src/data_node.rs'
+      - 'crates/vtop-node/src/config.rs'
 
 permissions:
   contents: read

@@ -74,7 +74,7 @@ without editing a scenario:
 | `CHAOS_CLUSTER_ID`, `CHAOS_RANGE_ID`, `CHAOS_SEGMENT_ID` | deterministic UUIDs | Fixture identities. |
 | `CHAOS_PRINCIPAL_ID`, `CHAOS_LEADER_UUID`, `CHAOS_FOLLOWER1_UUID`, `CHAOS_FOLLOWER2_UUID` | deterministic UUIDs | TLS/data-plane fixture identities. |
 | `CHAOS_TOPIC`, `CHAOS_FENCING_EPOCH` | `chaos.v1`, `18` | Native range and fencing fixture values. |
-| `CHAOS_GROUP_COMMIT` | unset | `on` or `off` writes `group_commit: { enabled: true }` (or `false`) into every config of a node that takes produce requests: a leader, a standalone node, a candidate and a promoted follower, never a follower (#752). Unset leaves the section out, so the binary's default decides. See [Group commit on](#group-commit-on-752). |
+| `CHAOS_GROUP_COMMIT` | unset | For the configs the harness writes, `on` or `off` writes `group_commit: { enabled: true }` (or `false`) into every config of a node that takes produce requests: a leader, a standalone node, a candidate and a promoted follower, never a follower (#752). Unset leaves the section out, so the binary's default decides. Scenario 25 is the exception: it always writes its own section with group commit on, whatever this says. See [Group commit on](#group-commit-on-752). |
 | `CHAOS_SCENARIOS` | unset | `run-all.sh` only: the scenario numbers to run (`"04 05b 23"`); a number no scenario has is an error. |
 
 Scenario workloads are parameterized too: `CHAOS_BRINGUP_*`, `CHAOS_GROW_*`,
@@ -373,8 +373,9 @@ it the default is the live-chaos suite passing with it on.
 [`live-chaos-group-commit.yml`](../.github/workflows/live-chaos-group-commit.yml)
 is that run: the scenarios that produce through a data node, with
 `CHAOS_GROUP_COMMIT=on`, so every leader, standalone, candidate and promoted
-follower runs with `group_commit: { enabled: true }` and the shipped settings
-otherwise (a window of 0, natural batching).
+follower runs with `group_commit: { enabled: true }` and the data node config
+section's defaults otherwise (a window of 0, natural batching, not the 5 ms
+of the library's `GroupCommitConfig` default).
 
 | Scenarios | What produces, and through what |
 |---|---|
@@ -392,13 +393,19 @@ are 27 and 30 with the JVM producer, the same server path, and need the
 Each scenario keeps its own assertions; nothing is loosened for the lane. On
 top of them `run-all.sh` fails a scenario that passed when no `.log` file
 under its directory (its `logs/`, or each cluster's when it runs several)
-says `group commit on for range`, the line every leader with group
-commit on writes at startup: a scenario whose configs the switch never
+says `group commit on for range`, the line a node with group commit on
+writes when it starts serving as leader (at startup, or on promotion). Only
+logs the run wrote count, so a reused `CHAOS_WORKDIR` cannot pass on an
+earlier run's; the lane needs `CHAOS_WORKDIR`, and `run-all.sh` refuses
+`CHAOS_GROUP_COMMIT=on` without it. A scenario whose configs the switch never
 reached is not evidence about group commit, and must not pass as it.
 
 It runs nightly, when dispatched (the `scenarios` input narrows it), and on a
-pull request that changes the workflow, the harness or the group commit code
-(`crates/vtop-broker/src/group_commit.rs`, `produce_phases.rs`). One job with
+pull request that changes the workflow, the harness (`scripts/live-chaos/`,
+less the cluster soak), the group commit code
+(`crates/vtop-broker/src/group_commit.rs`, `produce_phases.rs`, and `lib.rs`,
+which attaches it to a range) or the data node code that configures it and
+logs that it is on (`crates/vtop-node/src/data_node.rs`, `config.rs`). One job with
 debug binaries under the live-chaos job's cache key: the same scenarios at the
 default took 6.5 minutes of ci.yml's run 48429853507 after the build, so a
 warm run is about ten minutes. It is a correctness gate; throughput, latency
