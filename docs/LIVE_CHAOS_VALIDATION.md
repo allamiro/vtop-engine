@@ -140,6 +140,7 @@ checks is a gate that silently stops working.
 | `31-kafka-jvm-failover-colocated` | Scenario 28 with `CHAOS_KAFKA_SHAPE=colocated` (the JVM client, both `metadata.recovery.strategy` values, each on a fresh co-located trio). Skips as 28 does (#751). | Every assertion of 28, in the co-located shape; under `none` the client still finds the new leader through a surviving member's metadata. |
 | `32-kafka-paused-leader` | Three candidates serving Kafka (as 27); one idempotent librdkafka producer streams; after 800 acknowledgements the leader is `SIGSTOP`ped. While it sleeps a survivor takes the range, one raw Kafka Produce (the request a client holding pre-failover metadata sends) is queued in the paused leader's socket, and the producer resumes through the new leader; then the old leader is `SIGCONT`ed (#751). | Safety: the queued Produce is not acknowledged, whichever of the old gateway and its lease agent runs first; no record sent to the old leader appears in the new leader's log; every acknowledged record reads back once and in order. Liveness: the old leader's `vtop_kafka_gateway_serving` goes to 0 within one renew plus one poll interval (plus 2 s for the scrape) of the resume, it logs a role change to follower, its Metadata names the new leader, and a second raw Produce to it is answered `NOT_LEADER_OR_FOLLOWER`; the producer finishes every record with no failed delivery, and the pause-to-resume time is printed and bounded by `CHAOS_KAFKA_PAUSE_LIMIT_SECONDS`. Control: the same raw Produce sent to the new leader is acknowledged, so the refusals are the old leader's answer and not a malformed request. |
 | `33-kafka-consumer-group-failover` | Three candidates serving Kafka (as 27). ONE stock group consumer with auto-commit on, bootstrapped from all three (`kcat -G` at librdkafka's 5 s interval, then, with a Kafka distribution, `kafka-console-consumer --group` every 500 ms, each on a fresh cluster), reads while one idempotent librdkafka producer streams 3,000 records; after 800 deliveries the group's committed offset is read from the metadata plane and the range's leader, which is also the group's coordinator, is `SIGKILL`ed. Group membership is not carried across a failover; the committed offset is (#751). | The same consumer process delivers every produced record at least once, with its produced value, at one offset, first delivered in produced order. Every rewind goes back no further than the offset committed before the kill, so only records after the last commit are delivered again; they are counted, not bounded by a number, because librdkafka keeps fetching through the failover while its commits wait for a coordinator, and everything it delivers before it rejoins comes again. The committed offset kept up before the kill (it covers what was delivered one commit interval and 2 s earlier). No offset reset (`OFFSET_OUT_OF_RANGE`). The group's committed offset on the plane reaches the high watermark, and a fresh member of the group reads nothing. The time from the kill to the end of the longest silence in the deliveries (the rejoin and resume) is printed and bounded by `CHAOS_KAFKA_FAILOVER_LIMIT_SECONDS`; for `kcat` so is the time until it reports the partition assigned again. |
+| `34-rolling-upgrade-under-load` | A rolling upgrade of the whole cluster under load (#743, row C4 of the [release gate](reference/release-gate.md)): three metadata voters and three data-node candidates for one range (#284) start on the oldest released `vtop-node` of a chain (`CHAOS_UPGRADE_FROM`, oldest first), at that release's highest feature level, read from its tag's source. A native producer writes to whoever holds the range at 200 records a second for the whole run, one session per producer epoch, every batch in the operation history. Each hop restarts the voters, then the candidates, highest ordinal first, on the next binary over the same data directory (SIGTERM, then SIGKILL if a 30 s grace period runs out, as a rollout does; the count is reported), and raises the tier to that release's highest level; the last hop is to this build. A hop is at most one minor (the scenario refuses a longer one): a fleet mixing N-2 and N is not supported ([compatibility](reference/compatibility.md#upgrade)), so N-2 reaches this build through N-1. Skips (exit 77) without `CHAOS_UPGRADE_FROM`; the Compat workflow's `rolling-upgrade` job runs it nightly from N-1 and from N-2 through N-1, with the published, signature-checked archives. | After every restart, within the step deadline: the producer is acknowledged 200 more times, a metadata write commits, and the restarted voter reaches the leader's applied index or the restarted candidate the range's published committed offset, before the next node stops. At the end: the tier runs this build's highest feature level and commits a write at it, every data node reports this build's release, the producer is acknowledged after the raise; a final read of the whole range covers every acknowledged record, the data-plane history checker finds no record lost, duplicated, reordered, rewritten or phantom (each value byte-checked against the producer's value for its sequence) and the control-plane checker no second leader for a term or an epoch; every replica's segments, written by every release in the chain, pass `vtopctl segment verify --require self` under this build. |
 | `29-leader-ahead-after-full-restart` | A whole replica set killed at once and restarted over a PLAINTEXT plane, on a range in the default (v1) format (#599): after a shared prefix both followers are `SIGKILL`ed, the leader alone appends and fsyncs one batch no quorum can acknowledge (the client is told `quorum not reached`), then the leader is `SIGKILL`ed and all three nodes restart, so the leader's log is strictly longer than both followers' and its retransmission buffer is empty. `CHAOS_AHEAD_SHARED`, `CHAOS_AHEAD_LEADER_ONLY` and `CHAOS_AHEAD_AFTER` (defaults 1,000, 100 and 1,000) size the three stretches and `CHAOS_AHEAD_RECOVERY_SECONDS` (default 60) bounds the wait. | A quorum produce succeeds within the bound with no operator action; every record, the batch only the leader held included, reads back byte-exact and in order; both followers' committed offset equals the whole log; all three sealed segments pass `vtopctl segment verify`. |
 
 Scenario 07 skews a Raft **voter**. Skew on a lease **proposer** (a data node)
@@ -853,6 +854,44 @@ offset comparison could not.
 only with Kafka); a PostgreSQL outage while the engine runs; and a kill with
 the store down or the disk full combined with the file source or PostgreSQL
 (the fault legs run the `sqlite-kafka` shape).
+
+## Engine upgrade under load (#743)
+
+`scripts/live-chaos/engine/run-upgrade.sh` swaps the archive engine's binary
+mid-run, from a released `vtopctl` to this build, over the same SQLite ledger,
+work directory, Kafka consumer group and bucket, while a producer is still
+writing the topic (row C4 of the [release gate](reference/release-gate.md)).
+It reuses the crash sweep's engine config (one batch in flight), its ledger
+reader and commit-rule check (`sweep_checks.py`) and its read-back of the
+store.
+
+**System model.** One crash-recovery engine process at a time, a real Kafka
+broker, the lab's MinIO and a SQLite ledger; a partially synchronous network;
+honest processes. The fault is the operator's swap: each released binary runs
+until it has committed `ENGINE_UPGRADE_STEP_RECORDS` (600) more records and is
+stopped with `SIGKILL` (`ENGINE_UPGRADE_STOP=kill`: the swap lands wherever the
+engine is, so a batch the old binary had in flight is the new one's to
+recover) or `SIGTERM` (`term`: the stop, upgrade, start that the
+[compatibility policy](reference/compatibility.md#upgrade) supports for N-2's
+state at rest). This build runs last and drains the topic (3,000 records in
+batches of 50, produced in chunks of 100 about every second).
+
+**Invariants.** Safety: the commit rule at every swap and at the end (the
+group's committed offset never passes the highest VERIFIED range, and no
+SOURCE_COMMITTED row lacks the VERIFIED write's evidence); no hole (this
+build's `vtopctl audit-coverage --check-storage` and `vtopctl scrub` over
+everything both binaries wrote, the older release's manifests included, and
+every produced record found in the store by an independent count); duplicates
+only for a `SIGKILL` swap, at most one batch per swap. Liveness: each released
+binary commits its step within `ENGINE_UPGRADE_TIMEOUT_SECONDS` (180), and
+this build commits the rest and exits 0 on `SIGTERM`. The manifest versions in
+the archive are reported, since the releases and this build can write
+different ones.
+
+**Where it runs.** The Compat workflow's `engine-upgrade` job, nightly and on
+dispatch (`only: upgrade` runs it and `rolling-upgrade` without the cells):
+the newest release (N-1) swapped by `SIGKILL`, and the newest patch of the
+minor before it (N-2) stopped by `SIGTERM`.
 
 ## Scope boundaries
 

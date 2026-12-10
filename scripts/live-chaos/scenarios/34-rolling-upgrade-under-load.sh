@@ -276,7 +276,9 @@ range_leader() { # the candidate ordinal holding the range
 acked_total() {
   local total=0 f
   for f in "$WORKDIR"/acked-*; do
-    [[ -f "$f" ]] || continue
+    # Not acked-N.tmp: the producer writes the count there and renames it over
+    # acked-N, so counting both would add one session twice.
+    [[ -f "$f" && "$f" != *.tmp ]] || continue
     total=$((total + $(cat "$f" 2> /dev/null || echo 0)))
   done
   echo "$total"

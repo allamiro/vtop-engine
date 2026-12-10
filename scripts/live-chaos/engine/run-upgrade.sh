@@ -240,6 +240,41 @@ drained() { # every record committed at the source and in the ledger
   return 1
 }
 
+# kill_in_flight <pid> <ledger> <timeout-seconds> — SIGKILL <pid> as soon as
+# the ledger holds a row in flight (sweep_checks.IN_FLIGHT less BATCHING: a
+# batch the engine has sealed and not yet committed). Read-only polling, a
+# few milliseconds apart, from one process; non-zero when none appeared.
+KILL_IN_FLIGHT_PY="$(cat <<'PY'
+import os, signal, sqlite3, sys, time
+from pathlib import Path
+pid, db, timeout, checks = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), sys.argv[4]
+sys.path.insert(0, checks)
+from sweep_checks import IN_FLIGHT
+states = sorted(s.lower() for s in IN_FLIGHT - {"BATCHING"})
+query = f"SELECT state FROM batches WHERE state IN ({','.join('?' * len(states))}) LIMIT 1"
+uri = Path(db).resolve().as_uri() + "?mode=ro"
+deadline = time.monotonic() + timeout
+while time.monotonic() < deadline:
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+        try:
+            row = conn.execute(query, states).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        row = None  # no schema yet, or a writer holding the lock
+    if row:
+        os.kill(pid, signal.SIGKILL)
+        print(row[0])
+        sys.exit(0)
+    time.sleep(0.005)
+sys.exit(1)
+PY
+)"
+kill_in_flight() {
+  python3 -c "$KILL_IN_FLIGHT_PY" "$1" "$2" "$3" "$SCRIPT_DIR/engine"
+}
+
 # --- the swaps -------------------------------------------------------------------
 KILLS=0
 before=0
@@ -257,10 +292,19 @@ for ((stage = 0; stage < LAST; stage++)); do
     sleep 0.5
   done
   if [[ "$STOP" == "kill" ]]; then
-    kill -9 "$pid" 2> /dev/null || true
+    # The kill lands while a batch is in flight (a ledger row sealed and not
+    # yet SOURCE_COMMITTED), so the swap hands this build a batch the old
+    # binary had started: the poller sends the SIGKILL itself, the moment it
+    # reads such a row, and the ledger is read again after the kill.
+    kill_in_flight "$pid" "$DIR/state.db" "$TIMEOUT" > /dev/null \
+      || fail "$release: no batch was in flight within ${TIMEOUT}s of the step, so the swap could not land mid-batch"
     wait "$pid" 2> /dev/null || true
+    in_flight="$(python3 "$CHECKS" ledger --sqlite "$DIR/state.db" kafka "$TOPIC" 0 "$GROUP" \
+      | python3 -c 'import json,sys; print(" ".join(r["state"] for r in json.load(sys.stdin)["in_flight"]))')"
+    [[ -n "$in_flight" ]] \
+      || fail "$release: the SIGKILL landed after the in-flight batch had committed; the swap was not mid-batch"
     KILLS=$((KILLS + 1))
-    how="SIGKILLed"
+    how="SIGKILLed with a batch in flight (ledger: $in_flight)"
   else
     kill -TERM "$pid" 2> /dev/null || true
     code=0
@@ -296,7 +340,7 @@ grep -qi "refus\|newer" "$DIR/run-$LAST-$release.log" \
 
 # --- no hole, by this build's checkers and by an independent count ---------------
 assert_archive_coverage "$DIR/config.yaml" "$DIR/coverage.log"
-log "audit-coverage --check-storage and scrub are clean: $(grep -i -m 2 "hole\|clean\|verified" "$DIR/coverage.log" | tr '\n' ' ')"
+log "audit-coverage --check-storage and scrub are clean; their last lines: $(grep -v '^ *$' "$DIR/coverage.log" | tail -n 2 | tr '\n' ' ')"
 readback_records "$BUCKET" "$PREFIX" "$DIR/readback"
 counts="$(python3 "$CHECKS" readback "$DIR/readback" "$RECORDS" "$RECORD_PREFIX")"
 echo "$counts" > "$DIR/readback.json"
