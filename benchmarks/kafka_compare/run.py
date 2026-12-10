@@ -1768,6 +1768,18 @@ def check_resumable(run_id: str, before: dict[str, Any], env: dict[str, Any], ma
         raise SystemExit(f"{where}: the cluster configuration differs from the run's ({', '.join(changed)})")
 
 
+def restore_harness_commit(before: dict[str, Any], env: dict[str, Any]) -> None:
+    """Keep the `harness_commit` the run was started by: the rows it wrote are that checkout's. A resume from another
+    checkout is recorded as an event naming both, so a row is never attributed to a harness that did not run it."""
+    was, now = before.get("harness_commit"), env.get("harness_commit")
+    if not was:
+        return  # a run recorded before harness_commit existed: the resuming checkout is the first one known
+    if now and now != was:
+        env["events"].append({"at": utc_now(), "event": f"resumed by harness {now}; the run was started by harness "
+                              f"{was}, which wrote the rows already present"})
+    env["harness_commit"] = was
+
+
 def _write_rows(path: str, rows: list[dict[str, str]], columns: tuple[str, ...]) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", newline="") as handle:
@@ -1985,6 +1997,7 @@ def _main(argv: list[str] | None = None) -> int:
         env["started_at"] = before.get("started_at", env["started_at"])
         env["observed"] = before.get("observed", {})
         env["events"] = before.get("events", [])
+        restore_harness_commit(before, env)
     ctx = {"run_id": run_id, "run_dir": run_dir, "csv": os.path.join(run_dir, "results.csv"), "env": env,
            "fingerprint": schema.fingerprint(env), "vtop_image": vtop_image, "reps": args.reps,
            "sat_records": sat_records, "fixed_seconds": args.fixed_seconds,

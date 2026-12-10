@@ -140,6 +140,20 @@ def test_a_bad_engine_ref_is_refused_before_any_docker_work(monkeypatch, tmp_pat
     assert not os.path.exists(os.path.join(run.HERE, "results", "engine-ref-refused"))
 
 
+def test_a_resume_keeps_the_harness_commit_that_started_the_run():
+    before = {"harness_commit": "a" * 40}
+    env = {"harness_commit": "b" * 40, "events": []}
+    run.restore_harness_commit(before, env)
+    assert env["harness_commit"] == "a" * 40
+    assert len(env["events"]) == 1 and "b" * 40 in env["events"][0]["event"] and "a" * 40 in env["events"][0]["event"]
+    same = {"harness_commit": "a" * 40, "events": []}
+    run.restore_harness_commit(before, same)
+    assert same == {"harness_commit": "a" * 40, "events": []}
+    older = {"harness_commit": "b" * 40, "events": []}
+    run.restore_harness_commit({}, older)  # recorded before harness_commit existed
+    assert older == {"harness_commit": "b" * 40, "events": []}
+
+
 def test_sat_records_for_sizes_not_run_are_dropped_from_the_matrix():
     assert run.parse_sat_records("100:3000000,1024:1000000", [100]) == {100: 3000000}
     assert run.parse_sat_records("1024:5,100:6", [100, 1024]) == {100: 6, 1024: 5}
