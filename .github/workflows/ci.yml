@@ -43,12 +43,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest. ubuntu-latest
-# now resolves to Ubuntu 26.04, and its AWS-hosted image (20261207.23) has no
-# Ubuntu archive source: `apt-get update` reads only packages.microsoft.com
-# and `apt-get install cmake clang ...` stops at "Unable to locate package".
-# A pinned image also cannot change under the jobs unannounced; move the pin
-# on purpose, in one change across every workflow.
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest, here and in every
+# other workflow. ubuntu-latest moved to Ubuntu 26.04, and in December 2026
+# the 26.04 image GitHub served from its AWS-hosted fleet had no Ubuntu
+# archive source: `apt-get update` read only packages.microsoft.com and
+# `apt-get install cmake clang ...` stopped at "Unable to locate package".
+# The label fixes the Ubuntu release, not the image build (GitHub still rolls
+# new 24.04 builds under it). Move it to a new release on purpose, in one
+# change across every workflow (grep the workflows for `ubuntu-24.04`).
 jobs:
   # Detect what actually changed so heavy Rust jobs don't run for a docs- or
   # dashboard-only PR. Each downstream job gates on these outputs. This job is
