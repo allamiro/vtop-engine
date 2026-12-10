@@ -10784,16 +10784,17 @@ mod tests {
     /// one way to lose a line, and the engine then counts
     /// `opened_at_unlink`; the summary line reports that count.
     ///
-    /// Not a CI gate: it runs for `VTOP_DELETE_STRESS_SECS` (default 20)
-    /// seconds, and a lease behaves by filesystem. Run it by hand before a
-    /// release, once each on tmpfs, ext4 and overlay (see the vtop-release
-    /// checklist):
+    /// Not a pull request gate: it runs for `VTOP_DELETE_STRESS_SECS`
+    /// (default 20) seconds, and a lease behaves by filesystem. The nightly
+    /// `.github/workflows/extended-tests.yml` runs it once each on tmpfs,
+    /// ext4 and overlay, in a directory on that filesystem given by
+    /// `TMPDIR`. By hand:
     ///
     /// `TMPDIR=<dir> cargo test -p vtop-adapters --lib --locked --
     /// --ignored delete_race_stress --nocapture`
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "stress test: run by hand before a release on tmpfs, ext4 and overlay"]
+    #[ignore = "stress test: run nightly by extended-tests.yml on tmpfs, ext4 and overlay"]
     async fn delete_race_stress() {
         use std::collections::HashSet;
         use std::sync::atomic::{AtomicBool, Ordering};

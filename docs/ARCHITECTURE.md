@@ -699,8 +699,9 @@ Limits, stated plainly:
   that lands in the grace keeps the file, and one that lands between the
   final check and the unlink is logged and counted. With writers that open, append and close
   in a loop, 20 and 50 ms lost nothing in the #689 harness; the ignored
-  test `delete_race_stress` repeats that run, and is run by hand on tmpfs,
-  ext4 and overlay before a release.
+  test `delete_race_stress` repeats that run, nightly in
+  `.github/workflows/extended-tests.yml` on tmpfs, ext4 and overlay, for
+  120 s on each.
 - **A file left under a delete's hidden name is archived as a source of
   its own.** A crash between the rename and the unlink leaves the file
   under its hidden name, never deleted unchecked; a put-back that finds a
