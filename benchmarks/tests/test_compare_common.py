@@ -1036,6 +1036,20 @@ def test_a_laptop_plan_on_a_cloud_instance_is_refused_without_a_host_class(kind,
     assert main(["--plan", "smoke", "--dry-run"]) == 0  # a laptop, or a runner that is not EC2
 
 
+@pytest.mark.parametrize("kind", ["archive", "link", "spool"])
+def test_a_bad_engine_ref_is_refused_before_any_docker_work(kind, monkeypatch, capsys):
+    from compare_common import registry
+
+    def no_docker_work():
+        raise AssertionError("went on past a bad VTOP_ENGINE_REF")
+
+    main = _main_of(kind)
+    monkeypatch.setattr(registry, "load", no_docker_work)
+    monkeypatch.setenv("VTOP_ENGINE_REF", "no-such-ref-anywhere")
+    assert main(["--plan", "smoke", "--host-class", "dedicated"]) == 2
+    assert "refused: VTOP_ENGINE_REF='no-such-ref-anywhere' names no commit" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("kind", ["archive", "spool"])
 def test_the_runners_record_the_engine_commit_as_vtop_commit(kind, monkeypatch):
     # #746, #748: an overlay run recorded its checkout's HEAD (the harness) as vtop_commit.

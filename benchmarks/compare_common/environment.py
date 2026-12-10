@@ -93,6 +93,16 @@ def engine_commit(repo: str = REPO, ref: str | None = None) -> str:
     return sha
 
 
+def engine_ref_refusal(repo: str = REPO) -> str | None:
+    """Why VTOP_ENGINE_REF is refused (`engine_commit`), for a runner to print and exit 2 on before any Docker work,
+    or None when it is unset or names this checkout's engine."""
+    try:
+        engine_commit(repo=repo)
+    except EngineRefRefused as exc:
+        return f"refused: {exc}"
+    return None
+
+
 def harness_commit(repo: str = REPO) -> str:
     """The checkout's HEAD: the harness that ran (`harness_commit`, beside `vtop_commit`)."""
     return git("rev-parse", "HEAD", repo=repo)

@@ -810,6 +810,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.dry_run:
         return 0
+    refusal = environment.engine_ref_refusal()
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     reg = registry.load()
     registry.check(reg)
     for system in plan["systems"]:

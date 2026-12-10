@@ -620,6 +620,10 @@ def main(argv: list[str] | None = None) -> int:
     print(plans.describe(plan, KIND, args.cooldown_seconds))
     if args.dry_run:
         return 0
+    refusal = environment.engine_ref_refusal()
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     reg = registry.load()
     try:
         registry.check(reg)
