@@ -295,8 +295,14 @@ Start from the unit in
 and add the drop-in
 [`examples/industrial-edge/edge-limits.conf`](../../examples/industrial-edge/edge-limits.conf)
 as `/etc/systemd/system/vtop-engine.service.d/edge-limits.conf`. It sets
-`MemoryMax`, `MemoryHigh`, `CPUQuota`, a lower CPU and I/O priority, and makes
-the spool writable so `delete_after_commit` can remove archived files.
+`MemoryMax`, `MemoryHigh`, `CPUQuota`, a lower CPU and I/O priority, makes
+the spool writable so `delete_after_commit` can remove archived files, and
+grants `CAP_LEASE`. A delete needs a Linux write lease on the file, which the
+engine can take only on a file it owns or with that capability; without
+either, every archived file is kept with a warning and the spool only grows
+([`sources.file`](../configure/reference.md#sourcesfile)). The engine's user
+also needs write permission on the spool directory, because a delete renames
+the file within it first.
 
 Its memory values are ceilings, not a measured footprint. The batch data the
 engine holds is bounded by the batching settings above (a whole file is held
