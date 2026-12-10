@@ -1115,23 +1115,38 @@ pub struct CommittedFile<'a> {
 }
 
 /// The rows [`FileSource::recognise_rotated`] tries to prove the file
-/// (`dev`, `inode`) against: the rows of its inode whose own path is gone
-/// or now names another file. A row whose path still names this file (the
-/// file's own path, or a hard link or symlink beside it) is not a rotation:
-/// aliases are two sources by ruling (#378), each read under its own name.
+/// (`dev`, `inode`) against: the rows of its inode, named in a directory on
+/// its filesystem, whose own path is gone or now names another file. A row
+/// whose path still names this file (the file's own path, or a hard link or
+/// symlink beside it) is not a rotation: aliases are two sources by ruling
+/// (#378), each read under its own name. A row whose directory is on another
+/// filesystem, or is gone, is not this file renamed: inode numbers are per
+/// filesystem and a rename never crosses one, and an unknown answers no
+/// (the same rule `rotated::find` keeps).
 ///
 /// Only these are opened, and [`ArchivedEnd::proves_at`] then decides; it is
 /// a function of its own so this filter can be tested apart from the proof,
 /// which would reject most of what a looser filter let through.
-fn rotated_rows<'r, 'a>(
-    committed: &'r [CommittedFile<'a>],
+fn rotated_rows<'r, 'a: 'r>(
+    rows: impl IntoIterator<Item = &'r CommittedFile<'a>>,
     dev: u64,
     inode: u64,
 ) -> impl Iterator<Item = &'r CommittedFile<'a>> {
-    committed.iter().filter(move |row| {
+    rows.into_iter().filter(move |row| {
         row.archived.inode == Some(inode)
+            && named_on_device(row.path, dev)
             && !std::fs::metadata(row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
     })
+}
+
+/// Whether the directory `path` is named in is on the filesystem `dev`
+/// (review of #977). A directory that is gone or cannot be read answers no.
+fn named_on_device(path: &str, dev: u64) -> bool {
+    let dir = Path::new(path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::metadata(dir).is_ok_and(|md| dev_ino(&md).is_some_and(|(on, _)| on == dev))
 }
 
 /// The rows [`FileSource::recognise_copies`] may prove the file `inode`,
@@ -1406,6 +1421,10 @@ impl FileSource {
     /// - the row's own path no longer names this file (same device and
     ///   inode): a hard link or symlink that still does is an alias, and
     ///   aliases are two sources by ruling (#378) (`rotated_rows`);
+    /// - the row's directory is on the file's filesystem: a rename never
+    ///   crosses one, and inode numbers are per filesystem (`rotated_rows`);
+    /// - the file is matched under no other path whose seed does not name
+    ///   it: of two new names, one is an alias, and which cannot be told;
     /// - and the file is PROVEN to be the row's ([`continuity::proves`]):
     ///   that inode, the first page, the page ending at the row's end, and
     ///   at least that long. Anything unknown answers no.
@@ -1431,24 +1450,57 @@ impl FileSource {
             // A bad pattern: discovery reports it. Nothing is skipped.
             return recognised;
         };
-        for (path, md) in matched {
-            let Some((dev, inode)) = dev_ino(&md) else {
-                continue;
-            };
-            let own_seed = self
-                .cursors
-                .get(&path)
-                .and_then(|cursor| cursor.seen.as_ref())
-                .and_then(|seen| seen.inode);
-            if own_seed == Some(inode) {
-                continue;
+        // The matched files whose own seed does not name them: the paths a
+        // rotation can have renamed a file to.
+        let unseeded: Vec<(String, u64, u64)> = matched
+            .into_iter()
+            .filter_map(|(path, md)| {
+                let (dev, inode) = dev_ino(&md)?;
+                let own_seed = self
+                    .cursors
+                    .get(&path)
+                    .and_then(|cursor| cursor.seen.as_ref())
+                    .and_then(|seen| seen.inode);
+                (own_seed != Some(inode)).then_some((path, dev, inode))
+            })
+            .collect();
+        // How many of those name each file (review of #977).
+        let mut names: HashMap<(u64, u64), usize> = HashMap::new();
+        for (_, dev, inode) in &unseeded {
+            *names.entry((*dev, *inode)).or_default() += 1;
+        }
+        // The rows by inode, so each file looks only at its own (review of
+        // #977: not every row for every matched file).
+        let mut by_inode: HashMap<u64, Vec<&CommittedFile<'_>>> = HashMap::new();
+        for row in committed {
+            if let Some(inode) = row.archived.inode {
+                by_inode.entry(inode).or_default().push(row);
             }
-            let proven = rotated_rows(committed, dev, inode)
+        }
+        for (path, dev, inode) in unseeded {
+            let rows = by_inode.get(&inode).into_iter().flatten().copied();
+            let proven = rotated_rows(rows, dev, inode)
                 .filter(|row| row.archived.proves_at(Path::new(&path)))
                 .min_by_key(|row| row.archived.end_byte);
             let Some(row) = proven else {
                 continue;
             };
+            // A rename leaves one new name. A file under two or more new
+            // names has an alias among them, which is a source of its own
+            // read from byte 0 (#378), and which one was renamed cannot be
+            // told: none is resumed, a duplicate rather than a skip.
+            if names.get(&(dev, inode)).is_some_and(|count| *count > 1) {
+                tracing::info!(
+                    path = %path,
+                    from_path = %row.path,
+                    inode,
+                    "not resuming {path} from what was archived under {}: the file is matched \
+                     under more than one new path, so which one it was renamed to cannot be \
+                     told; it is read from byte 0",
+                    row.path
+                );
+                continue;
+            }
             let end_byte = row.archived.end_byte;
             self.seed_committed_from(
                 &path,
@@ -14092,6 +14144,35 @@ mod tests {
         assert_eq!(lines_of(&mut fs, &at).await, vec!["three"]);
     }
 
+    /// Review of #977, ruling #378: a file renamed away while the engine was
+    /// stopped and matched under two new paths (the rename and a hard link
+    /// made beside it) is resumed under neither. One of them is an alias, a
+    /// source of its own read from byte 0, and which one cannot be told.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_matched_under_two_new_paths_is_resumed_under_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated, link) = (p("app.log"), p("app.log.1"), p("app.log.link"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let (row, size) = committed_row(&at).await;
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::hard_link(&rotated, &link).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+
+        let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
+        assert!(recognised.is_empty(), "{recognised:?}");
+        assert!(
+            fs.cursors.get(&link).is_none(),
+            "app.log.link is not seeded"
+        );
+        assert_eq!(
+            lines_of(&mut fs, &rotated).await,
+            vec!["one", "two", "three"]
+        );
+    }
+
     /// #748: with `delete_after_commit` nothing is recognised. A recognised
     /// file already archived to its end would never be read, so never
     /// committed, so never deleted; it is read again and then deleted, as
@@ -14251,14 +14332,18 @@ mod tests {
     /// #748: only rows of the file's inode whose own path no longer names it
     /// (gone, or holding another file) are tried; a row of another inode,
     /// one with no inode, and one whose path still names the file on its
-    /// device are not. Tested apart from the proof, which would reject most
-    /// of what a looser filter let through.
+    /// device are not. Nor, since the review of #977, is a row named in a
+    /// directory on another filesystem or in one that is gone: a rename never
+    /// crosses a filesystem, and inode numbers are per filesystem. Tested
+    /// apart from the proof, which would reject most of what a looser filter
+    /// let through.
     #[cfg(unix)]
     #[test]
     fn only_rows_of_the_files_inode_whose_path_no_longer_names_it_are_tried() {
         let dir = tempfile::tempdir().unwrap();
         let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let (a, b, gone) = (p("a.log"), p("b.log"), p("gone.log"));
+        let in_gone_dir = p("gone-dir/a.log");
         std::fs::write(&a, "a\n").unwrap();
         std::fs::write(&b, "b\n").unwrap();
         let (dev, ia) = dev_ino(&std::fs::metadata(&a).unwrap()).unwrap();
@@ -14270,6 +14355,7 @@ mod tests {
             row(&b, Some(ia)),
             row(&gone, Some(ib)),
             row(&gone, None),
+            row(&in_gone_dir, Some(ia)),
         ];
         let committed: Vec<CommittedFile<'_>> = rows
             .iter()
@@ -14297,12 +14383,9 @@ mod tests {
         );
         assert_eq!(
             tried(dev.wrapping_add(1)),
-            vec![
-                (gone.as_str(), Some(ia)),
-                (a.as_str(), Some(ia)),
-                (b.as_str(), Some(ia))
-            ],
-            "on another device, the inode number at `a.log` is another file"
+            Vec::<(&str, Option<u64>)>::new(),
+            "every row was named on `dev`: a file on another device with the inode number is \
+             another file, not one of them renamed"
         );
     }
 

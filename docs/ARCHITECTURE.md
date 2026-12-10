@@ -735,10 +735,14 @@ Limits, stated plainly:
     (`FileSource::recognise_rotated`). The row must name the file's inode and
     carry both fingerprints, the first page and the page ending at the row's
     end, and the file must hold both and be at least that long. The row's own
-    path must no longer name the file: it is gone or holds another file. A
-    hard link or symlink beside the file is an alias, not a rotation, and
-    stays a source of its own (#378). When several rows prove the file, the
-    smallest end wins. Each resumed file is logged at INFO, naming both paths
+    path must no longer name the file: it is gone or holds another file. The
+    row's directory must still exist on the file's filesystem: a rename never
+    crosses a filesystem, and inode numbers are per filesystem. A hard link
+    or symlink beside the file is an alias, not a rotation, and stays a
+    source of its own (#378). A file matched under two or more new paths is
+    resumed under none of them: one is an alias, and which one was renamed
+    cannot be told, so each is read from byte 0. When several rows prove the
+    file, the smallest end wins. Each resumed file is logged at INFO, naming both paths
     and the byte. This covers a logrotate-style shift too: `app.log.1` resumes
     from `app.log`'s row and `app.log.2` from `app.log.1`'s. Such a file's
     archive is split across two units of the coverage audit: (old path,
