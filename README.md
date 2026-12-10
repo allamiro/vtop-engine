@@ -331,12 +331,18 @@ The limits that matter most when evaluating it:
   startup, by `vtopctl validate`, and in the metrics.
 - **The Kafka gateway is slower than Apache Kafka**, by 12.0x to 13.9x in
   records per second in the comparison above. A Kafka client follows a VTOP
-  failover without reconfiguration (#751), measured on one host with debug
-  binaries and a 6 s lease; the chart's 15 s lease default, the co-located
-  `vtop-node node` shape and a consumer group across a failover are not
-  measured.
-- **Not built yet:** public-key manifest signatures and a million-file
-  benchmark.
+  failover without reconfiguration (#751): with release binaries and the
+  chart's 15 s lease, producers resumed 12.5 s to 15.9 s after a leader kill,
+  in the split and the co-located `vtop-node node` shape, and a consumer group
+  read on 13.0 s to 14.4 s after it
+  ([measurements](docs/LIVE_CHAOS_VALIDATION.md#release-binaries-and-the-charts-lease)).
+  That is one host class only: a GitHub-hosted runner with every process on
+  it. A group's membership is not carried across a failover; its members
+  rejoin.
+- **Not built yet:** public-key manifest signatures. **Not measured yet:**
+  file count and data volume at scale; the harness that measures them up to a
+  million files is built, and no run is committed
+  ([sizing](docs/operate/sizing.md)).
 
 Data-safety bugs were still being found as late as November 2026; each one is
 in the [data-safety register](docs/reference/data-safety-register.md). Keep the
