@@ -34,7 +34,9 @@ batching:
   max_batch_age_seconds: 300
   # One or two batches compressed, uploaded and verified at once. Reading
   # pauses while sealed batches hold twice this many batches, or this many
-  # times max_bytes.
+  # times max_bytes. It does not bound one read pass: a pass reads up to
+  # max_bytes from every matching file with unread bytes, so keep few files
+  # in the watched directories at a time (see the guide).
   max_concurrent_batches: 2
 
 compression:

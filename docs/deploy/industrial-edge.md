@@ -222,7 +222,7 @@ What each choice is for:
 | Setting | Value | Why |
 |---|---|---|
 | `batching.max_bytes` | 4 MiB | Each file is one record, so this is the largest file accepted. Small objects re-send little when an upload fails. |
-| `batching.max_concurrent_batches` | 2 | One batch uploads while the next is compressed. Reading pauses while sealed batches hold twice this many batches or this many times `max_bytes`, which bounds what the engine holds. |
+| `batching.max_concurrent_batches` | 2 | One batch uploads while the next is compressed. Reading pauses while sealed batches hold twice this many batches or this many times `max_bytes`. It does not bound one read pass, which reads every matching file ([below](#resource-limits-under-systemd)). |
 | `batching.max_batch_age_seconds` | 300 | Fewer, larger objects for line-based sources. |
 | `compression` | `zstd`, level 3 | On the CEF sample measured in [`examples/config.yaml`](../../examples/config.yaml): a better ratio than gzip -1 at several times gzip -6's throughput. Measure on your own data. |
 | `checksum.algorithm` | `sha256` | Verified from the store's own checksum, with no download (next section). |
@@ -304,14 +304,44 @@ either, every archived file is kept with a warning and the spool only grows
 also needs write permission on the spool directory, because a delete renames
 the file within it first.
 
-Its memory values are ceilings, not a measured footprint. The batch data the
-engine holds is bounded by the batching settings above (a whole file is held
-in memory while its batch is built); the runtime, TLS and the source clients'
-buffers come on top, and none of it has been measured on edge hardware.
-Watch `MemoryCurrent` (`systemctl show vtop-engine -p MemoryCurrent`) on your
-hardware under your load before lowering them. If the engine is killed at the
-limit, systemd restarts it and recovery replays from the ledger; nothing that
-was not verified is committed.
+Its memory values are ceilings, not a measured footprint, and they hold only
+while the engine sees **a few files at a time**. Watch `MemoryCurrent`
+(`systemctl show vtop-engine -p MemoryCurrent`) on your hardware under your
+load before lowering them.
+
+!!! warning "A backlog is read in one pass"
+
+    One read pass of the file source reads every matching file that has
+    unread bytes, up to `max_bytes` from each, and holds them all until the
+    pass ends; only then are batches sealed and uploaded
+    (`FileSource::read_all_batch_candidates` collects every file's read, and
+    the engine waits for the whole report). `max_concurrent_batches` bounds
+    what is uploaded at once, not what one pass reads. After an outage, a
+    spool of a thousand 2 MiB files is about 2 GiB in memory in a single pass.
+    Under `MemoryMax=256M` that pass is killed, systemd restarts the engine,
+    and the next pass reads the same files again: nothing is lost or
+    committed unverified, but the backlog never drains.
+
+    Until the engine bounds a pass by bytes (planned for v0.13), keep the
+    number of files the pattern matches small:
+
+    - Have the collector write its finished files to a directory the pattern
+      does **not** match (an outbox on the same filesystem), and release them
+      into the watched directory a few at a time, oldest first, with a rename,
+      only while the watched directory holds fewer than a set number of
+      files. A systemd timer running a short script is enough. Memory is then
+      about that number times the largest file. The project has not tested
+      such a script.
+    - Or size `MemoryMax` for the whole backlog you plan to survive, which on
+      a small board is rarely possible.
+
+    Archived files leave the watched directory `delete_quiet_seconds` after
+    their commit; until then they are not read again.
+
+The runtime, TLS and the source clients' buffers come on top of the files
+read, and none of it has been measured on edge hardware. If the engine is
+killed at the limit, systemd restarts it and recovery replays from the ledger;
+nothing that was not verified is committed.
 
 Put the ledger (`engine.state_store`) and `engine.work_dir` on a filesystem
 the spool cannot fill.
@@ -330,6 +360,9 @@ uplink must then be fast enough to drain it.
 - **Collector limits** (Fluent Bit's `rotate_max_files`, Kafka's topic
   retention) must cover the same outage, or the collector deletes data before
   VTOP archives it.
+- **Memory during catch-up**: the engine reads every matching file in one
+  pass, so release files into the watched directory a few at a time, as in
+  [Resource limits under systemd](#resource-limits-under-systemd).
 
 What to watch:
 
@@ -362,6 +395,9 @@ These are recorded in [Known limitations](../reference/limitations.md):
   outage lands under the hour it was uploaded. `partitioning.time_source:
   event` applies to Kafka message timestamps only. Planned for v0.13
   ([roadmap](../ROADMAP.md#planned-for-v013)).
+- **A read pass is not bounded in bytes.** The file source reads every
+  matching file with unread bytes in one pass, so the memory a backlog takes
+  grows with the number of files waiting. Planned for v0.13.
 - **No byte budget or upload window** for a metered link. Only the rate cap
   exists. Planned for v0.13.
 - **The bytes on the wire per archived byte** (with HEAD verification versus

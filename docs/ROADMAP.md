@@ -1779,6 +1779,11 @@ Work that the v0.12 guides for edge sites name as missing
   that `partitioning.time_source: event` files late data after an outage
   under when it was measured. A replay must rebuild the same object key, as
   the Kafka path already does.
+- **A read pass bounded by bytes.** The file source reads up to
+  `max_bytes` from every matching file in one pass, so a spool's backlog is
+  held in memory at once after an outage. Stop a pass at a byte budget and
+  read the remaining files in later passes, so memory stays bounded however
+  many files wait.
 - **A byte budget for metered links, with upload windows.** A budget of
   bytes per period and the times of day uploads may run, gating uploads and
   never commits, with read-back downloads counted in the budget and in a
