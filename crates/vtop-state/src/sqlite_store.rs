@@ -1717,8 +1717,9 @@ fn parse_sqlite_opts(conn_str: &str) -> Result<SqliteConnectOptions, VtopError> 
 /// writes its header). On a file that has tables SQLite reads the mode from
 /// the header and ignores the pragma, so an existing ledger keeps the mode
 /// it was created with (`NONE`, for every ledger an earlier release made);
-/// only `VACUUM` converts one, which this code never runs. Every SQLite 3
-/// release reads either mode, and a release that never runs
+/// only `VACUUM` converts one, which this code never runs. Every SQLite
+/// release since 3.4 (2007, which added incremental vacuum) reads either
+/// mode, and a release that never runs
 /// `incremental_vacuum` writes an INCREMENTAL file as it writes any other:
 /// freed pages wait on the freelist for reuse.
 ///

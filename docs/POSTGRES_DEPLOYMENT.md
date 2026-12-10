@@ -157,11 +157,14 @@ engine:
    a run deletes fewer than its limit: a schedule slower than the inflow lets
    the table grow however long it runs. Keep autovacuum on for `batches`: a
    DELETE leaves dead tuples that autovacuum makes reusable, so the table's
-   files level off at their largest size. They do not shrink without
-   `VACUUM FULL` or `pg_repack`, which rewrite the table under a lock and are
-   not for a database an engine is writing to. (A SQLite ledger gives its
-   freed pages back after each prune; nothing in the engine does that for
-   PostgreSQL.)
+   files level off rather than grow. Autovacuum gives back only the empty
+   pages at the end of a table (`vacuum_truncate`, on by default); space
+   freed anywhere else is reused, not returned, unless `VACUUM FULL` or
+   `pg_repack` rewrites the table, under a lock, which is not for a database
+   an engine is writing to. (A SQLite ledger created in
+   `auto_vacuum = INCREMENTAL` mode returns up to 2,048 freed pages, 8 MiB,
+   per prune; an older ledger keeps its freed pages. Nothing in the engine
+   does that for PostgreSQL.)
 
 3. In the engine workload, make the same `VTOP_STATE_STORE` reference resolve
    to the runtime role's URL. Do not mount the migration secret into the engine
