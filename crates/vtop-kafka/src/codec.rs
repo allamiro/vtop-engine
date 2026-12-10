@@ -93,40 +93,48 @@ pub fn decompress(codec: i16, input: &[u8], limit: usize) -> Result<Vec<u8>, Cod
     }
 }
 
+/// The most one read is offered.
+const READ_CHUNK: usize = 64 * 1024;
+
 /// Read `reader` to its end or to `limit + 1` bytes, whichever is first.
 ///
 /// In chunks, with the buffer's capacity never above `limit + 1`: a plain
 /// `read_to_end` doubles its buffer, so output near the limit could hold
 /// twice the limit, and more while it copies (review).
+///
+/// Each read goes into one scratch chunk, zeroed once, and only the bytes
+/// it returned are copied out. Reading straight into the output's spare
+/// capacity meant zero-filling all of it before every read and truncating
+/// it away after a short one: a gzip stream of many tiny members, which
+/// returns a few bytes per read, cost work quadratic in its output while
+/// both sizes stayed within their limits (review).
 fn bounded(codec: i16, mut reader: impl Read, limit: usize) -> Result<Vec<u8>, CodecError> {
-    const CHUNK: usize = 64 * 1024;
     let cap = limit.saturating_add(1);
+    let mut scratch = vec![0_u8; READ_CHUNK.min(cap)];
     let mut out: Vec<u8> = Vec::new();
-    loop {
-        if out.len() == out.capacity() {
-            if out.len() >= cap {
-                return Err(CodecError::TooLarge { codec, limit });
-            }
-            let target = out.capacity().saturating_mul(2).max(CHUNK).min(cap);
-            out.reserve_exact(target - out.len());
-        }
-        let start = out.len();
-        let end = out.capacity().min(cap);
-        out.resize(end, 0);
-        match reader.read(&mut out[start..end]) {
-            Ok(0) => {
-                out.truncate(start);
-                break;
-            }
-            Ok(n) => out.truncate(start + n),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => out.truncate(start),
+    while out.len() < cap {
+        let want = (cap - out.len()).min(scratch.len());
+        let n = match reader.read(&mut scratch[..want]) {
+            Ok(0) => break,
+            Ok(n) => n.min(want),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 return Err(CodecError::Corrupt {
                     codec,
                     reason: error.to_string(),
                 })
             }
+        };
+        if out.capacity() - out.len() < n {
+            let target = out
+                .capacity()
+                .saturating_mul(2)
+                .max(READ_CHUNK)
+                .min(cap)
+                .max(out.len() + n);
+            out.reserve_exact(target - out.len());
         }
+        out.extend_from_slice(&scratch[..n]);
     }
     if out.len() > limit {
         return Err(CodecError::TooLarge { codec, limit });
@@ -229,6 +237,45 @@ mod tests {
         let out = decompress(GZIP, &gzip(&plain), 300_000).unwrap();
         assert_eq!(out.len(), 300_000);
         assert!(out.capacity() <= 300_001, "capacity {}", out.capacity());
+    }
+
+    /// A reader that records the largest buffer it is handed.
+    struct Probe<R> {
+        inner: R,
+        reads: usize,
+        widest: usize,
+    }
+
+    impl<R: Read> Read for Probe<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.widest = self.widest.max(buf.len());
+            self.inner.read(buf)
+        }
+    }
+
+    /// A gzip stream of many tiny members returns a few bytes per read. Each
+    /// read must cost what it returns, not a fill of the whole spare output
+    /// buffer: the old loop handed every read all of the spare capacity
+    /// (128 KiB and more past 128 KiB of output), zeroed first (review).
+    #[test]
+    fn many_tiny_gzip_members_are_read_one_chunk_at_a_time() {
+        let member = gzip(b"0123456789");
+        let members = 30_000;
+        let stream = member.repeat(members);
+        let mut probe = Probe {
+            inner: flate2::read::MultiGzDecoder::new(&stream[..]),
+            reads: 0,
+            widest: 0,
+        };
+        let out = bounded(GZIP, &mut probe, 16 << 20).unwrap();
+        assert_eq!(out, b"0123456789".repeat(members));
+        assert!(
+            probe.widest <= READ_CHUNK,
+            "a read was handed {} bytes over {} reads; at most {READ_CHUNK} expected",
+            probe.widest,
+            probe.reads
+        );
     }
 
     #[test]
