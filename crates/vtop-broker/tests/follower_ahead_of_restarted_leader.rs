@@ -862,9 +862,8 @@ fn a_retry_whose_records_are_not_at_consecutive_offsets_is_not_a_conflict() {
 /// the truncation was refused and the record no quorum acknowledged stayed
 /// under the leader's.
 ///
-/// The member itself is still refused: it begins below the follower's tip
-/// and the follower does not append part of a request, so the leader's
-/// catch-up brings the rest.
+/// The member itself is still refused: it begins below the follower's new
+/// tip, and a follower does not append part of a request.
 #[test]
 fn a_conflict_inside_a_retried_member_discards_from_the_first_differing_record() {
     for v2 in [false, true] {

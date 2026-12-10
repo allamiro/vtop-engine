@@ -1447,14 +1447,6 @@ impl InProcessFollower {
                 ) else {
                     continue;
                 };
-                // The conflict starts at the first record that differs, not
-                // at the request's base (review of #937): a retried request
-                // can span a prefix this replica holds byte for byte, and
-                // acknowledged, ahead of the record it disputes. Truncating
-                // from the base crossed that prefix, so `truncate_to` refused
-                // and the unacknowledged record stayed. The leader holds its
-                // own record at the differing offset, so the one here was
-                // never acknowledged, and nothing after it was either.
                 let differs_at = held_here
                     .records
                     .iter()
@@ -1462,7 +1454,26 @@ impl InProcessFollower {
                     .find(|(held, sent)| held.record != ***sent)
                     .map(|(held, _)| held.offset);
                 if let Some(offset) = differs_at {
-                    conflict = Some(offset);
+                    // From the base when the base is at or above the mark:
+                    // nothing from there was acknowledged, and the request
+                    // then lands whole on the new tail. Below the mark, from
+                    // the first record that differs (review of #937): a
+                    // retried request can span a prefix this replica holds
+                    // byte for byte, and acknowledged, ahead of the record it
+                    // disputes. Truncating from the base crossed that prefix,
+                    // so `truncate_to` refused and the record no quorum
+                    // acknowledged stayed. The leader holds its own record at
+                    // the differing offset, so the one here was never
+                    // acknowledged, and nothing after it was either. The
+                    // request is still refused (it begins below the new tail,
+                    // and a follower does not append part of a request), but
+                    // what this replica holds is now a prefix of the leader's.
+                    let base = request.expected_base_offset;
+                    conflict = Some(if base >= self.cluster_committed.get() {
+                        base
+                    } else {
+                        offset
+                    });
                     break;
                 }
             }
