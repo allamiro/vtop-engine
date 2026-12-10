@@ -23,6 +23,11 @@
 #                   the bug re-introduction runner (#728) points both at a patched build.
 #   CHAOS_NO_CERTS=1 skip the TLS material init_workdir generates; the
 #                   engine sweep starts no cluster node
+#   CHAOS_GROUP_COMMIT on|off: write `group_commit: { enabled: ... }` into
+#                   every config of a node that takes produce requests
+#                   (leader, standalone, candidate, promoted follower; never
+#                   a follower). Unset leaves the section out, so the
+#                   binary's default decides (#752).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -159,6 +164,11 @@ preflight_settings() {
     tls) ;;
     plaintext) log "CHAOS_TRANSPORT=plaintext: every plane without TLS, on loopback; candidates and promotion are refused in this mode" ;;
     *) fail "CHAOS_TRANSPORT must be tls or plaintext, not '$CHAOS_TRANSPORT'" ;;
+  esac
+  case "${CHAOS_GROUP_COMMIT:-}" in
+    "") ;;
+    on|off) log "CHAOS_GROUP_COMMIT=$CHAOS_GROUP_COMMIT: every leader, standalone and candidate config says \`group_commit: { enabled: $([[ "$CHAOS_GROUP_COMMIT" == on ]] && echo true || echo false) }\`" ;;
+    *) fail "CHAOS_GROUP_COMMIT must be on or off (or unset, for the binary's default), not '$CHAOS_GROUP_COMMIT'" ;;
   esac
   require_integer_in_range CHAOS_META_PEER_BASE_PORT "$META_PEER_BASE_PORT" 1024 65529
   require_integer_in_range CHAOS_META_ADMIN_BASE_PORT "$META_ADMIN_BASE_PORT" 1024 65529
@@ -466,6 +476,26 @@ emit_range_yaml() {
   echo "range: { topic: \"$TOPIC\", topic_epoch: 1, range_id: $RANGE_ID, range_generation: 0 }"
 }
 
+# emit_group_commit_yaml [indent] — the `group_commit:` line CHAOS_GROUP_COMMIT
+# asks for (#752), or nothing when it is unset, so a run without the switch
+# writes byte-for-byte the config it always did and the binary's default
+# decides. Every emitter of a node that takes produce requests calls it: a
+# leader, a standalone node, a candidate and a promoted follower. A follower
+# never does: the node refuses an enabled section there (a follower takes no
+# produce request). The group-commit lane of live chaos sets `on`
+# (.github/workflows/live-chaos-group-commit.yml); `off` writes the section
+# disabled, which is how a run keeps the old path once the default flips.
+# Validated in preflight_settings; returns 0 when unset, so it is safe as the
+# last command of an emitter's group.
+emit_group_commit_yaml() {
+  local indent="${1:-}"
+  case "${CHAOS_GROUP_COMMIT:-}" in
+    on) echo "${indent}group_commit: { enabled: true }" ;;
+    off) echo "${indent}group_commit: { enabled: false }" ;;
+    *) ;;
+  esac
+}
+
 # emit_leader_config <role: leader|standalone>
 emit_leader_config() {
   local role="$1"
@@ -494,6 +524,7 @@ emit_leader_config() {
       && echo "max_group_bytes: $CHAOS_MAX_GROUP_BYTES"
     [[ -n "${CHAOS_MAX_RECORD_BYTES:-}" ]] \
       && echo "max_record_bytes: $CHAOS_MAX_RECORD_BYTES"
+    emit_group_commit_yaml
     # Nodes allowed to pull sealed segments beyond this leader's followers. A
     # replacement replica needs naming here for the duration of its repair: it
     # is being repaired precisely because it is not a follower yet.
@@ -1452,6 +1483,7 @@ start_promoted_follower() {
     # set v2, the only format whose frames can carry one.
     [[ -n "${CHAOS_SEGMENT_FORMAT:-}" ]] \
       && echo "segment_format: $CHAOS_SEGMENT_FORMAT"
+    emit_group_commit_yaml
     emit_range_yaml
     echo "segment_id: $SEGMENT_ID"
     echo "native_listen: \"$(native_addr)\""
@@ -1596,6 +1628,7 @@ emit_colocated_config() {
     # set v2, the only format whose frames can carry one.
     [[ -n "${CHAOS_SEGMENT_FORMAT:-}" ]] \
       && echo "  segment_format: $CHAOS_SEGMENT_FORMAT"
+    emit_group_commit_yaml "  "
     echo "  $(emit_range_yaml)"
     echo "  segment_id: $SEGMENT_ID"
     echo "  native_listen: \"$(colocated_native_addr "$id")\""
@@ -1703,7 +1736,7 @@ emit_candidate_config() {
       && echo "max_group_bytes: $CHAOS_MAX_GROUP_BYTES"
     [[ -n "${CHAOS_MAX_RECORD_BYTES:-}" ]] \
       && echo "max_record_bytes: $CHAOS_MAX_RECORD_BYTES"
-    true
+    emit_group_commit_yaml
     emit_range_yaml
     echo "segment_id: $SEGMENT_ID"
     echo "native_listen: \"$(candidate_native_addr "$n")\""

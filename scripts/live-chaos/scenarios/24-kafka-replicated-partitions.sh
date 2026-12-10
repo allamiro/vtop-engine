@@ -98,6 +98,8 @@ emit_replica() {
       shift 3
       echo "native_listen: \"$DATA_HOST:$native\""
       echo "principal_id: $PRINCIPAL_ID"
+      # The leaders only: the node refuses an enabled section on a follower.
+      emit_group_commit_yaml
       echo "followers:"
       local follower fhost fn
       for follower in "$@"; do

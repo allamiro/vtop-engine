@@ -59,8 +59,11 @@ require_integer_in_range CHAOS_GC_REQUEST_TIMEOUT_MS "$REQUEST_TIMEOUT_MS" 1000 
 F1_PID="$(start_follower 1)"
 F2_PID="$(start_follower 2)"
 CFG="$WORKDIR/data-leader-gc.yaml"
+# CHAOS_GROUP_COMMIT is cleared for the base config: this scenario writes its
+# own `group_commit:` line, and a second one from the lane's switch would be a
+# duplicate key.
 {
-  cat "$(emit_leader_config leader)"
+  cat "$(CHAOS_GROUP_COMMIT='' emit_leader_config leader)"
   echo "kafka: { listen: \"127.0.0.1:$KAFKA_PORT\" }"
   echo "group_commit: { enabled: true, max_delay_ms: $DELAY_MS }"
 } | install_config "$CFG"
