@@ -1702,10 +1702,57 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
   - #714: VTOP remains a prototype.
 - **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
 
+## v0.12.0-rc.3 — a Kafka source that reads again as soon as a broker outage ends, and soaks that run the published release
+
+The third release candidate of v0.12.0, published as a GitHub pre-release: the container image's `latest` tag stays on v0.11.2. It carries what was merged to `main` after v0.12.0-rc.2. VTOP is still a prototype: the bar for calling it more is #714. The [release gate](reference/release-gate.md), re-evaluated for this candidate, says where each criterion stands.
+
+- **Kafka source: reading resumes as soon as a broker outage ends (#1021).**
+  - While the engine is cut off from its brokers, librdkafka queues a transport error event (broker transport failure, all brokers down, a failed resolve) for each connection attempt that fails. A read pass ended at the first such event, so it consumed one per read cycle, and after the outage the source worked through the backlog one cycle at a time before it read a record. In a soak smoke run, a 20-second partition between the engine and the broker left the engine reading nothing for about four minutes.
+  - A pass now drains those events, which librdkafka treats as non-fatal (it reconnects on its own), and reads the records behind them in the same pass, within the pass's existing deadline. It logs one info line with the count. A pass that drains transport errors and gets no record still fails, as before, because the broker is still unreachable; a fatal or any other error still ends the pass at once.
+  - The stall delayed reading and lost nothing: Kafka offsets are still committed only after the batch is `VERIFIED`, and the source's cursors and offset commits are unchanged.
+- **Security tests: seven test gaps in the threat map closed (refs #730).** Section 17.9 of the [security model](SECURITY_MODEL.md) now lists five gaps (A14, K2, K8, S2 and the new R8). None of this is an independent review, which has not been commissioned (#730).
+  - CI fails a workflow action that is not pinned to a full commit SHA with its version beside it (A23), and a rendered Helm chart whose pod or container can run as root, write its root filesystem, escalate privilege or add a capability; the image's configured user is checked not to be root (A24) (#1006). No chart template or value changes.
+  - The Kafka gateway closes a silent session at its idle timeout and frees the slot (K5), and answers a Metadata request that repeats a topic name with one entry per name (K9) (#1008).
+  - On the cluster planes: a TLS peer outside a range's followers and `transfer_peers` is refused a sealed-segment transfer (R2); a native session over `max_sessions` is refused and counted (N5); the metadata and replica planes refuse a client with no certificate or one from another CA (T1) (#1011). A new row, R8, records a known gap: a replica-plane write is bound to the replica set and the granted epoch, not yet to the node that holds the range's lease.
+  - Tests and CI only: no product code changed.
+- **The local directory upload backend (`localfs`) is a preview, not experimental (#1017).** The two conditions its label waited on are met: a write is fsynced, renamed into place and its directory fsynced before it is reported done (#827, in v0.10.3; on Unix, which every release target is), and a power-loss test checks that against a model of what the disk keeps (#869). Preview means what it means for every preview component on [Component status](reference/component-status.md): built, tested and meant to ship, used with the source data retained and a scheduled scrub, and it may still change in a minor release. It does not promise more durability than the filesystem and device give an `fsync`, support on a network or FUSE filesystem, retention or immutability (`upload.object_lock` stays refused for it), or a resumable large write. Not yet shown: a power cut on real hardware (the power-loss test is a model), an engine crash-sweep leg that archives to it, or what the syncs cost a write. It stays preview at 1.0. No code, config key or default changes.
+- **Docs that match the code (#1010).** Claims the code had moved past are corrected in the README, `docs/COMPARISON.md`, the known limitations, the data-safety register and the component status page (the Kafka-client failover figures with release binaries, the scale harness that exists but has no committed run, the soak's disk-full fault, the local directory backend's fsyncs). The docs build now asks GitHub about every reference on a component's *Open criteria* line and fails when it names a closed issue or an unmerged pull request.
+- **Soaks, smoke and nightly runs.**
+  - Both release-gating soaks can run the published release instead of a build of the checkout: the 72-hour engine soak pulls the release's image, pins it by digest and verifies its signature, and the cluster soak fetches the release's archive and checks it as the compatibility matrix does. Each records what it ran in its evidence (#1007; refs #726, #727).
+  - The cluster soak's 12-minute smoke runs nightly and on dispatch, on binaries built in release mode (#1019). One green night says nothing about how often it passes; it is not the 7-day evidence.
+  - The ignored data-plane fault matrix and the delete race stress test run nightly, the stress test on tmpfs, ext4 and overlay (#1012).
+  - A live-chaos lane runs the data-plane and Kafka-gateway scenarios with group commit on, nightly (#1018). It is evidence for #752; group commit stays off by default.
+- **Tests.** The data node's stream-wait tests hold their dead peers' ports for the whole test, so another test cannot bind the port and answer for a peer that should be down (#1016). That race failed the v0.12.0-rc.2 release run's test step; it is a test bug, and no product code changed.
+- **Benchmarks.** Every generated comparison page states that the maintainers of the other tools it names have not reviewed its configurations or results, where to send corrections, and where each tool's configuration is committed (#1013). No measured number changes.
+
+**Upgrading from v0.12.0-rc.2.** From v0.12.0-rc.1 or v0.11.2, read the [v0.12.0-rc.2](#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back) and [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
+
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and there is no feature level to raise.
+- **On the wire.** Nothing changes: no frame is added or changed on the native, replica, metadata or admin planes, and the Kafka gateway's protocol is as in v0.12.0-rc.2.
+- **One-way changes.** None. Installing the binary takes no one-way step: no schema marker, snapshot, Raft entry or ledger format changes.
+- **Config keys an engine older than v0.12.0-rc.3 ignores** (`scripts/config-keys-since.py v0.12.0-rc.2`): none. No `config.yaml` or `streams.yaml` key was added, and the cluster-plane role configs are as in v0.12.0-rc.2.
+- **Behaviour changes to check before upgrading.**
+  - Kafka source, during an outage that has not ended: a read pass now waits out its poll window while it drains transport error events, instead of failing on the first. It still fails, and the read-error metric and the `adapter read pass failed` warning still fire once per pass. When it drained more than one event, the error says how many (`kafka poll error: ... (N transport error events this pass; librdkafka reconnects on its own)`). After the outage, an info line, `kafka source passed over transport error events queued during a broker outage and read on`, counts what the recovering pass drained.
+  - The local directory backend's status label is `preview`; nothing it does changes.
+- **Not in this release.** Group commit on by default (#752). Who asked for a membership change, committed in the replicated log at a new feature level (#706).
+- **Helm chart 0.7.5** (from 0.7.4; `appVersion` 0.12.0-rc.3). No template or values change.
+- **Known open.**
+  - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
+    - A4: no full 24-hour chaos campaign has run with the fix for the metadata-leader election stalls (#991, in v0.12.0-rc.1). The row stays partial until one is green.
+    - A5: no fuzz nightly has run every target clean since the `audit_record` reader fix (#1004, in v0.12.0-rc.2). The row stays partial until one does.
+  - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry; that needs a new feature level and waits for it.
+  - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run. Both soaks can now run this release as published (#1007).
+  - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
+  - #743: no format is frozen yet.
+  - #752: group commit is off; its A/B on a release has not run.
+  - #596, #744, #746 and #747: the head-to-head and cross-product comparisons are not complete.
+  - #714: VTOP remains a prototype.
+- **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
+
 ## v0.12.0 and beyond
 
-**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 is: see the licence
-change in its notes above.
+**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 and v0.12.0-rc.3 are:
+see the licence change in the v0.12.0-rc.2 notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
 against a release candidate (#726); a full 24-hour campaign that is green with

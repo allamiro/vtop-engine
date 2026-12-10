@@ -20,6 +20,29 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.0-rc.2 to v0.12.0-rc.3
+
+A release candidate, published as a pre-release: the image's `latest` tag
+stays on v0.11.2, so pull `0.12.0-rc.3` by name. Coming from an earlier
+release, follow the v0.12.0-rc.2 steps below first (and the v0.12.0-rc.1
+steps before them from v0.11.2). Replace the binaries or the image of every
+engine, metadata voter and data node, in any order. No config key, feature
+level, schema marker, default or frame changes, nothing is one-way, and the
+Helm chart (0.7.5) changes only its `appVersion`.
+
+- **A Kafka source reads again as soon as a broker outage ends.** During an
+  outage that has not ended, a read pass now waits out its poll window while
+  it drains the transport errors librdkafka queued, instead of failing on the
+  first. It still fails, and the read-error metric and the `adapter read pass
+  failed` warning still fire once per pass; the error says how many transport
+  error events it drained. Offsets are still committed only after
+  verification.
+- **The local directory upload backend is labelled `preview`.** Nothing it
+  does changes.
+
+The notes are in
+[v0.12.0-rc.3](../ROADMAP.md#v0120-rc3--a-kafka-source-that-reads-again-as-soon-as-a-broker-outage-ends-and-soaks-that-run-the-published-release).
+
 ## Upgrading from v0.12.0-rc.1 to v0.12.0-rc.2
 
 A release candidate, published as a pre-release: the image's `latest` tag
