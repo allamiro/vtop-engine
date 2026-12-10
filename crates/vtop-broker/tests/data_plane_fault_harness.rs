@@ -25,7 +25,8 @@
 //! # CI suite (every PR; also covered by `cargo test --workspace --locked`)
 //! cargo test -p vtop-broker --test data_plane_fault_harness --locked
 //!
-//! # Extended nightly-style suite (matrix + multi-seed replay)
+//! # Extended suite (matrix + multi-seed replay); run nightly by
+//! # .github/workflows/extended-tests.yml
 //! cargo test -p vtop-broker --test data_plane_fault_harness --locked -- --ignored
 //! ```
 //!
@@ -1073,11 +1074,11 @@ fn seed_replay_is_deterministic() {
 }
 
 // ---------------------------------------------------------------------------
-// Extended nightly-style suite
+// Extended suite, run nightly by .github/workflows/extended-tests.yml
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "nightly-style extended matrix; run with -- --ignored"]
+#[ignore = "extended matrix, run nightly by extended-tests.yml; run with -- --ignored"]
 fn extended_multi_seed_smoke_matrix() {
     let seeds = [
         SEED,
@@ -1129,7 +1130,7 @@ fn extended_multi_seed_smoke_matrix() {
 }
 
 #[test]
-#[ignore = "nightly-style extended matrix; run with -- --ignored"]
+#[ignore = "extended matrix, run nightly by extended-tests.yml; run with -- --ignored"]
 fn extended_combined_disk_network_restart_sweep() {
     for bit in 0..16u64 {
         let seed = SEED ^ (0x1000 + bit);
