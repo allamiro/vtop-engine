@@ -41,6 +41,7 @@ emit_partition_node() {
     echo "cluster_id: $CLUSTER_ID"
     echo "data_dir: $data_dir"
     echo "fencing_epoch: $FENCING_EPOCH"
+    emit_group_commit_yaml
     echo "range: { topic: \"$TOPIC\", topic_epoch: 1, range_id: $range_id, range_generation: 0 }"
     echo "segment_id: $segment_id"
     echo "native_listen: \"$DATA_HOST:$native_port\""
