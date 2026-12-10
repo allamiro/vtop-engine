@@ -29,7 +29,7 @@
 #                 which one it is;
 #   push to main  the same as a pull request;
 #   on demand     the same as nightly, or (input `only: upgrade`) the two
-#                 upgrade-under-load jobs alone.
+#                 upgrade-under-load jobs without the cells and their report.
 #
 # Two jobs beside the cells run nightly and on demand only, never on a pull
 # request: a rolling upgrade of a whole cluster under load (rolling-upgrade,
@@ -71,7 +71,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "all: every cell and the upgrade jobs (the nightly run); upgrade: the two upgrade-under-load jobs alone"
+        description: "all: every cell and the upgrade jobs (the nightly run); upgrade: the two upgrade-under-load jobs without the cells"
         required: false
         default: all
         type: choice
