@@ -8,8 +8,9 @@ Decision status: CONFIRMED
 
 > [!IMPORTANT]
 > **The maintainer confirmed every label on this page on 2026-11-21**, with
-> the proposed answer to each of D1 to D9 below. The labels were derived from
-> the code, CI and issues as they stood on 2026-11-20. A label is what the
+> the proposed answer to each of D1 to D9 below, and re-decided one of them,
+> D7 (the local directory backend, now `preview`), on 2026-12-09. The labels
+> were derived from the code, CI and issues as they stood on 2026-11-20. A label is what the
 > evidence supports, not a promise of support: VTOP is still a **prototype /
 > reference implementation** until 1.0, as the
 > [README](https://github.com/allamiro/vtop-engine#status-and-limits) and the
@@ -46,7 +47,7 @@ met by then.
 | File source | preview | production | CONFIRMED |
 | Syslog spool source | preview | production | CONFIRMED |
 | S3-compatible upload (`s3_native`) | preview | production | CONFIRMED |
-| Local directory upload (`localfs`) | experimental | preview | CONFIRMED |
+| Local directory upload (`localfs`) | preview | preview | CONFIRMED |
 | Command-line upload backends (`awscli`, `s3cmd`, `minio`) | experimental | experimental | CONFIRMED |
 | SQLite state store | preview | production | CONFIRMED |
 | PostgreSQL state store | preview | production | CONFIRMED |
@@ -80,7 +81,9 @@ and a pilot (G1, #738) are still open for the engine too.
 ## What the maintainer decides
 
 Each was a question on #740. The maintainer confirmed the proposed answer to
-all nine on 2026-11-21; the other answer is kept for the record.
+all nine on 2026-11-21; the other answer is kept for the record. D7 was
+re-decided on 2026-12-09, once the conditions its other answer named were
+met; its row says what changed.
 
 | # | Decision | Confirmed answer | The other reasonable answer |
 |---|---|---|---|
@@ -90,7 +93,7 @@ all nine on 2026-11-21; the other answer is kept for the record.
 | D4 | The cluster plane today | `preview`. Ten of the 24 data-safety bugs found by 2026-11-20 were in it, five of them on 2026-11-10 and 11, but it has deterministic crash sweeps and a live-chaos scenario suite (`scripts/live-chaos/scenarios/`) | `experimental` until the history checker (#728) exists |
 | D5 | The syslog spool source | `preview` today and `production` at 1.0, if the crash sweep is extended to it | Treat it as preview at 1.0, since it has the thinnest evidence of the three sources |
 | D6 | The PostgreSQL state store | `production` at 1.0, with a release asset or an image that enables the feature | `preview` at 1.0 if it stays a source build (`--features postgres`) |
-| D7 | The local directory backend | `experimental` today: when the label was proposed it copied and renamed with no `fsync` of the file or its directory, and nothing tested power loss for it. Both have changed since (#827, #869; see [its section](#local-directory-upload-localfs)); the label has not been re-decided | `preview` after a fix and a power-loss test, or document it as a lab and air-gapped convenience |
+| D7 | The local directory backend | `preview` since 2026-12-09, re-decided when its two conditions were met: each write is fsynced, renamed into place and its directory fsynced before it is reported done (PR #827), and a power-loss test checks that against a model of what the disk keeps (PR #869); see [its section](#local-directory-upload-localfs). From 2026-11-21 to 2026-12-09 it was `experimental`, because it copied and renamed with no `fsync` of the file or its directory and nothing tested power loss for it | Keep it `experimental`, or document it as a lab and air-gapped convenience |
 | D8 | The S3 Object Lock profile | `experimental` today, `preview` at 1.0. It is proven against MinIO and four other S3 servers (the S3 compatibility matrix, #722) and in one AWS S3 run (v0.11.1), and a compliance-mode retention cannot be undone | `preview` now, with the AWS result (B1, #722) as the exit criterion |
 | D9 | The datagram egress transport | Remove it from the 1.0 scope and the criteria. Nothing is built; the measured TCP path was kept (#483) | Keep it as a stated non-goal under #475 |
 
@@ -149,9 +152,9 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### Local directory upload (`localfs`)
 
-- **Why:** `experimental`, as confirmed under D7, whose reasons have changed since: each object, manifest and sidecar is now written to a staging name, fsynced, renamed into place and its directory fsynced, along with any directory the write created, before the write is reported done (#827), so verification reads what a power loss would keep (`crates/vtop-upload/src/localfs_backend.rs`). A power-loss test checks it against a model of what the disk keeps (#869), since no CI runner can drop its page cache; the durability then rests on the filesystem and device honouring `fsync`. The label stays the maintainer's to re-decide.
-- **Tests and CI:** unit tests in `localfs_backend.rs`, among them the sync-order and failed-sync tests and the `power_loss` model tests (a new object survives once the put returns; a replaced one is old or new at every crash point; without the directory syncs the model loses the object); the release workflow runs a file-to-local-directory round trip and a scrub on Debian 12, Ubuntu 22.04 and AlmaLinux 8.
-- **Open criteria:** the maintainer's re-decision of D7 now that its two conditions, a durability fix and a power-loss test, are in (PR #827, PR #869); the power-loss test is a model, not a power cut on real hardware.
+- **Why:** `preview` today and at 1.0, re-decided under D7 on 2026-12-09 (it was `experimental` before): each object, manifest and sidecar is written to a staging name, fsynced, renamed into place and its directory fsynced, along with any directory the write created, before the write is reported done (PR #827), so verification reads what a power loss would keep (`crates/vtop-upload/src/localfs_backend.rs`). A power-loss test checks it against a model of what the disk keeps (PR #869), since no CI runner can drop its page cache. Preview here means it is meant for local and air-gapped archives, used as every preview component is, with the source data retained and a scheduled scrub. It does not promise durability beyond what the filesystem and device give an `fsync`, support on a network or FUSE filesystem, immutability or retention (`upload.object_lock` is refused for it at config load), encryption by VTOP (`upload.server_side_encryption` is refused) or a resumable large write (each object is one file).
+- **Tests and CI:** unit tests in `localfs_backend.rs`, among them the sync-order and failed-sync tests and the `power_loss` model tests (a new object survives once the put returns; a replaced one is old or new at every crash point; without the directory syncs the model loses the object); the restore drill (`scripts/restore-drill.sh`, the `restore drill (sqlite)` job) and the manifest and ledger compatibility scripts archive to it; the release workflow runs a file-to-local-directory round trip and a scrub on Debian 12, Ubuntu 22.04 and AlmaLinux 8.
+- **Open criteria:** the power-loss test is a model, not a power cut on real hardware; no engine crash-sweep leg archives to it (its legs use MinIO); and the write cost of the syncs (PR #827) is not measured. `production` is not the 1.0 scope for it (D7).
 - **Docs:** README: "for local or air-gapped storage"; `limitations.md`: "available", with the fsync order and the power-loss model test.
 
 ### Command-line upload backends (`awscli`, `s3cmd`, `minio`)
