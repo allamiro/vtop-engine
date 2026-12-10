@@ -443,5 +443,283 @@ class ProducerShutdown(unittest.TestCase):
             self.assertNotIn("STILL_RUNNING", out)
 
 
+# --- what the run runs: a release, or a build (#727) ---------------------------
+
+HARNESS = Path(__file__).resolve().parent / "cluster-soak.sh"
+TAG = "v9.8.7-rc.1"
+TARGET = "x86_64-unknown-linux-gnu"
+ARCHIVE = f"vtop-engine-9.8.7-rc.1-{TARGET}.tar.gz"
+
+
+def fake_binary(path, version):
+    path.write_text(f"#!/bin/sh\necho '{path.name} {version}'\n")
+    path.chmod(0o755)
+    return path
+
+
+class ReleaseRecord(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.archive = self.tmp / ARCHIVE
+        self.archive.write_bytes(b"the release's archive")
+        self.sums = self.tmp / "SHA256SUMS"
+        self.digest = cs.sha256_file(self.archive)
+        self.sums.write_text(f"{self.digest}  ./{ARCHIVE}\n{'0' * 64}  ./{ARCHIVE}.sigstore.json\n")
+        self.bundle = self.tmp / f"{ARCHIVE}.sigstore.json"
+        self.bundle.write_text("{}")
+        self.node = fake_binary(self.tmp / "vtop-node", "9.8.7-rc.1")
+        self.ctl = fake_binary(self.tmp / "vtopctl", "9.8.7-rc.1")
+
+    def record(self, **overrides):
+        kwargs = {
+            "vtop_node": self.node, "vtopctl": self.ctl, "feature_level": 8,
+            "feature_level_source": f"{TAG}:crates/vtop-meta/src/command.rs",
+            "release": TAG, "target": TARGET, "archive": self.archive, "sums": self.sums,
+            "verified_by_fetch_release": True,
+        }
+        kwargs.update(overrides)
+        return cs.binaries_record(**kwargs)
+
+    def test_a_release_records_its_tag_and_the_archive_digest_it_checked(self):
+        record = self.record()
+        self.assertEqual(record["source"], "release")
+        release = record["release"]
+        self.assertEqual((release["tag"], release["target"], release["archive"]), (TAG, TARGET, ARCHIVE))
+        self.assertEqual(release["archive_sha256"], self.digest)
+        self.assertEqual(release["sha256sums_sha256"], cs.sha256_file(self.sums))
+        self.assertEqual(release["sigstore_bundle_sha256"], cs.sha256_file(self.bundle))
+        self.assertEqual(release["repository"], "allamiro/vtop-engine")
+        self.assertTrue(release["sigstore_identity"].endswith(f"release.yml@refs/tags/{TAG}"))
+        self.assertEqual(record["vtop_node"]["version"], "vtop-node 9.8.7-rc.1")
+        self.assertEqual(record["vtopctl"]["sha256"], cs.sha256_file(self.ctl))
+        self.assertEqual(record["feature_level"], 8)
+        self.assertEqual(set(record["harness"]), {"commit", "dirty"})
+
+    def test_an_archive_that_is_not_the_one_sha256sums_lists_is_refused(self):
+        self.archive.write_bytes(b"swapped after the check")
+        with self.assertRaisesRegex(cs.ReleaseError, f"{re.escape(ARCHIVE)} has sha256 [0-9a-f]{{64}}; SHA256SUMS says {self.digest}"):
+            self.record()
+
+    def test_an_archive_sha256sums_does_not_list_once_is_refused(self):
+        for text, count in (("", 0), (f"{self.digest}  ./{ARCHIVE}\n{self.digest}  {ARCHIVE}\n", 2)):
+            self.sums.write_text(text)
+            with self.assertRaisesRegex(cs.ReleaseError, f"listed {count} times in SHA256SUMS"):
+                self.record()
+
+    def test_a_bare_or_binary_mode_name_in_sha256sums_is_read(self):
+        for line in (f"{self.digest}  {ARCHIVE}", f"{self.digest} *{ARCHIVE}"):
+            self.sums.write_text(line + "\n")
+            self.assertEqual(cs.verify_archive(self.archive, self.sums), self.digest)
+
+    def test_a_binary_that_reports_another_version_is_refused(self):
+        fake_binary(self.ctl, "9.8.6")
+        with self.assertRaisesRegex(cs.ReleaseError, "reports 'vtopctl 9.8.6', not version 9.8.7-rc.1"):
+            self.record()
+
+    def test_a_vtop_node_that_reports_another_version_is_refused(self):
+        fake_binary(self.node, "9.8.6")
+        with self.assertRaisesRegex(cs.ReleaseError, "reports 'vtop-node 9.8.6', not version 9.8.7-rc.1"):
+            self.record()
+
+    def test_a_release_is_recorded_only_after_fetch_release_verified_it(self):
+        with self.assertRaisesRegex(cs.ReleaseError, "verified by scripts/compat/fetch-release.sh first"):
+            self.record(verified_by_fetch_release=False)
+        self.bundle.unlink()
+        with self.assertRaisesRegex(cs.ReleaseError, "sigstore.json is not beside"):
+            self.record()
+
+    def test_the_repository_verified_against_is_the_one_recorded(self):
+        release = self.record(repository="someone/fork")["release"]
+        self.assertEqual(release["repository"], "someone/fork")
+        self.assertTrue(release["sigstore_identity"].startswith("https://github.com/someone/fork/.github/"))
+
+    def test_a_pre_release_that_is_not_a_candidate_is_refused(self):
+        for tag in ("v9.8.7-beta.1", "v9.8.7-rc", "v9.8.7-alpha"):
+            with self.assertRaisesRegex(cs.ReleaseError, "is not a release tag"):
+                self.record(release=tag)
+
+    def test_another_release_s_archive_is_refused(self):
+        other = self.tmp / f"vtop-engine-9.8.6-{TARGET}.tar.gz"
+        other.write_bytes(b"x")
+        with self.assertRaisesRegex(cs.ReleaseError, "is not v9.8.7-rc.1's archive"):
+            self.record(archive=other)
+
+    def test_a_build_records_its_binaries_and_no_release(self):
+        record = self.record(release=None, archive=None, sums=None, target=None,
+                             feature_level_source="working tree:crates/vtop-meta/src/command.rs")
+        self.assertEqual(record["source"], "build")
+        self.assertIsNone(record["release"])
+        self.assertEqual(record["vtop_node"]["sha256"], cs.sha256_file(self.node))
+
+    def cli(self, *extra):
+        out = self.tmp / "binaries.json"
+        argv = ["binaries", str(out), "--vtop-node", str(self.node), "--vtopctl", str(self.ctl),
+                "--feature-level", "8", "--feature-level-source", "x", *extra]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = cs.main(argv)
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, out, err.getvalue()
+
+    def test_the_command_writes_binaries_json_and_refuses_a_mismatch_writing_nothing(self):
+        release = ["--release", TAG, "--target", TARGET, "--archive", str(self.archive), "--sums", str(self.sums),
+                   "--repository", "someone/fork", "--verified-by-fetch-release"]
+        code, out, _ = self.cli(*release)
+        self.assertEqual(code, 0)
+        written = json.loads(out.read_text())["release"]
+        self.assertEqual((written["archive_sha256"], written["repository"]), (self.digest, "someone/fork"))
+        out.unlink()
+        code, out, err = self.cli(*release[:-1])
+        self.assertEqual(code, 2)
+        self.assertIn("fetch-release.sh first", err)
+        self.assertFalse(out.exists())
+        self.archive.write_bytes(b"swapped")
+        code, out, err = self.cli(*release)
+        self.assertEqual(code, 2)
+        self.assertIn("SHA256SUMS says", err)
+        self.assertFalse(out.exists())
+
+    def test_release_files_without_a_release_tag_are_a_usage_error(self):
+        code, out, err = self.cli("--archive", str(self.archive))
+        self.assertEqual(code, 2)
+        self.assertIn("give --release TAG", err)
+        self.assertFalse(out.exists())
+
+    def test_the_verdict_names_what_was_soaked(self):
+        evaluator = Evaluator()
+        evaluator.setUp()
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            run = evaluator.run
+            for name, rows in (("samples.jsonl", run["samples"]), ("events.jsonl", run["events"]),
+                               ("leaders.jsonl", run["leaders"])):
+                (run_dir / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+            (run_dir / "finals.json").write_text(json.dumps(run["finals"]))
+            (run_dir / "history-check.json").write_text(json.dumps(run["history"]))
+            (run_dir / "binaries.json").write_text(json.dumps(self.record()))
+            verdict = ce.evaluate_run_dir(evaluator.profile, run_dir)
+            self.assertTrue(verdict["passed"])
+            self.assertEqual(verdict["soaked"]["release"]["archive_sha256"], self.digest)
+            self.assertEqual(verdict["inputs"]["binaries.json"], cs.sha256_file(run_dir / "binaries.json"))
+
+
+def harness_functions(*names):
+    script = HARNESS.read_text()
+    found = re.search(r"^SOAK_COMMANDS=\(\n.*?^\)\n", script, re.DOTALL | re.MULTILINE)
+    assert found, "SOAK_COMMANDS"
+    return found.group(0) + "".join(shell_function(script, name) for name in names)
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class HarnessArguments(unittest.TestCase):
+    """cluster-soak.sh's options, read before anything is downloaded or created."""
+
+    def parse(self, *args, env=None):
+        script = harness_functions("parse_soak_args") + (
+            'parse_soak_args "$@"; rc=$?\n'
+            'echo "rc=$rc release=${RELEASE:-} profile=${PROFILE_ARG:-} run_dir=${RUN_DIR:-}"\n'
+        )
+        done = subprocess.run(["bash", "-c", script, "parse", *args], capture_output=True, text=True,
+                              timeout=30, env={"PATH": "/usr/bin:/bin", **(env or {})}, check=False)
+        return done.stdout.strip(), done.stderr
+
+    def test_a_release_tag_and_the_two_arguments(self):
+        for args in (("--release", "v0.12.0-rc.2", "smoke", "/runs/a"), ("--release=v0.12.0-rc.2", "smoke", "/runs/a")):
+            out, _ = self.parse(*args)
+            self.assertEqual(out, "rc=0 release=v0.12.0-rc.2 profile=smoke run_dir=/runs/a")
+
+    def test_without_a_release_the_binaries_are_a_build(self):
+        out, _ = self.parse("7d", "/runs/b")
+        self.assertEqual(out, "rc=0 release= profile=7d run_dir=/runs/b")
+
+    def test_the_environment_names_a_release_and_the_option_overrides_it(self):
+        out, _ = self.parse("smoke", "/r", env={"CHAOS_SOAK_RELEASE": "v0.11.2"})
+        self.assertIn("release=v0.11.2 ", out)
+        out, _ = self.parse("--release", "v0.12.0-rc.2", "smoke", "/r", env={"CHAOS_SOAK_RELEASE": "v0.11.2"})
+        self.assertIn("release=v0.12.0-rc.2 ", out)
+
+    def test_what_cannot_be_run_is_refused_with_its_reason(self):
+        for args, reason in (
+            (("--release",), "--release needs a tag"),
+            (("--release=", "smoke", "/r"), "--release needs a tag"),
+            (("--release", "v0.12.0-beta.1", "smoke", "/r"), "is not a release tag"),
+            (("--release", "0.12.0", "smoke", "/r"), "is not a release tag"),
+            (("--release", "v0.12.0-rc.2;reboot", "smoke", "/r"), "is not a release tag"),
+            (("--bogus", "smoke", "/r"), "unknown option --bogus"),
+            (("smoke",), "usage:"),
+            (("smoke", "/r", "extra"), "usage:"),
+        ):
+            out, err = self.parse(*args)
+            self.assertTrue(out.startswith("rc=2 "), (args, out))
+            self.assertIn(reason, err, args)
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class HarnessCommands(unittest.TestCase):
+    """The binaries must have every command and option the harness passes them;
+    a binary that lacks one is refused before the run, naming it."""
+
+    def fake(self, path, helps):
+        # helps: subcommand words -> the options its --help lists
+        cases = "".join(
+            f'  "{words}") echo "Options: {" ".join(f"{flag} <V>" for flag in flags)} --help" ;;\n'
+            for words, flags in helps.items()
+        )
+        path.write_text('#!/bin/bash\nargs="${*%--help}"; args="${args% }"\ncase "$args" in\n'
+                        f'{cases}  *) echo "unrecognized subcommand $args" >&2; exit 2 ;;\nesac\n')
+        path.chmod(0o755)
+
+    def helps(self):
+        node, ctl = {}, {}
+        for entry in re.findall(r'^  "([^"]*)"$', harness_functions(), re.MULTILINE):
+            words, flags = entry.split(":", 1)
+            binary, _, sub = words.partition(" ")
+            (node if binary == "VTOP_NODE" else ctl)[sub.strip()] = flags.split()
+        return node, ctl
+
+    def check(self, node, ctl):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.fake(tmp / "vtop-node", node)
+            self.fake(tmp / "vtopctl", ctl)
+            script = harness_functions("require_soak_commands") + (
+                f'VTOP_NODE={tmp}/vtop-node VTOPCTL={tmp}/vtopctl\nrequire_soak_commands\n'
+            )
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, check=False)
+            return done.returncode, done.stderr
+
+    def test_binaries_with_every_command_pass(self):
+        node, ctl = self.helps()
+        self.assertIn("produce", node)
+        self.assertIn("segment verify", ctl)
+        self.assertEqual(self.check(node, ctl), (0, ""))
+
+    def test_a_missing_option_is_named(self):
+        node, ctl = self.helps()
+        ctl["segment verify"] = [f for f in ctl["segment verify"] if f != "--require"]
+        node["produce"] = [f for f in node["produce"] if f != "--history"]
+        code, err = self.check(node, ctl)
+        self.assertEqual(code, 1)
+        self.assertIn("vtopctl segment verify --require", err)
+        self.assertIn("vtop-node produce --history", err)
+
+    def test_an_option_that_only_begins_like_one_is_not_taken_for_it(self):
+        node, ctl = self.helps()
+        node["produce"] = [("--history-file" if f == "--history" else f) for f in node["produce"]]
+        code, err = self.check(node, ctl)
+        self.assertEqual(code, 1)
+        self.assertIn("vtop-node produce --history", err)
+
+    def test_a_missing_subcommand_is_named(self):
+        node, ctl = self.helps()
+        del ctl["meta range-lease"]
+        code, err = self.check(node, ctl)
+        self.assertEqual(code, 1)
+        self.assertIn("vtopctl meta range-lease (its --help failed)", err)
+
+
 if __name__ == "__main__":
     unittest.main()

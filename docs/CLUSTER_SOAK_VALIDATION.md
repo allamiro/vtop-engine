@@ -7,8 +7,10 @@ and decides pass or fail from what the run recorded. It is criterion A3 of the
 production-readiness bar (#714), and it is required only if the cluster plane
 is called production.
 
-A maintainer starts it on a dedicated host; no pull request and no scheduled
-job runs the seven-day profile. A `smoke` profile runs the same machinery in
+A maintainer starts it on a dedicated host, against a published release's
+binaries ([Soaking a release](#soaking-a-release)): that run is the gate's
+evidence, and a run of binaries built from source is not. No pull request and
+no scheduled job runs the seven-day profile. A `smoke` profile runs the same machinery in
 about fifteen minutes and proves the harness works. Issue #727 is the record
 of the requirement; it closes when a maintainer attaches the evidence of a
 passing seven-day run.
@@ -93,17 +95,71 @@ namespaces (on Ubuntu 24.04, `sysctl kernel.apparmor_restrict_unprivileged_usern
 `iptables`, `iproute2`, `gcc`, `python3` 3.9 or newer, `curl` and `procps`:
 
 ```bash
+git fetch --tags origin
+scripts/live-chaos/soak/cluster-soak.sh --release v0.12.0-rc.2 smoke /var/lib/vtop-cluster-soak/smoke-1   # first: about 15 minutes
+scripts/live-chaos/soak/cluster-soak.sh --release v0.12.0-rc.2 7d /var/lib/vtop-cluster-soak/7d-1
+```
+
+To run binaries built from a checkout instead, build them and leave out
+`--release`; the harness runs `target/release/` (or `CHAOS_VTOP_NODE` and
+`CHAOS_VTOPCTL`):
+
+```bash
 cargo build --release -p vtop-node --bin vtop-node
 cargo build --release -p vtop-cli --no-default-features --bin vtopctl
-scripts/live-chaos/soak/cluster-soak.sh smoke /var/lib/vtop-cluster-soak/smoke-1   # first: about 15 minutes
-scripts/live-chaos/soak/cluster-soak.sh 7d /var/lib/vtop-cluster-soak/7d-1
+scripts/live-chaos/soak/cluster-soak.sh smoke /var/lib/vtop-cluster-soak/smoke-1
 ```
+
+`vtopctl` may be built with its default features or without them
+(`--no-default-features` only skips building librdkafka): the harness uses no
+Kafka-source command. Before anything starts, it asks both binaries' own
+`--help` for every subcommand and option it passes them, and refuses to start
+(exit 2), naming what is missing, when one lacks any. That is what makes a
+harness newer than the binaries fail in the first second instead of hours in.
 
 Run it under `nohup`, `tmux` or a systemd unit: the run is the driver's
 process. The host needs about 1 GiB of RAM for the tmpfs data directories and
 the nodes, and a few gigabytes for the history check at the end; the run
 directory grows to a few gigabytes (the history and the logs). The exit status
 is the verdict's: 0 pass, 1 fail, 2 the run could not start.
+
+### Soaking a release
+
+`--release TAG` (or `CHAOS_SOAK_RELEASE=TAG`) runs the release's own
+`vtop-node` and `vtopctl`, from the archive for this host
+(`vtop-engine-X.Y.Z[-rc.N]-<arch>-unknown-linux-gnu.tar.gz`), never a rebuild.
+Before anything runs, `scripts/compat/fetch-release.sh`, the fetcher the
+compatibility matrix uses, downloads the archive, its Sigstore bundle and the
+release's `SHA256SUMS` into `RUN_DIR/release/`, and fails closed unless:
+
+- the tag is `vX.Y.Z` with a published final release, or `vX.Y.Z-rc.N` with a
+  published pre-release (`FETCH_RELEASE_ALLOW_PRERELEASE=1`, which the soak
+  sets and the compatibility cells do not);
+- the archive is listed once in `SHA256SUMS` and its SHA-256 matches;
+- its Sigstore bundle verifies against the release workflow at that tag
+  (`.github/workflows/release.yml@refs/tags/TAG`);
+- it holds one directory, with no link, absolute or parent path, and an
+  executable `vtop-node` and `vtopctl` that both report the tag's version.
+
+It needs the GitHub CLI signed in (or `GH_TOKEN`) and cosign v3 on the host
+(`COSIGN` names another binary), and the tag in the clone (`git fetch
+--tags`): the cluster is raised to the feature level the release supports,
+read from the tag's `crates/vtop-meta/src/command.rs`, not from the checkout.
+
+The harness itself comes from the checkout, which can be newer than the
+release. Run the `smoke` profile with `--release` first: the command check
+above catches a missing option, and the smoke run proves in about fifteen
+minutes that this harness's node configurations start that release's nodes.
+
+What the run used is recorded in `binaries.json` and copied into
+`verdict.json` as `soaked`: for a release, the tag, the target, the archive's
+name and SHA-256 (checked against `SHA256SUMS` once more as it is recorded),
+the SHA-256 of `SHA256SUMS` and of the Sigstore bundle, the repository
+verified against (`FETCH_RELEASE_REPO`, default `allamiro/vtop-engine`) and
+the signing identity; `cluster_soak.py binaries` refuses to write a release
+record unless the fetcher verified the files first. For either kind, each
+binary's path, SHA-256 and `--version`, the harness's commit, and the feature
+level and where it was read.
 
 To judge an archived run again:
 
@@ -117,13 +173,15 @@ python3 scripts/live-chaos/soak/cluster_soak_eval.py --profile RUN/profile.json 
 | File | What it is |
 |---|---|
 | `profile.json` | the profile the run used |
+| `binaries.json` | what ran: the release's tag and archive SHA-256, or a build's paths; each binary's SHA-256 and version; the harness's commit; the feature level |
+| `release/` | with `--release`: the archive, its bundle and `SHA256SUMS` as downloaded, and the extracted binaries |
 | `events.jsonl` | the run's events: node starts and exits, each fault's start, end and recovery, producer sessions, reads, the end |
 | `samples.jsonl` | the per-node samples |
 | `history/produce.jsonl`, `history/reads.jsonl` | the operation history |
 | `history-check.json` | the history checker's summary |
 | `leaders.jsonl` | every leadership a data node logged, with its epoch |
 | `finals.json` | `vtopctl segment verify` for every replica |
-| `verdict.json`, `verdict.txt` | the evaluator's verdict, with the SHA-256 of each input |
+| `verdict.json`, `verdict.txt` | the evaluator's verdict, with the SHA-256 of each input and, as `soaked`, `binaries.json` |
 | `work/logs/` | every node lifetime's log, the producer's and the reader's |
 
 The data directories live on tmpfs inside the run's mount namespace and go
@@ -132,9 +190,12 @@ before the run ends.
 
 ## What to attach to #727
 
-The host (CPU, memory, kernel, distribution), the commit the binaries were
-built from, and the run directory without `work/` except `work/logs/`,
-compressed, with `verdict.txt` quoted in the comment.
+The host (CPU, memory, kernel, distribution), the release the run used (the
+tag and the archive's SHA-256, from `binaries.json`), and the run directory
+without `work/` except `work/logs/` and without `release/`, compressed, with
+`verdict.txt` quoted in the comment. Only a run with `--release` of the
+release being gated, whose `verdict.json` names that tag under `soaked`, is
+the gate's evidence; a run of binaries built from source is not.
 
 ## Not covered
 
