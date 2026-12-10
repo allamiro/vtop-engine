@@ -1011,6 +1011,21 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
         "events.jsonl": sha256_of(files.events),
         "finals.json": sha256_of(files.finals),
     }
+    # What was soaked and by which harness, as the driver recorded it before
+    # the run: carried over unchanged, so re-judging a run directory keeps the
+    # release's tag, digest and signature check in its verdict.
+    host_path = run_dir / "host.json"
+    if host_path.exists():
+        try:
+            host = json.loads(host_path.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            raise InputError(f"cannot read {host_path}: {error}") from None
+        if not isinstance(host, dict):
+            raise InputError(f"{host_path} is not a JSON object")
+        for key in ("engine", "harness"):
+            if key in host:
+                verdict[key] = host[key]
+        verdict["inputs"]["host.json"] = sha256_of(host_path)
     return verdict
 
 

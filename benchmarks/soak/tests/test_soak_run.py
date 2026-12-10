@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import soak_driver  # noqa: E402
+import soak_eval  # noqa: E402
 import soak_faults  # noqa: E402
 import soak_profile  # noqa: E402
 from soak_fakelab import FakeLab  # noqa: E402
@@ -351,10 +352,19 @@ def test_a_release_run_builds_over_the_pinned_digest_and_records_it(profile, tmp
     host = json.loads((run_dir / "host.json").read_text())
     assert host["engine"] == record
     assert set(host["harness"]) == {"commit", "dirty"}
-    assert verdict(run_dir)["engine"] == record
+    first = verdict(run_dir)
+    assert first["engine"] == record and first["harness"] == host["harness"]
     with tarfile.open(out / f"{run_dir.name}.tar.gz") as tar:
         inside = json.load(tar.extractfile(f"{run_dir.name}/host.json"))
     assert inside["engine"]["digest"] == record["digest"]
+    # Re-judging the run directory in place (soak_eval.py --run-dir, no --out)
+    # keeps what was soaked, unchanged.
+    (run_dir / "verdict.json").unlink()
+    monkeypatch.setattr(soak_eval.soak_profile, "load", lambda name: profile)
+    soak_eval.main(["--profile", "tiny", "--run-dir", str(run_dir)])
+    again = verdict(run_dir)
+    assert again["engine"] == record and again["harness"] == host["harness"]
+    assert again["inputs"]["host.json"] == first["inputs"]["host.json"]
 
 
 def test_a_local_image_run_records_which_image(healthy):

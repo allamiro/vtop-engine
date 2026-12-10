@@ -537,10 +537,12 @@ def build_engine_image(lab: soak_lab.Lab, base: str, tag: str, profile: dict) ->
 # The release image (#726): the release workflow publishes every tag vX.Y.Z or
 # vX.Y.Z-rc.N as ghcr.io/allamiro/vtop-engine:X.Y.Z[-rc.N] (metadata-action's
 # semver pattern drops the `v`), signed keyless by release.yml at that tag.
+# Only a final release or a release candidate gates a release, so no other
+# pre-release suffix (-beta.1, -alpha) is accepted.
 RELEASE_IMAGE = "ghcr.io/allamiro/vtop-engine"
 RELEASE_WORKFLOW = "https://github.com/allamiro/vtop-engine/.github/workflows/release.yml"
 RELEASE_ISSUER = "https://token.actions.githubusercontent.com"
-RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)$")
+RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 LABEL_VERSION = "org.opencontainers.image.version"
 LABEL_REVISION = "org.opencontainers.image.revision"
@@ -568,11 +570,16 @@ def _labels(lab: soak_lab.Lab, ref: str) -> dict:
     return labels if isinstance(labels, dict) else {}
 
 
-def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str | None = None) -> dict:
+def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str) -> dict:
     """Pull the release's image and pin it by the digest the registry served,
     so the soak layer is built over exactly that manifest, and say what was
-    soaked. With `cosign`, the signature is verified against release.yml at
-    this tag before anything runs; a failure refuses the run."""
+    soaked. Before anything runs, the image must carry the tag's version label,
+    its vtopctl must report the tag's version, and `cosign` must verify its
+    signature against release.yml at this tag; any of them failing refuses the
+    run, so a release run is never recorded with an unknown version or an
+    unchecked signature."""
+    if not cosign:
+        raise soak_lab.LabError(f"soaking {tag} needs cosign to verify its signature (--cosign PATH)")
     ref = release_image(tag)
     lab.require(lab.docker("pull", ref, timeout=1800), f"pulling {ref}")
     text = _inspect(lab, ref, "{{json .RepoDigests}}", f"reading the digest of {ref}")
@@ -593,9 +600,20 @@ def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str | None = None) -> d
     version = ref.rsplit(":", 1)[1]
     labelled = labels.get(LABEL_VERSION)
     # The release workflow writes the tag (v0.12.0-rc.1) into the image
-    # config's label and the bare version into the index annotation.
-    if labelled is not None and str(labelled).lstrip("v") != version:
+    # config's label and the bare version into the index annotation. An image
+    # with no label is refused too: a release run must name its version.
+    if labelled is None:
+        raise soak_lab.LabError(f"{pinned} has no {LABEL_VERSION} label; cannot tell it is {tag}")
+    if str(labelled) not in (tag, version):
         raise soak_lab.LabError(f"{pinned} is labelled version {labelled!r}, not {tag}")
+    # The label is metadata; the binary the engine runs must say the same.
+    want = f"vtopctl {version}"
+    result = lab.docker("run", "--rm", "--network", "none", "--entrypoint", "vtopctl", pinned, "--version", timeout=300)
+    lines = result.out.strip().splitlines() if result.ok else []
+    reported = lines[-1].strip() if lines else None
+    if reported != want:
+        detail = repr(reported) if result.ok else f"nothing (exit {result.code}): {result.text()[-400:]}"
+        raise soak_lab.LabError(f"the vtopctl in {pinned} reports {detail}, not {want!r}")
     record = {
         "source": "release",
         "tag": tag,
@@ -603,29 +621,27 @@ def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str | None = None) -> d
         "digest": digest,
         "pinned": pinned,
         "version_label": labelled,
+        "binary_version": reported,
         "revision": labels.get(LABEL_REVISION),
-        "signature": "not checked (no --cosign)",
     }
-    if cosign:
-        identity = f"{RELEASE_WORKFLOW}@refs/tags/{tag}"
-        result = lab.run(
-            [
-                cosign,
-                "verify",
-                pinned,
-                "--certificate-identity",
-                identity,
-                "--certificate-oidc-issuer",
-                RELEASE_ISSUER,
-            ],
-            300,
+    identity = f"{RELEASE_WORKFLOW}@refs/tags/{tag}"
+    result = lab.run(
+        [
+            cosign,
+            "verify",
+            pinned,
+            "--certificate-identity",
+            identity,
+            "--certificate-oidc-issuer",
+            RELEASE_ISSUER,
+        ],
+        300,
+    )
+    if not result.ok:
+        raise soak_lab.LabError(
+            f"the signature of {pinned} does not verify against {identity} (exit {result.code}): {result.text()[-400:]}"
         )
-        if not result.ok:
-            raise soak_lab.LabError(
-                f"the signature of {pinned} does not verify against {identity} "
-                f"(exit {result.code}): {result.text()[-400:]}"
-            )
-        record["signature"] = f"verified: {identity}"
+    record["signature"] = f"verified: {identity}"
     return record
 
 
@@ -738,13 +754,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--engine-release",
         metavar="TAG",
         help=f"soak a published release: pull {RELEASE_IMAGE}:<version> for TAG (vX.Y.Z or vX.Y.Z-rc.N), pin it by "
-        "digest and build --engine-image from it plus the soak layer; this is the release gate's evidence",
+        "digest and build --engine-image from it plus the soak layer; this is the release gate's evidence and "
+        "needs --cosign",
     )
     parser.add_argument(
         "--cosign",
         metavar="PATH",
-        help="with --engine-release: verify the image's signature against release.yml at TAG with this cosign "
-        "before the run, and refuse the run if it does not verify",
+        help="with --engine-release (required there): verify the image's signature against release.yml at TAG "
+        "with this cosign before the run, and refuse the run if it does not verify",
     )
     parser.add_argument(
         "--project", default="vtop-soak", help="compose project and container-name prefix (default vtop-soak)"
@@ -766,6 +783,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--cosign verifies a release's image: give --engine-release TAG with it")
     if args.engine_release and not RELEASE_TAG.match(args.engine_release):
         parser.error(f"--engine-release {args.engine_release!r} is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)")
+    if args.engine_release and not args.cosign:
+        parser.error("--engine-release needs --cosign PATH: a release run is evidence only with its signature verified")
     return args
 
 
@@ -883,9 +902,9 @@ def run_soak(
     rec.close()
     (run_dir / "finals.json").write_text(json.dumps(driver.finals, indent=2) + "\n")
     collect_logs(lab, run_dir)
+    # evaluate_run_dir copies what was soaked (`engine`, `harness`) from
+    # host.json, so a re-evaluation of this run directory keeps it too.
     verdict = soak_eval.evaluate_run_dir(profile, run_dir)
-    # What the verdict is about: a release's image by digest, or a local image.
-    verdict["engine"] = engine
     (run_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
     print(soak_eval.render(verdict))
     evidence = write_evidence(run_dir, out / f"{run_dir.name}.tar.gz")

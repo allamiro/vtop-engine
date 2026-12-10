@@ -270,7 +270,7 @@ ledger itself.
 | | |
 |---|---|
 | Operating system | Linux, x86_64 |
-| Software | Docker with the Compose plugin, `python3` (3.9 or later), `bash`. Nothing is built on the host except Docker images. The disk-full fault runs a privileged throwaway container (see [The faults](#the-faults)), so Docker must allow one; the driver checks this before the load starts. |
+| Software | Docker with the Compose plugin, `python3` (3.9 or later), `bash`, and cosign v3 for a release soak (`--engine-release` with `--cosign`). Nothing is built on the host except Docker images. The disk-full fault runs a privileged throwaway container (see [The faults](#the-faults)), so Docker must allow one; the driver checks this before the load starts. |
 | Disk | about 180 GB free on the disk that holds the lab's data (`--data-dir`, or Docker's data root) |
 | Time | the host dedicated for 72 hours, the hour of quiet tail, the drain, the final checks and the teardown: plan for 80 hours |
 | Runner | a GitHub Actions self-hosted runner registered with the label `vtop-soak` |
@@ -345,8 +345,10 @@ published, not a rebuild of its source:
 2. The driver pulls `ghcr.io/allamiro/vtop-engine:X.Y.Z[-rc.N]`, the tag the
    release workflow publishes (without the `v`), and reads the digest the
    registry served. It refuses an image with no digest, or with more than one,
-   from that repository, and one whose version label is another release's.
-3. With `--cosign PATH` (the workflow always passes it), the image's signature
+   from that repository, an image with no `org.opencontainers.image.version`
+   label or one naming another release, and an image whose `vtopctl
+   --version` does not report the tag's version.
+3. `--cosign PATH` is required with `--engine-release`: the image's signature
    is verified on that digest against the release workflow at that tag
    (`.github/workflows/release.yml@refs/tags/TAG`), the stricter check in
    [Installing and verifying a release](RELEASE_VERIFICATION.md#container-image).
@@ -356,9 +358,12 @@ published, not a rebuild of its source:
    the tag cannot move under the run.
 
 What was soaked goes into `host.json` and `verdict.json` under `engine`: the
-tag, the image, the digest, the commit the image's label names, and whether
-the signature was verified. For a local image it is the image's name and id.
-`host.json` also records the commit of the harness that ran (`harness`).
+tag, the image, the digest, the version label, what `vtopctl --version`
+reported, the commit the image's label names, and the identity the signature
+was verified against. For a local image it is the image's name and id. Both
+files also record the commit of the harness that ran (`harness`).
+`soak_eval.py --run-dir` copies `engine` and `harness` from `host.json`, so a
+verdict written again from the run directory keeps them.
 
 The harness comes from the checkout the driver runs from, which can be newer
 than the release (a fix to the soak after the tag). Run the `ci-smoke`
