@@ -451,11 +451,11 @@ mod tests {
         let mut trusts_server = RootCertStore::empty();
         trusts_server.add(server_leaf).unwrap();
 
-        let trusted =
+        let accepted =
             server_verdict(acceptor.clone(), build_client_connector(client).unwrap()).await;
         assert!(
-            trusted.is_ok(),
-            "the trusted client is accepted: {trusted:?}"
+            accepted.is_ok(),
+            "the client whose certificate the server trusts must be accepted"
         );
 
         let bare = ClientConfig::builder_with_provider(crypto_provider())
