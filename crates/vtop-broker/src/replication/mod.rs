@@ -1447,13 +1447,22 @@ impl InProcessFollower {
                 ) else {
                     continue;
                 };
-                let differs = held_here
+                // The conflict starts at the first record that differs, not
+                // at the request's base (review of #937): a retried request
+                // can span a prefix this replica holds byte for byte, and
+                // acknowledged, ahead of the record it disputes. Truncating
+                // from the base crossed that prefix, so `truncate_to` refused
+                // and the unacknowledged record stayed. The leader holds its
+                // own record at the differing offset, so the one here was
+                // never acknowledged, and nothing after it was either.
+                let differs_at = held_here
                     .records
                     .iter()
                     .zip(&placed)
-                    .any(|(held, sent)| held.record != **sent);
-                if differs {
-                    conflict = Some(request.expected_base_offset);
+                    .find(|(held, sent)| held.record != ***sent)
+                    .map(|(held, _)| held.offset);
+                if let Some(offset) = differs_at {
+                    conflict = Some(offset);
                     break;
                 }
             }
