@@ -9,8 +9,9 @@ Decision status: CONFIRMED
 > [!IMPORTANT]
 > **The maintainer confirmed every label on this page on 2026-11-21**, with
 > the proposed answer to each of D1 to D9 below, and re-decided one of them,
-> D7 (the local directory backend, now `preview`), on 2026-12-09. The labels
-> were derived from the code, CI and issues as they stood on 2026-11-20. A label is what the
+> D7 (the local directory backend, now `preview`), on 2026-12-09, from the
+> code and CI as they stood that day. The other labels were derived from the
+> code, CI and issues as they stood on 2026-11-20. A label is what the
 > evidence supports, not a promise of support: VTOP is still a **prototype /
 > reference implementation** until 1.0, as the
 > [README](https://github.com/allamiro/vtop-engine#status-and-limits) and the
@@ -152,7 +153,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### Local directory upload (`localfs`)
 
-- **Why:** `preview` today and at 1.0, re-decided under D7 on 2026-12-09 (it was `experimental` before): each object, manifest and sidecar is written to a staging name, fsynced, renamed into place and its directory fsynced, along with any directory the write created, before the write is reported done (PR #827), so verification reads what a power loss would keep (`crates/vtop-upload/src/localfs_backend.rs`). A power-loss test checks it against a model of what the disk keeps (PR #869), since no CI runner can drop its page cache. Preview here means it is meant for local and air-gapped archives, used as every preview component is, with the source data retained and a scheduled scrub. It does not promise durability beyond what the filesystem and device give an `fsync`, support on a network or FUSE filesystem, immutability or retention (`upload.object_lock` is refused for it at config load), encryption by VTOP (`upload.server_side_encryption` is refused) or a resumable large write (each object is one file).
+- **Why:** `preview` today and at 1.0, re-decided under D7 on 2026-12-09 (it was `experimental` before): each object and manifest is written to a staging name, fsynced and renamed into place, its checksum sidecar is written and fsynced at its final path, and then the directory is fsynced, along with any directory the write created, before the write is reported done (PR #827; the directory syncs are real on Unix, which every release target is, and a no-op elsewhere), so verification reads what a power loss would keep (`crates/vtop-upload/src/localfs_backend.rs`). A power-loss test checks it against a model of what the disk keeps (PR #869), since no CI runner can drop its page cache. Preview here means it is meant for local and air-gapped archives, used as every preview component is, with the source data retained and a scheduled scrub. It does not promise durability beyond what the filesystem and device give an `fsync`, support on a network or FUSE filesystem, immutability or retention (`upload.object_lock` is refused for it at config load), encryption by VTOP (`upload.server_side_encryption` is refused) or a resumable large write (each object is one file).
 - **Tests and CI:** unit tests in `localfs_backend.rs`, among them the sync-order and failed-sync tests and the `power_loss` model tests (a new object survives once the put returns; a replaced one is old or new at every crash point; without the directory syncs the model loses the object); the restore drill (`scripts/restore-drill.sh`, the `restore drill (sqlite)` job) and the manifest and ledger compatibility scripts archive to it; the release workflow runs a file-to-local-directory round trip and a scrub on Debian 12, Ubuntu 22.04 and AlmaLinux 8.
 - **Open criteria:** the power-loss test is a model, not a power cut on real hardware; no engine crash-sweep leg archives to it (its legs use MinIO); and the write cost of the syncs (PR #827) is not measured. `production` is not the 1.0 scope for it (D7).
 - **Docs:** README: "for local or air-gapped storage"; `limitations.md`: "available", with the fsync order and the power-loss model test.

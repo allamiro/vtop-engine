@@ -1726,16 +1726,19 @@ On `main` since v0.12.0-rc.2:
 - **The local directory upload backend (`localfs`) is a preview, not
   experimental.** The two conditions its label waited on are met: a write is
   fsynced, renamed into place and its directory fsynced before it is reported
-  done (#827, in v0.10.3), and a power-loss test checks that against a model
-  of what the disk keeps (#869). Preview means what it means for every preview
-  component on [Component status](reference/component-status.md): built,
-  tested and meant to ship, used with the source data retained and a scheduled
-  scrub, and it may still change in a minor release. It does not promise more
-  durability than the filesystem and device give an `fsync`, support on a
-  network or FUSE filesystem, retention or immutability (`upload.object_lock`
-  stays refused for it), or a resumable large write, and its power-loss test
-  is a model, not a power cut on real hardware. It stays preview at 1.0. No
-  code, config key or default changes.
+  done (#827, in v0.10.3; on Unix, which every release target is: elsewhere
+  the directory sync is a no-op), and a power-loss test checks that against a
+  model of what the disk keeps (#869). Preview means what it means for every
+  preview component on [Component status](reference/component-status.md):
+  built, tested and meant to ship, used with the source data retained and a
+  scheduled scrub, and it may still change in a minor release. It does not
+  promise more durability than the filesystem and device give an `fsync`,
+  support on a network or FUSE filesystem, retention or immutability
+  (`upload.object_lock` stays refused for it), or a resumable large write. Not
+  yet shown: a power cut on real hardware (the power-loss test is a model), an
+  engine crash-sweep leg that archives to it (its legs use MinIO), or what the
+  syncs cost a write. It stays preview at 1.0. No code, config key or default
+  changes.
 
 ---
 
