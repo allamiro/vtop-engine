@@ -25,6 +25,17 @@ CAVEAT = "single host, indicative, not a production benchmark"
 SEPARATOR = " | "
 
 
+def overlay_harness(env: dict[str, Any]) -> str:
+    """The harness commit (12 characters) when the run records one that is not the engine's (an overlay, #596),
+    else "": a run recorded before `harness_commit` existed, or one whose checkout was the engine's commit. The one
+    rule for this footer and the cross-product ones (`compare_common.report.harness_note`). Only the top-level key
+    is read; the failover and crash kinds keep theirs in `comparable`, and their committed pages do not show it."""
+    harness = str(env.get("harness_commit") or "")
+    if not harness or harness == str((env.get("comparable") or {}).get("vtop_commit")):
+        return ""
+    return harness[:12]
+
+
 def gib(value: Any) -> str:
     """Bytes as whole GiB, or `unknown` when the run could not read them
     (e.g. `host_memory_bytes` is empty on a host without the macOS sysctl)."""
@@ -62,11 +73,9 @@ def fields(env: dict[str, Any]) -> list[list[tuple[str, str]]]:
         ("per node", f"{limits['cpus']} CPUs, {limits['mem_limit']} RAM"),
     ]
     second = [("Kafka", kafka), ("VTOP", vtop)]
-    # An overlay run (#596): the harness checkout is not the engine's commit. Only the top-level key is read; the
-    # failover and crash kinds keep theirs in `comparable`, and their committed pages do not show it.
-    harness = str(env.get("harness_commit") or "")
-    if harness and harness != c["vtop_commit"]:
-        second.append(("harness", harness[:12]))
+    harness = overlay_harness(env)
+    if harness:
+        second.append(("harness", harness))
     second += [("client", client), ("profile", profile)]
     # A run that varied VTOP's group commit (#752) says so; Kafka has no such setting.
     settings = list((c.get("vtop_group_commit") or {}).get("settings") or {})

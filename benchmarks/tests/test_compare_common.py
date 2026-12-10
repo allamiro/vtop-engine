@@ -397,6 +397,12 @@ def test_the_footer_names_the_harness_only_when_it_is_not_the_engine():
     assert creport.harness_note(env) == ""  # a committed run has no harness_commit: nothing printed
     assert creport.harness_note({**env, "harness_commit": "a" * 40}) == ""
     assert creport.harness_note({**env, "harness_commit": "b" * 40}) == ", harness " + "b" * 12
+    # One rule for both footers: the Kafka comparison's reads the same helper (review of #976).
+    from kafka_compare import footer as kfooter
+
+    for case in (env, {**env, "harness_commit": "a" * 40}, {**env, "harness_commit": "b" * 40}):
+        assert creport.harness_note(case) == (f", harness {kfooter.overlay_harness(case)}"
+                                              if kfooter.overlay_harness(case) else "")
 
 
 # ------------------------------------------------------------ 5. host classes
