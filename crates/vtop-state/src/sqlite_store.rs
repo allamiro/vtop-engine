@@ -96,14 +96,18 @@ const _: () = assert!(
     "SQLITE_SCHEMA_VERSION must be the newest version ONE_WAY_STEPS reach"
 );
 
-/// What a prune that deleted rows runs next to give the freed pages back to
-/// the filesystem (#726). A SQLite file never shrinks by itself: a DELETE
-/// puts its pages on the file's freelist, where later writes reuse them, so
-/// a ledger stays at its largest size for ever after a backlog is pruned.
+/// What a prune runs next to give the freed pages back to the filesystem
+/// (#726): after it deleted rows, and after a pass that deleted none while
+/// the freelist still holds pages ([`SqliteStateStore::reclaim_after_prune`]).
+/// A SQLite file never shrinks by itself: a DELETE puts its pages on the
+/// file's freelist, where later writes reuse them, so a ledger stays at its
+/// largest size for ever after a backlog is pruned.
 ///
 /// `incremental_vacuum` moves at most 2,048 pages (8 MiB at the default
 /// 4 KiB page) from the end of the file into free slots and truncates the
-/// file by as many; a larger backlog is returned over several prunes. It is
+/// file by as many; a larger backlog is returned over several prunes, which
+/// need not delete rows themselves (review of #972: the pages the last
+/// deleting prune left past one step stayed in the file for good). It is
 /// one write transaction, so the engine's writers wait for it (up to the
 /// busy timeout) and a crash in it is recovered by the WAL like any other
 /// write. It frees one page per row it returns: sqlx steps the statement to
@@ -592,11 +596,45 @@ impl SqliteStateStore {
         Ok(())
     }
 
+    /// After a prune pass: give freed pages back when it deleted rows, or
+    /// when it deleted none but the file still holds pages an earlier prune
+    /// left (a backlog larger than one step, or a reclaim that failed).
+    /// Before review of #972 only a pass that deleted rows reclaimed, so
+    /// what the last such pass left stayed until more rows became prunable,
+    /// which on an idle ledger is never. A pass that deletes nothing on a
+    /// file with an empty freelist (the usual idle pass) only reads two
+    /// pragmas: it takes no write transaction for the engine's writers to
+    /// wait on.
+    async fn reclaim_after_prune(&self, deleted: u64) {
+        if deleted > 0 || self.holds_returnable_pages().await {
+            self.return_freed_pages().await;
+        }
+    }
+
+    /// Whether the file is in `auto_vacuum = INCREMENTAL` mode (2) with
+    /// pages on its freelist. A file in `NONE` mode (every ledger an earlier
+    /// release created) keeps its free pages whatever runs, so an idle pass
+    /// does not vacuum it in vain. When either read fails, say yes: the
+    /// reclaim then logs its own failure.
+    async fn holds_returnable_pages(&self) -> bool {
+        let mode = sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+            .fetch_one(&self.pool)
+            .await;
+        let free = sqlx::query_scalar::<_, i64>("PRAGMA freelist_count")
+            .fetch_one(&self.pool)
+            .await;
+        match (mode, free) {
+            (Ok(mode), Ok(free)) => mode == 2 && free > 0,
+            _ => true,
+        }
+    }
+
     /// Give the pages a prune freed back to the filesystem
     /// ([`RETURN_FREED_PAGES`], #726). Best effort: the rows are deleted, and
     /// recorded in a digest, before this runs, so a failure here (or a crash
     /// in it) loses nothing; the pages stay on the freelist for reuse and the
-    /// next prune returns them. It is logged, and the prune still succeeds.
+    /// next prune returns them, whether or not it deletes rows. It is logged,
+    /// and the prune still succeeds.
     async fn return_freed_pages(&self) {
         for sql in RETURN_FREED_PAGES {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
@@ -1225,9 +1263,7 @@ impl StateStore for SqliteStateStore {
             .await
             .map_err(map_sqlx)?;
         let deleted = result.rows_affected();
-        if deleted > 0 {
-            self.return_freed_pages().await;
-        }
+        self.reclaim_after_prune(deleted).await;
         Ok(deleted)
     }
 
@@ -1249,6 +1285,9 @@ impl StateStore for SqliteStateStore {
 
     async fn prune_listed(&self, older_than: &str, batch_ids: &[String]) -> Result<u64, VtopError> {
         if batch_ids.is_empty() {
+            // A pass with nothing to delete still returns what earlier
+            // prunes left on the freelist (review of #972).
+            self.reclaim_after_prune(0).await;
             return Ok(0);
         }
         let result = sqlx::query(prune_listed_sql!())
@@ -1260,9 +1299,7 @@ impl StateStore for SqliteStateStore {
             .await
             .map_err(map_sqlx)?;
         let deleted = result.rows_affected();
-        if deleted > 0 {
-            self.return_freed_pages().await;
-        }
+        self.reclaim_after_prune(deleted).await;
         Ok(deleted)
     }
 
@@ -3018,80 +3055,154 @@ mod tests {
         assert_eq!(check, "ok");
     }
 
-    /// #726: the reclaim follows only a prune that deleted rows. A prune
-    /// pass that matches nothing (nothing old enough yet, or every listed
-    /// row gained a reason to stay) changes no row, so it takes no vacuum
-    /// write transaction for the engine's writers to wait on and leaves the
-    /// file as it was. Pages already on the freelist (here deleted directly,
-    /// standing in for a backlog larger than one `incremental_vacuum` step
-    /// returns, or a reclaim that lost the busy timeout) stay there for the
-    /// next prune that deletes rows, which then returns them.
+    /// #726, review of #972: a prune pass that deletes nothing still
+    /// returns pages an earlier prune left on the freelist (here deleted
+    /// directly, standing in for a backlog larger than one
+    /// `incremental_vacuum` step, or a reclaim that lost the busy timeout).
+    /// Before, only a pass that deleted rows reclaimed, so on a ledger where
+    /// nothing more became prunable the pages stayed in the file for good.
+    /// Through all three ways a pass can delete nothing: no row is old
+    /// enough, every listed row gained a reason to stay, and no candidate at
+    /// all (`prune_with_digest` then passes an empty list). A pass on a file
+    /// with an empty freelist leaves the file as it was.
     #[tokio::test]
-    async fn a_prune_that_deletes_nothing_does_not_reclaim() {
+    async fn a_prune_that_deletes_nothing_returns_pages_left_on_the_freelist() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("idle.db").display());
         let store = SqliteStateStore::connect(&url).await.unwrap();
         let ids = fill_ledger(&store, 600, BatchState::Batching).await;
-        // A contiguous run of rows, so whole pages go to the freelist.
-        sqlx::query("DELETE FROM batches WHERE batch_id < 'r000400'")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        let kept: Vec<String> = ids[400..].to_vec();
-        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
-        let pages = pool_pragma(&store, "PRAGMA page_count").await;
-        assert!(
-            free > 100,
-            "deleting 400 one-page rows put only {free} pages on the freelist"
-        );
+        // Contiguous runs of rows, so whole pages go to the freelist.
+        let free_rows_below = |bound: &'static str| {
+            let store = &store;
+            async move {
+                sqlx::query("DELETE FROM batches WHERE batch_id < ?")
+                    .bind(bound)
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+                let free = pool_pragma(store, "PRAGMA freelist_count").await;
+                assert!(
+                    free > 20,
+                    "deleting rows below {bound} put only {free} pages on the freelist"
+                );
+                (free, pool_pragma(store, "PRAGMA page_count").await)
+            }
+        };
 
         // Nothing is older than the cutoff.
+        let (free, pages) = free_rows_below("r000400").await;
         let deleted = store
             .prune_committed_history("2000-01-01T00:00:00Z", 1000)
             .await
             .unwrap();
         assert_eq!(deleted, 0);
+        let left = pool_pragma(&store, "PRAGMA freelist_count").await;
+        let now = pool_pragma(&store, "PRAGMA page_count").await;
         assert_eq!(
-            (
-                pool_pragma(&store, "PRAGMA freelist_count").await,
-                pool_pragma(&store, "PRAGMA page_count").await
-            ),
-            (free, pages),
-            "prune_committed_history deleted no row and changed the file's (free, total) pages"
+            left, 0,
+            "prune_committed_history deleted no row and left {left} of {free} free pages"
         );
+        assert!(
+            now <= pages - free,
+            "{now} pages, from {pages} with {free} free"
+        );
+
         // Every listed row is still BATCHING: the re-check keeps them all.
+        let (free, _) = free_rows_below("r000500").await;
         let deleted = store
-            .prune_listed("2031-01-01T00:00:00Z", &kept)
+            .prune_listed("2031-01-01T00:00:00Z", &ids[500..])
             .await
             .unwrap();
         assert_eq!(deleted, 0);
+        let left = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert_eq!(
+            left, 0,
+            "prune_listed deleted no row and left {left} of {free} free pages"
+        );
+
+        // No candidate at all.
+        let (free, _) = free_rows_below("r000550").await;
+        let deleted = store
+            .prune_listed("2031-01-01T00:00:00Z", &[])
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        let left = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert_eq!(
+            left, 0,
+            "an empty prune_listed left {left} of {free} free pages"
+        );
+
+        // Nothing left to return: the file stays as it is.
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        for _ in 0..2 {
+            store
+                .prune_committed_history("2000-01-01T00:00:00Z", 1000)
+                .await
+                .unwrap();
+            store
+                .prune_listed("2031-01-01T00:00:00Z", &[])
+                .await
+                .unwrap();
+        }
         assert_eq!(
             (
                 pool_pragma(&store, "PRAGMA freelist_count").await,
                 pool_pragma(&store, "PRAGMA page_count").await
             ),
-            (free, pages),
-            "prune_listed deleted no row and changed the file's (free, total) pages"
+            (0, pages)
+        );
+        assert_eq!(store.list_batches().await.unwrap().len(), 50);
+    }
+
+    /// Review of #972: a final prune that frees more pages than one
+    /// `incremental_vacuum` step returns (2,048) leaves the rest on the
+    /// freelist, and nothing is prunable after it. The next passes, which
+    /// delete nothing, return the rest a step at a time.
+    #[tokio::test]
+    async fn pages_past_one_step_come_back_on_the_passes_after_the_last_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("backlog.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        let n = 2600u32;
+        fill_ledger(&store, n, BatchState::Superseded).await;
+        let before = pool_pragma(&store, "PRAGMA page_count").await;
+        assert!(
+            before > 2048 + 300,
+            "{n} rows of 2 KiB take only {before} pages: too few to need two steps"
         );
 
-        // The pages were reclaimable all along: the next prune that deletes
-        // a row returns them with its own.
-        sqlx::query("UPDATE batches SET state = ? WHERE batch_id = ?")
-            .bind(BatchState::Superseded.as_str())
-            .bind(&kept[0])
-            .execute(&store.pool)
-            .await
-            .unwrap();
         let deleted = store
-            .prune_listed("2031-01-01T00:00:00Z", &kept)
+            .prune_committed_history("2031-01-01T00:00:00Z", 10_000)
             .await
             .unwrap();
-        assert_eq!(deleted, 1);
-        let after = pool_pragma(&store, "PRAGMA freelist_count").await;
-        assert_eq!(
-            after, 0,
-            "a prune that deleted a row left {after} pages on the freelist, from {free}"
+        assert_eq!(deleted, u64::from(n));
+        let left = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert!(
+            left > 0,
+            "one prune returned every page of {before}: the test needs a backlog past one step"
         );
+
+        for pass in 1..=3 {
+            let deleted = store
+                .prune_committed_history("2031-01-01T00:00:00Z", 10_000)
+                .await
+                .unwrap();
+            assert_eq!(deleted, 0, "pass {pass}");
+        }
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        let pages = pool_pragma(&store, "PRAGMA page_count").await;
+        assert_eq!(
+            free, 0,
+            "passes that deleted nothing left {free} of the {left} pages the last prune left \
+             on the freelist ({pages} pages)"
+        );
+        assert!(pages * 4 < before, "{pages} pages, from {before}");
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(check, "ok");
     }
 
     /// #726: a ledger an earlier release created (`auto_vacuum = NONE`)

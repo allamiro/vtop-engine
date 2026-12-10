@@ -427,6 +427,11 @@ pub trait StateStore: Send + Sync {
     /// predicate at the moment of deletion - so every deleted row was listed,
     /// and a listed row that has since become the newest of its path stays.
     /// Returns the number deleted.
+    ///
+    /// A prune pass that found no candidate calls this with an empty list:
+    /// it deletes nothing, and a backend may finish maintenance an earlier
+    /// prune left (the SQLite store returns the freed pages still on its
+    /// freelist, #726).
     async fn prune_listed(&self, older_than: &str, batch_ids: &[String]) -> Result<u64, VtopError>;
 
     /// Append an audit record row to `audit_events` (#694), chained to the
