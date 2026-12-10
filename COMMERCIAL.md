@@ -65,7 +65,8 @@ Contributions to the core are accepted only with a written contributor
 agreement, because the core is also offered under a commercial license and
 the Licensor cannot offer someone else's contribution under other terms
 without their agreement — see [CONTRIBUTING.md](CONTRIBUTING.md).
-Contributions to `ee/` require the same.
+Contributions to `ee/` require a separate written agreement
+([LICENSE-EE](LICENSE-EE), section 5).
 
 ## Getting commercial terms
 
