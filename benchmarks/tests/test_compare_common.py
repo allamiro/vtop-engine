@@ -1032,8 +1032,13 @@ def test_a_laptop_plan_on_a_cloud_instance_is_refused_without_a_host_class(kind,
     assert ("the smoke plan is labelled laptop but this host is c6i.4xlarge; pass --host-class dedicated or hosted"
             in capsys.readouterr().err)
     assert main(["--plan", "smoke", "--host-class", "dedicated", "--dry-run"]) == 0
+    # Saying `laptop` outright is the same mislabel, not a way past the refusal (review of #976).
+    assert main(["--plan", "smoke", "--host-class", "laptop", "--dry-run"]) == 2
+    assert ("--host-class laptop was given but this host is c6i.4xlarge; pass --host-class dedicated or hosted"
+            in capsys.readouterr().err)
     monkeypatch.setattr(hostmeta, "instance_type", lambda *a, **k: hostmeta.UNKNOWN)
     assert main(["--plan", "smoke", "--dry-run"]) == 0  # a laptop, or a runner that is not EC2
+    assert main(["--plan", "smoke", "--host-class", "laptop", "--dry-run"]) == 0
 
 
 @pytest.mark.parametrize("kind", ["archive", "link", "spool"])

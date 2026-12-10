@@ -607,8 +607,7 @@ def main(argv: list[str] | None = None) -> int:
             if unknown:
                 raise plans.PlanRefused(f"--tools names {unknown}, not in the plan's {plan['systems']}")
             plan["systems"] = [system for system in plan["systems"] if system in wanted]
-        if not args.resume:
-            environment.check_host_class(plan, args.host_class)
+        environment.check_host_class(plan, args.host_class)  # a resume too: it repeats the run's arguments
         if args.host_class:
             plan["host_class"] = args.host_class
         plans.check_plan(plan, KIND)

@@ -1290,7 +1290,8 @@ What a refusal means on the day:
   an assumed one. **`worktree_dirty`** ignores untracked files under `benchmarks/*/results/` (another run's
   output); a modified tracked file, results included, still counts.
 - **Host class.** A `laptop`-class plan (the smokes) is refused on a host whose EC2 instance type IMDSv2 names,
-  unless `--host-class dedicated` or `--host-class hosted` says which it is (archive, link and spool). The link
+  unless `--host-class dedicated` or `--host-class hosted` says which it is (archive, link and spool);
+  `--host-class laptop` there is refused too, and so is a resume of a run recorded as `laptop`. The link
   comparison probes the host's disk unless `--no-disk-probe` is given, as the archive and spool ones do; the
   GitHub-hosted workflow passes it, and a resume of a run that recorded no probe adds none.
 - **The S3 tap counts object PUTs.** K1 and K2 count a PUT only when it names a key below the bucket (an object,

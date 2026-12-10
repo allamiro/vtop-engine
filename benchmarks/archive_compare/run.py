@@ -945,8 +945,7 @@ def main(argv: list[str] | None = None) -> int:
             args.no_disk_probe = True  # a hosted run recorded no disk probe; its resume must not add one
     try:
         plan = plan_for(args, recorded)
-        if recorded is None:
-            environment.check_host_class(plan, args.host_class)
+        environment.check_host_class(plan, args.host_class)  # a resumed laptop plan too (plan_for kept its class)
         plans.check_plan(plan, KIND)
         check_hosted(plan)
         print(plans.describe(plan, KIND, args.cooldown_seconds))
