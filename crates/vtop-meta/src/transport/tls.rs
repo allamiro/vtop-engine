@@ -407,6 +407,87 @@ mod tests {
         );
     }
 
+    /// One handshake over loopback: the SERVER's verdict, with its error.
+    /// The client's own result is not the verdict, because under TLS 1.3 a
+    /// client finishes its side before the server has judged its
+    /// certificate; the client's stream is held until the server is done.
+    async fn server_verdict(acceptor: TlsAcceptor, connector: TlsConnector) -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor
+                .accept(tcp)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let client = async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            connector
+                .connect(server_name("localhost").unwrap(), tcp)
+                .await
+        };
+        let (verdict, _client) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("the handshake did not finish within 10 s");
+        verdict
+    }
+
+    /// Threat T1 (#730): the acceptor every metadata listener is built on
+    /// (`PeerServer::new` and `AdminServer::new` both call
+    /// `build_server_acceptor`) refuses, in the handshake, a client that
+    /// presents no certificate and one whose certificate its trust roots did
+    /// not issue, even under the Common Name of a trusted node. The trusted
+    /// client is accepted by the same acceptor, so a refusal is the
+    /// certificate and not a broken listener.
+    #[tokio::test]
+    async fn the_server_acceptor_refuses_no_client_certificate_and_one_from_another_ca() {
+        let (server, client) = mutual_material();
+        let server_leaf = server.certificate_chain[0].clone();
+        let acceptor = build_server_acceptor(server).unwrap();
+        let mut trusts_server = RootCertStore::empty();
+        trusts_server.add(server_leaf).unwrap();
+
+        let accepted =
+            server_verdict(acceptor.clone(), build_client_connector(client).unwrap()).await;
+        assert!(
+            accepted.is_ok(),
+            "the client whose certificate the server trusts must be accepted"
+        );
+
+        let bare = ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(trusts_server.clone())
+            .with_no_client_auth();
+        let refused = server_verdict(acceptor.clone(), TlsConnector::from(Arc::new(bare))).await;
+        // Refused for the reason named, not for any handshake failure:
+        // rustls's `NoCertificatesPresented`.
+        assert!(
+            matches!(&refused, Err(error) if error.contains("peer sent no certificates")),
+            "a client with no certificate must be refused for presenting none: {refused:?}"
+        );
+
+        // CN "2" is the trusted client's name; the key and issuer are not.
+        let (stranger_leaf, stranger_key) = cert_for_cn("2");
+        let stranger = TlsMaterial {
+            certificate_chain: vec![stranger_leaf],
+            private_key: stranger_key,
+            trust_roots: trusts_server,
+        };
+        let refused = server_verdict(acceptor, build_client_connector(stranger).unwrap()).await;
+        // rustls's `InvalidCertificate`: the chain does not lead to a root
+        // the server trusts.
+        assert!(
+            matches!(&refused, Err(error) if error.contains("invalid peer certificate")),
+            "a client certificate from a CA the server does not trust must be refused as an \
+             invalid certificate: {refused:?}"
+        );
+    }
+
     #[test]
     fn assert_peer_identity_checks_expected_id() {
         let (der, _) = cert_for_cn("3");
