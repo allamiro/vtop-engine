@@ -5015,13 +5015,37 @@ mod stream_wait_tests {
         }
     }
 
-    /// An address nothing listens on: bound, read, and released, so a dial
-    /// is refused at once — a peer that is down, not one that is slow.
-    pub(super) async fn closed_port() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        addr
+    /// An address nothing listens on, held for as long as the value lives:
+    /// a dial to it is refused at once — a peer that is down, not one that
+    /// is slow.
+    ///
+    /// The port is BOUND but never listened on, and the socket is kept, not
+    /// dropped. Releasing it (as this helper used to) let another test in
+    /// the same binary bind the same ephemeral port for its own replica or
+    /// native server a few milliseconds later; on a plaintext plane, with no
+    /// lineage attached yet, the leader's driver then completed a version
+    /// hello with that server and counted the "dead" peer as connected. The
+    /// v0.12.0-rc.2 release run (48431704686) failed that way: the build with
+    /// both peers "down" found a quorum after 159 ms. A port held by a socket
+    /// without `SO_REUSEADDR` is skipped by every `bind(0)`, refused to a
+    /// listener that asks for it (tokio's sets `SO_REUSEADDR`, which only
+    /// shares a port when both sockets set it), and never chosen as a dial's
+    /// source port, so nothing can answer on it while the test runs.
+    pub(super) struct ClosedPort {
+        _held: tokio::net::TcpSocket,
+        pub(super) addr: std::net::SocketAddr,
+    }
+
+    pub(super) fn closed_port() -> ClosedPort {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        ClosedPort {
+            _held: socket,
+            addr,
+        }
     }
 
     /// A real follower on the replica plane: the stream to it connects the
@@ -5086,7 +5110,8 @@ mod stream_wait_tests {
         let follower_dir = tempfile::tempdir().unwrap();
         let (live, _stop) = live_follower(follower_dir.path()).await;
         let config = candidate_config(leader_dir.path());
-        let peers = vec![peer(LIVE_PEER, live), peer(DEAD_PEER, closed_port().await)];
+        let dead = closed_port();
+        let peers = vec![peer(LIVE_PEER, live), peer(DEAD_PEER, dead.addr)];
 
         let started = Instant::now();
         let built = build_leader_phase(
@@ -5166,11 +5191,14 @@ mod stream_wait_tests {
             .unwrap();
         let leader_dir = tempfile::tempdir().unwrap();
         let config = candidate_config(leader_dir.path());
+        // Held to the end of the test: the streams keep dialling after the
+        // build returns, and the quorum write below must find them down too.
+        let (dead, other_dead) = (closed_port(), closed_port());
         let ((built, took), logs) = capture_logs(|| {
             runtime.block_on(async {
                 let peers = vec![
-                    peer(DEAD_PEER, closed_port().await),
-                    peer(OTHER_DEAD_PEER, closed_port().await),
+                    peer(DEAD_PEER, dead.addr),
+                    peer(OTHER_DEAD_PEER, other_dead.addr),
                 ];
                 let started = Instant::now();
                 let built = build_leader_phase(
@@ -5574,7 +5602,8 @@ mod stream_wait_tests {
             let follower_dir = tempfile::tempdir().unwrap();
             let (live, _stop, follower) = live_follower_with_log(follower_dir.path()).await;
             let config = candidate_config(leader_dir.path());
-            let peers = vec![peer(LIVE_PEER, live), peer(DEAD_PEER, closed_port().await)];
+            let dead = closed_port();
+            let peers = vec![peer(LIVE_PEER, live), peer(DEAD_PEER, dead.addr)];
 
             // The gateway a candidate builds at startup, before any role.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
