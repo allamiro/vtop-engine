@@ -9,13 +9,14 @@
 #
 # CHAOS_SCENARIOS="04 05b 23" runs only the scenarios whose number is listed
 # (the part of the file name before the first `-`); a number that names no
-# scenario is an error, so a typo cannot run nothing and pass.
+# scenario, a number given twice, or a list with no number at all is an error,
+# so a typo cannot run nothing and pass.
 #
 # CHAOS_GROUP_COMMIT=on (lib.sh) turns group commit on in every leader,
-# standalone and candidate config (#752). With CHAOS_WORKDIR set, a scenario
-# that passes is also required to have a data node log saying group commit was
-# on, so a scenario whose configs the switch never reached fails here instead
-# of passing as evidence it is not.
+# standalone and candidate config (#752). It needs CHAOS_WORKDIR: a scenario
+# that passes is also required to have a data node log, written by this run,
+# saying group commit was on, so a scenario whose configs the switch never
+# reached fails here instead of passing as evidence it is not.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,21 +39,50 @@ if [[ -n "${CHAOS_SCENARIOS:-}" ]]; then
       echo "CHAOS_SCENARIOS names '$wanted', and no scenario is numbered that; the numbers are: $(for s in "${SCENARIOS[@]}"; do n="$(basename "$s")"; printf '%s ' "${n%%-*}"; done)" >&2
       exit 2
     fi
+    # A repeat would run the scenario twice in one CHAOS_WORKDIR directory.
+    for already in ${SELECTED[@]+"${SELECTED[@]}"}; do
+      if [[ "$already" == "$found" ]]; then
+        echo "CHAOS_SCENARIOS names '$wanted' more than once" >&2
+        exit 2
+      fi
+    done
     SELECTED+=("$found")
   done
+  if ((${#SELECTED[@]} == 0)); then
+    echo "CHAOS_SCENARIOS must name at least one scenario number" >&2
+    exit 2
+  fi
   SCENARIOS=("${SELECTED[@]}")
 fi
 
 if [[ "${CHAOS_GROUP_COMMIT:-}" == "on" && -z "${CHAOS_WORKDIR:-}" ]]; then
-  echo "note: CHAOS_GROUP_COMMIT=on without CHAOS_WORKDIR: the scenarios' logs are deleted, so this run cannot check that group commit was on in each"
+  echo "CHAOS_GROUP_COMMIT=on needs CHAOS_WORKDIR: without it the scenarios' logs are deleted, and no run can check that group commit was on in each" >&2
+  exit 2
 fi
+
+# group_commit_logged <dir> <since>: a `.log` under <dir>, written after the
+# file <since> was, says a leader ran with group commit on. Only logs this run
+# wrote count, so a reused CHAOS_WORKDIR cannot pass on an earlier run's logs.
+group_commit_logged() {
+  local log
+  while IFS= read -r -d '' log; do
+    grep -qs "group commit on for range" "$log" && return 0
+  done < <(find "$1" -name '*.log' -newer "$2" -print0 2>/dev/null)
+  return 1
+}
 
 for scenario in "${SCENARIOS[@]}"; do
   name="$(basename "$scenario")"
   echo "=== $name ==="
   scenario_workdir=""
+  started=""
   if [[ -n "${CHAOS_WORKDIR:-}" ]]; then
     scenario_workdir="${CHAOS_WORKDIR%/}/${name%.sh}"
+    started="${CHAOS_WORKDIR%/}/.${name%.sh}.started"
+    if ! { mkdir -p "${CHAOS_WORKDIR%/}" && touch "$started"; }; then
+      echo "cannot write $started; set CHAOS_WORKDIR to a writable directory" >&2
+      exit 2
+    fi
   fi
   # Exit 77 is a SKIP: the scenario needs something this run did not provide
   # (scenario 22: a previous release's binary; scenario 28: an Apache Kafka
@@ -64,15 +94,15 @@ for scenario in "${SCENARIOS[@]}"; do
   else
     bash "$scenario" || code=$?
   fi
-  # The switch reached a leader: some node of the scenario logged the line
-  # every leader with group commit on writes at startup (data_node.rs,
-  # `with_configured_group_commit`). Every `.log` under the scenario's
-  # directory, not only its top-level `logs/`: a scenario that runs several
-  # clusters gives each its own directory (33 runs one per client, under
-  # `<client>/logs/`).
-  if [[ "$code" == 0 && "${CHAOS_GROUP_COMMIT:-}" == "on" && -n "$scenario_workdir" ]] \
-    && ! grep -rqs --include='*.log' "group commit on for range" "$scenario_workdir"; then
-    echo "[$name] FAIL: passed, but no log under $scenario_workdir says \"group commit on for range\": CHAOS_GROUP_COMMIT=on did not reach a node that took produce requests, so this run is no evidence about group commit" >&2
+  # The switch reached a leader: some node of the scenario logged the line a
+  # node with group commit on writes when it starts serving as leader
+  # (data_node.rs, `with_configured_group_commit`). Every `.log` under the
+  # scenario's directory, not only its top-level `logs/`: a scenario that runs
+  # several clusters gives each its own directory (33 runs one per client,
+  # under `<client>/logs/`).
+  if [[ "$code" == 0 && "${CHAOS_GROUP_COMMIT:-}" == "on" ]] \
+    && ! group_commit_logged "$scenario_workdir" "$started"; then
+    echo "[$name] FAIL: passed, but no log this run wrote under $scenario_workdir says \"group commit on for range\": CHAOS_GROUP_COMMIT=on did not reach a node that took produce requests, so this run is no evidence about group commit" >&2
     code=1
   fi
   case "$code" in
