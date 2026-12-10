@@ -476,6 +476,9 @@ def test_verify_fault_refuses_a_tool_the_tap_saw_issue_no_get():
     assert reason is not None
     for part in ("vtop strong", "0 object GETs", "18 HEAD", "12 PUT", "nothing to corrupt", "committed past"):
         assert part in reason, (part, reason)
+    # The tap counts only GETs it answered under 300, so the reason states that count and nothing about how the
+    # tool verifies an upload.
+    assert "success status" in reason and "does not read the object back" not in reason
 
 
 def test_verify_fault_scores_a_tool_that_did_issue_gets():
