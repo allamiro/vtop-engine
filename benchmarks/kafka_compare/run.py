@@ -632,6 +632,9 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
             **{f"vtop_leader_group_commit_{name}": text for name, text in (group_commit_configs or {}).items()},
             "vtop_follower_1": _read(os.path.join(HERE, "vtop", "follower-1.yaml")),
             "vtop_follower_2": _read(os.path.join(HERE, "vtop", "follower-2.yaml")),
+            # Kafka's end-to-end `fsync-parity` runs layer this file over the base one (`compose_files`).
+            **({"kafka_fsync_parity_override": _read(os.path.join(HERE, "compose.kafka.fsync-parity.yml"))}
+               if "fsync-parity" in (matrix.get("e2e") or {}).get("extra_profiles", []) else {}),
         },
         "observed": {},
         "events": [],

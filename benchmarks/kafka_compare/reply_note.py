@@ -61,6 +61,7 @@ _K = "benchmarks/kafka_compare/"
 KAFKA_FILES: dict[str, dict[str, tuple[str, str]]] = {
     "throughput": {
         "kafka_compose": ("Apache Kafka", _K + "compose.kafka.yml"),
+        "kafka_fsync_parity_override": ("Apache Kafka", _K + "compose.kafka.fsync-parity.yml"),
         "vtop_compose": ("VTOP", _K + "compose.vtop.yml"),
         "vtop_leader": ("VTOP", _K + "vtop/leader.yaml"),
         "vtop_follower_1": ("VTOP", _K + "vtop/follower-1.yaml"),
@@ -104,10 +105,21 @@ KAFKA_CODE: dict[str, tuple[Tool, ...]] = {
 }
 
 
+def _ran_fsync_parity(env: Mapping[str, object]) -> bool:
+    """Whether a throughput run's end-to-end stage ran Kafka under `fsync-parity`, which layers
+    compose.kafka.fsync-parity.yml over the base file (run.py `compose_files`)."""
+    matrix = env.get("matrix")
+    e2e = matrix.get("e2e") if isinstance(matrix, Mapping) else None
+    return isinstance(e2e, Mapping) and "fsync-parity" in (e2e.get("extra_profiles") or [])
+
+
 def kafka_tools(page: str, env: Mapping[str, object]) -> list[Tool]:
     """The tools of one Kafka comparison page: the committed files the run recorded under `configs`, then the
-    code that sets the client and the faults."""
-    recorded = (env.get("configs") or {})
+    code that sets the client and the faults. A throughput run recorded before run.py wrote the `fsync-parity`
+    override under `configs` still used it when its matrix ran that profile, so it is listed for such a run too."""
+    recorded = dict(env.get("configs") or {})
+    if page == "throughput" and _ran_fsync_parity(env):
+        recorded.setdefault("kafka_fsync_parity_override", "")
     order: list[str] = []
     files: dict[str, list[str]] = {}
     for key in recorded:
