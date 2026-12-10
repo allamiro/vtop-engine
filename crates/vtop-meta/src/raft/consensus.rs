@@ -257,10 +257,7 @@ impl OpenraftConsensus {
         command: MetadataCommand,
         caller: &ProposalCaller,
     ) -> ConsensusResult<MetadataCommand> {
-        use crate::command::{
-            Attribution, CommandActor, ATTRIBUTED_COMMANDS_FEATURE_LEVEL, MAX_ACTOR_NAME_BYTES,
-        };
-        use crate::transport::authz::AdminIdentity;
+        use crate::command::ATTRIBUTED_COMMANDS_FEATURE_LEVEL;
         if !crate::audit::is_attributed_when_audited(&caller.identity, &command) {
             return Ok(command);
         }
@@ -300,9 +297,25 @@ impl OpenraftConsensus {
             }
             return Ok(command);
         }
+        Ok(MetadataCommand::Attributed {
+            attribution: self.attribution_of(caller, metrics.id)?,
+            subject: Box::new(command),
+        })
+    }
+
+    /// What the leader `vouched_by` records about `caller` (#706): the
+    /// verified identity, the address the connection came from, itself, and
+    /// its own clock. A certificate name the record cannot hold is refused,
+    /// not truncated: a record that names someone else is worse than none,
+    /// and nothing is run unrecorded.
+    fn attribution_of(
+        &self,
+        caller: &ProposalCaller,
+        vouched_by: u64,
+    ) -> ConsensusResult<crate::command::Attribution> {
+        use crate::command::{Attribution, CommandActor, MAX_ACTOR_NAME_BYTES};
+        use crate::transport::authz::AdminIdentity;
         let actor = match &caller.identity {
-            // Refused, not truncated: a record that names someone else is
-            // worse than none, and the command is not run unrecorded.
             AdminIdentity::Named(name) if name.is_empty() || name.len() > MAX_ACTOR_NAME_BYTES => {
                 return Err(ConsensusError::Refused(format!(
                     "refused: the certificate's common name is {} bytes and the replicated \
@@ -317,15 +330,88 @@ impl OpenraftConsensus {
             AdminIdentity::MetaNode(id) => CommandActor::MetaNode(*id),
             AdminIdentity::Anonymous => CommandActor::Anonymous,
         };
-        Ok(MetadataCommand::Attributed {
-            attribution: Attribution {
-                actor,
-                peer: caller.peer,
-                vouched_by: metrics.id,
-                recorded_at_ms: self.leader_now_ms(),
-            },
-            subject: Box::new(command),
+        Ok(Attribution {
+            actor,
+            peer: caller.peer,
+            vouched_by,
+            recorded_at_ms: self.leader_now_ms(),
         })
+    }
+
+    /// Before a learner is added or the voters changed, commit who asked
+    /// (#706, feature level 10): an attributed membership intent with the
+    /// client's request id (a fresh one for the older frames), and only once
+    /// it is committed may the change start. Returns the intent's log id;
+    /// `None` below the level, where the actor stays in the endpoint's
+    /// record only, and for a façade without applied state.
+    ///
+    /// Only a leader records it, as only a leader wraps a command: a
+    /// follower at the level sends the client to the leader. Below the level
+    /// nothing is written, so a voter that predates subject 2 is never sent
+    /// one (the raise to 10 waits for every member, #758).
+    ///
+    /// Two entries, not one: openraft commits a membership change as an
+    /// entry of its own, which carries no actor. If the intent cannot be
+    /// committed the change is not started and the membership is unchanged.
+    /// If the intent commits and the change then fails (or this leader loses
+    /// office in between), the tail holds an intent with no membership entry
+    /// after it: who asked is still true, and the endpoint's record and the
+    /// absence of the entry say the change did not happen. A retry with the
+    /// same request id records the intent once (the dedup table) and starts
+    /// the change again.
+    async fn record_membership_intent(
+        &self,
+        change: crate::command::MembershipChange,
+        request_id: Option<Uuid>,
+        caller: &ProposalCaller,
+    ) -> TransportResult<Option<WireLogId>> {
+        use crate::command::{CommandEnvelope, MEMBERSHIP_INTENT_FEATURE_LEVEL};
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let enabled = store.with_storage(|storage| storage.state().feature_level());
+        if enabled < MEMBERSHIP_INTENT_FEATURE_LEVEL {
+            return Ok(None);
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(to_transport_error(ConsensusError::NotLeader {
+                leader: metrics.current_leader.map(MetaNodeId),
+            }));
+        }
+        let operation = change.operation_name();
+        let intent = MetadataCommand::Attributed {
+            attribution: self
+                .attribution_of(caller, metrics.id)
+                .map_err(to_transport_error)?,
+            subject: Box::new(MetadataCommand::MembershipIntent {
+                env: CommandEnvelope {
+                    request_id: request_id.unwrap_or_else(Uuid::new_v4),
+                    issued_at_ms: self.leader_now_ms(),
+                },
+                change,
+            }),
+        };
+        let the_request = request_id
+            .map(|id| format!("; request {id} is in the endpoint's audit record"))
+            .unwrap_or_default();
+        match Consensus::propose(self, intent).await {
+            Ok(receipt) => match receipt.response {
+                MetadataResponse::Rejected(error) => Err(TransportError::Refused(format!(
+                    "{operation} was not started: the state machine rejected its audit entry \
+                     at log index {} ({error}). Membership is unchanged{the_request}",
+                    receipt.log_id.index
+                ))),
+                _ => Ok(Some(receipt.log_id)),
+            },
+            // The client asks the leader, which records the intent there.
+            Err(error @ ConsensusError::NotLeader { .. }) => Err(to_transport_error(error)),
+            Err(error) => Err(TransportError::Refused(format!(
+                "{operation} was not started: its audit entry was not confirmed committed \
+                 ({error}). Membership is unchanged. Retry once a leader is reachable\
+                 {the_request}"
+            ))),
+        }
     }
 
     /// Ask the metadata members through `probe` before a raise to a level
@@ -1636,6 +1722,39 @@ impl AdminHandler for OpenraftConsensus {
             .response)
     }
 
+    async fn cluster_change_as(
+        &self,
+        change: AdminClusterChange,
+        request_id: Option<Uuid>,
+        caller: &ProposalCaller,
+    ) -> TransportResult<ClusterChangeDone> {
+        use crate::command::MembershipChange;
+        // Who asked is committed before the change starts (#706, level 10).
+        // A bootstrap has none: it runs before any level exists.
+        let intent = match &change {
+            AdminClusterChange::Init(_) => None,
+            AdminClusterChange::AddLearner(request) => Some(MembershipChange::AddLearner {
+                node_id: request.node_id,
+            }),
+            AdminClusterChange::ChangeMembership(request) => {
+                Some(MembershipChange::ChangeMembership {
+                    voters: request.voters.clone(),
+                    retain_removed_as_learners: request.retain_removed_as_learners,
+                })
+            }
+        };
+        let intent_log_id = match intent {
+            Some(intent) => {
+                self.record_membership_intent(intent, request_id, caller)
+                    .await?
+            }
+            None => None,
+        };
+        let mut done = AdminHandler::cluster_change(self, change).await?;
+        done.intent_log_id = intent_log_id;
+        Ok(done)
+    }
+
     async fn cluster_change(
         &self,
         change: AdminClusterChange,
@@ -1651,6 +1770,7 @@ impl AdminHandler for OpenraftConsensus {
                 Ok(ClusterChangeDone {
                     response,
                     log_id: Some(audit_log_id(openraft::LogId::default())),
+                    intent_log_id: None,
                 })
             }
             AdminClusterChange::AddLearner(request) => {
@@ -1689,6 +1809,7 @@ impl OpenraftConsensus {
         Ok(ClusterChangeDone {
             response: self.current_membership()?,
             log_id: Some(audit_log_id(written.log_id)),
+            intent_log_id: None,
         })
     }
 
@@ -1711,6 +1832,7 @@ impl OpenraftConsensus {
         Ok(ClusterChangeDone {
             response: self.current_membership()?,
             log_id: Some(audit_log_id(written.log_id)),
+            intent_log_id: None,
         })
     }
 }

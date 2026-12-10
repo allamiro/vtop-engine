@@ -94,7 +94,23 @@ pub trait AdminHandler: Send + Sync {
         Ok(ClusterChangeDone {
             response,
             log_id: None,
+            intent_log_id: None,
         })
+    }
+    /// [`AdminHandler::cluster_change`] on behalf of `caller`, with the
+    /// client's request id when it sent one (#706). A handler that records
+    /// who asked for a membership change (the replicated log's membership
+    /// intent, from feature level 10) commits that first; the default runs
+    /// the change as it is, which is every handler's behaviour below that
+    /// level.
+    async fn cluster_change_as(
+        &self,
+        change: AdminClusterChange,
+        request_id: Option<uuid::Uuid>,
+        caller: &ProposalCaller,
+    ) -> TransportResult<ClusterChangeDone> {
+        let _ = (request_id, caller);
+        self.cluster_change(change).await
     }
     /// Linearizable read of a range's lease (#223).
     ///
@@ -190,6 +206,10 @@ pub struct ClusterChangeDone {
     /// The membership entry this operation committed; `None` when the
     /// handler cannot say.
     pub log_id: Option<WireLogId>,
+    /// The membership intent the leader committed before the change, naming
+    /// who asked (#706, feature level 10); `None` below the level, for a
+    /// bootstrap, and when the handler records none.
+    pub intent_log_id: Option<WireLogId>,
 }
 
 /// What [`AdminClient::cluster_change_or_older`] sent and got back.
@@ -918,6 +938,7 @@ async fn dispatch_admin(
                 handler,
                 authorizer,
                 identity,
+                caller,
                 AdminClusterChange::Init(request),
                 None,
             )
@@ -929,6 +950,7 @@ async fn dispatch_admin(
                 handler,
                 authorizer,
                 identity,
+                caller,
                 AdminClusterChange::AddLearner(request),
                 None,
             )
@@ -940,6 +962,7 @@ async fn dispatch_admin(
                 handler,
                 authorizer,
                 identity,
+                caller,
                 AdminClusterChange::ChangeMembership(request),
                 None,
             )
@@ -953,6 +976,7 @@ async fn dispatch_admin(
                 handler,
                 authorizer,
                 identity,
+                caller,
                 request.change,
                 Some(request.request_id),
             )
@@ -1025,6 +1049,7 @@ async fn audited_cluster_change(
     handler: &dyn AdminHandler,
     authorizer: &AdminAuthorizer,
     identity: &AdminIdentity,
+    caller: &ProposalCaller,
     change: AdminClusterChange,
     request_id: Option<uuid::Uuid>,
 ) -> TransportResult<VtpmFrame> {
@@ -1035,7 +1060,7 @@ async fn audited_cluster_change(
         crate::audit::emit(&record);
         return Err(TransportError::Unauthorized(refusal.message()));
     }
-    let result = handler.cluster_change(change).await;
+    let result = handler.cluster_change_as(change, request_id, caller).await;
     match &result {
         // The leader the client is sent to writes the record (review of #705).
         Err(TransportError::NotLeader { .. }) => {}
@@ -1048,6 +1073,14 @@ async fn audited_cluster_change(
             if let Some(log_id) = done.log_id {
                 record.log_index = Some(log_id.index);
                 record.log_term = Some(log_id.term);
+            }
+            // The intent that named who asked (#706, level 10): the record
+            // joins the replicas' applied records of it on this index, and
+            // their membership records on the one above.
+            if let Some(intent) = done.intent_log_id {
+                record
+                    .params
+                    .push(("intent_log_index", intent.index.to_string()));
             }
             crate::audit::emit(&record);
         }
@@ -3088,6 +3121,7 @@ mod tests {
                     membership: crate::storage::log::MetaMembership::default(),
                 },
                 log_id: Some(WireLogId { term: 3, index: 57 }),
+                intent_log_id: None,
             })
         }
         async fn read_range_lease(
@@ -3170,6 +3204,120 @@ mod tests {
         assert_eq!(records[0].outcome, crate::audit::AuditOutcome::Refused);
         assert_eq!(records[0].log_index, None);
         assert!(records[0].params.contains(&("voters", "1,2".to_owned())));
+        task.abort();
+    }
+
+    /// A handler that records a membership intent at log index 56 before
+    /// the change at 57 (#706, level 10), and remembers who it was told
+    /// asked, with which request id.
+    #[derive(Default)]
+    struct IntentMembership {
+        asked: Mutex<Vec<(Option<Uuid>, ProposalCaller)>>,
+    }
+
+    #[async_trait]
+    impl AdminHandler for IntentMembership {
+        async fn status(&self) -> TransportResult<AdminStatusResponse> {
+            Ok(stub_status(MetaNodeId(1)))
+        }
+        async fn propose(&self, _: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn init(&self, _: Vec<u64>) -> TransportResult<AdminMembershipResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn add_learner(&self, _: u64) -> TransportResult<AdminMembershipResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn change_membership(
+            &self,
+            _: Vec<u64>,
+            _: bool,
+        ) -> TransportResult<AdminMembershipResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn cluster_change_as(
+            &self,
+            _: AdminClusterChange,
+            request_id: Option<Uuid>,
+            caller: &ProposalCaller,
+        ) -> TransportResult<ClusterChangeDone> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((request_id, caller.clone()));
+            Ok(ClusterChangeDone {
+                response: AdminMembershipResponse {
+                    membership: crate::storage::log::MetaMembership::default(),
+                },
+                log_id: Some(WireLogId { term: 3, index: 57 }),
+                intent_log_id: Some(WireLogId { term: 3, index: 56 }),
+            })
+        }
+        async fn read_range_lease(
+            &self,
+            _: AdminReadRangeLeaseRequest,
+        ) -> TransportResult<AdminReadRangeLeaseResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+        async fn read_segment_placement(
+            &self,
+            _: AdminReadSegmentPlacementRequest,
+        ) -> TransportResult<AdminReadSegmentPlacementResponse> {
+            Err(TransportError::Protocol("unused".to_owned()))
+        }
+    }
+
+    /// #706, level 10: the endpoint hands the handler who asked (the
+    /// certificate's identity and the connection's address, never anything
+    /// from the frame) and the client's request id, so the leader can commit
+    /// the intent under them; and its record names the intent's log index
+    /// beside the membership entry's, so it joins both of the replicas'
+    /// applied records. The older form hands no request id.
+    #[tokio::test]
+    async fn a_membership_change_is_run_on_behalf_of_the_caller_and_names_its_intent() {
+        let audit = crate::audit::Recording::installed();
+        let (client, handler, task) = live_endpoint_with(
+            AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
+            "ops-alice",
+            Arc::new(IntentMembership::default()),
+        )
+        .await;
+        let request_id = Uuid::new_v4();
+        client
+            .cluster_change(
+                request_id,
+                AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+                    voters: vec![1, 2, 3],
+                    retain_removed_as_learners: false,
+                }),
+            )
+            .await
+            .unwrap();
+        client.add_learner(9_706_035).await.unwrap();
+        let asked = handler.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(asked[0].0, Some(request_id));
+        assert_eq!(asked[1].0, None, "the older form carries no request id");
+        for (_, caller) in &asked {
+            assert_eq!(
+                caller.identity,
+                AdminIdentity::Named("ops-alice".to_owned())
+            );
+            assert_eq!(caller.peer, Some("127.0.0.1".parse().unwrap()));
+        }
+        let records = audit.for_request(request_id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            (records[0].log_index, records[0].log_term),
+            (Some(57), Some(3))
+        );
+        assert!(
+            records[0]
+                .params
+                .contains(&("intent_log_index", "56".to_owned())),
+            "{records:?}"
+        );
         task.abort();
     }
 

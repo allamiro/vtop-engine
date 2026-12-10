@@ -2690,11 +2690,16 @@ fn print_audit_tail(
             }
         };
         let Some(event) = crate::audit::tail_event(apply_index, record, *served_by) else {
+            let what = match record.subject {
+                vtop_meta::AuditSubject::Command { kind } => format!("command kind {kind}"),
+                vtop_meta::AuditSubject::MembershipIntent { operation } => {
+                    format!("membership operation {operation}")
+                }
+            };
             eprintln!(
-                "warning: the entry at log index {apply_index} names command kind {}, which \
-                 this vtopctl does not know (a newer release's), and is not shown; upgrade \
-                 vtopctl to read it",
-                record.subject_kind
+                "warning: the entry at log index {apply_index} names {what}, which this \
+                 vtopctl does not know (a newer release's), and is not shown; upgrade vtopctl \
+                 to read it"
             );
             continue;
         };
@@ -2713,6 +2718,7 @@ fn print_audit_tail(
             let outcome = match record.outcome {
                 vtop_meta::AttributedOutcome::Applied => "applied",
                 vtop_meta::AttributedOutcome::Rejected { .. } => "rejected",
+                vtop_meta::AttributedOutcome::Recorded => "recorded",
             };
             writeln!(
                 out,
@@ -5333,7 +5339,7 @@ transport: plaintext
                     vouched_by: 1,
                     recorded_at_ms: 1_794_657_600_250,
                 },
-                subject_kind: 3,
+                subject: vtop_meta::AuditSubject::Command { kind: 3 },
                 subject_digest: [0x5a; 32],
                 outcome: vtop_meta::AttributedOutcome::Applied,
             },

@@ -1443,6 +1443,16 @@ Short procedures now; expand into a full ops runbook before go-live.
   and every metadata member must answer that it supports 9. Below 9 the actor
   is in the admin endpoint's audit record only. See
   [Auditing](operate/auditing.md).
+
+  Level 10 (#706) records who asked for a membership change: from it, the
+  leader commits an attributed membership intent (kind 40 with a new
+  subject) before an add-learner or a change of voters, and starts the
+  change only once the intent is committed; if it cannot be committed the
+  membership is unchanged. A bootstrap records none. A voter on a release
+  before 10 reads the intent as a newer format, so the raise waits for
+  every metadata member and every counted data node to report 10. Below 10
+  the actor of a membership change is in the admin endpoint's audit record
+  only.
   The check runs only on a leader on this release or later: raise once
   `vtopctl meta status` shows one leads, because an older leader proposes
   the raise unchecked. It runs when the raise is proposed, not when it is

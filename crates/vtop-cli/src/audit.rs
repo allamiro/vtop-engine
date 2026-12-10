@@ -282,18 +282,35 @@ pub fn client_record(command: &vtop_meta::MetadataCommand, outcome: Outcome) -> 
 /// when the proposer stamped one, else the leader's clock when it wrapped
 /// the command; never the time of the export.
 ///
-/// `None` for a command kind this build does not know: a newer release's,
-/// whose action it cannot name, so it is left out rather than guessed at
-/// (review of #996).
+/// A membership intent (feature level 10) is exported as
+/// `cluster.membership`, command `MembershipIntent`, with its `operation`,
+/// as a success: who asked was recorded. Whether the change committed is
+/// the membership entry's applied record to say, and the endpoint's record
+/// names both log indexes.
+///
+/// `None` for a command kind (or a membership operation) this build does
+/// not know: a newer release's, whose action it cannot name, so it is left
+/// out rather than guessed at (review of #996).
 pub fn tail_event(
     apply_index: u64,
     entry: &vtop_meta::AuditEntryRecord,
     served_by: u64,
 ) -> Option<AuditEvent> {
-    let (action, command) = vtop_meta::audit::tail_subject(entry.subject_kind)?;
+    let (action, command, operation) = match entry.subject {
+        vtop_meta::AuditSubject::Command { kind } => {
+            let (action, command) = vtop_meta::audit::tail_subject(kind)?;
+            (action, command, None)
+        }
+        vtop_meta::AuditSubject::MembershipIntent { operation } => {
+            let (action, command, operation) = vtop_meta::audit::tail_intent(operation)?;
+            (action, command, Some(operation))
+        }
+    };
     let action = action_of(action);
     let outcome = match entry.outcome {
-        vtop_meta::AttributedOutcome::Applied => Outcome::Success,
+        vtop_meta::AttributedOutcome::Applied | vtop_meta::AttributedOutcome::Recorded => {
+            Outcome::Success
+        }
         vtop_meta::AttributedOutcome::Rejected { .. } => Outcome::Failure,
     };
     let node = format!("meta-{served_by}");
@@ -308,6 +325,9 @@ pub fn tail_event(
     .request_id(entry.request_id)
     .log_index(apply_index)
     .param("command", command);
+    if let Some(operation) = operation {
+        event = event.param("operation", operation);
+    }
     for (name, value) in vtop_meta::audit::attribution_params(&entry.attribution) {
         event = event.param(name, value);
     }
@@ -853,7 +873,7 @@ mod tests {
         peer: Option<&str>,
         issued_at_ms: i64,
         recorded_at_ms: i64,
-        subject_kind: u16,
+        subject: vtop_meta::AuditSubject,
         outcome: vtop_meta::AttributedOutcome,
     ) -> vtop_meta::AuditEntryRecord {
         vtop_meta::AuditEntryRecord {
@@ -865,7 +885,7 @@ mod tests {
                 vouched_by: 1,
                 recorded_at_ms,
             },
-            subject_kind,
+            subject,
             subject_digest: [0x5a; 32],
             outcome,
         }
@@ -885,7 +905,7 @@ mod tests {
             Some("192.0.2.44"),
             1_794_657_600_000,
             1_794_657_600_250,
-            3,
+            vtop_meta::AuditSubject::Command { kind: 3 },
             vtop_meta::AttributedOutcome::Applied,
         );
         let rejected = tail_entry(
@@ -894,7 +914,7 @@ mod tests {
             None,
             0,
             1_794_657_900_125,
-            2,
+            vtop_meta::AuditSubject::Command { kind: 2 },
             vtop_meta::AttributedOutcome::Rejected { error_kind: 1 },
         );
         for (entry, apply_index, line) in [(&applied, 812, &lines[2]), (&rejected, 815, &lines[3])]
@@ -922,10 +942,53 @@ mod tests {
             None,
             0,
             1_794_657_600_250,
-            u16::MAX,
+            vtop_meta::AuditSubject::Command { kind: u16::MAX },
             vtop_meta::AttributedOutcome::Applied,
         );
         assert!(tail_event(816, &entry, 1).is_none());
+    }
+
+    /// #706, level 10: an exported tail entry of a membership intent is the
+    /// intent's committed record: `cluster.membership`, command
+    /// `MembershipIntent` with its operation, who asked, and a success,
+    /// since what the entry records is that the leader was asked. It reads
+    /// back as v1, and `--action cluster.membership` finds it beside the
+    /// endpoint's record of the same request.
+    #[test]
+    fn an_exported_tail_entry_of_a_membership_intent_names_who_asked() {
+        let entry = tail_entry(
+            "9a1f3c11-7e0b-4a51-b8ad-2b1f6c3d4e54",
+            "ops-alice",
+            Some("192.0.2.44"),
+            1_794_657_600_000,
+            1_794_657_600_250,
+            vtop_meta::AuditSubject::MembershipIntent { operation: 2 },
+            vtop_meta::AttributedOutcome::Recorded,
+        );
+        let event = tail_event(817, &entry, 1).expect("a known operation is exported");
+        let exported: serde_json::Value = serde_json::from_str(&event.to_json()).unwrap();
+        assert_eq!(exported["action"], "cluster.membership", "{exported}");
+        assert_eq!(exported["outcome"], "success", "{exported}");
+        assert_eq!(exported["params"]["command"], "MembershipIntent");
+        assert_eq!(exported["params"]["operation"], "change_membership");
+        assert_eq!(exported["params"]["requested_by"], "certificate:ops-alice");
+        assert_eq!(exported["params"]["requested_from"], "192.0.2.44");
+        assert!(matches!(
+            audit::read_record(&event.to_json()),
+            ReadRecord::V1(_)
+        ));
+
+        // An operation this build does not know is a later level's.
+        let newer = tail_entry(
+            "9a1f3c11-7e0b-4a51-b8ad-2b1f6c3d4e55",
+            "ops-alice",
+            None,
+            0,
+            1_794_657_600_250,
+            vtop_meta::AuditSubject::MembershipIntent { operation: 250 },
+            vtop_meta::AttributedOutcome::Recorded,
+        );
+        assert!(tail_event(818, &newer, 1).is_none());
     }
 
     #[test]

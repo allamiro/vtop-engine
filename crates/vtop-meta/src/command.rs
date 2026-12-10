@@ -141,7 +141,7 @@ pub const BASELINE_FEATURE_LEVEL: u32 = 3;
 /// behaviour on the recorded level, so every replica applies the same
 /// thing). `every_kind_newer_than_the_baseline_release_is_gated` catches a
 /// kind that forgets; the other two are on the author.
-pub const SUPPORTED_FEATURE_LEVEL: u32 = 9;
+pub const SUPPORTED_FEATURE_LEVEL: u32 = 10;
 
 /// The level at which a promotion report may carry a lineage verdict on each
 /// quorum answer (#577). Gated by PAYLOAD rather than by kind: the command is
@@ -198,6 +198,26 @@ pub const ATTRIBUTED_COMMANDS_FEATURE_LEVEL: u32 = 9;
 /// on the same raise as [`ATTRIBUTED_COMMANDS_FEATURE_LEVEL`].
 pub const HOLDER_RELEASE_FEATURE_LEVEL: u32 = 9;
 
+/// The level at which the leader records who asked for a membership change
+/// (#706): before it adds a learner or changes the voters, it commits an
+/// attributed entry whose subject is the change it is about to make
+/// ([`MetadataCommand::MembershipIntent`], subject tag 2 of kind 40), and
+/// only then starts the change.
+///
+/// A level of its own, not level 9's: level 9 shipped (v0.11.0) with
+/// subject 1 alone, and a voter of that release reads an unknown subject tag
+/// as a newer format. Committing subject 2 in a cluster already at 9 would
+/// stop every such voter. Below this level nothing changes: the leader
+/// writes no intent, and the actor of a membership change is in the
+/// endpoint's record only. A bootstrap never has an intent: it runs before
+/// any level exists.
+pub const MEMBERSHIP_INTENT_FEATURE_LEVEL: u32 = 10;
+
+/// Bound on the voters a membership intent records (#706): the admin plane's
+/// own bound on a membership request, so every change a client can ask for
+/// can be recorded.
+pub const MAX_INTENT_VOTERS: usize = 64;
+
 /// Bound on the operator name an attestation records (#636).
 pub const MAX_ATTESTATION_OPERATOR_BYTES: usize = 128;
 
@@ -219,6 +239,149 @@ const PEER_V6: u8 = 6;
 /// can add a subject (a membership change has no command to wrap) without a
 /// new kind; a tag this build does not know reads as a newer format.
 pub(crate) const SUBJECT_COMMAND: u8 = 1;
+/// What the attribution wraps: a membership change the leader is about to
+/// start (#706, [`MEMBERSHIP_INTENT_FEATURE_LEVEL`]).
+pub(crate) const SUBJECT_MEMBERSHIP_INTENT: u8 = 2;
+
+/// The membership operations an intent records. Closed: a tag this build
+/// does not know reads as a newer format ("membership operation").
+pub(crate) const MEMBERSHIP_OP_ADD_LEARNER: u8 = 1;
+pub(crate) const MEMBERSHIP_OP_CHANGE_MEMBERSHIP: u8 = 2;
+
+/// A membership change, as an intent records it (#706): what the leader was
+/// asked to do, before Raft does it. The membership entry Raft then commits
+/// is the change itself; the intent is who asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MembershipChange {
+    /// Add `node_id` as a learner.
+    AddLearner { node_id: u64 },
+    /// Make `voters` the voter set; 1..=[`MAX_INTENT_VOTERS`] ids.
+    ChangeMembership {
+        voters: Vec<u64>,
+        retain_removed_as_learners: bool,
+    },
+}
+
+impl MembershipChange {
+    /// The operation's tag: 1 add-learner, 2 change-membership.
+    pub fn operation(&self) -> u8 {
+        match self {
+            MembershipChange::AddLearner { .. } => MEMBERSHIP_OP_ADD_LEARNER,
+            MembershipChange::ChangeMembership { .. } => MEMBERSHIP_OP_CHANGE_MEMBERSHIP,
+        }
+    }
+
+    /// The operation's name in audit records, as the endpoint's record of
+    /// the same request names it.
+    pub fn operation_name(&self) -> &'static str {
+        match self {
+            MembershipChange::AddLearner { .. } => "add_learner",
+            MembershipChange::ChangeMembership { .. } => "change_membership",
+        }
+    }
+}
+
+/// The name of membership operation `operation` in audit records, or `None`
+/// for one this build does not know (#706): what an exported tail entry of
+/// an intent is recorded under.
+pub fn membership_operation_name(operation: u8) -> Option<&'static str> {
+    match operation {
+        MEMBERSHIP_OP_ADD_LEARNER => Some("add_learner"),
+        MEMBERSHIP_OP_CHANGE_MEMBERSHIP => Some("change_membership"),
+        _ => None,
+    }
+}
+
+/// `envelope | u8 operation | body`: the part of a kind-40 entry after
+/// subject tag 2, and what the tail's digest of an intent is taken over.
+/// Body: add-learner `u64 node id`; change-membership `u16 count` (1 to
+/// [`MAX_INTENT_VOTERS`]), the voter ids as `u64`, and `u8 retain` (0 or 1).
+pub(crate) fn encode_membership_intent(
+    out: &mut Vec<u8>,
+    env: &CommandEnvelope,
+    change: &MembershipChange,
+) -> Result<(), CodecError> {
+    encode_envelope(out, env);
+    put_u8(out, change.operation());
+    match change {
+        MembershipChange::AddLearner { node_id } => put_u64(out, *node_id),
+        MembershipChange::ChangeMembership {
+            voters,
+            retain_removed_as_learners,
+        } => {
+            if voters.is_empty() {
+                return Err(CodecError::InvalidValue {
+                    what: "membership intent voters",
+                    reason: "a voter set must not be empty",
+                });
+            }
+            if voters.len() > MAX_INTENT_VOTERS {
+                return Err(CodecError::BoundExceeded {
+                    what: "membership intent voters",
+                    actual: voters.len(),
+                    maximum: MAX_INTENT_VOTERS,
+                });
+            }
+            put_u16(out, voters.len() as u16);
+            for voter in voters {
+                put_u64(out, *voter);
+            }
+            put_u8(out, u8::from(*retain_removed_as_learners));
+        }
+    }
+    Ok(())
+}
+
+fn decode_membership_intent(reader: &mut Reader<'_>) -> Result<MetadataCommand, CodecError> {
+    let env = decode_envelope(reader)?;
+    let change = match reader.u8("membership operation")? {
+        MEMBERSHIP_OP_ADD_LEARNER => MembershipChange::AddLearner {
+            node_id: reader.u64("membership intent node id")?,
+        },
+        MEMBERSHIP_OP_CHANGE_MEMBERSHIP => {
+            // Bounded before anything is allocated.
+            let count = usize::from(reader.u16("membership intent voters")?);
+            if count == 0 {
+                return Err(CodecError::InvalidValue {
+                    what: "membership intent voters",
+                    reason: "a voter set must not be empty",
+                });
+            }
+            if count > MAX_INTENT_VOTERS {
+                return Err(CodecError::BoundExceeded {
+                    what: "membership intent voters",
+                    actual: count,
+                    maximum: MAX_INTENT_VOTERS,
+                });
+            }
+            let mut voters = Vec::with_capacity(count);
+            for _ in 0..count {
+                voters.push(reader.u64("membership intent voter")?);
+            }
+            let retain_removed_as_learners = match reader.u8("membership intent retain flag")? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(CodecError::InvalidValue {
+                        what: "membership intent retain flag",
+                        reason: "expected 0 or 1",
+                    })
+                }
+            };
+            MembershipChange::ChangeMembership {
+                voters,
+                retain_removed_as_learners,
+            }
+        }
+        other => {
+            return Err(CodecError::UnknownTag {
+                what: "membership operation",
+                tag: u32::from(other),
+            })
+        }
+    };
+    Ok(MetadataCommand::MembershipIntent { env, change })
+}
 
 /// Who asked the cluster to do something, as the serving leader verified it
 /// (#706). Never what the client declared: the only text is the certificate's
@@ -1737,6 +1900,20 @@ pub enum MetadataCommand {
         attribution: Attribution,
         subject: Box<MetadataCommand>,
     },
+    /// A membership change the leader is about to start, recorded so the
+    /// log says who asked for it (#706, [`MEMBERSHIP_INTENT_FEATURE_LEVEL`]).
+    ///
+    /// Only ever the subject of an [`MetadataCommand::Attributed`] entry
+    /// (subject tag 2): it has no command kind of its own, so it cannot be
+    /// encoded bare, and no client can send one (the admin endpoint refuses
+    /// an attributed proposal). Applying it changes nothing but the tail of
+    /// attributed commands; the membership entry Raft commits after it is
+    /// the change. Its request id is the client's (admin frame 33), so a
+    /// retry of the same request records the intent once.
+    MembershipIntent {
+        env: CommandEnvelope,
+        change: MembershipChange,
+    },
 }
 
 impl MetadataCommand {
@@ -1771,6 +1948,9 @@ impl MetadataCommand {
             MetadataCommand::Attributed { subject, .. } => {
                 ATTRIBUTED_COMMANDS_FEATURE_LEVEL.max(subject.feature_level())
             }
+            // Subject tag 2 of kind 40 (#706): a level-9 voter reads the tag
+            // as a newer format, so the wrapper that carries it is level 10.
+            MetadataCommand::MembershipIntent { .. } => MEMBERSHIP_INTENT_FEATURE_LEVEL,
             // Everything v0.4.0 already knew.
             _ => 1,
         }
@@ -1817,7 +1997,8 @@ impl MetadataCommand {
             | MetadataCommand::SetFeatureLevel { env, .. }
             | MetadataCommand::SetRangeReplicaSet { env, .. }
             | MetadataCommand::ReportNodeVersion { env, .. }
-            | MetadataCommand::AttestUnprovenPromotion { env, .. } => env,
+            | MetadataCommand::AttestUnprovenPromotion { env, .. }
+            | MetadataCommand::MembershipIntent { env, .. } => env,
             // The subject's: a retry of an attributed command dedups against
             // the original whoever asked.
             MetadataCommand::Attributed { subject, .. } => subject.envelope(),
@@ -2056,8 +2237,25 @@ impl MetadataCommand {
                 }
                 put_u16(&mut out, COMMAND_KIND_ATTRIBUTED);
                 attribution.encode_into(&mut out)?;
-                put_u8(&mut out, SUBJECT_COMMAND);
-                out.extend_from_slice(&subject.encode()?);
+                match &**subject {
+                    // Subject 2 (#706): the change, not a command.
+                    MetadataCommand::MembershipIntent { env, change } => {
+                        put_u8(&mut out, SUBJECT_MEMBERSHIP_INTENT);
+                        encode_membership_intent(&mut out, env, change)?;
+                    }
+                    command => {
+                        put_u8(&mut out, SUBJECT_COMMAND);
+                        out.extend_from_slice(&command.encode()?);
+                    }
+                }
+            }
+            // No kind of its own: an intent is only ever the subject of an
+            // attribution, which the arm above writes.
+            MetadataCommand::MembershipIntent { .. } => {
+                return Err(CodecError::InvalidValue {
+                    what: "membership intent",
+                    reason: "is recorded only as the subject of an attributed entry",
+                });
             }
             MetadataCommand::RegisterSealedSegment {
                 env,
@@ -2741,6 +2939,12 @@ impl MetadataCommand {
             COMMAND_KIND_ATTRIBUTED => {
                 let attribution = Attribution::decode_from(reader)?;
                 let subject_tag = reader.u8("attribution subject")?;
+                if subject_tag == SUBJECT_MEMBERSHIP_INTENT {
+                    return Ok(MetadataCommand::Attributed {
+                        attribution,
+                        subject: Box::new(decode_membership_intent(reader)?),
+                    });
+                }
                 if subject_tag != SUBJECT_COMMAND {
                     return Err(CodecError::UnknownTag {
                         what: "attribution subject",
@@ -4027,9 +4231,12 @@ pub(crate) mod tests {
                 segment_uuid: Uuid::from_u128(30),
                 expected_segment_generation: 2,
             },
+            // A fixed level, not SUPPORTED_FEATURE_LEVEL: these values are
+            // the committed fuzz seeds' (`fuzz_seeds.rs`), and a raise of the
+            // highest level must not rewrite every one of them (#706).
             MetadataCommand::SetFeatureLevel {
                 env: envelope(36),
-                feature_level: SUPPORTED_FEATURE_LEVEL,
+                feature_level: ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
             },
             MetadataCommand::SetRangeReplicaSet {
                 env: envelope(37),
@@ -4047,7 +4254,7 @@ pub(crate) mod tests {
                 node_uuid: Uuid::from_u128(10),
                 release: "0.8.0".to_owned(),
                 max_replica_protocol: 2,
-                supported_feature_level: SUPPORTED_FEATURE_LEVEL,
+                supported_feature_level: ATTRIBUTED_COMMANDS_FEATURE_LEVEL,
             },
             MetadataCommand::AcquireRangeLease {
                 env: envelope(31),
@@ -4629,6 +4836,210 @@ pub(crate) mod tests {
         }
     }
 
+    /// An attributed membership intent (#706, level 10).
+    fn intent(request: u128, change: MembershipChange) -> MetadataCommand {
+        attributed(
+            CommandActor::Named("ops-alice".to_owned()),
+            Some("10.0.0.7"),
+            MetadataCommand::MembershipIntent {
+                env: envelope(request),
+                change,
+            },
+        )
+    }
+
+    fn change_membership(voters: Vec<u64>) -> MembershipChange {
+        MembershipChange::ChangeMembership {
+            voters,
+            retain_removed_as_learners: true,
+        }
+    }
+
+    /// #706: a membership intent is subject 2 of kind 40, gated at level 10
+    /// (not 9: a level-9 voter reads subject 2 as a newer format). It round
+    /// trips for both operations, its request id is its own, and it is
+    /// audited as a membership change.
+    #[test]
+    fn a_membership_intent_round_trips_and_is_gated_at_level_10() {
+        const { assert!(MEMBERSHIP_INTENT_FEATURE_LEVEL > ATTRIBUTED_COMMANDS_FEATURE_LEVEL) };
+        assert_eq!(SUPPORTED_FEATURE_LEVEL, MEMBERSHIP_INTENT_FEATURE_LEVEL);
+        for (request, change, operation) in [
+            (
+                90,
+                MembershipChange::AddLearner { node_id: 4 },
+                "add_learner",
+            ),
+            (91, change_membership(vec![1, 2, 3]), "change_membership"),
+            (
+                92,
+                change_membership((1..=MAX_INTENT_VOTERS as u64).collect()),
+                "change_membership",
+            ),
+        ] {
+            let command = intent(request, change.clone());
+            let encoded = command.encode().unwrap();
+            assert_eq!(
+                u16::from_be_bytes([encoded[0], encoded[1]]),
+                COMMAND_KIND_ATTRIBUTED
+            );
+            assert_eq!(MetadataCommand::decode(&encoded).unwrap(), command);
+            assert_eq!(command.feature_level(), MEMBERSHIP_INTENT_FEATURE_LEVEL);
+            assert_eq!(command.envelope(), &envelope(request));
+            assert_eq!(change.operation_name(), operation);
+            assert_eq!(
+                membership_operation_name(change.operation()),
+                Some(operation)
+            );
+            let audit = crate::audit::command_audit(&command).expect("audited");
+            assert_eq!(audit.action, crate::audit::AuditAction::ClusterMembership);
+            assert!(audit.params.contains(&("operation", operation.to_owned())));
+            // A command for the authorizer like a membership request: the
+            // cluster's, never a node's.
+            assert_eq!(
+                crate::transport::authz::classify(&command).0,
+                crate::transport::authz::CommandClass::ClusterScoped
+            );
+            // Nothing about a lease to judge.
+            assert_eq!(command.lease_clock_skew(0), None);
+            assert_eq!(command.lease_duration_refusal(), None);
+        }
+        assert_eq!(membership_operation_name(0), None);
+        assert_eq!(membership_operation_name(3), None);
+    }
+
+    /// #706: an intent has no command kind of its own, so it is never
+    /// encoded bare: what a log holds is always the attributed entry.
+    #[test]
+    fn a_bare_membership_intent_does_not_encode() {
+        let bare = MetadataCommand::MembershipIntent {
+            env: envelope(93),
+            change: MembershipChange::AddLearner { node_id: 4 },
+        };
+        assert!(matches!(
+            bare.encode(),
+            Err(CodecError::InvalidValue {
+                what: "membership intent",
+                ..
+            })
+        ));
+    }
+
+    /// #706: the intent's voters are bounded on both sides before anything
+    /// is allocated, the retain flag is a boolean, an operation this build
+    /// does not know reads as a newer format (a later level's), and trailing
+    /// or missing bytes are malformed.
+    #[test]
+    fn a_membership_intent_is_bounded_and_an_unknown_operation_reads_as_newer() {
+        for voters in [vec![], (1..=MAX_INTENT_VOTERS as u64 + 1).collect()] {
+            let refused = intent(94, change_membership(voters)).encode();
+            assert!(
+                matches!(
+                    refused,
+                    Err(CodecError::InvalidValue {
+                        what: "membership intent voters",
+                        ..
+                    }) | Err(CodecError::BoundExceeded {
+                        what: "membership intent voters",
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+        let encoded = intent(95, change_membership(vec![1, 2, 3]))
+            .encode()
+            .unwrap();
+        // kind 2, actor 1 + 2 + 9, peer 1 + 4, vouched 8, at 8: the subject
+        // tag, then the envelope (16 + 8), the operation, the voter count.
+        let subject_at = 2 + 1 + 2 + 9 + 1 + 4 + 8 + 8;
+        assert_eq!(encoded[subject_at], SUBJECT_MEMBERSHIP_INTENT);
+        let operation_at = subject_at + 1 + 16 + 8;
+        assert_eq!(encoded[operation_at], MEMBERSHIP_OP_CHANGE_MEMBERSHIP);
+        let count_at = operation_at + 1;
+        assert_eq!(&encoded[count_at..count_at + 2], &[0, 3]);
+
+        let mut newer = encoded.clone();
+        newer[operation_at] = 0x7f;
+        let error = MetadataCommand::decode(&newer).unwrap_err();
+        assert_eq!(
+            error,
+            CodecError::UnknownTag {
+                what: "membership operation",
+                tag: 0x7f
+            }
+        );
+        assert!(crate::storage::is_newer_format(&error));
+
+        let mut empty = encoded.clone();
+        empty[count_at + 1] = 0;
+        assert!(matches!(
+            MetadataCommand::decode(&empty),
+            Err(CodecError::InvalidValue {
+                what: "membership intent voters",
+                ..
+            })
+        ));
+        let mut over = encoded.clone();
+        over[count_at] = 0xff;
+        over[count_at + 1] = 0xff;
+        assert!(matches!(
+            MetadataCommand::decode(&over),
+            Err(CodecError::BoundExceeded {
+                what: "membership intent voters",
+                actual: 0xffff,
+                ..
+            })
+        ));
+        let mut flag = encoded.clone();
+        *flag.last_mut().unwrap() = 2;
+        assert!(matches!(
+            MetadataCommand::decode(&flag),
+            Err(CodecError::InvalidValue {
+                what: "membership intent retain flag",
+                ..
+            })
+        ));
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        let error = MetadataCommand::decode(&trailing).unwrap_err();
+        assert!(!crate::storage::is_newer_format(&error), "{error:?}");
+        for cut in subject_at + 1..encoded.len() {
+            let error = MetadataCommand::decode(&encoded[..cut]).unwrap_err();
+            assert!(
+                !crate::storage::is_newer_format(&error),
+                "cut at {cut}: {error:?}"
+            );
+        }
+    }
+
+    /// #706: what a level-9 voter (v0.11.0 to v0.12.x) does with an intent.
+    /// It knows kind 40 with subject 1 only, and its decoder's subject arm
+    /// refuses any other tag as `UnknownTag { "attribution subject" }`,
+    /// which its store reports as a newer release, never as corruption. That
+    /// is why the intent is gated at level 10 and not 9.
+    #[test]
+    fn a_level_9_voter_reads_a_membership_intent_as_a_newer_format() {
+        let encoded = intent(96, MembershipChange::AddLearner { node_id: 4 })
+            .encode()
+            .unwrap();
+        let subject_at = 2 + 1 + 2 + 9 + 1 + 4 + 8 + 8;
+        assert_eq!(encoded[subject_at], SUBJECT_MEMBERSHIP_INTENT);
+        // Its decoder, word for word: one subject tag, and an error for any
+        // other.
+        let seen_by_a_level_9_voter = CodecError::UnknownTag {
+            what: "attribution subject",
+            tag: u32::from(encoded[subject_at]),
+        };
+        assert!(crate::storage::is_newer_format(&seen_by_a_level_9_voter));
+        assert!(matches!(
+            crate::storage::codec_corrupt(
+                std::path::Path::new("meta.log"),
+                &seen_by_a_level_9_voter
+            ),
+            crate::storage::MetaStoreError::NewerFormat { .. }
+        ));
+    }
+
     /// #706: what an older voter does with kind 40. The release before
     /// level 9 knows kinds 1..=39 and has one arm for anything else: an
     /// unknown kind, which the store reports as a newer release and the peer
@@ -4862,6 +5273,11 @@ pub(crate) mod tests {
         let mut names: Vec<_> = commands.iter().map(command_name).collect();
         names.sort_unstable();
         names.dedup();
+        // Every variant but the membership intent (#706, level 10), which
+        // cannot be encoded bare and so is not in `every_command()`: it is
+        // audited as `cluster.membership`, as
+        // `audit::a_tail_entry_of_an_intent_is_recorded_as_the_intent_is`
+        // shows.
         assert_eq!(names.len(), 41, "every_command() must hold every variant");
         // The wrapper is audited as what it carries (#706), and says so in
         // `an_attributed_command_is_audited_as_its_subject`; the list below is

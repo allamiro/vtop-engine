@@ -340,7 +340,9 @@ class TheCommittedFile(unittest.TestCase):
         of those commands as command kind 40, which a release whose highest
         level is below it cannot decode: it refuses the directory as written
         by a newer release, so the cell cannot expect `pass` for it (the
-        failure the Compat run of #870 showed). The highest level a release
+        failure the Compat run of #870 showed). From level 10 a release at 9
+        refuses it too, at the raise, as a newer feature level; both
+        refusals say downgrade is not supported. The highest level a release
         accepts is the one its committed fixture was raised to."""
         registry = yaml.safe_load(FORMATS.read_text(encoding="utf-8"))
         constants = {
@@ -358,14 +360,25 @@ class TheCommittedFile(unittest.TestCase):
                 fields = dict(line.split(" ", 1) for line in expect.read_text().splitlines() if " " in line)
                 levels[fixture.name] = int(fields["feature_level"])
         self.assertTrue(levels, f"no released meta fixture under {META_FIXTURES}")
-        full = select.matrix(select.load(select.DEFAULT_EXPECTED), TAGS + list(levels), "full")
+        # The newest patch of each minor is the one the matrix runs.
+        at_attributed = ["v0.11.2"]
+        full = select.matrix(
+            select.load(select.DEFAULT_EXPECTED), TAGS + list(levels) + at_attributed, "full"
+        )
         forward = {c["tag"]: c for c in full if c["cell"] == "meta" and c["direction"] == "forward"}
         for tag, level in levels.items():
             if not level < attributed <= supported:
                 continue
             with self.subTest(tag=tag, release_level=level, attributed=attributed):
                 self.assertEqual(forward[tag]["expect"], "refuse")
-                self.assertIn("written by a newer release", forward[tag]["message"])
+                self.assertIn("downgrade is not supported", forward[tag]["message"])
+        # A release at the attributed level but below this build's highest
+        # (v0.11.x and v0.12.x at 9, this build at 10) stops at the raise.
+        if attributed < supported:
+            for tag in at_attributed:
+                with self.subTest(tag=tag, release_level=attributed, supported=supported):
+                    self.assertEqual(forward[tag]["expect"], "refuse")
+                    self.assertIn("downgrade is not supported", forward[tag]["message"])
 
 
 if __name__ == "__main__":

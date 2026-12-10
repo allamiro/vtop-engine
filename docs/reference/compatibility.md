@@ -190,7 +190,11 @@ What is tested today:
   once every voter and counted data node can run it, and is rolled back: a
   newest release that implements that level rejoins and leads, and the
   current build reads its attributed (kind 40) entries; one that does not
-  refuses the directory and changes nothing (live-chaos scenario 22).
+  refuses the directory and changes nothing. A newest release that
+  implements the attributed level (9) but not the current build's highest
+  (10, the membership intent) is first rolled back at its own level, which
+  works, and refuses the directory only after the raise past it (live-chaos
+  scenario 22).
 - A metadata voter's directory (the Raft log, the snapshot, the applied,
   purged and hard-state files), written by the published `vtop-node` of
   v0.8.0, v0.9.0 and v0.10.1 at the highest feature level each accepts, must
@@ -268,17 +272,20 @@ what they do is recorded, not promised):
 | State ledger, SQLite | Runs `status`, `list-batches` and `process-once`, then (`scripts/ledger-compat.sh`) archives, audits coverage over the digests and writes the nullable columns it knows, and the current build carries on over what it wrote. | `ledger-sqlite` forward |
 | Prune digest and audit trail | Reads the digest (`audit-coverage`, `scrub`) with the `sealed_at` key it does not know, and verifies and lists the audit chain. | `digests-audit` forward |
 | State ledger, PostgreSQL | After the current build ran `vtopctl migrate` and wrote, runs `status`, `list-batches` and `process-once`. Nightly. | `ledger-postgres` forward |
-| Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. A release below the raised level reports a lower level instead of refusing (see the table below): there is no supported way back to a release below a raised level. From level 9 the raised directory holds a command kind no published release decodes, and a release before v0.11.0 refuses it (below). | `meta` forward; a tier of mixed voters in live-chaos scenario 22 |
+| Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. A release below the raised level reports a lower level instead of refusing (see the table below): there is no supported way back to a release below a raised level. From level 9 the raised directory holds a command kind no release before v0.11.0 decodes, and from level 10 a raise above v0.11.x's and v0.12.x's level 9: every release before v0.13.0 refuses it (below). | `meta` forward; a tier of mixed voters in live-chaos scenario 22 |
 
 Each is `pass` in `expected.yaml` for the previous release, with two recorded
 refusals: **a release before v0.8.0 stops on a ledger that holds a
 `SUPERSEDED` row** (a handed-back range the current build retired), saying
 `unknown batch state`, on its first read, and changes nothing; and **a
-release before v0.11.0 refuses a metadata directory raised to level 9**,
-whose log commits each operator command with its actor (command kind 40,
-[#706](https://github.com/allamiro/vtop-engine/issues/706)), saying the
-directory `was written by a newer release`, and changes nothing. The same
-release still opens the directory left at its baseline level. A result that
+release before v0.13.0 refuses a metadata directory raised to the current
+build's highest level, 10**: a release before v0.11.0 because the log commits
+each operator command with its actor (command kind 40,
+[#706](https://github.com/allamiro/vtop-engine/issues/706)), which it reads
+as a newer format, and v0.11.x and v0.12.x (level 9) because the log holds a
+raise to 10, a newer feature level. Each says `downgrade is not supported`
+and changes nothing. The same release still opens the directory left at its
+baseline level. A result that
 is not `pass` is an edit to that reviewed file: the older binary exits
 non-zero with a message, and the ledger or directory is exactly as the
 current build left it. Two minors apart is not a supported downgrade.
@@ -292,8 +299,8 @@ What an older binary does with newer data, by case:
 | A Kafka progress marker with a `topic_id` | Ignores the key. It resumes a partition from the newest committed row, as it always did, and its pruning keeps that row. | Supported: an optional field in an unhashed document, read as unknown when absent. | No |
 | A ledger row in a state, or of a source type, N-1 does not know | Fails closed. | One-way: needs a marker or version bump, so the refusal comes at startup and not mid-run. | No |
 | A `0.4` manifest (the default writer from v0.12.0) | v0.8.0 and later verify it; v0.7.0 and earlier report it as tampered. | The documented cutoff. Archives are never rewritten; set `write_version: "0.3"` to stop writing more. | Yes: v0.7.0, and v0.8.0 and later (the `manifest` cell of the Compat workflow) |
-| A metadata log entry or snapshot record from a raised feature level | The voter refuses to start, saying *newer format*, and changes nothing. That holds for a new command kind, log entry kind, value tag or key category, and for the enum values inside records ([#763](https://github.com/allamiro/vtop-engine/pull/763)). A raise whose level a release does not support is not such a record: the command is one it decodes. Releases before v0.11.0 apply it as a rejection; v0.11.0 and later refuse it (next row). | One-way at the raise, which is operator-gated and permanent. The notes say which level first puts a new kind in the log. | Partly. Level 8 adds no kind: v0.10.1 reads it, and v0.8.0 and v0.9.0 (level 7) open the directory and take writes: they report level 3 while the raise is still in the log (they apply it as a rejection) and level 8 once it is inside a snapshot (they install the snapshot as it is), so the downgrade is silent, not refused. Level 9 is the first raise that adds one: from it, a cluster command is committed with its actor (command kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which no published release decodes. The `meta` forward cell runs the published releases on a level-9 directory and expects them to refuse it as a newer format and change nothing (`expected.yaml`) |
-| A metadata directory whose recorded feature level is above the binary's | v0.11.0 and later refuse it, naming the directory's level, their own and what to do (run a newer binary), and change nothing: at open (a snapshot, a raise in the log, or the applied state), when a follower is sent a snapshot above its level, and when a raise above its level is applied. A refused snapshot or raise stops that voter's Raft engine instead of continuing. **Releases before v0.11.0 do not have the check.** v0.8.0 and v0.9.0 (level 7) open a level-8 directory and take writes, reporting level 3 when the raise is still in the log (applied as a rejection) and level 8 once it is inside a snapshot (installed as it is). Published releases cannot change. | Refuse. A raise never reaches the log from a leader below its level, so the case is a downgraded voter, a directory restored over a newer one, or a voter that was not upgraded before the raise ([#758](https://github.com/allamiro/vtop-engine/pull/758) holds a raise back from level 8 while a voter is below it). | Yes: the unit and Raft tests of the vtop-meta crate; the released-binary fixtures ([#846](https://github.com/allamiro/vtop-engine/pull/846)) show what v0.8.0 and v0.9.0 do |
+| A metadata log entry or snapshot record from a raised feature level | The voter refuses to start, saying *newer format*, and changes nothing. That holds for a new command kind, log entry kind, value tag or key category, and for the enum values inside records ([#763](https://github.com/allamiro/vtop-engine/pull/763)). A raise whose level a release does not support is not such a record: the command is one it decodes. Releases before v0.11.0 apply it as a rejection; v0.11.0 and later refuse it (next row). | One-way at the raise, which is operator-gated and permanent. The notes say which level first puts a new kind in the log. | Partly. Level 8 adds no kind: v0.10.1 reads it, and v0.8.0 and v0.9.0 (level 7) open the directory and take writes: they report level 3 while the raise is still in the log (they apply it as a rejection) and level 8 once it is inside a snapshot (they install the snapshot as it is), so the downgrade is silent, not refused. Level 9 is the first raise that adds one: from it, a cluster command is committed with its actor (command kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which no release before v0.11.0 decodes. Level 10 adds a membership intent (a new subject of kind 40, [#706](https://github.com/allamiro/vtop-engine/issues/706)), which a level-9 release reads as a newer format; such a release already refuses the raise to 10 at open (next row). The `meta` forward cell runs the published releases on a directory raised to the current build's highest level and expects them to refuse it and change nothing (`expected.yaml`) |
+| A metadata directory whose recorded feature level is above the binary's | v0.11.0 and later refuse it, naming the directory's level, their own and what to do (run a newer binary), and change nothing: at open (a snapshot, a raise in the log, or the applied state), when a follower is sent a snapshot above its level, and when a raise above its level is applied. A refused snapshot or raise stops that voter's Raft engine instead of continuing. **Releases before v0.11.0 do not have the check.** v0.8.0 and v0.9.0 (level 7) open a level-8 directory and take writes, reporting level 3 when the raise is still in the log (applied as a rejection) and level 8 once it is inside a snapshot (installed as it is). Published releases cannot change. | Refuse. A raise never reaches the log from a leader below its level, so the case is a downgraded voter, a directory restored over a newer one, or a voter that was not upgraded before the raise ([#758](https://github.com/allamiro/vtop-engine/pull/758) holds a raise back from level 8 while a voter is below it). | Yes: the unit and Raft tests of the vtop-meta crate; the released-binary fixtures ([#846](https://github.com/allamiro/vtop-engine/pull/846)) show what v0.8.0 and v0.9.0 do; the `meta` forward cell and live-chaos scenario 22 show v0.11.x refusing a directory raised to 10 |
 | A segment v2 directory | Every release since v0.5.0 reads v2. | Supported. A later segment version follows [reader first](#reader-first). | No |
 
 ## Deprecation
@@ -411,7 +418,7 @@ table differs from what the registry generates. Edit the registry and run
 | 13 | Multipart session (`*.multipart.json`) | `schema_version` `1` | B | evolving | stable | unfrozen |
 | 14 | Scrub cursor | `vtop_scrub_cursor` `1` | B | evolving | classified at the freeze | unfrozen |
 | 15 | Metadata log chunk and entry frames | `VTOPMLG1`, `VTOPMLE1` | B | evolving | follows #740 | unfrozen |
-| 16 | Metadata command set | command kinds, feature levels 3 to 9 | B | evolving, level-gated | follows #740 | unfrozen |
+| 16 | Metadata command set | command kinds, feature levels 3 to 10 | B | evolving, level-gated | follows #740 | unfrozen |
 | 17 | Metadata snapshot and state encoding | `VTOPMSN1` v1 and v2, payload version `1` | B | evolving, level-gated | follows #740 | unfrozen |
 | 18 | Metadata hard state, applied, purged, membership log id, audit frontier | `VTOPMHS1`, `VTOPMAP1`, `VTOPMPG1`, `VTOPMML1`, `VTOPMAU1` | B | evolving | follows #740 | unfrozen |
 | 19 | Native protocol | `VTPW`, major `1`, minor `0` | C | evolving | follows #740 | unfrozen |

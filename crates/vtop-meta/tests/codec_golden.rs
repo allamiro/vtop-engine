@@ -65,6 +65,46 @@ const GOLDEN_ATTRIBUTED_NODE_V4_HEX: &str = concat!(
     "00000004",                         // its feature level 4
 );
 
+/// A membership intent (#706, feature level 10), derived by hand from the
+/// layout: kind 40 and the attribution as above, subject tag 2, then the
+/// intent's own envelope, its operation (1: add-learner) and the node id.
+const GOLDEN_MEMBERSHIP_INTENT_ADD_LEARNER_HEX: &str = concat!(
+    "0028",                             // kind 40
+    "01",                               // actor: named
+    "0003",                             // name: 3 bytes
+    "6f7073",                           // "ops"
+    "00",                               // no peer
+    "0000000000000001",                 // vouched by meta node 1
+    "0102030405060708",                 // recorded_at_ms
+    "02",                               // subject: a membership intent
+    "00112233445566778899aabbccddee0a", // its request id
+    "0102030405060708",                 // its issued_at_ms
+    "01",                               // operation: add-learner
+    "0000000000000004",                 // node 4
+);
+
+/// The change-membership intent: operation 2, the voter count (u16) and the
+/// voters, and whether removed voters stay as learners.
+const GOLDEN_MEMBERSHIP_INTENT_CHANGE_HEX: &str = concat!(
+    "0028",                             // kind 40
+    "01",                               // actor: named
+    "0003",                             // name: 3 bytes
+    "6f7073",                           // "ops"
+    "04",                               // peer: IPv4
+    "c0000201",                         // 192.0.2.1
+    "0000000000000001",                 // vouched by meta node 1
+    "0102030405060708",                 // recorded_at_ms
+    "02",                               // subject: a membership intent
+    "00112233445566778899aabbccddee0b", // its request id
+    "0102030405060708",                 // its issued_at_ms
+    "02",                               // operation: change-membership
+    "0003",                             // three voters
+    "0000000000000001",                 // voter 1
+    "0000000000000002",                 // voter 2
+    "0000000000000003",                 // voter 3
+    "01",                               // removed voters stay as learners
+);
+
 /// SetRangeReplicaSet (#553), derived by hand from the layout: kind 37, the
 /// envelope, topic, range, the member count and members, the expected
 /// generation.
@@ -469,6 +509,56 @@ fn attributed_command_matches_golden_vectors() {
     let encoded = node.encode().unwrap();
     assert_eq!(to_hex(&encoded), GOLDEN_ATTRIBUTED_NODE_V4_HEX);
     assert_eq!(MetadataCommand::decode(&encoded).unwrap(), node);
+}
+
+/// #706, level 10: a membership intent is kind 40 with subject tag 2, so a
+/// level-9 reader (which knows kind 40 and only subject 1) refuses it as a
+/// newer format rather than misreading it.
+#[test]
+fn membership_intent_matches_golden_vectors() {
+    use vtop_meta::{MembershipChange, MEMBERSHIP_INTENT_FEATURE_LEVEL};
+    let ops = |peer: Option<std::net::IpAddr>| Attribution {
+        actor: CommandActor::Named("ops".to_owned()),
+        peer,
+        vouched_by: 1,
+        recorded_at_ms: 0x0102_0304_0506_0708,
+    };
+    let envelope = |last: u8| CommandEnvelope {
+        request_id: Uuid::parse_str(&format!("00112233-4455-6677-8899-aabbccddee{last:02x}"))
+            .unwrap(),
+        issued_at_ms: 0x0102_0304_0506_0708,
+    };
+    for (command, golden) in [
+        (
+            MetadataCommand::Attributed {
+                attribution: ops(None),
+                subject: Box::new(MetadataCommand::MembershipIntent {
+                    env: envelope(0x0a),
+                    change: MembershipChange::AddLearner { node_id: 4 },
+                }),
+            },
+            GOLDEN_MEMBERSHIP_INTENT_ADD_LEARNER_HEX,
+        ),
+        (
+            MetadataCommand::Attributed {
+                attribution: ops(Some("192.0.2.1".parse().unwrap())),
+                subject: Box::new(MetadataCommand::MembershipIntent {
+                    env: envelope(0x0b),
+                    change: MembershipChange::ChangeMembership {
+                        voters: vec![1, 2, 3],
+                        retain_removed_as_learners: true,
+                    },
+                }),
+            },
+            GOLDEN_MEMBERSHIP_INTENT_CHANGE_HEX,
+        ),
+    ] {
+        let encoded = command.encode().unwrap();
+        assert_eq!(to_hex(&encoded), golden);
+        assert_eq!(MetadataCommand::decode(&encoded).unwrap(), command);
+        assert_eq!(command.feature_level(), MEMBERSHIP_INTENT_FEATURE_LEVEL);
+        assert_eq!(MEMBERSHIP_INTENT_FEATURE_LEVEL, 10);
+    }
 }
 
 #[test]
@@ -1227,6 +1317,14 @@ fn golden_fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
         (
             "golden-command-release-as-holder",
             with(0, GOLDEN_RELEASE_AS_HOLDER_HEX),
+        ),
+        (
+            "golden-command-membership-intent-add-learner",
+            with(0, GOLDEN_MEMBERSHIP_INTENT_ADD_LEARNER_HEX),
+        ),
+        (
+            "golden-command-membership-intent-change",
+            with(0, GOLDEN_MEMBERSHIP_INTENT_CHANGE_HEX),
         ),
         ("golden-snapshot-state", with(3, GOLDEN_STATE_PAYLOAD_HEX)),
         (
