@@ -446,7 +446,8 @@ def leaders(log_dir: Path) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 RELEASE_REPOSITORY = "allamiro/vtop-engine"
-RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)$")
+# A final release or a release candidate: no other pre-release gates a release.
+RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -534,9 +535,15 @@ def binaries_record(
     archive: Path | None = None,
     sums: Path | None = None,
     repository: str = RELEASE_REPOSITORY,
+    verified_by_fetch_release: bool = False,
 ) -> dict:
     """What binaries.json says. For a release, the archive must match its
-    SHA256SUMS line and both binaries must report the tag's version."""
+    SHA256SUMS line, its Sigstore bundle must sit beside it, both binaries
+    must report the tag's version, and the caller must have had
+    scripts/compat/fetch-release.sh verify the files against `repository`
+    (`verified_by_fetch_release`): this function checks the digest and the
+    versions again but not the signature, so it records a release only when
+    that verification ran."""
     record: dict = {
         "source": "release" if release else "build",
         "harness": harness_commit(),
@@ -552,10 +559,18 @@ def binaries_record(
             raise ReleaseError(f"{release!r} is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)")
         if archive is None or sums is None or not target:
             raise ReleaseError("a release record needs its target, archive and SHA256SUMS")
+        if not verified_by_fetch_release:
+            raise ReleaseError(
+                "a release record needs the files verified by scripts/compat/fetch-release.sh first "
+                "(cluster-soak.sh --release does it); this records no signature check it did not see"
+            )
         expected_name = f"vtop-engine-{match[1]}-{target}.tar.gz"
         if archive.name != expected_name:
             raise ReleaseError(f"{archive.name} is not {release}'s archive for {target} ({expected_name})")
         digest = verify_archive(archive, sums)
+        bundle = archive.with_name(archive.name + ".sigstore.json")
+        if not bundle.is_file():
+            raise ReleaseError(f"{bundle.name} is not beside {archive.name}: fetch-release.sh verifies with it")
         for name in ("vtop_node", "vtopctl"):
             reported = record[name]["version"]
             if not reported or not reported.endswith(" " + match[1]):
@@ -567,6 +582,7 @@ def binaries_record(
             "archive": archive.name,
             "archive_sha256": digest,
             "sha256sums_sha256": sha256_file(sums),
+            "sigstore_bundle_sha256": sha256_file(bundle),
             "verified_by": "scripts/compat/fetch-release.sh: SHA256SUMS, the Sigstore bundle, the archive's layout",
             "sigstore_identity": f"https://github.com/{repository}/.github/workflows/release.yml@refs/tags/{release}",
         }
@@ -610,9 +626,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--target", help="the release archive's target triple")
     p.add_argument("--archive", type=Path, help="the release archive, checked against --sums")
     p.add_argument("--sums", type=Path, help="the release's SHA256SUMS")
+    p.add_argument(
+        "--repository",
+        default=RELEASE_REPOSITORY,
+        help=f"the repository fetch-release.sh verified the release against (default {RELEASE_REPOSITORY})",
+    )
+    p.add_argument(
+        "--verified-by-fetch-release",
+        action="store_true",
+        help="scripts/compat/fetch-release.sh verified the release's files (SHA256SUMS, Sigstore bundle, layout); "
+        "required with --release",
+    )
     args = parser.parse_args(argv)
-    if args.command == "binaries" and not args.release and (args.archive or args.sums or args.target):
-        parser.error("--archive, --sums and --target describe a release: give --release TAG with them")
+    if (
+        args.command == "binaries"
+        and not args.release
+        and (args.archive or args.sums or args.target or args.verified_by_fetch_release)
+    ):
+        parser.error(
+            "--archive, --sums, --target and --verified-by-fetch-release describe a release: "
+            "give --release TAG with them"
+        )
     try:
         if args.command == "plan":
             for fault in build_plan(load(args.profile)):
@@ -649,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
                 target=args.target,
                 archive=args.archive,
                 sums=args.sums,
+                repository=args.repository,
+                verified_by_fetch_release=args.verified_by_fetch_release,
             )
             args.out.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     except ReleaseError as error:

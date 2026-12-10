@@ -154,7 +154,10 @@ minutes that this harness's node configurations start that release's nodes.
 What the run used is recorded in `binaries.json` and copied into
 `verdict.json` as `soaked`: for a release, the tag, the target, the archive's
 name and SHA-256 (checked against `SHA256SUMS` once more as it is recorded),
-the SHA-256 of `SHA256SUMS` and the signing identity; for either kind, each
+the SHA-256 of `SHA256SUMS` and of the Sigstore bundle, the repository
+verified against (`FETCH_RELEASE_REPO`, default `allamiro/vtop-engine`) and
+the signing identity; `cluster_soak.py binaries` refuses to write a release
+record unless the fetcher verified the files first. For either kind, each
 binary's path, SHA-256 and `--version`, the harness's commit, and the feature
 level and where it was read.
 

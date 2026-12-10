@@ -466,6 +466,8 @@ class ReleaseRecord(unittest.TestCase):
         self.sums = self.tmp / "SHA256SUMS"
         self.digest = cs.sha256_file(self.archive)
         self.sums.write_text(f"{self.digest}  ./{ARCHIVE}\n{'0' * 64}  ./{ARCHIVE}.sigstore.json\n")
+        self.bundle = self.tmp / f"{ARCHIVE}.sigstore.json"
+        self.bundle.write_text("{}")
         self.node = fake_binary(self.tmp / "vtop-node", "9.8.7-rc.1")
         self.ctl = fake_binary(self.tmp / "vtopctl", "9.8.7-rc.1")
 
@@ -474,6 +476,7 @@ class ReleaseRecord(unittest.TestCase):
             "vtop_node": self.node, "vtopctl": self.ctl, "feature_level": 8,
             "feature_level_source": f"{TAG}:crates/vtop-meta/src/command.rs",
             "release": TAG, "target": TARGET, "archive": self.archive, "sums": self.sums,
+            "verified_by_fetch_release": True,
         }
         kwargs.update(overrides)
         return cs.binaries_record(**kwargs)
@@ -485,6 +488,8 @@ class ReleaseRecord(unittest.TestCase):
         self.assertEqual((release["tag"], release["target"], release["archive"]), (TAG, TARGET, ARCHIVE))
         self.assertEqual(release["archive_sha256"], self.digest)
         self.assertEqual(release["sha256sums_sha256"], cs.sha256_file(self.sums))
+        self.assertEqual(release["sigstore_bundle_sha256"], cs.sha256_file(self.bundle))
+        self.assertEqual(release["repository"], "allamiro/vtop-engine")
         self.assertTrue(release["sigstore_identity"].endswith(f"release.yml@refs/tags/{TAG}"))
         self.assertEqual(record["vtop_node"]["version"], "vtop-node 9.8.7-rc.1")
         self.assertEqual(record["vtopctl"]["sha256"], cs.sha256_file(self.ctl))
@@ -512,6 +517,28 @@ class ReleaseRecord(unittest.TestCase):
         with self.assertRaisesRegex(cs.ReleaseError, "reports 'vtopctl 9.8.6', not version 9.8.7-rc.1"):
             self.record()
 
+    def test_a_vtop_node_that_reports_another_version_is_refused(self):
+        fake_binary(self.node, "9.8.6")
+        with self.assertRaisesRegex(cs.ReleaseError, "reports 'vtop-node 9.8.6', not version 9.8.7-rc.1"):
+            self.record()
+
+    def test_a_release_is_recorded_only_after_fetch_release_verified_it(self):
+        with self.assertRaisesRegex(cs.ReleaseError, "verified by scripts/compat/fetch-release.sh first"):
+            self.record(verified_by_fetch_release=False)
+        self.bundle.unlink()
+        with self.assertRaisesRegex(cs.ReleaseError, "sigstore.json is not beside"):
+            self.record()
+
+    def test_the_repository_verified_against_is_the_one_recorded(self):
+        release = self.record(repository="someone/fork")["release"]
+        self.assertEqual(release["repository"], "someone/fork")
+        self.assertTrue(release["sigstore_identity"].startswith("https://github.com/someone/fork/.github/"))
+
+    def test_a_pre_release_that_is_not_a_candidate_is_refused(self):
+        for tag in ("v9.8.7-beta.1", "v9.8.7-rc", "v9.8.7-alpha"):
+            with self.assertRaisesRegex(cs.ReleaseError, "is not a release tag"):
+                self.record(release=tag)
+
     def test_another_release_s_archive_is_refused(self):
         other = self.tmp / f"vtop-engine-9.8.6-{TARGET}.tar.gz"
         other.write_bytes(b"x")
@@ -538,11 +565,17 @@ class ReleaseRecord(unittest.TestCase):
         return code, out, err.getvalue()
 
     def test_the_command_writes_binaries_json_and_refuses_a_mismatch_writing_nothing(self):
-        release = ["--release", TAG, "--target", TARGET, "--archive", str(self.archive), "--sums", str(self.sums)]
+        release = ["--release", TAG, "--target", TARGET, "--archive", str(self.archive), "--sums", str(self.sums),
+                   "--repository", "someone/fork", "--verified-by-fetch-release"]
         code, out, _ = self.cli(*release)
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out.read_text())["release"]["archive_sha256"], self.digest)
+        written = json.loads(out.read_text())["release"]
+        self.assertEqual((written["archive_sha256"], written["repository"]), (self.digest, "someone/fork"))
         out.unlink()
+        code, out, err = self.cli(*release[:-1])
+        self.assertEqual(code, 2)
+        self.assertIn("fetch-release.sh first", err)
+        self.assertFalse(out.exists())
         self.archive.write_bytes(b"swapped")
         code, out, err = self.cli(*release)
         self.assertEqual(code, 2)
@@ -611,6 +644,8 @@ class HarnessArguments(unittest.TestCase):
     def test_what_cannot_be_run_is_refused_with_its_reason(self):
         for args, reason in (
             (("--release",), "--release needs a tag"),
+            (("--release=", "smoke", "/r"), "--release needs a tag"),
+            (("--release", "v0.12.0-beta.1", "smoke", "/r"), "is not a release tag"),
             (("--release", "0.12.0", "smoke", "/r"), "is not a release tag"),
             (("--release", "v0.12.0-rc.2;reboot", "smoke", "/r"), "is not a release tag"),
             (("--bogus", "smoke", "/r"), "unknown option --bogus"),

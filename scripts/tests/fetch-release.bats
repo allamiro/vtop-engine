@@ -384,6 +384,10 @@ make_prerelease() {
     run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" v9.8.7-rc..1 "$CACHE" "$TARGET"
     [ "$status" -eq 1 ]
     [[ "$output" == *"not a release tag (vX.Y.Z or vX.Y.Z-rc.N)"* ]]
+    # Only a release candidate: another pre-release does not gate a release.
+    run env FETCH_RELEASE_ALLOW_PRERELEASE=1 bash "$FETCH" v9.8.7-beta.1 "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not a release tag (vX.Y.Z or vX.Y.Z-rc.N)"* ]]
 }
 
 @test "usage errors exit 2" {

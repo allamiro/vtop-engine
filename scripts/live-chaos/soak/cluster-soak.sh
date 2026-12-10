@@ -83,7 +83,12 @@ parse_soak_args() {
       --release)
         [[ $# -ge 2 && -n "$2" ]] || { echo "--release needs a tag (v0.12.0-rc.2)" >&2; return 2; }
         RELEASE="$2"; shift 2 ;;
-      --release=*) RELEASE="${1#--release=}"; shift ;;
+      --release=*)
+        # An empty value must not fall back to a build: that run would not be
+        # the release's evidence.
+        RELEASE="${1#--release=}"
+        [[ -n "$RELEASE" ]] || { echo "--release needs a tag (v0.12.0-rc.2)" >&2; return 2; }
+        shift ;;
       --) shift; break ;;
       -*) echo "unknown option $1" >&2; return 2 ;;
       *) break ;;
@@ -93,7 +98,7 @@ parse_soak_args() {
     || { echo "usage: cluster-soak.sh [--release TAG] PROFILE RUN_DIR" >&2; return 2; }
   PROFILE_ARG="$1" RUN_DIR="$2"
   if [[ -n "$RELEASE" ]] \
-    && ! [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+    && ! [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
     echo "--release '$RELEASE' is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)" >&2
     return 2
   fi
@@ -192,7 +197,10 @@ if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
     fetch_soak_release "$RELEASE" "$RUN_DIR" \
       || { echo "the release $RELEASE did not verify; nothing was run" >&2; exit 2; }
     VTOP_NODE="$RELEASE_BIN/vtop-node" VTOPCTL="$RELEASE_BIN/vtopctl"
+    # fetch-release.sh has just verified these files; binaries.json says so
+    # only because it did, and names the repository it verified against.
     record=(--release "$RELEASE" --target "$RELEASE_TARGET" --archive "$RELEASE_ARCHIVE" --sums "$RELEASE_SUMS"
+      --repository "${FETCH_RELEASE_REPO:-allamiro/vtop-engine}" --verified-by-fetch-release
       --feature-level-source "$RELEASE:crates/vtop-meta/src/command.rs")
   else
     FEATURE_LEVEL="$(feature_level_of "")" && [[ -n "$FEATURE_LEVEL" ]] \

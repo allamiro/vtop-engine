@@ -55,7 +55,9 @@ ALLOW_PRERELEASE="${FETCH_RELEASE_ALLOW_PRERELEASE:-0}"
 # state its release must be in.
 if [[ "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
   WANT_STATE="draft=false prerelease=false"
-elif [[ "$ALLOW_PRERELEASE" == 1 && "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*$ ]]; then
+# Only a release candidate's suffix: no other pre-release (-beta.1) is what a
+# soak gating a release runs.
+elif [[ "$ALLOW_PRERELEASE" == 1 && "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-rc\.[0-9]+$ ]]; then
   WANT_STATE="draft=false prerelease=true"
 elif [[ "$ALLOW_PRERELEASE" == 1 ]]; then
   fail "$TAG is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)"
