@@ -86,7 +86,7 @@ an unplanned exit and started again, so one finding does not end the run.
 | The range was read throughout | reads at least half as often as scheduled, no gap over an hour, and the final read |
 | No read found the leader serving what the log forbids | no read stopped on a record served at or above the committed high watermark, offsets going backwards, or the watermark going back mid-read (`verify` gives up before it records such a read, so the driver marks it) |
 | **One leader per epoch** | no fencing epoch led by two data nodes (every `role=leader` the nodes logged, and every sample in which one said it leads), and no Raft term led by two metadata nodes (sampled) |
-| **Bounded memory and disk** | no growth trend in any node's memory or open files, or in a data directory, over the last 80% of the run (the engine soak's fit, [How a trend is judged](SOAK_VALIDATION.md#how-a-trend-is-judged): memory and open files by comparing the peaks of a node's processes, or, with fewer than 8 comparable processes, within each process and projected over the longest; the data directory, which outlives a process, across the whole run; growth over both 5% and 32 MiB for memory, 5% and 16 files, 10% and 16 MiB for the data directory), and every data directory under 96 MiB and every node under 2 GiB |
+| **Bounded memory and disk** | no growth trend in any node's memory or open files, or in a data directory, over the last 80% of the run (the engine soak's fit, [How a trend is judged](SOAK_VALIDATION.md#how-a-trend-is-judged): memory and open files by comparing the peaks of a node's processes, or, with fewer comparable processes than the profile's `trend_min_lifetimes` (default 8), within each process and projected over the longest; the data directory, which outlives a process, across that window, restarts included; growth over both 5% and 32 MiB for memory, 5% and 16 files, 10% and 16 MiB for the data directory), and every data directory under 96 MiB and every node under 2 GiB |
 | **`vtopctl segment verify` clean on every replica** | every segment of all three data nodes verifies |
 
 The history check is the one #728 built for the live-chaos scenarios, run over
@@ -221,5 +221,6 @@ the gate's evidence; a run of binaries built from source is not.
   real run is what tells whether they are right.
 - A leak that a restart gives back is not seen: comparing a node's processes
   by their peaks bounds the peak one reaches, and each restart starts it
-  again. A node the faults rarely restart has fewer than eight comparable
-  processes and is judged within each of them, over its longest.
+  again. A node the faults rarely restart has fewer comparable processes than
+  its profile's `trend_min_lifetimes` (default 8) and is judged within each of
+  them, over its longest.
