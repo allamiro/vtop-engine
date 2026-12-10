@@ -120,12 +120,14 @@ targets are built once, then one job per target fuzzes for an hour
   cache limit) restarts from the seeds, not from nothing.
 - A crash minimizes the input (`-minimize_crash=1`, what `cargo fuzz tmin`
   runs), uploads it as the artifact `fuzz-crash-<target>-<run id>` (kept 90
-  days), and opens an issue titled `fuzz: <target> crashed` with the labels
-  `security` and `testing`, or comments on the open issue with that title.
+  days), and posts the target, the run and the artifact as a comment: on the
+  open issue titled `fuzz: <target> crashed` if there is one, otherwise on
+  #741, the 1.0.0 gate status issue that tracks release-gate row A5. The
+  workflow never opens an issue.
 - A pull request that changes the workflow or `fuzz/` runs the same workflow
   for 30 s per target, with the issue step as a dry run (it searches for the
-  open issue and prints what it would do). The real issue path runs only on
-  `main`.
+  open issue and prints which issue it would comment on and the comment). The
+  real comment is posted only on `main`.
 
 ### Reproducing a nightly crash
 
