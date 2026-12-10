@@ -1650,21 +1650,67 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
   - #714: VTOP remains a prototype.
 - **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. A v0.11.2 engine verifies the `0.4` manifests this release wrote. Nothing else is promised.
 
+## v0.12.0-rc.2 — a licence change: the core is AGPL-3.0-only from this release, and the cluster's audit tail can be read back
+
+The second release candidate of v0.12.0, published as a GitHub pre-release: the container image's `latest` tag stays on v0.11.2. It carries what was merged to `main` after v0.12.0-rc.1. VTOP is still a prototype: the bar for calling it more is #714. The [release gate](reference/release-gate.md), re-evaluated for this candidate, says where each criterion stands.
+
+- **Licence change (#958).**
+  - **From this release, the core is licensed under the GNU Affero General Public License v3.0 only (AGPL-3.0-only) instead of MIT.** It is also offered under a commercial license by agreement ([COMMERCIAL.md](https://github.com/allamiro/vtop-engine/blob/main/COMMERCIAL.md)).
+  - **Releases v0.1.0 through v0.11.2, and the pre-release v0.12.0-rc.1, stay under MIT.** A licence is not withdrawn from published copies, and no tag, release or asset was changed.
+  - Running VTOP is unaffected. The AGPL's conditions apply when you distribute VTOP, or let users interact with a modified version of it over a network: you must then offer them the corresponding source under the same licence. "Only" means a later version of the AGPL is adopted only by a deliberate change here, never automatically.
+  - Every workspace crate inherits `license = "AGPL-3.0-only"`. `cargo deny` allows AGPL-3.0-only for the workspace's own crates only, so a third-party AGPL dependency is still refused. The Enterprise Edition terms (`LICENSE-EE`) change only to point at the new `LICENSE`.
+  - An outside code contribution now needs a signed contributor license agreement ([CONTRIBUTING.md](https://github.com/allamiro/vtop-engine/blob/main/CONTRIBUTING.md)). Reports and discussion need none.
+- **Cluster plane: who asked for a command, read back (#706).**
+  - `vtopctl meta audit-tail` reads the cluster's tail of the last 1,024 attributed commands back through the leader, with an operator certificate (#996). With `--json` it exports them as `audit_version` 1 records that `vtopctl audit list --file` reads, and `--after-index` continues an earlier export. It uses two new admin frames, 34 and 35. Below feature level 9 the tail is empty, and the command names the level and the `enable-features` step.
+  - `vtopctl audit list --actor` also matches an applied record's `requested_by`, so one filter finds a command's edge record and every replica's applied record of it (#996).
+  - `vtopctl meta init`, `add-learner` and `change-membership` send the client's request id to the endpoint in a new admin frame, 33, so the client's audit record and the endpoint's carry the same id (#998). The endpoint's record names the log index and term of the membership entry the change committed, which every replica's applied record names too.
+- **Audit file reader (#1004).** A line holding serde_json's reserved raw-value key (`$serde_json::private::RawValue`), at any depth, is now kept as a malformed line with its text, instead of being read as a record that cannot be written back as JSON. VTOP never writes that key; the `audit_record` fuzz target found the case (#1003).
+- **Tests and measurements.**
+  - Tests that kill the `vtop-state` mutation survivors that #972 and #986 added: the `deleted > 0` guards before the page reclaim, and the trait's default `committed_batches_with_digest` and `list_audit` (#994). No production code changed. It is the fix for release-gate row A5.
+  - The gateway's request-budget test no longer races its 1.5-second produce timeout on the slowest macOS runner, with its assertions unchanged (#995). It is the fix for release-gate row B4.
+  - Live-chaos scenario 22 raises a mixed metadata tier to this build's highest feature level (9), reads the actor back from every voter's audit file, and rolls back as the [compatibility policy](reference/compatibility.md#downgrade) describes (#999).
+  - The scale harness's review follow-ups: the space estimate counts each source's partition directories, a run in which nothing passed still shows every point, an idle pass must find nothing, and its CI smoke runs on a change to any crate linked into `vtopctl` (#997). No scale run is committed yet.
+  - The pilot's 1 TB is defined: 10^12 source bytes the engine committed, counted before compression (`vtop_bytes_in_total`) (#993).
+
+**Upgrading from v0.12.0-rc.1.** From v0.11.2, read the [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
+
+- **Licence.** Nothing changes for running VTOP, and there is nothing to configure. If you distribute VTOP's binaries, image or source, or offer a modified VTOP to users over a network, the AGPL-3.0-only applies to this release and later ones: offer the corresponding source under it, or obtain a commercial license instead. Copies of v0.12.0-rc.1 and earlier keep their MIT licence. A code contribution from outside the project needs a signed contributor license agreement.
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and there is no feature level to raise.
+- **On the wire.** Three admin frames are new, all between `vtopctl` and the metadata tier: 33 (a bootstrap or membership request carrying the client's request id), and 34 and 35 (the audit-tail read and its reply). A metadata node on v0.12.0-rc.1 or earlier answers each with the refusal it already gives an unknown frame, before it runs anything, and `vtopctl` falls back:
+  - for 33, it sends the request once more in the older form (frames 15 to 17) and notes on stderr that the client's and the endpoint's records cannot be joined by request id. The membership change itself is unaffected.
+  - for 34, it asks every other member, and if none serves the read, it says the metadata tier predates it and points to the voters' audit files (`VTOP_AUDIT_LOG`), read with `vtopctl audit list --file`. Nothing is read.
+
+  Upgrade the metadata voters before relying on either command.
+- **One-way changes.** None. Installing the binary takes no one-way step: no schema marker, snapshot, Raft entry or ledger format changes.
+- **Config keys an engine older than v0.12.0-rc.2 ignores** (`scripts/config-keys-since.py v0.12.0-rc.1`): none. No `config.yaml` or `streams.yaml` key was added, and the cluster-plane role configs are as in v0.12.0-rc.1.
+- **Behaviour changes to check before upgrading.**
+  - `vtopctl audit list --actor NAME` now also matches applied records whose `requested_by` is that certificate name (as `certificate:NAME` or `NAME`), so it can return more records than before.
+  - `vtopctl meta init`, `add-learner` and `change-membership` record a request id on the client's audit record.
+- **Not in this release.** Group commit on by default (#752).
+- **Helm chart 0.7.4** (from 0.7.3; `appVersion` 0.12.0-rc.2). No template or values change.
+- **Known open.**
+  - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
+    - A4: the fix for the metadata-leader election stalls (#991) is in since v0.12.0-rc.1. The row stays partial until a full 24-hour campaign with the fix is green.
+    - B4 is met: the first nightly after #995 ran all three platform legs green.
+    - A5: the first nightly after #994 passed every mutation leg, but its `audit_record` fuzz target found a crash (#1003): a line holding serde_json's reserved raw-value key read as a record but did not write back as JSON. VTOP never writes that key, and #1004 fixes the reader (below). The row stays partial until a nightly runs every target clean with the fix.
+  - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry. A membership-intent entry (subject 2) committed at level 9 would stop every v0.11.x voter in a cluster already at level 9, so it is deferred to a future feature level.
+  - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run.
+  - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
+  - #743: no format is frozen yet.
+  - #752: group commit is off; its A/B on a release has not run.
+  - #596, #744, #746 and #747: the head-to-head and cross-product comparisons are not complete.
+  - #714: VTOP remains a prototype.
+- **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
+
 ## v0.12.0 and beyond
 
-**Licence change.** From v0.12.0 the core is licensed under the GNU Affero
-General Public License v3.0 only (AGPL-3.0-only) instead of MIT, and is also
-offered under a commercial license (see [COMMERCIAL.md](https://github.com/allamiro/vtop-engine/blob/main/COMMERCIAL.md)).
-Releases v0.1.0 through v0.11.2, and the pre-release v0.12.0-rc.1, stay under
-MIT. Running VTOP is unaffected; the AGPL's conditions apply when you
-distribute it or let users interact with a modified version over a network.
-Outside code contributions now need a signed contributor license agreement
-(see CONTRIBUTING.md).
+**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 is: see the licence
+change in its notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
-against this release candidate (#726); a fix for the metadata-leader elections
-that stalled in the first 24-hour campaign (#991, in rc.1), proven by a
-full campaign with the fix; and
+against a release candidate (#726); a full 24-hour campaign that is green with
+the fix for the metadata-leader elections that stalled in the first one (#991,
+in v0.12.0-rc.1); and
 the A/B of group commit on a release, which decides whether it turns on by
 default for the data node's quorum write (#752). Beyond v0.12.0, the criteria
 in #714 that must be met before VTOP is called anything but a prototype: the
@@ -1675,26 +1721,7 @@ pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
 
-On `main` since v0.12.0-rc.1:
-
-- **The cluster's audit tail can be read back (#706).** `vtopctl meta
-  audit-tail` reads the cluster's tail of the last 1024 attributed commands
-  back through the leader, with an operator certificate, and with `--json`
-  exports it as `audit_version` 1 records that `vtopctl audit list --file`
-  reads; `--after-index` continues an earlier export. It is two new admin
-  frames (34 and 35): an older metadata tier is told apart and named, and
-  nothing else changes on the wire or on disk.
-
-- **Bootstrap and membership requests carry the client's request id
-  (#706).** `vtopctl meta init`, `add-learner` and `change-membership` send
-  it to the endpoint in a new admin frame (33), so the client's audit record
-  and the endpoint's share it, and the endpoint's record of a change names
-  the membership entry it committed, which every replica's applied record
-  names too. A metadata node that predates the frame is sent the older form,
-  and `vtopctl` says the two records cannot be joined by request id; nothing
-  else changes on the wire or on disk. Who asked for a membership change
-  stays in the endpoint's record only: putting it in the replicated log
-  needs a new feature level.
+On `main` since v0.12.0-rc.2:
 
 - **PostgreSQL 14 is no longer supported.** It left upstream support on
   2026-11-12, v0.11.0 kept it, and, as
