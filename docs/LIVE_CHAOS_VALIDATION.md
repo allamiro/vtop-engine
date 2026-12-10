@@ -869,8 +869,10 @@ store.
 broker, the lab's MinIO and a SQLite ledger; a partially synchronous network;
 honest processes. The fault is the operator's swap: each released binary runs
 until it has committed `ENGINE_UPGRADE_STEP_RECORDS` (600) more records and is
-stopped with `SIGKILL` (`ENGINE_UPGRADE_STOP=kill`: the swap lands wherever the
-engine is, so a batch the old binary had in flight is the new one's to
+stopped with `SIGKILL` (`ENGINE_UPGRADE_STOP=kill`: a poller reads the ledger
+read-only every 5 ms and sends the signal the moment a batch is past BATCHING
+and not yet SOURCE_COMMITTED, and the run fails if the ledger shows no batch in
+flight after the kill, so the new binary always has the old one's batch to
 recover) or `SIGTERM` (`term`: the stop, upgrade, start that the
 [compatibility policy](reference/compatibility.md#upgrade) supports for N-2's
 state at rest). This build runs last and drains the topic (3,000 records in
@@ -892,6 +894,14 @@ different ones.
 dispatch (`only: upgrade` runs it and `rolling-upgrade` without the cells):
 the newest release (N-1) swapped by `SIGKILL`, and the newest patch of the
 minor before it (N-2) stopped by `SIGTERM`.
+
+The first dispatched run with the in-flight kill
+([run](https://github.com/allamiro/vtop-engine/actions/runs/48445826661)):
+v0.11.2 committed 650 records and was killed with a batch at CHECKSUMMED;
+this build handed it back for replay, archived all 3,000 records with no
+duplicate copy, and audit-coverage and scrub passed over 60 manifests (14 at
+manifest 0.3 from v0.11.2, 46 at 0.4). v0.10.4 committed 700 records, exited 0
+on `SIGTERM`, and the same checks passed with no duplicate.
 
 ## Scope boundaries
 
