@@ -21,6 +21,14 @@ engine soak's profile plan, trend fit and criterion record
 ([Engine soak validation](SOAK_VALIDATION.md), #726), so the two soaks plan
 and judge the same way.
 
+The `smoke` profile also runs on its own, nightly on `main` and on dispatch,
+in `.github/workflows/cluster-smoke.yml`: one GitHub-hosted runner with every
+process on it, release binaries built from the commit, the one-line result in
+the run's summary and the run directory (without `work/` except `work/logs/`)
+as an artifact. Those runs show whether the harness and the cluster get
+through every fault kind once on a small range; they are not the seven-day
+evidence, and a night that passes says nothing about how often it passes.
+
 ## What a run does
 
 | | |

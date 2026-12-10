@@ -1,0 +1,182 @@
+name: cluster smoke
+
+# The cluster-plane soak's `smoke` profile (#727,
+# scripts/live-chaos/soak/profiles/smoke.json), run on its own: three
+# metadata and three data nodes, each in its own network namespace, under
+# continuous produce, with every fault kind of the seven-day soak once
+# (range leader kill, partition, pause, disk full, clock step, metadata leader
+# kill), about 12 minutes of load, then the history check, `vtopctl segment
+# verify` on every replica and the soak's evaluator
+# (scripts/live-chaos/soak/cluster-soak.sh, docs/CLUSTER_SOAK_VALIDATION.md).
+#
+# Before this workflow the smoke ran only by hand: one of the three full runs
+# recorded when the soak was built (#881) passed, the causes of the other two
+# were fixed (#886, #887, #888), and no run since was recorded. This records
+# one a night. A run is one GitHub-hosted runner with every process on it and
+# release binaries built from the commit; it is not the seven-day evidence
+# (#727), and one green night says nothing about how often it passes: the
+# Actions history of this workflow is the record.
+#
+# When it runs:
+#   nightly       on main, and a failure files (or adds to) one issue, as
+#                 compat.yml's nightly does;
+#   on demand     workflow_dispatch, on any branch;
+#   pull request  only one that changes this file. The smoke costs a release
+#                 build and about 15 minutes, so a crate change does not pay
+#                 for it here; ci.yml's live-chaos job is the per-PR gate.
+#
+# Expected duration: a release build of vtop-node and vtopctl (about 15
+# minutes cold, a few with the cache) and about 15 minutes of smoke.
+on:
+  schedule:
+    - cron: "53 1 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/cluster-smoke.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cluster-smoke-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  smoke:
+    name: cluster smoke (smoke profile, release binaries)
+    runs-on: ubuntu-latest
+    # The build, the smoke step's own 45 minutes, and the summary and upload.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      # The same release build as kafka-failover-release.yml (the same two
+      # binaries, the same flags), so the two share one cache entry.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kafka-failover-release-${{ hashFiles('**/Cargo.lock') }}
+
+      # The soak runs every node in an unprivileged user, mount and network
+      # namespace. Ubuntu 24.04 restricts unprivileged user namespaces with
+      # AppArmor, so the restriction is lifted, as ci.yml's live-chaos job
+      # does; the probe decides, and a runner without namespaces fails here
+      # rather than reporting a smoke that never ran.
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked -p vtop-node --bin vtop-node
+          cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+
+      # Exit status is the verdict's: 0 pass, 1 fail, 2 the run could not
+      # start. A hang is stopped by the step's timeout, which leaves the job
+      # time to summarise and upload what was recorded.
+      - name: Run the smoke profile
+        id: smoke
+        timeout-minutes: 45
+        env:
+          CHAOS_PROFILE: release
+          RUN_DIR: ${{ runner.temp }}/cluster-smoke/run
+        run: |
+          set -uo pipefail
+          mkdir -p "$(dirname "$RUN_DIR")"
+          code=0
+          scripts/live-chaos/soak/cluster-soak.sh smoke "$RUN_DIR" || code=$?
+          echo "$code" > "$(dirname "$RUN_DIR")/exit-code"
+          exit "$code"
+
+      - name: Result in the run summary
+        if: always() && steps.smoke.outcome != 'skipped'
+        env:
+          ROOT: ${{ runner.temp }}/cluster-smoke
+          SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          code="$(cat "$ROOT/exit-code" 2>/dev/null || echo none)"
+          verdict=no
+          [ -s "$ROOT/run/verdict.txt" ] && verdict=yes
+          case "$code/$verdict" in
+            0/yes) result="PASS: the verdict passed" ;;
+            1/yes) result="FAIL: the verdict failed" ;;
+            2/*) result="NOT RUN: the smoke could not start (exit 2)" ;;
+            none/*) result="STOPPED: the step timed out or was cancelled before it finished" ;;
+            *) result="ERROR: the harness exited $code with no verdict (a preflight check or the harness failed; see the step's log)" ;;
+          esac
+          {
+            echo "Cluster smoke, \`smoke\` profile, release binaries of ${SHA:0:12}: **$result**"
+            if [ "$verdict" = yes ]; then
+              echo
+              echo "<details><summary>verdict.txt</summary>"
+              echo
+              echo '```'
+              cat "$ROOT/run/verdict.txt"
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The run directory as docs/CLUSTER_SOAK_VALIDATION.md says to keep
+      # it: everything but work/, except work/logs/ (every node lifetime's
+      # log, the producer's and the reader's). The data directories were
+      # tmpfs in the run's namespace and are gone; work/ otherwise holds the
+      # configs and the run's throwaway certificates.
+      - name: Upload the run directory
+        if: always() && steps.smoke.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-smoke-run
+          path: |
+            ${{ runner.temp }}/cluster-smoke/exit-code
+            ${{ runner.temp }}/cluster-smoke/run/origin
+            ${{ runner.temp }}/cluster-smoke/run/*.json
+            ${{ runner.temp }}/cluster-smoke/run/*.jsonl
+            ${{ runner.temp }}/cluster-smoke/run/*.txt
+            ${{ runner.temp }}/cluster-smoke/run/*.stderr
+            ${{ runner.temp }}/cluster-smoke/run/history/
+            ${{ runner.temp }}/cluster-smoke/run/work/logs/
+          if-no-files-found: error
+          retention-days: 14
+
+  # A nightly failure mails only whoever last edited the schedule, so it
+  # files (or adds to) one issue instead, as compat.yml's alert job does.
+  alert:
+    name: report a nightly failure
+    needs: [smoke]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: File or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="cluster smoke: the nightly cluster smoke failed"
+          number="$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -1)"
+          body="The nightly cluster smoke failed: $RUN"
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body (#727)."
+          fi
