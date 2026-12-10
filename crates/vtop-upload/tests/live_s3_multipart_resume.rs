@@ -308,7 +308,7 @@ fn proxied(head: &[u8]) -> Option<Proxied> {
         return None;
     }
     let rest = target.strip_prefix("http://")?;
-    let (authority, path_and_query) = match rest.find(|c: char| c == '/' || c == '?') {
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
         Some(at) => rest.split_at(at),
         None => (rest, ""),
     };
