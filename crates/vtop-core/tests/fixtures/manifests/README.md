@@ -99,3 +99,25 @@ back). localfs gives no object versions, so neither carries a `version_id`.
 `crates/vtop-core/tests/verification_receipt.rs` verifies each receipt from
 its stored bytes and checks it binds the manifest beside it; the receipts
 also seed the fuzz corpus (`receipt-release-b-*.seed`).
+
+## Released-binary directories (`<tag>/`)
+
+Each `v*` directory holds what that release's **published** Linux x86_64
+`vtopctl` wrote, as stored: `0.3-unsigned`, `0.3-signed`, `0.4-unsigned` and
+`0.4-signed` manifests (`<run>.manifest.json`), and for the two `0.4` runs,
+which had `manifest.verification_receipts: true`, their receipts
+(`<run>.receipt.json`). `scripts/compat/regenerate-manifest-fixtures.sh`
+writes them (through the Compat fixtures workflow, on a Linux runner) with
+`scripts/compat/manifest-scenario.sh`: localfs backend, no compression,
+SHA-256, the input `released <run> manifest fixture\n`, and for the signed
+runs the fixture key `11` x 32 in `manifest_mac_key_env`. The release's own
+`verify-manifest` passed each manifest before it was kept. Only the file
+names are the run's; the bytes are the release's.
+
+The directory's `PROVENANCE` names the asset, its SHA-256 as the release's
+`SHA256SUMS` lists it, the command, the input and each file's SHA-256;
+`scripts/compat/check_provenance.py` checks it in CI.
+`crates/vtop-core/tests/released_manifests.rs` verifies every manifest and
+receipt from its stored bytes, checks that each object checksum is its
+input's, that a receipt binds its manifest's self-hash, and that an edited
+manifest or another key fails.

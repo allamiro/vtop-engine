@@ -165,7 +165,7 @@ What is tested today:
   v0.5.0 (`segment_format: v2`, which the default writer does not produce).
   The current build must open it, quarantine nothing, serve every record byte
   for byte, and serve them again after a restart. The directories written by
-  v0.2.1, v0.3.1, v0.5.0, v0.8.0 and v0.10.1 are also committed as fixtures
+  v0.2.1, v0.3.1, v0.5.0, v0.8.0, v0.10.1 and v0.11.2 are also committed as fixtures
   (`crates/vtop-log/tests/fixtures/segments/<tag>/<profile>/`, each tag with
   a `PROVENANCE`), which `released_segment_dirs` (every record reads, every
   sealed segment verifies) and `released_journals` (the producer-epoch and
@@ -193,7 +193,8 @@ What is tested today:
   refuses the directory and changes nothing (live-chaos scenario 22).
 - A metadata voter's directory (the Raft log, the snapshot, the applied,
   purged and hard-state files), written by the published `vtop-node` of
-  v0.8.0, v0.9.0 and v0.10.1 at the highest feature level each accepts, must
+  v0.8.0, v0.9.0, v0.10.1 and v0.11.2 at the highest feature level each
+  accepts (7, 7, 8 and 9), must
   open under the current build: the same applied index, voter set, feature
   level and record generations the release reported, a read-only open that
   rewrites nothing, and a new write that survives a reopen
@@ -207,7 +208,12 @@ What is tested today:
   report the documented self-hash failure
   ([`scripts/manifest-compat.sh`](../../scripts/manifest-compat.sh), run by the
   [Compat workflow](../../.github/workflows/compat.yml) on the published,
-  signature-checked release binaries).
+  signature-checked release binaries). The other direction is committed:
+  the manifests the published `vtopctl` of v0.7.0 and v0.8.0 wrote
+  (`crates/vtop-core/tests/fixtures/manifests/`), and those of v0.11.2 at
+  `0.3` and at `0.4` with verification receipts, unsigned and signed
+  (`manifests/<tag>/`, with a `PROVENANCE`), which `released_manifests`
+  verifies from their stored bytes on every build.
 - **The state ledger and its digests, in the compatibility matrix** (the
   `ledger-sqlite`, `digests-audit` and `ledger-postgres` cells of
   [`scripts/compat/expected.yaml`](../../scripts/compat/expected.yaml)). For
@@ -226,9 +232,16 @@ What is tested today:
   archives have no PostgreSQL support; the current build runs `vtopctl
   migrate` on what the release migrated, and a second `migrate` changes
   nothing. The released ledgers are also committed as fixtures from each
-  release's binary
-  (`crates/vtop-cli/tests/fixtures/ledger-sqlite/<tag>/`, each with a
+  release's binary (v0.7.0, v0.8.0, v0.9.0, v0.10.1 and v0.11.2;
+  `crates/vtop-cli/tests/fixtures/ledger-sqlite/<tag>/`, each with a
   `PROVENANCE`), which `ledger_sqlite_compat` opens on every build.
+
+The released-binary fixtures of a tag are written by the
+[Compat fixtures workflow](../../.github/workflows/compat-fixtures.yml), run
+on demand for a published final release: it runs the four
+`scripts/compat/regenerate-*.sh` scripts on that release's verified binaries,
+checks each `PROVENANCE` against the release's `SHA256SUMS`, and uploads the
+files, which a pull request then commits.
 
 ## Downgrade
 
