@@ -227,7 +227,7 @@ those of #714.
 
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had three data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
-- **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane); group commit is wired into the data node and off by default until its A/B gates hold (#752); data-safety bugs #449, #611, #641.
+- **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane); group commit is on by default for the data node since its A/B gates held (#752); data-safety bugs #449, #611, #641.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)

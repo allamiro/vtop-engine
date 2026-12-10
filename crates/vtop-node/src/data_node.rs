@@ -3458,9 +3458,9 @@ fn with_configured_group_commit(
     config: &DataNodeConfig,
 ) -> Result<LocalBroker, String> {
     let Some(settings) = crate::config::group_commit_in_force(config.group_commit.as_ref()) else {
-        // Off is the default, and the only thing worth saying is a section
-        // that was tuned and then left off, which would otherwise read as a
-        // node that ignores its config.
+        // Off (`enabled: false`, or the default if it were off): the only
+        // thing worth saying is a section that was tuned and then left off,
+        // which would otherwise read as a node that ignores its config.
         if config.group_commit.as_ref().is_some_and(|section| {
             *section
                 != crate::config::GroupCommitSection {
@@ -5842,12 +5842,34 @@ mod group_commit_wiring_tests {
         }
         drop(built);
 
+        // No section: the default decides (on since #752's gates held), with
+        // the coordinator's own bounds and a window of zero.
+        let default_dir = tempfile::tempdir().unwrap();
+        let default_config = candidate_config_with(default_dir.path(), "");
+        let (built, logs) = capture_logs(|| runtime.block_on(build(&default_config, live)));
+        assert_eq!(
+            built.broker.group_commit().is_some(),
+            crate::config::GROUP_COMMIT_ON_BY_DEFAULT,
+            "a config without the section follows the default"
+        );
+        if let Some(coordinator) = built.broker.group_commit() {
+            assert_eq!(coordinator.config().max_delay, Duration::ZERO);
+        }
+        assert_eq!(
+            logs.contains("group commit on for range"),
+            crate::config::GROUP_COMMIT_ON_BY_DEFAULT,
+            "a node announces group commit exactly when it is on:\n{logs}"
+        );
+        drop(built);
+
+        // `enabled: false` turns it off whatever the default.
         let off_dir = tempfile::tempdir().unwrap();
-        let off_config = candidate_config_with(off_dir.path(), "");
+        let off_config =
+            candidate_config_with(off_dir.path(), "group_commit: { enabled: false }\n");
         let (built, logs) = capture_logs(|| runtime.block_on(build(&off_config, live)));
         assert!(
             built.broker.group_commit().is_none(),
-            "the default stays off until the evidence gates hold"
+            "`group_commit.enabled: false` is off"
         );
         assert!(
             !logs.contains("group commit on for range"),

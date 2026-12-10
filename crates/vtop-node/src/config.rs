@@ -1650,18 +1650,22 @@ pub struct DataNodeConfig {
     #[serde(default)]
     pub retention: Option<RetentionConfig>,
     /// Group commit (#752): concurrent produce requests on this range share
-    /// one fsync and one replication round. Absent = each request has its
-    /// own barrier, the behaviour before this section existed. Leader,
-    /// candidate and standalone only: a follower never takes a produce
-    /// request, so it ignores a disabled section (one config can be shared
-    /// across roles) and refuses an enabled one.
+    /// one fsync and one replication round. Absent = the default,
+    /// `GROUP_COMMIT_ON_BY_DEFAULT` (on, with natural batching);
+    /// `enabled: false` gives each request its own barrier, the behaviour
+    /// before this section existed. Leader, candidate and standalone only: a
+    /// follower never takes a produce request, so it ignores a disabled
+    /// section (one config can be shared across roles) and refuses an
+    /// enabled one, including a section that leaves `enabled` to the
+    /// default.
     #[serde(default)]
     pub group_commit: Option<GroupCommitSection>,
 }
 
-/// Whether group commit is on when the section does not say. Off until the
-/// evidence gates in #752 hold; turning it on by default is this one line.
-pub const GROUP_COMMIT_ON_BY_DEFAULT: bool = false;
+/// Whether group commit is on when the section does not say. On since the
+/// evidence gates in #752 held (the A/B on a release, and the live-chaos
+/// suite with it on); turning it back off by default is this one line.
+pub const GROUP_COMMIT_ON_BY_DEFAULT: bool = true;
 
 /// The longest window a group may wait for company. A leader's produce
 /// request is answered after the window, the fsync and the replication round,
@@ -3587,11 +3591,15 @@ mod tests {
 
     /// Group commit (#752): the section's defaults are D1's natural
     /// batching, a window of zero, with the coordinator's own bounds. A
-    /// config without the section, and one with an empty section, both leave
-    /// it off while `GROUP_COMMIT_ON_BY_DEFAULT` says so; naming
-    /// `enabled: true` is all it takes to turn it on.
+    /// config without the section, and one with an empty section, both
+    /// follow `GROUP_COMMIT_ON_BY_DEFAULT` (on); naming `enabled: true` or
+    /// `enabled: false` decides it whatever the default.
     #[test]
     fn group_commit_defaults_are_natural_batching() {
+        assert!(
+            GROUP_COMMIT_ON_BY_DEFAULT,
+            "group commit is on by default since #752's gates held"
+        );
         assert!(data_config("").group_commit.is_none());
         assert_eq!(
             group_commit_in_force(None).is_some(),
@@ -3664,15 +3672,28 @@ mod tests {
         for extra in [
             "group_commit: { enabled: false }\n",
             "group_commit: { enabled: false, max_delay_ms: 5 }\n",
-            "group_commit: {}\n",
         ] {
             let section = data_config(extra).group_commit;
-            assert!(
-                !section.as_ref().unwrap().enabled,
-                "{extra} is off while the default is off"
-            );
+            assert!(!section.as_ref().unwrap().enabled, "{extra} is off");
             refuse_group_commit_misuse(DataRole::Follower, &range, section.as_ref())
                 .unwrap_or_else(|why| panic!("a disabled section on a follower: {why}"));
+        }
+        // A section that leaves `enabled` out follows the default, on a
+        // follower too: with the default on it asks for batching on a node
+        // that never takes a produce request, and is refused like
+        // `enabled: true` (the upgrade note in ROADMAP.md names it).
+        for extra in ["group_commit: {}\n", "group_commit: { max_delay_ms: 5 }\n"] {
+            let section = data_config(extra).group_commit;
+            assert_eq!(
+                section.as_ref().unwrap().enabled,
+                GROUP_COMMIT_ON_BY_DEFAULT,
+                "{extra} follows the default"
+            );
+            assert_eq!(
+                refuse_group_commit_misuse(DataRole::Follower, &range, section.as_ref()).is_err(),
+                GROUP_COMMIT_ON_BY_DEFAULT,
+                "{extra} on a follower is refused exactly when the default is on"
+            );
         }
         for role in [DataRole::Leader, DataRole::Candidate, DataRole::Standalone] {
             refuse_group_commit_misuse(role, &range, enabled.as_ref())

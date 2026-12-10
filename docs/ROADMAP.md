@@ -1721,6 +1721,36 @@ pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
 
+On `main` since v0.12.0-rc.2:
+
+- **Group commit is on by default for the data node (#752).** A leader,
+  candidate or standalone data node whose config has no `group_commit:`
+  section, or a section that does not set `enabled`, now lets concurrent
+  produce requests on its range share one fsync and one replication round,
+  with natural batching (`max_delay_ms` 0, so a lone request waits for
+  nothing) and the coordinator's bounds (1,024 records or 1 MiB per group,
+  256 requests queued). Each request is still acknowledged only after its
+  group's fsync and a quorum covering its offsets. It turned on after the
+  evidence gates in #752 held: the A/B on a release (throughput, latency and
+  crash safety with it on and off) and the live-chaos suite with it on.
+
+  **Upgrade note.**
+  - To keep the previous path, one fsync and one replication round per
+    request, set `group_commit: { enabled: false }` on the leader, candidate
+    and standalone configs.
+  - A follower config with a `group_commit:` section that does not say
+    `enabled: false` (an empty `group_commit: {}`, or tuning keys alone) now
+    stops the node at startup: the section follows the default, and a
+    follower refuses group commit enabled. Set `enabled: false` in it or
+    remove it; a follower config without the section is unaffected.
+  - A node with it on logs `group commit on for range ...` at INFO at
+    startup, exports `vtop_broker_group_commit_enabled` 1 and the
+    `vtop_broker_group_commit_*` series, and answers a produce request
+    `Overloaded` (retryable, nothing appended) when 256 are already queued
+    for a group. Dashboards and alerts on those series start to see data.
+  - No frame, on-disk format, feature level or config key changes; nodes
+    can be upgraded in any order.
+
 ---
 
 ## Versioning
