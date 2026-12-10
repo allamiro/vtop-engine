@@ -186,6 +186,15 @@ files before you start:
 find /srv/estate/outbox -type f -size +104857600c
 ```
 
+Empty files are not archived at all: a whole-file read of an empty file
+yields no record, so it gets no object, manifest or ledger row
+(`read_opened` in `crates/vtop-adapters/src/file_source.rs`). List them too,
+and keep the list with the migration record:
+
+```bash
+find /srv/estate/outbox -type f -empty
+```
+
 Raising `max_bytes` raises memory use, and no measurement of it is
 published: [Sizing from measurements](sizing.md) gives figures only for runs
 that were made. What the code does:
@@ -235,8 +244,10 @@ rate of the process (`s3_native` only); it is read at startup.
    ```
 
    Each row has `batch_id`, `state`, `source_type`, `source_name` (the file's
-   path), `object_uri` and `record_count`. Every file should have exactly one
-   row in `source_committed`. A file with no committed row was not archived;
+   path), `object_uri` and `record_count`. Every file that is not empty
+   should have exactly one row in `source_committed`. An empty file never
+   has one ([limits](#limits)). A non-empty file with no committed row was
+   not archived;
    a file with two or more was read while it was still being written (see
    [Only finished files](#only-finished-files)). Rows in `failed`,
    `replay_required` or `superseded` are attempts, not files; the next pass
@@ -258,10 +269,13 @@ rate of the process (`s3_native` only); it is read at startup.
    ```
 
    It reads every committed manifest at its pinned version, checks its
-   self-hash, MAC and binding to the ledger row, and verifies the stored
-   object against it ([Scrub](scrub-and-audit.md#scrub)). Every result must be
-   `ok`. Throttle it with `--max-bytes-per-sec` if the read-back of the whole
-   estate would load the link.
+   self-hash, MAC and binding to the ledger row, and checks the stored
+   object against it the way the engine verified it
+   ([Scrub](scrub-and-audit.md#scrub)). For a single-PUT object that is the
+   SHA-256 the store recorded at the write (a HEAD with checksum mode), not a
+   new read of the bytes; a multipart object is read back in full. Every
+   result must be `ok`. Throttle it with `--max-bytes-per-sec` if the
+   read-backs would load the link.
 6. **Against your own list.** For any file, the manifest names the digest
    you can compare with the source's `sha256sum`. The manifest sits beside
    its object as `<batch_id>.manifest.json`, so for a row of `batches.json`:
@@ -273,8 +287,10 @@ rate of the process (`s3_native` only); it is read at startup.
    sha256sum /srv/estate/outbox/<path>
    ```
 
-   `verify-manifest` checks the manifest's self-hash and MAC and hashes the
-   stored object against it. The two digests printed last must be equal. For
+   `verify-manifest` checks the manifest's self-hash and MAC, downloads the
+   stored object and hashes it against the manifest: unlike the scrub of a
+   single-PUT object, it reads the bytes. Run it on a sample, or on every
+   file if your sign-off requires a full re-read. The two digests printed last must be equal. For
    a single-PUT object S3 also returns its own SHA-256 with
    `aws s3api head-object --checksum-mode ENABLED`, base64-encoded.
 7. **Sign off, then release the source.** Keep `batches.json`, `scrub.json`,
@@ -294,6 +310,7 @@ the ledger, the manifests, the receipts and the scrub output. An
 | Limit | What it means here | What to do |
 |---|---|---|
 | `max_bytes` is the largest file, and memory grows with it | A file over `batching.max_bytes` is refused on every pass; each file is held in memory whole; a pass reads every new file at once. | Find large files first (`find -size`), feed waves, size memory as in [Size and memory](#size-and-memory). Streaming whole files is planned for v0.13. |
+| Empty files are not archived | A zero-byte file produces no object, manifest or ledger row, so it is missing from the bucket and from `list-batches`. | List them with `find -type f -empty` before the run and keep the list with the migration record; recreate them from it if the destination needs them. |
 | No "file is finished" check | A file read while it grows is archived as several pieces. | Write, then rename into the watched directory. A settled-file gate is planned. |
 | No source-side plan or dry run | Nothing reports in advance how many files, how many bytes, which are too large or how many requests the run will make. | `find` and `du` on the source; a test run on a copy of a sample. `vtopctl plan` is planned. |
 | No `storage_class` | Objects land in the bucket's default class (STANDARD on AWS). Whether the scrub reads an object already moved to an archive class that must be restored first is not tested. | Finish the scrub and sign-off first, then move objects with a lifecycle rule; keep any class you will scrub readable. `upload.storage_class` is planned. |

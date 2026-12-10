@@ -152,10 +152,35 @@ encryption are not supported.
 ## Fixity checks on a schedule, and a fixity log
 
 The engine checks each file once, before it commits it. After that,
-`vtopctl scrub` reads committed objects back and checks them against their
-signed manifests, and `vtopctl audit-coverage` checks that no committed range
-is missing ([Scrub and coverage audit](scrub-and-audit.md)). Neither runs
-inside the engine: schedule them.
+`vtopctl scrub` checks each committed object against its signed manifest,
+and `vtopctl audit-coverage` checks that no committed range is missing
+([Scrub and coverage audit](scrub-and-audit.md)). Neither runs inside the
+engine: schedule them.
+
+**What the scrub compares depends on how the object was verified.** It
+judges each object the way the engine did (`verify_object` in
+`crates/vtop-upload/src/s3_native.rs`). With this profile every object is a
+single PUT with SHA-256, so the scrub asks the store for the object's size,
+encryption and the SHA-256 the store recorded when it was written (a HEAD
+with checksum mode), and compares that with the manifest. **It does not read
+the bytes again.** That finds an object that is gone, replaced at its key by
+other content, or changed in size, and a manifest that was altered; it relies
+on the store itself to keep the bytes matching the checksum it recorded. An
+object with no store checksum (a multipart upload, or `checksum.algorithm:
+blake3`) is read back in full and hashed.
+
+When your plan asks for the stored bytes to be re-read and re-hashed:
+
+- `vtopctl verify-manifest --manifest <uri>` downloads the object and hashes
+  it, for one file at a time (the sign-off step in the
+  [migration guide](verified-migration.md#cutover-and-sign-off) shows how to
+  find the manifest's URI);
+- S3 Batch Operations can compute checksums of stored objects from their
+  bytes at rest ([S3 object integrity at rest](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-at-rest.html)),
+  to compare with the manifests' digests;
+- or set `upload.multipart_threshold_bytes` low enough that every object is
+  a multipart upload, so the scrub reads each one back, at the cost of the
+  egress below.
 
 A schedule that walks the whole archive about once a month and keeps every
 result as a dated log:
@@ -186,11 +211,12 @@ coverage=$?
 
 Size `--limit` from your archive: the number of committed files divided by
 the number of runs in the pass you want (here, daily runs and a 30-day pass:
-2,000 a run covers 60,000 files). Each scrub reads every object it checks in
-full, so it costs a GET and the object's bytes in egress per file; on a large
-archive in another region that is the dominant cost, and `--max-bytes-per-sec`
-keeps it off the link at busy times. `--sample N --seed S` checks a random
-sample instead, between full passes.
+2,000 a run covers 60,000 files). For a single-PUT SHA-256 object a check
+costs a HEAD and the manifest's GET; for an object that is read back it also
+costs a GET of the whole object and its bytes in egress, which on a large
+archive in another region is the dominant cost. `--max-bytes-per-sec` (by
+recorded size) keeps a run off the link at busy times. `--sample N --seed S`
+checks a random sample instead, between full passes.
 
 Each run's JSON is the fixity log: which batches were checked, when, and the
 result of each (`ok`, `missing`, `mismatched`, `unauthenticated`,
@@ -267,7 +293,7 @@ and an assessment should use the current one.
 |---|---|---|
 | Fixity, level 1: check fixity on ingest if provided, create it if not | Creates a SHA-256 for each file it reads and proves the store holds those bytes before it commits. | Comparing against a checksum the instrument provided (VTOP does not read it). |
 | Fixity, level 2: check fixity on all ingests | Every file, every time: there is no unverified commit (`require_strong_verification: true`). | |
-| Fixity, level 3: check at fixed intervals, keep fixity logs, supply an audit on demand, detect corrupt data | `vtopctl scrub` on a schedule, its JSON per run as the log, its findings and metrics as detection; `audit-coverage` for missing ranges. | The schedule, keeping the logs, and producing the audit. |
+| Fixity, level 3: check at fixed intervals, keep fixity logs, supply an audit on demand, detect corrupt data | `vtopctl scrub` on a schedule, its JSON per run as the log, its findings and metrics as detection; `audit-coverage` for missing ranges. For single-PUT objects the scrub compares the store's recorded SHA-256, not a re-read of the bytes ([above](#fixity-checks-on-a-schedule-and-a-fixity-log)). | The schedule, keeping the logs, producing the audit, and any re-read of the bytes your plan requires. |
 | Fixity, level 4: check in response to events, replace or repair corrupted data, no one person with write access to all copies | A scrub can be run after any event. Object Lock limits who can delete or overwrite. | Repair (the scrub repairs nothing), the second copy, and the access policy on each copy. |
 | Storage, levels 1 to 4: two or three copies, in places with different disaster threats | One copy, verified. | Replication, and auditing the replica ([above](#a-second-copy-and-its-audit)). |
 | Information security, level 3: logs of who did what, deletions included | The engine's audit trail records the state-changing commands run against it ([Auditing](auditing.md)). | The store's access logs and the key policy's logs. |
@@ -337,5 +363,7 @@ Adapt this to what you actually deploy, and keep the claims to what you run:
 | Retention at most 3650 days per write; the scrub does not check legal holds. | Legal hold or extending retention with the store; audit holds with S3 Inventory. |
 | No audit of a replica under another bucket name (every AWS replica). | Store tools, against the manifests' digests. |
 | No repair. | Keep a second copy; restore from it ([Disaster recovery](disaster-recovery.md)). |
+| Empty (zero-byte) files are not archived: a whole-file read of an empty file yields no record, so it gets no object, manifest or ledger row. | List them before the transfer (`find <dir> -type f -empty`) and keep that list with the archive's records; their content is nothing, and their SHA-256 is that of empty input. |
+| The scheduled scrub compares the store's recorded SHA-256 for single-PUT objects; it does not re-read their bytes. | `verify-manifest`, S3 Batch Operations checksums, or multipart uploads (read back), as above. |
 | Not measured at millions of files; one object, one manifest and one ledger row per file. | Pack many small files into one container (tar, zip) before the rename, if the request count matters. |
 | `storage_class` cannot be set; whether the scrub reads an object moved to an archive class that needs a restore is not tested. | Transition with a lifecycle rule only to classes you can still read, or accept that the scrub cannot check them. `upload.storage_class` is planned. |
