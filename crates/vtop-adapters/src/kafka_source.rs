@@ -2611,12 +2611,15 @@ enum PollPassError {
 }
 
 impl PollPassError {
+    /// The count and the reconnect note go only on a transport error: a
+    /// fatal or other error that ended the pass after some is not one
+    /// librdkafka recovers from on its own (review of #1021).
     fn into_source_error(self) -> VtopError {
         match self {
             PollPassError::Poll {
                 error,
                 transport_errors,
-            } if transport_errors > 1 => VtopError::Source(format!(
+            } if transport_errors > 1 && is_transport_error(&error) => VtopError::Source(format!(
                 "kafka poll error: {error} ({transport_errors} transport error events this pass; \
                  librdkafka reconnects on its own)"
             )),
@@ -4270,6 +4273,36 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    /// Review of #1021: a fatal or other error that ends a pass after
+    /// several transport errors is reported as itself, without the note that
+    /// librdkafka reconnects on its own.
+    #[test]
+    fn a_fatal_or_other_error_after_transport_errors_is_not_called_recoverable() {
+        for stop in [
+            KafkaError::MessageConsumptionFatal(RDKafkaErrorCode::BrokerTransportFailure),
+            KafkaError::MessageConsumption(RDKafkaErrorCode::NotCoordinator),
+        ] {
+            let (poll, _) = queue(vec![
+                transport(RDKafkaErrorCode::BrokerTransportFailure),
+                transport(RDKafkaErrorCode::AllBrokersDown),
+                Err(stop),
+            ]);
+            let failed = poll_pass(poll, Instant::now() + PASS, |_| Ok(false))
+                .expect_err("a non-transport error fails the pass");
+            assert!(matches!(
+                failed,
+                PollPassError::Poll {
+                    transport_errors: 2,
+                    ..
+                }
+            ));
+            let text = failed.into_source_error().to_string();
+            assert!(text.contains("kafka poll error"), "{text}");
+            assert!(!text.contains("reconnects on its own"), "{text}");
+            assert!(!text.contains("transport error events"), "{text}");
         }
     }
 
