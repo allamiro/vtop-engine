@@ -499,11 +499,13 @@ def neighbour(lab_: Lab, tool: ToolRun, seconds: int) -> dict[str, Any]:
 # --------------------------------------------------------------------- main
 
 
-def describe_for(images: dict[str, str], configs: dict[str, Any]):
+def describe_for(images: dict[str, str], configs: dict[str, Any], vtop_commit: str):
+    """`vtop_commit` is the run's recorded engine commit (`comparable.vtop_commit`), not the checkout's HEAD: on an
+    overlay, or with VTOP_ENGINE_REF, HEAD is the harness, which did not build the image."""
     def describe(item: plans.Planned) -> dict[str, str]:
         reg = registry.load()
         return {"system_version": registry.product(reg, item.system)["version"] if item.system != "vtop"
-                else environment.git("rev-parse", "--short=12", "HEAD"),
+                else vtop_commit[:12],
                 "image_digest": images[item.system],
                 "config_sha256": configs[item.system][item.profile]["sha256"]}
     return describe
@@ -672,7 +674,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         the_lab.down()
         the_lab.up()
-        outcome = runner.run_plan(run_dir, KIND, env, describe_for(images, configs),
+        outcome = runner.run_plan(run_dir, KIND, env, describe_for(images, configs, env["comparable"]["vtop_commit"]),
                                   lambda item: execute(the_lab, env, item, counter),
                                   budget_minutes=args.budget_minutes, cooldown_seconds=args.cooldown_seconds, log=log)
     finally:
