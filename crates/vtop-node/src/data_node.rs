@@ -1219,6 +1219,11 @@ async fn run_follower(
         }));
     }
     observability.register(Box::new(FollowerCollector::new(Arc::clone(&follower))?))?;
+    // Writes refused because the sender does not hold the lease (R8).
+    observability.register(Box::new(crate::observe::ReplicaWriteRefusalCollector::new(
+        follower.meta_fencing_epoch().clone(),
+        follower.range(),
+    )?))?;
 
     // With a lease configured, this follower learns its epoch from metadata
     // instead of from its config file (#239). Without one it keeps asserting
@@ -2254,6 +2259,12 @@ async fn run_candidate(
     let refusals = Arc::new(crate::lease_agent::PromotionRefusals::default());
     observability.register(Box::new(crate::observe::PromotionRefusalCollector::new(
         Arc::clone(&refusals),
+        &range,
+    )?))?;
+    // Writes this replica refused because the sender does not hold the lease
+    // (R8), over the lease view every role of this candidate shares.
+    observability.register(Box::new(crate::observe::ReplicaWriteRefusalCollector::new(
+        meta.clone(),
         &range,
     )?))?;
     let agent = crate::lease_agent::LeaseAgent::new(
@@ -3733,6 +3744,44 @@ impl ReplicaPeerHandler for SwitchingReplicaHandler {
         self.current().observe_hwm(update)
     }
 
+    // The `_from` forms carry the peer to the installed role, which judges it
+    // against the lease holder (R8). Inherited, they would call the peer-less
+    // forms above and drop it.
+    fn apply_append_from(
+        &self,
+        peer: Option<Uuid>,
+        request: &vtop_protocol::ReplicaAppendRequest,
+    ) -> Result<vtop_protocol::ReplicaAppendResponse, (vtop_protocol::ErrorCode, String)> {
+        self.current().apply_append_from(peer, request)
+    }
+
+    fn apply_append_batch_from(
+        &self,
+        peer: Option<Uuid>,
+        requests: &[vtop_protocol::ReplicaAppendRequest],
+    ) -> Result<vtop_protocol::ReplicaAppendResponse, (vtop_protocol::ErrorCode, String)> {
+        self.current().apply_append_batch_from(peer, requests)
+    }
+
+    fn observe_hwm_from(
+        &self,
+        peer: Option<Uuid>,
+        update: &vtop_protocol::CommittedHwmUpdate,
+    ) -> Result<(), (vtop_protocol::ErrorCode, String)> {
+        self.current().observe_hwm_from(peer, update)
+    }
+
+    fn fence_from(
+        &self,
+        peer: Option<Uuid>,
+        range: &vtop_protocol::RangeIdentity,
+        fencing_epoch: u64,
+        leader_epoch_starts: &[vtop_broker::fencing_epochs::EpochStart],
+    ) -> Result<vtop_protocol::ReplicaFenceResponse, (vtop_protocol::ErrorCode, String)> {
+        self.current()
+            .fence_from(peer, range, fencing_epoch, leader_epoch_starts)
+    }
+
     fn authorize_writer(
         &self,
         peer: Option<Uuid>,
@@ -4045,6 +4094,10 @@ impl crate::lease_agent::LeasePublisher for FollowerObservationAdapter {
         self.inner.promote(fencing_epoch, committed_offset);
     }
 
+    fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
+        crate::lease_agent::LeasePublisher::observe_holder(&self.inner, fencing_epoch, holder);
+    }
+
     fn demote(&self, fencing_epoch: u64) {
         // A rival holds the range at this epoch: to a follower, that IS the
         // grant to serve under.
@@ -4224,6 +4277,21 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         let _ = self.verdicts.send(RoleVerdict::Follow);
     }
 
+    fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
+        // To the installed role, like a demotion: while following, that is
+        // the follower whose replica plane judges writes by it (R8). With no
+        // role installed it is dropped, and the agent's next read, which
+        // comes before the next grant it forwards, observes it again.
+        if let Some(target) = self
+            .target
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            target.observe_holder(fencing_epoch, holder);
+        }
+    }
+
     fn suspend(&self, fencing_epoch: u64) {
         if let Some(target) = self
             .target
@@ -4263,6 +4331,87 @@ mod tests {
         );
         let open = SwitchingReplicaHandler::new(me);
         assert!(open.authorize_writer(Some(outsider)).is_ok());
+    }
+
+    /// R8 through a following candidate, end to end below the socket: the
+    /// lease agent's publisher hands the holder it read to the installed
+    /// follower before the rival's grant, and the switching handler carries
+    /// the replica-plane peer to it. A member of the replica set (so
+    /// `authorize_writer` admits it) that does not hold the lease is refused
+    /// even when its frame names the holder; the holder is served.
+    #[test]
+    fn a_following_candidate_takes_replica_writes_from_the_lease_holder_only() {
+        use crate::lease_agent::LeasePublisher as _;
+        let me = Uuid::from_u128(1);
+        let holder = Uuid::from_u128(2);
+        let member = Uuid::from_u128(3);
+        let dir = tempfile::tempdir().unwrap();
+        let range = test_range();
+        let (set, _) = open_range(
+            dir.path(),
+            Uuid::from_u128(0xD6),
+            &range,
+            test_roll(),
+            test_creation(),
+        )
+        .unwrap();
+        let meta = MetaFencingEpoch::new_inactive(3);
+        let follower = Arc::new(
+            InProcessFollower::new(
+                me,
+                set,
+                ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+                range.clone(),
+                3,
+                meta.clone(),
+                ClusterCommittedOffset::new(0),
+            )
+            .unwrap(),
+        );
+        // The candidate's publisher, following: the agent sees a rival's live
+        // lease at epoch 4 and calls observe_holder, then demote.
+        let (verdicts, _verdict_rx) = tokio::sync::watch::channel(RoleVerdict::Undecided);
+        let publisher = CandidateLeasePublisher {
+            target: std::sync::RwLock::new(None),
+            verdicts,
+            finished_through: std::sync::atomic::AtomicU64::new(0),
+            recorded_through: std::sync::atomic::AtomicU64::new(0),
+        };
+        publisher.set_target(Some(Arc::new(FollowerObservationAdapter {
+            inner: crate::lease_watcher::FollowerLeasePublisher::new(Arc::clone(&follower)),
+        })
+            as Arc<dyn crate::lease_agent::LeasePublisher>));
+        publisher.observe_holder(4, holder);
+        publisher.demote(4);
+        assert_eq!(meta.holder(), Some((4, holder)));
+
+        let handler = SwitchingReplicaHandler::new(me).restricted_to([holder, member]);
+        handler.install(Arc::clone(&follower) as Arc<dyn ReplicaPeerHandler>);
+        let append = vtop_protocol::ReplicaAppendRequest {
+            range: range.clone(),
+            fencing_epoch: 4,
+            leader_node_id: holder,
+            expected_base_offset: 0,
+            producer_id: Uuid::from_u128(0xB1),
+            producer_epoch: 1,
+            first_sequence: 0,
+            records: vec![vtop_protocol::ProduceRecord {
+                timestamp_millis: 1_000,
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        };
+        assert!(handler.authorize_writer(Some(member)).is_ok());
+        let refused = handler
+            .apply_append_from(Some(member), &append)
+            .expect_err("a member without the lease is refused");
+        assert_eq!(refused.0, vtop_protocol::ErrorCode::Fenced, "{refused:?}");
+        assert_eq!(meta.writes_refused_not_holder(), 1);
+        assert_eq!(follower.next_offset(), 0, "nothing was written");
+        handler
+            .apply_append_from(Some(holder), &append)
+            .expect("the lease holder writes");
+        assert_eq!(follower.next_offset(), 1);
     }
 
     /// The production roll thresholds, so these tests exercise the same

@@ -1718,8 +1718,95 @@ impl InProcessFollower {
         Ok(state.segment.committed_offset())
     }
 
+    /// R8: a replicated write at `epoch` must come from the node metadata
+    /// names as holding the range's lease at that epoch.
+    ///
+    /// Called under the meta lock, after the epoch checks, so the holder it
+    /// reads is the one for the epoch those checks admitted and cannot move
+    /// before the write lands. The fencing epoch alone does not bind a
+    /// writer: it is a number every member of the replica set can read from
+    /// metadata and put in a frame. Metadata binds each epoch to one holder,
+    /// and this binds the write to that holder.
+    ///
+    /// - No holder recorded, or one for an older epoch than `epoch`: this
+    ///   replica has not been told who holds `epoch` (a static epoch from
+    ///   configuration, a view not fed by a lease read), and the epoch
+    ///   checks decide, as before R8.
+    /// - A holder recorded for a NEWER epoch: metadata has already granted
+    ///   past `epoch`, so the write is superseded and refused as fenced.
+    /// - A holder recorded for `epoch`: `writer` must be it. `writer` is
+    ///   `None` only for a frame with no sender identity and no leader id of
+    ///   its own (a mark or a fence from an in-process caller), which the
+    ///   epoch checks alone decide.
+    ///
+    /// The refusal is [`ErrorCode::Fenced`], which a leader's replication
+    /// driver already treats as "not now, this replica serves another
+    /// authority": it counts no ack, keeps its session, and tries the next
+    /// batch. No new error code: a release before this one could not decode
+    /// it (`vtop_protocol::ErrorCode::decode` refuses an unknown code).
+    fn check_lease_holder(
+        &self,
+        meta: &MetaLeaseState,
+        epoch: u64,
+        writer: Option<Uuid>,
+        what: &str,
+    ) -> Result<(), (ErrorCode, String)> {
+        let Some((held_at, holder)) = meta.holder else {
+            return Ok(());
+        };
+        if held_at > epoch {
+            return Err((
+                ErrorCode::Fenced,
+                format!(
+                    "a {what} at fencing epoch {epoch} is superseded: metadata has granted this \
+                     range's lease to {holder} at epoch {held_at}"
+                ),
+            ));
+        }
+        match writer {
+            Some(writer) if held_at == epoch && writer != holder => {
+                self.meta_fencing_epoch.count_refused_not_holder();
+                vtop_meta::transport::warn_rate_limited(
+                    "replica-write-not-lease-holder",
+                    &format!(
+                        "replica {} of range {}: refused a {what} from {writer} at fencing epoch \
+                         {epoch}, because metadata names {holder} as holding the range's lease at \
+                         that epoch. Nothing was written. {writer} is a member of the replica \
+                         set writing without the lease: check that node for a stale or \
+                         misconfigured role, or a certificate whose CN is not its node UUID",
+                        self.node_id, self.range.range_id
+                    ),
+                );
+                Err((
+                    ErrorCode::Fenced,
+                    format!(
+                        "{writer} may not send a {what} at fencing epoch {epoch}: metadata names \
+                         {holder} as holding this range's lease at that epoch, and only the lease \
+                         holder writes to its replicas"
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn fence(
         &self,
+        epoch: u64,
+        leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
+    ) -> Result<FenceOutcome, (ErrorCode, String)> {
+        self.fence_sent_by(None, epoch, leader_epoch_starts)
+    }
+
+    /// [`Self::fence`], from `sender`: the UUID in the verified certificate
+    /// of the peer that sent it, or `None` where there is none (an in-process
+    /// caller). A fence from a node other than the one metadata names as the
+    /// lease holder at `epoch` is refused (R8): a fence truncates this
+    /// replica against the caller's history, so it is the replica-plane verb
+    /// a member without the lease could do most harm with.
+    pub fn fence_sent_by(
+        &self,
+        sender: Option<Uuid>,
         epoch: u64,
         leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
     ) -> Result<FenceOutcome, (ErrorCode, String)> {
@@ -1751,6 +1838,7 @@ impl InProcessFollower {
                 ),
             ));
         }
+        self.check_lease_holder(&meta, epoch, sender, "fence")?;
         // Records the start durably before the epoch becomes visible, exactly
         // as the append path does. A replica holding records with NO history
         // stays that way: `record_adoption` refuses to fabricate a first
@@ -2309,7 +2397,21 @@ impl InProcessFollower {
         &self,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        let applied = self.apply_append_unmarked(request);
+        self.apply_append_sent_by(None, request)
+    }
+
+    /// [`Self::apply_append`], from `sender`: the UUID in the verified
+    /// certificate of the peer that sent it, or `None` where there is none (a
+    /// plaintext plane, an in-process leader), in which case the request's
+    /// own `leader_node_id` stands for it. Refused unless that node is the
+    /// one metadata names as the lease holder at the request's epoch, where
+    /// this replica has observed one (R8).
+    pub fn apply_append_sent_by(
+        &self,
+        sender: Option<Uuid>,
+        request: &ReplicaAppendRequest,
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        let applied = self.apply_append_unmarked(sender, request);
         if applied.is_ok() {
             self.show_last_mark();
         }
@@ -2339,6 +2441,7 @@ impl InProcessFollower {
 
     fn apply_append_unmarked(
         &self,
+        sender: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         // A break whose mark a full disk refused is retried before the next
@@ -2362,6 +2465,12 @@ impl InProcessFollower {
         {
             return Err((code, message.to_owned()));
         }
+        self.check_lease_holder(
+            &meta,
+            request.fencing_epoch,
+            Some(sender.unwrap_or(request.leader_node_id)),
+            "replica append",
+        )?;
         // Before the duplicate check below can ack a record this replica
         // does not hold (#611, #261). The batch end is validated FIRST: a
         // malformed request must be refused before it can discard anything
@@ -2522,7 +2631,17 @@ impl InProcessFollower {
         &self,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        let applied = self.apply_append_batch_unmarked(requests);
+        self.apply_append_batch_sent_by(None, requests)
+    }
+
+    /// [`Self::apply_append_batch`], from `sender`, judged as
+    /// [`Self::apply_append_sent_by`] judges one append (R8).
+    pub fn apply_append_batch_sent_by(
+        &self,
+        sender: Option<Uuid>,
+        requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        let applied = self.apply_append_batch_unmarked(sender, requests);
         if applied.is_ok() {
             self.show_last_mark();
         }
@@ -2531,6 +2650,7 @@ impl InProcessFollower {
 
     fn apply_append_batch_unmarked(
         &self,
+        sender: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         // A break whose mark a full disk refused is retried before the next
@@ -2542,7 +2662,7 @@ impl InProcessFollower {
             });
         }
         if requests.len() == 1 {
-            return self.apply_append_unmarked(&requests[0]);
+            return self.apply_append_unmarked(sender, &requests[0]);
         }
         if !self.is_online() {
             return Err((
@@ -2551,6 +2671,16 @@ impl InProcessFollower {
             ));
         }
         let meta = self.meta_fencing_epoch.lock();
+        // Every member from the lease holder (R8), before anything below can
+        // discard or append: a group from another node is refused whole.
+        for request in requests {
+            self.check_lease_holder(
+                &meta,
+                request.fencing_epoch,
+                Some(sender.unwrap_or(request.leader_node_id)),
+                "replica append",
+            )?;
+        }
         // The same guard as the single-request path (#611), once for the
         // whole group and before the state lock `truncate_to` needs. Only
         // for this range under an epoch the fencing check admits: a group
@@ -2750,6 +2880,17 @@ impl InProcessFollower {
     }
 
     pub fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+        self.observe_hwm_sent_by(None, update)
+    }
+
+    /// [`Self::observe_hwm`], from `sender` (see [`Self::fence_sent_by`]): a
+    /// mark from a node other than the lease holder at its epoch is refused
+    /// (R8). `None` judges the epoch only: a mark carries no leader id.
+    pub fn observe_hwm_sent_by(
+        &self,
+        sender: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
         if update.range != self.range {
             return Err((
                 ErrorCode::WrongRange,
@@ -2762,6 +2903,7 @@ impl InProcessFollower {
         {
             return Err((code, message.to_owned()));
         }
+        self.check_lease_holder(&meta, update.fencing_epoch, sender, "high-water mark")?;
         // A mark past a kept dispute's start discards the suffix first
         // (#611, #616 review). Applied over it, the mark would expose the
         // kept records as committed and put them below a mark no truncation

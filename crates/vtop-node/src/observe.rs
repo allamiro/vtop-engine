@@ -2204,6 +2204,59 @@ impl Collector for ConnectionLimitCollector {
 }
 
 // ---------------------------------------------------------------------------
+// Replica plane: writes refused by the lease holder check (R8)
+// ---------------------------------------------------------------------------
+
+/// Replicated writes this node's replica of the range refused, by reason
+/// (R8).
+///
+/// `reason="not_lease_holder"`: an append, a high-water mark or a fence from
+/// a member of the replica set at an epoch metadata granted to another node.
+/// A healthy cluster never counts one: the sender is either a node writing
+/// without the lease (a stale or misconfigured role, a compromised member) or
+/// one whose replica certificate's CN is not its node UUID. Read from the
+/// range's shared lease view, so a candidate's count survives its role
+/// changes; exported from the first scrape, at zero.
+pub struct ReplicaWriteRefusalCollector {
+    lease: vtop_broker::MetaFencingEpoch,
+    range_labels: [String; 2],
+    refused: CounterFamily,
+}
+
+impl ReplicaWriteRefusalCollector {
+    pub fn new(
+        lease: vtop_broker::MetaFencingEpoch,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            lease,
+            range_labels: [range.topic.clone(), range.range_id.to_string()],
+            refused: CounterFamily::new(
+                "broker_replica_writes_refused_total",
+                "Replicated writes (appends, high-water marks, fences) this replica refused, by \
+                 reason; not_lease_holder is a member of the replica set writing at an epoch \
+                 metadata granted to another node",
+                &["topic", "range", "reason"],
+            )?,
+        })
+    }
+}
+
+impl Collector for ReplicaWriteRefusalCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.refused.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let [topic, range] = &self.range_labels;
+        vec![self.refused.family([(
+            vec![topic.as_str(), range.as_str(), "not_lease_holder"],
+            self.lease.writes_refused_not_holder(),
+        )])]
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Promotion
 // ---------------------------------------------------------------------------
 

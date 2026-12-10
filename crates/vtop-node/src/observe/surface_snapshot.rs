@@ -131,6 +131,12 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
             Box::new(ServerCollector::new(Arc::new(ServerMetrics::new())).unwrap()),
         ),
         (
+            "ReplicaWriteRefusalCollector",
+            Box::new(
+                ReplicaWriteRefusalCollector::new(MetaFencingEpoch::new(0), &range()).unwrap(),
+            ),
+        ),
+        (
             "PromotionRefusalCollector",
             Box::new(PromotionRefusalCollector::new(Arc::default(), &range()).unwrap()),
         ),
