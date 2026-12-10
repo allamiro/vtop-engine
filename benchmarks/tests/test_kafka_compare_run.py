@@ -1,5 +1,6 @@
 """The runner's guards that need no Docker (#596): what it refuses before it
 starts, and what it never does to a Docker host it shares."""
+import os
 import subprocess
 
 import pytest
@@ -126,6 +127,17 @@ def test_matrix_arguments_are_refused_before_any_docker_work(monkeypatch, argv, 
     monkeypatch.setattr(run, "sh", no_docker)
     with pytest.raises(SystemExit, match=match):
         run.main(argv)
+
+
+def test_a_bad_engine_ref_is_refused_before_any_docker_work(monkeypatch, tmp_path):
+    def no_docker(args, **_kwargs):
+        raise AssertionError(f"ran {args[:3]} before refusing VTOP_ENGINE_REF")
+
+    monkeypatch.setattr(run, "sh", no_docker)
+    monkeypatch.setenv("VTOP_ENGINE_REF", "no-such-ref-anywhere")
+    with pytest.raises(SystemExit, match="refused: VTOP_ENGINE_REF='no-such-ref-anywhere' names no commit"):
+        run.main(["--run-id", "engine-ref-refused"])
+    assert not os.path.exists(os.path.join(run.HERE, "results", "engine-ref-refused"))
 
 
 def test_sat_records_for_sizes_not_run_are_dropped_from_the_matrix():

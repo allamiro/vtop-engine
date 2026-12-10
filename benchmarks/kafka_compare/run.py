@@ -1939,6 +1939,12 @@ def _main(argv: list[str] | None = None) -> int:
         return check(args.check)
     sizes, sat_records = check_args(args)
     matrix = build_matrix(args, sizes, sat_records)
+    try:
+        # A bad VTOP_ENGINE_REF is refused here, before any image is built or run directory made, not as a
+        # traceback from capture_environment.
+        cenv.engine_commit()
+    except cenv.EngineRefRefused as exc:
+        raise SystemExit(f"refused: {exc}") from None
     resuming = resume_dir(args.resume) if args.resume else None
     settings, node_keys = check_group_commit(args)
     leader_base = _read(LEADER_CONFIG)
