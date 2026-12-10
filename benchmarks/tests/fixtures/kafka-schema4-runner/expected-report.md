@@ -4,7 +4,15 @@
 
 > **Single host, Apple M5 Max (), Docker Engine - Community; indicative, not a production benchmark.** Both clusters ran as Linux containers in the same Docker Desktop VM, one at a time, with identical per-node limits. Treat the numbers as a relative reading on a laptop, not as capacity figures for either system.
 
-Phase 1 of [#595](https://github.com/allamiro/vtop-engine/issues/595) ([#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency, [#600](https://github.com/allamiro/vtop-engine/issues/600) charts). Raw data: [`results.csv`](../run/results.csv) and [`environment.json`](../run/environment.json), run `schema4-runner`. Every measured number on this page and in the images (tables, charts, ratios) is generated from that CSV, and the stated conditions (machine, limits, images, commit, matrix, dates) from that `environment.json`, by `benchmarks/kafka_compare/report.py`.
+> **Not yet reviewed by the other tools' maintainers.** The configurations and results on this page have not been reviewed by the maintainers of the other tools named here. The VTOP project chose each configuration and ran each tool; a setting may be wrong for a tool, or a better one missed. Corrections are welcome: open an issue or a pull request on [the VTOP repository](https://github.com/allamiro/vtop-engine). This is the right of reply in [fairness rule 20](comparison-summary.md#fairness-rules).
+>
+> The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
+>
+> - Apache Kafka: files [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml)
+> - VTOP: files [`benchmarks/kafka_compare/compose.vtop.yml`](../../benchmarks/kafka_compare/compose.vtop.yml), [`benchmarks/kafka_compare/vtop/follower-1.yaml`](../../benchmarks/kafka_compare/vtop/follower-1.yaml), [`benchmarks/kafka_compare/vtop/follower-2.yaml`](../../benchmarks/kafka_compare/vtop/follower-2.yaml), [`benchmarks/kafka_compare/vtop/leader.yaml`](../../benchmarks/kafka_compare/vtop/leader.yaml)
+> - Load client (both systems): files [`benchmarks/kafka_compare/run.py`](../../benchmarks/kafka_compare/run.py)
+
+Phase 1 of [#595](https://github.com/allamiro/vtop-engine/issues/595) ([#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency, [#600](https://github.com/allamiro/vtop-engine/issues/600) charts). Raw data: [`results.csv`](../../run/results.csv) and [`environment.json`](../../run/environment.json), run `schema4-runner`. Every measured number on this page and in the images (tables, charts, ratios) is generated from that CSV, and the stated conditions (machine, limits, images, commit, matrix, dates) from that `environment.json`, by `benchmarks/kafka_compare/report.py`.
 
 ## Method
 
@@ -104,7 +112,7 @@ How to read it:
 
 ![End-to-end latency CDF](img/kafka-compare-e2e-cdf.png)
 
-Latency from a record's `CreateTime` (the producer stamps it when `send()` is called, so batching and linger time are inside it) to the moment the consumer's `poll()` returned it, both read from the one host's clock and counted into 1 ms buckets (a `CreateTime` has millisecond resolution, so no finer is possible). The histograms are in [`e2e_hist.csv`](../run/e2e_hist.csv); every percentile below is read from them. Every configuration was offered the same rate, 50% of the slower system's median saturation for the cell, so the latencies are read at one load. The thick line is the pooled records of every repetition, the thin ones are the repetitions.
+Latency from a record's `CreateTime` (the producer stamps it when `send()` is called, so batching and linger time are inside it) to the moment the consumer's `poll()` returned it, both read from the one host's clock and counted into 1 ms buckets (a `CreateTime` has millisecond resolution, so no finer is possible). The histograms are in [`e2e_hist.csv`](../../run/e2e_hist.csv); every percentile below is read from them. Every configuration was offered the same rate, 50% of the slower system's median saturation for the cell, so the latencies are read at one load. The thick line is the pooled records of every repetition, the thin ones are the repetitions.
 
 | record size | configuration | offered records/s | sustained | p50 ms | p95 ms | p99 ms | p99.9 ms | records consumed |
 |---|---|---|---|---|---|---|---|---|

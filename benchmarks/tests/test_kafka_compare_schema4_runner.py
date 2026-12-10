@@ -38,7 +38,9 @@ def test_the_report_draws_it_as_the_old_report_did(tmp_path):
 
     run_dir = tmp_path / "run"
     shutil.copytree(FIXTURE, run_dir, ignore=shutil.ignore_patterns("expected-report*"))
-    doc, img = tmp_path / "docs" / "kafka-comparison.md", tmp_path / "docs" / "img"
+    # Under docs/benchmarks, where every generated page lives: the review-status note's links are relative to
+    # the page's place there, so the golden does not depend on where the test's scratch directory is.
+    doc, img = tmp_path / "docs" / "benchmarks" / "kafka-comparison.md", tmp_path / "docs" / "benchmarks" / "img"
     written = report.build(str(run_dir), str(img), str(doc))
     with open(os.path.join(FIXTURE, "expected-report.md"), encoding="utf-8") as handle:
         assert doc.read_text(encoding="utf-8") == handle.read()
