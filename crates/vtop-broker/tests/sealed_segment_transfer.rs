@@ -362,6 +362,135 @@ fn sealed_prefix_transfers_byte_identically_and_discovers_clean() {
     assert!(again.is_empty(), "{again:?}");
 }
 
+/// The first exchange of every replica session (#634), on a new TLS
+/// connection through `config`: `Ok` when the leader answered it, and `Err`
+/// naming where the attempt died. Raw, so a client with no certificate can try it too.
+fn raw_session(
+    runtime: &Runtime,
+    addr: SocketAddr,
+    config: rustls::ClientConfig,
+) -> Result<(), String> {
+    runtime.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|error| format!("connect: {error}"))?;
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .map_err(|error| format!("tls: {error}"))?;
+        // Under TLS 1.3 a refused client certificate surfaces here, on the
+        // first write or read, not in the client's own handshake.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            vtop_broker::replication::version::open_session(
+                &mut stream,
+                &vtop_broker::replication::ReplicaVersionPolicy::default(),
+            ),
+        )
+        .await
+        .map_err(|_| "no reply within 5 s".to_owned())?
+        .map(|_| ())
+        .map_err(|error| format!("session: {error}"))
+    })
+}
+
+fn client_config(
+    trusted: &CertBundle,
+) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(trusted.cert.clone()).unwrap();
+    rustls::ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+}
+
+/// Threat T1 (#730), end to end on the replica plane: a client with no
+/// certificate, and one whose certificate the leader's trust roots did not
+/// issue (the trusted repairer's Common Name, another key and issuer), get no
+/// session and no listing of the range's sealed segments. The trusted
+/// repairer is served both, so a refusal is the certificate and not the
+/// test's client.
+#[test]
+fn the_replica_plane_refuses_a_client_with_no_certificate_or_one_from_another_ca() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let range = range_identity();
+    let leader_cert = cert_for_cn(&LEADER.to_string());
+    let repairer_cert = cert_for_cn(&REPAIRER.to_string());
+    let stranger_cert = cert_for_cn(&REPAIRER.to_string());
+    let leader_dir = tempfile::tempdir().unwrap();
+    let leader = rolled_leader(&leader_dir, &range);
+    let (addr, _abort) = spawn_leader_server(
+        &runtime,
+        material(&leader_cert, &[&repairer_cert]),
+        Arc::new(LeaderSegmentTransferHandler::new(Arc::clone(&leader))),
+    );
+    let listing = |client: &CertBundle| {
+        runtime
+            .block_on(
+                SegmentTransferClient::new(material(client, &[&leader_cert]))
+                    .unwrap()
+                    .list_sealed_segments(addr, "localhost", LEADER, &range, FENCING_EPOCH),
+            )
+            .map(|segments| segments.len())
+            .map_err(|error| error.to_string())
+    };
+
+    // The trusted repairer: a session, and the listing.
+    let trusted = client_config(&leader_cert)
+        .with_client_auth_cert(
+            vec![repairer_cert.cert.clone()],
+            clone_private_key(&repairer_cert.key),
+        )
+        .unwrap();
+    let session = raw_session(&runtime, addr, trusted);
+    assert!(
+        session.is_ok(),
+        "the trusted repairer gets a session: {session:?}"
+    );
+    let listed = listing(&repairer_cert);
+    assert!(
+        matches!(listed, Ok(count) if count >= 2),
+        "the trusted repairer lists the rolled leader's sealed segments: {listed:?}"
+    );
+
+    // No certificate at all.
+    let session = raw_session(
+        &runtime,
+        addr,
+        client_config(&leader_cert).with_no_client_auth(),
+    );
+    assert!(
+        session.is_err(),
+        "a client with no certificate was given a replica session"
+    );
+
+    // The repairer's name under a certificate the leader never trusted.
+    let stranger = client_config(&leader_cert)
+        .with_client_auth_cert(
+            vec![stranger_cert.cert.clone()],
+            clone_private_key(&stranger_cert.key),
+        )
+        .unwrap();
+    let session = raw_session(&runtime, addr, stranger);
+    assert!(
+        session.is_err(),
+        "a client certificate from another CA was given a replica session"
+    );
+    let listed = listing(&stranger_cert);
+    assert!(
+        listed.is_err(),
+        "a client certificate from another CA listed the leader's sealed segments: {listed:?}"
+    );
+}
+
 #[test]
 fn the_leader_refuses_by_name_what_the_transfer_plane_does_not_serve() {
     let h = harness();

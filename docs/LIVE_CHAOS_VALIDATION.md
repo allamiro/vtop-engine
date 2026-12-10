@@ -74,6 +74,8 @@ without editing a scenario:
 | `CHAOS_CLUSTER_ID`, `CHAOS_RANGE_ID`, `CHAOS_SEGMENT_ID` | deterministic UUIDs | Fixture identities. |
 | `CHAOS_PRINCIPAL_ID`, `CHAOS_LEADER_UUID`, `CHAOS_FOLLOWER1_UUID`, `CHAOS_FOLLOWER2_UUID` | deterministic UUIDs | TLS/data-plane fixture identities. |
 | `CHAOS_TOPIC`, `CHAOS_FENCING_EPOCH` | `chaos.v1`, `18` | Native range and fencing fixture values. |
+| `CHAOS_GROUP_COMMIT` | unset | `on` or `off` writes `group_commit: { enabled: true }` (or `false`) into every config of a node that takes produce requests: a leader, a standalone node, a candidate and a promoted follower, never a follower (#752). Unset leaves the section out, so the binary's default decides. See [Group commit on](#group-commit-on-752). |
+| `CHAOS_SCENARIOS` | unset | `run-all.sh` only: the scenario numbers to run (`"04 05b 23"`); a number no scenario has is an error. |
 
 Scenario workloads are parameterized too: `CHAOS_BRINGUP_*`, `CHAOS_GROW_*`,
 `CHAOS_KILL9_*`, `CHAOS_DISKFULL_*`, `CHAOS_FSYNC_*`, `CHAOS_CLOCK_*`, and
@@ -362,6 +364,54 @@ Not covered: group state carried across a failover (it is not, by design; the
 members rejoin), exactly-once consumption (that needs transactions, out of
 scope), a second host class, and a consumer of a co-located cluster (33 runs
 split only).
+
+## Group commit on (#752)
+
+Group commit is off by default, and the suite above runs at the default:
+scenario 25 is the only one that turns it on. One of #752's gates for making
+it the default is the live-chaos suite passing with it on.
+[`live-chaos-group-commit.yml`](../.github/workflows/live-chaos-group-commit.yml)
+is that run: the scenarios that produce through a data node, with
+`CHAOS_GROUP_COMMIT=on`, so every leader, standalone, candidate and promoted
+follower runs with `group_commit: { enabled: true }` and the shipped settings
+otherwise (a window of 0, natural batching).
+
+| Scenarios | What produces, and through what |
+|---|---|
+| 00, 01, 04, 05, 05b, 08, 09, 10, 12, 13, 14, 15 | Native produce through a leader, a standalone node, a co-located one, a promoted follower or a candidate, across a kill, a full disk, a failed fsync, failover, replica replacement, an orderly shutdown and the plaintext lab |
+| 17, 18, 19, 20, 21, 24, 26 | The Kafka gateway's produce path: a stock client, the idempotent producer, a consumer group, offsets across a restart, two partitions standalone and replicated, compressed batches |
+| 23 | An acknowledged suffix kept across a failover (#611) |
+| 27, 29, 30, 32, 33 | Kafka clients across a failover (split and co-located), a full restart with the leader ahead, a paused leader, a consumer group |
+
+Not run: 02, 03, 06, 07, 11, 16 and 22 produce through no data node (the
+metadata plane, admin authorization, the gateway's surface, the metadata
+rolling upgrade); 25 already runs with group commit on in ci.yml; 28 and 31
+are 27 and 30 with the JVM producer, the same server path, and need the
+`apache/kafka` image this lane does not pull.
+
+Each scenario keeps its own assertions; nothing is loosened for the lane. On
+top of them `run-all.sh` fails a scenario that passed when no `.log` file
+under its directory (its `logs/`, or each cluster's when it runs several)
+says `group commit on for range`, the line every leader with group
+commit on writes at startup: a scenario whose configs the switch never
+reached is not evidence about group commit, and must not pass as it.
+
+It runs nightly, when dispatched (the `scenarios` input narrows it), and on a
+pull request that changes the workflow, the harness or the group commit code
+(`crates/vtop-broker/src/group_commit.rs`, `produce_phases.rs`). One job with
+debug binaries under the live-chaos job's cache key: the same scenarios at the
+default took 6.5 minutes of ci.yml's run 48429853507 after the build, so a
+warm run is about ten minutes. It is a correctness gate; throughput, latency
+and crash safety under load with group commit on and off are #752's A/B,
+measured separately.
+
+To run it locally:
+
+```bash
+cargo build -p vtop-node -p vtop-cli --no-default-features
+CHAOS_PROFILE=debug CHAOS_GROUP_COMMIT=on CHAOS_WORKDIR=/tmp/chaos-gc \
+  CHAOS_SCENARIOS="00 04 09 14 23" scripts/live-chaos/run-all.sh
+```
 
 ## Operation histories (#728)
 
