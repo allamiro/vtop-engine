@@ -18,9 +18,11 @@ reference names, must therefore be one of:
 
 Every `uses` key is found by parsing the YAML, so a flow mapping
 (`- {uses: ...}`) or a quoted key (`"uses": ...`) is seen like any other. The
-version comment is read from the text, and only a block-style
-`uses: value  # comment` line carries one, so a `uses` the YAML holds but no
-such line spells is refused as a form this check cannot read.
+comment is read from the line the parsed value sits on, right after the
+value, so only a block-style `uses: value  # comment` carries one; any other
+form (a flow mapping, a value split across lines) is refused as one this
+check cannot read, and a comment spelled elsewhere in the file (inside a
+`run: |` script, say) cannot stand in for it.
 
 Usage:
   scripts/check-action-pins.py [--root DIR]
@@ -32,7 +34,6 @@ action is pinned, 1 one is not.
 from __future__ import annotations
 
 import argparse
-import collections
 import pathlib
 import re
 import sys
@@ -84,60 +85,78 @@ def check_line(line: str) -> str | None:
     return None
 
 
-def uses_values(node) -> list:
-    """Every value of a `uses` key anywhere in a parsed YAML document."""
+def uses_nodes(node, seen: set[int] | None = None) -> list:
+    """Every value node of a `uses` key anywhere in a composed YAML tree.
+
+    Composed nodes keep their position in the text, so each value's comment
+    is read from the line the value itself sits on, not from any line that
+    happens to spell the same value (a `run: |` script, say).
+    """
+    seen = set() if seen is None else seen
+    if id(node) in seen:
+        return []
+    seen.add(id(node))
     found = []
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key == "uses":
+    if isinstance(node, yaml.MappingNode):
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.value == "uses":
                 found.append(value)
-            found.extend(uses_values(value))
-    elif isinstance(node, list):
-        for item in node:
-            found.extend(uses_values(item))
+            found.extend(uses_nodes(value, seen))
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            found.extend(uses_nodes(item, seen))
     return found
+
+
+TRAILING_COMMENT = re.compile(r"^\s+#\s*(?P<comment>.*?)\s*$")
+
+
+def node_problem(lines: list[str], node) -> str | None:
+    """Why one `uses` value node is unpinned or carries no comment; None otherwise."""
+    if not isinstance(node, yaml.ScalarNode):
+        return pin_problem(node)
+    value = node.value
+    problem = pin_problem(value)
+    if problem or value.startswith(("./", "docker://")):
+        return problem
+    start, end = node.start_mark, node.end_mark
+    if start.line != end.line:
+        return f"`{value}` spans lines; write it as one block `uses: owner/repo@<sha> # <version>` line"
+    rest = lines[end.line][end.column:] if end.line < len(lines) else ""
+    match = TRAILING_COMMENT.match(rest)
+    if match is None:
+        if rest.strip():
+            return (
+                f"`uses: {value}` is written in a form this check cannot read for its version "
+                "comment; write it as a block `uses: owner/repo@<sha> # <version>` line"
+            )
+        return f"`{value}` has no trailing `# <version>` comment naming what the SHA stands for"
+    if not match.group("comment"):
+        return f"`{value}` has no trailing `# <version>` comment naming what the SHA stands for"
+    return None
 
 
 def check_file(root: pathlib.Path, file: pathlib.Path) -> tuple[list[str], list[str], int]:
     """The problems in one file, the local `./` references it makes, and its `uses` count."""
     rel = file.relative_to(root)
-    problems: list[str] = []
     text = file.read_text(encoding="utf-8")
     try:
-        docs = list(yaml.safe_load_all(text))
+        docs = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
     except yaml.YAMLError as e:
         return [f"{rel}: does not parse as YAML: {e}"], [], 0
-    values = [v for doc in docs for v in uses_values(doc)]
+    lines = text.splitlines()
+    nodes = [n for doc in docs if doc is not None for n in uses_nodes(doc)]
 
-    spelled: collections.Counter = collections.Counter()
-    for number, line in enumerate(text.splitlines(), start=1):
-        if line.lstrip().startswith("#"):
-            continue
-        match = USES_LINE.match(line)
-        if match:
-            spelled[match.group("value").strip("\"'")] += 1
-        problem = check_line(line)
-        if problem:
-            problems.append(f"{rel}:{number}: {problem}")
-
+    problems: list[str] = []
     local: list[str] = []
-    for value in values:
-        problem = pin_problem(value)
+    for node in nodes:
+        problem = node_problem(lines, node)
         if problem:
-            # Reported once: a block-style line already said it.
-            if not (isinstance(value, str) and spelled[value]):
-                problems.append(f"{rel}: {problem}")
+            problems.append(f"{rel}:{node.start_mark.line + 1}: {problem}")
             continue
-        if spelled[value] > 0:
-            spelled[value] -= 1
-        else:
-            problems.append(
-                f"{rel}: `uses: {value}` is written in a form this check cannot read for its "
-                "version comment; write it as a block `uses: owner/repo@<sha> # <version>` line"
-            )
-        if value.startswith("./"):
-            local.append(value)
-    return problems, local, len(values)
+        if node.value.startswith("./"):
+            local.append(node.value)
+    return problems, local, len(nodes)
 
 
 def workflow_files(root: pathlib.Path) -> list[pathlib.Path]:

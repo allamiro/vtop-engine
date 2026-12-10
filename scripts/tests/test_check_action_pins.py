@@ -82,6 +82,23 @@ class ActionPins(unittest.TestCase):
                 code, out = self.run_tree({".github/workflows/w.yml": f"jobs:\n  a:\n    steps:\n{good}{step}"})
                 self.assertEqual(code, 1, out)
 
+    def test_a_comment_is_read_from_the_value_s_own_line_not_borrowed(self):
+        # A flow step with no comment cannot borrow one from a script line
+        # that spells the same value with a comment after it.
+        borrowed = (
+            "jobs:\n  a:\n    steps:\n"
+            f"      - {{uses: actions/checkout@{SHA}}}\n"
+            "      - run: |\n"
+            f"          uses: actions/checkout@{SHA} # v7\n"
+        )
+        code, out = self.run_tree({".github/workflows/w.yml": borrowed})
+        self.assertEqual(code, 1, out)
+        self.assertIn("w.yml:4", out)
+        # A quoted value with its comment after it is a block line like any other.
+        quoted = f"jobs:\n  a:\n    steps:\n      - \"uses\": 'actions/checkout@{SHA}'  # v7\n"
+        code, out = self.run_tree({".github/workflows/w.yml": quoted})
+        self.assertEqual(code, 0, out)
+
     def test_a_local_action_is_read_wherever_it_lives(self):
         workflow = f"jobs:\n  a:\n    steps:\n      - uses: actions/checkout@{SHA} # v7\n      - uses: ./tools/setup\n"
         code, out = self.run_tree({
