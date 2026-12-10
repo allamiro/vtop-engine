@@ -237,11 +237,14 @@ What is tested today:
   `PROVENANCE`), which `ledger_sqlite_compat` opens on every build.
 
 The released-binary fixtures of a tag are written by the
-[Compat fixtures workflow](../../.github/workflows/compat-fixtures.yml), run
-on demand for a published final release: it runs the four
-`scripts/compat/regenerate-*.sh` scripts on that release's verified binaries,
-checks each `PROVENANCE` against the release's `SHA256SUMS`, and uploads the
-files, which a pull request then commits.
+[Compat fixtures workflow](../../.github/workflows/compat-fixtures.yml). It
+runs on manual dispatch for a published final release (the newest by
+default), and on pull requests that change it or what it runs, for the newest
+published final release. It runs the four `scripts/compat/regenerate-*.sh`
+scripts on that release's verified binaries, checks each `PROVENANCE` against
+the release's `SHA256SUMS`, and uploads the files as an artifact; it commits
+nothing. A maintainer downloads the artifact (`gh run download`), reads it and
+commits the files in a pull request.
 
 ## Downgrade
 

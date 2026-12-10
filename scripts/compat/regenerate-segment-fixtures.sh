@@ -69,6 +69,16 @@ docker run --rm --cpus=2 --memory=2g \
   -v "$scratch/out:/out" \
   "$IMAGE" bash -c '
     set -e
+    # Whatever the scenario user wrote under /out is opened up on every exit,
+    # a failed scenario included, so whoever ran this can read and remove it
+    # (with a rootful Docker on Linux it is not that user). Not /out itself:
+    # on a Linux host it belongs to whoever ran this, who cannot chmod it.
+    open_up() {
+      for d in /out/*/; do
+        setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX "$d" 2> /dev/null || true
+      done
+    }
+    trap open_up EXIT
     apt-get update -qq > /dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libsasl2-2 libssl3t64 libcurl4t64 zlib1g openssl > /dev/null
     port=9700
@@ -78,11 +88,6 @@ docker run --rm --cpus=2 --memory=2g \
         UPGRADE_WORKDIR=/out/$profile UPGRADE_NATIVE_PORT=$port \
         bash /scripts/upgrade-compat.sh '"$TAG"' /bin-under-test/vtop-node /bin-under-test/vtop-node $profile
       port=$((port + 20))
-    done
-    # What the scenario user wrote, not /out itself: on a Linux host /out
-    # belongs to whoever ran this, and that user cannot chmod it.
-    for profile in '"${profiles[*]}"'; do
-      setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX /out/$profile
     done
   '
 
@@ -106,7 +111,8 @@ sha() {
   echo "  scripts/upgrade-compat.sh with UPGRADE_STOP_AFTER_OLD=1 and UPGRADE_RECORDS=300,"
   echo "  once per profile (${profiles[*]}): a leader and a follower of the"
   echo "  release, vtop-node produce --records 300 --batch 64 --durability quorum,"
-  echo "  both stopped with SIGKILL; the leader's data directory"
+  echo "  both stopped with SIGKILL; the fixture is the leader's data directory as"
+  echo "  the release left it"
   echo "input: >-"
   echo "  300 synthetic records of vtop-node produce, in topic upgrade.v1"
   echo "files:"

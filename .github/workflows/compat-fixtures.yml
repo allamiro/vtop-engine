@@ -41,6 +41,10 @@ on:
       - 'scripts/compat/ledger-scenario.sh'
       - 'scripts/compat/meta-scenario.sh'
       - 'scripts/compat/manifest-scenario.sh'
+      # What the job and the segment scenario also run.
+      - 'scripts/compat/requirements.txt'
+      - 'scripts/upgrade-compat.sh'
+      - 'scripts/live-chaos/gen-certs.sh'
 
 permissions:
   contents: read
