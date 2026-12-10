@@ -261,11 +261,13 @@ raise_to() { # <level> <label>
 
 # --- data-plane helpers ---------------------------------------------------------
 current_lease() { # "<holder-uuid> <epoch>" from whichever metadata node answers
-  local holder epoch
-  holder="$(lease_field 1,2,3 "d['lease']['holder_node_uuid'] if d.get('lease') else ''")" || return 1
-  [[ -n "$holder" ]] || return 1
-  epoch="$(lease_field 1,2,3 "d['lease']['fencing_epoch']")" || return 1
-  echo "$holder $epoch"
+  # One read for both fields: two could pair one lease's holder with the
+  # next lease's epoch.
+  local lease
+  lease="$(lease_field 1,2,3 "f\"{d['lease']['holder_node_uuid']} {d['lease']['fencing_epoch']}\" if d.get('lease') else ''")" \
+    || return 1
+  [[ -n "$lease" ]] || return 1
+  echo "$lease"
 }
 range_leader() { # the candidate ordinal holding the range
   local holder epoch
@@ -415,6 +417,7 @@ for ((stage = 1; stage <= LAST; stage++)); do
     roll_stop "candidate-$n ($from)" "${CAND_PID[$n]}"
     CAND_PID[$n]="$(VTOP_NODE="$to_bin" start_candidate "$n" 1)"
     await_candidate_in_sync "$n" "candidate $n on $to"
+    commit_meta_write "candidate $n on $to"
     await_progress "candidate $n on $to (the range was held by candidate $holder)"
     STEPS=$((STEPS + 1))
   done

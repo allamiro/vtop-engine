@@ -83,9 +83,10 @@ TIMEOUT=$((10#$TIMEOUT))
 read -r -a FROM_BINS <<< "$UPGRADE_FROM"
 # Every released binary commits its step, and this build still has records
 # left to archive when it takes over: it must be seen to write, not only to
-# read what the others wrote.
+# read what the others wrote. Each released binary can overshoot its step by
+# up to one batch, so a batch per released binary is reserved as well.
 require_integer_in_range ENGINE_UPGRADE_STEP_RECORDS "$STEP_RECORDS" 1 \
-  $(((RECORDS - BATCH_RECORDS) / (${#FROM_BINS[@]} + 1)))
+  $(((RECORDS - ${#FROM_BINS[@]} * BATCH_RECORDS) / (${#FROM_BINS[@]} + 1)))
 STEP_RECORDS=$((10#$STEP_RECORDS))
 [[ "$BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] \
   || fail "ENGINE_SWEEP_BUCKET is not a valid bucket name: '$BUCKET'"
@@ -240,10 +241,14 @@ drained() { # every record committed at the source and in the ledger
   return 1
 }
 
-# kill_in_flight <pid> <ledger> <timeout-seconds> — SIGKILL <pid> as soon as
-# the ledger holds a row in flight (sweep_checks.IN_FLIGHT less BATCHING: a
-# batch the engine has sealed and not yet committed). Read-only polling, a
-# few milliseconds apart, from one process; non-zero when none appeared.
+# kill_in_flight <pid> <ledger> <timeout-seconds> — SIGKILL <pid> while the
+# ledger holds a row in flight (sweep_checks.IN_FLIGHT less BATCHING: a batch
+# the engine has sealed and not yet committed). Read-only polling, a few
+# milliseconds apart, from one process. When a poll sees such a row the engine
+# is SIGSTOPped and the ledger read again: a frozen process commits nothing,
+# so the row seen then is the row the SIGKILL leaves behind (a transaction it
+# had not finished is rolled back). If the row has meanwhile committed, the
+# engine is SIGCONTed and polling goes on. Non-zero when no kill landed.
 KILL_IN_FLIGHT_PY="$(cat <<'PY'
 import os, signal, sqlite3, sys, time
 from pathlib import Path
@@ -253,20 +258,37 @@ from sweep_checks import IN_FLIGHT
 states = sorted(s.lower() for s in IN_FLIGHT - {"BATCHING"})
 query = f"SELECT state FROM batches WHERE state IN ({','.join('?' * len(states))}) LIMIT 1"
 uri = Path(db).resolve().as_uri() + "?mode=ro"
+
+
+def in_flight():  # the state of a row in flight, or None; raises while unreadable
+    conn = sqlite3.connect(uri, uri=True, timeout=0.05)
+    try:
+        row = conn.execute(query, states).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
 deadline = time.monotonic() + timeout
 while time.monotonic() < deadline:
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=0.05)
-        try:
-            row = conn.execute(query, states).fetchone()
-        finally:
-            conn.close()
+        seen = in_flight()
     except sqlite3.OperationalError:
-        row = None  # no schema yet, or a writer holding the lock
-    if row:
-        os.kill(pid, signal.SIGKILL)
-        print(row[0])
-        sys.exit(0)
+        seen = None  # no schema yet, or a writer holding the lock
+    if seen:
+        os.kill(pid, signal.SIGSTOP)
+        frozen = None
+        for _ in range(200):  # a writer frozen mid-commit may hold the lock
+            try:
+                frozen = in_flight()
+                break
+            except sqlite3.OperationalError:
+                time.sleep(0.01)
+        if frozen:
+            os.kill(pid, signal.SIGKILL)
+            print(frozen)
+            sys.exit(0)
+        os.kill(pid, signal.SIGCONT)
     time.sleep(0.005)
 sys.exit(1)
 PY
@@ -294,8 +316,9 @@ for ((stage = 0; stage < LAST; stage++)); do
   if [[ "$STOP" == "kill" ]]; then
     # The kill lands while a batch is in flight (a ledger row sealed and not
     # yet SOURCE_COMMITTED), so the swap hands this build a batch the old
-    # binary had started: the poller sends the SIGKILL itself, the moment it
-    # reads such a row, and the ledger is read again after the kill.
+    # binary had started: the poller freezes the engine when it reads such a
+    # row, reads the ledger again, and sends the SIGKILL only if the row is
+    # still in flight. The ledger is read once more after the kill.
     kill_in_flight "$pid" "$DIR/state.db" "$TIMEOUT" > /dev/null \
       || fail "$release: no batch was in flight within ${TIMEOUT}s of the step, so the swap could not land mid-batch"
     wait "$pid" 2> /dev/null || true

@@ -46,10 +46,11 @@ class UpgradeUnderLoadJobs(unittest.TestCase):
         jobs = workflow()["jobs"]
         for name in JOBS:
             condition = str(jobs[name].get("if", ""))
-            self.assertIn("schedule", condition, f"{name} must run on the schedule")
-            self.assertIn("workflow_dispatch", condition, f"{name} must run on demand")
-            self.assertNotIn(
-                "pull_request", condition, f"{name} must not run on a pull request"
+            self.assertEqual(
+                condition,
+                "github.event_name == 'schedule'"
+                " || github.event_name == 'workflow_dispatch'",
+                f"{name} must run on the schedule and on demand, and on nothing else",
             )
 
     def test_a_nightly_failure_in_them_reaches_the_alert(self):
@@ -58,18 +59,27 @@ class UpgradeUnderLoadJobs(unittest.TestCase):
             self.assertIn(name, needs, f"the alert job does not wait on {name}")
 
     def test_the_rolling_job_fetches_each_tag_before_the_scenario(self):
+        # The scenario's binaries come from the `releases` step, which must
+        # fetch the tag of every release it downloads, in the same loop.
         steps = workflow()["jobs"]["rolling-upgrade"]["steps"]
         scenario = next(
             i for i, s in enumerate(steps) if JOBS["rolling-upgrade"] in runs(s)
         )
-        fetches = [
-            line.strip()
-            for step in steps[:scenario]
-            for line in runs(step).splitlines()
-            if line.strip().startswith("git fetch") and "refs/tags/" in line
-        ]
-        self.assertTrue(
-            fetches, "no step before scenario 34 fetches the release tags it reads"
+        self.assertEqual(
+            steps[scenario]["env"]["CHAOS_UPGRADE_FROM"],
+            "${{ steps.releases.outputs.bins }}",
+            "scenario 34 must roll through the binaries the releases step fetched",
+        )
+        releases = next(i for i, s in enumerate(steps) if s.get("id") == "releases")
+        self.assertLess(releases, scenario, "the releases step must come first")
+        loop = runs(steps[releases]).split("for tag in $tags; do", 1)
+        self.assertEqual(len(loop), 2, "the releases step must loop over $tags")
+        body = loop[1].split("done", 1)[0]
+        self.assertIn('fetch-release.sh "$tag"', body)
+        self.assertIn(
+            'git fetch --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag"',
+            body,
+            "each release's tag must be fetched where its binaries are",
         )
 
     def test_a_dispatch_of_the_upgrade_jobs_alone_skips_the_cells(self):
