@@ -1479,17 +1479,31 @@ impl FileSource {
         }
         for (path, dev, inode) in unseeded {
             let rows = by_inode.get(&inode).into_iter().flatten().copied();
-            let proven = rotated_rows(rows, dev, inode)
+            let proven: Vec<&CommittedFile<'_>> = rotated_rows(rows, dev, inode)
                 .filter(|row| row.archived.proves_at(Path::new(&path)))
-                .min_by_key(|row| row.archived.end_byte);
-            let Some(row) = proven else {
+                .collect();
+            let Some(row) = proven
+                .iter()
+                .copied()
+                .min_by_key(|row| row.archived.end_byte)
+            else {
                 continue;
             };
             // A rename leaves one new name. A file under two or more new
             // names has an alias among them, which is a source of its own
             // read from byte 0 (#378), and which one was renamed cannot be
-            // told: none is resumed, a duplicate rather than a skip.
+            // told: none is resumed, a duplicate rather than a skip. The old
+            // paths' seeds of the file are not offered to the first read
+            // either (`adopt_renamed`), or it would resume one of the names
+            // after all.
             if names.get(&(dev, inode)).is_some_and(|count| *count > 1) {
+                for from in &proven {
+                    if let Some(cursor) = self.cursors.get_mut(from.path) {
+                        if cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
+                            cursor.handed_on = true;
+                        }
+                    }
+                }
                 tracing::info!(
                     path = %path,
                     from_path = %row.path,
@@ -14146,8 +14160,9 @@ mod tests {
 
     /// Review of #977, ruling #378: a file renamed away while the engine was
     /// stopped and matched under two new paths (the rename and a hard link
-    /// made beside it) is resumed under neither. One of them is an alias, a
-    /// source of its own read from byte 0, and which one cannot be told.
+    /// made beside it) is resumed under neither, at startup or by the first
+    /// read of either. One of them is an alias, a source of its own read
+    /// from byte 0, and which one cannot be told.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_file_matched_under_two_new_paths_is_resumed_under_neither() {
@@ -14167,10 +14182,14 @@ mod tests {
             fs.cursors.get(&link).is_none(),
             "app.log.link is not seeded"
         );
-        assert_eq!(
-            lines_of(&mut fs, &rotated).await,
-            vec!["one", "two", "three"]
-        );
+        // Nor does the first read of either resume it from `app.log`'s seed.
+        for path in [&rotated, &link] {
+            assert_eq!(
+                lines_of(&mut fs, path).await,
+                vec!["one", "two", "three"],
+                "{path}"
+            );
+        }
     }
 
     /// #748: with `delete_after_commit` nothing is recognised. A recognised
