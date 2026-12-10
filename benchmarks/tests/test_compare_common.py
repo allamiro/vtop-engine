@@ -334,6 +334,24 @@ def test_vtop_engine_ref_is_honoured_and_checked_against_the_checkout(tmp_path, 
         environment.engine_commit(repo=str(repo))
 
 
+def test_a_cargo_config_change_is_an_engine_change(tmp_path, monkeypatch):
+    """`.cargo/config.toml` is a build input of the image (`COPY . .`), as kafka_compare's BUILD_INPUTS says."""
+    from compare_common import environment
+    from kafka_compare import run as kafka_run
+
+    assert set(environment.ENGINE_INPUTS) == set(kafka_run.BUILD_INPUTS)
+    monkeypatch.delenv("VTOP_ENGINE_REF", raising=False)
+    repo, engine, _head = _engine_repo(tmp_path)
+    (repo / ".cargo").mkdir()
+    (repo / ".cargo" / "config.toml").write_text("[build]\nrustflags = []\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "build flags only")
+    flags = _git(repo, "rev-parse", "HEAD")
+    assert environment.engine_commit(repo=str(repo)) == flags
+    with pytest.raises(environment.EngineRefRefused, match=r"\.cargo differ from HEAD"):
+        environment.engine_commit(repo=str(repo), ref=engine)
+
+
 def test_another_runs_untracked_results_do_not_make_the_worktree_dirty(tmp_path):
     from compare_common import environment
 

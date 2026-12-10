@@ -56,8 +56,9 @@ def config_drift(paths: Iterable[str], repo: str = REPO) -> list[str]:
     return [line[3:] for line in out.splitlines() if line.strip()]
 
 
-# What docker/Dockerfile builds the VTOP image from (kafka_compare.run.BUILD_INPUTS less the tool settings).
-ENGINE_INPUTS = ("crates", "Cargo.toml", "Cargo.lock", "docker")
+# What docker/Dockerfile builds the VTOP image from: kafka_compare.run.BUILD_INPUTS and lab.engine_tree() name the
+# same paths. `.cargo/config.toml` sets build flags, so a commit that changes only it is a new engine.
+ENGINE_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "docker")
 
 
 class EngineRefRefused(ValueError):
