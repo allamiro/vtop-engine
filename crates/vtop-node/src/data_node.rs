@@ -6062,3 +6062,237 @@ mod group_commit_wiring_tests {
         runtime.shutdown_timeout(Duration::from_secs(5));
     }
 }
+
+/// Who may pull a range's sealed segments from its leader (threat R2, #730).
+///
+/// System model: crash-recovery processes, honest nodes, a replica plane
+/// under mutual TLS whose trust roots accept every node's certificate. The
+/// property is SAFETY: a peer whose verified identity is neither one of the
+/// leader's followers nor named in `transfer_peers` is refused every transfer
+/// verb (listing, seal, chunk), however valid its certificate. A transfer
+/// hands over a whole range's bytes, so the allowlist is the control, not the
+/// certificate.
+#[cfg(test)]
+mod transfer_authorization_tests {
+    use super::stream_wait_tests::{creation, range, roll, EPOCH};
+    use super::*;
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use vtop_broker::replication::{ReplicaTlsMaterial, SegmentTransferClient};
+
+    const LEADER: Uuid = Uuid::from_u128(0x1EAD);
+    const FOLLOWER: Uuid = Uuid::from_u128(0xF011);
+    const REPAIR_DESTINATION: Uuid = Uuid::from_u128(0x2E9A);
+    const OUTSIDER: Uuid = Uuid::from_u128(0x0D15);
+
+    /// A node's self-signed certificate, Common Name its UUID, as the
+    /// replica plane reads identities.
+    struct Identity {
+        cert: CertificateDer<'static>,
+        key: Vec<u8>,
+    }
+
+    fn identity(node: Uuid) -> Identity {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, node.to_string());
+        let cert = params.self_signed(&key).unwrap();
+        Identity {
+            cert: cert.der().clone(),
+            key: key.serialize_der(),
+        }
+    }
+
+    fn material(own: &Identity, trusted: &[&Identity]) -> ReplicaTlsMaterial {
+        let mut trust_roots = rustls::RootCertStore::empty();
+        for peer in trusted {
+            trust_roots.add(peer.cert.clone()).unwrap();
+        }
+        ReplicaTlsMaterial {
+            certificate_chain: vec![own.cert.clone()],
+            private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(own.key.clone())),
+            trust_roots,
+        }
+    }
+
+    /// The listing a transfer starts with, over the TLS replica plane, as
+    /// `who`: how many sealed segments, or the refusal's text.
+    async fn listing(
+        who: &Identity,
+        leader: &Identity,
+        addr: std::net::SocketAddr,
+    ) -> Result<usize, String> {
+        SegmentTransferClient::new(material(who, &[leader]))
+            .unwrap()
+            .list_sealed_segments(addr, "localhost", LEADER, &range(), EPOCH)
+            .await
+            .map(|segments| segments.len())
+            .map_err(|error| error.to_string())
+    }
+
+    /// One sealed-segment chunk request over the TLS replica plane, as
+    /// `who`, written as a raw frame after the session's version exchange
+    /// (the transfer client only fetches chunks a listing named, and the
+    /// outsider's listing is refused): the leader's reply.
+    async fn chunk_over_the_wire(
+        who: &Identity,
+        leader: &Identity,
+        addr: std::net::SocketAddr,
+    ) -> vtop_protocol::Message {
+        let limits = vtop_protocol::ProtocolLimits {
+            max_frame_bytes: vtop_protocol::DEFAULT_MAX_FRAME_BYTES,
+            max_records: vtop_protocol::DEFAULT_MAX_RECORDS,
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(leader.cert.clone()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(
+            vtop_meta::transport::tls::crypto_provider(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![who.cert.clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(who.key.clone())),
+        )
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        vtop_broker::replication::version::open_session(
+            &mut stream,
+            &vtop_broker::replication::ReplicaVersionPolicy::default(),
+        )
+        .await
+        .unwrap();
+        vtop_protocol::write_frame(
+            &mut stream,
+            &vtop_protocol::WireFrame {
+                request_id: 1,
+                stream_id: 0,
+                message: vtop_protocol::Message::FetchSegmentChunkRequest(
+                    vtop_protocol::FetchSegmentChunkRequest {
+                        range: range(),
+                        fencing_epoch: EPOCH,
+                        segment_id: Uuid::from_u128(0xE1),
+                        artifact: vtop_protocol::SegmentArtifact::Segment,
+                        offset: 0,
+                        length: 1,
+                    },
+                ),
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            vtop_protocol::read_frame(&mut stream, limits),
+        )
+        .await
+        .expect("the leader answers a chunk request within 5 s")
+        .unwrap()
+        .expect("the leader answers a chunk request rather than closing")
+        .message
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tls_peer_outside_the_followers_and_transfer_peers_is_refused_a_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, _) = open_range(
+            dir.path(),
+            Uuid::from_u128(0xE1),
+            &range(),
+            roll(),
+            creation(LEADER),
+        )
+        .unwrap();
+        let epochs = ProducerEpochJournal::open(dir.path().join("epochs")).unwrap();
+        let broker = Arc::new(LocalBroker::new(set, epochs, range(), EPOCH).unwrap());
+        // The allowlist as both leader builds compose it: the followers'
+        // UUIDs, then `transfer_peers`.
+        let leader = Arc::new(LeaderStatusReplica {
+            broker: Arc::clone(&broker),
+            node_id: LEADER,
+            transfer: LeaderSegmentTransferHandler::new(Arc::clone(&broker)),
+            transfer_allowed: [FOLLOWER].into_iter().chain([REPAIR_DESTINATION]).collect(),
+            peer_verified: true,
+        });
+
+        let leader_id = identity(LEADER);
+        let follower_id = identity(FOLLOWER);
+        let repair_id = identity(REPAIR_DESTINATION);
+        let outsider_id = identity(OUTSIDER);
+        // The leader's plane trusts all three: the outsider's certificate is
+        // as good as the follower's, so only the allowlist can refuse it.
+        let server = ReplicaPeerServer::new(
+            material(&leader_id, &[&follower_id, &repair_id, &outsider_id]),
+            LEADER,
+            Arc::clone(&leader) as Arc<dyn ReplicaPeerHandler>,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = server.serve(listener, stopped).await;
+        });
+
+        // The allowed side, so a refusal below is the allowlist and not a
+        // plane that serves no one.
+        for (who, name) in [
+            (&follower_id, "a follower"),
+            (&repair_id, "a transfer peer"),
+        ] {
+            let listed = listing(who, &leader_id, addr).await;
+            assert!(
+                listed.is_ok(),
+                "{name} is allowed to list the leader's sealed segments: {listed:?}"
+            );
+        }
+
+        // The outsider, over the wire: the listing and the seal are refused,
+        // naming the UUID its certificate carries.
+        let refused = listing(&outsider_id, &leader_id, addr).await;
+        match &refused {
+            Err(message)
+                if message.contains("not authorized to pull sealed segments")
+                    && message.contains(&OUTSIDER.to_string()) => {}
+            other => panic!(
+                "a certificate-holding node outside the followers and transfer_peers must be \
+                 refused the listing, by its verified UUID {OUTSIDER}; got {other:?}"
+            ),
+        }
+        let sealed = SegmentTransferClient::new(material(&outsider_id, &[&leader_id]))
+            .unwrap()
+            .seal_tail(addr, "localhost", LEADER, &range(), EPOCH)
+            .await
+            .map_err(|error| error.to_string());
+        assert!(
+            matches!(&sealed, Err(message) if message.contains("not authorized to pull sealed segments")),
+            "the outsider must be refused a seal of the leader's tail: {sealed:?}"
+        );
+        // A chunk is a separate request on a connection that may be reused,
+        // so it is checked on its own: sent over the wire as the outsider,
+        // after the session's version exchange, it is refused whatever
+        // segment it names.
+        let chunk = chunk_over_the_wire(&outsider_id, &leader_id, addr).await;
+        match &chunk {
+            vtop_protocol::Message::Error(error)
+                if error.code == vtop_protocol::ErrorCode::InvalidRequest
+                    && error
+                        .message
+                        .contains("not authorized to pull sealed segments")
+                    && error.message.contains(&OUTSIDER.to_string()) => {}
+            other => panic!("the outsider must be refused a segment chunk: {other:?}"),
+        }
+    }
+}
