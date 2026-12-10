@@ -25,20 +25,26 @@ fixes is in [Versioning and support](../SUPPORT.md).
 A release candidate, published as a pre-release: the image's `latest` tag
 stays on v0.11.2, so pull `0.12.0-rc.2` by name. Coming from v0.11.2, follow
 the v0.12.0-rc.1 steps below first. Replace the binaries or the image of every
-engine, metadata voter and data node, in any order. No config key, feature
-level, schema marker or default changes, nothing is one-way, and the Helm
-chart (0.7.4) changes only its `appVersion`.
+engine, metadata voter and data node, and the `vtopctl` operators run against
+the cluster (the new commands below are in it), in any order. No config key,
+feature level, schema marker or default changes, nothing is one-way, and the
+Helm chart (0.7.4) changes only its `appVersion`.
 
 - **The licence changes.** This release is AGPL-3.0-only; v0.12.0-rc.1 and
   earlier stay MIT. Running it needs nothing. Distributing it, or offering a
   modified version to users over a network, means offering the corresponding
   source under the AGPL, or a commercial license instead.
 - **`vtopctl meta audit-tail` and request ids on membership commands need
-  upgraded metadata voters.** Against a voter on v0.12.0-rc.1 or earlier,
-  `meta audit-tail` reads nothing and says the tier predates it, and `meta
-  init`, `add-learner` and `change-membership` fall back to the older request
-  and say the client's and the endpoint's audit records cannot be joined by
-  request id. The change itself is made either way.
+  upgraded metadata voters.** When a voter on v0.12.0-rc.1 or earlier refuses
+  `meta audit-tail`, the command asks every other member, so a mixed tier can
+  still serve it through an upgraded one. It reads nothing and says the tier
+  predates it only when every member refuses it; when a member cannot be
+  asked, it says the tier's age is not known. The tail is empty on a cluster
+  below feature level 9 (from v0.11.0), and the command names the
+  `enable-features` step. `meta init`, `add-learner` and `change-membership`
+  against an older voter fall back to the older request and say the client's
+  and the endpoint's audit records cannot be joined by request id. The change
+  itself is made either way.
 - **`vtopctl audit list --actor`** also matches applied records whose
   `requested_by` names that actor, so it can return more records.
 
