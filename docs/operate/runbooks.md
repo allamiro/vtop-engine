@@ -450,7 +450,7 @@ range from a replica whose history is intact:
 ```bash
 vtopctl node repair --config node-client.yaml \
   --from <node uuid of the leader or another intact replica> \
-  --into <the stopped replica's data directory> \
+  --into <a new, empty directory on the replica's host> \
   --fencing-epoch <the range's current epoch> --seal-tail
 ```
 
@@ -463,8 +463,12 @@ replicas, and `vtopctl node status` shows how far each has got).
 `vtopctl meta transitions --config <meta client yaml> --topic-uuid ...
 --range-uuid ...` lists the range's epochs (the example under "What it can
 lose" in [`PRODUCTION_HA.md`](../PRODUCTION_HA.md) reads it from the last
-`ATTESTED` line). Start the node again against the repaired directory. It carries the source's history and no mark; the replica
-rejoins through an ordinary session and catches up. Do not delete
+`ATTESTED` line). `--into` must be a new, empty directory: `repair` refuses
+one that holds data it did not write, and the stopped replica's own directory
+still holds its segments and the mark. Set the data node config's `data_dir`
+to the repaired directory and start the node again. It carries the source's
+history and no mark; the replica rejoins through an ordinary session and
+catches up. Keep the old directory until it has, then remove it. Do not delete
 `fencing-epochs.broken` by hand to bring the old directory back: the history
 beside it may have the hole the mark is there to refuse.
 
