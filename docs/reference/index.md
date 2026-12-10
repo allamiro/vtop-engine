@@ -90,6 +90,16 @@ The guides link here; these pages do not repeat the guides.
 
     [:octicons-arrow-right-24: Tamper evidence](tamper-evidence.md)
 
+-   **Compliance control mapping**
+
+    ---
+
+    SEC 17a-4(f), PCI DSS 10, HIPAA, SOX, ISO 27001 and NIST 800-53
+    requirements, mapped to what VTOP, the store and the operator each
+    provide, and the known gaps.
+
+    [:octicons-arrow-right-24: Control mapping](compliance-mapping.md)
+
 -   **Protocol**
 
     ---

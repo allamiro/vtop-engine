@@ -1761,3 +1761,41 @@ directory or a verified backup taken before the upgrade.
 
 Which releases get fixes, what a 0.x minor may break, and what 1.x will
 commit to are in [Versioning and support](SUPPORT.md).
+
+## Planned for v0.13
+
+Features, after v0.12.0. Each is built off the commit path, like
+verification receipts: it reads the ledger and the store after
+`SOURCE_COMMITTED`, never moves a batch, and a failure in it never holds a
+batch back. The gaps they close are listed in the
+[compliance control mapping](reference/compliance-mapping.md#known-gaps).
+
+- **`vtopctl hold place|release`.** Place or release an S3 Object Lock legal
+  hold on objects, manifests and receipts already archived, selected from the
+  ledger by tenant, source, time range or batch. Run under its own identity
+  (`s3:PutObjectLegalHold`), recorded in the audit trail with the hold's id,
+  reason and requester, refused when that record cannot be written, and
+  reported by the scrub. Today `upload.object_lock.legal_hold` holds every
+  new object or none, and holds on existing objects are placed with the
+  store's tools ([Legal hold today](operate/retention-and-disposition.md#legal-hold-today)).
+- **`vtopctl retention extend`.** Extend the retention of archived objects
+  with the same selection and the same audit record. It never shortens one.
+- **Signed archive digests and `vtopctl attest verify`.** A periodic digest,
+  signed with a public-key signature and written under Object Lock beside the
+  data: the ranges each source covered, a hash over the period's manifests,
+  the audit chain's head and the previous digest's hash. `attest verify`
+  checks the chain with the public key and the bucket alone, so an auditor
+  needs neither the MAC key nor the ledger to show that nothing is missing or
+  was added for a period. It also anchors the audit trail's tail, which the
+  chain alone cannot. Today verification needs the shared MAC key and gives
+  no non-repudiation.
+- **`vtopctl report` and `vtopctl export`.** `report` puts together, for one
+  period, the configuration the engine enforced (lock mode and days,
+  encryption, MAC key ids, receipts, versioning), the last scrub, coverage
+  audit and audit-chain results with their times, and batches disposed of
+  under the retention schedule, told apart from missing ones. `export`
+  selects batches by tenant, source, time range or hold, verifies each
+  manifest and object, and writes them with their receipts, a hash list and a
+  chain-of-custody record for an examiner or an e-discovery team; each export
+  is recorded in the audit trail. Today the evidence is separate command
+  outputs and objects are copied with the store's tools.

@@ -128,6 +128,42 @@ fn the_example_config_parses_and_validates() {
     parse_engine(&example_config_text(), "examples/config.yaml");
 }
 
+/// The regulated-deployment profile (docs/operate/regulated-deployment.md)
+/// parses and validates, and still sets what that page and the compliance
+/// mapping say it sets: a profile that quietly lost its lock, its encryption
+/// or its keyring would be copied as the "regulated" one.
+#[test]
+fn the_regulated_example_config_parses_validates_and_keeps_its_controls() {
+    use vtop_core::config::ObjectLockMode;
+    let path = "examples/regulated/config.yaml";
+    let text = std::fs::read_to_string(root().join(path)).expect(path);
+    parse_engine(&text, path);
+    let config = VtopConfig::from_yaml_str(&text).expect(path);
+    let upload = &config.upload;
+    let lock = upload
+        .object_lock
+        .as_ref()
+        .unwrap_or_else(|| panic!("{path}: upload.object_lock is gone"));
+    assert_eq!(lock.mode, ObjectLockMode::Compliance, "{path}: lock mode");
+    assert!(
+        lock.retain_days >= 6 * 366,
+        "{path}: retain_days {} is under six years",
+        lock.retain_days
+    );
+    assert!(upload.require_object_versioning, "{path}: versioning");
+    assert!(
+        upload.require_strong_verification,
+        "{path}: strong verification"
+    );
+    assert!(!upload.create_bucket, "{path}: create_bucket");
+    assert!(
+        upload.server_side_encryption.is_requested(),
+        "{path}: server-side encryption is off"
+    );
+    assert!(config.manifest.verification_receipts, "{path}: receipts");
+    assert!(config.manifest.mac.is_some(), "{path}: the MAC keyring");
+}
+
 #[test]
 fn the_example_streams_file_parses() {
     let text = std::fs::read_to_string(root().join("examples/streams.yaml")).expect("streams");

@@ -67,6 +67,16 @@ archive is complete, then the procedures you will need less often.
 
     [:octicons-arrow-right-24: Object Lock profile](../OBJECT_LOCK_DEPLOYMENT.md)
 
+-   **Regulated deployments**
+
+    ---
+
+    An archive a records rule or an auditor will examine: the profile, the
+    bucket, the identities, and retention, disposal and erasure around it.
+
+    [:octicons-arrow-right-24: Regulated profile](regulated-deployment.md) ·
+    [Retention and disposition](retention-and-disposition.md)
+
 -   **Upgrades**
 
     ---

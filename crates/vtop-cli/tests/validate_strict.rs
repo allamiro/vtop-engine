@@ -123,8 +123,10 @@ fn an_absent_or_current_config_version_is_accepted_under_strict() {
 /// validation: a stale key in an example is one an operator copies.
 #[test]
 fn every_shipped_example_config_passes_strict() {
-    // `examples/streams.yaml` sits beside it and is read too.
+    // `examples/streams.yaml` sits beside the first and is read too.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out = validate(&root.join("examples/config.yaml"), true, false);
-    assert!(out.status.success(), "{}", stderr(&out));
+    for example in ["examples/config.yaml", "examples/regulated/config.yaml"] {
+        let out = validate(&root.join(example), true, false);
+        assert!(out.status.success(), "{example}: {}", stderr(&out));
+    }
 }

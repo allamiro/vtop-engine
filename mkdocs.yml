@@ -203,6 +203,8 @@ nav:
       - Rotate the manifest MAC key: operate/manifest-key-rotation.md
       - Verification receipts: operate/verification-receipts.md
       - S3 Object Lock: OBJECT_LOCK_DEPLOYMENT.md
+      - Regulated deployment profile: operate/regulated-deployment.md
+      - Retention, disposition and erasure: operate/retention-and-disposition.md
       - Upgrades: operate/upgrades.md
       - Backup and recovery: operate/backup-and-recovery.md
       - Disaster recovery: operate/disaster-recovery.md
@@ -224,6 +226,7 @@ nav:
       - 1.0 release gate: reference/release-gate.md
       - Security review scope and brief: reference/security-review-brief.md
       - Tamper evidence: reference/tamper-evidence.md
+      - Compliance control mapping: reference/compliance-mapping.md
       - Protocol (normative draft): VTOP_PROTOCOL_DRAFT.md
       - Design documents:
           - Architecture: ARCHITECTURE.md

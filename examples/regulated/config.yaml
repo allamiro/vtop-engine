@@ -1,0 +1,120 @@
+# VTOP Engine: an example profile for a regulated archive on AWS S3.
+#
+# The walk-through, with the bucket, the IAM split, CloudTrail, replication
+# and the scheduled checks, is docs/operate/regulated-deployment.md. What each
+# setting maps to in SEC 17a-4(f), PCI DSS 10, HIPAA, SOX, ISO 27001 and
+# NIST 800-53, and what stays the operator's job, is
+# docs/reference/compliance-mapping.md. Using this profile does not make a
+# deployment compliant with anything: it is the engine half of a control set
+# whose other halves are the store's and yours.
+#
+#   vtopctl validate --strict --config examples/regulated/config.yaml
+#
+# READ BEFORE COPYING: upload.object_lock.mode is compliance. An object
+# written under it cannot be deleted or have its retention shortened by
+# anyone, the AWS account root included, until its date passes, and objects
+# from failed attempts are locked too. Try the profile with mode: governance
+# and retain_days: 1 on a scratch bucket first.
+#
+# Secrets (the MAC keys, the Kafka client key) are never in this file: it
+# names only the files they are read from.
+
+config_version: 1
+
+engine:
+  name: vtop-regulated
+  tenant: default
+  # A single engine with SQLite. For several engines, PostgreSQL:
+  # docs/POSTGRES_DEPLOYMENT.md. Back the ledger up either way: it is the
+  # record of what was committed (docs/operate/backup-and-recovery.md).
+  state_store: "sqlite:///var/lib/vtop/state/vtop-state.db"
+  work_dir: /var/lib/vtop/work
+  # Prune digests are the record of committed rows after pruning, and the
+  # scrub and the coverage audit read them. Keep them on durable storage that
+  # is backed up with the ledger. No ledger_retention_days here: the ledger is
+  # pruned on the retention schedule by `vtopctl prune-ledger`, as
+  # docs/operate/retention-and-disposition.md describes.
+  ledger_digest_dir: /var/lib/vtop/ledger-digests
+  log_level: INFO
+
+batching:
+  max_records: 10000
+  max_bytes: 104857600
+  max_batch_age_seconds: 60
+
+compression:
+  type: zstd
+  level: 3
+
+# Manifest 0.4 with a MAC keyring, and a verification receipt per batch.
+# The keyring also keys the audit trail's hash chain (`vtopctl audit verify`).
+# Rotation: docs/operate/manifest-key-rotation.md. The MAC is a shared
+# secret: whoever verifies needs the key, and it gives no non-repudiation.
+manifest:
+  write_version: "0.4"
+  verification_receipts: true
+  mac:
+    active: k2026-12
+    keys:
+      - {id: k2026-12, file: /run/secrets/vtop-manifest-mac-k2026-12}
+    retired: []
+
+checksum:
+  algorithm: sha256
+
+sources:
+  kafka:
+    enabled: true
+    bootstrap_servers:
+      - kafka-1.example.internal:9093
+      - kafka-2.example.internal:9093
+      - kafka-3.example.internal:9093
+    consumer_group: vtop-regulated
+    topic_include_regex: "^audit\\..*"
+    topic_exclude_regex: "^__.*"
+    auto_offset_reset: earliest
+    enable_auto_commit: false   # refused if true: offsets commit only after VERIFIED
+    # Mutual TLS to the brokers (docs/install/kafka.md#mutual-tls).
+    security_protocol: SSL
+    ssl_ca_location: /etc/vtop/kafka/ca.pem
+    ssl_certificate_location: /etc/vtop/kafka/client.pem
+    ssl_key_location: /etc/vtop/kafka/client.key
+
+upload:
+  backend: s3_native            # the only backend that runs Object Lock and SSE
+  # A literal bucket, so its Object Lock and versioning are checked before
+  # the engine starts. Create it yourself, with Object Lock and a default
+  # retention (docs/operate/regulated-deployment.md#the-bucket).
+  bucket: example-telemetry-archive-6y
+  prefix: ""
+  region: eu-west-1
+  verify_tls: true              # the default; an http:// endpoint is refused
+  create_bucket: false          # the Object Lock profile refuses true
+  # VERIFIED needs a digest from the stored content or one the store
+  # computed; size-only verification is refused.
+  require_strong_verification: true
+  # The ledger pins each manifest's version, and the scrub reports a key
+  # that no longer holds it. The Object Lock profile requires it.
+  require_object_versioning: true
+  # Every object, manifest and receipt is written under this retention, and
+  # a batch whose stored object or manifest does not carry it fails and is
+  # replayed. One value for everything this engine writes: a second retention
+  # period needs a second engine (docs/operate/retention-and-disposition.md).
+  # Six years is at most 2,192 days (two leap days); the extra day covers an
+  # engine clock that runs behind, because the date is computed from it.
+  object_lock:
+    mode: compliance
+    retain_days: 2193
+    legal_hold: false
+  # SSE-KMS under a customer managed key named by ARN, so verification also
+  # checks the key the store reports (an alias is checked by algorithm only).
+  server_side_encryption:
+    mode: sse-kms
+    kms_key_id: arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+    bucket_key: true
+
+partitioning:
+  template: "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/"
+  # seal (the default): the engine's clock when the batch was sealed. The
+  # key's date is therefore the engine's clock too; keep it synchronised.
+  time_source: seal

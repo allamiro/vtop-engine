@@ -303,6 +303,18 @@ still reclaim them.
   relying on the setting, keep the bucket default retention as the floor, and
   run `scrub --check-retention` once they are gone. Downgrade is unsupported:
   a downgraded engine writes unlocked objects.
+- **A wrong engine clock.** The retain-until date is the engine host's
+  clock plus `retain_days`, and the check compares the stored date with the
+  date sent, so skew is neither detected nor reported: an engine clock
+  behind by an hour retains every object an hour less. Run NTP on the
+  engine host and keep a day's margin in `retain_days`
+  ([Clocks](operate/retention-and-disposition.md#clocks-retain-until-is-the-engines-clock)).
+- **Holds, extensions and disposal after the write.** `legal_hold` applies
+  to every write or none; nothing in VTOP holds, extends or disposes of an
+  object already written. The store's tools and lifecycle rules do, as
+  [Retention, disposition and erasure](operate/retention-and-disposition.md)
+  describes; the whole regulated setup is the
+  [regulated deployment profile](operate/regulated-deployment.md).
 - **Stores the matrix has not run.** The live tests run against the S3
   compatibility matrix's servers (#722). On the lab's MinIO
   (RELEASE.2025-09-07), RustFS 1.0.5, SeaweedFS 4.53, Versity S3 Gateway v1.11.0
