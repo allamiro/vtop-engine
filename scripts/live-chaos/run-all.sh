@@ -71,6 +71,25 @@ group_commit_logged() {
   return 1
 }
 
+# mark_start <file>: write <file>, then wait until a file written now is
+# `-newer` than it. Some finds compare whole seconds (busybox: a log written in
+# the marker's second is not newer), so without the wait a scenario that logs
+# within its first second would fail the check above. Waiting costs at most a
+# second and keeps the cut exact: everything before the marker stays older.
+mark_start() {
+  local probe="$1.probe" tries=0
+  touch "$1" || return 1
+  until touch "$probe" && [[ -n "$(find "$probe" -newer "$1" 2>/dev/null)" ]]; do
+    tries=$((tries + 1))
+    if ((tries > 50)); then
+      rm -f "$probe"
+      return 1
+    fi
+    sleep 0.1
+  done
+  rm -f "$probe"
+}
+
 for scenario in "${SCENARIOS[@]}"; do
   name="$(basename "$scenario")"
   echo "=== $name ==="
@@ -79,8 +98,8 @@ for scenario in "${SCENARIOS[@]}"; do
   if [[ -n "${CHAOS_WORKDIR:-}" ]]; then
     scenario_workdir="${CHAOS_WORKDIR%/}/${name%.sh}"
     started="${CHAOS_WORKDIR%/}/.${name%.sh}.started"
-    if ! { mkdir -p "${CHAOS_WORKDIR%/}" && touch "$started"; }; then
-      echo "cannot write $started; set CHAOS_WORKDIR to a writable directory" >&2
+    if ! { mkdir -p "${CHAOS_WORKDIR%/}" && mark_start "$started"; }; then
+      echo "cannot write $started, or a file written after it is not newer; set CHAOS_WORKDIR to a writable directory" >&2
       exit 2
     fi
   fi
