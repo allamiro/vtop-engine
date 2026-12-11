@@ -103,10 +103,11 @@ met; its row says what changed.
 Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
-code and the issues on 2026-12-09. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 4 rows
-found and fixed in pull requests, the most recent found on 2026-11-23 (#937 and
-#957). Every one is fixed; a component's are listed on its *Data-safety bugs*
+code and the issues on 2026-12-09, and the data-safety counts and dates
+against the register on 2026-12-11. "Data-safety bugs" counts the rows of the
+[data-safety register](data-safety-register.md): 24 labelled issues and 5 rows
+found and fixed in pull requests, the most recent found on 2026-12-08 (#1030,
+in the file source); before it, #937 and #957 on 2026-11-23. Every one is fixed; a component's are listed on its *Data-safety bugs*
 line, and they hold its *Open criteria* open only through A1, the quiet period
 counted from the most recent of them. An *Open criteria* line names only open
 issues as `#N`, and a merged pull request it cites as `PR #N`. The criterion
@@ -116,7 +117,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period; the engine's most recent data-safety bug was found on 2026-11-22); A3 engine soak, #726; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-08 in the file source, PR #1030; the engine's own most recent was found on 2026-11-22, PR #924); A3 engine soak, #726; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -130,10 +131,10 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### File source
 
-- **Why:** `preview`: the source with the most data-safety bugs (seven register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
+- **Why:** `preview`: the source with the most data-safety bugs (eight register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
-- **Open criteria:** A1 (the quiet period, as for the engine, with the source-side residuals listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
-- **Data-safety bugs:** seven, all fixed: #65, #558, #578, #619, #620 and #621 labelled, #891 found in a pull request.
+- **Open criteria:** A1 (the quiet period, as for the engine; this source's PR #1030, found on 2026-12-08, is the register's most recent; the source-side residuals are listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
+- **Data-safety bugs:** eight, all fixed: #65, #558, #578, #619, #620 and #621 labelled, #891 and #1030 found in pull requests.
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
 
 ### Syslog spool source
@@ -258,7 +259,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `experimental` today, `preview` at 1.0: its advertised APIs are `experimental` in the compatibility inventory, and a client following a failover is measured on one host class only, one GitHub-hosted runner with every process on it (#751).
 - **Tests and CI:** `crates/vtop-kafka` tests; the `kafka_request` fuzz target; live-chaos scenarios 16 to 21 and 24 with `kcat` (librdkafka) as the stock client; scenarios 27 (`kcat`) and 28 (the JVM client of Apache Kafka 4.4.0) kill the range leader under a producer served from candidate nodes, 30 and 31 do it on co-located `vtop-node node` processes, 32 pauses the leader past its lease (it acknowledges nothing and refuses by name), and 33 kills it under a stock consumer group; in 27, 28, 30 and 31 every acknowledged record read back once and in order, and in 33 every record was delivered at least once, from the group's committed offset. With release binaries and the chart's 15 s lease (`kafka-failover-release.yml`, four runs, one GitHub-hosted runner) producers resumed 12.5 s to 15.9 s after the kill and a consumer group read on 13.0 s to 14.4 s after it, from its committed offset; with debug binaries and a 6 s lease, 5.5 s to 6.6 s. The README's comparison against Apache Kafka.
-- **Open criteria:** the failover is measured on one host class (a second, dedicated hardware, is #737's); a group's membership is not carried across a failover (members rejoin and read again what they consumed after their last commit); 12.0x to 13.9x lower throughput than Apache Kafka at saturation on one laptop (#596; the repeat on dedicated hardware is #737); transactions are out of scope (a transactional `InitProducerId` is refused by name); A3, A4. Group commit on the produce path is met: on by default for the data node since PR #1020.
+- **Open criteria:** the failover is measured on one host class (a second, dedicated hardware, is #737's); a group's membership is not carried across a failover (members rejoin and read again what they consumed after their last commit); 12.0x to 13.9x lower throughput than Apache Kafka at saturation on one laptop (#596; the repeat on dedicated hardware is #737), and 59.1x at 100 B on one AWS c6i.4xlarge with a gp3 data volume (v0.11.1, one producer on one partition, group commit off and on alike), where each durable append took about 24 ms against about 6 ms on the laptop; that run was stopped before most of its 1 KiB VTOP cells, so it is partial and not drawn (`docs/benchmarks/aws-v0.11.1.md`); transactions are out of scope (a transactional `InitProducerId` is refused by name); A3, A4. Group commit on the produce path is met: on by default for the data node since PR #1020.
 - **Docs:** README, `when-to-use.md` ("a prototype, measured well below Apache Kafka's throughput") and the benchmark pages.
 
 ### Helm chart
