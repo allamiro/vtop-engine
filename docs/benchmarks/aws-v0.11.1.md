@@ -7,7 +7,8 @@ The v0.11.1 release (`a7b4491e`) was tested on AWS from 2026-11-23 to 2026-11-24
 - a stuck-leader check (#923);
 - a Linux check of the #932 CPU fix.
 
-The 72-hour soak (#726) is still running and is reported when it ends.
+The 72-hour soak on v0.11.1 (#726) ran from 2026-11-23 to 2026-11-26; its verdict is in the
+[release gate](../reference/release-gate.md), row A3 ([below](#722-and-726)).
 
 **No run in this round found VTOP losing, skipping or duplicating an acknowledged record** after a failover, a
 whole-replica-set power loss, a `kill -9` of the archiver, or an upload over a policed link. The one duplication
@@ -26,7 +27,7 @@ kernel `7.0.0-1018-aws`, Docker Engine 29.10.0. Each run's host file is in
 |---|---|---|---|
 | benchmarks | c6i.4xlarge (16 vCPU, 32 GiB) | 150 GiB gp3 data volume, 3,000 IOPS, 125 MiB/s, encrypted | #597, #599, #746, #747, #748, scenario 29, nocomp, one at a time |
 | #596 | a second c6i.4xlarge, same disk | as above | #596 alone |
-| soak | m6i.xlarge | 200 GiB gp3 data disk | #726 (running until about 2026-11-26) |
+| soak | m6i.xlarge | 200 GiB gp3 data disk | #726 (ran until 2026-11-26) |
 
 **Versions.**
 
@@ -193,7 +194,11 @@ The saturation "latency" in the CSV is the client's buffer draining. Never read 
 ### #722 and #726
 
 - **#722**, the live S3 suite against AWS S3, was closed by #934 before this round.
-- **#726**, the 72-hour soak on v0.11.1, started 2026-11-23 06:57 UTC and ends about 2026-11-26 07:00 UTC. Its verdict and evidence are added when it finishes.
+- **#726**, the 72-hour soak on v0.11.1, started 2026-11-23 06:57 UTC and ended on 2026-11-26
+  ([run](https://github.com/allamiro/vtop-engine/actions/runs/45127370404)). Its verdict is in the
+  [release gate](../reference/release-gate.md), row A3: re-judged with the evaluator of #973, it passes 19 of 21
+  criteria, and the ledger grew because every scheduled prune after the third stopped at its cap. A new 72-hour soak,
+  on v0.12.0-rc.3, started on 2026-12-11.
 
 ## Harness findings from this round
 
@@ -226,12 +231,13 @@ after the round; the results above are unchanged, and a fix that changes a measu
 
 | issue | result |
 |---|---|
-| [#597](https://github.com/allamiro/vtop-engine/issues/597) failover | Open: zero loss in all 30 failovers, but only three of the issue's faults, five repetitions, `defaults` only |
-| [#599](https://github.com/allamiro/vtop-engine/issues/599) whole-replica-set crash | Open: 30 ok crashes per configuration and the generated page and chart exist. Whether this meets the issue is the maintainer's call |
+| [#597](https://github.com/allamiro/vtop-engine/issues/597) failover | Closed on 2026-12-08, the day #983 (the harness's cell matrix and `matched-timeouts` profile) merged; no run with that harness is committed. This round: zero loss in all 30 failovers, but only three of the issue's faults, five repetitions, `defaults` only |
+| [#599](https://github.com/allamiro/vtop-engine/issues/599) whole-replica-set crash | Closed on 2026-12-08 by the maintainer's decision, on this round's evidence: 30 ok crashes per configuration, the per-crash CSV and the generated page and chart |
 | [#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency | Open: the run was interrupted, and the issue's full matrix was not run |
-| [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#748](https://github.com/allamiro/vtop-engine/issues/748), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run |
-| [#600](https://github.com/allamiro/vtop-engine/issues/600) charts and report | Open: this round's crash, failover and cross-product pages are generated and drift-checked; #596's run is not drawn |
-| [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Open until the soak ends |
+| [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run |
+| [#748](https://github.com/allamiro/vtop-engine/issues/748) | Closed on 2026-12-08 by the merge of #980 (a file renamed while the engine runs resumes at its committed end). This round ran its correctness plan only; `drain`, `live` and the full plan were not run. The maintainer's [comment of 2026-12-08](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7516486236) said it would close after an AWS re-run against v0.12.0-rc.1, and #980 said it did not close it; that re-run has not run |
+| [#600](https://github.com/allamiro/vtop-engine/issues/600) charts and report | Closed on 2026-12-08: this round's crash, failover and cross-product pages are generated and drift-checked, and the refusals are tested. #596's run is not drawn, which belongs to #596 |
+| [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Open: the v0.11.1 soak ended on 2026-11-26 and did not pass (see [above](#722-and-726)); a new one, on v0.12.0-rc.3, started on 2026-12-11 |
 | #923 stuck leader | Confirmed on v0.11.1 (already merged) |
 | #932 CPU fix | Confirmed on Linux: no regression |
 
