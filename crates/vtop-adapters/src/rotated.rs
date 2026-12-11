@@ -453,12 +453,12 @@ mod tests {
     /// The search finishes over a directory and a pattern holding FIFOs.
     /// Opening a FIFO with a plain open waits for a writer that never comes;
     /// since `open_regular` (#938) it no longer can, so this test no longer
-    /// shows whether a FIFO was opened. That nothing but a regular file with
-    /// the range's inode is opened is pinned on [`candidates`] by the tests
-    /// below.
+    /// shows whether a FIFO was opened, only that the search ends. That
+    /// nothing but a regular file with the range's inode is opened is pinned
+    /// on [`candidates`] by the tests below.
     #[cfg(unix)]
     #[test]
-    fn the_search_never_opens_what_is_not_a_regular_file() {
+    fn the_search_finishes_over_a_directory_and_a_pattern_holding_fifos() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old");
         std::fs::create_dir(&old).unwrap();

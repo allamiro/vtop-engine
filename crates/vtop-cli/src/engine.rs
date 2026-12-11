@@ -4245,7 +4245,7 @@ impl Engine {
                     Err(e) => {
                         let lost = e.to_string().contains("claimed by another engine")
                             || e.to_string().contains("not claimed by this engine");
-                        tracing::warn!(batch_id = %rec.batch_id, error = %e, lost, "could not finish retiring a row whose range is already committed (it is FAILED, not yet SUPERSEDED); retried after the next pass unless another engine has claimed it");
+                        tracing::warn!(batch_id = %rec.batch_id, error = %e, lost, "could not finish retiring a row whose range is already committed (it is FAILED, not yet SUPERSEDED); retried after the next pass unless this engine no longer holds its claim (another engine claimed it, or its parked claim was dropped)");
                         lost
                     }
                 };
