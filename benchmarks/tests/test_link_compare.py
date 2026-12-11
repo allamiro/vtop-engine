@@ -458,7 +458,8 @@ def test_a_hosted_class_plan_probes_the_disk_unless_told_not_to(monkeypatch):
 def test_the_vtop_rows_version_is_the_recorded_engine_commit_not_head(monkeypatch):
     """On an overlay, HEAD is the harness: link.csv names the engine commit the run recorded, as archive and spool
     do."""
-    from compare_common import environment, plan as plans
+    from compare_common import environment
+    from compare_common import plan as plans
 
     monkeypatch.setattr(environment, "git", lambda *a, **k: "h" * 40)
     configs = {"vtop": {"strong": {"sha256": "c" * 64}}}
