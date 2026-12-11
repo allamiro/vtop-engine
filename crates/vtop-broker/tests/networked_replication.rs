@@ -1816,6 +1816,7 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         follower_configs,
         leader_cert,
         follower_certs,
+        follower1_lose_ack: _,
     } = h;
     drop(leader);
     drop(replica_set);
@@ -1953,6 +1954,7 @@ fn a_follower_below_the_leaders_log_start_is_flagged_behind_the_catch_up_horizon
         follower_configs,
         leader_cert,
         follower_certs,
+        follower1_lose_ack: _,
     } = h;
     drop(leader);
     drop(replica_set);
