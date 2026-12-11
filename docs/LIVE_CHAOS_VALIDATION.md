@@ -997,7 +997,11 @@ a batch at CHECKSUMMED; this build's `vtopctl migrate` exited 0, it handed
 the batch back for replay and archived all 3,000 records with no duplicate
 copy; audit-coverage and scrub passed over 60 manifests (12 at 0.3, 48 at
 0.4); and v0.11.2's `status` and `list-batches` over the ledger this build
-wrote listed the same 61 batches in the same states.
+wrote listed the same 61 batches in the same states. With the bounded settle
+on `pg_stat_activity` and the sealed-only read after the kill, it passed
+again ([run](https://github.com/allamiro/vtop-engine/actions/runs/48900134745)): v0.11.2 was killed with a batch at COMPRESSED after
+650 records, and the same checks passed over 60 manifests (14 at 0.3, 46 at
+0.4), with no duplicate and the same 61 batches read back.
 
 ## Scope boundaries
 

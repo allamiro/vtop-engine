@@ -228,8 +228,8 @@ What is tested today:
   flight; the operator step `vtopctl migrate` of the current build runs
   before it starts; and after it has drained, N-1's `status` and
   `list-batches` read the ledger back and must list the batches and states
-  the current build lists. In a [dispatched run of 2026-12-11](https://github.com/allamiro/vtop-engine/actions/runs/48892770529) v0.11.2 committed 600 records
-  and was killed with a batch at CHECKSUMMED, the current build's `migrate`
+  the current build lists. In a [dispatched run of 2026-12-11](https://github.com/allamiro/vtop-engine/actions/runs/48900134745) v0.11.2 committed 650 records
+  and was killed with a batch at COMPRESSED, the current build's `migrate`
   exited 0 and it archived all 3,000 records with no duplicate copy, and
   v0.11.2 listed the same 61 batches in the same states. N-2's PostgreSQL ledger is covered only
   at rest, by the `ledger-postgres` cell.
