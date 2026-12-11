@@ -46,7 +46,7 @@ measurement, not yet a gate: the production-readiness bar (#714, criterion A1)
 asks for 90 days or three consecutive releases, whichever is longer, with the
 fault, soak and history-checking campaigns running inside the window.
 
-Data-safety bugs were still being found as late as November 2026. Until a
+Data-safety bugs were still being found as late as December 2026 (#1030, found 2026-12-08). Until a
 quiet period has passed, keep the source data until a
 [scrub](../operate/scrub-and-audit.md) of the archive passes.
 

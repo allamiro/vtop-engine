@@ -344,7 +344,7 @@ The limits that matter most when evaluating it:
   million files is built, and no run is committed
   ([sizing](docs/operate/sizing.md)).
 
-Data-safety bugs were still being found as late as November 2026; each one is
+Data-safety bugs were still being found as late as December 2026; each one is
 in the [data-safety register](docs/reference/data-safety-register.md). Keep the
 source data until a scrub of the archive passes.
 
