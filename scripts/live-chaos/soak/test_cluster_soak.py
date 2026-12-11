@@ -391,6 +391,20 @@ class TrendsAcrossProcesses(unittest.TestCase):
         result = trends(profile, one_node_samples(profile, node))
         self.assertFalse(result["trend_rss_bytes"].passed, result["trend_rss_bytes"].observed)
 
+    def test_too_few_points_names_the_pairs_it_needed(self):
+        # Two samples of one process: nothing to fit, and the failure says
+        # what was missing, inside a process for memory, across the window
+        # for the data directory.
+        profile = cs.load("smoke")
+        samples = one_node_samples(profile, lambda t: (1, 50 * MiB, 40, 2_000_000))[-2:]
+        result = trends(profile, samples)
+        need = profile["criteria"]["trend_min_pairs"]
+        self.assertFalse(result["trend_rss_bytes"].passed)
+        self.assertIn(f"needs at least {need} pairs of buckets inside one process",
+                      result["trend_rss_bytes"].detail)
+        self.assertIn(f"needs at least {need} pairs of buckets across the window",
+                      result["trend_data_dir_bytes"].detail)
+
     def test_trend_min_lifetimes_is_optional_and_checked(self):
         profile = copy.deepcopy(cs.load("smoke"))
         profile["criteria"]["trend_min_lifetimes"] = 1

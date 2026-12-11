@@ -227,7 +227,9 @@ under way when it runs out finishes. The profile's optional `prune_limit` and
 run: the rows deleted over all its passes, the number of passes, the limit,
 and `drained`, whether its last pass deleted fewer rows than the limit.
 Looping, rather than one larger `--limit`, keeps pace up to 20,000 eligible
-rows an hour (40 passes of 500; the first run made about 680) and keeps each
+rows an hour (40 passes of 500; the first run made about 680) if the 40 passes
+fit in the 600 s budget, about 15 s a pass on average; no pass time has been
+measured yet, and a slower pass lowers that ceiling. It also keeps each
 digest file and each hold of the ledger's write lock small. `ledger_prune`
 fails when the last run did not drain.
 

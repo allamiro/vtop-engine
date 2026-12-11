@@ -83,8 +83,10 @@ changes. The full rollout, grants and schema rules are in
     writes its own digest (the last, empty pass writes none). Candidates are
     re-checked when they are deleted, so a pass can delete fewer than it
     listed. A candidate that fails the re-check is kept on purpose, not left
-    behind: one that has since become the newest committed row for its path or
-    partition, for example, is the row recovery reads its cursor from. It is
+    behind: one that has since become the row recovery reads its cursor from,
+    for example the newest committed row for its path, or, for Kafka, the
+    committed row with the highest end offset for its topic, partition and
+    group (not necessarily the newest one). It is
     in that pass's digest, and it stays in the ledger until a newer row
     commits after it and a later run finds it eligible again. A pass that
     deleted fewer than the limit for this reason also ends the loop, so rows
