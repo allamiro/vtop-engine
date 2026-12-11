@@ -1771,17 +1771,62 @@ The third release candidate of v0.12.0, published as a GitHub pre-release: the c
   - #714: VTOP remains a prototype.
 - **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
 
+## v0.12.0-rc.4 — group commit on by default for the data node
+
+The fourth release candidate of v0.12.0, published as a GitHub pre-release: the container image's `latest` tag stays on v0.11.2. It carries what was merged to `main` after v0.12.0-rc.3: one behaviour change, group commit on by default for the data node, with the measurements that decided it, and a test fix. It is the candidate the 7-day cluster-plane soak (#727) runs on, so that the soak runs the data node as it will ship. VTOP is still a prototype: the bar for calling it more is #714. Nothing merged since v0.12.0-rc.3 moves a criterion of the [release gate](reference/release-gate.md), which stands as evaluated on 2026-12-11.
+
+**Upgrade note: group commit is on by default for the data node.** A follower config with a `group_commit:` section that does not say `enabled: false` (an empty `group_commit: {}`, or tuning keys alone) now stops the node at startup. Check every data node's config before upgrading, and set `group_commit: { enabled: false }` on a leader, candidate or standalone node that should keep one fsync and one replication round per request (details below).
+
+- **Group commit is on by default for the data node (#752, #1020).**
+  - A leader, candidate or standalone data node whose config has no `group_commit:` section, or a section that does not set `enabled`, now lets concurrent produce requests on its range share one fsync and one replication round, with natural batching (`max_delay_ms` 0, so a lone request waits for nothing) and the coordinator's bounds (1,024 records or 1 MiB per group, 256 requests queued). Each request is still acknowledged only after its group's fsync and a quorum covering its offsets. `group_commit: { enabled: false }` is the previous path.
+  - A follower never takes a produce request. It still ignores a section that says `enabled: false` and refuses one that enables group commit, and a section that leaves `enabled` out now follows the default, so it is refused too.
+  - It turned on after the evidence gates in #752 held, measured with it on and off on the same host (below).
+- **Benchmarks: the group commit A/B and its crash stage (#1039).** One Amazon EC2 c6i.4xlarge with every replica's data on one EBS gp3 volume (180 GiB, 3,000 IOPS, 125 MiB/s), node containers at 2 CPUs and 2 GiB; each stage verified the release archive and the published image digest before it ran.
+  - Throughput and latency on v0.12.0-rc.2, one partition, 3 repetitions, 100 B and 1 KiB records: with it on, 0.98x to 1.00x of off at 1 and 2 producers, with p50 and p99 no worse within run-to-run noise; 1.19x to 1.21x at 4 producers; at 16 producers off failed every saturation repetition on client delivery timeouts (nothing acknowledged was lost), while on completed all six. Every rate is bound by the one gp3 volume all three replicas fsync to, so the absolute figures are not comparable with the committed laptop run; what the run compares is off against on.
+  - Crash stage on v0.12.0-rc.3: 30 power-loss crashes (dm-flakey `drop_writes`) per configuration at 200 records/s of 1 KiB, group commit off and on: 30 of 30 ok in each, 0 acknowledged records lost, 0 duplicates, no manual repair, and the unsynced canary lost in every crash, so the fault did drop unflushed writes. Zero of 30 bounds the chance of a lossy crash to 9.5 % at 95 % confidence per configuration. The page is [Group commit crash, v0.12.0-rc.3](benchmarks/kafka-crash-group-commit-v0.12.0-rc.3.md).
+  - Live chaos on v0.12.0-rc.2 with it on: scenario 25 (the leader killed under four producers, 16,000 records read back byte-exact) and scenario 23 (1,660 acknowledged records read back byte-exact after two failovers) passed.
+  - The runs are committed under `benchmarks/measurements/752-group-commit-ab/`. No throughput page is generated from them: the README's Kafka chart is drawn from the laptop run, which they do not replace.
+  - The crash page generator wrote "VTOP vs Apache Kafka", Kafka's image and client and Kafka-only limits on every crash page, also for a run without Kafka. It now takes the title, the chart headers, the footer and the limits from the configurations the run had; the v0.11.1 crash page regenerates byte-identical.
+- **Tests.** The file source's tests make FIFOs with `mkfifoat(2)` instead of running `mkfifo`, so no test in that binary starts a child process on Linux, and a guard test fails if one does (#1038). A spawned child held a copy of a descriptor another test had just closed, the kernel refused the write lease the delete needs, and the delete test kept the file. That race failed the v0.12.0-rc.3 release run's test step once; it is a test bug, keeping the file was the safe outcome, and no product code changed.
+
+**Upgrading from v0.12.0-rc.3.** From v0.12.0-rc.2, v0.12.0-rc.1 or v0.11.2, read the [v0.12.0-rc.3](#v0120-rc3--a-kafka-source-that-reads-again-as-soon-as-a-broker-outage-ends-and-soaks-that-run-the-published-release), [v0.12.0-rc.2](#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back) and [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
+
+- **Before upgrading: check every data node's `group_commit:` section.**
+  - A follower config with a `group_commit:` section that does not say `enabled: false` stops the node at startup: set `enabled: false` in it or remove it. A follower config without the section is unaffected.
+  - A leader, candidate or standalone config without the section, or with one that does not set `enabled`, runs group commit from this release. To keep the previous path, one fsync and one replication round per request, set `group_commit: { enabled: false }`.
+  - The Helm chart writes no `group_commit:` section and has no value for one, so its data pods (candidates or standalone ranges) run with group commit on after the upgrade.
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key or frame between nodes changes, and there is no feature level to raise. The one default that changes is the data node's group commit.
+- **On the wire.** Nothing changes: no frame is added or changed on the native, replica, metadata or admin planes, and the Kafka gateway's protocol is as in v0.12.0-rc.3.
+- **One-way changes.** None. Group commit changes no on-disk format: it is a config setting, and `enabled: false` turns it off again. Installing the binary takes no one-way step.
+- **Config keys an engine older than v0.12.0-rc.4 ignores** (`scripts/config-keys-since.py v0.12.0-rc.3`): none. No `config.yaml` or `streams.yaml` key was added, and the cluster-plane role configs have the same keys as in v0.12.0-rc.3; only the data node's `group_commit.enabled` default changes.
+- **Behaviour changes to check before upgrading.**
+  - A data node with group commit on logs `group commit on for range ...` at INFO at startup, exports `vtop_broker_group_commit_enabled` 1 and the `vtop_broker_group_commit_*` series, and answers a produce request `Overloaded` (retryable, nothing appended) when 256 are already queued for a group. Dashboards and alerts on those series start to see data.
+  - A follower config whose `group_commit:` section leaves `enabled` out is refused at startup (above).
+- **Not in this release.** Who asked for a membership change, committed in the replicated log at a new feature level (#706).
+- **Helm chart 0.7.6** (from 0.7.5; `appVersion` 0.12.0-rc.4). No template or values change.
+- **Known open.**
+  - The [release gate](reference/release-gate.md), as evaluated for v0.12.0-rc.3 on 2026-12-11: 18 met, 8 partial, 4 not met.
+    - A4: no full 24-hour chaos campaign has run with the fix for the metadata-leader election stalls (#991, in v0.12.0-rc.1). The row stays partial until one is green.
+    - A5: no fuzz nightly has run every target clean since the `audit_record` reader fix (#1004, in v0.12.0-rc.2). The row stays partial until one does.
+  - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry; that needs a new feature level and waits for it.
+  - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run; it runs on this candidate.
+  - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
+  - #743: no format is frozen yet.
+  - #596, #744, #746 and #747: the head-to-head and cross-product comparisons are not complete.
+  - #714: VTOP remains a prototype.
+- **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
+
 ## v0.12.0 and beyond
 
-**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 and v0.12.0-rc.3 are:
-see the licence change in the v0.12.0-rc.2 notes above.
+**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
+v0.12.0-rc.4 are: see the licence change in the v0.12.0-rc.2 notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
 against a release candidate (#726), and a full 24-hour campaign that is green with
 the fix for the metadata-leader elections that stalled in the first one (#991,
 in v0.12.0-rc.1). The A/B of group commit on a release, which decided
 whether it turns on by default for the data node's quorum write (#752), has
-passed, and it is on by default on `main` (below). Beyond v0.12.0, the criteria
+passed, and it is on by default from v0.12.0-rc.4 (above). Beyond v0.12.0, the criteria
 in #714 that must be met before VTOP is called anything but a prototype: the
 7-day cluster-plane soak (#727), the format freeze (#743), an independent
 security review (#730), the runbooks completed by someone who did not write
@@ -1789,42 +1834,6 @@ them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
 pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
-
-On `main` since v0.12.0-rc.3:
-
-- **Group commit is on by default for the data node (#752).** A leader,
-  candidate or standalone data node whose config has no `group_commit:`
-  section, or a section that does not set `enabled`, now lets concurrent
-  produce requests on its range share one fsync and one replication round,
-  with natural batching (`max_delay_ms` 0, so a lone request waits for
-  nothing) and the coordinator's bounds (1,024 records or 1 MiB per group,
-  256 requests queued). Each request is still acknowledged only after its
-  group's fsync and a quorum covering its offsets. It turned on after the
-  evidence gates in #752 held, with it on and off on c6i.4xlarge hosts with
-  EBS gp3: on v0.12.0-rc.2, throughput with it on within 2% of off at 1 and
-  2 producers and p50 and p99 no worse within noise (at 16 producers, off
-  failed every repetition with client delivery timeouts, nothing acknowledged
-  lost, while on ran); on v0.12.0-rc.3, 30 power-loss crashes per
-  configuration, every one with no acknowledged record lost; and on
-  v0.12.0-rc.2 with it on, live-chaos scenarios 25 (a leader killed under
-  group commit) and 23 (the acknowledged suffix across failovers).
-
-  **Upgrade note.**
-  - To keep the previous path, one fsync and one replication round per
-    request, set `group_commit: { enabled: false }` on the leader, candidate
-    and standalone configs.
-  - A follower config with a `group_commit:` section that does not say
-    `enabled: false` (an empty `group_commit: {}`, or tuning keys alone) now
-    stops the node at startup: the section follows the default, and a
-    follower refuses group commit enabled. Set `enabled: false` in it or
-    remove it; a follower config without the section is unaffected.
-  - A node with it on logs `group commit on for range ...` at INFO at
-    startup, exports `vtop_broker_group_commit_enabled` 1 and the
-    `vtop_broker_group_commit_*` series, and answers a produce request
-    `Overloaded` (retryable, nothing appended) when 256 are already queued
-    for a group. Dashboards and alerts on those series start to see data.
-  - No frame, on-disk format, feature level or config key changes; nodes
-    can be upgraded in any order.
 
 ## Planned for v0.13
 
