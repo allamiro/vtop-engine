@@ -5,12 +5,14 @@ and the engine's binary swap (scripts/live-chaos/engine/run-upgrade.sh).
 They are nightly work: they must not run on a pull request, a nightly failure
 in them must reach the alert job, and the scenario that reads each release's
 feature level from its tag (`git show "$tag:..."`) must have the tag fetched
-first, because the checkout is shallow.
+first, because the checkout is shallow. The engine swap's PostgreSQL leg runs
+N-1 only, on a server pinned by digest, with its steps gated on the leg.
 
 Run with: python3 -m unittest discover -s scripts/compat/tests -p 'test_upgrade_under_load_jobs.py'
 """
 
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -95,6 +97,66 @@ class UpgradeUnderLoadJobs(unittest.TestCase):
             )
         for name in JOBS:
             self.assertNotIn("inputs.only", str(jobs[name].get("if", "")), name)
+
+
+class EngineUpgradeOnPostgres(unittest.TestCase):
+    """The engine swap's PostgreSQL leg: N-1 only, killed mid-batch, on a
+    pinned server, with the harness told which ledger to use."""
+
+    def job(self) -> dict:
+        return workflow()["jobs"]["engine-upgrade"]
+
+    def test_a_postgres_leg_swaps_n_minus_1_by_sigkill(self):
+        legs = self.job()["strategy"]["matrix"]["include"]
+        postgres = [leg for leg in legs if leg.get("backend") == "postgres"]
+        self.assertEqual(len(postgres), 1, "one PostgreSQL leg")
+        self.assertEqual(postgres[0]["stop"], "kill")
+        # Only N-1 shares a PostgreSQL ledger with this build.
+        self.assertEqual(postgres[0]["minors"], 1)
+        self.assertIn("postgres", postgres[0]["features"])
+        for leg in legs:
+            self.assertIn(leg.get("backend"), ("sqlite", "postgres"), leg["name"])
+
+    def test_the_timeout_covers_the_sqlite_legs_and_more(self):
+        timeout = str(self.job()["timeout-minutes"])
+        self.assertIn("matrix.backend == 'postgres'", timeout)
+        numbers = [int(n) for n in re.findall(r"\b\d+\b", timeout)]
+        self.assertTrue(numbers and min(numbers) >= 60, timeout)
+
+    def steps_gated_on_postgres(self) -> list[dict]:
+        return [
+            s
+            for s in self.job()["steps"]
+            if "matrix.backend == 'postgres'" in str(s.get("if", ""))
+        ]
+
+    def test_the_postgres_image_is_pinned_by_digest(self):
+        starts = [
+            s for s in self.steps_gated_on_postgres() if "docker run" in runs(s)
+        ]
+        self.assertEqual(len(starts), 1, "one step starts PostgreSQL")
+        self.assertRegex(runs(starts[0]), r"postgres:\d+@sha256:[0-9a-f]{64}")
+
+    def test_the_postgres_steps_are_gated_on_the_backend(self):
+        names = {s.get("id") or s.get("name") for s in self.steps_gated_on_postgres()}
+        self.assertIn("build-tag", names, "the release's tag is built with postgres")
+        for step in self.job()["steps"]:
+            text = runs(step)
+            if ("docker run" in text and "postgres" in text) or "--features postgres" in text:
+                self.assertIn(
+                    "matrix.backend == 'postgres'",
+                    str(step.get("if", "")),
+                    step.get("name"),
+                )
+
+    def test_the_script_is_told_the_backend(self):
+        steps = self.job()["steps"]
+        script = next(s for s in steps if JOBS["engine-upgrade"] in runs(s))
+        env = script["env"]
+        self.assertEqual(env["ENGINE_UPGRADE_BACKEND"], "${{ matrix.backend }}")
+        self.assertIn("ENGINE_UPGRADE_PG_CONTAINER", env)
+        self.assertIn("steps.build-tag.outputs.bin", env["ENGINE_UPGRADE_FROM"])
+        self.assertIn("steps.fetch.outputs.bin", env["ENGINE_UPGRADE_FROM"])
 
 
 if __name__ == "__main__":

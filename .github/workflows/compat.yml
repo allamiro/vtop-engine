@@ -33,9 +33,11 @@
 #
 # Two jobs beside the cells run nightly and on demand only, never on a pull
 # request: a rolling upgrade of a whole cluster under load (rolling-upgrade,
-# live-chaos scenario 34) and the archive engine's binary swapped mid-run
-# (engine-upgrade, scripts/live-chaos/engine/run-upgrade.sh). They are row C4
-# of the 1.0 release gate (docs/reference/release-gate.md).
+# live-chaos scenario 34) and the archive engine's binary swapped mid-run on
+# a SQLite and a PostgreSQL ledger (engine-upgrade,
+# scripts/live-chaos/engine/run-upgrade.sh). They are row C4 of the 1.0
+# release gate (docs/reference/release-gate.md). A nightly failure in either
+# reaches the alert job at the end.
 name: Compat
 
 on:
@@ -407,12 +409,18 @@ jobs:
   # object back clean, and every record must be in the store
   # (scripts/live-chaos/engine/run-upgrade.sh). N-1 is swapped by SIGKILL,
   # mid-batch; N-2 is the at-rest upgrade the policy supports for it (an
-  # orderly stop, then this build).
+  # orderly stop, then this build). On the PostgreSQL ledger only N-1 runs,
+  # since only N-1 shares a PostgreSQL ledger with this build (N-2's ledger
+  # at rest is the ledger-postgres upgrade cell's): this build runs
+  # `vtopctl migrate` before it takes over, and N-1 reads the ledger back
+  # after it has drained. The published archives lack the `postgres`
+  # feature, so that leg builds the release's tag with it, as the cells do,
+  # and takes longer.
   engine-upgrade:
     name: engine upgrade under load (${{ matrix.name }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.backend == 'postgres' && 80 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -420,9 +428,18 @@ jobs:
           - name: N-1, swapped by SIGKILL
             minors: 1
             stop: kill
+            backend: sqlite
+            features: ""
           - name: N-2 at rest, stopped by SIGTERM
             minors: 2
             stop: term
+            backend: sqlite
+            features: ""
+          - name: PostgreSQL ledger, N-1 swapped by SIGKILL
+            minors: 1
+            stop: kill
+            backend: postgres
+            features: "--features postgres"
     services:
       # As engine-crash-sweep.yml runs it.
       kafka:
@@ -468,9 +485,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
       # The default features, as the published archives are built: the Kafka
-      # source is one of them.
+      # source is one of them. The PostgreSQL leg adds `postgres`.
       - name: Build this commit's vtopctl
-        run: cargo build -p vtop-cli --bin vtopctl --locked
+        run: cargo build -p vtop-cli ${{ matrix.features }} --bin vtopctl --locked
       - name: Warm up the Kafka group coordinator
         run: |
           set -euo pipefail
@@ -487,12 +504,28 @@ jobs:
           set -euo pipefail
           docker compose build minio
           docker compose up -d --wait minio
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
-      # The newest patch of the `minors`-th previous released minor.
-      - name: Fetch and check the release to swap from
-        id: release
+      # The PostgreSQL leg's ledger, run by hand as engine-crash-sweep.yml
+      # runs it, with the same image pin (postgres-matrix.yml's list is where
+      # the pins are refreshed). psql inside the container is what the
+      # harness reads the ledger with.
+      - name: Start PostgreSQL (the ledger of the postgres leg)
+        if: matrix.backend == 'postgres'
+        run: |
+          set -euo pipefail
+          docker run -d --name upgrade-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_USER=vtop -e POSTGRES_PASSWORD=vtop -e POSTGRES_DB=vtop \
+            postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+          for _ in $(seq 1 60); do
+            docker exec upgrade-postgres pg_isready -U vtop -d vtop && exit 0
+            sleep 1
+          done
+          echo "::error::PostgreSQL did not become ready in 60 s"
+          docker logs upgrade-postgres | tail -n 30
+          exit 1
+      # The newest patch of the `minors`-th previous released minor. Every leg
+      # picks its tag by the same rule (select_cells.releases).
+      - name: Pick the release to swap from
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
           MINORS: ${{ matrix.minors }}
@@ -501,21 +534,53 @@ jobs:
           tag="$(gh release list --limit 200 --json tagName,isDraft,isPrerelease \
             | python3 -c 'import json, sys; sys.path.insert(0, "scripts/compat"); import select_cells as s; r = s.releases(s.published_tags(json.load(sys.stdin))); n = int(sys.argv[1]); print(r[-n] if len(r) >= n else "")' "$MINORS")"
           [[ -n "$tag" ]] || { echo "::error::no release $MINORS minor(s) back"; exit 1; }
-          dir="$(scripts/compat/fetch-release.sh "$tag" released "$COMPAT_TARGET")"
           echo "swapping from: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: matrix.backend == 'sqlite'
+        with:
+          cosign-release: 'v3.0.2'
+      - name: Fetch and check the release
+        id: fetch
+        if: matrix.backend == 'sqlite'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dir="$(scripts/compat/fetch-release.sh "$TAG" released "$COMPAT_TARGET")"
           echo "bin=$dir/vtopctl" >> "$GITHUB_OUTPUT"
+      # The published archives lack the `postgres` feature, so the PostgreSQL
+      # leg builds the release's tag from source with it and the default
+      # Kafka feature, as the cells' build-tag step does. The tag is this
+      # repository's own, built with its own lockfile.
+      - name: Build the release's tag with the postgres feature
+        id: build-tag
+        if: matrix.backend == 'postgres'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git worktree add "$RUNNER_TEMP/old" "$TAG"
+          (cd "$RUNNER_TEMP/old" && cargo build -p vtop-cli --features postgres --bin vtopctl --locked)
+          mkdir -p "$RUNNER_TEMP/old-bin"
+          cp "$RUNNER_TEMP/old/target/debug/vtopctl" "$RUNNER_TEMP/old-bin/"
+          echo "bin=$RUNNER_TEMP/old-bin/vtopctl" >> "$GITHUB_OUTPUT"
       - name: Swap the engine under load
         id: upgrade
         env:
-          ENGINE_UPGRADE_FROM: ${{ steps.release.outputs.bin }}
+          ENGINE_UPGRADE_FROM: ${{ steps.fetch.outputs.bin || steps.build-tag.outputs.bin }}
           ENGINE_UPGRADE_STOP: ${{ matrix.stop }}
+          ENGINE_UPGRADE_BACKEND: ${{ matrix.backend }}
+          ENGINE_UPGRADE_PG_CONTAINER: upgrade-postgres
         run: |
           CHAOS_PROFILE=debug CHAOS_KEEP=1 CHAOS_WORKDIR="$RUNNER_TEMP/engine-upgrade" \
             scripts/live-chaos/engine/run-upgrade.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: engine-upgrade-logs-${{ matrix.minors }}-${{ matrix.stop }}
+          name: engine-upgrade-logs-${{ matrix.minors }}-${{ matrix.stop }}-${{ matrix.backend }}
           path: |
             ${{ runner.temp }}/engine-upgrade/**/*.log
             ${{ runner.temp }}/engine-upgrade/**/*.json
@@ -525,6 +590,9 @@ jobs:
       - name: MinIO logs on failure
         if: failure()
         run: docker compose logs --tail=200 minio || true
+      - name: PostgreSQL logs on failure
+        if: failure() && matrix.backend == 'postgres'
+        run: docker logs --tail=200 upgrade-postgres || true
 
   # A nightly failure mails only whoever last edited the schedule, so it
   # comments on an issue instead: the nightly run is how a new tag or a change
