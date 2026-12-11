@@ -191,6 +191,38 @@ What is tested today:
   newest release that implements that level rejoins and leads, and the
   current build reads its attributed (kind 40) entries; one that does not
   refuses the directory and changes nothing (live-chaos scenario 22).
+- **A rolling upgrade of the whole cluster under load** (live-chaos scenario
+  34, the `rolling-upgrade` job of the
+  [Compat workflow](../../.github/workflows/compat.yml), nightly). Three
+  metadata voters and three data nodes for one range start on the published
+  `vtop-node` of a release and are restarted one at a time, voters first, on
+  the next release and then on the current build, while a producer writes
+  without stopping; the tier is raised to each release's highest feature
+  level as it goes. One leg starts at N-1; the other starts at N-2 and goes
+  through N-1, one minor per hop, since a fleet mixing N-2 and N is not
+  supported. After every restart the producer must be acknowledged again, a
+  metadata write must commit and the restarted node must catch up; at the
+  end every acknowledged record must read back byte for byte, the data-plane
+  and control-plane history checkers must find nothing, and every replica's
+  segments must verify. In the
+  [run of 2026-12-10](https://github.com/allamiro/vtop-engine/actions/runs/48445826661)
+  v0.11.2 rolled to the current build (6 restarts, 3,040 records
+  acknowledged), and v0.10.4 rolled through v0.11.2 to it (12 restarts,
+  feature level 8 to 9, 5,280 records acknowledged); every record read
+  back, both histories were clean, and no stop needed a `SIGKILL`.
+- **The archive engine's binary swapped under load**
+  ([`scripts/live-chaos/engine/run-upgrade.sh`](../../scripts/live-chaos/engine/run-upgrade.sh),
+  the `engine-upgrade` job, nightly). The published `vtopctl` of a release
+  archives a Kafka topic that is still being written to S3 (MinIO), and the
+  current build takes over the same SQLite ledger, consumer group and
+  bucket. N-1 is killed with `SIGKILL` while a batch is in flight; N-2 is
+  stopped with `SIGTERM`, the at-rest upgrade supported for it. The commit
+  rule must hold at the swap and at the end, the current build's
+  `audit-coverage --check-storage` and `scrub` must pass over what both
+  binaries wrote, every produced record must be in the store, and a
+  duplicate is allowed only after a `SIGKILL`, at most one batch. In the same
+  run both legs archived all 3,000 records with no duplicate copy, over
+  manifests at 0.3 and 0.4. The PostgreSQL ledger is not swapped under load.
 - A metadata voter's directory (the Raft log, the snapshot, the applied,
   purged and hard-state files), written by the published `vtop-node` of
   v0.8.0, v0.9.0, v0.10.1 and v0.11.2 at the highest feature level each
