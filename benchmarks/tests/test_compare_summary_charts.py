@@ -9,6 +9,7 @@ import csv
 import importlib
 import os
 import re
+import shutil
 
 import pytest
 
@@ -161,3 +162,14 @@ def test_a_plan_split_over_two_runs_is_drawn_from_both(tmp_path):
     assert "`spool-crash`" in status and "`spool-rotation`" in status
     limits = page.split("## Limits of this evidence", 1)[1]
     assert "The `spool` run `spool-crash`" in limits and "The `spool` run `spool-rotation`" in limits
+
+
+def test_one_run_committed_under_two_directories_is_drawn_once(tmp_path):
+    # A run copied beside itself (its own report.json, a second page) is one sample, not two runs of one cell.
+    one = importlib.import_module("spool_compare.fixture").write_run(str(tmp_path / "a"), "spool-a")
+    two = str(tmp_path / "copy" / "spool-a-again")
+    shutil.copytree(one, two)
+    out = tmp_path / "out"
+    summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
+    page = (out / "p.md").read_text(encoding="utf-8")
+    assert page.count("`spool-a`") >= 1 and "spool-a-again" not in page

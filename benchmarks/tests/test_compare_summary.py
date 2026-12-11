@@ -10,7 +10,6 @@ import importlib
 import json
 import os
 import re
-import shutil
 
 import pytest
 
@@ -211,17 +210,6 @@ def test_two_runs_of_a_kind_that_measured_the_same_cell_are_refused(tmp_path):
     with pytest.raises(schema.RunRefused, match="both measured"):
         summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
     assert not out.exists()
-
-
-def test_one_run_committed_under_two_directories_is_drawn_once(tmp_path):
-    # A run copied beside itself (its own report.json, a second page) is one sample, not two runs of one cell.
-    one = importlib.import_module("spool_compare.fixture").write_run(str(tmp_path / "a"), "spool-a")
-    two = str(tmp_path / "copy" / "spool-a-again")
-    shutil.copytree(one, two)
-    out = tmp_path / "out"
-    summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
-    page = (out / "p.md").read_text(encoding="utf-8")
-    assert page.count("`spool-a`") >= 1 and "spool-a-again" not in page
 
 
 def test_two_directories_with_one_run_id_and_different_results_are_refused(tmp_path):
