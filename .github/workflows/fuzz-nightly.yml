@@ -21,19 +21,23 @@ name: fuzz nightly
 # it is saved, so it holds only inputs that add coverage.
 #
 # WHAT A CRASH DOES. The input is minimized (-minimize_crash, what `cargo
-# fuzz tmin` runs) and uploaded as an artifact, and an issue titled
-# `fuzz: <target> crashed` is opened, or commented on if one is already open,
-# with the run and the artifact. The fixing PR commits the input as a
-# regression test in the crate that owns the decoder (fuzz/README.md).
+# fuzz tmin` runs) and uploaded as an artifact, and the finding is posted as
+# a comment, with the target, the run and the artifact: on the open issue
+# titled `fuzz: <target> crashed` if there is one, otherwise on #741, the
+# 1.0.0 gate status issue that tracks release-gate row A5 (fuzz and mutation,
+# docs/reference/release-gate.md). The workflow never opens an issue. The
+# fixing PR commits the input as a regression test in the crate that owns the
+# decoder (fuzz/README.md).
 #
 # HOW THIS FILE IS TESTED BEFORE IT RUNS ON main. A scheduled workflow runs
 # only from the default branch, so a pull request that changes this file or
 # fuzz/ runs it too, with a 30 second budget per target: the matrix, the
 # corpus restore and save, the minimization and the artifact path all run on
 # the PR head. The issue step runs there as a dry run: it performs the
-# duplicate search and prints what it would create or comment, and creates
-# nothing. The real crash path (an issue opened on a real finding) can only
-# run on main.
+# duplicate search and prints which issue it would comment on and the
+# comment, and posts nothing. So does a dispatch on any branch other than
+# main, whatever its dry_run input says. The real crash path (a comment on a
+# real finding) runs only on main.
 on:
   schedule:
     # 02:37 UTC: off the hour, because scheduled runs queue heavily at :00.
@@ -45,7 +49,7 @@ on:
         default: "3600"
         required: true
       dry_run:
-        description: "Exercise the crash-issue step without opening or commenting on an issue"
+        description: "Exercise the crash-issue step without commenting on an issue"
         type: boolean
         default: false
       mutation:
@@ -240,8 +244,10 @@ jobs:
           retention-days: 90
       # Runs on a crash; on a pull request or a dispatch with dry_run it also
       # runs WITHOUT one, as a dry run, so the duplicate search and the text
-      # of the issue are exercised before the workflow reaches main.
-      - name: Open or update the crash issue
+      # of the comment are exercised before the workflow reaches main. Off
+      # the default branch it is always a dry run, so a dispatch on another
+      # branch never posts a comment.
+      - name: Comment the crash on its issue
         if: >-
           steps.run.outputs.crashed == 'true'
           || github.event_name == 'pull_request'
@@ -252,7 +258,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ARTIFACT: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
           CRASHED: ${{ steps.run.outputs.crashed }}
-          DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
+          DRY_RUN: >-
+            ${{ github.event_name == 'pull_request' || inputs.dry_run
+            || github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -euo pipefail
           title="fuzz: $TARGET crashed"
@@ -270,25 +278,26 @@ jobs:
           EOF
           )
           # Exact title match among OPEN issues: the search is fuzzy, the
-          # comparison is not.
+          # comparison is not. With no such issue the comment goes to #741,
+          # the 1.0.0 gate status issue that tracks row A5 (fuzz and
+          # mutation); no issue is ever opened.
           existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" \
             --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [ -n "$existing" ]; then
+            target_issue="$existing"
+            comment="Found again. $body"
+          else
+            target_issue=741
+            comment=$(printf '**%s**\n\n%s' "$title" "$body")
+          fi
           if [ "$DRY_RUN" = "true" ]; then
-            echo "dry run (crashed: ${CRASHED:-false}); nothing is created or commented"
-            if [ -n "$existing" ]; then
-              echo "would comment on #$existing"
-            else
-              echo "would create an issue titled '$title' with labels security,testing"
-            fi
-            printf '%s\n' "$body"
+            echo "dry run (crashed: ${CRASHED:-false}); nothing is commented"
+            echo "would comment on #$target_issue:"
+            printf '%s\n' "$comment"
             exit 0
           fi
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --repo "$REPO" --body "Found again. $body"
-            echo "commented on #$existing"
-          else
-            gh issue create --repo "$REPO" --title "$title" --label security --label testing --body "$body"
-          fi
+          gh issue comment "$target_issue" --repo "$REPO" --body "$comment"
+          echo "commented on #$target_issue"
       - name: Fail the job on a crash
         if: steps.run.outputs.crashed == 'true'
         run: |
