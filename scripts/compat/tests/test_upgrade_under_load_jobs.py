@@ -149,6 +149,13 @@ class EngineUpgradeOnPostgres(unittest.TestCase):
                     step.get("name"),
                 )
 
+    def test_the_published_archive_is_fetched_for_the_sqlite_legs_only(self):
+        # The script takes `fetch || build-tag`: an ungated fetch would hand
+        # the PostgreSQL leg the published archive, which lacks the feature.
+        steps = {s.get("id"): s for s in self.job()["steps"] if s.get("id")}
+        self.assertEqual(steps["fetch"].get("if"), "matrix.backend == 'sqlite'")
+        self.assertEqual(steps["build-tag"].get("if"), "matrix.backend == 'postgres'")
+
     def test_the_script_is_told_the_backend(self):
         steps = self.job()["steps"]
         script = next(s for s in steps if JOBS["engine-upgrade"] in runs(s))

@@ -21,8 +21,8 @@
 # migrations are explicit there, never run by `vtopctl run`). After this build
 # has drained, the last released binary reads the ledger back with `status`
 # and `list-batches` and must list the same batches in the same states:
-# the downgrade read the policy promises N-1 only, so give a PostgreSQL run
-# the previous release alone.
+# the downgrade read the policy promises N-1 only, so a PostgreSQL run takes
+# the previous release alone and refuses more. Its database is dropped at exit.
 #
 # Invariants:
 #   safety   the commit rule at every swap and at the end: the group's
@@ -119,6 +119,12 @@ RECORDS=$((10#$RECORDS))
 BATCH_RECORDS=$((10#$BATCH_RECORDS))
 TIMEOUT=$((10#$TIMEOUT))
 read -r -a FROM_BINS <<< "$UPGRADE_FROM"
+# Only N-1 shares a PostgreSQL ledger with this build
+# (docs/reference/compatibility.md), so a PostgreSQL run swaps from one
+# release: a chain would hand the ledger from release to release, a path the
+# policy does not support, and only the first would run its own migrate.
+[[ "$BACKEND" == "sqlite" || ${#FROM_BINS[@]} -eq 1 ]] \
+  || fail "ENGINE_UPGRADE_BACKEND=postgres swaps from one release (the previous one) only; ENGINE_UPGRADE_FROM names ${#FROM_BINS[@]}"
 # Every released binary commits its step, and this build still has records
 # left to archive when it takes over: it must be seen to write, not only to
 # read what the others wrote. Each released binary can overshoot its step by
@@ -175,6 +181,16 @@ log "swapping $chain (stop: $STOP, ledger: $BACKEND), $RECORDS records, $BATCH_R
 # on the PostgreSQL server, whose URL the engine reads from the environment
 # as a deployment does.
 LEDGER_DB=""
+# The run's database goes at exit, on a pass and on a failure alike, after
+# its rows are copied into the work directory (the job uploads them when it
+# fails). lib.sh's cleanup calls this and keeps the script's exit status.
+chaos_extra_cleanup() {
+  [[ -n "$LEDGER_DB" ]] || return 0
+  pg_psql "$LEDGER_DB" "SELECT COALESCE(json_agg(t ORDER BY t.created_at, t.batch_id), '[]'::json) FROM (SELECT * FROM batches) t" \
+    > "$DIR/ledger-rows.json" 2> /dev/null || true
+  pg_psql postgres "DROP DATABASE IF EXISTS $LEDGER_DB WITH (FORCE)" > /dev/null 2>&1 \
+    || log "note: the PostgreSQL database $LEDGER_DB was not dropped"
+}
 if [[ "$BACKEND" == "postgres" ]]; then
   LEDGER_DB="vtop_upgrade_${RUN_ID//-/_}"
   pg_psql postgres "SELECT 1" > /dev/null 2> "$DIR/pg-ready.err" \
@@ -332,11 +348,22 @@ drained() { # every record committed at the source and in the ledger
 # is SIGSTOPped and the ledger read again: a frozen process commits nothing,
 # so the row seen then is the row the SIGKILL leaves behind (a transaction it
 # had not finished is rolled back). If the row has meanwhile committed, the
-# engine is SIGCONTed and polling goes on. Exit 1 when no batch was in
-# flight before the timeout, 2 when the ledger could not be polled.
+# engine is SIGCONTed and polling goes on. Exit 0 when the kill landed (the
+# state is printed), 1 when no batch was in flight before the timeout, 2 when
+# the ledger could not be polled, 3 when the engine had already exited, 4 on
+# any other error: each is reported as itself, never as "no batch".
 KILL_IN_FLIGHT_PY="$(cat <<'PY'
 import os, signal, sqlite3, sys, time
 from pathlib import Path
+
+
+def fault(kind, err, tb):  # an error outside the poll itself (an import, the arguments)
+    print(f"the poller failed: {kind.__name__}: {err}", file=sys.stderr)
+    os._exit(4)
+
+
+sys.excepthook = fault
+
 pid, db, timeout, checks = int(sys.argv[1]), sys.argv[2], float(sys.argv[3]), sys.argv[4]
 sys.path.insert(0, checks)
 from sweep_checks import IN_FLIGHT
@@ -354,41 +381,68 @@ def in_flight():  # the state of a row in flight, or None; raises while unreadab
     return row[0] if row else None
 
 
-deadline = time.monotonic() + timeout
-while time.monotonic() < deadline:
-    try:
-        seen = in_flight()
-    except sqlite3.OperationalError:
-        seen = None  # no schema yet, or a writer holding the lock
-    if seen:
-        os.kill(pid, signal.SIGSTOP)
-        frozen = None
-        for _ in range(200):  # a writer frozen mid-commit may hold the lock
-            try:
-                frozen = in_flight()
-                break
-            except sqlite3.OperationalError:
-                time.sleep(0.01)
-        if frozen:
-            os.kill(pid, signal.SIGKILL)
-            print(frozen)
-            sys.exit(0)
-        os.kill(pid, signal.SIGCONT)
-    time.sleep(0.005)
-sys.exit(1)
+def poll():
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            seen = in_flight()
+        except sqlite3.OperationalError:
+            seen = None  # no schema yet, or a writer holding the lock
+        if seen:
+            os.kill(pid, signal.SIGSTOP)
+            frozen = None
+            for _ in range(200):  # a writer frozen mid-commit may hold the lock
+                try:
+                    frozen = in_flight()
+                    break
+                except sqlite3.OperationalError:
+                    time.sleep(0.01)
+            if frozen:
+                os.kill(pid, signal.SIGKILL)
+                print(frozen)
+                return 0
+            os.kill(pid, signal.SIGCONT)
+        time.sleep(0.005)
+    print(f"no batch was in flight within {timeout:.0f} s", file=sys.stderr)
+    return 1
+
+
+try:
+    code = poll()
+except ProcessLookupError:
+    print(f"the engine (pid {pid}) had already exited", file=sys.stderr)
+    code = 3
+except Exception as err:  # anything else is a fault of the poller, named as one
+    print(f"the poller failed: {type(err).__name__}: {err}", file=sys.stderr)
+    code = 4
+sys.exit(code)
 PY
 )"
-# The same poller over PostgreSQL. One psql session stays open in the
-# server's container for the whole wait, a query written to it per poll: a
-# `docker exec` per poll would take tens of milliseconds and miss most of a
-# batch's time in flight. psql's output is line-buffered (stdbuf), and every
-# answer is exactly one line, since the query always returns one row. The
-# engine's writes are transactions on the server, so a frozen engine cannot
-# commit one, except a COMMIT already sent: the re-read waits a moment for
-# the server to finish such a commit first, and the ledger read after the
-# kill (below) still fails the swap if the batch committed after all.
+# The same poller over PostgreSQL, with the same exit codes. One psql
+# session stays open in the server's container for the whole wait, a query
+# written to it per poll: a `docker exec` per poll would take tens of
+# milliseconds and miss most of a batch's time in flight. psql's output is
+# line-buffered (stdbuf), and every answer is exactly one line, since every
+# query returns one row. The engine's writes are transactions on the server,
+# so a frozen engine cannot start one; but the server finishes a COMMIT it
+# has already received whether or not the client still runs (a WAL flush can
+# take well over 100 ms on a busy runner). So after the SIGSTOP the poller
+# waits, up to 2 s, until no other session on the ledger's database is
+# `active` in pg_stat_activity, and only then reads the ledger again; when
+# that never happens, or cannot be read, the poller fails (exit 2) rather
+# than kill on a guess. The read after the kill (below) is the backstop: it
+# must still find a sealed batch.
 KILL_IN_FLIGHT_PG_PY="$(cat <<'PY'
 import os, select, signal, subprocess, sys, time
+
+
+def fault(kind, err, tb):  # an error outside the poll itself (an import, the arguments)
+    print(f"the poller failed: {kind.__name__}: {err}", file=sys.stderr)
+    os._exit(4)
+
+
+sys.excepthook = fault
+
 pid, container, user, db = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 timeout, checks = float(sys.argv[5]), sys.argv[6]
 sys.path.insert(0, checks)
@@ -396,13 +450,28 @@ from sweep_checks import IN_FLIGHT
 # The engine stores states in lower case; sweep_checks.summarize upper-cases
 # what it reads, so compare case-blind and leave the case to the checks.
 states = sorted(s.lower() for s in IN_FLIGHT - {"BATCHING"})
-query = (
+IN_FLIGHT_SQL = (
     "SELECT COALESCE(MAX(state), '') FROM batches WHERE lower(state) IN ("
     + ",".join(f"'{s}'" for s in states)
-    + ");\n"
-).encode()
+    + ");"
+)
+# Sessions on this database, other than the one polling, running a
+# statement (a COMMIT waiting on its WAL flush included). An open
+# transaction of the frozen engine is `idle in transaction`, not active.
+ACTIVE_SQL = (
+    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+    " AND pid <> pg_backend_pid() AND state = 'active';"
+)
+APP = f"vtop-upgrade-poller-{os.getpid()}"
+
+
+class PollError(Exception):
+    """The ledger could not be read: exit 2."""
+
+
 psql = subprocess.Popen(
-    ["docker", "exec", "-i", "-e", "PGOPTIONS=-c client_min_messages=warning", container,
+    ["docker", "exec", "-i", "-e", "PGOPTIONS=-c client_min_messages=warning",
+     "-e", f"PGAPPNAME={APP}", container,
      "stdbuf", "-oL", "psql", "--no-psqlrc", "-v", "ON_ERROR_STOP=1", "-tAq",
      "-U", user, "-d", db],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -410,52 +479,106 @@ psql = subprocess.Popen(
 pending = b""
 
 
-def in_flight():  # the state of a row in flight, or None; raises when psql fails
+def ask(sql):  # the one-line answer to a query; raises PollError when psql fails
     global pending
-    psql.stdin.write(query)
-    psql.stdin.flush()
+    try:
+        psql.stdin.write(sql.encode() + b"\n")
+        psql.stdin.flush()
+    except BrokenPipeError:
+        raise PollError(f"psql exited with status {psql.wait()}")
     answer_by = time.monotonic() + 10
     while b"\n" not in pending:
         left = answer_by - time.monotonic()
         if left <= 0:
-            raise TimeoutError("psql gave no answer within 10 s")
+            raise PollError("psql gave no answer within 10 s")
         if select.select([psql.stdout], [], [], left)[0]:
             chunk = os.read(psql.stdout.fileno(), 4096)
             if not chunk:
-                raise EOFError(f"psql exited with status {psql.wait()}")
+                raise PollError(f"psql exited with status {psql.wait()}")
             pending += chunk
     line, pending = pending.split(b"\n", 1)
-    return line.decode().strip() or None
+    return line.decode(errors="replace").strip()
+
+
+def settle():  # wait until no other session is mid-statement, at most 2 s
+    settle_by = time.monotonic() + 2
+    while True:
+        active = ask(ACTIVE_SQL)
+        if active == "0":
+            return
+        if not active.isdigit():
+            raise PollError(f"pg_stat_activity answered {active!r}, not a count")
+        if time.monotonic() >= settle_by:
+            raise PollError(
+                f"{active} other session(s) still active 2 s after the engine was frozen; "
+                "a COMMIT may still land, so the poller does not kill on a guess"
+            )
+        time.sleep(0.01)
 
 
 stopped = False
-try:
+
+
+def poll():
+    global stopped
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if in_flight():
+        if ask(IN_FLIGHT_SQL):
             os.kill(pid, signal.SIGSTOP)
             stopped = True
-            time.sleep(0.1)  # a COMMIT the engine sent before the stop lands
-            frozen = in_flight()
+            settle()
+            frozen = ask(IN_FLIGHT_SQL)
             if frozen:
                 os.kill(pid, signal.SIGKILL)
+                stopped = False
                 print(frozen)
-                sys.exit(0)
+                return 0
             os.kill(pid, signal.SIGCONT)
             stopped = False
         time.sleep(0.005)
-    sys.exit(1)
-except (OSError, EOFError, TimeoutError) as err:
-    if stopped:
-        os.kill(pid, signal.SIGCONT)
-    print(f"the PostgreSQL ledger {db} could not be polled: {err}", file=sys.stderr)
-    sys.exit(2)
-finally:
-    psql.stdin.close()
+    print(f"no batch was in flight within {timeout:.0f} s", file=sys.stderr)
+    return 1
+
+
+def stop_psql():
+    # Closing stdin ends the session: psql in the container reads EOF and
+    # exits. Should the `docker exec` client hang, killing it would leave psql
+    # running in the container, so its backend is terminated on the server by
+    # its application name as well.
+    try:
+        psql.stdin.close()
+    except OSError:
+        pass
     try:
         psql.wait(timeout=10)
     except subprocess.TimeoutExpired:
         psql.kill()
+        psql.wait()
+        subprocess.run(
+            ["docker", "exec", container, "psql", "--no-psqlrc", "-tAq", "-U", user, "-d", "postgres",
+             "-c", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{APP}'"],
+            stdout=subprocess.DEVNULL, timeout=30, check=False,
+        )
+
+
+try:
+    code = poll()
+except ProcessLookupError:
+    print(f"the engine (pid {pid}) had already exited", file=sys.stderr)
+    code = 3
+except PollError as err:
+    print(f"the PostgreSQL ledger {db} could not be polled: {err}", file=sys.stderr)
+    code = 2
+except Exception as err:  # anything else is a fault of the poller, named as one
+    print(f"the poller failed: {type(err).__name__}: {err}", file=sys.stderr)
+    code = 4
+if stopped:
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+stop_psql()
+sys.exit(code)
 PY
 )"
 kill_in_flight() { # <pid> <timeout-seconds>
@@ -490,17 +613,22 @@ for ((stage = 0; stage < LAST; stage++)); do
     # still in flight. The ledger is read once more after the kill.
     code=0
     kill_in_flight "$pid" "$TIMEOUT" > /dev/null 2> "$DIR/kill-$stage.err" || code=$?
-    if ((code == 1)); then
-      fail "$release: no batch was in flight within ${TIMEOUT}s of the step, so the swap could not land mid-batch"
-    elif ((code != 0)); then
-      fail "$release: the in-flight poller failed (exit $code): $(tail -n 3 "$DIR/kill-$stage.err")"
-    fi
+    case "$code" in
+      0) ;;
+      1) fail "$release: no batch was in flight within ${TIMEOUT}s of the step, so the swap could not land mid-batch: $(tail -n 3 "$DIR/kill-$stage.err")" ;;
+      2) fail "$release: the in-flight poller could not read the ledger: $(tail -n 3 "$DIR/kill-$stage.err")" ;;
+      3) fail "$release exited before the poller's kill: $(tail -n 10 "$DIR/run-$stage-$release.log")" ;;
+      *) fail "$release: the in-flight poller failed (exit $code): $(tail -n 3 "$DIR/kill-$stage.err")" ;;
+    esac
     wait "$pid" 2> /dev/null || true
+    # A sealed batch, as the poller saw: BATCHING does not count. The engine
+    # reads on while a batch is in flight, so the next window's BATCHING row
+    # can be there even when the sealed batch's COMMIT landed after the kill.
     in_flight="$(ledger_json 2> "$DIR/ledger-query.err" \
-      | python3 -c 'import json,sys; print(" ".join(r["state"] for r in json.load(sys.stdin)["in_flight"]))')" \
+      | python3 -c 'import json,sys; sys.path.insert(0, sys.argv[1]); from sweep_checks import IN_FLIGHT; print(" ".join(r["state"] for r in json.load(sys.stdin)["in_flight"] if r["state"] in IN_FLIGHT - {"BATCHING"}))' "$SCRIPT_DIR/engine")" \
       || fail "$release: the ledger was not read after the kill: $(cat "$DIR/ledger-query.err")"
     [[ -n "$in_flight" ]] \
-      || fail "$release: the SIGKILL landed after the in-flight batch had committed; the swap was not mid-batch"
+      || fail "$release: the ledger holds no sealed batch after the SIGKILL (the batch committed before it landed); the swap was not mid-batch"
     KILLS=$((KILLS + 1))
     how="SIGKILLed with a batch in flight (ledger: $in_flight)"
   else
