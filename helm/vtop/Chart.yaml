@@ -60,7 +60,7 @@ sources:
   - https://github.com/allamiro/vtop-engine
 maintainers:
   - name: Tamir Suliman
-    email: allamiro@gmail.com
+    url: https://github.com/allamiro
 keywords:
   - vtop
   - raft
