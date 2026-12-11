@@ -153,6 +153,8 @@ With Telegraf as the bridge (`inputs.mqtt_consumer` to `outputs.kafka`):
   brokers = ["kafka.site.internal:9093"]
   topic = "plant-telemetry"
   required_acks = -1
+  enable_tls = true
+  tls_ca = "/etc/telegraf/site-ca.pem"
 ```
 
 - `qos = 1` with `persistent_session = true` and a fixed `client_id` lets the
@@ -160,7 +162,10 @@ With Telegraf as the bridge (`inputs.mqtt_consumer` to `outputs.kafka`):
   [mqtt_consumer documentation](https://github.com/influxdata/telegraf/blob/master/plugins/inputs/mqtt_consumer/README.md)
   says to enable the persistent session with QoS 1 or 2, and that it needs
   `client_id`.
-- `required_acks = -1` waits for every in-sync replica
+- `required_acks = -1` waits for every in-sync replica, and `enable_tls`
+  with `tls_ca` makes the bridge speak TLS to the same listener the engine
+  uses below, trusting the site's CA; the output is plaintext unless
+  `enable_tls` is set, whatever the port
   ([outputs.kafka](https://github.com/influxdata/telegraf/blob/master/plugins/outputs/kafka/README.md)).
 - While Kafka is down, Telegraf's own output buffer fills and then overwrites
   its oldest metrics, as quoted above. Keep Kafka on the site network, beside
