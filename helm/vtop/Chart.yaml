@@ -49,16 +49,18 @@ type: application
 # appVersion 0.12.0-rc.1.
 # 0.7.4: no template or values change since v0.12.0-rc.1 — the bump carries
 # appVersion 0.12.0-rc.2.
-version: 0.7.4
+# 0.7.5: no template or values change since v0.12.0-rc.2 — the bump carries
+# appVersion 0.12.0-rc.3.
+version: 0.7.5
 # Must track the workspace version in Cargo.toml; the GHCR image tags follow it.
-appVersion: "0.12.0-rc.2"
+appVersion: "0.12.0-rc.3"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/allamiro/vtop-engine
 sources:
   - https://github.com/allamiro/vtop-engine
 maintainers:
   - name: Tamir Suliman
-    email: allamiro@gmail.com
+    url: https://github.com/allamiro
 keywords:
   - vtop
   - raft

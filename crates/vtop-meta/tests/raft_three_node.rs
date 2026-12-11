@@ -312,6 +312,19 @@ struct Cluster {
 
 impl Cluster {
     async fn boot(seed: u64) -> Self {
+        Self::boot_with_audit_sink(seed, None).await
+    }
+
+    /// Boot with every replica delivering its applied audit records to
+    /// `sink` instead of the process-wide auditor, from before the bootstrap
+    /// entry is applied. The process-wide recorder holds the records of every
+    /// cluster the tests in this binary boot concurrently, all with node ids
+    /// 1 to 3, so it cannot tell this cluster's records from theirs (review
+    /// of #998).
+    async fn boot_with_audit_sink(
+        seed: u64,
+        sink: Option<Arc<dyn vtop_meta::audit::Auditor>>,
+    ) -> Self {
         let router = Router::new(seed);
         let config = Arc::new(
             Config {
@@ -337,6 +350,9 @@ impl Cluster {
             let handle = spawn_node(id, seed, router.clone(), config.clone())
                 .await
                 .unwrap_or_else(|e| panic!("spawn node {id} seed={seed:#x}: {e}"));
+            if let Some(sink) = &sink {
+                handle.store.set_audit_sink(sink.clone());
+            }
             nodes.insert(id, handle);
         }
 
@@ -3086,9 +3102,12 @@ async fn a_membership_change_names_the_entry_the_replicas_record() {
     use vtop_meta::transport::wire::{AdminChangeMembershipRequest, AdminClusterChange};
     use vtop_meta::{AdminHandler, OpenraftConsensus};
 
-    let audit = Recording::installed();
+    // This cluster's own recorder: the process-wide one also holds the
+    // records of the clusters other tests boot at the same time, with the
+    // same node ids and the same bootstrap entry (review of #998).
+    let audit = Arc::new(Recording::default());
     let seed = SEED ^ 0x7033;
-    let cluster = Cluster::boot(seed).await;
+    let cluster = Cluster::boot_with_audit_sink(seed, Some(audit.clone())).await;
     let leader = cluster.leader_id();
     let removed = [1u64, 2, 3].into_iter().find(|id| *id != leader).unwrap();
     let voters: Vec<u64> = [1u64, 2, 3]
@@ -3114,9 +3133,8 @@ async fn a_membership_change_names_the_entry_the_replicas_record() {
         .map(u64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    // The recording auditor is process-wide and other clusters in this
-    // process write membership records too: look for this one's, on every
-    // replica (the removed one stays as a learner and applies it too).
+    // Look for this change's record on every replica (the removed one stays
+    // as a learner and applies it too).
     let recorded_by = |replica: u64| {
         audit.all().into_iter().any(|r| {
             r.action == AuditAction::ClusterMembership
@@ -3141,7 +3159,8 @@ async fn a_membership_change_names_the_entry_the_replicas_record() {
     }
     // A bootstrap's entry is always openraft's default log id, which the
     // endpoint's record names for an init: every replica applied it at
-    // metadata index 1, term 0.
+    // metadata index 1, term 0. Only this cluster's replicas write to
+    // `audit`, so another cluster's bootstrap cannot satisfy this.
     assert!(
         audit
             .all()

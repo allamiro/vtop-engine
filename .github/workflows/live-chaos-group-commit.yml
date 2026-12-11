@@ -1,0 +1,147 @@
+name: live chaos (group commit on)
+
+# The live-chaos scenarios that produce through a data node, run with group
+# commit on (#752): `CHAOS_GROUP_COMMIT=on` makes every leader, standalone,
+# candidate and promoted-follower config the harness writes say
+# `group_commit: { enabled: true }` (scripts/live-chaos/lib.sh,
+# emit_group_commit_yaml), with the data node config section's defaults
+# otherwise (a window of 0, natural batching). The live-chaos job in ci.yml runs the same scenarios at
+# the binary's default, which is off today; scenario 25 is the one that turns
+# group commit on there. One of #752's gates for making it the default is the
+# live-chaos suite passing with it on, and this lane is that run.
+#
+# The scenarios (CHAOS_SCENARIOS below), and why the others are not here:
+#   00 01 04 05 05b 08 09 10 12 13 14 15   native produce through a leader,
+#                                          a standalone node, a promoted
+#                                          follower or a candidate, across
+#                                          kills, a full disk, a failed
+#                                          fsync, failover, replica
+#                                          replacement and shutdown
+#   17 18 19 20 21 24 26                   the Kafka gateway's produce path
+#   23                                     acknowledged suffix kept across a
+#                                          failover (#611)
+#   27 29 30 32 33                         Kafka clients across a failover,
+#                                          a full restart, a paused leader
+#   not run: 02 03 06 07 11 16 22 (no produce through a data node: the
+#   metadata plane, admin authorization, the gateway's surface, the rolling
+#   upgrade), 25 (group commit is already on in it, in ci.yml), 28 and 31
+#   (the JVM producer through the same server path as 27 and 30; they need
+#   the apache/kafka image, which this lane does not pull).
+# run-all.sh also fails a scenario that passed without any node logging
+# "group commit on for range", so a scenario the switch never reached cannot
+# pass as evidence.
+#
+# One job, debug binaries and the live-chaos job's own cache key, so it
+# reuses ci.yml's build cache and adds no cache entry: about 7 minutes of
+# scenarios after a warm build (the same scenarios at the default took 6.5
+# minutes of ci.yml's run 48429853507).
+#
+# When: nightly, when dispatched, and on a pull request that changes this
+# file, the harness, the group commit code, or the data node code that
+# configures it. A scheduled run uses main's
+# copy of this file, so a change to the lane is proven on its own pull
+# request first.
+on:
+  schedule:
+    # 05:47 UTC: off the hour, clear of the other nightlies.
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: "Scenario numbers to run with group commit on (empty: the lane's list)"
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - '.github/workflows/live-chaos-group-commit.yml'
+      # The whole harness: lib.sh, run-all.sh, the scenarios and what they
+      # call (gen-certs.sh, the history recorder), but not the cluster soak,
+      # which has its own workflow.
+      - 'scripts/live-chaos/**'
+      - '!scripts/live-chaos/soak/**'
+      - 'crates/vtop-broker/src/group_commit.rs'
+      - 'crates/vtop-broker/src/produce_phases.rs'
+      # Where the broker attaches the group committer to a range.
+      - 'crates/vtop-broker/src/lib.rs'
+      # Where a data node reads its group_commit section, builds the group
+      # committer and logs the line run-all.sh checks for.
+      - 'crates/vtop-node/src/data_node.rs'
+      - 'crates/vtop-node/src/config.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-chaos-group-commit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+jobs:
+  group-commit-on:
+    name: live chaos, group commit on
+    runs-on: ubuntu-24.04
+    # What ci.yml's live-chaos job gets for the whole suite: a cold build
+    # and these scenarios fit with room, and a hang fails rather than
+    # occupies a runner.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      # The live-chaos job's cache, read and written under its own key: this
+      # workflow adds no cache entry of its own.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+
+      # Scenarios 05 and 05b inject their faults in namespaces; see ci.yml's
+      # live-chaos job for why the probe fails rather than skips.
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+
+      # librdkafka, for the Kafka scenarios (17 to 21, 24, 26, 27, 30, 32, 33).
+      - name: Install a stock Kafka client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq kafkacat
+
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node
+          cargo build -p vtop-cli --no-default-features --bin vtopctl
+
+      # CHAOS_WORKDIR keeps every scenario's logs, which run-all.sh reads to
+      # check group commit was on, and which the upload below collects.
+      - name: Run the data-plane scenarios with group commit on
+        id: chaos
+        env:
+          CHAOS_GROUP_COMMIT: "on"
+          CHAOS_SCENARIOS: ${{ inputs.scenarios || '00 01 04 05 05b 08 09 10 12 13 14 15 17 18 19 20 21 23 24 26 27 29 30 32 33' }}
+        run: CHAOS_PROFILE=debug CHAOS_WORKDIR="$RUNNER_TEMP/chaos" scripts/live-chaos/run-all.sh
+
+      # As in ci.yml: only when the run itself failed, and an empty artifact
+      # is an error, because it means the wiring above broke.
+      - name: Upload scenario logs
+        if: failure() && steps.chaos.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-chaos-group-commit-logs
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: error
+          retention-days: 7

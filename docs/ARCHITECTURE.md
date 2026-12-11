@@ -239,7 +239,7 @@ All adapters implement `SourceAdapter`: expose records with progress markers, su
 | Adapter | Marker | Behavior |
 |---------|--------|----------|
 | `kafka_source` | Kafka offset per topic+partition | `rdkafka` consumer with **auto-commit always disabled**. Retention can overtake a committed cursor silently — see §7.1. One batch = one topic + one partition + one offset range (partitions never mixed). Supports topic include/exclude regex and TLS/SASL config. Offsets committed only after `VERIFIED`. |
-| `file_source` | File byte offset | Reads append-only files, tracking `path`, `inode`, byte offsets, size, and mtime. Line-oriented mode (a partial trailing line is never committed) **and** a whole-file mode for binary/compressed-source inputs. Resumes from the last committed byte; replay rewinds to the start of the uncommitted range. |
+| `file_source` | File byte offset | Reads append-only files, tracking `path`, `inode`, byte offsets, size, and mtime. Line-oriented mode (a partial trailing line is never committed) **and** a whole-file mode for binary/compressed-source inputs. Resumes from the last committed byte; replay rewinds to the start of the uncommitted range. Whole-file mode has no "file is finished" decision: each read archives the bytes on disk at that moment, so a file read at length N and later at M becomes separate objects for [0,N) and [N,M), not copies (§7.2 says which in-place changes are seen). Files are meant to be dropped atomically, written elsewhere on the same filesystem and renamed into place. |
 | `syslog_spool_source` | Spool byte offset | Treats rsyslog/syslog-ng spool files as append-only with a `spool_id` + byte range. External collectors own delivery; VTOP owns batching, checksum, manifest, upload, verification, replay state, and the commit rule. |
 
 The marker carried by each adapter is a `SourceProgressMarker` — the unit bound into the manifest and gated by the commit rule.
@@ -699,8 +699,9 @@ Limits, stated plainly:
   that lands in the grace keeps the file, and one that lands between the
   final check and the unlink is logged and counted. With writers that open, append and close
   in a loop, 20 and 50 ms lost nothing in the #689 harness; the ignored
-  test `delete_race_stress` repeats that run, and is run by hand on tmpfs,
-  ext4 and overlay before a release.
+  test `delete_race_stress` repeats that run, nightly in
+  `.github/workflows/extended-tests.yml` on tmpfs, ext4 and overlay, for
+  120 s on each.
 - **A file left under a delete's hidden name is archived as a source of
   its own.** A crash between the rename and the unlink leaves the file
   under its hidden name, never deleted unchecked; a put-back that finds a
@@ -734,10 +735,14 @@ Limits, stated plainly:
     (`FileSource::recognise_rotated`). The row must name the file's inode and
     carry both fingerprints, the first page and the page ending at the row's
     end, and the file must hold both and be at least that long. The row's own
-    path must no longer name the file: it is gone or holds another file. A
-    hard link or symlink beside the file is an alias, not a rotation, and
-    stays a source of its own (#378). When several rows prove the file, the
-    smallest end wins. Each resumed file is logged at INFO, naming both paths
+    path must no longer name the file: it is gone or holds another file. The
+    row's directory must still exist on the file's filesystem: a rename never
+    crosses a filesystem, and inode numbers are per filesystem. A hard link
+    or symlink beside the file is an alias, not a rotation, and stays a
+    source of its own (#378). A file matched under two or more new paths is
+    resumed under none of them: one is an alias, and which one was renamed
+    cannot be told, so each is read from byte 0. When several rows prove the
+    file, the smallest end wins. Each resumed file is logged at INFO, naming both paths
     and the byte. This covers a logrotate-style shift too: `app.log.1` resumes
     from `app.log`'s row and `app.log.2` from `app.log.1`'s. Such a file's
     archive is split across two units of the coverage audit: (old path,

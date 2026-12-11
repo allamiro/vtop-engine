@@ -1,0 +1,139 @@
+# Released-binary fixtures (#743, docs/reference/compatibility.md, "What
+# frozen means", rule 2): run the published binaries of one release and keep
+# what they wrote, as the files a pull request commits.
+#
+# The four regenerate scripts in scripts/compat/ each fetch the release with
+# fetch-release.sh (its SHA256SUMS, its Sigstore bundle signed by release.yml
+# at that tag, what the archive holds, the version it reports; never a
+# rebuild), run one scenario in a container, and write the fixture with its
+# PROVENANCE:
+#
+#   regenerate-fixtures.sh            crates/vtop-cli/tests/fixtures/ledger-sqlite/<tag>/
+#   regenerate-segment-fixtures.sh    crates/vtop-log/tests/fixtures/segments/<tag>/
+#   regenerate-meta-fixtures.sh       crates/vtop-meta/tests/fixtures/meta/<tag>/
+#   regenerate-manifest-fixtures.sh   crates/vtop-core/tests/fixtures/manifests/<tag>/
+#
+# The fixtures are checked against the release's SHA256SUMS
+# (check_provenance.py) and uploaded as one archive, which a maintainer
+# downloads (`gh run download`), reads and commits. Nothing here commits or
+# pushes.
+#
+# When it runs:
+#   on demand     for the tag given, or the newest published release;
+#   pull request  for the newest published release, when this file or what
+#                 the generation runs changes, so a broken scenario or script
+#                 is seen before a release needs it.
+name: Compat fixtures
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'A published final release (vX.Y.Z); empty for the newest'
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - '.github/workflows/compat-fixtures.yml'
+      - 'scripts/compat/fetch-release.sh'
+      - 'scripts/compat/check_provenance.py'
+      - 'scripts/compat/regenerate-*.sh'
+      - 'scripts/compat/ledger-scenario.sh'
+      - 'scripts/compat/meta-scenario.sh'
+      - 'scripts/compat/manifest-scenario.sh'
+      # What the job and the segment scenario also run.
+      - 'scripts/compat/requirements.txt'
+      - 'scripts/upgrade-compat.sh'
+      - 'scripts/live-chaos/gen-certs.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-fixtures-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fixtures:
+    name: write the released-binary fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned PyYAML
+        run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+      # cosign v3, as the compat matrix: the releases' Sigstore bundles need it.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.0.2'
+      - name: Pick the release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WANTED: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${WANTED:-}"
+          if [[ -z "$tag" ]]; then
+            # The newest published release: never a draft or a pre-release.
+            tag="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::$tag is not a final release tag (vX.Y.Z)"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release: $tag"
+      # One container at a time, each capped at two CPUs by its script. The
+      # download is fetched once and checked again by each script.
+      - name: Write the fixtures with the release's binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET: x86_64-unknown-linux-gnu
+        run: |
+          set -euo pipefail
+          export COMPAT_CACHE="$RUNNER_TEMP/released"
+          scripts/compat/regenerate-fixtures.sh "$TAG" "$TARGET"
+          scripts/compat/regenerate-segment-fixtures.sh "$TAG" "$TARGET"
+          scripts/compat/regenerate-meta-fixtures.sh "$TAG" "$TARGET"
+          scripts/compat/regenerate-manifest-fixtures.sh "$TAG" "$TARGET"
+      - name: Check every PROVENANCE against the release's SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/compat/check_provenance.py .
+      - name: Pack what was written
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dirs=(
+            "crates/vtop-cli/tests/fixtures/ledger-sqlite/$TAG"
+            "crates/vtop-log/tests/fixtures/segments/$TAG"
+            "crates/vtop-meta/tests/fixtures/meta/$TAG"
+            "crates/vtop-core/tests/fixtures/manifests/$TAG"
+          )
+          mkdir -p "$RUNNER_TEMP/pack"
+          tar -czf "$RUNNER_TEMP/pack/fixtures-$TAG.tar.gz" "${dirs[@]}"
+          {
+            echo "## Released-binary fixtures of $TAG"
+            echo
+            echo '```'
+            tar -tzvf "$RUNNER_TEMP/pack/fixtures-$TAG.tar.gz"
+            echo '```'
+            for d in "${dirs[@]}"; do
+              echo
+              echo "### $d/PROVENANCE"
+              echo '```yaml'
+              cat "$d/PROVENANCE"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-fixtures-${{ steps.tag.outputs.tag }}
+          path: ${{ runner.temp }}/pack/
+          if-no-files-found: error
+          retention-days: 14

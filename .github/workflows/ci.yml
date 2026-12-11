@@ -43,13 +43,21 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs run on ubuntu-24.04, not ubuntu-latest, here and in every
+# other workflow. ubuntu-latest moved to Ubuntu 26.04, and in December 2026
+# the 26.04 image GitHub served from its AWS-hosted fleet had no Ubuntu
+# archive source: `apt-get update` read only packages.microsoft.com and
+# `apt-get install cmake clang ...` stopped at "Unable to locate package".
+# The label fixes the Ubuntu release, not the image build (GitHub still rolls
+# new 24.04 builds under it). Move it to a new release on purpose, in one
+# change across every workflow (grep the workflows for `ubuntu-24.04`).
 jobs:
   # Detect what actually changed so heavy Rust jobs don't run for a docs- or
   # dashboard-only PR. Each downstream job gates on these outputs. This job is
   # seconds; the jobs it can skip are tens of minutes.
   changes:
     name: detect changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -184,7 +192,7 @@ jobs:
             # vtopctl, on nearly every Rust PR. A change elsewhere in the
             # closure is tested on every major by the nightly run of
             # postgres-matrix.yml. That file is not listed: a change to it
-            # runs all five majors through its own pull_request trigger.
+            # runs all four majors through its own pull_request trigger.
             postgres:
               - 'crates/vtop-state/**'
               - 'crates/vtop-core/**'
@@ -319,6 +327,10 @@ jobs:
               - 'scripts/k8s-smoke.sh'
               # Its port-forward helpers, sourced by it (#786).
               - 'scripts/k8s-forward.sh'
+              # The pod security check reads every render (#730).
+              - 'scripts/check-chart-security.py'
+              # The PyYAML the check runs on.
+              - 'scripts/compat/requirements.txt'
               - '.github/workflows/ci.yml'
               # The chart's appVersion has to track the workspace version, and
               # the workspace version can only change HERE. Without this the
@@ -520,7 +532,7 @@ jobs:
     name: fmt + clippy + test + build
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -617,7 +629,7 @@ jobs:
     name: docker image build
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -707,11 +719,25 @@ jobs:
             || { echo "::error::curl is present but will not run"; exit 1; }
           echo "image carries curl, nc, getent and openssl"
 
+      # The image runs as the unprivileged `vtop` user (docker/Dockerfile
+      # USER), so a compromised process outside Kubernetes, where the chart's
+      # securityContext does not apply, is not root in its container (#730).
+      - name: The image runs as a non-root user
+        run: |
+          set -euo pipefail
+          user="$(docker image inspect --format '{{.Config.User}}' vtop-engine:ci)"
+          uid="$(docker run --rm --entrypoint id vtop-engine:ci -u)"
+          if [ -z "$user" ] || [ "$user" = root ] || [ "$user" = 0 ] || [ "$uid" = 0 ]; then
+            echo "::error::the image runs as user '$user' (uid $uid); docker/Dockerfile must end with an unprivileged USER"
+            exit 1
+          fi
+          echo "the image runs as $user (uid $uid)"
+
   audit:
     name: supply-chain (cargo audit)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -735,7 +761,7 @@ jobs:
     name: helm (deploy to kind)
     needs: changes
     if: needs.changes.outputs.helm == 'true' || needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -814,7 +840,7 @@ jobs:
     name: helm (lint + render + refusals)
     needs: changes
     if: needs.changes.outputs.helm == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1565,6 +1591,45 @@ jobs:
           print(f'{checked} named manifests, {len(services)} Services, all distinct and in limits')
           PYEOF
 
+      # THE POD'S SECURITY CONTEXT (#730). values.yaml asks for a non-root
+      # user, a read-only root filesystem, no privilege escalation and every
+      # capability dropped, but values are intent: a template that stopped
+      # including them, or a new container added without them, would render
+      # and install. This reads the rendered pods of every shape CI renders.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned PyYAML
+        run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+      - name: Every rendered pod runs non-root, read-only, with every capability dropped
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/podsec
+          helm template vtop helm/vtop -f helm/vtop/ci/default-values.yaml > /tmp/podsec/default.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/separated-values.yaml > /tmp/podsec/separated.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/plaintext-values.yaml > /tmp/podsec/plaintext.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/external-secret-values.yaml > /tmp/podsec/external-secret.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/replicated-values.yaml -f helm/vtop/ci/replicated-kafka-values.yaml > /tmp/podsec/replicated-kafka.yaml
+          helm template vtop helm/vtop -f helm/vtop/ci/separated-values.yaml -f helm/vtop/ci/replicated-kafka-values.yaml > /tmp/podsec/separated-kafka.yaml
+          python scripts/check-chart-security.py /tmp/podsec/*.yaml
+          # The check can fail on this chart: an override that turns one
+          # setting off must be refused, or the step above proves nothing.
+          helm template vtop helm/vtop -f helm/vtop/ci/default-values.yaml \
+            --set containerSecurityContext.readOnlyRootFilesystem=false > /tmp/podsec-writable.yaml
+          # Exit 1 naming the setting, not any failure: exit 2 (an unreadable
+          # render) would pass a bare "it failed" and prove nothing.
+          status=0
+          python scripts/check-chart-security.py /tmp/podsec-writable.yaml > /tmp/podsec-writable.out 2>&1 || status=$?
+          cat /tmp/podsec-writable.out
+          if [ "$status" -eq 0 ]; then
+            echo "::error::the pod security check passed a render with a writable root filesystem"
+            exit 1
+          fi
+          if [ "$status" -ne 1 ] || ! grep -q 'readOnlyRootFilesystem is False' /tmp/podsec-writable.out; then
+            echo "::error::the pod security check failed the writable render for another reason (exit $status)"
+            exit 1
+          fi
+
       - name: helm package
         run: helm package helm/vtop --destination /tmp/chart
 
@@ -1572,7 +1637,7 @@ jobs:
     name: shellcheck + bats
     needs: changes
     if: needs.changes.outputs.shell == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1646,7 +1711,7 @@ jobs:
   # job; this job is the enforcement itself.
   claims:
     name: naming + substantiation + format registry
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1715,6 +1780,18 @@ jobs:
         run: python -m unittest discover -s scripts/tests -p 'test_check_threat_map.py' -v
       - name: threat map (every named control and test exists)
         run: python scripts/check-threat-map.py
+      # Every workflow action is pinned to a commit (#730): a tag or a branch
+      # is a name the action's owner can move, and the next run would execute
+      # whatever it points at with this repository's token. Here, not in a
+      # path-filtered job, so a new workflow file cannot skip it.
+      - name: the action pin check can fail for each unpinned form
+        run: python -m unittest discover -s scripts/tests -p 'test_check_action_pins.py' -v
+      - name: every workflow action is pinned to a commit SHA
+        run: python scripts/check-action-pins.py
+      # The helm job runs the check on every render; its own tests run here,
+      # on every pull request, because they need PyYAML and not helm.
+      - name: the chart pod security check can fail for each setting it reads
+        run: python -m unittest discover -s scripts/tests -p 'test_check_chart_security.py' -v
       # The release workflow restores no build cache and interpolates no
       # outside text into a script (#730).
       - name: the release workflow keeps caches out and untrusted text in env
@@ -1737,7 +1814,7 @@ jobs:
     name: kafka integration (live broker)
     needs: changes
     if: needs.changes.outputs.kafka == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       kafka:
@@ -1851,7 +1928,7 @@ jobs:
     name: s3 compat report (regenerate + no drift)
     needs: changes
     if: needs.changes.outputs.s3_report == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1872,7 +1949,7 @@ jobs:
     name: supply-chain (cargo deny)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1896,7 +1973,7 @@ jobs:
     name: live chaos (real processes)
     needs: changes
     if: needs.changes.outputs.chaos == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The suite is ~13 scenarios, several of which sit through election and
     # lease timeouts by design. Generous, but bounded: a hang must fail rather
     # than occupy a runner.
@@ -1915,7 +1992,7 @@ jobs:
           key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
 
       # Fault injection needs unprivileged user and mount namespaces (05, 05b,
-      # 06). Ubuntu 24.04 — which `ubuntu-latest` now is — ships an AppArmor
+      # 06). Ubuntu 24.04 — the image these jobs are pinned to — ships an AppArmor
       # restriction on unprivileged userns that blocks them by default, so the
       # runner needs it lifted. The sysctl is best-effort: if a future image
       # drops the knob, the probe below is what decides, not the setting.
@@ -2027,7 +2104,7 @@ jobs:
     name: upgrade compat (old directories open under HEAD)
     needs: changes
     if: needs.changes.outputs.upgrade == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2149,7 +2226,7 @@ jobs:
     name: msrv (build on declared rust-version)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2183,7 +2260,7 @@ jobs:
     name: coverage (report only)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2230,7 +2307,7 @@ jobs:
     name: benchmarks (ruff + pytest)
     needs: changes
     if: needs.changes.outputs.benchmarks == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
@@ -2287,7 +2364,7 @@ jobs:
     name: e2e smoke (full compose lab)
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.scripts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2339,7 +2416,7 @@ jobs:
     name: fuzz smoke (every target)
     needs: changes
     if: needs.changes.outputs.fuzz == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2425,7 +2502,7 @@ jobs:
     name: loom model (group commit)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2457,7 +2534,7 @@ jobs:
     name: mutation testing (commit path)
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.mutants_gate == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       # The maintainer's rule (#729): a gate is the measured score minus 5
@@ -2523,7 +2600,7 @@ jobs:
     name: mutation testing (report only)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     continue-on-error: true
     steps:
@@ -2567,7 +2644,7 @@ jobs:
     name: prometheus rules (promtool + runbooks)
     needs: changes
     if: needs.changes.outputs.prometheus_rules == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2627,7 +2704,7 @@ jobs:
     name: dashboards (generators + no drift)
     needs: changes
     if: needs.changes.outputs.dashboards == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2682,7 +2759,7 @@ jobs:
     name: benchmark charts (regenerate + no drift)
     needs: changes
     if: needs.changes.outputs.benchmark_charts == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The chart tests alone took 7.5 min on main after #946 (the AWS ingest rehearsal regenerates a scratch
     # repository several times), the whole job 8.5 to 9.5, and one run was cancelled at the old 10.
     timeout-minutes: 20
@@ -2773,7 +2850,7 @@ jobs:
     name: restore drill (sqlite)
     needs: changes
     if: needs.changes.outputs.restore_drill == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2817,7 +2894,7 @@ jobs:
     name: scale harness smoke
     needs: changes
     if: needs.changes.outputs.scale_smoke == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2859,16 +2936,17 @@ jobs:
   # SQLite, and its DB-level invariant trigger must reject a bypass, with
   # `vtopctl migrate`, a ledger restore and the engine's recovery (#723).
   # The jobs and the pinned images live in postgres-matrix.yml, which also
-  # runs all five supported majors nightly. Here, on a change the `postgres`
+  # runs all four supported majors nightly. Here, on a change the `postgres`
   # filter matches, it runs the oldest and the newest: their checks are
-  # named `postgres / postgres backend (battery) (pg 14)` and `(pg 18)`.
+  # named `postgres / postgres backend (battery) (pg 15)` and `(pg 18)`.
+  # PostgreSQL 14 was dropped for v0.12.0, after its upstream end of life.
   postgres:
     name: postgres
     needs: changes
     if: needs.changes.outputs.postgres == 'true'
     uses: ./.github/workflows/postgres-matrix.yml
     with:
-      majors: '["14","18"]'
+      majors: '["15","18"]'
 
   # #723, opt-in: the same tests against a managed PostgreSQL service (RDS,
   # Cloud SQL, ...). It needs a throwaway instance and repository secrets,
@@ -2881,7 +2959,7 @@ jobs:
     name: postgres managed smoke (opt-in)
     needs: changes
     if: needs.changes.outputs.postgres == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Every run, from every branch, shares the one managed instance and the
     # fixed `vtop_test_*` databases and roles, and the workflow's concurrency

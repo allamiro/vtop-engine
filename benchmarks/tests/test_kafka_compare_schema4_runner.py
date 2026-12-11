@@ -5,7 +5,8 @@ The AWS round's data was written by the harness at 22e18046 as schema 4, and thi
 run that runner wrote: 22e18046's `run.main` with `--group-commit off,on`, one repetition, 100 B, the
 end-to-end stage with Kafka also under fsync-parity, and the resource windows, its Docker calls replaced by
 `kafka_compare_stub` (so the numbers are the stub's, the shape is the runner's). `expected-report.md` and
-`expected-report-sha256.json` are what 22e18046's report drew from it.
+`expected-report-sha256.json` are what 22e18046's report drew from it, with the review-status note as the
+current generator writes it (it lists the fsync-parity override the run's end-to-end stage used).
 """
 import hashlib
 import json
@@ -38,7 +39,9 @@ def test_the_report_draws_it_as_the_old_report_did(tmp_path):
 
     run_dir = tmp_path / "run"
     shutil.copytree(FIXTURE, run_dir, ignore=shutil.ignore_patterns("expected-report*"))
-    doc, img = tmp_path / "docs" / "kafka-comparison.md", tmp_path / "docs" / "img"
+    # Under docs/benchmarks, where every generated page lives: the review-status note's links are relative to
+    # the page's place there, so the golden does not depend on where the test's scratch directory is.
+    doc, img = tmp_path / "docs" / "benchmarks" / "kafka-comparison.md", tmp_path / "docs" / "benchmarks" / "img"
     written = report.build(str(run_dir), str(img), str(doc))
     with open(os.path.join(FIXTURE, "expected-report.md"), encoding="utf-8") as handle:
         assert doc.read_text(encoding="utf-8") == handle.read()

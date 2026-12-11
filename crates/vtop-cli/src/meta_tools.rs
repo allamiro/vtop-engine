@@ -2613,9 +2613,11 @@ where
         }
         after = last;
     }
+    // Nothing read is written out on an error, so the retry starts where
+    // this read did, not after the last entry it fetched (review of #996).
     Err(format!(
-        "the tail did not end after 65 pages; the read stopped at log index {after}. Run it \
-         again with --after-index {after}"
+        "the tail did not end after 65 pages; the read stopped at log index {after} and \
+         nothing was written. Run it again with --after-index {after_index}"
     ))
 }
 
@@ -5385,6 +5387,23 @@ transport: plaintext
             (1, 6, Some(3))
         );
         assert_eq!(read.after_index, 4);
+    }
+
+    /// Review of #996: a read stopped at the page limit wrote nothing, so the
+    /// retry it advises starts where this read did, not after the last entry
+    /// it fetched: those were never exported.
+    #[tokio::test]
+    async fn a_read_stopped_at_the_page_limit_is_retried_from_where_it_started() {
+        let indices: Vec<u64> = (5..=80).collect();
+        let stopped = read_whole_audit_tail(4, |after| {
+            let page = tail_page(&indices, after, 1);
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap_err();
+        assert!(stopped.contains("stopped at log index 69"), "{stopped}");
+        assert!(stopped.contains("nothing was written"), "{stopped}");
+        assert!(stopped.ends_with("--after-index 4"), "{stopped}");
     }
 
     /// #706: a page cut short that carries nothing is an error, never a

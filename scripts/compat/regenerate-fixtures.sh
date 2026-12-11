@@ -63,12 +63,19 @@ docker run --rm --hostname compat-fixture \
   -v "$scratch/out:/out" \
   "$IMAGE" bash -c '
     set -e
+    # Whatever the scenario user wrote under /out is opened up on every exit,
+    # a failed scenario included, so whoever ran this can read and remove it
+    # (with a rootful Docker on Linux it is not that user). Not /out itself:
+    # on a Linux host it belongs to whoever ran this, who cannot chmod it.
+    open_up() {
+      for d in /out/*/; do
+        setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX "$d" 2> /dev/null || true
+      done
+    }
+    trap open_up EXIT
     apt-get update -qq > /dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libsasl2-2 libssl3t64 libcurl4t64 zlib1g sqlite3 > /dev/null
     setpriv --reuid=10001 --regid=10001 --clear-groups bash /ledger-scenario.sh /bin-under-test/vtopctl /out/run
-    # The scenario user owns what it wrote: open it up, so whoever ran this
-    # (not that user, with a rootful Docker on Linux) can read and remove it.
-    setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX /out/run
   '
 
 run="$scratch/out/run"

@@ -54,10 +54,12 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   failover:
     name: Kafka failover, release binaries, 15 s lease
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A release build (about 15 minutes cold) and about 10 minutes of
     # scenarios a repetition; four repetitions fit with room for a slow host.
     timeout-minutes: 150

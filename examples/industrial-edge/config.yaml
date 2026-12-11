@@ -1,0 +1,91 @@
+# VTOP Engine: an example profile for an industrial edge site.
+#
+# One engine on a small gateway at a remote facility, archiving finished files
+# that a collector or a historian export writes to a local spool, over a slow
+# or metered uplink. The guide that explains every value below is
+# docs/deploy/industrial-edge.md. Check it before use:
+#   vtopctl validate --config examples/industrial-edge/config.yaml --strict
+#
+# The numbers are a starting point chosen by arithmetic, not a measured
+# footprint: VTOP's memory, CPU and flash writes on an ARM board have not
+# been measured yet (docs/reference/limitations.md). Credentials never go in
+# this file; see docs/deploy/store-identity.md.
+config_version: 1
+
+engine:
+  name: edge-site-01
+  tenant: plant-a
+  state_store: "sqlite:///var/lib/vtop/state/vtop-state.db"
+  work_dir: /var/lib/vtop/work
+  # Staging left by a crash is removed at startup, oldest first, until the
+  # work directory is under this. 1 GiB: far above what two 4 MiB batches in
+  # flight stage, and small enough for an eMMC or SD card.
+  work_retention_seconds: 86400
+  work_max_bytes: 1073741824
+  log_level: INFO
+
+batching:
+  # Every file this profile reads is one record (whole_file below), so
+  # max_bytes is also the largest file it accepts. A larger file is refused
+  # and stays in the spool, unread, until max_bytes is raised: keep the
+  # collector's rotation size and the historian's export size below it.
+  max_records: 10000
+  max_bytes: 4194304
+  max_batch_age_seconds: 300
+  # One or two batches compressed, uploaded and verified at once. Reading
+  # pauses while sealed batches hold twice this many batches, or this many
+  # times max_bytes. It does not bound one read pass: a pass reads up to
+  # max_bytes from every matching file with unread bytes, so keep few files
+  # in the watched directories at a time (see the guide).
+  max_concurrent_batches: 2
+
+compression:
+  type: zstd
+  level: 3
+
+# SHA-256 with every object below multipart_threshold_bytes: each object is
+# one PUT carrying its SHA-256, and verification is a HEAD that reads the
+# store's own checksum back. No stored body is downloaded to verify it.
+checksum:
+  algorithm: sha256
+
+sources:
+  file:
+    enabled: true
+    # Finished files only: the collector's rotated files and completed
+    # historian exports, never a file something is still writing.
+    whole_file: true
+    paths:
+      - /var/spool/vtop/collector/*.log.*
+      - /var/spool/vtop/historian/*.csv
+    # The spool is the buffer. A file is deleted once a verified, committed
+    # batch covers it and it has stayed unwritten for the quiet period, and
+    # only on proof (a Linux write lease) that no process has it open.
+    delete_after_commit: true
+    delete_quiet_seconds: 300
+
+upload:
+  backend: s3_native
+  bucket: plant-a-telemetry
+  prefix: ""
+  region: eu-west-1
+  # Unset: the AWS endpoint for the region. Set it for any other S3 store:
+  # endpoint_url: https://s3.example.internal
+  verify_tls: true
+  create_bucket: false
+  require_strong_verification: true
+  # Above max_bytes with room for compression overhead on data that does not
+  # compress, so no object of this profile is a multipart upload (a multipart
+  # object has no whole-object SHA-256, and is verified by reading it back).
+  multipart_threshold_bytes: 16777216
+  # The engine's ceiling on upload body bytes per second: 250000 is about
+  # 2 Mbit/s of bodies. Size it to the share of the uplink the archive may
+  # take; TLS, HTTP headers and HEAD requests are on top of it.
+  max_egress_bytes_per_second: 250000
+  # Each request body is waited for request_timeout_seconds plus its size at
+  # this rate. With two uploads sharing 250000 B/s each gets about 125000;
+  # 4096 (the default) only matters on a far slower link.
+  request_min_bytes_per_second: 4096
+
+partitioning:
+  template: "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/"

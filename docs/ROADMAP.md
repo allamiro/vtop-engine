@@ -1588,7 +1588,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
   - A range that waited behind a failed one is no longer committed a second time beside its rebuild (#986). The verification-failed drill found the bug: a store fault made a batch write its range under its attempt key, the rebuild reused the derived-key object, and both rows committed, so the range's records were committed twice in two objects. Nothing was lost.
 
     Before it commits a `VERIFIED` row that waited, the engine now asks the ledger whether a committed row of the same unit holds the same range, with the same digest, in another object that still verifies. If one does, the row is retired as `SUPERSEDED` instead. The engine logs a WARN with `event=verified_range_already_committed` and counts the row in `vtop_batches_total{state="superseded"}`.
-  - A pruned SQLite ledger gives its space back (#972, refs #726). A new ledger file is created in `auto_vacuum = INCREMENTAL` mode. Each prune that deletes rows moves up to 2,048 freed pages (8 MiB) out of the file and runs a passive checkpoint, and every connection caps the `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger created by an earlier release keeps `NONE`. The one-off conversion is in [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
+  - A pruned SQLite ledger gives its space back (#972, refs #726). A new ledger file is created in `auto_vacuum = INCREMENTAL` mode. Each prune moves up to 2,048 freed pages (8 MiB) out of the file and runs a passive checkpoint, including one that deletes nothing while the free list still holds pages, and every connection caps the `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger created by an earlier release keeps `NONE`. The one-off conversion is in [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
   - `config.yaml` may declare `config_version`, and `vtopctl validate --strict` fails on every key that loading ignores, in `config.yaml` and the `streams.yaml` beside it (#942). Loading stays lenient: an engine still starts with an unknown key.
 - **Cluster plane and Kafka gateway.**
   - TLS on the cluster, metadata, native and observability planes now uses the aws-lc-rs provider and offers the hybrid post-quantum key exchange X25519MLKEM768 first; peers on older versions still connect with X25519. The key-exchange order is pinned as X25519MLKEM768, X25519, P-256, P-384, and the cipher suites are unchanged (#975).
@@ -1597,7 +1597,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
     - A committed mark never reaches a follower ahead of the append it covers, and every round is queued on every follower before the quorum is awaited (#957).
   - The next commit group's local append and fsync overlap the previous group's replication. Rounds still go one at a time, in offset order, with at most two groups in flight (#948). Group commit stays off by default (#752).
   - From metadata feature level 9, each replica's applied audit record of an attributed cluster command carries `requested_by`, `requested_from` and `vouched_by`, read from the committed entry (#940).
-  - Metadata-leader elections no longer stall (#991). Two survivors of a lost leader could split the vote in lock-step for tens of seconds, because each node's election timeout was drawn once per process. Each campaign is now followed by a freshly drawn hold before the node may campaign again. A heartbeat that misses its 60 ms deadline is now a timeout retried on the next heartbeat, not an unreachable peer backed off for 500 ms, so a follower no longer goes quiet long enough to campaign and depose a healthy leader. Vote granting is unchanged. In a before/after campaign of scenarios 06 and 07 (about 3,000 runs each), the slowest elections, 8 to 22 s on the old build, did not occur.
+  - Metadata-leader elections no longer stall (#991). Two survivors of a lost leader could split the vote in lock-step for tens of seconds, because each node's election timeout was drawn once per process. Each campaign is now followed by a freshly drawn hold before the node may campaign again. A heartbeat that misses its 60 ms deadline is now a timeout retried on the next heartbeat, not an unreachable peer backed off for 500 ms, so a follower no longer goes quiet long enough to campaign and depose a healthy leader. Vote granting is unchanged. In a before/after campaign of scenarios 06 and 07 (about 3,000 runs of each on each build: [before](https://github.com/allamiro/vtop-engine/actions/runs/48176919610), [after](https://github.com/allamiro/vtop-engine/actions/runs/48178583880)), the slowest elections, 8 to 22 s on the old build, did not occur.
   - A Kafka client follows a failover in every shape the chart deploys (#945, #947). A Fetch to a promoted node whose boundary is not yet proven is answered `OFFSET_NOT_AVAILABLE`, which consumers retry. It used to be `REQUEST_TIMED_OUT`, on which the JVM consumer ended.
 - **Drills, tests and measurements.**
   - Disaster-recovery drills, each following its runbook against a lab of real parts, run nightly (#943): a lost ledger with no backup, a lost bucket, a lost region, a full disk, a verification failure and a key rotation. Runbook corrections came from a desk run (#944).
@@ -1638,7 +1638,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
 - **Helm chart 0.7.3** (from 0.7.2; `appVersion` 0.12.0-rc.1). No template or values change.
 - **Known open.**
   - The [release gate](reference/release-gate.md) evaluated for this candidate: 17 met, 9 partial, 4 not met.
-    - A4: the 24-hour campaign's metadata-leader election stalls are fixed (#991), and stay partial until a full campaign with the fix is green.
+    - A4: a fix for the 24-hour campaign's metadata-leader election stalls is in this candidate (#991); A4 stays partial until a full campaign with the fix is green.
     - A5: the `vtop-state` mutation gate fell below its threshold after #972.
     - B4: a gateway test on the macOS x86_64 nightly leg times out.
   - #726: a new 72-hour engine soak against this candidate is to run. #727: the 7-day cluster-plane soak has not run.
@@ -1675,10 +1675,10 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
 **Upgrading from v0.12.0-rc.1.** From v0.11.2, read the [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
 
 - **Licence.** Nothing changes for running VTOP, and there is nothing to configure. If you distribute VTOP's binaries, image or source, or offer a modified VTOP to users over a network, the AGPL-3.0-only applies to this release and later ones: offer the corresponding source under it, or obtain a commercial license instead. Copies of v0.12.0-rc.1 and earlier keep their MIT licence. A code contribution from outside the project needs a signed contributor license agreement.
-- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and there is no feature level to raise.
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, and the `vtopctl` operators run against the cluster, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and this release adds no feature level. The audit tail `meta audit-tail` reads is kept only from feature level 9 (v0.11.0): a cluster still below it reads an empty tail until every node is upgraded and `vtopctl meta enable-features --level 9` has run, as the v0.11.0 notes describe.
 - **On the wire.** Three admin frames are new, all between `vtopctl` and the metadata tier: 33 (a bootstrap or membership request carrying the client's request id), and 34 and 35 (the audit-tail read and its reply). A metadata node on v0.12.0-rc.1 or earlier answers each with the refusal it already gives an unknown frame, before it runs anything, and `vtopctl` falls back:
   - for 33, it sends the request once more in the older form (frames 15 to 17) and notes on stderr that the client's and the endpoint's records cannot be joined by request id. The membership change itself is unaffected.
-  - for 34, it asks every other member, and if none serves the read, it says the metadata tier predates it and points to the voters' audit files (`VTOP_AUDIT_LOG`), read with `vtopctl audit list --file`. Nothing is read.
+  - for 34, it asks every other member. Only if every member refuses it as an unknown frame does it say the metadata tier predates it and point to the voters' audit files (`VTOP_AUDIT_LOG`), read with `vtopctl audit list --file`; if a member cannot be asked, it says instead that whether the tier predates the read is not known. Nothing is read from an older tier.
 
   Upgrade the metadata voters before relying on either command.
 - **One-way changes.** None. Installing the binary takes no one-way step: no schema marker, snapshot, Raft entry or ledger format changes.
@@ -1692,7 +1692,7 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
   - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
     - A4: the fix for the metadata-leader election stalls (#991) is in since v0.12.0-rc.1. The row stays partial until a full 24-hour campaign with the fix is green.
     - B4 is met: the first nightly after #995 ran all three platform legs green.
-    - A5: the first nightly after #994 passed every mutation leg, but its `audit_record` fuzz target found a crash (#1003): a line holding serde_json's reserved raw-value key read as a record but did not write back as JSON. VTOP never writes that key, and #1004 fixes the reader (below). The row stays partial until a nightly runs every target clean with the fix.
+    - A5: the first nightly after #994 passed every mutation leg, but its `audit_record` fuzz target found a crash (#1003): a line holding serde_json's reserved raw-value key read as a record but did not write back as JSON. VTOP never writes that key, and #1004 fixes the reader (above). The row stays partial until a nightly runs every target clean with the fix.
   - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry. A membership-intent entry (subject 2) committed at level 9 would stop every v0.11.x voter in a cluster already at level 9, so it is deferred to a future feature level.
   - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run.
   - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
@@ -1702,17 +1702,86 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
   - #714: VTOP remains a prototype.
 - **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
 
+## v0.12.0-rc.3 — a Kafka source that reads again as soon as a broker outage ends, and soaks that run the published release
+
+The third release candidate of v0.12.0, published as a GitHub pre-release: the container image's `latest` tag stays on v0.11.2. It carries what was merged to `main` after v0.12.0-rc.2. VTOP is still a prototype: the bar for calling it more is #714. The [release gate](reference/release-gate.md), re-evaluated for this candidate, says where each criterion stands.
+
+**Upgrade note: PostgreSQL 14 is no longer supported.** Move a ledger on PostgreSQL 14 to PostgreSQL 15 or later before upgrading to this release (details below).
+
+- **PostgreSQL 14 is no longer supported (#1009).** It left upstream support on 2026-11-12. v0.11.0 kept it and, as [Supported PostgreSQL versions](POSTGRES_DEPLOYMENT.md#supported-postgresql-versions) promised, v0.12.0 drops it: the state-store matrix runs PostgreSQL 15 to 18, nightly, and 15 and 18 on pull requests. The engine does not check the server's major when it connects, so it still starts against PostgreSQL 14, untested there. Moving a ledger between majors (`pg_upgrade`, or a dump from one major restored into another) is PostgreSQL's own procedure and is not covered by the matrix. A SQLite ledger is not affected.
+- **Kafka source: reading resumes as soon as a broker outage ends (#1021).**
+  - While the engine is cut off from its brokers, librdkafka queues a transport error event (broker transport failure, all brokers down, a failed resolve) for each connection attempt that fails. A read pass ended at the first such event, so it consumed one per read cycle, and after the outage the source worked through the backlog one cycle at a time before it read a record. In a soak smoke run, a 20-second partition between the engine and the broker left the engine reading nothing for about four minutes.
+  - A pass now drains those events, which librdkafka treats as non-fatal (it reconnects on its own), and reads the records behind them in the same pass, within the pass's existing deadline. It logs one info line with the count. A pass that drains transport errors and gets no record still fails, as before, because the broker is still unreachable; a fatal or any other error still ends the pass at once.
+  - The soak smoke that found the stall passed on the fix's final head.
+  - The stall delayed reading and lost nothing: Kafka offsets are still committed only after the batch is `VERIFIED`, and the source's cursors and offset commits are unchanged.
+- **Security tests: seven test gaps in the threat map closed (refs #730).** Section 17.9 of the [security model](SECURITY_MODEL.md) now lists five gaps (A14, K2, K8, S2 and the new R8). None of this is an independent review, which has not been commissioned (#730).
+  - CI fails a workflow action that is not pinned to a full commit SHA with its version beside it (A23), and a rendered Helm chart whose pod or container can run as root, write its root filesystem, escalate privilege or add a capability; the image's configured user is checked not to be root (A24) (#1006). No chart template or value changes.
+  - The Kafka gateway closes a silent session at its idle timeout and frees the slot (K5), and answers a Metadata request that repeats a topic name with one entry per name (K9) (#1008).
+  - On the cluster planes: a TLS peer outside a range's followers and `transfer_peers` is refused a sealed-segment transfer (R2); a native session over `max_sessions` is refused and counted (N5); the metadata and replica planes refuse a client with no certificate or one from another CA (T1) (#1011). A new row, R8, records a known gap: a replica-plane write is bound to the replica set and the granted epoch, not yet to the node that holds the range's lease.
+  - Tests and CI only: no product code changed.
+- **The local directory upload backend (`localfs`) is a preview, not experimental (#1017).** The two conditions its label waited on are met: a write is fsynced, renamed into place and its directory fsynced before it is reported done (#827, in v0.10.3; on Unix, which every release target is), and a power-loss test checks that against a model of what the disk keeps (#869). Preview means what it means for every preview component on [Component status](reference/component-status.md): built, tested and meant to ship, used with the source data retained and a scheduled scrub, and it may still change in a minor release. It does not promise more durability than the filesystem and device give an `fsync`, support on a network or FUSE filesystem, retention or immutability (`upload.object_lock` stays refused for it), or a resumable large write. Not yet shown: a power cut on real hardware (the power-loss test is a model), an engine crash-sweep leg that archives to it, or what the syncs cost a write. It stays preview at 1.0. No code, config key or default changes.
+- **Docs that match the code (#1010).** Claims the code had moved past are corrected in the README, `docs/COMPARISON.md`, the known limitations, the data-safety register and the component status page (the Kafka-client failover figures with release binaries, the scale harness that exists but has no committed run, the soak's disk-full fault, the local directory backend's fsyncs). The docs build now asks GitHub about every reference on a component's *Open criteria* line and fails when it names a closed issue or an unmerged pull request.
+- **Soaks, smoke and nightly runs.**
+  - Both release-gating soaks can run the published release instead of a build of the checkout: the 72-hour engine soak pulls the release's image, pins it by digest and verifies its signature, and the cluster soak fetches the release's archive and checks it as the compatibility matrix does. Each records what it ran in its evidence (#1007; refs #726, #727).
+  - The cluster soak's 12-minute smoke runs nightly and on dispatch, on binaries built in release mode (#1019). One green night says nothing about how often it passes; it is not the 7-day evidence.
+  - The ignored data-plane fault matrix and the delete race stress test run nightly, the stress test on tmpfs, ext4 and overlay (#1012).
+  - A live-chaos lane runs the data-plane and Kafka-gateway scenarios with group commit on, nightly (#1018). It is evidence for #752; group commit stays off by default.
+  - The S3 multipart resume cases, which inject faults through a local forwarder, can run against a TLS store: the forwarder is the test process's HTTP proxy, so the backend signs the store's own host, and it relays each request over TLS verified against the system trust store. The AWS leg runs them at its next run; until then resume is shown on the lab's servers only (#1029).
+  - Every hosted Linux job runs on `ubuntu-24.04` instead of `ubuntu-latest`, whose 26.04 image on one of GitHub's fleets had no Ubuntu package source and failed the build-dependency step at random (#1026).
+  - A failing nightly (fuzz crash, compatibility matrix, extended tests) comments on an open tracking issue instead of opening a new one (#1027).
+- **Upgrade and compatibility tests (refs #743).**
+  - A rolling upgrade under load, nightly and on dispatch in the Compat workflow, never on a pull request (#1022). Live-chaos scenario 34 rolls three metadata voters and three data nodes, one at a time, from the previous release to this build, and from the one before through the previous one, while a producer writes, and requires every acknowledged record to read back byte for byte with both history checkers clean. An engine swap hands a released `vtopctl run`'s SQLite ledger, consumer group and bucket to this build while Kafka is written (the previous release stopped by `SIGKILL` with a batch in flight, the one before by `SIGTERM`), and requires the commit rule, a clean `audit-coverage --check-storage` and `scrub`, and every record in the store. All four legs passed in a dispatched run; a PostgreSQL ledger under an engine swap is not yet tested.
+  - Fixtures written by the v0.11.2 release binaries: a SQLite ledger, segment directories, a metadata directory at feature level 9 and 0.3 and 0.4 manifests with receipts, each with its provenance, read by this build's tests; and a workflow that writes a release's fixtures from its published, signature-checked binaries (#1024). No format is frozen by it.
+- **Guides.** For the file source's `whole_file` mode, a [verified migration](operate/verified-migration.md) of a finished file estate and a [science archive](operate/science-archive.md) for instrument data, each with an example profile, and a test that with `whole_file`, no compression and SHA-256 the archived object's digest is the source file's `sha256sum` (#1035). For edge sites, [industrial edge sites](deploy/industrial-edge.md) with an example profile and systemd limits, [OT network placement](deploy/ot-network-placement.md), and [store credentials, private CAs and proxies](deploy/store-identity.md), with tests that a `credential_process` profile signs the requests and that an `https://` store is reached through `HTTPS_PROXY` and trusted only by the CA `SSL_CERT_FILE` names (#1036). What each guide does not show is listed on its page and in the [known limitations](reference/limitations.md); the work they name is planned for v0.13 (below). No engine code, config key or default changes.
+- **Fixes from review findings left open on merged pull requests (#1028, #1030, #1031, #1032, #1033, #1034).** Each finding was checked against `main` and fixed, answered as already fixed, or declined with a reason. The ones that change what a binary does:
+  - Replica plane: a follower holding an acknowledged prefix ahead of a record it disputes truncates from the first differing record, not from the request's base, so it drops the record no quorum acknowledged and keeps the prefix; a round whose acknowledgement was lost is resent rather than pruned on reconnect, and a republished, unchanged mark is sent again (#1033).
+  - SQLite ledger: a prune pass with nothing to delete still returns free pages of a ledger created in `auto_vacuum = INCREMENTAL` (#1033).
+  - Metadata admin plane: a bootstrap or membership change sent in the request-id form `vtopctl meta` uses since #706 counts as a write, so a plaintext caller gets the anonymous-write warning the older forms get (#1033).
+  - File source, rotated files: a committed row is taken as this file renamed only when its directory is on the file's filesystem (a directory that is gone answers no). Inode numbers are per filesystem, and before, with patterns over more than one filesystem, a row from another one with the same inode number, whose first page and end page the file matched, could resume an unrelated file past bytes that were never archived. A file matched under two or more new names is resumed under none of them and read from byte 0, which can archive bytes twice but never skips any (#1030). This is a data-safety bug (a lost range, derived from the code, not observed), carried by v0.12.0-rc.1 and v0.12.0-rc.2; it is in the [data-safety register](reference/data-safety-register.md), and the quiet period restarts from 2026-12-08.
+  - `vtopctl meta audit-tail`: a read stopped at the page limit says nothing was written and gives the `--after-index` the read started from; it used to give the last index fetched, so a retry would have skipped the entries never exported (#1030). `vtopctl audit list` prints a line holding serde_json's reserved key exactly as stored (#1033).
+  - Kafka gateway: decompressing a gzip batch reads into one 64 KiB buffer and copies out only what each read returned, so a stream of many tiny gzip members no longer costs work quadratic in its output (#1028).
+  - The soak driver verifies a release image's signature before it runs the image's binary (#1034). The rest change tests, benchmark tooling, generated pages, CI and docs.
+- **Tests.** The data node's stream-wait tests hold their dead peers' ports for the whole test, so another test cannot bind the port and answer for a peer that should be down (#1016). That race failed the v0.12.0-rc.2 release run's test step; it is a test bug, and no product code changed.
+- **Benchmarks.** Every generated comparison page states that the maintainers of the other tools it names have not reviewed its configurations or results, where to send corrections, and where each tool's configuration is committed (#1013). No measured number changes.
+
+**Upgrading from v0.12.0-rc.2.** From v0.12.0-rc.1 or v0.11.2, read the [v0.12.0-rc.2](#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back) and [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
+
+- **Before upgrading: PostgreSQL 15 or later.** An engine whose ledger is on PostgreSQL 14 moves it to PostgreSQL 15 or later first (`pg_upgrade`, or a dump restored into the new major), then upgrades. The engine does not refuse a PostgreSQL 14 server; it is untested there. Nothing else in the ledger changes.
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and there is no feature level to raise.
+- **On the wire.** Nothing changes: no frame is added or changed on the native, replica, metadata or admin planes, and the Kafka gateway's protocol is as in v0.12.0-rc.2.
+- **One-way changes.** None. Installing the binary takes no one-way step: no schema marker, snapshot, Raft entry or ledger format changes.
+- **Config keys an engine older than v0.12.0-rc.3 ignores** (`scripts/config-keys-since.py v0.12.0-rc.2`): none. No `config.yaml` or `streams.yaml` key was added, and the cluster-plane role configs are as in v0.12.0-rc.2.
+- **Behaviour changes to check before upgrading.**
+  - Kafka source, during an outage that has not ended: a read pass now waits out its poll window while it drains transport error events, instead of failing on the first. It still fails, and the read-error metric and the `adapter read pass failed` warning still fire once per pass. When it drained more than one event and the error that ended the pass is itself a transport error, the error says how many (`kafka poll error: ... (N transport error events this pass; librdkafka reconnects on its own)`); a fatal or other error that ends a pass after transport errors is reported as itself, without the count or the reconnect note (#1030). After the outage, an info line, `kafka source passed over transport error events queued during a broker outage and read on`, counts what the recovering pass drained.
+  - The local directory backend's status label is `preview`; nothing it does changes.
+  - File source: a file found under two or more new names after a rotation is read from byte 0 under each, where an earlier build could resume one of them at a committed row's end (#1030). Expect duplicate objects for such a file, never a gap.
+  - `vtopctl meta audit-tail` stopped at its page limit: retry with the `--after-index` the error now gives (#1030).
+- **Not in this release.** Group commit on by default (#752). Who asked for a membership change, committed in the replicated log at a new feature level (#706).
+- **Helm chart 0.7.5** (from 0.7.4; `appVersion` 0.12.0-rc.3). No template or values change.
+- **Known open.**
+  - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
+    - A4: no full 24-hour chaos campaign has run with the fix for the metadata-leader election stalls (#991, in v0.12.0-rc.1). The row stays partial until one is green.
+    - A5: no fuzz nightly has run every target clean since the `audit_record` reader fix (#1004, in v0.12.0-rc.2). The row stays partial until one does.
+  - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry; that needs a new feature level and waits for it.
+  - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run. Both soaks can now run this release as published (#1007).
+  - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
+  - #743: no format is frozen yet.
+  - #752: group commit is off; its A/B on a release has not run.
+  - #596, #744, #746 and #747: the head-to-head and cross-product comparisons are not complete.
+  - #714: VTOP remains a prototype.
+- **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
+
 ## v0.12.0 and beyond
 
-**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 is: see the licence
-change in its notes above.
+**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 and v0.12.0-rc.3 are:
+see the licence change in the v0.12.0-rc.2 notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
-against a release candidate (#726); a full 24-hour campaign that is green with
+against a release candidate (#726), and a full 24-hour campaign that is green with
 the fix for the metadata-leader elections that stalled in the first one (#991,
-in v0.12.0-rc.1); and
-the A/B of group commit on a release, which decides whether it turns on by
-default for the data node's quorum write (#752). Beyond v0.12.0, the criteria
+in v0.12.0-rc.1). The A/B of group commit on a release, which decided
+whether it turns on by default for the data node's quorum write (#752), has
+passed, and it is on by default on `main` (below). Beyond v0.12.0, the criteria
 in #714 that must be met before VTOP is called anything but a prototype: the
 7-day cluster-plane soak (#727), the format freeze (#743), an independent
 security review (#730), the runbooks completed by someone who did not write
@@ -1721,7 +1790,7 @@ pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
 
-On `main` since v0.12.0-rc.2:
+On `main` since v0.12.0-rc.3:
 
 - **Group commit is on by default for the data node (#752).** A leader,
   candidate or standalone data node whose config has no `group_commit:`
@@ -1731,8 +1800,14 @@ On `main` since v0.12.0-rc.2:
   nothing) and the coordinator's bounds (1,024 records or 1 MiB per group,
   256 requests queued). Each request is still acknowledged only after its
   group's fsync and a quorum covering its offsets. It turned on after the
-  evidence gates in #752 held: the A/B on a release (throughput, latency and
-  crash safety with it on and off) and the live-chaos suite with it on.
+  evidence gates in #752 held, with it on and off on c6i.4xlarge hosts with
+  EBS gp3: on v0.12.0-rc.2, throughput with it on within 2% of off at 1 and
+  2 producers and p50 and p99 no worse within noise (at 16 producers, off
+  failed every repetition with client delivery timeouts, nothing acknowledged
+  lost, while on ran); on v0.12.0-rc.3, 30 power-loss crashes per
+  configuration, every one with no acknowledged record lost; and on
+  v0.12.0-rc.2 with it on, live-chaos scenarios 25 (a leader killed under
+  group commit) and 23 (the acknowledged suffix across failovers).
 
   **Upgrade note.**
   - To keep the previous path, one fsync and one replication round per
@@ -1750,6 +1825,65 @@ On `main` since v0.12.0-rc.2:
     for a group. Dashboards and alerts on those series start to see data.
   - No frame, on-disk format, feature level or config key changes; nodes
     can be upgraded in any order.
+
+## Planned for v0.13
+
+Whole-file archives, from the limits the
+[verified migration](operate/verified-migration.md#limits) and
+[science archive](operate/science-archive.md#limits) guides list. None of
+these is built; each is read-only or only delays or refuses a read, except
+the first, which changes the read path and needs a crash-sweep test.
+
+- **Streaming whole files.** Hash and upload a whole file from its
+  descriptor in parts instead of reading it into memory, lifting the
+  `batching.max_bytes` ceiling for whole-file mode, with a byte budget for a
+  read pass (today one pass reads every new file at once). The marker still
+  moves only after VERIFIED.
+- **A settled-file gate and an expected-checksum check.** Read a whole file
+  only once it has stopped changing (an age, or a completion marker), and
+  refuse a file whose digest does not match the checksum its producer wrote
+  beside it, before anything is sealed.
+- **`vtopctl export --format bagit|ro-crate`, `vtopctl bag-verify` and
+  `vtopctl restore --path`.** Write a BagIt manifest and an RO-Crate
+  description from the ledger and the manifests, verify one, and restore
+  files by their original path with their digest checked.
+- **`vtopctl plan`.** Before a run: the files a config matches, their
+  bytes, the ones over `max_bytes`, and the objects and requests the run
+  will make.
+- **`vtopctl export-report`.** One signed record of a migration: each file
+  with its object, digest, verification method and time, the totals and the
+  exceptions, in JSON, CSV and `sha256sum` form.
+- **`vtopctl audit-coverage --inventory`.** Reconcile the ledger with an S3
+  Inventory report (missing and extra objects, size, encryption, Object
+  Lock) without a HEAD per object.
+- **`upload.storage_class`.** Write into a storage class other than the
+  default, refusing a class the configured verification or the scrub cannot
+  read.
+
+Work that the v0.12 guides for edge sites name as missing
+([industrial edge sites](deploy/industrial-edge.md#what-is-not-shown-yet)):
+
+- **Edge footprint measurements.** Memory, CPU per GiB, binary size, ledger
+  and staging write volume, and bytes on the wire per archived byte (with a
+  HEAD verification and with a read-back), measured on an aarch64 board with
+  the [edge profile](../examples/industrial-edge/config.yaml), through a link
+  outage, and published with their conditions. Until then they are "not yet
+  measured" ([limitations](reference/limitations.md)).
+- **Event time from file and spool sources.** Read a record's time from a
+  JSON field or a CSV column of a file, and from a spool's line (RFC 3164 with
+  a configured year and zone), into the batch's earliest and latest times, so
+  that `partitioning.time_source: event` files late data after an outage
+  under when it was measured. A replay must rebuild the same object key, as
+  the Kafka path already does.
+- **A read pass bounded by bytes.** The file source reads up to
+  `max_bytes` from every matching file in one pass, so a spool's backlog is
+  held in memory at once after an outage. Stop a pass at a byte budget and
+  read the remaining files in later passes, so memory stays bounded however
+  many files wait.
+- **A byte budget for metered links, with upload windows.** A budget of
+  bytes per period and the times of day uploads may run, gating uploads and
+  never commits, with read-back downloads counted in the budget and in a
+  metric.
 
 ---
 

@@ -20,25 +20,71 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.0-rc.2 to v0.12.0-rc.3
+
+A release candidate, published as a pre-release: the image's `latest` tag
+stays on v0.11.2, so pull `0.12.0-rc.3` by name. Coming from an earlier
+release, follow the v0.12.0-rc.2 steps below first (and the v0.12.0-rc.1
+steps before them from v0.11.2).
+
+1. **Move a PostgreSQL 14 ledger to PostgreSQL 15 or later first.**
+   PostgreSQL 14 is no longer supported (#1009): no CI leg runs it, and the
+   engine does not refuse a PostgreSQL 14 server, so nothing stops you; it is
+   untested there. Use PostgreSQL's own procedure (`pg_upgrade`, or a dump
+   restored into the new major), which VTOP's matrix does not cover. A
+   SQLite ledger is not affected. See
+   [Supported PostgreSQL versions](../POSTGRES_DEPLOYMENT.md#supported-postgresql-versions).
+2. **Replace the binaries or the image** of every engine, metadata voter and
+   data node, in any order. No config key, feature level, schema marker,
+   default or frame changes, nothing is one-way, and the Helm chart (0.7.5)
+   changes only its `appVersion`.
+
+What behaves differently:
+
+- **A Kafka source reads again as soon as a broker outage ends.** During an
+  outage that has not ended, a read pass now waits out its poll window while
+  it drains the transport errors librdkafka queued, instead of failing on the
+  first. It still fails, and the read-error metric and the `adapter read pass
+  failed` warning still fire once per pass; when the pass ended on a
+  transport error, the error says how many transport error events it
+  drained. Offsets are still committed only after verification.
+- **A rotated file found under two or more new names is read from byte 0
+  under each.** An earlier build could resume one of them at a committed
+  row's end. Expect duplicate objects for such a file, never a gap (#1030).
+- **`vtopctl meta audit-tail` stopped at its page limit** writes nothing;
+  retry with the `--after-index` its error gives, which is now where the read
+  started (#1030).
+- **The local directory upload backend is labelled `preview`.** Nothing it
+  does changes.
+
+The notes are in
+[v0.12.0-rc.3](../ROADMAP.md#v0120-rc3--a-kafka-source-that-reads-again-as-soon-as-a-broker-outage-ends-and-soaks-that-run-the-published-release).
+
 ## Upgrading from v0.12.0-rc.1 to v0.12.0-rc.2
 
 A release candidate, published as a pre-release: the image's `latest` tag
 stays on v0.11.2, so pull `0.12.0-rc.2` by name. Coming from v0.11.2, follow
 the v0.12.0-rc.1 steps below first. Replace the binaries or the image of every
-engine, metadata voter and data node, in any order. No config key, feature
-level, schema marker or default changes, nothing is one-way, and the Helm
-chart (0.7.4) changes only its `appVersion`.
+engine, metadata voter and data node, and the `vtopctl` operators run against
+the cluster (the new commands below are in it), in any order. No config key,
+feature level, schema marker or default changes, nothing is one-way, and the
+Helm chart (0.7.4) changes only its `appVersion`.
 
 - **The licence changes.** This release is AGPL-3.0-only; v0.12.0-rc.1 and
   earlier stay MIT. Running it needs nothing. Distributing it, or offering a
   modified version to users over a network, means offering the corresponding
   source under the AGPL, or a commercial license instead.
 - **`vtopctl meta audit-tail` and request ids on membership commands need
-  upgraded metadata voters.** Against a voter on v0.12.0-rc.1 or earlier,
-  `meta audit-tail` reads nothing and says the tier predates it, and `meta
-  init`, `add-learner` and `change-membership` fall back to the older request
-  and say the client's and the endpoint's audit records cannot be joined by
-  request id. The change itself is made either way.
+  upgraded metadata voters.** When a voter on v0.12.0-rc.1 or earlier refuses
+  `meta audit-tail`, the command asks every other member, so a mixed tier can
+  still serve it through an upgraded one. It reads nothing and says the tier
+  predates it only when every member refuses it; when a member cannot be
+  asked, it says the tier's age is not known. The tail is empty on a cluster
+  below feature level 9 (from v0.11.0), and the command names the
+  `enable-features` step. `meta init`, `add-learner` and `change-membership`
+  against an older voter fall back to the older request and say the client's
+  and the endpoint's audit records cannot be joined by request id. The change
+  itself is made either way.
 - **`vtopctl audit list --actor`** also matches applied records whose
   `requested_by` names that actor, so it can return more records.
 

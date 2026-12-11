@@ -184,6 +184,9 @@ nav:
       - Several engines (HA): deploy/ha.md
       - Kubernetes with Helm: deploy/kubernetes.md
       - Native cluster plane: deploy/cluster-plane.md
+      - Industrial edge sites: deploy/industrial-edge.md
+      - OT network placement: deploy/ot-network-placement.md
+      - Store credentials, CAs and proxies: deploy/store-identity.md
   - Configure:
       - configure/index.md
       - Config basics: configure/basics.md
@@ -206,6 +209,8 @@ nav:
       - Upgrades: operate/upgrades.md
       - Backup and recovery: operate/backup-and-recovery.md
       - Disaster recovery: operate/disaster-recovery.md
+      - Verified migration of a file estate: operate/verified-migration.md
+      - Science archive: operate/science-archive.md
       - S3 compatibility matrix: operate/s3-compatibility-matrix.md
       - Sizing from measurements: operate/sizing.md
       - Pilot readiness checklist: operate/pilot-readiness.md

@@ -1,0 +1,222 @@
+name: extended tests
+
+# Tests that are #[ignore]d because they are too slow, or too dependent on
+# the filesystem, for every pull request, and that nothing ran before this
+# workflow (#741):
+#
+#   data plane fault matrix  the two extended tests in
+#                            crates/vtop-broker/tests/data_plane_fault_harness.rs:
+#                            eight seeds of network loss, held follower fsync
+#                            and offline followers, and the 16 combinations of
+#                            disk, network and restart faults, each checked
+#                            against the quorum invariants
+#                            (docs/NATIVE_BROKER_ARCHITECTURE.md)
+#   delete race stress       delete_race_stress in
+#                            crates/vtop-adapters/src/file_source.rs: writers
+#                            open, append and close in a loop while the file
+#                            source reads, commits and deletes with no quiet
+#                            period; every line must be archived or still on
+#                            disk (docs/ARCHITECTURE.md, the 50 ms grace). A
+#                            write lease behaves by filesystem, so it runs once
+#                            each on tmpfs, ext4 (a loop-mounted image) and
+#                            overlay, each mounted here and checked to be what
+#                            it says before the test runs on it
+#
+# Who runs it:
+# - Nightly (01:53 UTC) and on dispatch, over whatever main holds. The stress
+#   test writes for VTOP_DELETE_STRESS_SECS on each filesystem (120 s nightly;
+#   the dispatch input sets it).
+# - A pull request that changes this file runs it on its own head (the
+#   schedule runs only from main, so this is the one way a change to it is
+#   proven before it merges).
+#
+# A filter that matches no test passes having run nothing, so each step
+# first lists what its filter selects and fails if that is empty.
+#
+# A scheduled failure comments on an issue, as compat.yml does: the open
+# issue with the alert's title if there is one, otherwise #741. It never
+# opens an issue.
+
+on:
+  schedule:
+    # 01:53 UTC: off the hour, before the fuzz nightly at 02:37.
+    - cron: "53 1 * * *"
+  pull_request:
+    paths:
+      - '.github/workflows/extended-tests.yml'
+  workflow_dispatch:
+    inputs:
+      secs:
+        description: "seconds the delete race stress test writes for, on each filesystem"
+        required: false
+        default: "120"
+
+concurrency:
+  group: extended-tests-${{ github.event_name == 'schedule' && 'nightly' || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+jobs:
+  extended:
+    name: extended tests (ignored)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+
+      # Restore only, from the test job's entry in ci.yml: the same
+      # dependencies in the same profile, and no cache entry of this
+      # workflow's own in an Actions cache that is already over its limit.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+      - name: Build the tests
+        run: |
+          set -euo pipefail
+          cargo test -p vtop-broker --test data_plane_fault_harness --locked --no-run
+          cargo test -p vtop-adapters --lib --locked --no-run
+
+      - name: Data plane fault matrix (extended, ignored)
+        run: |
+          set -euo pipefail
+          listed=$(cargo test -p vtop-broker --test data_plane_fault_harness --locked -- --ignored --list 2>/dev/null)
+          echo "$listed"
+          count=$(grep -c ': test$' <<< "$listed" || true)
+          if [ "$count" -eq 0 ]; then
+            echo "::error::data_plane_fault_harness lists no ignored tests; the extended matrix ran nothing"
+            exit 1
+          fi
+          cargo test -p vtop-broker --test data_plane_fault_harness --locked -- --ignored
+
+      # tmpfs and ext4 are mounted for this run, not taken from whatever the
+      # runner's /tmp happens to be; overlay has its upper layer on the
+      # runner's disk, as a container's /tmp does.
+      - name: Mount tmpfs, ext4 and overlay
+        run: |
+          set -euo pipefail
+          base=/mnt/vtop-delete-race
+          sudo mkdir -p "$base"/tmpfs "$base"/ext4 "$base"/ov/lower "$base"/ov/upper "$base"/ov/work "$base"/overlay
+          sudo mount -t tmpfs -o size=512m tmpfs "$base/tmpfs"
+          truncate -s 1G "$RUNNER_TEMP/ext4.img"
+          mkfs.ext4 -q -F "$RUNNER_TEMP/ext4.img"
+          sudo mount -o loop "$RUNNER_TEMP/ext4.img" "$base/ext4"
+          sudo mount -t overlay overlay \
+            -o "lowerdir=$base/ov/lower,upperdir=$base/ov/upper,workdir=$base/ov/work" "$base/overlay"
+          for fs in tmpfs ext4 overlay; do
+            sudo chown "$(id -u):$(id -g)" "$base/$fs"
+            got=$(findmnt -no FSTYPE --target "$base/$fs")
+            if [ "$got" != "$fs" ]; then
+              echo "::error::$base/$fs is $got, not $fs"
+              exit 1
+            fi
+            echo "$base/$fs: $got"
+          done
+
+      # Every filesystem runs even when an earlier one fails, so one failure
+      # does not hide another's result. The test's summary line (lines
+      # written, archived, kept on disk, deletes, opened_at_unlink, lost) goes
+      # to the run summary, where the release checklist reads it.
+      - name: Delete race stress on tmpfs, ext4 and overlay (ignored)
+        env:
+          VTOP_DELETE_STRESS_SECS: ${{ inputs.secs || '120' }}
+        run: |
+          # The runner starts this shell with -e (bash -e {0}); without
+          # set +e a failure on one filesystem would end the step before its
+          # status is read and the others run.
+          set +e -uo pipefail
+          if ! [[ "$VTOP_DELETE_STRESS_SECS" =~ ^[1-9][0-9]*$ ]]; then
+            # The test falls back to 20 s on a value it cannot parse, which
+            # the summary would then misreport.
+            echo "::error::VTOP_DELETE_STRESS_SECS must be a positive whole number of seconds, got '$VTOP_DELETE_STRESS_SECS'"
+            exit 1
+          fi
+          test=file_source::tests::delete_race_stress
+          listed=$(cargo test -p vtop-adapters --lib --locked -- --ignored --list --exact "$test" 2>/dev/null)
+          if [ "$(grep -c ': test$' <<< "$listed" || true)" -ne 1 ]; then
+            echo "::error::the adapters' lib tests list no ignored test named $test"
+            exit 1
+          fi
+          {
+            echo "### Delete race stress (${VTOP_DELETE_STRESS_SECS} s each)"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=()
+          for fs in tmpfs ext4 overlay; do
+            dir=/mnt/vtop-delete-race/$fs
+            echo "::group::$fs ($dir)"
+            log="$RUNNER_TEMP/delete-race-$fs.log"
+            TMPDIR="$dir" cargo test -p vtop-adapters --lib --locked -- \
+              --ignored --exact "$test" --nocapture 2>&1 | tee "$log"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            line=$(grep -m1 '^delete_race_stress:' "$log" || echo "no summary line")
+            echo "- **$fs**: exit $status; $line" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::delete_race_stress failed on $fs (exit $status): $line"
+              failed+=("$fs")
+            fi
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "delete_race_stress failed on: ${failed[*]}"
+            exit 1
+          fi
+
+  # A nightly failure mails only whoever last edited the schedule, so it
+  # comments on an issue instead, as compat.yml does: the open issue with the
+  # alert's title if there is one, otherwise #741, the 1.0.0 gate status
+  # issue this workflow was added under. It never opens an issue.
+  alert:
+    name: report a nightly failure
+    needs: [extended]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Comment on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          title="extended tests: the nightly run failed"
+          number="$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -1)"
+          body="The nightly run of the extended (ignored) tests failed: $RUN"
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body "$body"
+          else
+            # No issue with that title is open: comment on #741 rather than
+            # open one, with what the issue's body would have said.
+            failed="$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")"
+            gh issue comment 741 --body "$(printf '**%s**\n\n%s\n\n- Failed jobs: %s\n\nWhich test or filesystem failed is in the run summary.' \
+              "$title" "$body" "${failed:-unknown}")"
+          fi

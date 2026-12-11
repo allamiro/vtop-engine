@@ -118,14 +118,18 @@ interval of 8 seconds and `archive_timeout` of 5 seconds. Every run archived
 every source record (430 to 980 of them) and passed the checks under
 [The drill](#the-drill).
 
-- **CI** is a GitHub-hosted `ubuntu-latest` runner, the images pinned in
+- **CI** is a GitHub-hosted `ubuntu-latest` runner, the images then pinned in
   `postgres-matrix.yml`, in the run of this page's pull request for the
   SQLite and dump modes.
 - **laptop** is Docker Desktop on an arm64 laptop with two CPUs, PostgreSQL
-  from `postgres:18-alpine` and the pinned `postgres:14` image. The WAL
+  from `postgres:18-alpine` and the `postgres:14` image then pinned in
+  `postgres-matrix.yml` (14.25). The WAL
   archiving rows are from here because they were measured with the disaster
   placed late in an archive interval (below); CI measures them the same way
   from the nightly on, and keeps the figures as an artifact.
+- **PostgreSQL 14** is not supported from v0.12.0 and the drill no longer runs
+  on it ([Supported PostgreSQL versions](../POSTGRES_DEPLOYMENT.md#supported-postgresql-versions)).
+  Its rows are kept as they were measured.
 
 Reading them:
 
@@ -189,15 +193,19 @@ newest commit. Then [check the result](#check-the-result).
 
 A SQLite file does not shrink when rows are deleted: the pages go on the
 file's free list and later writes reuse them. A ledger this release creates
-is in `auto_vacuum = INCREMENTAL` mode, and every prune that deletes rows
+is in `auto_vacuum = INCREMENTAL` mode, and every prune
 (`vtopctl prune-ledger`, or `engine.ledger_retention_days`) then moves up to
 2,048 pages (8 MiB) from the end of the file into free slots and cuts the
-file by as many, so a pruned backlog is given back over a few prunes. Each
-connection also caps the `-wal` file at 8 MiB once a checkpoint has copied
-it back (`journal_size_limit`). A prune deletes at most `--limit` rows
-(default 500) a run: if rows arrive faster than the schedule prunes them,
-the ledger grows whatever the mode, so run it often enough, or again until a
-run deletes fewer than its limit.
+file by as many, so a pruned backlog is given back over a few prunes. A
+prune that finds nothing left to delete still returns pages earlier prunes
+left on the free list. Each connection also caps the `-wal` file at 8 MiB
+once a checkpoint has copied it back (`journal_size_limit`). How many rows a
+prune deletes is bounded: `vtopctl prune-ledger` deletes at most `--limit`
+rows a run (default 500), and the engine at most `engine.ledger_prune_batch`
+rows a pass (default 500), at most one pass a minute. If rows arrive faster
+than that, the ledger grows whatever the mode: run `vtopctl prune-ledger`
+often enough, or again until a run deletes fewer than its limit, or raise
+`engine.ledger_prune_batch`.
 
 A ledger created by an earlier release keeps the mode it was created with
 (`NONE`, check with `sqlite3 /var/lib/vtop/state.db 'PRAGMA auto_vacuum'`,

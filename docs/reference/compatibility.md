@@ -165,7 +165,7 @@ What is tested today:
   v0.5.0 (`segment_format: v2`, which the default writer does not produce).
   The current build must open it, quarantine nothing, serve every record byte
   for byte, and serve them again after a restart. The directories written by
-  v0.2.1, v0.3.1, v0.5.0, v0.8.0 and v0.10.1 are also committed as fixtures
+  v0.2.1, v0.3.1, v0.5.0, v0.8.0, v0.10.1 and v0.11.2 are also committed as fixtures
   (`crates/vtop-log/tests/fixtures/segments/<tag>/<profile>/`, each tag with
   a `PROVENANCE`), which `released_segment_dirs` (every record reads, every
   sealed segment verifies) and `released_journals` (the producer-epoch and
@@ -191,9 +191,42 @@ What is tested today:
   newest release that implements that level rejoins and leads, and the
   current build reads its attributed (kind 40) entries; one that does not
   refuses the directory and changes nothing (live-chaos scenario 22).
+- **A rolling upgrade of the whole cluster under load** (live-chaos scenario
+  34, the `rolling-upgrade` job of the
+  [Compat workflow](../../.github/workflows/compat.yml), nightly). Three
+  metadata voters and three data nodes for one range start on the published
+  `vtop-node` of a release and are restarted one at a time, voters first, on
+  the next release and then on the current build, while a producer writes
+  without stopping; the tier is raised to each release's highest feature
+  level as it goes. One leg starts at N-1; the other starts at N-2 and goes
+  through N-1, one minor per hop, since a fleet mixing N-2 and N is not
+  supported. After every restart the producer must be acknowledged again, a
+  metadata write must commit and the restarted node must catch up; at the
+  end every acknowledged record must read back byte for byte, the data-plane
+  and control-plane history checkers must find nothing, and every replica's
+  segments must verify. In the
+  [run of 2026-12-10](https://github.com/allamiro/vtop-engine/actions/runs/48445826661)
+  v0.11.2 rolled to the current build (6 restarts, 3,040 records
+  acknowledged), and v0.10.4 rolled through v0.11.2 to it (12 restarts,
+  feature level 8 to 9, 5,280 records acknowledged); every record read
+  back, both histories were clean, and no stop needed a `SIGKILL`.
+- **The archive engine's binary swapped under load**
+  ([`scripts/live-chaos/engine/run-upgrade.sh`](../../scripts/live-chaos/engine/run-upgrade.sh),
+  the `engine-upgrade` job, nightly). The published `vtopctl` of a release
+  archives a Kafka topic that is still being written to S3 (MinIO), and the
+  current build takes over the same SQLite ledger, consumer group and
+  bucket. N-1 is killed with `SIGKILL` while a batch is in flight; N-2 is
+  stopped with `SIGTERM`, the at-rest upgrade supported for it. The commit
+  rule must hold at the swap and at the end, the current build's
+  `audit-coverage --check-storage` and `scrub` must pass over what both
+  binaries wrote, every produced record must be in the store, and a
+  duplicate is allowed only after a `SIGKILL`, at most one batch. In the same
+  run both legs archived all 3,000 records with no duplicate copy, over
+  manifests at 0.3 and 0.4. The PostgreSQL ledger is not swapped under load.
 - A metadata voter's directory (the Raft log, the snapshot, the applied,
   purged and hard-state files), written by the published `vtop-node` of
-  v0.8.0, v0.9.0 and v0.10.1 at the highest feature level each accepts, must
+  v0.8.0, v0.9.0, v0.10.1 and v0.11.2 at the highest feature level each
+  accepts (7, 7, 8 and 9), must
   open under the current build: the same applied index, voter set, feature
   level and record generations the release reported, a read-only open that
   rewrites nothing, and a new write that survives a reopen
@@ -207,7 +240,12 @@ What is tested today:
   report the documented self-hash failure
   ([`scripts/manifest-compat.sh`](../../scripts/manifest-compat.sh), run by the
   [Compat workflow](../../.github/workflows/compat.yml) on the published,
-  signature-checked release binaries).
+  signature-checked release binaries). The other direction is committed:
+  the manifests the published `vtopctl` of v0.7.0 and v0.8.0 wrote
+  (`crates/vtop-core/tests/fixtures/manifests/`), and those of v0.11.2 at
+  `0.3` and at `0.4` with verification receipts, unsigned and signed
+  (`manifests/<tag>/`, with a `PROVENANCE`), which `released_manifests`
+  verifies from their stored bytes on every build.
 - **The state ledger and its digests, in the compatibility matrix** (the
   `ledger-sqlite`, `digests-audit` and `ledger-postgres` cells of
   [`scripts/compat/expected.yaml`](../../scripts/compat/expected.yaml)). For
@@ -226,9 +264,19 @@ What is tested today:
   archives have no PostgreSQL support; the current build runs `vtopctl
   migrate` on what the release migrated, and a second `migrate` changes
   nothing. The released ledgers are also committed as fixtures from each
-  release's binary
-  (`crates/vtop-cli/tests/fixtures/ledger-sqlite/<tag>/`, each with a
+  release's binary (v0.7.0, v0.8.0, v0.9.0, v0.10.1 and v0.11.2;
+  `crates/vtop-cli/tests/fixtures/ledger-sqlite/<tag>/`, each with a
   `PROVENANCE`), which `ledger_sqlite_compat` opens on every build.
+
+The released-binary fixtures of a tag are written by the
+[Compat fixtures workflow](../../.github/workflows/compat-fixtures.yml). It
+runs on manual dispatch for a published final release (the newest by
+default), and on pull requests that change it or what it runs, for the newest
+published final release. It runs the four `scripts/compat/regenerate-*.sh`
+scripts on that release's verified binaries, checks each `PROVENANCE` against
+the release's `SHA256SUMS`, and uploads the files as an artifact; it commits
+nothing. A maintainer downloads the artifact (`gh run download`), reads it and
+commits the files in a pull request.
 
 ## Downgrade
 
@@ -288,7 +336,7 @@ What an older binary does with newer data, by case:
 | Newer data | The N-1 binary | Policy (target) | Tested today |
 |---|---|---|---|
 | A nullable ledger column | Names its own columns, ignores the new one and writes `NULL` in the rows it inserts. A later release reads `NULL` as unknown. | Supported. No marker bump, and the column is never dropped. Only N-1 shares a PostgreSQL ledger with N. | Yes: `sealed_at` (#626) against the previous release, SQLite on every pull request and PostgreSQL nightly (`ledger-sqlite`, `ledger-postgres`, forward) |
-| A SQLite ledger created in `auto_vacuum = INCREMENTAL` mode (v0.12.0, [#726](https://github.com/allamiro/vtop-engine/issues/726)) | Opens, reads and writes it as any other: the mode is a SQLite file-header setting every SQLite 3 release honours, not part of the ledger's schema, and `PRAGMA user_version` is unchanged. It never runs `incremental_vacuum`, so its prunes leave the freed pages on the file's free list, as on a ledger it created. | Supported. Not a one-way step: no version is raised, and an existing ledger is never converted (an operator can, once, with `VACUUM`; see [Backup and recovery](../operate/backup-and-recovery.md#the-files-size-after-a-prune)). | Yes: every SQLite ledger the current build writes is in this mode, so the `ledger-sqlite` forward cell runs the previous release on one |
+| A SQLite ledger created in `auto_vacuum = INCREMENTAL` mode (v0.12.0, [#726](https://github.com/allamiro/vtop-engine/issues/726)) | Opens, reads and writes it as any other: the mode is a SQLite file-header setting every SQLite release since 3.4 (2007, which added incremental vacuum) honours, not part of the ledger's schema, and `PRAGMA user_version` is unchanged. It never runs `incremental_vacuum`, so its prunes leave the freed pages on the file's free list, as on a ledger it created. | Supported. Not a one-way step: no version is raised, and an existing ledger is never converted (an operator can, once, with `VACUUM`; see [Backup and recovery](../operate/backup-and-recovery.md#the-files-size-after-a-prune)). | Yes: every SQLite ledger the current build creates is in this mode, so the `ledger-sqlite` forward cell runs the previous release on one |
 | A Kafka progress marker with a `topic_id` | Ignores the key. It resumes a partition from the newest committed row, as it always did, and its pruning keeps that row. | Supported: an optional field in an unhashed document, read as unknown when absent. | No |
 | A ledger row in a state, or of a source type, N-1 does not know | Fails closed. | One-way: needs a marker or version bump, so the refusal comes at startup and not mid-run. | No |
 | A `0.4` manifest (the default writer from v0.12.0) | v0.8.0 and later verify it; v0.7.0 and earlier report it as tampered. | The documented cutoff. Archives are never rewritten; set `write_version: "0.3"` to stop writing more. | Yes: v0.7.0, and v0.8.0 and later (the `manifest` cell of the Compat workflow) |

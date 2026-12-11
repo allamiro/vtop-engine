@@ -7,8 +7,9 @@
 #                       SECURITY.md keeps the parts the policy needs, that
 #                       every copied release version names Cargo.toml's, and
 #                       that the README and the pages claim no more than the
-#                       component status table says, and that every piece of
-#                       evidence the 1.0 release gate names exists.
+#                       component status table says (and that its open
+#                       criteria name only open issues), and that every piece
+#                       of evidence the 1.0 release gate names exists.
 #   push to main        the same build, then deploy to GitHub Pages.
 #   workflow_dispatch   rebuild and redeploy main by hand.
 #
@@ -88,12 +89,15 @@ concurrency:
   group: docs-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   build:
     name: build (mkdocs --strict)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # The release gate check reads issues, pull requests and CI runs.
+    # The release gate check reads issues, pull requests and CI runs; the
+    # component status check reads issues and pull requests.
     permissions:
       contents: read
       issues: read
@@ -128,10 +132,15 @@ jobs:
           python -m unittest discover -s scripts/tests -p 'test_check_release_versions.py' -v
           python scripts/check-release-versions.py
 
+      # --online also checks that every #N on an "Open criteria" line is an
+      # open issue and every PR #N a merged pull request, so a fixed bug or a
+      # closed issue is not left there as if it were still to do.
       - name: The README and the docs claim no more than the component status table
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python -m unittest discover -s scripts/tests -p 'test_check_component_status.py' -v
-          python scripts/check-component-status.py
+          python scripts/check-component-status.py --online
 
       # The 1.0 release gate (#741): every criterion of #714, its evidence and
       # its status. A named file, test, CI job or merged pull request must
@@ -161,7 +170,7 @@ jobs:
     name: deploy (GitHub Pages)
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       pages: write

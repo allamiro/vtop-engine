@@ -11,7 +11,7 @@ changes. The full rollout, grants and schema rules are in
 
 | Item | Notes |
 |---|---|
-| A supported PostgreSQL major | 14 to 18; 14 left upstream support on 2026-11-12 and is dropped at the next minor release. The list, and what CI runs on each, is in [Supported PostgreSQL versions](../POSTGRES_DEPLOYMENT.md#supported-postgresql-versions). |
+| A supported PostgreSQL major | 15 to 18. PostgreSQL 14 left upstream support on 2026-11-12 and is not supported from v0.12.0. The list, and what CI runs on each, is in [Supported PostgreSQL versions](../POSTGRES_DEPLOYMENT.md#supported-postgresql-versions). |
 | `vtopctl` with PostgreSQL support | The [container image](../install/container.md) includes it from the release after v0.10.2. The release binaries do not: build with `cargo build --release --locked -p vtop-cli --features postgres` ([Build from source](../install/from-source.md)). |
 | PostgreSQL over TLS | Every connection that is not loopback or a Unix socket must use `sslmode=verify-full`, with `sslrootcert` for a private CA. |
 | Three database identities | A **migration** identity that owns the schema, a **runtime** identity for the engine (`SELECT, INSERT, UPDATE` on `batches`), and a **maintenance** identity for pruning (`SELECT, DELETE`). |
@@ -83,16 +83,21 @@ changes. The full rollout, grants and schema rules are in
     writes its own digest (the last, empty pass writes none). Candidates are
     re-checked when they are deleted, so a pass can delete fewer than it
     listed. A candidate that fails the re-check is kept on purpose, not left
-    behind: one that has since become the newest committed row for its path or
-    partition, for example, is the row recovery reads its cursor from. It is
+    behind: one that has since become the row recovery reads its cursor from,
+    for example the newest committed row for its path, or, for Kafka, the
+    committed row with the highest end offset for its topic, partition and
+    group (not necessarily the newest one). It is
     in that pass's digest, and it stays in the ledger until a newer row
     commits after it and a later run finds it eligible again. A pass that
     deleted fewer than the limit for this reason also ends the loop, so rows
     beyond its list wait for the next scheduled run. Small passes keep each
     digest, and each hold of the table, small.
 
-    Keep autovacuum on for `batches`: on PostgreSQL the table's files level
-    off at their largest size rather than shrink.
+    Keep autovacuum on for `batches`: it makes deleted rows' space reusable,
+    so the table's files level off rather than grow. It gives back only the
+    empty pages at the end of the table (`vacuum_truncate`, on by default);
+    to return the rest, the table must be rewritten (`VACUUM FULL` or
+    `pg_repack`, under a lock).
 
 ## Verify it works
 

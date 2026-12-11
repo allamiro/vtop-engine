@@ -994,9 +994,12 @@ seams rather than reimplementing them:
 # CI (small suite; also in workspace test)
 cargo test -p vtop-broker --test data_plane_fault_harness --locked
 
-# Extended nightly-style matrix
+# Extended matrix (the #[ignore]d tests)
 cargo test -p vtop-broker --test data_plane_fault_harness --locked -- --ignored
 ```
+
+The extended matrix runs nightly in `.github/workflows/extended-tests.yml`
+(and on dispatch); a scheduled failure files or updates an issue.
 
 Failed runs print `seed=…` and are replayable with the same seed. A full
 10k-scenario combinatorial matrix and sealed-segment transfer faults remain

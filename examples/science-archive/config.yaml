@@ -1,0 +1,87 @@
+# VTOP Engine: an archive of instrument and observational data files in
+# S3-compatible storage. The guide is docs/operate/science-archive.md; every
+# key is on docs/configure/reference.md.
+#
+# What this profile gives: each finished data file is archived as one object
+# holding its exact bytes, so the SHA-256 in its manifest is the `sha256sum`
+# of the file (crates/vtop-cli/tests/whole_file_source_digest.rs). The file's
+# position is committed only after the store has proved it holds those bytes,
+# under a retention lock and a legal hold, encrypted with a named KMS key.
+# A scheduled `vtopctl scrub` checks it again afterwards (the guide).
+#
+# Check it without contacting anything:
+#   vtopctl validate --config examples/science-archive/config.yaml --strict --print-effective
+#
+# Secrets (access keys, the manifest key) are never placed in this file.
+config_version: 1
+
+engine:
+  name: vtop-science-archive
+  tenant: default
+  state_store: "sqlite:///var/lib/vtop/state/vtop-state.db"
+  work_dir: /var/lib/vtop/work
+  # Durable: the scrub and the coverage audit read pruned rows from here.
+  ledger_digest_dir: /var/lib/vtop/ledger-digests
+  log_level: INFO
+
+batching:
+  # In whole_file mode this is the largest data file that can be archived; a
+  # larger one is refused on every pass and never archived. Each file is read
+  # into memory whole: size memory as the guide says before raising it.
+  max_bytes: 104857600
+  max_records: 10000
+  max_batch_age_seconds: 60
+  max_concurrent_batches: 4
+
+# Stored as written by the instrument, so the manifest's SHA-256 is the file's.
+compression:
+  type: none
+
+checksum:
+  algorithm: sha256
+
+manifest:
+  write_version: "0.4"
+  verification_receipts: true
+  mac:
+    active: archive-2026
+    keys:
+      - {id: archive-2026, file: /run/secrets/vtop-manifest-mac}
+
+sources:
+  file:
+    enabled: true
+    # Only finished files: the acquisition software writes each file under
+    # a staging directory on the same filesystem and renames it in here.
+    paths:
+      - /srv/instrument/outbox/**/*
+    whole_file: true
+    # The data stays on the instrument side until the scrub has passed.
+    delete_after_commit: false
+
+upload:
+  backend: s3_native
+  bucket: science-archive
+  prefix: ""
+  region: us-east-1
+  # For an S3-compatible store other than AWS, name its endpoint:
+  # endpoint_url: https://s3.storage.example.internal
+  # force_path_style: true
+  verify_tls: true
+  # Object Lock is enabled only when a bucket is created: create it yourself.
+  create_bucket: false
+  require_strong_verification: true
+  require_object_versioning: true
+  # One PUT per object, verified by the store's own SHA-256 (see the guide).
+  multipart_threshold_bytes: 134217728
+  object_lock:
+    # governance: a principal with s3:BypassGovernanceRetention can still
+    # shorten it. compliance: nobody can, until the date passes.
+    mode: governance
+    retain_days: 3650
+    # No end date: stays until someone with s3:PutObjectLegalHold removes it.
+    legal_hold: true
+  server_side_encryption:
+    mode: sse-kms
+    kms_key_id: arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+    bucket_key: true

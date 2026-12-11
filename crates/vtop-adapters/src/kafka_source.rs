@@ -11,6 +11,7 @@ use crate::base::{
 use async_trait::async_trait;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::Message;
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::Offset;
@@ -2584,6 +2585,117 @@ impl KafkaSource {
     }
 }
 
+/// What one pass's poll loop saw, when it ended without failing the pass.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PollPass {
+    /// Messages handed to the pass, kept or not.
+    messages: usize,
+    /// Transport error events drained from the queue and passed over.
+    transport_errors: usize,
+}
+
+/// Why one pass's poll loop failed the pass.
+#[derive(Debug)]
+enum PollPassError {
+    /// `poll` returned an error that ends the pass: a fatal one, one that is
+    /// not about the connection, or transport errors with no message at all
+    /// (the broker is still unreachable). `transport_errors` counts the
+    /// transport error events the pass drained, this one included if it is
+    /// one.
+    Poll {
+        error: KafkaError,
+        transport_errors: usize,
+    },
+    /// The pass refused a message it was handed.
+    Message(VtopError),
+}
+
+impl PollPassError {
+    /// The count and the reconnect note go only on a transport error: a
+    /// fatal or other error that ended the pass after some is not one
+    /// librdkafka recovers from on its own (review of #1021).
+    fn into_source_error(self) -> VtopError {
+        match self {
+            PollPassError::Poll {
+                error,
+                transport_errors,
+            } if transport_errors > 1 && is_transport_error(&error) => VtopError::Source(format!(
+                "kafka poll error: {error} ({transport_errors} transport error events this pass; \
+                 librdkafka reconnects on its own)"
+            )),
+            PollPassError::Poll { error, .. } => {
+                VtopError::Source(format!("kafka poll error: {error}"))
+            }
+            PollPassError::Message(e) => e,
+        }
+    }
+}
+
+/// An error event librdkafka reports while a broker connection is down or
+/// being re-established. They are not fatal: librdkafka reconnects on its
+/// own, and one is queued for every failed connect, so an outage leaves a
+/// backlog of them on the consumer queue that outlives it.
+fn is_transport_error(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::MessageConsumption(
+            RDKafkaErrorCode::BrokerTransportFailure
+                | RDKafkaErrorCode::AllBrokersDown
+                | RDKafkaErrorCode::Resolve
+        )
+    )
+}
+
+/// One pass's poll loop: hands every message `poll` returns before
+/// `deadline` to `on_message`, which answers whether the pass is full.
+///
+/// A transport error event does not end the pass: it is counted and the loop
+/// polls on, so a backlog queued during an outage is drained within one pass
+/// (bounded by `deadline`) instead of one event per pass. The pass still
+/// fails if it drained transport errors and was handed no message, so an
+/// outage that has not ended is reported as before. Any other error, fatal
+/// or not, ends the pass at once, as it always did.
+fn poll_pass<M>(
+    mut poll: impl FnMut(Duration) -> Option<KafkaResult<M>>,
+    deadline: Instant,
+    mut on_message: impl FnMut(M) -> Result<bool, VtopError>,
+) -> Result<PollPass, PollPassError> {
+    let mut seen = PollPass::default();
+    let mut last_transport_error = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match poll(remaining) {
+            Some(Ok(msg)) => {
+                seen.messages += 1;
+                if on_message(msg).map_err(PollPassError::Message)? {
+                    break;
+                }
+            }
+            Some(Err(error)) if is_transport_error(&error) => {
+                seen.transport_errors += 1;
+                last_transport_error = Some(error);
+            }
+            Some(Err(error)) => {
+                return Err(PollPassError::Poll {
+                    error,
+                    transport_errors: seen.transport_errors,
+                });
+            }
+            None => break, // no more messages within the wait window
+        }
+        if remaining.is_zero() {
+            break;
+        }
+    }
+    match last_transport_error {
+        Some(error) if seen.messages == 0 => Err(PollPassError::Poll {
+            error,
+            transport_errors: seen.transport_errors,
+        }),
+        _ => Ok(seen),
+    }
+}
+
 /// The partition ids a metadata request lists for `topic`; empty when the
 /// broker does not list the topic or lists it without partitions.
 fn fetch_partition_ids(consumer: &BaseConsumer, topic: &str) -> Result<Vec<i32>, VtopError> {
@@ -3469,22 +3581,23 @@ impl SourceAdapter for KafkaSource {
         let mut must_reassign = false;
         let mut poll_source_failed = false;
         let deadline = std::time::Instant::now() + max_wait;
-        loop {
-            if acc.all_full(assigned_topics) {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            match consumer.poll(remaining) {
-                Some(Ok(msg)) => {
+        // Cursors are only advanced AFTER the loop, so failing the whole pass
+        // below abandons nothing: every accumulated offset is re-read on the
+        // next cycle.
+        let polled = if acc.all_full(assigned_topics) {
+            Ok(PollPass::default())
+        } else {
+            poll_pass(
+                |wait| consumer.poll(wait),
+                deadline,
+                |msg| {
                     // A message for a topic we did not assign should be
                     // impossible; dropping it silently would lose data, so
                     // fail loudly (cursors have not advanced — nothing is
-                    // abandoned).
+                    // abandoned). librdkafka did advance its internal
+                    // delivery head; the failed pass below rebuilds the next
+                    // assignment from VTOP's unchanged cursors.
                     let Some(&idx) = topic_index.get(msg.topic()) else {
-                        // librdkafka did advance its internal delivery head.
-                        // Since this pass returns no results, rebuild the next
-                        // assignment from VTOP's unchanged cursors.
-                        self.assigned.clear();
                         return Err(VtopError::Source(format!(
                             "kafka poll returned unassigned topic {}",
                             msg.topic()
@@ -3560,22 +3673,34 @@ impl SourceAdapter for KafkaSource {
                         }
                         paused[idx] = true;
                     }
-                }
-                // Cursors are only advanced AFTER the loop, so failing the
-                // whole pass here abandons nothing: every accumulated offset is
-                // re-read on the next cycle.
-                Some(Err(e)) => {
-                    // A prior message in this pass may already have advanced
-                    // librdkafka beyond VTOP's unchanged cursor. Force the
-                    // next pass to assign from the cursor instead of retaining
-                    // that delivery position.
-                    self.assigned.clear();
-                    return Err(VtopError::Source(format!("kafka poll error: {e}")));
-                }
-                None => break, // no more messages within the wait window
+                    Ok(acc.all_full(assigned_topics))
+                },
+            )
+        };
+        match polled {
+            Ok(PollPass {
+                transport_errors: 0,
+                ..
+            }) => {}
+            Ok(pass) => {
+                // librdkafka queues one error event per failed connect while
+                // the broker is unreachable, and they are still queued when it
+                // comes back. Ending the pass at the first of them made
+                // recovery take one cycle per queued event (minutes after a
+                // 20 s partition); they are drained here instead.
+                tracing::info!(
+                    transport_errors = pass.transport_errors,
+                    messages = pass.messages,
+                    "kafka source passed over transport error events queued during a broker outage and read on"
+                );
             }
-            if remaining.is_zero() {
-                break;
+            Err(failure) => {
+                // A prior message in this pass may already have advanced
+                // librdkafka beyond VTOP's unchanged cursor. Force the next
+                // pass to assign from the cursor instead of retaining that
+                // delivery position.
+                self.assigned.clear();
+                return Err(failure.into_source_error());
             }
         }
         let total_records = acc.total_records;
@@ -4040,6 +4165,185 @@ mod tests {
 
     /// A 250ms pass, the engine's default poll window.
     const PASS: Duration = Duration::from_millis(250);
+
+    /// How many times the queue was polled.
+    type Polls = std::rc::Rc<std::cell::Cell<usize>>;
+
+    /// A consumer queue that hands back `events` in order, then nothing.
+    fn queue(
+        events: Vec<KafkaResult<i64>>,
+    ) -> (impl FnMut(Duration) -> Option<KafkaResult<i64>>, Polls) {
+        let polls = Polls::default();
+        let counted = polls.clone();
+        let mut events = std::collections::VecDeque::from(events);
+        let poll = move |_: Duration| {
+            counted.set(counted.get() + 1);
+            events.pop_front()
+        };
+        (poll, polls)
+    }
+
+    fn transport(code: RDKafkaErrorCode) -> KafkaResult<i64> {
+        Err(KafkaError::MessageConsumption(code))
+    }
+
+    /// The soak smoke run behind this (Refs #726): a 20 s partition between
+    /// the engine and the broker left ~390 `BrokerTransportFailure` events
+    /// queued, each ended a pass, and the engine read nothing for four
+    /// minutes after the broker was back. The whole backlog is drained in one
+    /// pass and the records behind it are read by that same pass.
+    #[test]
+    fn a_backlog_of_transport_errors_is_drained_in_one_pass_and_the_records_behind_it_read() {
+        let mut events: Vec<KafkaResult<i64>> = (0..390)
+            .map(|_| transport(RDKafkaErrorCode::BrokerTransportFailure))
+            .collect();
+        events.push(transport(RDKafkaErrorCode::AllBrokersDown));
+        events.push(transport(RDKafkaErrorCode::Resolve));
+        events.extend([Ok(100), Ok(101), Ok(102)]);
+        let (poll, polls) = queue(events);
+        let mut read = Vec::new();
+        let pass = poll_pass(poll, Instant::now() + PASS, |offset| {
+            read.push(offset);
+            Ok(false)
+        })
+        .expect("a backlog of transport errors does not fail the pass");
+        assert_eq!(read, vec![100, 101, 102]);
+        assert_eq!(
+            pass,
+            PollPass {
+                messages: 3,
+                transport_errors: 392
+            }
+        );
+        // Every queued event, and the empty poll that ended the pass.
+        assert_eq!(polls.get(), 392 + 3 + 1);
+    }
+
+    /// Transport errors with no message behind them mean the broker is still
+    /// unreachable: the pass fails, as it did before, after draining them.
+    #[test]
+    fn transport_errors_with_no_message_still_fail_the_pass() {
+        let (poll, polls) = queue(
+            (0..5)
+                .map(|_| transport(RDKafkaErrorCode::BrokerTransportFailure))
+                .collect(),
+        );
+        let failed = poll_pass(poll, Instant::now() + PASS, |_| Ok(false))
+            .expect_err("an outage that has not ended fails the pass");
+        assert_eq!(polls.get(), 6);
+        assert!(matches!(
+            failed,
+            PollPassError::Poll {
+                error: KafkaError::MessageConsumption(RDKafkaErrorCode::BrokerTransportFailure),
+                transport_errors: 5,
+            }
+        ));
+        let text = failed.into_source_error().to_string();
+        assert!(text.contains("kafka poll error"), "{text}");
+        assert!(text.contains("5 transport error events"), "{text}");
+    }
+
+    /// A fatal error, or one that is not about the connection, ends the pass
+    /// at once, even after transport errors and messages: nothing past it is
+    /// polled.
+    #[test]
+    fn a_fatal_or_other_error_still_ends_the_pass_at_once() {
+        for stop in [
+            KafkaError::MessageConsumptionFatal(RDKafkaErrorCode::BrokerTransportFailure),
+            KafkaError::MessageConsumption(RDKafkaErrorCode::NotCoordinator),
+        ] {
+            let (poll, polls) = queue(vec![
+                transport(RDKafkaErrorCode::BrokerTransportFailure),
+                Ok(7),
+                Err(stop),
+                Ok(8),
+            ]);
+            let mut read = Vec::new();
+            let failed = poll_pass(poll, Instant::now() + PASS, |offset| {
+                read.push(offset);
+                Ok(false)
+            })
+            .expect_err("a non-transport error fails the pass");
+            assert_eq!(read, vec![7]);
+            assert_eq!(polls.get(), 3, "nothing is polled past the error");
+            assert!(matches!(
+                failed,
+                PollPassError::Poll {
+                    transport_errors: 1,
+                    ..
+                }
+            ));
+        }
+    }
+
+    /// Review of #1021: a fatal or other error that ends a pass after
+    /// several transport errors is reported as itself, without the note that
+    /// librdkafka reconnects on its own.
+    #[test]
+    fn a_fatal_or_other_error_after_transport_errors_is_not_called_recoverable() {
+        for stop in [
+            KafkaError::MessageConsumptionFatal(RDKafkaErrorCode::BrokerTransportFailure),
+            KafkaError::MessageConsumption(RDKafkaErrorCode::NotCoordinator),
+        ] {
+            let (poll, _) = queue(vec![
+                transport(RDKafkaErrorCode::BrokerTransportFailure),
+                transport(RDKafkaErrorCode::AllBrokersDown),
+                Err(stop),
+            ]);
+            let failed = poll_pass(poll, Instant::now() + PASS, |_| Ok(false))
+                .expect_err("a non-transport error fails the pass");
+            assert!(matches!(
+                failed,
+                PollPassError::Poll {
+                    transport_errors: 2,
+                    ..
+                }
+            ));
+            let text = failed.into_source_error().to_string();
+            assert!(text.contains("kafka poll error"), "{text}");
+            assert!(!text.contains("reconnects on its own"), "{text}");
+            assert!(!text.contains("transport error events"), "{text}");
+        }
+    }
+
+    /// Draining is bounded by the pass's deadline: past it, one event is
+    /// taken and the pass ends, and the rest wait for the next pass.
+    #[test]
+    fn draining_stops_at_the_deadline() {
+        let (poll, polls) = queue(
+            (0..1000)
+                .map(|_| transport(RDKafkaErrorCode::BrokerTransportFailure))
+                .collect(),
+        );
+        let failed =
+            poll_pass(poll, Instant::now(), |_| Ok(false)).expect_err("no message was read");
+        assert_eq!(polls.get(), 1);
+        assert!(matches!(
+            failed,
+            PollPassError::Poll {
+                transport_errors: 1,
+                ..
+            }
+        ));
+    }
+
+    /// A full pass still stops at the message that filled it, and a message
+    /// the pass refuses still fails it.
+    #[test]
+    fn a_full_pass_stops_and_a_refused_message_fails_it() {
+        let (poll, polls) = queue(vec![Ok(1), Ok(2), Ok(3)]);
+        let pass = poll_pass(poll, Instant::now() + PASS, |offset| Ok(offset == 2))
+            .expect("a full pass is not a failure");
+        assert_eq!(pass.messages, 2);
+        assert_eq!(polls.get(), 2);
+
+        let (poll, _) = queue(vec![Ok(1)]);
+        let failed = poll_pass(poll, Instant::now() + PASS, |_| {
+            Err(VtopError::Source("unassigned".into()))
+        })
+        .expect_err("a refused message fails the pass");
+        assert!(matches!(failed, PollPassError::Message(_)));
+    }
 
     /// #623, hypothesis 1: one partition stops delivering while the others
     /// carry traffic. The retry this replaced re-assigned only after a pass

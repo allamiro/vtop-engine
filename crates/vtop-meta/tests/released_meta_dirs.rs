@@ -27,7 +27,7 @@ use vtop_meta::{
 };
 
 /// The tags with a fixture, with the highest feature level each accepted.
-const RELEASES: &[(&str, u32)] = &[("v0.8.0", 7), ("v0.9.0", 7), ("v0.10.1", 8)];
+const RELEASES: &[(&str, u32)] = &[("v0.8.0", 7), ("v0.9.0", 7), ("v0.10.1", 8), ("v0.11.2", 9)];
 
 fn fixture_root(tag: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

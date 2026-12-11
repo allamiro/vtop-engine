@@ -207,7 +207,8 @@ after the round; the results above are unchanged, and a fix that changes a measu
   gap is about 30 ms. That column appears to include records acknowledged after the fault. It did: "before" was
   selected by each record's due time, and VTOP, acknowledging about 4,250 of the offered 5,000 records/s in the
   10 s before the fault (`timeline.csv`), was seconds behind its schedule at the fault. Fixed in the harness: "before" is now what was acknowledged
-  before the fault, and the rest counts after. Needs a re-run; the offered rate above VTOP's capacity is a separate
+  before the fault, and "after" is what was acknowledged at or after the fault and was due before the post-fault
+  window closed. Needs a re-run; the offered rate above VTOP's capacity is a separate
   matrix decision.
 - In #748, crash-K2 never fires on VTOP: the bucket-create 409 is counted as a PUT. Fixed in the harness: the tap
   counts object PUTs only. VTOP's crash-K2 cell needs a re-run.
