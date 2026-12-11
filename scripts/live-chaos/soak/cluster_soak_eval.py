@@ -421,6 +421,12 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
         _json(paths["history-check.json"], None),
     )
     verdict["inputs"] = {name: sha256_of(path) for name, path in paths.items()}
+    # What was soaked (cluster_soak.py binaries): a release's tag and archive
+    # digest, or a build. Not a criterion; the verdict names what it is about.
+    soaked = run_dir / "binaries.json"
+    verdict["soaked"] = _json(soaked, None)
+    if soaked.exists():
+        verdict["inputs"]["binaries.json"] = sha256_of(soaked)
     return verdict
 
 

@@ -192,7 +192,7 @@ jobs:
             # vtopctl, on nearly every Rust PR. A change elsewhere in the
             # closure is tested on every major by the nightly run of
             # postgres-matrix.yml. That file is not listed: a change to it
-            # runs all five majors through its own pull_request trigger.
+            # runs all four majors through its own pull_request trigger.
             postgres:
               - 'crates/vtop-state/**'
               - 'crates/vtop-core/**'
@@ -2936,16 +2936,17 @@ jobs:
   # SQLite, and its DB-level invariant trigger must reject a bypass, with
   # `vtopctl migrate`, a ledger restore and the engine's recovery (#723).
   # The jobs and the pinned images live in postgres-matrix.yml, which also
-  # runs all five supported majors nightly. Here, on a change the `postgres`
+  # runs all four supported majors nightly. Here, on a change the `postgres`
   # filter matches, it runs the oldest and the newest: their checks are
-  # named `postgres / postgres backend (battery) (pg 14)` and `(pg 18)`.
+  # named `postgres / postgres backend (battery) (pg 15)` and `(pg 18)`.
+  # PostgreSQL 14 was dropped for v0.12.0, after its upstream end of life.
   postgres:
     name: postgres
     needs: changes
     if: needs.changes.outputs.postgres == 'true'
     uses: ./.github/workflows/postgres-matrix.yml
     with:
-      majors: '["14","18"]'
+      majors: '["15","18"]'
 
   # #723, opt-in: the same tests against a managed PostgreSQL service (RDS,
   # Cloud SQL, ...). It needs a throwaway instance and repository secrets,

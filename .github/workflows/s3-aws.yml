@@ -133,6 +133,14 @@ jobs:
       # then with AWS_REQUEST_CHECKSUM_CALCULATION=when_required, a client
       # setting many deployments use with third-party stores, recorded beside
       # them (when_required-aws.jsonl).
+      #
+      # live_s3_multipart_resume's three fault-injection cases run here too
+      # (gate row B1): the test makes its forwarder the process's HTTP proxy,
+      # so the backend signs the store's own host, and the forwarder relays
+      # each request to AWS over TLS, verified against the runner's trust
+      # store. The plaintext hop is loopback only, and each case first
+      # proves the SDK sends through the forwarder before it signs a request
+      # for AWS.
       - name: Run the live tests, in both checksum modes
         run: |
           set -uo pipefail

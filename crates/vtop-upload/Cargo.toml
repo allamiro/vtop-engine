@@ -50,3 +50,10 @@ syn = { workspace = true }
 quote = { workspace = true }
 # Which S3 server a live test runs against, and what it expects of it (#722).
 vtop-s3-testkit = { workspace = true }
+# The multipart resume tests' forwarder reaches a store over TLS (AWS, gate
+# row B1), verified against the system trust store, and its own tests check
+# that hop against a loopback store with a certificate they make. All three
+# are already in the tree (vtop-observe, vtop-meta).
+hyper-rustls = { workspace = true }
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
