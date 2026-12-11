@@ -344,7 +344,7 @@ The limits that matter most when evaluating it:
   million files is built, and no run is committed
   ([sizing](docs/operate/sizing.md)).
 
-Data-safety bugs were still being found as late as November 2026; each one is
+Data-safety bugs were still being found as late as December 2026; each one is
 in the [data-safety register](docs/reference/data-safety-register.md). Keep the
 source data until a scrub of the archive passes.
 
@@ -409,7 +409,7 @@ If you use VTOP Engine in research, please cite it. GitHub's **Cite this reposit
   author  = {Suliman, Tamir},
   title   = {{VTOP Engine: Verified Telemetry Object Protocol Engine}},
   year    = {2026},
-  version = {0.12.0-rc.2},
+  version = {0.12.0-rc.3},
   url     = {https://github.com/allamiro/vtop-engine},
   license = {AGPL-3.0-only}
 }

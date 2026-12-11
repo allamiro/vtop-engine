@@ -1702,10 +1702,79 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
   - #714: VTOP remains a prototype.
 - **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
 
+## v0.12.0-rc.3 — a Kafka source that reads again as soon as a broker outage ends, and soaks that run the published release
+
+The third release candidate of v0.12.0, published as a GitHub pre-release: the container image's `latest` tag stays on v0.11.2. It carries what was merged to `main` after v0.12.0-rc.2. VTOP is still a prototype: the bar for calling it more is #714. The [release gate](reference/release-gate.md), re-evaluated for this candidate, says where each criterion stands.
+
+**Upgrade note: PostgreSQL 14 is no longer supported.** Move a ledger on PostgreSQL 14 to PostgreSQL 15 or later before upgrading to this release (details below).
+
+- **PostgreSQL 14 is no longer supported (#1009).** It left upstream support on 2026-11-12. v0.11.0 kept it and, as [Supported PostgreSQL versions](POSTGRES_DEPLOYMENT.md#supported-postgresql-versions) promised, v0.12.0 drops it: the state-store matrix runs PostgreSQL 15 to 18, nightly, and 15 and 18 on pull requests. The engine does not check the server's major when it connects, so it still starts against PostgreSQL 14, untested there. Moving a ledger between majors (`pg_upgrade`, or a dump from one major restored into another) is PostgreSQL's own procedure and is not covered by the matrix. A SQLite ledger is not affected.
+- **Kafka source: reading resumes as soon as a broker outage ends (#1021).**
+  - While the engine is cut off from its brokers, librdkafka queues a transport error event (broker transport failure, all brokers down, a failed resolve) for each connection attempt that fails. A read pass ended at the first such event, so it consumed one per read cycle, and after the outage the source worked through the backlog one cycle at a time before it read a record. In a soak smoke run, a 20-second partition between the engine and the broker left the engine reading nothing for about four minutes.
+  - A pass now drains those events, which librdkafka treats as non-fatal (it reconnects on its own), and reads the records behind them in the same pass, within the pass's existing deadline. It logs one info line with the count. A pass that drains transport errors and gets no record still fails, as before, because the broker is still unreachable; a fatal or any other error still ends the pass at once.
+  - The soak smoke that found the stall passed on the fix's final head.
+  - The stall delayed reading and lost nothing: Kafka offsets are still committed only after the batch is `VERIFIED`, and the source's cursors and offset commits are unchanged.
+- **Security tests: seven test gaps in the threat map closed (refs #730).** Section 17.9 of the [security model](SECURITY_MODEL.md) now lists five gaps (A14, K2, K8, S2 and the new R8). None of this is an independent review, which has not been commissioned (#730).
+  - CI fails a workflow action that is not pinned to a full commit SHA with its version beside it (A23), and a rendered Helm chart whose pod or container can run as root, write its root filesystem, escalate privilege or add a capability; the image's configured user is checked not to be root (A24) (#1006). No chart template or value changes.
+  - The Kafka gateway closes a silent session at its idle timeout and frees the slot (K5), and answers a Metadata request that repeats a topic name with one entry per name (K9) (#1008).
+  - On the cluster planes: a TLS peer outside a range's followers and `transfer_peers` is refused a sealed-segment transfer (R2); a native session over `max_sessions` is refused and counted (N5); the metadata and replica planes refuse a client with no certificate or one from another CA (T1) (#1011). A new row, R8, records a known gap: a replica-plane write is bound to the replica set and the granted epoch, not yet to the node that holds the range's lease.
+  - Tests and CI only: no product code changed.
+- **The local directory upload backend (`localfs`) is a preview, not experimental (#1017).** The two conditions its label waited on are met: a write is fsynced, renamed into place and its directory fsynced before it is reported done (#827, in v0.10.3; on Unix, which every release target is), and a power-loss test checks that against a model of what the disk keeps (#869). Preview means what it means for every preview component on [Component status](reference/component-status.md): built, tested and meant to ship, used with the source data retained and a scheduled scrub, and it may still change in a minor release. It does not promise more durability than the filesystem and device give an `fsync`, support on a network or FUSE filesystem, retention or immutability (`upload.object_lock` stays refused for it), or a resumable large write. Not yet shown: a power cut on real hardware (the power-loss test is a model), an engine crash-sweep leg that archives to it, or what the syncs cost a write. It stays preview at 1.0. No code, config key or default changes.
+- **Docs that match the code (#1010).** Claims the code had moved past are corrected in the README, `docs/COMPARISON.md`, the known limitations, the data-safety register and the component status page (the Kafka-client failover figures with release binaries, the scale harness that exists but has no committed run, the soak's disk-full fault, the local directory backend's fsyncs). The docs build now asks GitHub about every reference on a component's *Open criteria* line and fails when it names a closed issue or an unmerged pull request.
+- **Soaks, smoke and nightly runs.**
+  - Both release-gating soaks can run the published release instead of a build of the checkout: the 72-hour engine soak pulls the release's image, pins it by digest and verifies its signature, and the cluster soak fetches the release's archive and checks it as the compatibility matrix does. Each records what it ran in its evidence (#1007; refs #726, #727).
+  - The cluster soak's 12-minute smoke runs nightly and on dispatch, on binaries built in release mode (#1019). One green night says nothing about how often it passes; it is not the 7-day evidence.
+  - The ignored data-plane fault matrix and the delete race stress test run nightly, the stress test on tmpfs, ext4 and overlay (#1012).
+  - A live-chaos lane runs the data-plane and Kafka-gateway scenarios with group commit on, nightly (#1018). It is evidence for #752; group commit stays off by default.
+  - The S3 multipart resume cases, which inject faults through a local forwarder, can run against a TLS store: the forwarder is the test process's HTTP proxy, so the backend signs the store's own host, and it relays each request over TLS verified against the system trust store. The AWS leg runs them at its next run; until then resume is shown on the lab's servers only (#1029).
+  - Every hosted Linux job runs on `ubuntu-24.04` instead of `ubuntu-latest`, whose 26.04 image on one of GitHub's fleets had no Ubuntu package source and failed the build-dependency step at random (#1026).
+  - A failing nightly (fuzz crash, compatibility matrix, extended tests) comments on an open tracking issue instead of opening a new one (#1027).
+- **Upgrade and compatibility tests (refs #743).**
+  - A rolling upgrade under load, nightly and on dispatch in the Compat workflow, never on a pull request (#1022). Live-chaos scenario 34 rolls three metadata voters and three data nodes, one at a time, from the previous release to this build, and from the one before through the previous one, while a producer writes, and requires every acknowledged record to read back byte for byte with both history checkers clean. An engine swap hands a released `vtopctl run`'s SQLite ledger, consumer group and bucket to this build while Kafka is written (the previous release stopped by `SIGKILL` with a batch in flight, the one before by `SIGTERM`), and requires the commit rule, a clean `audit-coverage --check-storage` and `scrub`, and every record in the store. All four legs passed in a dispatched run; a PostgreSQL ledger under an engine swap is not yet tested.
+  - Fixtures written by the v0.11.2 release binaries: a SQLite ledger, segment directories, a metadata directory at feature level 9 and 0.3 and 0.4 manifests with receipts, each with its provenance, read by this build's tests; and a workflow that writes a release's fixtures from its published, signature-checked binaries (#1024). No format is frozen by it.
+- **Guides.** For the file source's `whole_file` mode, a [verified migration](operate/verified-migration.md) of a finished file estate and a [science archive](operate/science-archive.md) for instrument data, each with an example profile, and a test that with `whole_file`, no compression and SHA-256 the archived object's digest is the source file's `sha256sum` (#1035). For edge sites, [industrial edge sites](deploy/industrial-edge.md) with an example profile and systemd limits, [OT network placement](deploy/ot-network-placement.md), and [store credentials, private CAs and proxies](deploy/store-identity.md), with tests that a `credential_process` profile signs the requests and that an `https://` store is reached through `HTTPS_PROXY` and trusted only by the CA `SSL_CERT_FILE` names (#1036). What each guide does not show is listed on its page and in the [known limitations](reference/limitations.md); the work they name is planned for v0.13 (below). No engine code, config key or default changes.
+- **Fixes from review findings left open on merged pull requests (#1028, #1030, #1031, #1032, #1033, #1034).** Each finding was checked against `main` and fixed, answered as already fixed, or declined with a reason. The ones that change what a binary does:
+  - Replica plane: a follower holding an acknowledged prefix ahead of a record it disputes truncates from the first differing record, not from the request's base, so it drops the record no quorum acknowledged and keeps the prefix; a round whose acknowledgement was lost is resent rather than pruned on reconnect, and a republished, unchanged mark is sent again (#1033).
+  - SQLite ledger: a prune pass with nothing to delete still returns free pages of a ledger created in `auto_vacuum = INCREMENTAL` (#1033).
+  - Metadata admin plane: a bootstrap or membership change sent in the request-id form `vtopctl meta` uses since #706 counts as a write, so a plaintext caller gets the anonymous-write warning the older forms get (#1033).
+  - File source, rotated files: a committed row is taken as this file renamed only when its directory is on the file's filesystem (a directory that is gone answers no). Inode numbers are per filesystem, and before, with patterns over more than one filesystem, a row from another one with the same inode number, whose first page and end page the file matched, could resume an unrelated file past bytes that were never archived. A file matched under two or more new names is resumed under none of them and read from byte 0, which can archive bytes twice but never skips any (#1030). This is a data-safety bug (a lost range, derived from the code, not observed), carried by v0.12.0-rc.1 and v0.12.0-rc.2; it is in the [data-safety register](reference/data-safety-register.md), and the quiet period restarts from 2026-12-08.
+  - `vtopctl meta audit-tail`: a read stopped at the page limit says nothing was written and gives the `--after-index` the read started from; it used to give the last index fetched, so a retry would have skipped the entries never exported (#1030). `vtopctl audit list` prints a line holding serde_json's reserved key exactly as stored (#1033).
+  - Kafka gateway: decompressing a gzip batch reads into one 64 KiB buffer and copies out only what each read returned, so a stream of many tiny gzip members no longer costs work quadratic in its output (#1028).
+  - The soak driver verifies a release image's signature before it runs the image's binary (#1034). The rest change tests, benchmark tooling, generated pages, CI and docs.
+- **Tests.** The data node's stream-wait tests hold their dead peers' ports for the whole test, so another test cannot bind the port and answer for a peer that should be down (#1016). That race failed the v0.12.0-rc.2 release run's test step; it is a test bug, and no product code changed.
+- **Benchmarks.** Every generated comparison page states that the maintainers of the other tools it names have not reviewed its configurations or results, where to send corrections, and where each tool's configuration is committed (#1013). No measured number changes.
+
+**Upgrading from v0.12.0-rc.2.** From v0.12.0-rc.1 or v0.11.2, read the [v0.12.0-rc.2](#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back) and [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
+
+- **Before upgrading: PostgreSQL 15 or later.** An engine whose ledger is on PostgreSQL 14 moves it to PostgreSQL 15 or later first (`pg_upgrade`, or a dump restored into the new major), then upgrades. The engine does not refuse a PostgreSQL 14 server; it is untested there. Nothing else in the ledger changes.
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and there is no feature level to raise.
+- **On the wire.** Nothing changes: no frame is added or changed on the native, replica, metadata or admin planes, and the Kafka gateway's protocol is as in v0.12.0-rc.2.
+- **One-way changes.** None. Installing the binary takes no one-way step: no schema marker, snapshot, Raft entry or ledger format changes.
+- **Config keys an engine older than v0.12.0-rc.3 ignores** (`scripts/config-keys-since.py v0.12.0-rc.2`): none. No `config.yaml` or `streams.yaml` key was added, and the cluster-plane role configs are as in v0.12.0-rc.2.
+- **Behaviour changes to check before upgrading.**
+  - Kafka source, during an outage that has not ended: a read pass now waits out its poll window while it drains transport error events, instead of failing on the first. It still fails, and the read-error metric and the `adapter read pass failed` warning still fire once per pass. When it drained more than one event and the error that ended the pass is itself a transport error, the error says how many (`kafka poll error: ... (N transport error events this pass; librdkafka reconnects on its own)`); a fatal or other error that ends a pass after transport errors is reported as itself, without the count or the reconnect note (#1030). After the outage, an info line, `kafka source passed over transport error events queued during a broker outage and read on`, counts what the recovering pass drained.
+  - The local directory backend's status label is `preview`; nothing it does changes.
+  - File source: a file found under two or more new names after a rotation is read from byte 0 under each, where an earlier build could resume one of them at a committed row's end (#1030). Expect duplicate objects for such a file, never a gap.
+  - `vtopctl meta audit-tail` stopped at its page limit: retry with the `--after-index` the error now gives (#1030).
+- **Not in this release.** Group commit on by default (#752). Who asked for a membership change, committed in the replicated log at a new feature level (#706).
+- **Helm chart 0.7.5** (from 0.7.4; `appVersion` 0.12.0-rc.3). No template or values change.
+- **Known open.**
+  - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
+    - A4: no full 24-hour chaos campaign has run with the fix for the metadata-leader election stalls (#991, in v0.12.0-rc.1). The row stays partial until one is green.
+    - A5: no fuzz nightly has run every target clean since the `audit_record` reader fix (#1004, in v0.12.0-rc.2). The row stays partial until one does.
+  - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry; that needs a new feature level and waits for it.
+  - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run. Both soaks can now run this release as published (#1007).
+  - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
+  - #743: no format is frozen yet.
+  - #752: group commit is off; its A/B on a release has not run.
+  - #596, #744, #746 and #747: the head-to-head and cross-product comparisons are not complete.
+  - #714: VTOP remains a prototype.
+- **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
+
 ## v0.12.0 and beyond
 
-**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 is: see the licence
-change in its notes above.
+**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2 and v0.12.0-rc.3 are:
+see the licence change in the v0.12.0-rc.2 notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
 against a release candidate (#726); a full 24-hour campaign that is green with
@@ -1720,34 +1789,6 @@ them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
 pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
-
-On `main` since v0.12.0-rc.2:
-
-- **The local directory upload backend (`localfs`) is a preview, not
-  experimental.** The two conditions its label waited on are met: a write is
-  fsynced, renamed into place and its directory fsynced before it is reported
-  done (#827, in v0.10.3; on Unix, which every release target is: elsewhere
-  the directory sync is a no-op), and a power-loss test checks that against a
-  model of what the disk keeps (#869). Preview means what it means for every
-  preview component on [Component status](reference/component-status.md):
-  built, tested and meant to ship, used with the source data retained and a
-  scheduled scrub, and it may still change in a minor release. It does not
-  promise more durability than the filesystem and device give an `fsync`,
-  support on a network or FUSE filesystem, retention or immutability
-  (`upload.object_lock` stays refused for it), or a resumable large write. Not
-  yet shown: a power cut on real hardware (the power-loss test is a model), an
-  engine crash-sweep leg that archives to it (its legs use MinIO), or what the
-  syncs cost a write. It stays preview at 1.0. No code, config key or default
-  changes.
-
-- **PostgreSQL 14 is no longer supported.** It left upstream support on
-  2026-11-12, v0.11.0 kept it, and, as
-  [Supported PostgreSQL versions](POSTGRES_DEPLOYMENT.md#supported-postgresql-versions)
-  promised, v0.12.0 drops it: the state-store matrix runs PostgreSQL 15 to
-  18, nightly, and 15 and 18 on pull requests. Upgrade note: move a ledger
-  on PostgreSQL 14 to 15 or later before upgrading to v0.12.0. The engine
-  does not check the server's major when it connects, so it still starts
-  against PostgreSQL 14, untested.
 
 ## Planned for v0.13
 
@@ -1783,30 +1824,6 @@ the first, which changes the read path and needs a crash-sweep test.
   default, refusing a class the configured verification or the scrub cannot
   read.
 
----
-
-## Versioning
-
-0.x. Minor versions may break compatibility. A release is published as a full
-GitHub release; a hyphenated version such as `0.12.0-rc.1` is published as a
-pre-release, and the container image's `latest` tag does not move to it. What each format promises, the rules for
-changing one, the deprecation notice and the path to 1.0 are in the
-[compatibility policy](reference/compatibility.md) (#743). **Upgrades are
-tested** (#291): CI proves a data directory written by the newest patch of
-each released minor series (v0.2+) opens under the current build, serves
-byte-exactly, and still serves after a restart; newly published tags join that
-matrix automatically. **Downgrades are not supported**, except for what the
-[compatibility matrix](reference/compatibility.md#downgrade) records for the
-previous release (the state ledger, its prune digests and the audit trail): a
-newer release's directory may hold artifacts an older release cannot
-interpret, and nothing else tests that path; going back means a fresh
-directory or a verified backup taken before the upgrade.
-
-Which releases get fixes, what a 0.x minor may break, and what 1.x will
-commit to are in [Versioning and support](SUPPORT.md).
-
-## Planned for v0.13
-
 Work that the v0.12 guides for edge sites name as missing
 ([industrial edge sites](deploy/industrial-edge.md#what-is-not-shown-yet)):
 
@@ -1831,3 +1848,25 @@ Work that the v0.12 guides for edge sites name as missing
   bytes per period and the times of day uploads may run, gating uploads and
   never commits, with read-back downloads counted in the budget and in a
   metric.
+
+---
+
+## Versioning
+
+0.x. Minor versions may break compatibility. A release is published as a full
+GitHub release; a hyphenated version such as `0.12.0-rc.1` is published as a
+pre-release, and the container image's `latest` tag does not move to it. What each format promises, the rules for
+changing one, the deprecation notice and the path to 1.0 are in the
+[compatibility policy](reference/compatibility.md) (#743). **Upgrades are
+tested** (#291): CI proves a data directory written by the newest patch of
+each released minor series (v0.2+) opens under the current build, serves
+byte-exactly, and still serves after a restart; newly published tags join that
+matrix automatically. **Downgrades are not supported**, except for what the
+[compatibility matrix](reference/compatibility.md#downgrade) records for the
+previous release (the state ledger, its prune digests and the audit trail): a
+newer release's directory may hold artifacts an older release cannot
+interpret, and nothing else tests that path; going back means a fresh
+directory or a verified backup taken before the upgrade.
+
+Which releases get fixes, what a 0.x minor may break, and what 1.x will
+commit to are in [Versioning and support](SUPPORT.md).
