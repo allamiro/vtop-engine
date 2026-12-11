@@ -14178,7 +14178,10 @@ mod tests {
 
         let (mut fs, recognised) = restart_over(&p("app.log*"), &[(at.clone(), row, size)], false);
         assert!(recognised.is_empty(), "{recognised:?}");
-        assert!(!fs.cursors.contains_key(&link), "app.log.link is not seeded");
+        assert!(
+            !fs.cursors.contains_key(&link),
+            "app.log.link is not seeded"
+        );
         // Nor does the first read of either resume it from `app.log`'s seed.
         for path in [&rotated, &link] {
             assert_eq!(
