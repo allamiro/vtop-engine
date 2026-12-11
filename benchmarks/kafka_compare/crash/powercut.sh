@@ -77,6 +77,9 @@ case "$command_name" in
 setup)
     size_mib="${3:?setup needs a size in MiB}"
     [[ ! -e "$state" ]] || die "$state exists: a flakey device is already set up for $root"
+    # The image sits next to <root>, so its parent must exist before truncate can create it (a fresh host
+    # has no /var/lib/kc599: the #752 A/B run on 2026-12-10 failed here before the first crash).
+    mkdir -p "$(dirname "$image")"
     truncate -s "${size_mib}M" "$image"
     loopdev="$(losetup --find --show "$image")"
     sectors="$(blockdev --getsz "$loopdev")"
@@ -126,7 +129,8 @@ leftovers)
     fi
     ;;
 status)
-    if [[ -f "$state" ]] && findmnt -n -o SOURCE "$root" 2>/dev/null | grep -q "/dev/mapper/${name}"; then
+    # Not a pipe: under pipefail, grep -q exiting first can fail findmnt with SIGPIPE and report "plain".
+    if [[ -f "$state" ]] && grep -q "/dev/mapper/${name}" <<<"$(findmnt -n -o SOURCE "$root" 2>/dev/null || true)"; then
         echo flakey
     else
         echo plain

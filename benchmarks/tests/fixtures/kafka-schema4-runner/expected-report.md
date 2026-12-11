@@ -8,7 +8,7 @@
 >
 > The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
 >
-> - Apache Kafka: files [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml)
+> - Apache Kafka: files [`benchmarks/kafka_compare/compose.kafka.yml`](../../benchmarks/kafka_compare/compose.kafka.yml), [`benchmarks/kafka_compare/compose.kafka.fsync-parity.yml`](../../benchmarks/kafka_compare/compose.kafka.fsync-parity.yml)
 > - VTOP: files [`benchmarks/kafka_compare/compose.vtop.yml`](../../benchmarks/kafka_compare/compose.vtop.yml), [`benchmarks/kafka_compare/vtop/follower-1.yaml`](../../benchmarks/kafka_compare/vtop/follower-1.yaml), [`benchmarks/kafka_compare/vtop/follower-2.yaml`](../../benchmarks/kafka_compare/vtop/follower-2.yaml), [`benchmarks/kafka_compare/vtop/leader.yaml`](../../benchmarks/kafka_compare/vtop/leader.yaml)
 > - Load client (both systems): files [`benchmarks/kafka_compare/run.py`](../../benchmarks/kafka_compare/run.py)
 

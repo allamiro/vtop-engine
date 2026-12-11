@@ -524,6 +524,41 @@ def test_a_refused_verify_fault_row_loads(tmp_path):
     assert all(r["config_sha256"] and "0 object GETs" in r["note"] for r in refused)
 
 
+def _fault_row(system, selected, read_back, past):
+    return {"cell": "verify-fault", "system": system, "status": "ok", "corrupted_objects": str(selected),
+            "corrupted_read_back": str(read_back), "corrupted_noticed": "0", "corrupted_committed_past": str(past)}
+
+
+def test_a_vtop_fault_row_that_read_back_none_of_its_selected_objects_is_not_scored():
+    from archive_compare.kind import unusable
+
+    # The v0.11.1 run: two objects selected for VTOP, none read back (it verified over HEAD), "2 committed past".
+    assert unusable(_fault_row("vtop", 2, 0, 2)) == "not exercised"
+    # Nothing selected, so nothing read back: that repetition did not test VTOP's verification either.
+    assert unusable(_fault_row("vtop", 0, 0, 0)) == "not exercised"
+    # Exercised: VTOP read the corrupted objects back, so its count stands.
+    assert unusable(_fault_row("vtop", 2, 2, 0)) is None
+    # A tool that never reads back is scored as the cell always scored it (faults.py).
+    assert unusable(_fault_row("vector", 1, 0, 1)) is None
+    assert unusable({**_fault_row("vtop", 2, 0, 2), "cell": "crash-K3"}) is None
+
+
+def test_the_committed_fault_run_does_not_rank_vtop_on_a_fault_it_never_saw():
+    from archive_compare.report import REPORT
+    from compare_common import report as creport
+
+    run_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "archive_compare",
+                           "results", "archive-time-kills-fault-v0111")
+    rows, env = schema.load_run(run_dir, KIND)
+    metric = next(m for c in REPORT.charts for m in c.metrics if m.id == "past")
+    profiles = {s: creport.primary_profile(env["plan"], s) for s in ("connect-lenses", "vector", "vtop")}
+    scores = creport.scoreboard(rows, KIND, [metric], list(profiles), profiles, REPORT.group_label)
+    assert [s.standing for s in scores] == ["no comparison"]
+    assert scores[0].vtop == "not exercised"
+    # The other tools' counts are still drawn.
+    assert scores[0].best == "connect-lenses" and scores[0].best_value == 1
+
+
 def test_the_taps_paths_and_trace_map_back_to_bucket_keys():
     assert faults.flipped_keys(["/bench/vtop/a.gz", "/other/x"], "bench") == {"vtop/a.gz"}
     trace = [{"t_start": "1.0", "method": "GET", "path": "/bench/vtop/a.gz", "flipped": "1"},

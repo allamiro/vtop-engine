@@ -574,10 +574,11 @@ def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str) -> dict:
     """Pull the release's image and pin it by the digest the registry served,
     so the soak layer is built over exactly that manifest, and say what was
     soaked. Before anything runs, the image must carry the tag's version label,
-    its vtopctl must report the tag's version, and `cosign` must verify its
-    signature against release.yml at this tag; any of them failing refuses the
-    run, so a release run is never recorded with an unknown version or an
-    unchecked signature."""
+    `cosign` must verify its signature against release.yml at this tag, and
+    only then is its vtopctl run, offline, and must report the tag's version;
+    any of them failing refuses the run, so a release run is never recorded
+    with an unknown version or an unchecked signature, and nothing from an
+    image whose signature does not verify is executed."""
     if not cosign:
         raise soak_lab.LabError(f"soaking {tag} needs cosign to verify its signature (--cosign PATH)")
     ref = release_image(tag)
@@ -606,6 +607,25 @@ def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str) -> dict:
         raise soak_lab.LabError(f"{pinned} has no {LABEL_VERSION} label; cannot tell it is {tag}")
     if str(labelled) not in (tag, version):
         raise soak_lab.LabError(f"{pinned} is labelled version {labelled!r}, not {tag}")
+    # The signature is verified before anything in the image is executed: an
+    # unsigned or substituted image carrying the right label must not run.
+    identity = f"{RELEASE_WORKFLOW}@refs/tags/{tag}"
+    result = lab.run(
+        [
+            cosign,
+            "verify",
+            pinned,
+            "--certificate-identity",
+            identity,
+            "--certificate-oidc-issuer",
+            RELEASE_ISSUER,
+        ],
+        300,
+    )
+    if not result.ok:
+        raise soak_lab.LabError(
+            f"the signature of {pinned} does not verify against {identity} (exit {result.code}): {result.text()[-400:]}"
+        )
     # The label is metadata; the binary the engine runs must say the same.
     want = f"vtopctl {version}"
     result = lab.docker("run", "--rm", "--network", "none", "--entrypoint", "vtopctl", pinned, "--version", timeout=300)
@@ -624,23 +644,6 @@ def resolve_release(lab: soak_lab.Lab, tag: str, cosign: str) -> dict:
         "binary_version": reported,
         "revision": labels.get(LABEL_REVISION),
     }
-    identity = f"{RELEASE_WORKFLOW}@refs/tags/{tag}"
-    result = lab.run(
-        [
-            cosign,
-            "verify",
-            pinned,
-            "--certificate-identity",
-            identity,
-            "--certificate-oidc-issuer",
-            RELEASE_ISSUER,
-        ],
-        300,
-    )
-    if not result.ok:
-        raise soak_lab.LabError(
-            f"the signature of {pinned} does not verify against {identity} (exit {result.code}): {result.text()[-400:]}"
-        )
     record["signature"] = f"verified: {identity}"
     return record
 

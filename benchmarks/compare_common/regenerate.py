@@ -19,7 +19,8 @@ hardware) is reported and skipped, and its output directory must then hold
 nothing: output with no run behind it is stale.
 
 The cross-product summary (`summary.py`, docs/benchmarks/comparison-summary.md
-and its charts) is written last, from the same committed runs, and is checked
+and its charts) is written last, from the same committed runs (every run of a
+kind, so a plan split over several runs is drawn whole), and is checked
 like any kind's output. Unlike a kind's page it exists with no run at all (every
 cell "not measured yet"), so a missing or hand-edited page is drift.
 """
@@ -127,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             raise kr.Refused("two runs write the same file, so only the last is checked: " + "; ".join(clashes))
         # The summary draws the same runs once more, in its own files.
         try:
-            written = summary.build({kind: runs[0] for kind, runs in all_runs.items() if runs}, REPO)
+            written = summary.build({kind: runs for kind, runs in all_runs.items() if runs}, REPO)
         except (schema.RunRefused, registry.RegistryError) as exc:
             raise kr.Refused(f"the summary cannot be drawn: {exc}") from exc
         for path in written:

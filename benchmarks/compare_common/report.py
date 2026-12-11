@@ -40,6 +40,7 @@ INK = "#0b0b0b"
 INK_2 = "#52514e"
 GRID = "#e2e1dc"
 LEVEL_BAND = 0.05  # within 5% of the best is "level"
+CROWDED_GROUPS = 4  # more cells than this on one axis: each tick label is split over lines
 
 
 class Metric(NamedTuple):
@@ -358,8 +359,13 @@ def draw_chart(plt, chart: Chart, rows, kind, systems, profiles, names, group_la
             ax.bar(x, stub_height, bar * 0.92, color="none", edgecolor=INK_2, hatch="///", linewidth=0.6, zorder=2)
             ax.text(x, stub_height, reason, ha="center", va="bottom", fontsize=6, color=INK_2, rotation=90)
         ax.set_xticks(range(len(group_list)))
-        ax.set_xticklabels([group_label(g[0], dict(zip(kind.variant_columns, g[1]))) for g in group_list],
-                           fontsize=7.5)
+        labels = [group_label(g[0], dict(zip(kind.variant_columns, g[1]))) for g in group_list]
+        if len(group_list) > CROWDED_GROUPS:
+            # More cells than fit one line each (the summary draws a split plan's cells together): one part of
+            # the label per line, smaller, so neighbouring labels do not run into each other.
+            ax.set_xticklabels([label.replace(", ", "\n") for label in labels], fontsize=6.5)
+        else:
+            ax.set_xticklabels(labels, fontsize=7.5)
         ax.set_ylim(0, (top or 1.0) * 1.25)
         ax.set_ylabel(metric.label, fontsize=8)
         ax.grid(axis="y", zorder=0)
