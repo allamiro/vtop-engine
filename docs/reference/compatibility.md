@@ -214,15 +214,25 @@ What is tested today:
   ([`scripts/live-chaos/engine/run-upgrade.sh`](../../scripts/live-chaos/engine/run-upgrade.sh),
   the `engine-upgrade` job, nightly). The published `vtopctl` of a release
   archives a Kafka topic that is still being written to S3 (MinIO), and the
-  current build takes over the same SQLite ledger, consumer group and
-  bucket. N-1 is killed with `SIGKILL` while a batch is in flight; N-2 is
+  current build takes over the same ledger, consumer group and bucket. On
+  SQLite, N-1 is killed with `SIGKILL` while a batch is in flight; N-2 is
   stopped with `SIGTERM`, the at-rest upgrade supported for it. The commit
   rule must hold at the swap and at the end, the current build's
   `audit-coverage --check-storage` and `scrub` must pass over what both
   binaries wrote, every produced record must be in the store, and a
   duplicate is allowed only after a `SIGKILL`, at most one batch. In the same
   run both legs archived all 3,000 records with no duplicate copy, over
-  manifests at 0.3 and 0.4. The PostgreSQL ledger is not swapped under load.
+  manifests at 0.3 and 0.4. On PostgreSQL only N-1 runs, since only N-1
+  shares a PostgreSQL ledger with the current build: N-1, built from its tag
+  with the `postgres` feature, is killed with `SIGKILL` while a batch is in
+  flight; the operator step `vtopctl migrate` of the current build runs
+  before it starts; and after it has drained, N-1's `status` and
+  `list-batches` read the ledger back and must list the batches and states
+  the current build lists. In a [dispatched run of 2026-12-11](https://github.com/allamiro/vtop-engine/actions/runs/48892770529) v0.11.2 committed 600 records
+  and was killed with a batch at CHECKSUMMED, the current build's `migrate`
+  exited 0 and it archived all 3,000 records with no duplicate copy, and
+  v0.11.2 listed the same 61 batches in the same states. N-2's PostgreSQL ledger is covered only
+  at rest, by the `ledger-postgres` cell.
 - A metadata voter's directory (the Raft log, the snapshot, the applied,
   purged and hard-state files), written by the published `vtop-node` of
   v0.8.0, v0.9.0, v0.10.1 and v0.11.2 at the highest feature level each
@@ -315,7 +325,7 @@ what they do is recorded, not promised):
 |---|---|---|
 | State ledger, SQLite | Runs `status`, `list-batches` and `process-once`, then (`scripts/ledger-compat.sh`) archives, audits coverage over the digests and writes the nullable columns it knows, and the current build carries on over what it wrote. | `ledger-sqlite` forward |
 | Prune digest and audit trail | Reads the digest (`audit-coverage`, `scrub`) with the `sealed_at` key it does not know, and verifies and lists the audit chain. | `digests-audit` forward |
-| State ledger, PostgreSQL | After the current build ran `vtopctl migrate` and wrote, runs `status`, `list-batches` and `process-once`. Nightly. | `ledger-postgres` forward |
+| State ledger, PostgreSQL | After the current build ran `vtopctl migrate` and wrote, runs `status`, `list-batches` and `process-once`. After the current build took over its ledger under load and drained the topic, runs `status` and `list-batches` and lists the same batches in the same states. Nightly. | `ledger-postgres` forward; the PostgreSQL leg of the `engine-upgrade` job |
 | Metadata voter directory | Opens what the current build wrote at its baseline feature level and raised to its highest, reports the applied index, takes a write and comes back after a SIGKILL. A release below the raised level reports a lower level instead of refusing (see the table below): there is no supported way back to a release below a raised level. From level 9 the raised directory holds a command kind no published release decodes, and a release before v0.11.0 refuses it (below). | `meta` forward; a tier of mixed voters in live-chaos scenario 22 |
 
 Each is `pass` in `expected.yaml` for the previous release, with two recorded
