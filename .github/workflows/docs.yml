@@ -33,6 +33,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - "Cargo.toml"
       - "scripts/docs_hooks.py"
+      - "scripts/tests/test_docs_hooks.py"
       - "scripts/check-config-reference.py"
       - "scripts/check-security-policy.py"
       - "scripts/tests/test_check_security_policy.py"
@@ -64,6 +65,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - "Cargo.toml"
       - "scripts/docs_hooks.py"
+      - "scripts/tests/test_docs_hooks.py"
       - "scripts/check-config-reference.py"
       - "scripts/check-security-policy.py"
       - "scripts/tests/test_check_security_policy.py"
@@ -121,6 +123,9 @@ jobs:
 
       - name: Every config.yaml key has a reference row
         run: python scripts/check-config-reference.py
+
+      - name: The build hooks name the phone header's menu and search buttons
+        run: python -m unittest discover -s scripts/tests -p 'test_docs_hooks.py' -v
 
       - name: SECURITY.md keeps what the disclosure policy needs
         run: |
