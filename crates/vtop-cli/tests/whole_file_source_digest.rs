@@ -26,7 +26,7 @@ use vtop_core::config::{StreamsConfig, VtopConfig};
 use vtop_core::manifest::ParsedManifest;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::{ChecksumAlgorithm, CompressionType, ProgressMarker, SourceType};
-use vtop_state::{BatchRecord, StateStore, VerificationClass};
+use vtop_state::{BatchRecord, VerificationClass};
 use vtop_upload::{MockBackend, UploadBackend};
 
 /// Size of the payload: three 64 KiB parts and a short fourth, so the
