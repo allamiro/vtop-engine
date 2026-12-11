@@ -128,3 +128,17 @@ fn every_shipped_example_config_passes_strict() {
     let out = validate(&root.join("examples/config.yaml"), true, false);
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+/// The whole-file profiles the verified-migration and science-archive guides
+/// ship pass strict validation too.
+#[test]
+fn the_whole_file_profiles_pass_strict() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for example in [
+        "examples/migration/config.yaml",
+        "examples/science-archive/config.yaml",
+    ] {
+        let out = validate(&root.join(example), true, false);
+        assert!(out.status.success(), "{example}: {}", stderr(&out));
+    }
+}

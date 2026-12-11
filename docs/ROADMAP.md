@@ -1749,6 +1749,40 @@ On `main` since v0.12.0-rc.2:
   does not check the server's major when it connects, so it still starts
   against PostgreSQL 14, untested.
 
+## Planned for v0.13
+
+Whole-file archives, from the limits the
+[verified migration](operate/verified-migration.md#limits) and
+[science archive](operate/science-archive.md#limits) guides list. None of
+these is built; each is read-only or only delays or refuses a read, except
+the first, which changes the read path and needs a crash-sweep test.
+
+- **Streaming whole files.** Hash and upload a whole file from its
+  descriptor in parts instead of reading it into memory, lifting the
+  `batching.max_bytes` ceiling for whole-file mode, with a byte budget for a
+  read pass (today one pass reads every new file at once). The marker still
+  moves only after VERIFIED.
+- **A settled-file gate and an expected-checksum check.** Read a whole file
+  only once it has stopped changing (an age, or a completion marker), and
+  refuse a file whose digest does not match the checksum its producer wrote
+  beside it, before anything is sealed.
+- **`vtopctl export --format bagit|ro-crate`, `vtopctl bag-verify` and
+  `vtopctl restore --path`.** Write a BagIt manifest and an RO-Crate
+  description from the ledger and the manifests, verify one, and restore
+  files by their original path with their digest checked.
+- **`vtopctl plan`.** Before a run: the files a config matches, their
+  bytes, the ones over `max_bytes`, and the objects and requests the run
+  will make.
+- **`vtopctl export-report`.** One signed record of a migration: each file
+  with its object, digest, verification method and time, the totals and the
+  exceptions, in JSON, CSV and `sha256sum` form.
+- **`vtopctl audit-coverage --inventory`.** Reconcile the ledger with an S3
+  Inventory report (missing and extra objects, size, encryption, Object
+  Lock) without a HEAD per object.
+- **`upload.storage_class`.** Write into a storage class other than the
+  default, refusing a class the configured verification or the scrub cannot
+  read.
+
 ---
 
 ## Versioning

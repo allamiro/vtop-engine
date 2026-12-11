@@ -136,6 +136,68 @@ fn the_example_streams_file_parses() {
     assert!(!streams.streams.is_empty());
 }
 
+/// The whole-file profiles (docs/operate/verified-migration.md and
+/// docs/operate/science-archive.md) parse and validate, and still set what
+/// their guides rely on: whole files, stored uncompressed, SHA-256, strong
+/// verification, a versioned bucket, a 0.4 manifest under a MAC keyring with
+/// receipts, and one PUT per object below `max_bytes`. Lose any of these and
+/// the manifest's digest is no longer the `sha256sum` of the source file, or
+/// it is no longer proved by the store's own checksum.
+#[test]
+fn the_whole_file_profiles_parse_validate_and_keep_what_their_guides_rely_on() {
+    use vtop_core::config::ObjectLockMode;
+    use vtop_core::manifest::ManifestWriteVersion;
+    use vtop_core::types::{ChecksumAlgorithm, CompressionType};
+    for path in [
+        "examples/migration/config.yaml",
+        "examples/science-archive/config.yaml",
+    ] {
+        let text = std::fs::read_to_string(root().join(path)).expect(path);
+        parse_engine(&text, path);
+        let config = VtopConfig::from_yaml_str(&text).expect(path);
+        let file = config
+            .sources
+            .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("{path}: no sources.file"));
+        assert!(file.enabled && file.whole_file, "{path}: whole_file");
+        assert!(!file.delete_after_commit, "{path}: the source is kept");
+        assert_eq!(config.compression.kind, CompressionType::None, "{path}");
+        assert_eq!(
+            config.checksum.algorithm,
+            ChecksumAlgorithm::Sha256,
+            "{path}"
+        );
+        assert_eq!(
+            config.manifest.write_version,
+            ManifestWriteVersion::V0_4,
+            "{path}"
+        );
+        assert!(config.manifest.mac.is_some(), "{path}: the MAC keyring");
+        assert!(config.manifest.verification_receipts, "{path}: receipts");
+        let upload = &config.upload;
+        assert_eq!(upload.backend, "s3_native", "{path}");
+        assert!(upload.require_strong_verification, "{path}: strong");
+        assert!(upload.require_object_versioning, "{path}: versioning");
+        assert!(
+            upload.multipart_threshold_bytes > config.batching.max_bytes as u64,
+            "{path}: every object one PUT, verified by the store's checksum"
+        );
+        if path.contains("science") {
+            let lock = upload
+                .object_lock
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path}: upload.object_lock is gone"));
+            assert_eq!(lock.mode, ObjectLockMode::Governance, "{path}");
+            assert!(lock.legal_hold, "{path}: legal hold");
+            assert!(
+                upload.server_side_encryption.is_requested(),
+                "{path}: server-side encryption is off"
+            );
+        }
+    }
+}
+
 /// What a block is, by its top-level keys.
 #[derive(Debug, PartialEq)]
 enum Kind {
