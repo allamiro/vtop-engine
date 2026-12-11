@@ -368,11 +368,13 @@ split only).
 
 ## Group commit on (#752)
 
-Group commit is off by default, and the suite above runs at the default:
-scenario 25 is the only one that turns it on. One of #752's gates for making
-it the default is the live-chaos suite passing with it on.
+Group commit is on by default since #752's gates held, and the suite above
+runs at the binary's default, so it runs with group commit on (scenario 25
+writes its own section, with a 2 ms window). Before the default changed, one
+of those gates was the live-chaos suite passing with it on, and
 [`live-chaos-group-commit.yml`](../.github/workflows/live-chaos-group-commit.yml)
-is that run: the scenarios that produce through a data node, with
+was that run. It writes the section explicitly, so it runs with group commit
+on whatever the default is: the scenarios that produce through a data node, with
 `CHAOS_GROUP_COMMIT=on`, so every leader, standalone, candidate and promoted
 follower runs with `group_commit: { enabled: true }` and the data node config
 section's defaults otherwise (a window of 0, natural batching, not the 5 ms

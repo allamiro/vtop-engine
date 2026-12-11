@@ -562,9 +562,9 @@ setting is checked and a mismatch refuses the cell), and VTOP in three configura
 `group_commit:` section only (#752, `crates/vtop-node/src/config.rs`): `vtop-shipped` (the section left out: the node as
 shipped; an append is acknowledged after 2 of 3 replicas have fsynced it, and it answers both Kafka profiles),
 `vtop-group-commit-on` and `vtop-group-commit-off` (the shipped leader file plus the section, in
-`crash/leader-group-commit-{on,off}.yaml`; the followers never get one). The node ships with group commit **off**
-(`GROUP_COMMIT_ON_BY_DEFAULT = false`), so `vtop-group-commit-off` would repeat `vtop-shipped`; by default a run takes
-both Kafka profiles, `vtop-shipped` and the state that differs from the shipped one (today `vtop-group-commit-on`), read
+`crash/leader-group-commit-{on,off}.yaml`; the followers never get one). The node ships with group commit **on**
+(`GROUP_COMMIT_ON_BY_DEFAULT = true`, since #752's gates held), so `vtop-group-commit-on` would repeat `vtop-shipped`; by default a run takes
+both Kafka profiles, `vtop-shipped` and the state that differs from the shipped one (today `vtop-group-commit-off`), read
 from the source, and says so when `--configs` names two that coincide. At every bring-up the leader's own
 `vtop_broker_group_commit_enabled` gauge is read and a mismatch refuses the cell, as the Kafka flush setting is.
 
