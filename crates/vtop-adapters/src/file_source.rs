@@ -8184,6 +8184,12 @@ mod tests {
     /// ctime, as a ledger row from before the field does: the one commit that
     /// cannot see the cut, and the way to reach a delete with the descriptor
     /// still held, which is what is under test.
+    ///
+    /// The delete is granted only while no other open file description of
+    /// the file exists in any process (the write lease), so this test
+    /// depends on no test beside it starting a child process, whose copy of
+    /// this process's descriptors keeps one it has just closed open until
+    /// the child execs (see `crate::make_fifo`).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_delete_closes_a_descriptor_the_adapter_still_held_for_that_path() {
@@ -13524,11 +13530,7 @@ mod tests {
         std::fs::write(&path, "one\ntwo\n").unwrap();
         let job = due_after(&path, || {
             std::fs::remove_file(&path).unwrap();
-            let made = std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap();
-            assert!(made.success());
+            crate::make_fifo(Path::new(&path));
         })
         .await;
         let (done, result) = std::sync::mpsc::channel();
