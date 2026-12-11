@@ -356,11 +356,7 @@ mod tests {
     #[cfg(unix)]
     fn fifo_in(dir: &std::path::Path, name: &str) -> PathBuf {
         let path = dir.join(name);
-        let made = std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("mkfifo");
-        assert!(made.success());
+        crate::make_fifo(&path);
         path
     }
 
