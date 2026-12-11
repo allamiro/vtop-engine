@@ -25,18 +25,35 @@ fixes is in [Versioning and support](../SUPPORT.md).
 A release candidate, published as a pre-release: the image's `latest` tag
 stays on v0.11.2, so pull `0.12.0-rc.3` by name. Coming from an earlier
 release, follow the v0.12.0-rc.2 steps below first (and the v0.12.0-rc.1
-steps before them from v0.11.2). Replace the binaries or the image of every
-engine, metadata voter and data node, in any order. No config key, feature
-level, schema marker, default or frame changes, nothing is one-way, and the
-Helm chart (0.7.5) changes only its `appVersion`.
+steps before them from v0.11.2).
+
+1. **Move a PostgreSQL 14 ledger to PostgreSQL 15 or later first.**
+   PostgreSQL 14 is no longer supported (#1009): no CI leg runs it, and the
+   engine does not refuse a PostgreSQL 14 server, so nothing stops you; it is
+   untested there. Use PostgreSQL's own procedure (`pg_upgrade`, or a dump
+   restored into the new major), which VTOP's matrix does not cover. A
+   SQLite ledger is not affected. See
+   [Supported PostgreSQL versions](../POSTGRES_DEPLOYMENT.md#supported-postgresql-versions).
+2. **Replace the binaries or the image** of every engine, metadata voter and
+   data node, in any order. No config key, feature level, schema marker,
+   default or frame changes, nothing is one-way, and the Helm chart (0.7.5)
+   changes only its `appVersion`.
+
+What behaves differently:
 
 - **A Kafka source reads again as soon as a broker outage ends.** During an
   outage that has not ended, a read pass now waits out its poll window while
   it drains the transport errors librdkafka queued, instead of failing on the
   first. It still fails, and the read-error metric and the `adapter read pass
-  failed` warning still fire once per pass; the error says how many transport
-  error events it drained. Offsets are still committed only after
-  verification.
+  failed` warning still fire once per pass; when the pass ended on a
+  transport error, the error says how many transport error events it
+  drained. Offsets are still committed only after verification.
+- **A rotated file found under two or more new names is read from byte 0
+  under each.** An earlier build could resume one of them at a committed
+  row's end. Expect duplicate objects for such a file, never a gap (#1030).
+- **`vtopctl meta audit-tail` stopped at its page limit** writes nothing;
+  retry with the `--after-index` its error gives, which is now where the read
+  started (#1030).
 - **The local directory upload backend is labelled `preview`.** Nothing it
   does changes.
 
