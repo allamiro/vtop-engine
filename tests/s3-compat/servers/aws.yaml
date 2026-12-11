@@ -4,8 +4,10 @@
 # Settled from its first run, run 45127198938 on 2026-11-23 at a7b4491e
 # (v0.11.1), in both SDK checksum modes, with every capability unknown: every
 # case that ran passed. The capabilities only the multipart fault-injection
-# cases name stay unknown: those cases cannot run against AWS (not_run), so
-# nothing has tested them there. It never gates a pull request and is never
+# cases name stay unknown: those cases were not_run there, because their
+# forwarder then needed a plain-HTTP endpoint. It now reaches AWS over
+# verified TLS, so the next release's AWS run records them; settle the three
+# from that run, as the rest were. It never gates a pull request and is never
 # a branch-protection check: the workflow runs only on its schedule and by
 # hand, and the release gate takes one run per release (row B1, decided
 # 2026-11-23).
@@ -24,13 +26,13 @@ capabilities:
   multipart: pass
   multipart_abort:
     state: unknown
-    note: "Not tested on AWS: only the multipart fault-injection cases name it, and their forwarder needs a plain-HTTP VTOP_TEST_S3_ENDPOINT, so against AWS they are not run."
+    note: "Not yet tested on AWS: only the multipart fault-injection cases name it. Their forwarder now relays the backend's requests to AWS over verified TLS with the signed host unchanged, so the next release's AWS run records them; settle this from that run."
   multipart_list_uploads:
     state: unknown
-    note: "Not tested on AWS: only the multipart fault-injection cases name it, and their forwarder needs a plain-HTTP VTOP_TEST_S3_ENDPOINT, so against AWS they are not run."
+    note: "Not yet tested on AWS: only the multipart fault-injection cases name it. Their forwarder now relays the backend's requests to AWS over verified TLS with the signed host unchanged, so the next release's AWS run records them; settle this from that run."
   multipart_resume:
     state: unknown
-    note: "Not tested on AWS: only the multipart fault-injection cases name it, and their forwarder needs a plain-HTTP VTOP_TEST_S3_ENDPOINT, so against AWS they are not run."
+    note: "Not yet tested on AWS: only the multipart fault-injection cases name it. Their forwarder now relays the backend's requests to AWS over verified TLS with the signed host unchanged, so the next release's AWS run records them; settle this from that run."
   versioning: pass
   object_lock: pass
   object_lock_enforced: pass
