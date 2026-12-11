@@ -1,0 +1,53 @@
+Warmup first 400000 records. Steady state results will print after the complete test summary.
+35525 records sent, 7095.1 records/sec (0.68 MB/sec), 2123.9 ms avg latency, 4494.0 ms max latency.
+35076 records sent, 6969.2 records/sec (0.66 MB/sec), 6924.7 ms avg latency, 9415.0 ms max latency.
+In steady state.
+1 records sent, 0.0 records/sec (0.00 MB/sec), 43002.0 ms avg latency, 43002.0 ms max latency.
+35269 records sent, 7039.7 records/sec (0.67 MB/sec), 43019.9 ms avg latency, 43111.0 ms max latency.
+35224 records sent, 7016.7 records/sec (0.67 MB/sec), 43077.2 ms avg latency, 43136.0 ms max latency.
+34928 records sent, 6981.4 records/sec (0.67 MB/sec), 43091.9 ms avg latency, 43172.0 ms max latency.
+35520 records sent, 7074.3 records/sec (0.67 MB/sec), 43128.2 ms avg latency, 43187.0 ms max latency.
+35076 records sent, 6984.5 records/sec (0.67 MB/sec), 43106.2 ms avg latency, 43182.0 ms max latency.
+34928 records sent, 6952.2 records/sec (0.66 MB/sec), 43142.7 ms avg latency, 43228.0 ms max latency.
+34780 records sent, 6939.3 records/sec (0.66 MB/sec), 43246.6 ms avg latency, 43321.0 ms max latency.
+35520 records sent, 7079.9 records/sec (0.68 MB/sec), 43275.1 ms avg latency, 43329.0 ms max latency.
+35224 records sent, 7023.7 records/sec (0.67 MB/sec), 43215.9 ms avg latency, 43297.0 ms max latency.
+34928 records sent, 6981.4 records/sec (0.67 MB/sec), 43273.4 ms avg latency, 43343.0 ms max latency.
+35076 records sent, 6990.0 records/sec (0.67 MB/sec), 43286.0 ms avg latency, 43349.0 ms max latency.
+35224 records sent, 7026.5 records/sec (0.67 MB/sec), 43299.4 ms avg latency, 43354.0 ms max latency.
+35224 records sent, 7027.9 records/sec (0.67 MB/sec), 43295.3 ms avg latency, 43350.0 ms max latency.
+35224 records sent, 7032.1 records/sec (0.67 MB/sec), 43285.1 ms avg latency, 43349.0 ms max latency.
+35076 records sent, 7006.8 records/sec (0.67 MB/sec), 43263.2 ms avg latency, 43331.0 ms max latency.
+34928 records sent, 6980.0 records/sec (0.67 MB/sec), 43214.2 ms avg latency, 43273.0 ms max latency.
+35520 records sent, 7079.9 records/sec (0.68 MB/sec), 43198.0 ms avg latency, 43288.0 ms max latency.
+35076 records sent, 7004.0 records/sec (0.67 MB/sec), 43233.6 ms avg latency, 43300.0 ms max latency.
+35224 records sent, 7023.7 records/sec (0.67 MB/sec), 43185.3 ms avg latency, 43238.0 ms max latency.
+35224 records sent, 7043.4 records/sec (0.67 MB/sec), 43159.5 ms avg latency, 43237.0 ms max latency.
+35520 records sent, 7075.7 records/sec (0.67 MB/sec), 43143.0 ms avg latency, 43209.0 ms max latency.
+35372 records sent, 7057.5 records/sec (0.67 MB/sec), 43103.4 ms avg latency, 43173.0 ms max latency.
+35076 records sent, 7011.0 records/sec (0.67 MB/sec), 43065.2 ms avg latency, 43133.0 ms max latency.
+35520 records sent, 7082.8 records/sec (0.68 MB/sec), 43058.0 ms avg latency, 43123.0 ms max latency.
+35224 records sent, 7037.8 records/sec (0.67 MB/sec), 43038.4 ms avg latency, 43092.0 ms max latency.
+35668 records sent, 7123.6 records/sec (0.68 MB/sec), 43005.1 ms avg latency, 43082.0 ms max latency.
+35816 records sent, 7158.9 records/sec (0.68 MB/sec), 42915.0 ms avg latency, 43016.0 ms max latency.
+35816 records sent, 7141.8 records/sec (0.68 MB/sec), 42835.1 ms avg latency, 42911.0 ms max latency.
+35668 records sent, 7132.2 records/sec (0.68 MB/sec), 42763.1 ms avg latency, 42854.0 ms max latency.
+35224 records sent, 7032.1 records/sec (0.67 MB/sec), 42754.2 ms avg latency, 42813.0 ms max latency.
+35076 records sent, 7015.2 records/sec (0.67 MB/sec), 42799.0 ms avg latency, 42871.0 ms max latency.
+35076 records sent, 7009.6 records/sec (0.67 MB/sec), 42806.7 ms avg latency, 42884.0 ms max latency.
+35224 records sent, 7018.1 records/sec (0.67 MB/sec), 42832.0 ms avg latency, 42887.0 ms max latency.
+35372 records sent, 7056.1 records/sec (0.67 MB/sec), 42848.7 ms avg latency, 42907.0 ms max latency.
+35224 records sent, 7013.9 records/sec (0.67 MB/sec), 42909.0 ms avg latency, 43024.0 ms max latency.
+35076 records sent, 7015.2 records/sec (0.67 MB/sec), 43001.7 ms avg latency, 43095.0 ms max latency.
+34928 records sent, 6966.1 records/sec (0.66 MB/sec), 43096.9 ms avg latency, 43197.0 ms max latency.
+35668 records sent, 7115.1 records/sec (0.68 MB/sec), 43158.0 ms avg latency, 43225.0 ms max latency.
+35520 records sent, 7089.8 records/sec (0.68 MB/sec), 43135.0 ms avg latency, 43245.0 ms max latency.
+35372 records sent, 7030.8 records/sec (0.67 MB/sec), 43076.4 ms avg latency, 43135.0 ms max latency.
+35520 records sent, 7077.1 records/sec (0.67 MB/sec), 43075.7 ms avg latency, 43142.0 ms max latency.
+35520 records sent, 7081.3 records/sec (0.68 MB/sec), 43019.5 ms avg latency, 43088.0 ms max latency.
+35372 records sent, 7061.7 records/sec (0.67 MB/sec), 42989.1 ms avg latency, 43053.0 ms max latency.
+34928 records sent, 6981.4 records/sec (0.67 MB/sec), 42990.0 ms avg latency, 43056.0 ms max latency.
+35224 records sent, 7030.7 records/sec (0.67 MB/sec), 43008.4 ms avg latency, 43072.0 ms max latency.
+2000000 records sent, 7041.311374 records/sec (0.67 MB/sec), 39674.90 ms avg latency, 43354.00 ms max latency, 43044 ms 50th, 43290 ms 95th, 43308 ms 99th, 43325 ms 99.9th.
+1600000 steady state records sent, 5917.641228 records/sec (0.56 MB/sec), 43074.94 ms avg latency, 43354.00 ms max latency, 43089 ms 50th, 43294 ms 95th, 43309 ms 99th, 43326 ms 99.9th.
+

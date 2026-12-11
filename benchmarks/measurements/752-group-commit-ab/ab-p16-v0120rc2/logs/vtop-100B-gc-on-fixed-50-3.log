@@ -1,0 +1,287 @@
+--- producer 1 of 16 ---
+
+[2026-12-10 15:56:44,475] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 2 of 16 ---
+
+[2026-12-10 15:56:44,480] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 3 of 16 ---
+
+[2026-12-10 15:56:44,427] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 4 of 16 ---
+
+[2026-12-10 15:56:44,229] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 5 of 16 ---
+
+[2026-12-10 15:56:44,693] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 6 of 16 ---
+
+[2026-12-10 15:56:44,304] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 7 of 16 ---
+
+[2026-12-10 15:56:44,545] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 8 of 16 ---
+
+[2026-12-10 15:56:44,653] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 9 of 16 ---
+
+[2026-12-10 15:56:44,886] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 10 of 16 ---
+
+[2026-12-10 15:56:44,736] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 11 of 16 ---
+
+[2026-12-10 15:56:44,546] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 12 of 16 ---
+
+[2026-12-10 15:56:44,351] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 13 of 16 ---
+
+[2026-12-10 15:56:44,877] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 14 of 16 ---
+
+[2026-12-10 15:56:44,508] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 15 of 16 ---
+
+[2026-12-10 15:56:44,877] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
+
+--- producer 16 of 16 ---
+
+[2026-12-10 15:56:44,782] WARN Couldn't resolve server vtop-1:9092 from bootstrap.servers as DNS resolution failed for vtop-1 (org.apache.kafka.clients.ClientUtils)
+Exception in thread "main" org.apache.kafka.common.KafkaException: Failed to construct kafka producer
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:477)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:313)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:340)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:325)
+	at org.apache.kafka.tools.ProducerPerformance.createKafkaProducer(ProducerPerformance.java:163)
+	at org.apache.kafka.tools.ProducerPerformance.start(ProducerPerformance.java:66)
+	at org.apache.kafka.tools.ProducerPerformance.main(ProducerPerformance.java:58)
+Caused by: org.apache.kafka.common.config.ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:104)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:63)
+	at org.apache.kafka.clients.ClientUtils.parseAndValidateAddresses(ClientUtils.java:59)
+	at org.apache.kafka.clients.producer.KafkaProducer.<init>(KafkaProducer.java:452)
+	... 6 more
