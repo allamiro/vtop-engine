@@ -939,10 +939,19 @@ state at rest). This build runs last and drains the topic (3,000 records in
 batches of 50, produced in chunks of 100 about every second). On PostgreSQL
 the operator's steps are part of the swap: the release runs `vtopctl migrate`
 on a fresh database before it starts, and this build runs its own before it
-takes over. The poller there keeps one `psql` session open in the server's
-container, rather than a `docker exec` per poll, and after freezing the
-engine waits 100 ms for a `COMMIT` already sent to land before it reads the
-ledger again.
+takes over. A PostgreSQL run swaps from one release only, since only N-1
+shares a PostgreSQL ledger with this build, and drops its database at exit.
+The poller there keeps one `psql` session open in the server's container,
+rather than a `docker exec` per poll. The server finishes a `COMMIT` it has
+already received even from a frozen client, so after freezing the engine the
+poller waits, for up to 2 s, until no other session on the ledger's database
+is `active` in `pg_stat_activity`, and only then reads the ledger again; if
+that does not happen, or cannot be read, the run fails rather than kill on a
+guess. The read after the kill counts a sealed batch only (BATCHING is the
+next window, not the batch the kill left), so a `COMMIT` that still landed
+after the kill fails the swap. The poller's exit says which of these
+happened: a kill, no batch in flight, an unreadable ledger, an engine that had
+already exited, or a fault of its own.
 
 **Invariants.** Safety: the commit rule at every swap and at the end (the
 group's committed offset never passes the highest VERIFIED range, and no
@@ -967,8 +976,10 @@ minor before it (N-2) stopped by `SIGTERM`, both on SQLite from the published
 archives; and N-1 swapped by `SIGKILL` on PostgreSQL 18, built from its tag
 with the `postgres` feature, which the published archives lack. Only N-1 runs
 on PostgreSQL because only N-1 shares a PostgreSQL ledger with this build;
-N-2's PostgreSQL ledger at rest is the `ledger-postgres` cell's. A nightly
-failure reaches #743 through the workflow's `alert` job.
+N-2's PostgreSQL ledger at rest is the `ledger-postgres` cell's. The
+workflow's `alert` job posts a nightly failure to the open issue titled
+"compat: the nightly compatibility matrix failed" when there is one, and to
+#743 otherwise.
 
 The first dispatched run with the in-flight kill
 ([run](https://github.com/allamiro/vtop-engine/actions/runs/48445826661)):
