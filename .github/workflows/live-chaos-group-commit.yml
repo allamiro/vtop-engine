@@ -79,10 +79,12 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   group-commit-on:
     name: live chaos, group commit on
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # What ci.yml's live-chaos job gets for the whole suite: a cold build
     # and these scenarios fit with room, and a hang fails rather than
     # occupies a runner.

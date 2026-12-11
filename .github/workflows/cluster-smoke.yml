@@ -48,7 +48,7 @@ env:
 jobs:
   smoke:
     name: cluster smoke (smoke profile, release binaries)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The build, the smoke step's own 45 minutes, and the summary and upload.
     timeout-minutes: 90
     steps:
@@ -160,7 +160,7 @@ jobs:
     name: report a nightly failure
     needs: [smoke]
     if: failure() && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       issues: write

@@ -37,10 +37,12 @@ concurrency:
   group: archive-compare-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   archive:
     name: archive comparison (${{ inputs.plan || 'smoke' }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # hosted-store-kills is projected at about 3.4 hours, plus the engine and connector image builds.
     timeout-minutes: 330
     env:
