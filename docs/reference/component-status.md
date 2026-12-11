@@ -148,7 +148,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: the live tests run against MinIO and five other open-source servers, and against AWS S3 once per release, but multipart resume and a cleared retention are not shown against AWS (B1 is partial); `production` at 1.0 for the providers B1 names.
 - **Tests and CI:** `crates/vtop-upload/src/s3_native.rs`; `crates/vtop-upload/tests` (`live_s3_verification`, `live_s3_multipart_resume`, `live_s3_object_lock`, `request_deadline`, `slow_link_deadline`, `transport_conformance`); the `minio integration` job against MinIO built from release 2025-09-07; the README's lossy-link and policed-uplink measurements.
-- **Open criteria:** B1 (partial in the [release gate](release-gate.md), held by #741): the live tests run against RustFS, Garage, SeaweedFS, Versity and CloudServer beside MinIO with a generated compatibility table (PR #764, PR #837, PR #841), and against AWS S3 once per release: the first AWS run, on v0.11.1 (2026-11-23), passed every case it could run, with `store_checksum` verification for a single PUT and Object Lock enforced (`tests/s3-compat/results/aws.json`). Its multipart resume cases cannot run against AWS (their fault-injecting forwarder needs a plain-HTTP endpoint), so resume is proven on the lab's servers only.
+- **Open criteria:** B1 (partial in the [release gate](release-gate.md), held by #741): the live tests run against RustFS, Garage, SeaweedFS, Versity and CloudServer beside MinIO with a generated compatibility table (PR #764, PR #837, PR #841), and against AWS S3 once per release: the first AWS run, on v0.11.1 (2026-11-23), passed every case it could run, with `store_checksum` verification for a single PUT and Object Lock enforced (`tests/s3-compat/results/aws.json`). Its multipart resume cases were not run there (their fault-injecting forwarder then needed a plain-HTTP endpoint); the forwarder now relays to AWS over verified TLS with the signed host unchanged, so they run at the next release's AWS leg, and until that run resume is proven on the lab's servers only.
 - **Docs:** `limitations.md` says "any S3-compatible store"; ROADMAP says Object Lock behaviour on AWS is taken from its documentation.
 
 ### Local directory upload (`localfs`)
@@ -174,9 +174,9 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### PostgreSQL state store
 
-- **Why:** `preview`, `production` at 1.0: the best-matrixed backend (five majors nightly) and the container image has it from v0.11.0 (#867), but the release binaries are built without it.
-- **Tests and CI:** `crates/vtop-state/tests/pg_battery.rs`; `postgres_migrate_restore.rs`; the `postgres matrix` workflow on PostgreSQL 14 to 18 (14 and 18 on pull requests, all five nightly); an opt-in managed-service smoke job.
-- **Open criteria:** the release binaries need a source build with `--features postgres` for it (the image has it from v0.11.0), so D6 is half met; managed services and `pg_upgrade` are outside the matrix; PostgreSQL 14 reached end of life on 2026-11-12 and is dropped at the next minor. E3 (a restore drill on every major, nightly) and A2 (crash sweep legs on PostgreSQL) are met.
+- **Why:** `preview`, `production` at 1.0: the best-matrixed backend (four majors nightly) and the container image has it from v0.11.0 (#867), but the release binaries are built without it.
+- **Tests and CI:** `crates/vtop-state/tests/pg_battery.rs`; `postgres_migrate_restore.rs`; the `postgres matrix` workflow on PostgreSQL 15 to 18 (15 and 18 on pull requests, all four nightly); an opt-in managed-service smoke job.
+- **Open criteria:** the release binaries need a source build with `--features postgres` for it (the image has it from v0.11.0), so D6 is half met; managed services and `pg_upgrade` are outside the matrix; PostgreSQL 14 reached end of life on 2026-11-12 and is not supported from v0.12.0. E3 (a restore drill on every major, nightly) and A2 (crash sweep legs on PostgreSQL) are met.
 - **Docs:** `POSTGRES_DEPLOYMENT.md` is precise about versions; `when-to-use.md` offers PostgreSQL as an option without saying it is a source build.
 
 ### Manifests 0.1 to 0.3
@@ -249,7 +249,7 @@ IDs (A1, B1 and so on) are those of #714.
 ### Replicated broker (`vtop-broker`)
 
 - **Why:** `preview` at both stages: quorum replication with fenced epochs and the segment log (`vtop-log`), with the most crash-sweep coverage in the repository, and the most bugs.
-- **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, #752).
+- **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, on dispatch, and on a pull request that changes the lane, the harness or the group commit and data node code, #752).
 - **Open criteria:** A3, A4, D1; segment format v2 is evolving.
 - **Data-safety bugs:** eight, all fixed: #261, #264, #315, #553, #635 and #640 labelled, #937 and #957 found in pull requests.
 - **Docs:** `LIVE_CHAOS_VALIDATION.md`.

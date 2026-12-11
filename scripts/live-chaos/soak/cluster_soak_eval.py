@@ -273,7 +273,13 @@ def check_trends(profile: dict, samples: list[dict]) -> list[Criterion]:
         for name in nodes:
             trend = _fit(profile, series_points(samples, name, series), window, meta["scope"])
             if trend is None:
-                failed.append(f"{name}: too few points to fit a trend")
+                # What was missing, as the engine soak's check_trends says it:
+                # a series fitted inside a process needs its pairs there.
+                where = "inside one process" if meta["scope"] == "lifetime" else "across the window"
+                failed.append(
+                    f"{name}: too few points to fit a trend (needs at least "
+                    f"{criteria['trend_min_pairs']} pairs of buckets {where})"
+                )
                 continue
             grew = trend.growth > limits["min_abs_growth"] and trend.growth_pct > limits["max_growth_pct"]
             text = _trend_text(name, trend, meta["unit"], min_lifetimes)

@@ -424,9 +424,19 @@ def test_without_cosign_a_release_is_refused_before_anything_is_pulled(tmp_path)
 
 
 def test_a_signature_that_does_not_verify_refuses_the_run(tmp_path):
-    lab, _ = release_lab(tmp_path, cosign_ok=False)
+    lab, calls = release_lab(tmp_path, cosign_ok=False)
     with pytest.raises(soak_lab.LabError, match="does not verify against .*refs/tags/v0.12.0-rc.2"):
         soak_driver.resolve_release(lab, "v0.12.0-rc.2", cosign="cosign")
+    # Nothing in an image whose signature does not verify is executed, not even its vtopctl --version.
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def test_the_signature_is_verified_before_the_image_s_binary_is_run(tmp_path):
+    lab, calls = release_lab(tmp_path)
+    soak_driver.resolve_release(lab, "v0.12.0-rc.2", cosign="cosign")
+    verify = next(i for i, c in enumerate(calls) if c[0] == "cosign")
+    run = next(i for i, c in enumerate(calls) if c[:2] == ["docker", "run"])
+    assert verify < run
 
 
 @pytest.mark.parametrize(
@@ -471,7 +481,8 @@ def test_an_image_whose_vtopctl_reports_another_version_is_refused(tmp_path, rep
     lab, calls = release_lab(tmp_path, reports=reports)
     with pytest.raises(soak_lab.LabError, match=re.escape(f"reports {shown}") + ".*not 'vtopctl 0.12.0-rc.2'"):
         soak_driver.resolve_release(lab, "v0.12.0-rc.2", "cosign")
-    assert not [c for c in calls if c[0] == "cosign"]
+    # The signature was checked first; the binary is run only from a verified image.
+    assert [c for c in calls if c[0] == "cosign"]
 
 
 def test_a_pull_that_fails_refuses_the_run(tmp_path):

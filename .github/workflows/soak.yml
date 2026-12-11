@@ -52,6 +52,8 @@ concurrency:
   group: soak-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   # A pull request runs the smoke only when every file it changes is one the
   # soak owns: the soak's directory, this workflow, its docs page, and the
@@ -62,7 +64,7 @@ jobs:
   scope:
     name: soak files only?
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -89,7 +91,7 @@ jobs:
 
   checks:
     name: evaluator, driver and lab tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -117,7 +119,7 @@ jobs:
         (github.event_name == 'workflow_dispatch' && inputs.profile == 'ci-smoke') ||
         (github.event_name == 'pull_request' && needs.scope.outputs.soak_only == 'true')
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

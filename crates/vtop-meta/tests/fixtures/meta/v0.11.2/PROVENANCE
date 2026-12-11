@@ -1,0 +1,22 @@
+# Written by scripts/compat/regenerate-meta-fixtures.sh v0.11.2 x86_64-unknown-linux-gnu.
+tag: v0.11.2
+asset: vtop-engine-0.11.2-x86_64-unknown-linux-gnu.tar.gz
+asset_sha256: 5b1425443dc431175de4fcbb291e2505576012bc5d0adb0476f5ff831ded7529
+binary: vtop-node
+command: >-
+  scripts/compat/meta-scenario.sh with LEVEL=max and ENTRIES=5100: one voter
+  of the release on plaintext loopback (vtop-node meta), vtopctl meta init,
+  register-node three times, create-topic, enable-features up to the highest
+  level the release accepts (9), 5100 register-node re-registrations of
+  one node; the voter stopped with SIGKILL; its data directory
+input: >-
+  synthetic nodes, one topic and the fixed ids in meta-scenario.sh
+files:
+  data/log-00000000000000000001.vmlog: bf65b37855e935d8f84b8f2351e68228fa8769b325a60f2bb4b248d21634a1a4
+  data/meta.applied: 010f6a32094bd2e75ec6c4e10b68f51f7554ce06e3b75f7cb94b6e52eac9aa30
+  data/meta.audited: 77b1b0f84efa6ad1bdd208422eafb84da70ffa4aa54f50155d4cb9dd653726b5
+  data/meta.hardstate: 9653b8b877575266817bb1f532821a7aacff7592cafb762c3c4461fe864a5fcc
+  data/meta.membership_log_id: 485d4290af140a9a6c283c1536e2c5778345a466547612c1093d61aeca7d0445
+  data/meta.purged: 739986be4c4569fbca3c34e11ab3e9757cf7b617098f41d0f8a43227f1913208
+  data/snapshot-00000000000000005000-00000000000000000001.vmsnap: 5d0c4be2e7ed0857550518cb2167188fdf7e2911e66629456f1142bf19a4cf99
+  expect.txt: a333a397e3bfe0ab35cbfbd5382c2e1cdb7269787b1bc7d97c9a41617d19f5f4

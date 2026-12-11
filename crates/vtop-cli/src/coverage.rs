@@ -1115,6 +1115,12 @@ pub fn parse_digest(text: &str, name: &str) -> Result<Vec<BatchRecord>, VtopErro
 /// One bounded prune pass that keeps its anchor: list the rows, write them to
 /// a digest durably, then delete exactly those (the store re-checks each).
 /// Returns the number deleted and the digest written, if any rows were.
+///
+/// A pass with no candidate still calls [`StateStore::prune_listed`], with
+/// an empty list: it deletes nothing, and the SQLite store returns the
+/// freed pages earlier prunes left on its freelist (#726). Returning early
+/// left them in the file for good once nothing more was prunable (review of
+/// #972).
 pub async fn prune_with_digest(
     store: &dyn StateStore,
     cutoff: &str,
@@ -1123,6 +1129,7 @@ pub async fn prune_with_digest(
 ) -> Result<(u64, Option<PathBuf>), VtopError> {
     let rows = store.prune_candidates(cutoff, limit).await?;
     if rows.is_empty() {
+        store.prune_listed(cutoff, &[]).await?;
         return Ok((0, None));
     }
     let digest = write_digest(digest_dir, cutoff, &rows)?;
@@ -2609,6 +2616,55 @@ mod tests {
                 .await
                 .unwrap(),
             (0, None)
+        );
+    }
+
+    /// Review of #972: a prune pass with no candidate still gives back the
+    /// pages earlier prunes left on the ledger's freelist (deleted directly
+    /// here, standing in for a backlog larger than one reclaim step). It
+    /// returned before reaching the store, so the file kept them for good.
+    #[tokio::test]
+    async fn a_pass_with_nothing_to_prune_still_shrinks_the_ledger_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ledger.db");
+        let store = vtop_state::SqliteStateStore::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let message = "x".repeat(2000);
+        for i in 0..300u64 {
+            let mut record = bytes(&format!("r{i:04}"), Failed, i * 10, i * 10 + 10);
+            record.state = BatchState::Batching;
+            store.save_batch_state(&record).await.unwrap();
+            store.mark_failed(&record.batch_id, &message).await.unwrap();
+        }
+        store.execute_raw("DELETE FROM batches").await.unwrap();
+        store
+            .execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .unwrap();
+        let before = std::fs::metadata(&db).unwrap().len();
+        assert!(
+            before > 512 << 10,
+            "300 rows made a file of only {before} bytes: too small to show pages coming back"
+        );
+
+        let future = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let digests = dir.path().join("digests");
+        assert_eq!(
+            prune_with_digest(&store, &future, 100, &digests)
+                .await
+                .unwrap(),
+            (0, None)
+        );
+        store
+            .execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .await
+            .unwrap();
+        let after = std::fs::metadata(&db).unwrap().len();
+        assert!(
+            after * 2 < before,
+            "a pass with nothing to prune left the ledger file at {after} bytes, from {before}: \
+             the pages on its freelist were not given back"
         );
     }
 

@@ -37,10 +37,12 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   choose:
     name: choose the drills
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       drills: ${{ steps.drills.outputs.drills }}
@@ -70,7 +72,7 @@ jobs:
   drill:
     name: drill (${{ matrix.drill }})
     needs: choose
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       # One drill failing must not hide the result of another.

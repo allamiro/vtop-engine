@@ -638,15 +638,28 @@ fn read_file(path: &Path) -> Result<Vec<String>, VtopError> {
 /// record this build cannot fully read is printed raw, with a warning on
 /// stderr naming why; a line that is not JSON at all is reported and
 /// skipped, never silently.
+///
+/// A line the reader keeps as text although it is JSON (one holding
+/// [`audit::RESERVED_JSON_KEY`], #1003) is printed as stored, like a record
+/// from a newer release: it is readable, and printing the stored line never
+/// writes it back through serde_json. Skipping it as "not JSON" hid it from
+/// both outputs (review of #1004).
 pub fn print_records(args: &ListArgs, lines: &[String], json: bool, out: &mut dyn std::io::Write) {
     let mut matched = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         match audit::read_record(line) {
-            ReadRecord::Malformed { error, .. } => {
-                eprintln!(
-                    "warning: record {} is not JSON ({error}); skipped",
-                    index + 1
-                );
+            ReadRecord::Malformed { line: kept, error } => {
+                match serde_json::from_str::<serde_json::Value>(&kept) {
+                    Ok(raw) => {
+                        if args.matches(&raw) {
+                            matched.push((line, None, Some(error)));
+                        }
+                    }
+                    Err(_) => eprintln!(
+                        "warning: record {} is not JSON ({error}); skipped",
+                        index + 1
+                    ),
+                }
             }
             ReadRecord::V1(event) => {
                 let raw = serde_json::to_value(&*event).unwrap_or_default();
@@ -1002,5 +1015,36 @@ mod tests {
             "a newer record is printed raw: {text}"
         );
         assert!(text.contains("ledger.prune"));
+    }
+
+    /// Review of #1004: the reader keeps a line holding serde_json's
+    /// reserved raw-value key as text (`Malformed`), and the list command
+    /// skipped every `Malformed` line as "not JSON", so a readable record
+    /// vanished from both outputs. It is printed exactly as stored.
+    #[test]
+    fn a_line_holding_the_reserved_key_is_printed_as_stored() {
+        let mut lines = fixture();
+        // Written out by hand: serde_json would not write this key back.
+        let reserved = r#"{"audit_version":1,"audit_id":"6f1c0a52-2a43-4d87-9b8e-1b2f5d0c7aff","time":"2026-11-14T12:00:00.000Z","actor":{"kind":"os","source":"os"},"action":"ledger.prune","stage":"local","target":{"kind":"ledger"},"params":{"d":"","$serde_json::private::RawValue":"c"},"outcome":"attempt"}"#.to_owned();
+        assert!(serde_json::from_str::<serde_json::Value>(&reserved).is_ok());
+        assert!(matches!(
+            audit::read_record(&reserved),
+            ReadRecord::Malformed { .. }
+        ));
+        lines.push(reserved.clone());
+        lines.push("{not json".to_owned());
+        for json in [true, false] {
+            let mut out = Vec::new();
+            print_records(&args(&["--limit", "1000"]), &lines, json, &mut out);
+            let out = String::from_utf8(out).unwrap();
+            assert!(
+                out.lines().any(|l| l == reserved),
+                "json={json}: the reserved-key line is printed as stored: {out}"
+            );
+            assert!(
+                !out.contains("{not json"),
+                "json={json}: a line that is not JSON is still skipped: {out}"
+            );
+        }
     }
 }

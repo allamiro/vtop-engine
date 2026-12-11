@@ -38,10 +38,12 @@ concurrency:
   group: spool-compare-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   spool:
     name: spool comparison (${{ inputs.plan || 'smoke' }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # hosted-rotation is projected at about 2.6 hours, plus the engine image build.
     timeout-minutes: 330
     env:

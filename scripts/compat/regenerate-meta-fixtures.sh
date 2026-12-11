@@ -63,11 +63,20 @@ docker run --rm --cpus=2 --memory=2g --hostname compat-fixture \
   -v "$scratch/out:/out" \
   "$IMAGE" bash -c '
     set -e
+    # Whatever the scenario user wrote under /out is opened up on every exit,
+    # a failed scenario included, so whoever ran this can read and remove it
+    # (with a rootful Docker on Linux it is not that user). Not /out itself:
+    # on a Linux host it belongs to whoever ran this, who cannot chmod it.
+    open_up() {
+      for d in /out/*/; do
+        setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX "$d" 2> /dev/null || true
+      done
+    }
+    trap open_up EXIT
     apt-get update -qq > /dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libsasl2-2 libssl3t64 libcurl4t64 zlib1g python3 > /dev/null
     setpriv --reuid=10001 --regid=10001 --clear-groups env LEVEL=max ENTRIES=5100 \
       bash /meta-scenario.sh /bin-under-test/vtop-node /bin-under-test/vtopctl /out/run
-    setpriv --reuid=10001 --regid=10001 --clear-groups chmod -R a+rwX /out/run
   '
 
 dest="$root/crates/vtop-meta/tests/fixtures/meta/$TAG"
@@ -91,7 +100,8 @@ sha() {
   echo "  of the release on plaintext loopback (vtop-node meta), vtopctl meta init,"
   echo "  register-node three times, create-topic, enable-features up to the highest"
   echo "  level the release accepts ($level), 5100 register-node re-registrations of"
-  echo "  one node; the voter stopped with SIGKILL; its data directory"
+  echo "  one node; the voter stopped with SIGKILL; the fixture is its data directory"
+  echo "  as the release left it"
   echo "input: >-"
   echo "  synthetic nodes, one topic and the fixed ids in meta-scenario.sh"
   echo "files:"

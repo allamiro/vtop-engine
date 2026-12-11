@@ -1588,7 +1588,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
   - A range that waited behind a failed one is no longer committed a second time beside its rebuild (#986). The verification-failed drill found the bug: a store fault made a batch write its range under its attempt key, the rebuild reused the derived-key object, and both rows committed, so the range's records were committed twice in two objects. Nothing was lost.
 
     Before it commits a `VERIFIED` row that waited, the engine now asks the ledger whether a committed row of the same unit holds the same range, with the same digest, in another object that still verifies. If one does, the row is retired as `SUPERSEDED` instead. The engine logs a WARN with `event=verified_range_already_committed` and counts the row in `vtop_batches_total{state="superseded"}`.
-  - A pruned SQLite ledger gives its space back (#972, refs #726). A new ledger file is created in `auto_vacuum = INCREMENTAL` mode. Each prune that deletes rows moves up to 2,048 freed pages (8 MiB) out of the file and runs a passive checkpoint, and every connection caps the `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger created by an earlier release keeps `NONE`. The one-off conversion is in [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
+  - A pruned SQLite ledger gives its space back (#972, refs #726). A new ledger file is created in `auto_vacuum = INCREMENTAL` mode. Each prune moves up to 2,048 freed pages (8 MiB) out of the file and runs a passive checkpoint, including one that deletes nothing while the free list still holds pages, and every connection caps the `-wal` file at 8 MiB after a checkpoint (`journal_size_limit`). A ledger created by an earlier release keeps `NONE`. The one-off conversion is in [Backup and recovery](operate/backup-and-recovery.md#the-files-size-after-a-prune).
   - `config.yaml` may declare `config_version`, and `vtopctl validate --strict` fails on every key that loading ignores, in `config.yaml` and the `streams.yaml` beside it (#942). Loading stays lenient: an engine still starts with an unknown key.
 - **Cluster plane and Kafka gateway.**
   - TLS on the cluster, metadata, native and observability planes now uses the aws-lc-rs provider and offers the hybrid post-quantum key exchange X25519MLKEM768 first; peers on older versions still connect with X25519. The key-exchange order is pinned as X25519MLKEM768, X25519, P-256, P-384, and the cipher suites are unchanged (#975).
@@ -1597,7 +1597,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
     - A committed mark never reaches a follower ahead of the append it covers, and every round is queued on every follower before the quorum is awaited (#957).
   - The next commit group's local append and fsync overlap the previous group's replication. Rounds still go one at a time, in offset order, with at most two groups in flight (#948). Group commit stays off by default (#752).
   - From metadata feature level 9, each replica's applied audit record of an attributed cluster command carries `requested_by`, `requested_from` and `vouched_by`, read from the committed entry (#940).
-  - Metadata-leader elections no longer stall (#991). Two survivors of a lost leader could split the vote in lock-step for tens of seconds, because each node's election timeout was drawn once per process. Each campaign is now followed by a freshly drawn hold before the node may campaign again. A heartbeat that misses its 60 ms deadline is now a timeout retried on the next heartbeat, not an unreachable peer backed off for 500 ms, so a follower no longer goes quiet long enough to campaign and depose a healthy leader. Vote granting is unchanged. In a before/after campaign of scenarios 06 and 07 (about 3,000 runs each), the slowest elections, 8 to 22 s on the old build, did not occur.
+  - Metadata-leader elections no longer stall (#991). Two survivors of a lost leader could split the vote in lock-step for tens of seconds, because each node's election timeout was drawn once per process. Each campaign is now followed by a freshly drawn hold before the node may campaign again. A heartbeat that misses its 60 ms deadline is now a timeout retried on the next heartbeat, not an unreachable peer backed off for 500 ms, so a follower no longer goes quiet long enough to campaign and depose a healthy leader. Vote granting is unchanged. In a before/after campaign of scenarios 06 and 07 (about 3,000 runs of each on each build: [before](https://github.com/allamiro/vtop-engine/actions/runs/48176919610), [after](https://github.com/allamiro/vtop-engine/actions/runs/48178583880)), the slowest elections, 8 to 22 s on the old build, did not occur.
   - A Kafka client follows a failover in every shape the chart deploys (#945, #947). A Fetch to a promoted node whose boundary is not yet proven is answered `OFFSET_NOT_AVAILABLE`, which consumers retry. It used to be `REQUEST_TIMED_OUT`, on which the JVM consumer ended.
 - **Drills, tests and measurements.**
   - Disaster-recovery drills, each following its runbook against a lab of real parts, run nightly (#943): a lost ledger with no backup, a lost bucket, a lost region, a full disk, a verification failure and a key rotation. Runbook corrections came from a desk run (#944).
@@ -1638,7 +1638,7 @@ The first release candidate of v0.12.0, published as a GitHub pre-release: the c
 - **Helm chart 0.7.3** (from 0.7.2; `appVersion` 0.12.0-rc.1). No template or values change.
 - **Known open.**
   - The [release gate](reference/release-gate.md) evaluated for this candidate: 17 met, 9 partial, 4 not met.
-    - A4: the 24-hour campaign's metadata-leader election stalls are fixed (#991), and stay partial until a full campaign with the fix is green.
+    - A4: a fix for the 24-hour campaign's metadata-leader election stalls is in this candidate (#991); A4 stays partial until a full campaign with the fix is green.
     - A5: the `vtop-state` mutation gate fell below its threshold after #972.
     - B4: a gateway test on the macOS x86_64 nightly leg times out.
   - #726: a new 72-hour engine soak against this candidate is to run. #727: the 7-day cluster-plane soak has not run.
@@ -1675,10 +1675,10 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
 **Upgrading from v0.12.0-rc.1.** From v0.11.2, read the [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes first: everything in them applies. Downgrade is not supported beyond what the compatibility matrix records (below).
 
 - **Licence.** Nothing changes for running VTOP, and there is nothing to configure. If you distribute VTOP's binaries, image or source, or offer a modified VTOP to users over a network, the AGPL-3.0-only applies to this release and later ones: offer the corresponding source under it, or obtain a commercial license instead. Copies of v0.12.0-rc.1 and earlier keep their MIT licence. A code contribution from outside the project needs a signed contributor license agreement.
-- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and there is no feature level to raise.
+- **Order.** Replace the binaries or the image of every archive engine, metadata voter and data node, and the `vtopctl` operators run against the cluster, in any order. No feature level, schema marker, Raft entry, snapshot key, default or frame between nodes changes, and this release adds no feature level. The audit tail `meta audit-tail` reads is kept only from feature level 9 (v0.11.0): a cluster still below it reads an empty tail until every node is upgraded and `vtopctl meta enable-features --level 9` has run, as the v0.11.0 notes describe.
 - **On the wire.** Three admin frames are new, all between `vtopctl` and the metadata tier: 33 (a bootstrap or membership request carrying the client's request id), and 34 and 35 (the audit-tail read and its reply). A metadata node on v0.12.0-rc.1 or earlier answers each with the refusal it already gives an unknown frame, before it runs anything, and `vtopctl` falls back:
   - for 33, it sends the request once more in the older form (frames 15 to 17) and notes on stderr that the client's and the endpoint's records cannot be joined by request id. The membership change itself is unaffected.
-  - for 34, it asks every other member, and if none serves the read, it says the metadata tier predates it and points to the voters' audit files (`VTOP_AUDIT_LOG`), read with `vtopctl audit list --file`. Nothing is read.
+  - for 34, it asks every other member. Only if every member refuses it as an unknown frame does it say the metadata tier predates it and point to the voters' audit files (`VTOP_AUDIT_LOG`), read with `vtopctl audit list --file`; if a member cannot be asked, it says instead that whether the tier predates the read is not known. Nothing is read from an older tier.
 
   Upgrade the metadata voters before relying on either command.
 - **One-way changes.** None. Installing the binary takes no one-way step: no schema marker, snapshot, Raft entry or ledger format changes.
@@ -1692,7 +1692,7 @@ The second release candidate of v0.12.0, published as a GitHub pre-release: the 
   - The [release gate](reference/release-gate.md) re-evaluated for this candidate: 18 met, 8 partial, 4 not met.
     - A4: the fix for the metadata-leader election stalls (#991) is in since v0.12.0-rc.1. The row stays partial until a full 24-hour campaign with the fix is green.
     - B4 is met: the first nightly after #995 ran all three platform legs green.
-    - A5: the first nightly after #994 passed every mutation leg, but its `audit_record` fuzz target found a crash (#1003): a line holding serde_json's reserved raw-value key read as a record but did not write back as JSON. VTOP never writes that key, and #1004 fixes the reader (below). The row stays partial until a nightly runs every target clean with the fix.
+    - A5: the first nightly after #994 passed every mutation leg, but its `audit_record` fuzz target found a crash (#1003): a line holding serde_json's reserved raw-value key read as a record but did not write back as JSON. VTOP never writes that key, and #1004 fixes the reader (above). The row stays partial until a nightly runs every target clean with the fix.
   - #706: who asked for a membership change is in the endpoint's audit record, not in a replicated entry. A membership-intent entry (subject 2) committed at level 9 would stop every v0.11.x voter in a cluster already at level 9, so it is deferred to a future feature level.
   - #726: the 72-hour engine soak against a v0.12.0 candidate has not run. #727: the 7-day cluster-plane soak has not run.
   - #730: no independent security review yet. #735: no runbook has been completed by someone who did not write it. #736: no scale run is committed. #737: no run on dedicated hardware. #738: no pilot.
@@ -1768,6 +1768,65 @@ them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
 pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
+
+## Planned for v0.13
+
+Whole-file archives, from the limits the
+[verified migration](operate/verified-migration.md#limits) and
+[science archive](operate/science-archive.md#limits) guides list. None of
+these is built; each is read-only or only delays or refuses a read, except
+the first, which changes the read path and needs a crash-sweep test.
+
+- **Streaming whole files.** Hash and upload a whole file from its
+  descriptor in parts instead of reading it into memory, lifting the
+  `batching.max_bytes` ceiling for whole-file mode, with a byte budget for a
+  read pass (today one pass reads every new file at once). The marker still
+  moves only after VERIFIED.
+- **A settled-file gate and an expected-checksum check.** Read a whole file
+  only once it has stopped changing (an age, or a completion marker), and
+  refuse a file whose digest does not match the checksum its producer wrote
+  beside it, before anything is sealed.
+- **`vtopctl export --format bagit|ro-crate`, `vtopctl bag-verify` and
+  `vtopctl restore --path`.** Write a BagIt manifest and an RO-Crate
+  description from the ledger and the manifests, verify one, and restore
+  files by their original path with their digest checked.
+- **`vtopctl plan`.** Before a run: the files a config matches, their
+  bytes, the ones over `max_bytes`, and the objects and requests the run
+  will make.
+- **`vtopctl export-report`.** One signed record of a migration: each file
+  with its object, digest, verification method and time, the totals and the
+  exceptions, in JSON, CSV and `sha256sum` form.
+- **`vtopctl audit-coverage --inventory`.** Reconcile the ledger with an S3
+  Inventory report (missing and extra objects, size, encryption, Object
+  Lock) without a HEAD per object.
+- **`upload.storage_class`.** Write into a storage class other than the
+  default, refusing a class the configured verification or the scrub cannot
+  read.
+
+Work that the v0.12 guides for edge sites name as missing
+([industrial edge sites](deploy/industrial-edge.md#what-is-not-shown-yet)):
+
+- **Edge footprint measurements.** Memory, CPU per GiB, binary size, ledger
+  and staging write volume, and bytes on the wire per archived byte (with a
+  HEAD verification and with a read-back), measured on an aarch64 board with
+  the [edge profile](../examples/industrial-edge/config.yaml), through a link
+  outage, and published with their conditions. Until then they are "not yet
+  measured" ([limitations](reference/limitations.md)).
+- **Event time from file and spool sources.** Read a record's time from a
+  JSON field or a CSV column of a file, and from a spool's line (RFC 3164 with
+  a configured year and zone), into the batch's earliest and latest times, so
+  that `partitioning.time_source: event` files late data after an outage
+  under when it was measured. A replay must rebuild the same object key, as
+  the Kafka path already does.
+- **A read pass bounded by bytes.** The file source reads up to
+  `max_bytes` from every matching file in one pass, so a spool's backlog is
+  held in memory at once after an outage. Stop a pass at a byte budget and
+  read the remaining files in later passes, so memory stays bounded however
+  many files wait.
+- **A byte budget for metered links, with upload windows.** A budget of
+  bytes per period and the times of day uploads may run, gating uploads and
+  never commits, with read-back downloads counted in the budget and in a
+  metric.
 
 ---
 

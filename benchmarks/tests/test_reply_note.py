@@ -127,6 +127,50 @@ def test_a_kafka_page_lists_only_the_files_its_run_recorded():
     assert "benchmarks/kafka_compare/run.py" in tools["Load client (both systems)"].files
 
 
+PARITY = "benchmarks/kafka_compare/compose.kafka.fsync-parity.yml"
+
+
+def test_a_throughput_run_that_ran_kafka_under_fsync_parity_lists_the_override():
+    # The end-to-end stage layers the override over compose.kafka.yml (run.compose_files), so a page whose run
+    # has "Kafka, fsync on every message" rows names it, whether the run recorded it under `configs` (run.py
+    # does now) or, recorded before that, only ran the profile (matrix.e2e.extra_profiles).
+    recorded = {"configs": {"kafka_compose": "x", "kafka_fsync_parity_override": "y"}}
+    older = {"configs": {"kafka_compose": "x"}, "matrix": {"e2e": {"extra_profiles": ["fsync-parity"]}}}
+    for env in (recorded, older):
+        tools = {t.name: t for t in reply_note.kafka_tools("throughput", env)}
+        assert tools["Apache Kafka"].files == ("benchmarks/kafka_compare/compose.kafka.yml", PARITY)
+    assert os.path.exists(os.path.join(REPO, PARITY))
+    without = {"configs": {"kafka_compose": "x"}, "matrix": {"e2e": {"load_pct": 50}}}
+    tools = {t.name: t for t in reply_note.kafka_tools("throughput", without)}
+    assert PARITY not in tools["Apache Kafka"].files
+
+
+def test_the_runner_records_the_fsync_parity_override_only_when_the_matrix_runs_it(monkeypatch):
+    import subprocess
+
+    from kafka_compare import run
+
+    def fake_sh(args, **_kwargs):
+        if args[:2] == ["docker", "info"]:
+            return subprocess.CompletedProcess(args, 0, '{"NCPU": 8}', "")
+        if args[:2] == ["docker", "version"]:
+            return subprocess.CompletedProcess(args, 0, '{"Server": {}}', "")
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(args, 0, '[{"Id": "sha256:00"}]', "")
+        if args[0] == "git":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "Filesystem Type\n/dev/vda1 ext4 1 1 1 1% /probe\n", "")
+
+    monkeypatch.setattr(run, "sh", fake_sh)
+    matrix = {"e2e": {"load_basis": "common", "load_pct": 50, "extra_profiles": ["fsync-parity"]}}
+    env = run.capture_environment("r", matrix, "vtop-bench:x", {"cpus": "2"}, "disk")
+    with open(os.path.join(REPO, PARITY), encoding="utf-8") as handle:
+        assert env["configs"]["kafka_fsync_parity_override"] == handle.read()
+    plain = run.capture_environment("r", {"e2e": {"load_basis": "common", "load_pct": 50}}, "vtop-bench:x",
+                                    {"cpus": "2"}, "disk")
+    assert "kafka_fsync_parity_override" not in plain["configs"]
+
+
 def test_tools_from_configs_names_the_directory_and_the_profile_files():
     names = {"vtop": "VTOP", "vector": "Vector"}
     configs = {

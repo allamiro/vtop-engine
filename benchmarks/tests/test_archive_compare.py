@@ -100,6 +100,24 @@ def test_live_writes_open_loop_at_the_rate_and_logs_every_record_with_its_offset
     assert all(1000.0 <= float(r[3]) <= 1002.0 for r in rows)
 
 
+def test_a_rerun_live_producer_logs_only_its_own_records(tmp_path, monkeypatch):
+    """A resumed cell reruns the producer on a fresh topic in the same logs directory: the log must hold the
+    second attempt's records only, or the cell waits for offsets the new topic never held."""
+    path = tmp_path / "produced.csv"
+    args = ["live", "--tag", TAG, "--size", "100", "--rate", "400", "--seconds", "0.1", "--log", str(path)]
+    runs = []
+    for _ in range(2):
+        out = io.TextIOWrapper(io.BytesIO())
+        monkeypatch.setattr("sys.stdout", out)
+        assert producer.main(args) == 0
+        out.flush()
+        runs.append(out.buffer.getvalue().count(b"\n"))
+    rows = commits.read_produced(str(path))
+    assert runs[1] > 0, "the second attempt produced nothing"
+    assert len(rows) == runs[1], f"the log holds {len(rows)} rows, the second attempt produced {runs[1]} (both {runs})"
+    assert [row[0] for row in rows] == list(range(runs[1]))
+
+
 # ------------------------------------------- 2, 3 the checker on a fake bucket
 
 
@@ -476,6 +494,9 @@ def test_verify_fault_refuses_a_tool_the_tap_saw_issue_no_get():
     assert reason is not None
     for part in ("vtop strong", "0 object GETs", "18 HEAD", "12 PUT", "nothing to corrupt", "committed past"):
         assert part in reason, (part, reason)
+    # The tap counts only GETs it answered under 300, so the reason states that count and nothing about how the
+    # tool verifies an upload.
+    assert "success status" in reason and "does not read the object back" not in reason
 
 
 def test_verify_fault_scores_a_tool_that_did_issue_gets():
@@ -501,6 +522,41 @@ def test_a_refused_verify_fault_row_loads(tmp_path):
     refused = [r for r in rows if r["status"] == "refused"]
     assert refused and all(r["system"] == "vtop" and r["cell"] == "verify-fault" for r in refused)
     assert all(r["config_sha256"] and "0 object GETs" in r["note"] for r in refused)
+
+
+def _fault_row(system, selected, read_back, past):
+    return {"cell": "verify-fault", "system": system, "status": "ok", "corrupted_objects": str(selected),
+            "corrupted_read_back": str(read_back), "corrupted_noticed": "0", "corrupted_committed_past": str(past)}
+
+
+def test_a_vtop_fault_row_that_read_back_none_of_its_selected_objects_is_not_scored():
+    from archive_compare.kind import unusable
+
+    # The v0.11.1 run: two objects selected for VTOP, none read back (it verified over HEAD), "2 committed past".
+    assert unusable(_fault_row("vtop", 2, 0, 2)) == "not exercised"
+    # Nothing selected, so nothing read back: that repetition did not test VTOP's verification either.
+    assert unusable(_fault_row("vtop", 0, 0, 0)) == "not exercised"
+    # Exercised: VTOP read the corrupted objects back, so its count stands.
+    assert unusable(_fault_row("vtop", 2, 2, 0)) is None
+    # A tool that never reads back is scored as the cell always scored it (faults.py).
+    assert unusable(_fault_row("vector", 1, 0, 1)) is None
+    assert unusable({**_fault_row("vtop", 2, 0, 2), "cell": "crash-K3"}) is None
+
+
+def test_the_committed_fault_run_does_not_rank_vtop_on_a_fault_it_never_saw():
+    from archive_compare.report import REPORT
+    from compare_common import report as creport
+
+    run_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "archive_compare",
+                           "results", "archive-time-kills-fault-v0111")
+    rows, env = schema.load_run(run_dir, KIND)
+    metric = next(m for c in REPORT.charts for m in c.metrics if m.id == "past")
+    profiles = {s: creport.primary_profile(env["plan"], s) for s in ("connect-lenses", "vector", "vtop")}
+    scores = creport.scoreboard(rows, KIND, [metric], list(profiles), profiles, REPORT.group_label)
+    assert [s.standing for s in scores] == ["no comparison"]
+    assert scores[0].vtop == "not exercised"
+    # The other tools' counts are still drawn.
+    assert scores[0].best == "connect-lenses" and scores[0].best_value == 1
 
 
 def test_the_taps_paths_and_trace_map_back_to_bucket_keys():
@@ -625,7 +681,8 @@ def test_each_tools_commit_rule_setting_is_the_one_the_profile_names():
 
 def test_the_licence_recorded_for_vtop_is_agpl():
     reg = registry.load()
-    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only"
+    # AGPL from v0.12.0-rc.2; the v0.11.x commits the committed runs measured are MIT (review of #958).
+    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only (MIT through v0.12.0-rc.1)"
     for rel in ("benchmarks/archive_compare/README.md",):
         assert "Apache-2.0" not in re.findall(r"(?m)^.*VTOP.*Apache-2\.0.*$", _read(rel)), rel
     assert re.search(r"VTOP[^\n]*\bAGPL-3\.0-only\b", _read("benchmarks/archive_compare/README.md"))

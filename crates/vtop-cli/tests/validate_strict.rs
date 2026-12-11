@@ -125,6 +125,25 @@ fn an_absent_or_current_config_version_is_accepted_under_strict() {
 fn every_shipped_example_config_passes_strict() {
     // `examples/streams.yaml` sits beside it and is read too.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out = validate(&root.join("examples/config.yaml"), true, false);
-    assert!(out.status.success(), "{}", stderr(&out));
+    for example in [
+        "examples/config.yaml",
+        "examples/industrial-edge/config.yaml",
+    ] {
+        let out = validate(&root.join(example), true, false);
+        assert!(out.status.success(), "{example}: {}", stderr(&out));
+    }
+}
+
+/// The whole-file profiles the verified-migration and science-archive guides
+/// ship pass strict validation too.
+#[test]
+fn the_whole_file_profiles_pass_strict() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for example in [
+        "examples/migration/config.yaml",
+        "examples/science-archive/config.yaml",
+    ] {
+        let out = validate(&root.join(example), true, false);
+        assert!(out.status.success(), "{example}: {}", stderr(&out));
+    }
 }

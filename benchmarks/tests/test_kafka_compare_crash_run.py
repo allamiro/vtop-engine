@@ -562,6 +562,25 @@ def test_powercut_leftovers_names_only_what_setup_made_for_the_root(tmp_path):
     assert "unrelated" not in done.stdout
 
 
+def test_powercut_leftovers_finds_a_loop_device_whose_image_teardown_removed(tmp_path):
+    # Review of #976: teardown removes the image even when `losetup -d` fails, so the check cannot ask
+    # `losetup -j` about a path that is gone. A stand-in losetup lists the devices as util-linux does.
+    script = os.path.join(KC, "crash", "powercut.sh")
+    root = tmp_path / "data"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "losetup"
+    fake.write_text("#!/bin/sh\n"
+                    f"echo '/dev/loop3 /var/lib/other.img'\n"
+                    f"echo '/dev/loop7 {root}.img (deleted)'\n"
+                    f"echo '/dev/loop8 {root}.img.bak'\n")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    done = subprocess.run(["bash", script, "leftovers", str(root)], capture_output=True, text=True, env=env)
+    assert done.returncode == 1, done
+    assert done.stdout == f"loop device /dev/loop7 backed by {root}.img (deleted)\n"
+
+
 def test_the_crash_run_checks_for_leftovers_after_its_teardown():
     def runner(stdout, code):
         return lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, stdout, "")

@@ -40,7 +40,7 @@ Only `VERIFIED → SOURCE_COMMITTED` reaches the commit. Transitions such as
 | Source mode | Progress marker | Behavior |
 |---|---|---|
 | **Kafka** | topic, partition, offset range | Uses a Kafka consumer with auto-commit disabled. Each batch contains records from one topic and one partition. Offsets are committed only after verification. |
-| **File** | path, inode, byte range | Reads append-only files line-oriented, or whole-file for binary/compressed sources (`whole_file`). Partial trailing lines are not committed. Replay resumes from the last safe byte offset. |
+| **File** | path, inode, byte range | Reads append-only files line-oriented, or whole-file for binary/compressed sources (`whole_file`). Partial trailing lines are not committed. Replay resumes from the last safe byte offset. A whole-file read archives the file as far as it has been written, and bytes added later go into further objects for the later ranges, so files should be dropped atomically (written elsewhere on the same filesystem, then renamed into place); a file larger than `batching.max_bytes` is refused. |
 | **Syslog spool** | spool ID, byte range | Treats rsyslog or syslog-ng spool files as append-only inputs. External collectors own syslog delivery; VTOP owns batching, upload, verification, replay, and commit safety. |
 
 ## Format detection

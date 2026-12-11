@@ -39,10 +39,12 @@ concurrency:
 permissions:
   contents: read
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   cluster:
     name: kafka cluster (three brokers, a leader restart)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       # The newest line the kafka matrix pins, by the same digest.

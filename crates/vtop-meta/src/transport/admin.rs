@@ -701,7 +701,10 @@ pub fn resolve_endpoint(endpoint: &str) -> TransportResult<SocketAddr> {
 }
 
 /// Whether an admin frame asks for a change: a proposal, bootstrap or a
-/// membership change. Everything else is a read.
+/// membership change, in the legacy form (kinds 15 to 17) or the one that
+/// carries a request id (kind 33, which `vtopctl meta` sends first since
+/// #706; leaving it out silenced the anonymous-write warning for those
+/// commands). Everything else is a read.
 fn is_write(kind: u16) -> bool {
     matches!(
         kind,
@@ -709,6 +712,7 @@ fn is_write(kind: u16) -> bool {
             | KIND_ADMIN_INIT_REQ
             | KIND_ADMIN_ADD_LEARNER_REQ
             | KIND_ADMIN_CHANGE_MEMBERSHIP_REQ
+            | KIND_ADMIN_CLUSTER_CHANGE_REQ
     )
 }
 
@@ -2291,6 +2295,29 @@ mod tests {
 
     const NODE_A: Uuid = Uuid::from_u128(0xa1);
     const NODE_B: Uuid = Uuid::from_u128(0xb2);
+
+    /// Review of #998: the request-id form of bootstrap and membership
+    /// changes (kind 33) is a write, so a plaintext caller sending it gets
+    /// the anonymous-write warning the legacy kinds get.
+    #[test]
+    fn every_change_frame_is_a_write_and_reads_are_not() {
+        for kind in [
+            KIND_ADMIN_PROPOSE_REQ,
+            KIND_ADMIN_INIT_REQ,
+            KIND_ADMIN_ADD_LEARNER_REQ,
+            KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
+            KIND_ADMIN_CLUSTER_CHANGE_REQ,
+        ] {
+            assert!(is_write(kind), "kind {kind} changes the cluster");
+        }
+        for kind in [
+            KIND_ADMIN_STATUS_REQ,
+            KIND_ADMIN_READ_RANGE_LEASE_REQ,
+            crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+        ] {
+            assert!(!is_write(kind), "kind {kind} is a read");
+        }
+    }
 
     /// Counts what actually reached the backend.
     ///
@@ -4076,6 +4103,101 @@ mod tests {
 
         let client = AdminClient::new(client_material, addr, "localhost").unwrap();
         (client, handler, task)
+    }
+
+    /// A status request on a new connection through `connector`, written and
+    /// read as raw frames so a client with no certificate can send one too:
+    /// the reply's frame, or where the attempt died.
+    async fn raw_status(connector: &TlsConnector, addr: SocketAddr) -> Result<VtpmFrame, String> {
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|error| format!("connect: {error}"))?;
+        let mut stream = connector
+            .connect(server_name("localhost").unwrap(), tcp)
+            .await
+            .map_err(|error| format!("tls: {error}"))?;
+        // Under TLS 1.3 a refused client certificate surfaces here, on the
+        // first write or read, not in the client's own handshake.
+        write_frame(
+            &mut stream,
+            &VtpmFrame {
+                kind: KIND_ADMIN_STATUS_REQ,
+                payload: AdminStatusRequest.encode(),
+            },
+        )
+        .await
+        .map_err(|error| format!("write: {error}"))?;
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+            .await
+            .map_err(|_| "no reply within 5 s".to_owned())?
+            .map_err(|error| format!("read: {error}"))
+    }
+
+    /// Threat T1 (#730), on the admin plane: a client with no certificate,
+    /// and one whose certificate the endpoint's trust roots did not issue
+    /// (the trusted client's own Common Name, another key and issuer), is
+    /// served nothing, and no command reaches the backend. The trusted
+    /// client is served over the same raw path, so a refusal is the
+    /// certificate and not the test's client.
+    #[tokio::test]
+    async fn an_admin_client_with_no_certificate_or_one_from_another_ca_is_refused() {
+        let pki = SharedPki::new();
+        let handler = Arc::new(CountingHandler::default());
+        let (addr, task) = live_handler(&pki, Arc::clone(&handler)).await;
+        let mut trusts_server = RootCertStore::empty();
+        trusts_server.add(pki.server_leaf.clone()).unwrap();
+
+        let trusted = crate::transport::tls::build_client_connector(pki.client_material()).unwrap();
+        match raw_status(&trusted, addr).await {
+            Ok(frame) => assert_eq!(
+                frame.kind, KIND_ADMIN_STATUS_RESP,
+                "the trusted client's reply"
+            ),
+            Err(error) => panic!("the trusted client must be served: {error}"),
+        }
+
+        let bare =
+            rustls::ClientConfig::builder_with_provider(crate::transport::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(trusts_server.clone())
+                .with_no_client_auth();
+        let refused = raw_status(&TlsConnector::from(Arc::new(bare)), addr).await;
+        assert!(
+            refused.is_err(),
+            "a client with no certificate was answered: {refused:?}"
+        );
+
+        let (stranger_leaf, stranger_key) = mint_leaf("operator");
+        let stranger = || TlsMaterial {
+            certificate_chain: vec![stranger_leaf.clone()],
+            private_key: PrivatePkcs8KeyDer::from(stranger_key.secret_pkcs8_der().to_vec()).into(),
+            trust_roots: trusts_server.clone(),
+        };
+        let refused = raw_status(
+            &crate::transport::tls::build_client_connector(stranger()).unwrap(),
+            addr,
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "a client certificate from another CA was answered: {refused:?}"
+        );
+        let proposed = AdminClient::new(stranger(), addr, "localhost")
+            .unwrap()
+            .propose(acquire(NODE_A))
+            .await;
+        assert!(
+            matches!(&proposed, Err(error) if !error.to_string().contains("handler reached")),
+            "a command from a certificate of another CA must not reach the backend: {proposed:?}"
+        );
+        assert_eq!(
+            handler.proposals.load(Ordering::SeqCst),
+            0,
+            "no command from an untrusted client reached the backend"
+        );
+
+        task.abort();
     }
 
     /// The rule that makes failover work: a data node drives its own lease

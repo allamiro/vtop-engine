@@ -1565,7 +1565,7 @@ impl NetworkedReplicaSet {
                 channel: Arc::clone(&channel),
                 budget,
                 cmd_rx,
-                hwm_rx,
+                hwm_rx: MarkCell::new(hwm_rx),
                 stop_rx,
                 lineage: Arc::clone(&lineage),
                 tenure_start: Arc::clone(&tenure_start),
@@ -1920,11 +1920,48 @@ struct FollowerDriver {
     channel: Arc<FollowerChannel>,
     budget: Arc<FollowerBudget>,
     cmd_rx: mpsc::Receiver<FollowerCmd>,
-    hwm_rx: watch::Receiver<Option<CommittedHwmUpdate>>,
+    hwm_rx: MarkCell,
     stop_rx: mpsc::Receiver<()>,
     lineage: LineageCell,
     /// The replica set's `tenure_start`, for this follower's mark cap.
     tenure_start: Arc<AtomicU64>,
+}
+
+/// A follower driver's view of the published committed mark: the watch
+/// receiver, and whether a publication woke the session loop since the mark
+/// was last judged.
+///
+/// `watch::Receiver::changed` marks the value it wakes for as seen, so the
+/// loop's top, which asks `has_changed` to tell a republished mark from one
+/// it already sent, read every publication that woke it as no publication at
+/// all. A mark the follower refused (an epoch it had not adopted yet) and the
+/// leader then republished unchanged was never sent again, leaving committed
+/// visibility stale until a different mark or a reconnect (review of #957).
+struct MarkCell {
+    rx: watch::Receiver<Option<CommittedHwmUpdate>>,
+    woke: bool,
+}
+
+impl MarkCell {
+    fn new(rx: watch::Receiver<Option<CommittedHwmUpdate>>) -> Self {
+        Self { rx, woke: false }
+    }
+
+    /// Wait for a publication, and remember that one came.
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.rx.changed().await?;
+        self.woke = true;
+        Ok(())
+    }
+
+    /// Whether a mark was published since the last call: one that woke the
+    /// loop, or one not yet seen at all. Marks the current value seen.
+    fn take_published(&mut self) -> (bool, Option<CommittedHwmUpdate>) {
+        let published = std::mem::take(&mut self.woke) || self.rx.has_changed().unwrap_or(false);
+        // The guard is a temporary of this statement: no await can hold it.
+        let current = self.rx.borrow_and_update().clone();
+        (published, current)
+    }
 }
 
 /// How a session opened, as far as reconciliation goes (#641).
@@ -2012,9 +2049,8 @@ impl FollowerDriver {
     /// was: a follower that refused it (an epoch it had not yet adopted)
     /// gets another chance.
     fn mark_due(&mut self, sent: Option<(u64, u64)>) -> Option<CommittedHwmUpdate> {
-        let published = self.hwm_rx.has_changed().unwrap_or(false);
-        // The guard is a temporary of this statement: no await can hold it.
-        let current = self.hwm_rx.borrow_and_update().clone()?;
+        let (published, current) = self.hwm_rx.take_published();
+        let current = current?;
         let update = capped_mark(current, self.channel.mark_cap(&self.tenure_start));
         if !published && sent == Some((update.fencing_epoch, update.committed_high_watermark)) {
             None
@@ -2314,9 +2350,21 @@ impl FollowerDriver {
                     self.channel
                         .durable_offset
                         .store(status.local_committed_offset, Ordering::SeqCst);
-                    // Drop buffer entries already covered; retransmit the rest.
+                    // Drop buffer entries already covered; retransmit the
+                    // rest. Covered means held AND acked as this leader's
+                    // (review of #957): a round the follower applied whose
+                    // ack the dropped connection lost is durable there but
+                    // not agreed (`agreed_through`), and pruning it left the
+                    // follower's mark capped below it on a quiet range,
+                    // since the log catch-up starts at its durable offset
+                    // and finds nothing to send. Resent, it is compared byte
+                    // for byte and acked as a retry (or its conflicting
+                    // tail replaced), and the ack lifts the cap.
+                    let cap = self.channel.mark_cap(&self.tenure_start);
                     while let Some(front) = retransmission.front() {
-                        if front.leader_committed_offset <= status.local_committed_offset {
+                        let agreed = cap.is_none_or(|cap| front.leader_committed_offset <= cap);
+                        if agreed && front.leader_committed_offset <= status.local_committed_offset
+                        {
                             if let Some(done) = retransmission.pop_front() {
                                 *retransmission_bytes =
                                     retransmission_bytes.saturating_sub(done.bytes);
@@ -2497,8 +2545,9 @@ impl FollowerDriver {
                 // always exposes the newest value, so a burst collapses to a
                 // single frame instead of a queue that can overflow. This arm
                 // only wakes the loop: its top sends the mark, capped (#599),
-                // after the checks every write passes there (#634, #641), and
-                // marks it seen there, so this arm does not fire again for it.
+                // after the checks every write passes there (#634, #641). The
+                // cell remembers the wake, so the top sends a republished
+                // mark equal to the last one sent (review of #957).
                 changed = self.hwm_rx.changed() => {
                     if changed.is_err() {
                         // Every sender is gone, which means the replica set is
@@ -3914,6 +3963,113 @@ mod tests {
         );
     }
 
+    /// A self-signed certificate with Common Name `cn`, and its key.
+    fn self_signed(cn: &str) -> (CertificateDer<'static>, Vec<u8>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let cert = params.self_signed(&key).unwrap();
+        (cert.der().clone(), key.serialize_der())
+    }
+
+    fn pkcs8(key: &[u8]) -> PrivateKeyDer<'static> {
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.to_vec()).into()
+    }
+
+    /// One handshake over loopback: the SERVER's verdict, with its error.
+    /// Under TLS 1.3 a client finishes its side before the server has
+    /// judged its certificate, so the client's result is not the verdict;
+    /// its stream is held until the server is done.
+    async fn server_verdict(acceptor: TlsAcceptor, connector: TlsConnector) -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor
+                .accept(tcp)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let client = async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+        };
+        let (verdict, _client) = timeout(Duration::from_secs(10), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .expect("the handshake did not finish within 10 s");
+        verdict
+    }
+
+    /// Threat T1 (#730), on the replica plane: the acceptor
+    /// `ReplicaPeerServer::new` builds refuses, in the handshake, a client
+    /// with no certificate and one whose certificate its trust roots did
+    /// not issue, under the Common Name of a trusted node. The trusted
+    /// node's certificate is accepted by the same acceptor, so a refusal is
+    /// the certificate and not a broken listener.
+    #[tokio::test]
+    async fn the_replica_acceptor_refuses_no_client_certificate_and_one_from_another_ca() {
+        let peer = Uuid::from_u128(0xA9).to_string();
+        let (server_cert, server_key) = self_signed(&Uuid::from_u128(0xA1).to_string());
+        let (client_cert, client_key) = self_signed(&peer);
+        let (stranger_cert, stranger_key) = self_signed(&peer);
+        let mut trusts_client = RootCertStore::empty();
+        trusts_client.add(client_cert.clone()).unwrap();
+        let mut trusts_server = RootCertStore::empty();
+        trusts_server.add(server_cert.clone()).unwrap();
+        let acceptor = build_server_acceptor(ReplicaTlsMaterial {
+            certificate_chain: vec![server_cert],
+            private_key: pkcs8(&server_key),
+            trust_roots: trusts_client,
+        })
+        .unwrap();
+
+        let trusted = build_client_connector(ReplicaTlsMaterial {
+            certificate_chain: vec![client_cert],
+            private_key: pkcs8(&client_key),
+            trust_roots: trusts_server.clone(),
+        })
+        .unwrap();
+        let verdict = server_verdict(acceptor.clone(), trusted).await;
+        assert!(verdict.is_ok(), "the trusted node is accepted: {verdict:?}");
+
+        let bare =
+            ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(trusts_server.clone())
+                .with_no_client_auth();
+        let verdict = server_verdict(acceptor.clone(), TlsConnector::from(Arc::new(bare))).await;
+        // Refused for the reason named, not for any handshake failure:
+        // rustls's `NoCertificatesPresented`.
+        assert!(
+            matches!(&verdict, Err(error) if error.contains("peer sent no certificates")),
+            "a client with no certificate must be refused for presenting none: {verdict:?}"
+        );
+
+        let stranger = build_client_connector(ReplicaTlsMaterial {
+            certificate_chain: vec![stranger_cert],
+            private_key: pkcs8(&stranger_key),
+            trust_roots: trusts_server,
+        })
+        .unwrap();
+        let verdict = server_verdict(acceptor, stranger).await;
+        // rustls's `InvalidCertificate`: the chain does not lead to a root
+        // the replica plane trusts.
+        assert!(
+            matches!(&verdict, Err(error) if error.contains("invalid peer certificate")),
+            "a client certificate from a CA the replica plane does not trust must be refused \
+             as an invalid certificate: {verdict:?}"
+        );
+    }
+
     /// Fencing is refused on a plaintext plane (#294 slice 3, review).
     ///
     /// This was the privileged verb the first version left ungated, and it is
@@ -4040,6 +4196,39 @@ mod tests {
     }
 
     /// A follower's channel with no driver: the test holds its queue.
+    /// Review of #957: a publication that wakes the session loop is still
+    /// reported as one when the loop's top judges the mark, so a mark
+    /// republished unchanged (the follower refused it the first time) is
+    /// sent again. `watch::Receiver::changed` marks the value seen; asked
+    /// after it, `has_changed` alone said nothing was published.
+    #[tokio::test]
+    async fn a_republished_mark_that_woke_the_loop_is_still_published() {
+        let mark = CommittedHwmUpdate {
+            range: catch_up_range(),
+            fencing_epoch: 3,
+            committed_high_watermark: 7,
+        };
+        let (tx, rx) = watch::channel(None::<CommittedHwmUpdate>);
+        let mut cell = MarkCell::new(rx);
+        tx.send_replace(Some(mark.clone()));
+        assert_eq!(cell.take_published(), (true, Some(mark.clone())));
+        assert_eq!(cell.take_published(), (false, Some(mark.clone())));
+
+        // The same mark again, and the loop's select wakes for it.
+        tx.send_replace(Some(mark.clone()));
+        cell.changed().await.unwrap();
+        assert!(
+            !cell.rx.has_changed().unwrap(),
+            "changed() marks the value seen: the cell must remember the wake"
+        );
+        assert_eq!(
+            cell.take_published(),
+            (true, Some(mark.clone())),
+            "a republication that woke the loop was read as no publication"
+        );
+        assert_eq!(cell.take_published(), (false, Some(mark)));
+    }
+
     fn test_channel() -> (FollowerChannel, mpsc::Receiver<FollowerCmd>) {
         let (_pool, budget) = test_budget();
         let (cmd_tx, cmd_rx) = mpsc::channel(4);

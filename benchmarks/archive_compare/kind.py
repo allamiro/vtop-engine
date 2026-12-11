@@ -99,6 +99,21 @@ def check_row(row: dict[str, str]) -> list[str]:
     return problems
 
 
+def unusable(row: dict[str, str]) -> str | None:
+    """Why an ok row cannot be scored. A VTOP `verify-fault` row in which VTOP read back none of the objects the
+    tap selected never showed VTOP's verification a corrupted read-back (its `strong` profile verifies with the
+    store's checksum over HEAD, and the tap corrupts only GET bodies; or nothing was selected), so its "committed
+    past" count is of objects that were never corrupt in anything VTOP saw: an untested condition, not a
+    verification result (docs/benchmarks/aws-v0.11.1.md). A run recorded since `faults.not_applicable` refuses a
+    VTOP row with no GET; this keeps a run recorded before that from ranking one. The counts stay in the CSV."""
+    if row["cell"] != "verify-fault" or row.get("system") != "vtop":
+        return None
+    read_back = row.get("corrupted_read_back", "")
+    if read_back != "" and int(float(read_back)) == 0:
+        return "not exercised"
+    return None
+
+
 KIND = schema.Kind(
     name="archive",
     family="archive",
@@ -109,4 +124,5 @@ KIND = schema.Kind(
     profiles=PROFILES,
     forbidden=forbidden,
     check_row=check_row,
+    unusable=unusable,
 )

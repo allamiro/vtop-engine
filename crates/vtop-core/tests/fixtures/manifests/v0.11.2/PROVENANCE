@@ -1,0 +1,21 @@
+# Written by scripts/compat/regenerate-manifest-fixtures.sh v0.11.2 x86_64-unknown-linux-gnu.
+tag: v0.11.2
+asset: vtop-engine-0.11.2-x86_64-unknown-linux-gnu.tar.gz
+asset_sha256: 5b1425443dc431175de4fcbb291e2505576012bc5d0adb0476f5ff831ded7529
+binary: vtopctl
+command: >-
+  scripts/compat/manifest-scenario.sh /bin-under-test/vtopctl: process-once --source file
+  into a localfs archive, compression none, checksum sha256, once per run:
+  manifest.write_version "0.3" unsigned and signed, "0.4" with
+  verification_receipts unsigned and signed (manifest_mac_key_env, the
+  fixture key 11 x 32); the release's own verify-manifest passed each
+input: >-
+  one line per run, 'released <run> manifest fixture' and a newline,
+  where <run> is the file name before .manifest.json
+files:
+  0.3-signed.manifest.json: 465e2510018e4f68952576612bf002e270179f720e8cbda96d034a0eb5d4e340
+  0.3-unsigned.manifest.json: d28f6abb0b4ad4904a1d8b2670b7410a13167077bde762dc631a9ffa93f69907
+  0.4-signed.manifest.json: 01e4ac03932e90e9d78ce8e69b806facfa6d37ba2375d7aea1b6cfc95b2f3944
+  0.4-signed.receipt.json: 63a1eeda3eedd7ada8e9d108a14a65a8a0355d258eb5dc88fa25556f515c8bee
+  0.4-unsigned.manifest.json: 989a25ab2859eb1ee58afce34bf829342a5b002b7aa203686b381eea7416d768
+  0.4-unsigned.receipt.json: f3cc33c73b45c7d8e69c373f1366ad5fe42d94b002ee6b2f58b03afbf43a58ef

@@ -227,7 +227,9 @@ under way when it runs out finishes. The profile's optional `prune_limit` and
 run: the rows deleted over all its passes, the number of passes, the limit,
 and `drained`, whether its last pass deleted fewer rows than the limit.
 Looping, rather than one larger `--limit`, keeps pace up to 20,000 eligible
-rows an hour (40 passes of 500; the first run made about 680) and keeps each
+rows an hour (40 passes of 500; the first run made about 680) if the 40 passes
+fit in the 600 s budget, about 15 s a pass on average; no pass time has been
+measured yet, and a slower pass lowers that ceiling. It also keeps each
 digest file and each hold of the ledger's write lock small. `ledger_prune`
 fails when the last run did not drain.
 
@@ -345,15 +347,18 @@ published, not a rebuild of its source:
 2. The driver pulls `ghcr.io/allamiro/vtop-engine:X.Y.Z[-rc.N]`, the tag the
    release workflow publishes (without the `v`), and reads the digest the
    registry served. It refuses an image with no digest, or with more than one,
-   from that repository, an image with no `org.opencontainers.image.version`
-   label or one naming another release, and an image whose `vtopctl
-   --version` does not report the tag's version.
+   from that repository, and an image with no `org.opencontainers.image.version`
+   label or one naming another release.
 3. `--cosign PATH` is required with `--engine-release`: the image's signature
    is verified on that digest against the release workflow at that tag
    (`.github/workflows/release.yml@refs/tags/TAG`), the stricter check in
    [Installing and verifying a release](RELEASE_VERIFICATION.md#container-image).
-   A signature that does not verify stops the run before anything starts.
-4. The soak's layer (the clock shim and its entrypoint) is built over
+   A signature that does not verify stops the run before anything starts, and
+   before anything in the image is executed.
+4. Only then is the image's `vtopctl --version` run (offline, `--network
+   none`), and an image whose binary does not report the tag's version is
+   refused.
+5. The soak's layer (the clock shim and its entrypoint) is built over
    `ghcr.io/allamiro/vtop-engine@sha256:...`, the digest, never the tag, so
    the tag cannot move under the run.
 

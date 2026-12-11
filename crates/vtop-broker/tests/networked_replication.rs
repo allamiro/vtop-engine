@@ -196,9 +196,15 @@ impl ReplicaPeerHandler for SlowFollower {
 /// reconnect produces: the status probe prunes the leader's buffer BEFORE
 /// the replica sees the new leader's mark. It refuses the session fence
 /// while down too (#641): a replica that is down is fenced by nobody.
+///
+/// `lose_ack`, when set, makes the next append that follower 1 applies
+/// answer with a refusal instead of its ack, once: the follower holds the
+/// records durably and the leader never hears so, as when a connection drops
+/// between the append and its response (review of #957).
 struct GatedFollower {
     inner: Arc<InProcessFollower>,
     down: Arc<AtomicBool>,
+    lose_ack: Arc<AtomicBool>,
 }
 
 impl GatedFollower {
@@ -207,6 +213,19 @@ impl GatedFollower {
             return Err((ErrorCode::Overloaded, "gated down by the test".to_owned()));
         }
         Ok(())
+    }
+
+    fn answer(
+        &self,
+        applied: Result<ReplicaAppendResponse, (ErrorCode, String)>,
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        if applied.is_ok() && self.lose_ack.swap(false, Ordering::SeqCst) {
+            return Err((
+                ErrorCode::Overloaded,
+                "applied, and the ack lost by the test".to_owned(),
+            ));
+        }
+        applied
     }
 }
 
@@ -220,7 +239,7 @@ impl ReplicaPeerHandler for GatedFollower {
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         self.refuse()?;
-        self.inner.apply_append(request)
+        self.answer(self.inner.apply_append(request))
     }
 
     fn apply_append_batch(
@@ -228,7 +247,7 @@ impl ReplicaPeerHandler for GatedFollower {
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         self.refuse()?;
-        self.inner.apply_append_batch(requests)
+        self.answer(self.inner.apply_append_batch(requests))
     }
 
     fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
@@ -283,6 +302,8 @@ struct NetworkHarness {
     follower_configs: Vec<NetworkFollowerConfig>,
     leader_cert: CertBundle,
     follower_certs: Vec<CertBundle>,
+    /// Follower 1's [`GatedFollower::lose_ack`]; only a gated harness reads it.
+    follower1_lose_ack: Arc<AtomicBool>,
 }
 
 fn spawn_follower_server(
@@ -413,6 +434,7 @@ fn harness_in_format(
     let mut followers = Vec::new();
     let mut server_abort = Vec::new();
     let mut follower_configs = Vec::new();
+    let follower1_lose_ack = Arc::new(AtomicBool::new(false));
 
     for (index, (node_id, cert)) in [(FOLLOWER_1, &f1_cert), (FOLLOWER_2, &f2_cert)]
         .into_iter()
@@ -447,6 +469,7 @@ fn harness_in_format(
             Arc::new(GatedFollower {
                 inner: Arc::clone(&follower),
                 down,
+                lose_ack: Arc::clone(&follower1_lose_ack),
             })
         } else {
             Arc::clone(&follower) as Arc<dyn ReplicaPeerHandler>
@@ -551,6 +574,7 @@ fn harness_in_format(
         follower_configs,
         leader_cert,
         follower_certs: vec![f1_cert, f2_cert],
+        follower1_lose_ack,
     }
 }
 
@@ -660,6 +684,61 @@ fn networked_quorum_acks_and_propagates_hwm() {
         h.followers[1].cluster_committed().get(),
         h.replica_set.follower_durable_offset(FOLLOWER_1),
         h.replica_set.follower_durable_offset(FOLLOWER_2),
+    );
+}
+
+/// Review of #957: follower 1 applies an append durably and its ack never
+/// reaches the leader. The session resyncs, and the reconnect status probe
+/// finds the round covered by the follower's durable offset. It used to
+/// prune the round there, and the log catch-up, starting at that offset,
+/// found nothing to send, so nothing ever acked the round as this leader's:
+/// the follower's mark stayed capped below it (#599) for as long as the
+/// range stayed quiet. The round is resent instead, acked as a retry, and
+/// the mark follows with no further write.
+#[test]
+fn a_follower_whose_ack_was_lost_gets_the_mark_on_a_quiet_range() {
+    let flow = FlowControlConfig {
+        reconnect_backoff: Duration::from_millis(20),
+        ack_timeout: Duration::from_secs(10),
+        ..FlowControlConfig::default()
+    };
+    let down = Arc::new(AtomicBool::new(false));
+    let h = harness_with_gate(
+        flow,
+        None,
+        None,
+        None,
+        FollowerAddressing::Resolved,
+        Some(down),
+    );
+    let _ = produce_ok(&h.leader, h.range.clone(), 0);
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            h.followers[0].cluster_committed().get() == 1
+        }),
+        "follower 1 never took the first mark: {}",
+        h.followers[0].cluster_committed().get()
+    );
+
+    h.follower1_lose_ack.store(true, Ordering::SeqCst);
+    let second = produce_ok(&h.leader, h.range.clone(), 1);
+    assert_eq!(second.committed_next_offset, 2);
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            !h.follower1_lose_ack.load(Ordering::SeqCst)
+        }),
+        "follower 1 never applied the second append"
+    );
+    // No further write: the range is quiet from here.
+    assert!(
+        await_within(Duration::from_secs(10), || {
+            h.followers[0].cluster_committed().get() == 2
+        }),
+        "follower 1 holds the second record durably but its mark stayed at {} on a quiet \
+         range: the round whose ack was lost was pruned on reconnect, never acked as this \
+         leader's, and the mark stayed capped below it (leader mark {})",
+        h.followers[0].cluster_committed().get(),
+        h.cluster_committed.get()
     );
 }
 
@@ -1737,6 +1816,7 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         follower_configs,
         leader_cert,
         follower_certs,
+        follower1_lose_ack: _,
     } = h;
     drop(leader);
     drop(replica_set);
@@ -1874,6 +1954,7 @@ fn a_follower_below_the_leaders_log_start_is_flagged_behind_the_catch_up_horizon
         follower_configs,
         leader_cert,
         follower_certs,
+        follower1_lose_ack: _,
     } = h;
     drop(leader);
     drop(replica_set);

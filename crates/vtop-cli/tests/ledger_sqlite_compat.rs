@@ -47,7 +47,7 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ledg
 
 /// The releases whose ledgers are fixtures. A fixture deleted without a
 /// decision fails here, so the coverage cannot shrink unnoticed.
-const FLOOR: &[&str] = &["v0.7.0", "v0.8.0", "v0.9.0", "v0.10.1"];
+const FLOOR: &[&str] = &["v0.7.0", "v0.8.0", "v0.9.0", "v0.10.1", "v0.11.2"];
 
 fn tags() -> Vec<String> {
     let mut tags: Vec<String> = std::fs::read_dir(FIXTURES)
