@@ -1190,8 +1190,9 @@ committed than files were seeded (#663).
 
 The round's results arrive as one tarball per benchmark (`SHA256SUMS` beside them). Everything below runs on a
 laptop, never on the benchmark host, and nothing is typed into a chart or a table: the generators read the CSVs.
-The page they feed is [`docs/benchmarks/aws-v0.11.0.md`](../docs/benchmarks/aws-v0.11.0.md); the test that
-rehearses these steps in a scratch repository is `tests/test_aws_ingest.py`.
+The round's results page is [`docs/benchmarks/aws-v0.11.1.md`](../docs/benchmarks/aws-v0.11.1.md), and the plan it
+followed is [`docs/benchmarks/aws-v0.11.0.md`](../docs/benchmarks/aws-v0.11.0.md); the test that rehearses these
+steps in a scratch repository is `tests/test_aws_ingest.py`.
 
 ```bash
 # Once: the plotting stack the committed output is drawn with (Python 3.11 or newer; CI uses 3.12.16).
@@ -1256,8 +1257,8 @@ git status --porcelain -- docs/benchmarks/           # must print nothing: that 
 ```
 
 Then add each new page under Benchmarks in `mkdocs.yml` (a page missing from the nav fails `mkdocs build
---strict`), link it from `docs/benchmarks/aws-v0.11.0.md`, replace that page's FILL markers, and run `mkdocs build
---strict`.
+--strict`), write the round's results page with links to the new pages (as `docs/benchmarks/aws-v0.11.1.md` does
+for the v0.11.1 round; `docs/benchmarks/aws-v0.11.0.md` is the plan and stays one), and run `mkdocs build --strict`.
 
 What a refusal means on the day:
 
