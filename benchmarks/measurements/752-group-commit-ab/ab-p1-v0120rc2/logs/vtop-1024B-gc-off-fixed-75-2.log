@@ -1,0 +1,10 @@
+Warmup first 4200 records. Steady state results will print after the complete test summary.
+In steady state.
+1 records sent, 0.2 records/sec (0.00 MB/sec), 5620.0 ms avg latency, 5620.0 ms max latency.
+3724 records sent, 743.3 records/sec (0.73 MB/sec), 8110.2 ms avg latency, 10607.0 ms max latency.
+3780 records sent, 755.5 records/sec (0.74 MB/sec), 13041.2 ms avg latency, 15493.0 ms max latency.
+3735 records sent, 746.1 records/sec (0.73 MB/sec), 17901.5 ms avg latency, 20348.0 ms max latency.
+3705 records sent, 739.7 records/sec (0.72 MB/sec), 22772.3 ms avg latency, 25213.0 ms max latency.
+21000 records sent, 738.786280 records/sec (0.72 MB/sec), 13882.56 ms avg latency, 27585.00 ms max latency, 13918 ms 50th, 26228 ms 95th, 27319 ms 99th, 27567 ms 99.9th.
+16800 steady state records sent, 597.758406 records/sec (0.58 MB/sec), 16648.29 ms avg latency, 27585.00 ms max latency, 16632 ms 50th, 26501 ms 95th, 27377 ms 99th, 27567 ms 99.9th.
+

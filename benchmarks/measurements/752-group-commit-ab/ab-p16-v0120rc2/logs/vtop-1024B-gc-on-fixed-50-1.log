@@ -1,0 +1,175 @@
+--- producer 1 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+256 records sent, 50.8 records/sec (0.05 MB/sec), 4490.6 ms avg latency, 4806.0 ms max latency.
+1530 records sent, 303.9 records/sec (0.30 MB/sec), 6624.3 ms avg latency, 8421.0 ms max latency.
+1560 records sent, 311.0 records/sec (0.30 MB/sec), 10177.2 ms avg latency, 11990.0 ms max latency.
+1560 records sent, 311.4 records/sec (0.30 MB/sec), 13760.6 ms avg latency, 15553.0 ms max latency.
+7452 records sent, 299.132948 records/sec (0.29 MB/sec), 9335.36 ms avg latency, 17992.00 ms max latency, 9431 ms 50th, 17143 ms 95th, 17826 ms 99th, 17960 ms 99.9th.
+5962 steady state records sent, 253.367898 records/sec (0.25 MB/sec), 11129.12 ms avg latency, 17992.00 ms max latency, 11116 ms 50th, 17327 ms 95th, 17866 ms 99th, 17989 ms 99.9th.
+
+
+--- producer 2 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+189 records sent, 37.6 records/sec (0.04 MB/sec), 4624.1 ms avg latency, 4845.0 ms max latency.
+1515 records sent, 302.3 records/sec (0.30 MB/sec), 6638.7 ms avg latency, 8453.0 ms max latency.
+1560 records sent, 311.1 records/sec (0.30 MB/sec), 10199.3 ms avg latency, 12016.0 ms max latency.
+1530 records sent, 304.5 records/sec (0.30 MB/sec), 13792.8 ms avg latency, 15620.0 ms max latency.
+7452 records sent, 296.561605 records/sec (0.29 MB/sec), 9573.22 ms avg latency, 18215.00 ms max latency, 9643 ms 50th, 17423 ms 95th, 18058 ms 99th, 18208 ms 99.9th.
+5962 steady state records sent, 251.042149 records/sec (0.25 MB/sec), 11357.60 ms avg latency, 18215.00 ms max latency, 11346 ms 50th, 17587 ms 95th, 18088 ms 99th, 18208 ms 99.9th.
+
+
+--- producer 3 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+206 records sent, 41.2 records/sec (0.04 MB/sec), 4545.9 ms avg latency, 4816.0 ms max latency.
+1530 records sent, 304.2 records/sec (0.30 MB/sec), 6600.0 ms avg latency, 8425.0 ms max latency.
+1575 records sent, 314.2 records/sec (0.31 MB/sec), 10158.6 ms avg latency, 11975.0 ms max latency.
+1545 records sent, 306.5 records/sec (0.30 MB/sec), 13768.5 ms avg latency, 15584.0 ms max latency.
+7452 records sent, 297.615719 records/sec (0.29 MB/sec), 9455.57 ms avg latency, 18122.00 ms max latency, 9501 ms 50th, 17252 ms 95th, 17946 ms 99th, 18115 ms 99.9th.
+5962 steady state records sent, 252.007777 records/sec (0.25 MB/sec), 11228.09 ms avg latency, 18122.00 ms max latency, 11203 ms 50th, 17439 ms 95th, 17976 ms 99th, 18119 ms 99.9th.
+
+
+--- producer 4 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+116 records sent, 23.2 records/sec (0.02 MB/sec), 4741.1 ms avg latency, 4894.0 ms max latency.
+1530 records sent, 303.4 records/sec (0.30 MB/sec), 6700.8 ms avg latency, 8514.0 ms max latency.
+1575 records sent, 313.4 records/sec (0.31 MB/sec), 10261.7 ms avg latency, 12075.0 ms max latency.
+1545 records sent, 307.9 records/sec (0.30 MB/sec), 13857.8 ms avg latency, 15657.0 ms max latency.
+7452 records sent, 294.603677 records/sec (0.29 MB/sec), 9715.07 ms avg latency, 18374.00 ms max latency, 9821 ms 50th, 17534 ms 95th, 18232 ms 99th, 18367 ms 99.9th.
+5962 steady state records sent, 249.299603 records/sec (0.24 MB/sec), 11528.07 ms avg latency, 18374.00 ms max latency, 11518 ms 50th, 17695 ms 95th, 18265 ms 99th, 18367 ms 99.9th.
+
+
+--- producer 5 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+176 records sent, 34.9 records/sec (0.03 MB/sec), 4655.1 ms avg latency, 4886.0 ms max latency.
+1545 records sent, 308.3 records/sec (0.30 MB/sec), 6686.9 ms avg latency, 8461.0 ms max latency.
+1560 records sent, 309.7 records/sec (0.30 MB/sec), 10229.9 ms avg latency, 12048.0 ms max latency.
+1530 records sent, 304.8 records/sec (0.30 MB/sec), 13839.5 ms avg latency, 15647.0 ms max latency.
+7451 records sent, 297.445110 records/sec (0.29 MB/sec), 9574.30 ms avg latency, 18128.00 ms max latency, 9619 ms 50th, 17370 ms 95th, 18014 ms 99th, 18122 ms 99.9th.
+5961 steady state records sent, 251.848409 records/sec (0.25 MB/sec), 11364.97 ms avg latency, 18128.00 ms max latency, 11340 ms 50th, 17552 ms 95th, 18024 ms 99th, 18125 ms 99.9th.
+
+
+--- producer 6 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+161 records sent, 32.1 records/sec (0.03 MB/sec), 4612.2 ms avg latency, 4862.0 ms max latency.
+1530 records sent, 303.2 records/sec (0.30 MB/sec), 6646.5 ms avg latency, 8487.0 ms max latency.
+1575 records sent, 312.9 records/sec (0.31 MB/sec), 10240.3 ms avg latency, 12057.0 ms max latency.
+1530 records sent, 304.6 records/sec (0.30 MB/sec), 13850.0 ms avg latency, 15659.0 ms max latency.
+7451 records sent, 295.545595 records/sec (0.29 MB/sec), 9608.89 ms avg latency, 18288.00 ms max latency, 9699 ms 50th, 17437 ms 95th, 18083 ms 99th, 18282 ms 99.9th.
+5961 steady state records sent, 250.157371 records/sec (0.24 MB/sec), 11405.60 ms avg latency, 18288.00 ms max latency, 11395 ms 50th, 17598 ms 95th, 18137 ms 99th, 18285 ms 99.9th.
+
+
+--- producer 7 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+191 records sent, 38.1 records/sec (0.04 MB/sec), 4579.6 ms avg latency, 4836.0 ms max latency.
+1530 records sent, 305.6 records/sec (0.30 MB/sec), 6634.7 ms avg latency, 8423.0 ms max latency.
+1575 records sent, 312.9 records/sec (0.31 MB/sec), 10171.6 ms avg latency, 11993.0 ms max latency.
+1530 records sent, 305.0 records/sec (0.30 MB/sec), 13762.1 ms avg latency, 15589.0 ms max latency.
+7451 records sent, 297.742258 records/sec (0.29 MB/sec), 9508.40 ms avg latency, 18103.00 ms max latency, 9554 ms 50th, 17291 ms 95th, 17936 ms 99th, 18096 ms 99.9th.
+5961 steady state records sent, 252.104039 records/sec (0.25 MB/sec), 11276.77 ms avg latency, 18103.00 ms max latency, 11251 ms 50th, 17452 ms 95th, 17981 ms 99th, 18099 ms 99.9th.
+
+
+--- producer 8 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+131 records sent, 26.1 records/sec (0.03 MB/sec), 4709.2 ms avg latency, 4892.0 ms max latency.
+1530 records sent, 303.5 records/sec (0.30 MB/sec), 6696.1 ms avg latency, 8513.0 ms max latency.
+1560 records sent, 311.1 records/sec (0.30 MB/sec), 10264.9 ms avg latency, 12076.0 ms max latency.
+1530 records sent, 303.7 records/sec (0.30 MB/sec), 13862.1 ms avg latency, 15693.0 ms max latency.
+7451 records sent, 294.482650 records/sec (0.29 MB/sec), 9724.38 ms avg latency, 18380.00 ms max latency, 9805 ms 50th, 17603 ms 95th, 18239 ms 99th, 18374 ms 99.9th.
+5961 steady state records sent, 249.205686 records/sec (0.24 MB/sec), 11532.44 ms avg latency, 18380.00 ms max latency, 11518 ms 50th, 17765 ms 95th, 18283 ms 99th, 18374 ms 99.9th.
+
+
+--- producer 9 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+191 records sent, 38.1 records/sec (0.04 MB/sec), 4584.1 ms avg latency, 4833.0 ms max latency.
+1545 records sent, 308.4 records/sec (0.30 MB/sec), 6626.0 ms avg latency, 8407.0 ms max latency.
+1560 records sent, 309.6 records/sec (0.30 MB/sec), 10176.8 ms avg latency, 11997.0 ms max latency.
+1530 records sent, 305.9 records/sec (0.30 MB/sec), 13774.5 ms avg latency, 15577.0 ms max latency.
+7451 records sent, 298.816924 records/sec (0.29 MB/sec), 9488.71 ms avg latency, 18013.00 ms max latency, 9519 ms 50th, 17283 ms 95th, 17887 ms 99th, 18004 ms 99.9th.
+5961 steady state records sent, 253.099524 records/sec (0.25 MB/sec), 11270.56 ms avg latency, 18013.00 ms max latency, 11254 ms 50th, 17449 ms 95th, 17915 ms 99th, 18007 ms 99.9th.
+
+
+--- producer 10 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+260 records sent, 51.8 records/sec (0.05 MB/sec), 4474.9 ms avg latency, 4782.0 ms max latency.
+1545 records sent, 306.8 records/sec (0.30 MB/sec), 6600.3 ms avg latency, 8384.0 ms max latency.
+1560 records sent, 309.9 records/sec (0.30 MB/sec), 10146.8 ms avg latency, 11967.0 ms max latency.
+1500 records sent, 299.0 records/sec (0.29 MB/sec), 13774.0 ms avg latency, 15588.0 ms max latency.
+7451 records sent, 301.062669 records/sec (0.29 MB/sec), 9346.39 ms avg latency, 17819.00 ms max latency, 9331 ms 50th, 17210 ms 95th, 17772 ms 99th, 17815 ms 99.9th.
+5961 steady state records sent, 255.070603 records/sec (0.25 MB/sec), 11113.98 ms avg latency, 17819.00 ms max latency, 11057 ms 50th, 17366 ms 95th, 17781 ms 99th, 17815 ms 99.9th.
+
+
+--- producer 11 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+161 records sent, 32.1 records/sec (0.03 MB/sec), 4628.0 ms avg latency, 4871.0 ms max latency.
+1530 records sent, 304.8 records/sec (0.30 MB/sec), 6663.3 ms avg latency, 8467.0 ms max latency.
+1560 records sent, 310.1 records/sec (0.30 MB/sec), 10230.3 ms avg latency, 12050.0 ms max latency.
+1545 records sent, 307.3 records/sec (0.30 MB/sec), 13816.1 ms avg latency, 15643.0 ms max latency.
+7451 records sent, 295.991737 records/sec (0.29 MB/sec), 9625.92 ms avg latency, 18250.00 ms max latency, 9698 ms 50th, 17464 ms 95th, 18116 ms 99th, 18244 ms 99.9th.
+5961 steady state records sent, 250.546402 records/sec (0.24 MB/sec), 11412.66 ms avg latency, 18250.00 ms max latency, 11417 ms 50th, 17626 ms 95th, 18144 ms 99th, 18244 ms 99.9th.
+
+
+--- producer 12 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+86 records sent, 17.1 records/sec (0.02 MB/sec), 4810.9 ms avg latency, 4936.0 ms max latency.
+1530 records sent, 304.3 records/sec (0.30 MB/sec), 6745.1 ms avg latency, 8545.0 ms max latency.
+1560 records sent, 311.9 records/sec (0.30 MB/sec), 10292.2 ms avg latency, 12097.0 ms max latency.
+1545 records sent, 307.3 records/sec (0.30 MB/sec), 13881.1 ms avg latency, 15689.0 ms max latency.
+7451 records sent, 292.816160 records/sec (0.29 MB/sec), 9830.79 ms avg latency, 18522.00 ms max latency, 9935 ms 50th, 17688 ms 95th, 18382 ms 99th, 18515 ms 99.9th.
+5961 steady state records sent, 247.704135 records/sec (0.24 MB/sec), 11655.22 ms avg latency, 18522.00 ms max latency, 11647 ms 50th, 17848 ms 95th, 18411 ms 99th, 18518 ms 99.9th.
+
+
+--- producer 13 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+142 records sent, 28.2 records/sec (0.03 MB/sec), 4707.1 ms avg latency, 4905.0 ms max latency.
+1530 records sent, 305.7 records/sec (0.30 MB/sec), 6714.1 ms avg latency, 8490.0 ms max latency.
+1575 records sent, 311.7 records/sec (0.30 MB/sec), 10249.6 ms avg latency, 12080.0 ms max latency.
+1530 records sent, 303.9 records/sec (0.30 MB/sec), 13869.6 ms avg latency, 15692.0 ms max latency.
+7451 records sent, 295.229416 records/sec (0.29 MB/sec), 9694.94 ms avg latency, 18320.00 ms max latency, 9738 ms 50th, 17556 ms 95th, 18190 ms 99th, 18314 ms 99.9th.
+5961 steady state records sent, 249.863772 records/sec (0.24 MB/sec), 11488.81 ms avg latency, 18320.00 ms max latency, 11451 ms 50th, 17716 ms 95th, 18233 ms 99th, 18314 ms 99.9th.
+
+
+--- producer 14 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+161 records sent, 32.0 records/sec (0.03 MB/sec), 4662.4 ms avg latency, 4882.0 ms max latency.
+1530 records sent, 304.9 records/sec (0.30 MB/sec), 6682.0 ms avg latency, 8479.0 ms max latency.
+1560 records sent, 310.0 records/sec (0.30 MB/sec), 10242.6 ms avg latency, 12062.0 ms max latency.
+1560 records sent, 310.4 records/sec (0.30 MB/sec), 13812.4 ms avg latency, 15639.0 ms max latency.
+7451 records sent, 296.734369 records/sec (0.29 MB/sec), 9618.70 ms avg latency, 18185.00 ms max latency, 9711 ms 50th, 17415 ms 95th, 18061 ms 99th, 18179 ms 99.9th.
+5961 steady state records sent, 251.211598 records/sec (0.25 MB/sec), 11407.07 ms avg latency, 18185.00 ms max latency, 11429 ms 50th, 17566 ms 95th, 18091 ms 99th, 18182 ms 99.9th.
+
+
+--- producer 15 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+176 records sent, 35.1 records/sec (0.03 MB/sec), 4604.9 ms avg latency, 4849.0 ms max latency.
+1545 records sent, 307.0 records/sec (0.30 MB/sec), 6628.0 ms avg latency, 8445.0 ms max latency.
+1575 records sent, 313.4 records/sec (0.31 MB/sec), 10185.4 ms avg latency, 12010.0 ms max latency.
+1530 records sent, 304.8 records/sec (0.30 MB/sec), 13798.8 ms avg latency, 15606.0 ms max latency.
+7451 records sent, 297.445110 records/sec (0.29 MB/sec), 9522.43 ms avg latency, 18125.00 ms max latency, 9567 ms 50th, 17315 ms 95th, 17975 ms 99th, 18119 ms 99.9th.
+5961 steady state records sent, 251.837769 records/sec (0.25 MB/sec), 11299.76 ms avg latency, 18125.00 ms max latency, 11269 ms 50th, 17464 ms 95th, 17994 ms 99th, 18122 ms 99.9th.
+
+
+--- producer 16 of 16 ---
+Warmup first 1490 records. Steady state results will print after the complete test summary.
+In steady state.
+251 records sent, 50.2 records/sec (0.05 MB/sec), 4462.3 ms avg latency, 4767.0 ms max latency.
+1545 records sent, 307.4 records/sec (0.30 MB/sec), 6558.4 ms avg latency, 8359.0 ms max latency.
+1545 records sent, 307.5 records/sec (0.30 MB/sec), 10105.5 ms avg latency, 11948.0 ms max latency.
+1560 records sent, 310.1 records/sec (0.30 MB/sec), 13720.8 ms avg latency, 15528.0 ms max latency.
+7451 records sent, 301.562247 records/sec (0.29 MB/sec), 9315.93 ms avg latency, 17788.00 ms max latency, 9337 ms 50th, 17043 ms 95th, 17660 ms 99th, 17781 ms 99.9th.
+5961 steady state records sent, 255.529835 records/sec (0.25 MB/sec), 11066.19 ms avg latency, 17788.00 ms max latency, 11061 ms 50th, 17208 ms 95th, 17690 ms 99th, 17781 ms 99.9th.
+

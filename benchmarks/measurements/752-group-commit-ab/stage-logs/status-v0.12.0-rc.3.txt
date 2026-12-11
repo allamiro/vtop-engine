@@ -1,0 +1,5 @@
+2026-12-11T15:54:35Z start
+2026-12-11T15:55:10Z verified v0.12.0-rc.3 archive and image ghcr.io/allamiro/vtop-engine@sha256:6e194d483a0ed8b75a30db2fc043c7f55c6679704a035f296e0083eca486ee1a
+2026-12-11T15:55:15Z crash start
+2026-12-11T16:58:28Z crash exit 0
+2026-12-11T16:58:31Z done

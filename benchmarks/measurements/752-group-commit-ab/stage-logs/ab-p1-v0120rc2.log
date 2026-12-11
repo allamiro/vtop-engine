@@ -1,0 +1,220 @@
+[kafka-compare 08:56:47] 90 result rows, projected 4.5 h at most, 2.7 h if every fixed-rate leg is on time (--max-hours 5)
+[kafka-compare 08:56:53] building kc-e2e-client:dff5290f8b8d (the end-to-end consumer, compiled against the pinned image's kafka-clients)
+[kafka-compare 08:57:04] run ab-p1-v0120rc2 -> /srv/vtop/benchmarks/kafka_compare/results/ab-p1-v0120rc2 (fingerprint effbe11fe7a1869d)
+[kafka-compare 08:57:04] kafka-100B: bringing the cluster up fresh
+[kafka-compare 08:57:13] kafka-100B: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 08:57:22] kafka-100B: warm-up run (not recorded)
+[kafka-compare 08:57:28] kafka-100B: saturation rep 1/3 (2000000 records)
+[kafka-compare 08:57:45] kafka-100B: -> 252206.809584 records/s
+[kafka-compare 08:57:45] kafka-100B: saturation rep 2/3 (2000000 records)
+[kafka-compare 08:57:58] kafka-100B: -> 333750.521485 records/s
+[kafka-compare 08:57:58] kafka-100B: saturation rep 3/3 (2000000 records)
+[kafka-compare 08:58:12] kafka-100B: -> 417536.534447 records/s
+[kafka-compare 08:58:12] kafka-100B: fixed rate 25% = 83437 records/s, rep 1/3
+[kafka-compare 08:58:48] kafka-100B: -> p50 1.0 ms p99 60.0 ms achieved 83332.833958 sustained=True
+[kafka-compare 08:58:48] kafka-100B: fixed rate 50% = 166875 records/s, rep 1/3
+[kafka-compare 08:59:23] kafka-100B: -> p50 1.0 ms p99 96.0 ms achieved 166756.880543 sustained=True
+[kafka-compare 08:59:23] kafka-100B: fixed rate 75% = 250312 records/s, rep 1/3
+[kafka-compare 09:00:01] kafka-100B: -> p50 2.0 ms p99 823.0 ms achieved 250009.904698 sustained=True
+[kafka-compare 09:00:01] kafka-100B: fixed rate 25% = 83437 records/s, rep 2/3
+[kafka-compare 09:00:36] kafka-100B: -> p50 1.0 ms p99 67.0 ms achieved 83384.884447 sustained=True
+[kafka-compare 09:00:36] kafka-100B: fixed rate 50% = 166875 records/s, rep 2/3
+[kafka-compare 09:01:11] kafka-100B: -> p50 1.0 ms p99 90.0 ms achieved 166749.937547 sustained=True
+[kafka-compare 09:01:11] kafka-100B: fixed rate 75% = 250312 records/s, rep 2/3
+[kafka-compare 09:01:49] kafka-100B: -> p50 1.0 ms p99 117.0 ms achieved 250061.938062 sustained=True
+[kafka-compare 09:01:49] kafka-100B: fixed rate 25% = 83437 records/s, rep 3/3
+[kafka-compare 09:02:23] kafka-100B: -> p50 1.0 ms p99 97.0 ms achieved 83364.056451 sustained=True
+[kafka-compare 09:02:23] kafka-100B: fixed rate 50% = 166875 records/s, rep 3/3
+[kafka-compare 09:03:00] kafka-100B: -> p50 1.0 ms p99 75.0 ms achieved 166749.937547 sustained=True
+[kafka-compare 09:03:00] kafka-100B: fixed rate 75% = 250312 records/s, rep 3/3
+[kafka-compare 09:03:37] kafka-100B: -> p50 3.0 ms p99 759.0 ms achieved 250072.347334 sustained=True
+[kafka-compare 09:03:44] vtop-100B-gc-off: bringing the cluster up fresh
+[kafka-compare 09:03:48] vtop-100B-gc-off: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 09:03:54] vtop-100B-gc-off: warm-up run (not recorded)
+[kafka-compare 09:05:07] vtop-100B-gc-off: saturation rep 1/3 (2000000 records)
+[kafka-compare 09:09:55] vtop-100B-gc-off: -> 5952.181661 records/s
+[kafka-compare 09:09:55] vtop-100B-gc-off: saturation rep 2/3 (2000000 records)
+[kafka-compare 09:14:42] vtop-100B-gc-off: -> 5953.997924 records/s
+[kafka-compare 09:14:42] vtop-100B-gc-off: saturation rep 3/3 (2000000 records)
+[kafka-compare 09:19:26] vtop-100B-gc-off: -> 6019.495642 records/s
+[kafka-compare 09:19:26] vtop-100B-gc-off: fixed rate 25% = 83437 records/s, rep 1/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:19:57] vtop-100B-gc-off: -> p50 14395.0 ms p99 23408.0 ms achieved 5657.624837 sustained=False
+[kafka-compare 09:19:57] vtop-100B-gc-off: fixed rate 50% = 166875 records/s, rep 1/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:20:27] vtop-100B-gc-off: -> p50 14790.0 ms p99 24358.0 ms achieved 5678.988791 sustained=False
+[kafka-compare 09:20:27] vtop-100B-gc-off: fixed rate 75% = 250312 records/s, rep 1/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:20:57] vtop-100B-gc-off: -> p50 14764.0 ms p99 24482.0 ms achieved 5712.138174 sustained=False
+[kafka-compare 09:20:57] vtop-100B-gc-off: fixed rate 25% = 83437 records/s, rep 2/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:21:27] vtop-100B-gc-off: -> p50 14208.0 ms p99 23300.0 ms achieved 5692.111554 sustained=False
+[kafka-compare 09:21:27] vtop-100B-gc-off: fixed rate 50% = 166875 records/s, rep 2/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:21:57] vtop-100B-gc-off: -> p50 14918.0 ms p99 24474.0 ms achieved 5638.422984 sustained=False
+[kafka-compare 09:21:57] vtop-100B-gc-off: fixed rate 75% = 250312 records/s, rep 2/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:22:27] vtop-100B-gc-off: -> p50 14761.0 ms p99 24559.0 ms achieved 5700.287265 sustained=False
+[kafka-compare 09:22:27] vtop-100B-gc-off: fixed rate 25% = 83437 records/s, rep 3/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:22:58] vtop-100B-gc-off: -> p50 14184.0 ms p99 23232.0 ms achieved 5696.877866 sustained=False
+[kafka-compare 09:22:58] vtop-100B-gc-off: fixed rate 50% = 166875 records/s, rep 3/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:23:28] vtop-100B-gc-off: -> p50 14758.0 ms p99 24289.0 ms achieved 5697.332217 sustained=False
+[kafka-compare 09:23:28] vtop-100B-gc-off: fixed rate 75% = 250312 records/s, rep 3/3 (178590 records, sized from this system's saturation)
+[kafka-compare 09:23:58] vtop-100B-gc-off: -> p50 14894.0 ms p99 24703.0 ms achieved 5669.52381 sustained=False
+[kafka-compare 09:23:59] vtop-100B-gc-on: bringing the cluster up fresh
+[kafka-compare 09:24:04] vtop-100B-gc-on: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 09:24:10] vtop-100B-gc-on: warm-up run (not recorded)
+[kafka-compare 09:25:22] vtop-100B-gc-on: saturation rep 1/3 (2000000 records)
+[kafka-compare 09:30:10] vtop-100B-gc-on: -> 5944.066336 records/s
+[kafka-compare 09:30:10] vtop-100B-gc-on: saturation rep 2/3 (2000000 records)
+[kafka-compare 09:34:59] vtop-100B-gc-on: -> 5917.641228 records/s
+[kafka-compare 09:34:59] vtop-100B-gc-on: saturation rep 3/3 (2000000 records)
+[kafka-compare 09:39:47] vtop-100B-gc-on: -> 5928.121526 records/s
+[kafka-compare 09:39:47] vtop-100B-gc-on: fixed rate 25% = 83437 records/s, rep 1/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:40:17] vtop-100B-gc-on: -> p50 14147.0 ms p99 23239.0 ms achieved 5684.74048 sustained=False
+[kafka-compare 09:40:17] vtop-100B-gc-on: fixed rate 50% = 166875 records/s, rep 1/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:40:47] vtop-100B-gc-on: -> p50 14784.0 ms p99 24236.0 ms achieved 5668.433005 sustained=False
+[kafka-compare 09:40:47] vtop-100B-gc-on: fixed rate 75% = 250312 records/s, rep 1/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:41:17] vtop-100B-gc-on: -> p50 14759.0 ms p99 24578.0 ms achieved 5677.707718 sustained=False
+[kafka-compare 09:41:17] vtop-100B-gc-on: fixed rate 25% = 83437 records/s, rep 2/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:41:48] vtop-100B-gc-on: -> p50 14212.0 ms p99 23346.0 ms achieved 5668.658857 sustained=False
+[kafka-compare 09:41:48] vtop-100B-gc-on: fixed rate 50% = 166875 records/s, rep 2/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:42:18] vtop-100B-gc-on: -> p50 14903.0 ms p99 24363.0 ms achieved 5636.097136 sustained=False
+[kafka-compare 09:42:18] vtop-100B-gc-on: fixed rate 75% = 250312 records/s, rep 2/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:42:48] vtop-100B-gc-on: -> p50 14861.0 ms p99 24578.0 ms achieved 5668.207171 sustained=False
+[kafka-compare 09:42:48] vtop-100B-gc-on: fixed rate 25% = 83437 records/s, rep 3/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:43:18] vtop-100B-gc-on: -> p50 14182.0 ms p99 23255.0 ms achieved 5670.918367 sustained=False
+[kafka-compare 09:43:18] vtop-100B-gc-on: fixed rate 50% = 166875 records/s, rep 3/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:43:48] vtop-100B-gc-on: -> p50 14885.0 ms p99 24385.0 ms achieved 5632.75002 sustained=False
+[kafka-compare 09:43:48] vtop-100B-gc-on: fixed rate 75% = 250312 records/s, rep 3/3 (177840 records, sized from this system's saturation)
+[kafka-compare 09:44:18] vtop-100B-gc-on: -> p50 14854.0 ms p99 24701.0 ms achieved 5646.834689 sustained=False
+[kafka-compare 09:44:19] kafka-defaults-100B-e2e: bringing the cluster up fresh
+[kafka-compare 09:44:28] kafka-defaults-100B-e2e: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 09:44:33] kafka-defaults-100B-e2e: warm-up run at 2964 records/s (not recorded)
+[kafka-compare 09:44:45] kafka-defaults-100B-e2e: end-to-end rep 1/3 (88920 records at 2964/s)
+[kafka-compare 09:45:21] kafka-defaults-100B-e2e: -> p50 5.0 ms p99 30.0 ms sustained=True status=ok
+[kafka-compare 09:45:21] kafka-defaults-100B-e2e: end-to-end rep 2/3 (88920 records at 2964/s)
+[kafka-compare 09:45:57] kafka-defaults-100B-e2e: -> p50 5.0 ms p99 21.0 ms sustained=True status=ok
+[kafka-compare 09:45:57] kafka-defaults-100B-e2e: end-to-end rep 3/3 (88920 records at 2964/s)
+[kafka-compare 09:46:32] kafka-defaults-100B-e2e: -> p50 5.0 ms p99 19.0 ms sustained=True status=ok
+[kafka-compare 09:46:38] vtop-defaults-100B-e2e-gc-off: bringing the cluster up fresh
+[kafka-compare 09:46:43] vtop-defaults-100B-e2e-gc-off: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 09:46:48] vtop-defaults-100B-e2e-gc-off: warm-up run at 2964 records/s (not recorded)
+[kafka-compare 09:47:00] vtop-defaults-100B-e2e-gc-off: end-to-end rep 1/3 (88920 records at 2964/s)
+[kafka-compare 09:47:37] vtop-defaults-100B-e2e-gc-off: -> p50 139.0 ms p99 178.0 ms sustained=True status=ok
+[kafka-compare 09:47:37] vtop-defaults-100B-e2e-gc-off: end-to-end rep 2/3 (88920 records at 2964/s)
+[kafka-compare 09:48:14] vtop-defaults-100B-e2e-gc-off: -> p50 138.0 ms p99 175.0 ms sustained=True status=ok
+[kafka-compare 09:48:14] vtop-defaults-100B-e2e-gc-off: end-to-end rep 3/3 (88920 records at 2964/s)
+[kafka-compare 09:48:50] vtop-defaults-100B-e2e-gc-off: -> p50 139.0 ms p99 175.0 ms sustained=True status=ok
+[kafka-compare 09:48:51] vtop-defaults-100B-e2e-gc-on: bringing the cluster up fresh
+[kafka-compare 09:48:55] vtop-defaults-100B-e2e-gc-on: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 09:49:01] vtop-defaults-100B-e2e-gc-on: warm-up run at 2964 records/s (not recorded)
+[kafka-compare 09:49:13] vtop-defaults-100B-e2e-gc-on: end-to-end rep 1/3 (88920 records at 2964/s)
+[kafka-compare 09:49:50] vtop-defaults-100B-e2e-gc-on: -> p50 140.0 ms p99 175.0 ms sustained=True status=ok
+[kafka-compare 09:49:50] vtop-defaults-100B-e2e-gc-on: end-to-end rep 2/3 (88920 records at 2964/s)
+[kafka-compare 09:50:27] vtop-defaults-100B-e2e-gc-on: -> p50 139.0 ms p99 173.0 ms sustained=True status=ok
+[kafka-compare 09:50:27] vtop-defaults-100B-e2e-gc-on: end-to-end rep 3/3 (88920 records at 2964/s)
+[kafka-compare 09:51:03] vtop-defaults-100B-e2e-gc-on: -> p50 138.0 ms p99 173.0 ms sustained=True status=ok
+[kafka-compare 09:51:04] kafka-1024B: bringing the cluster up fresh
+[kafka-compare 09:51:13] kafka-1024B: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 09:51:19] kafka-1024B: warm-up run (not recorded)
+[kafka-compare 09:51:31] kafka-1024B: saturation rep 1/3 (600000 records)
+[kafka-compare 09:51:55] kafka-1024B: -> 33599.328013 records/s
+[kafka-compare 09:51:55] kafka-1024B: saturation rep 2/3 (600000 records)
+[kafka-compare 09:52:19] kafka-1024B: -> 33655.868742 records/s
+[kafka-compare 09:52:19] kafka-1024B: saturation rep 3/3 (600000 records)
+[kafka-compare 09:52:40] kafka-1024B: -> 40674.519109 records/s
+[kafka-compare 09:52:40] kafka-1024B: fixed rate 25% = 8413 records/s, rep 1/3
+[kafka-compare 09:53:17] kafka-1024B: -> p50 1.0 ms p99 46.0 ms achieved 8407.04501 sustained=True
+[kafka-compare 09:53:17] kafka-1024B: fixed rate 50% = 16827 records/s, rep 1/3
+[kafka-compare 09:53:53] kafka-1024B: -> p50 1.0 ms p99 149.0 ms achieved 16778.06398 sustained=True
+[kafka-compare 09:53:53] kafka-1024B: fixed rate 75% = 25241 records/s, rep 1/3
+[kafka-compare 09:54:29] kafka-1024B: -> p50 1.0 ms p99 511.0 ms achieved 25216.833868 sustained=True
+[kafka-compare 09:54:29] kafka-1024B: fixed rate 25% = 8413 records/s, rep 2/3
+[kafka-compare 09:55:04] kafka-1024B: -> p50 1.0 ms p99 21.0 ms achieved 8406.344977 sustained=True
+[kafka-compare 09:55:04] kafka-1024B: fixed rate 50% = 16827 records/s, rep 2/3
+[kafka-compare 09:55:40] kafka-1024B: -> p50 1.0 ms p99 279.0 ms achieved 16812.289247 sustained=True
+[kafka-compare 09:55:40] kafka-1024B: fixed rate 75% = 25241 records/s, rep 2/3
+[kafka-compare 09:56:15] kafka-1024B: -> p50 1.0 ms p99 127.0 ms achieved 25154.009052 sustained=True
+[kafka-compare 09:56:15] kafka-1024B: fixed rate 25% = 8413 records/s, rep 3/3
+[kafka-compare 09:56:50] kafka-1024B: -> p50 1.0 ms p99 64.0 ms achieved 8406.344977 sustained=True
+[kafka-compare 09:56:50] kafka-1024B: fixed rate 50% = 16827 records/s, rep 3/3
+[kafka-compare 09:57:26] kafka-1024B: -> p50 1.0 ms p99 87.0 ms achieved 16807.391377 sustained=True
+[kafka-compare 09:57:26] kafka-1024B: fixed rate 75% = 25241 records/s, rep 3/3
+[kafka-compare 09:58:01] kafka-1024B: -> p50 1.0 ms p99 357.0 ms achieved 25213.685174 sustained=True
+[kafka-compare 09:58:12] vtop-1024B-gc-off: bringing the cluster up fresh
+[kafka-compare 09:58:17] vtop-1024B-gc-off: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 09:58:35] vtop-1024B-gc-off: warm-up run (not recorded)
+[kafka-compare 10:01:58] vtop-1024B-gc-off: saturation rep 1/3 (600000 records)
+[kafka-compare 10:15:31] vtop-1024B-gc-off: -> 697.748453 records/s
+[kafka-compare 10:15:31] vtop-1024B-gc-off: saturation rep 2/3 (600000 records)
+[kafka-compare 10:29:00] vtop-1024B-gc-off: -> 700.882382 records/s
+[kafka-compare 10:29:00] vtop-1024B-gc-off: saturation rep 3/3 (600000 records)
+[kafka-compare 10:42:29] vtop-1024B-gc-off: -> 700.655259 records/s
+[kafka-compare 10:42:29] vtop-1024B-gc-off: fixed rate 25% = 8413 records/s, rep 1/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:43:02] vtop-1024B-gc-off: -> p50 15706.0 ms p99 25744.0 ms achieved 600.965838 sustained=False
+[kafka-compare 10:43:02] vtop-1024B-gc-off: fixed rate 50% = 16827 records/s, rep 1/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:43:35] vtop-1024B-gc-off: -> p50 16433.0 ms p99 26937.0 ms achieved 599.336449 sustained=False
+[kafka-compare 10:43:35] vtop-1024B-gc-off: fixed rate 75% = 25241 records/s, rep 1/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:44:08] vtop-1024B-gc-off: -> p50 16584.0 ms p99 27259.0 ms achieved 602.042645 sustained=False
+[kafka-compare 10:44:08] vtop-1024B-gc-off: fixed rate 25% = 8413 records/s, rep 2/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:44:41] vtop-1024B-gc-off: -> p50 15761.0 ms p99 25840.0 ms achieved 599.079984 sustained=False
+[kafka-compare 10:44:41] vtop-1024B-gc-off: fixed rate 50% = 16827 records/s, rep 2/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:45:14] vtop-1024B-gc-off: -> p50 16432.0 ms p99 26975.0 ms achieved 597.397056 sustained=False
+[kafka-compare 10:45:14] vtop-1024B-gc-off: fixed rate 75% = 25241 records/s, rep 2/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:45:47] vtop-1024B-gc-off: -> p50 16632.0 ms p99 27377.0 ms achieved 597.758406 sustained=False
+[kafka-compare 10:45:47] vtop-1024B-gc-off: fixed rate 25% = 8413 records/s, rep 3/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:46:20] vtop-1024B-gc-off: -> p50 15744.0 ms p99 25769.0 ms achieved 600.707977 sustained=False
+[kafka-compare 10:46:20] vtop-1024B-gc-off: fixed rate 50% = 16827 records/s, rep 3/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:46:53] vtop-1024B-gc-off: -> p50 16503.0 ms p99 27052.0 ms achieved 596.040588 sustained=False
+[kafka-compare 10:46:53] vtop-1024B-gc-off: fixed rate 75% = 25241 records/s, rep 3/3 (21000 records, sized from this system's saturation)
+[kafka-compare 10:47:26] vtop-1024B-gc-off: -> p50 16634.0 ms p99 27348.0 ms achieved 599.742967 sustained=False
+[kafka-compare 10:47:27] vtop-1024B-gc-on: bringing the cluster up fresh
+[kafka-compare 10:47:32] vtop-1024B-gc-on: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 10:47:50] vtop-1024B-gc-on: warm-up run (not recorded)
+[kafka-compare 10:51:14] vtop-1024B-gc-on: saturation rep 1/3 (600000 records)
+[kafka-compare 11:04:49] vtop-1024B-gc-on: -> 696.360645 records/s
+[kafka-compare 11:04:49] vtop-1024B-gc-on: saturation rep 2/3 (600000 records)
+[kafka-compare 11:18:24] vtop-1024B-gc-on: -> 696.134424 records/s
+[kafka-compare 11:18:24] vtop-1024B-gc-on: saturation rep 3/3 (600000 records)
+[kafka-compare 11:31:53] vtop-1024B-gc-on: -> 701.169053 records/s
+[kafka-compare 11:31:53] vtop-1024B-gc-on: fixed rate 25% = 8413 records/s, rep 1/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:32:26] vtop-1024B-gc-on: -> p50 15655.0 ms p99 25624.0 ms achieved 600.517688 sustained=False
+[kafka-compare 11:32:26] vtop-1024B-gc-on: fixed rate 50% = 16827 records/s, rep 1/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:32:59] vtop-1024B-gc-on: -> p50 16384.0 ms p99 26874.0 ms achieved 596.464917 sustained=False
+[kafka-compare 11:32:59] vtop-1024B-gc-on: fixed rate 75% = 25241 records/s, rep 1/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:33:32] vtop-1024B-gc-on: -> p50 16648.0 ms p99 27250.0 ms achieved 598.323662 sustained=False
+[kafka-compare 11:33:32] vtop-1024B-gc-on: fixed rate 25% = 8413 records/s, rep 2/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:34:04] vtop-1024B-gc-on: -> p50 15510.0 ms p99 25418.0 ms achieved 604.779146 sustained=False
+[kafka-compare 11:34:04] vtop-1024B-gc-on: fixed rate 50% = 16827 records/s, rep 2/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:34:37] vtop-1024B-gc-on: -> p50 16211.0 ms p99 26563.0 ms achieved 604.3634 sustained=False
+[kafka-compare 11:34:37] vtop-1024B-gc-on: fixed rate 75% = 25241 records/s, rep 2/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:35:10] vtop-1024B-gc-on: -> p50 16487.0 ms p99 27014.0 ms achieved 602.097826 sustained=False
+[kafka-compare 11:35:10] vtop-1024B-gc-on: fixed rate 25% = 8413 records/s, rep 3/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:35:42] vtop-1024B-gc-on: -> p50 15494.0 ms p99 25431.0 ms achieved 604.647796 sustained=False
+[kafka-compare 11:35:42] vtop-1024B-gc-on: fixed rate 50% = 16827 records/s, rep 3/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:36:15] vtop-1024B-gc-on: -> p50 16493.0 ms p99 27109.0 ms achieved 593.160754 sustained=False
+[kafka-compare 11:36:15] vtop-1024B-gc-on: fixed rate 75% = 25241 records/s, rep 3/3 (20880 records, sized from this system's saturation)
+[kafka-compare 11:36:48] vtop-1024B-gc-on: -> p50 16773.0 ms p99 27552.0 ms achieved 590.89462 sustained=False
+[kafka-compare 11:36:49] kafka-defaults-1024B-e2e: bringing the cluster up fresh
+[kafka-compare 11:36:59] kafka-defaults-1024B-e2e: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 11:37:05] kafka-defaults-1024B-e2e: warm-up run at 348 records/s (not recorded)
+[kafka-compare 11:37:16] kafka-defaults-1024B-e2e: end-to-end rep 1/3 (10440 records at 348/s)
+[kafka-compare 11:37:52] kafka-defaults-1024B-e2e: -> p50 5.0 ms p99 23.0 ms sustained=True status=ok
+[kafka-compare 11:37:52] kafka-defaults-1024B-e2e: end-to-end rep 2/3 (10440 records at 348/s)
+[kafka-compare 11:38:28] kafka-defaults-1024B-e2e: -> p50 5.0 ms p99 21.0 ms sustained=True status=ok
+[kafka-compare 11:38:28] kafka-defaults-1024B-e2e: end-to-end rep 3/3 (10440 records at 348/s)
+[kafka-compare 11:39:04] kafka-defaults-1024B-e2e: -> p50 5.0 ms p99 16.0 ms sustained=True status=ok
+[kafka-compare 11:39:10] vtop-defaults-1024B-e2e-gc-off: bringing the cluster up fresh
+[kafka-compare 11:39:14] vtop-defaults-1024B-e2e-gc-off: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 11:39:32] vtop-defaults-1024B-e2e-gc-off: warm-up run at 348 records/s (not recorded)
+[kafka-compare 11:39:44] vtop-defaults-1024B-e2e-gc-off: end-to-end rep 1/3 (10440 records at 348/s)
+[kafka-compare 11:40:21] vtop-defaults-1024B-e2e-gc-off: -> p50 136.0 ms p99 171.0 ms sustained=True status=ok
+[kafka-compare 11:40:21] vtop-defaults-1024B-e2e-gc-off: end-to-end rep 2/3 (10440 records at 348/s)
+[kafka-compare 11:40:57] vtop-defaults-1024B-e2e-gc-off: -> p50 138.0 ms p99 173.0 ms sustained=True status=ok
+[kafka-compare 11:40:57] vtop-defaults-1024B-e2e-gc-off: end-to-end rep 3/3 (10440 records at 348/s)
+[kafka-compare 11:41:34] vtop-defaults-1024B-e2e-gc-off: -> p50 138.0 ms p99 172.0 ms sustained=True status=ok
+[kafka-compare 11:41:35] vtop-defaults-1024B-e2e-gc-on: bringing the cluster up fresh
+[kafka-compare 11:41:39] vtop-defaults-1024B-e2e-gc-on: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 11:41:58] vtop-defaults-1024B-e2e-gc-on: warm-up run at 348 records/s (not recorded)
+[kafka-compare 11:42:09] vtop-defaults-1024B-e2e-gc-on: end-to-end rep 1/3 (10440 records at 348/s)
+[kafka-compare 11:42:46] vtop-defaults-1024B-e2e-gc-on: -> p50 138.0 ms p99 172.0 ms sustained=True status=ok
+[kafka-compare 11:42:46] vtop-defaults-1024B-e2e-gc-on: end-to-end rep 2/3 (10440 records at 348/s)
+[kafka-compare 11:43:23] vtop-defaults-1024B-e2e-gc-on: -> p50 137.0 ms p99 172.0 ms sustained=True status=ok
+[kafka-compare 11:43:23] vtop-defaults-1024B-e2e-gc-on: end-to-end rep 3/3 (10440 records at 348/s)
+[kafka-compare 11:43:59] vtop-defaults-1024B-e2e-gc-on: -> p50 136.0 ms p99 173.0 ms sustained=True status=ok
+[kafka-compare 11:44:00] done: /srv/vtop/benchmarks/kafka_compare/results/ab-p1-v0120rc2/results.csv
