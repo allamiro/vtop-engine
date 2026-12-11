@@ -10,8 +10,8 @@ To run the engine, use the [container image](container.md).
 | Chart field | Value |
 |---|---|
 | Chart name | `vtop` |
-| Chart version | `0.7.5` |
-| `appVersion` (the default image tag) | `0.12.0-rc.3` |
+| Chart version | `0.7.6` |
+| `appVersion` (the default image tag) | `0.12.0-rc.4` |
 | Kubernetes | `>=1.25.0-0` |
 | Image | `ghcr.io/allamiro/vtop-engine`, tag defaults to `appVersion` |
 
@@ -24,7 +24,7 @@ The chart is not published to a chart repository. Install it from a checkout
 of the release you are deploying:
 
 ```bash
-git clone --branch v0.12.0-rc.3 https://github.com/allamiro/vtop-engine.git
+git clone --branch v0.12.0-rc.4 https://github.com/allamiro/vtop-engine.git
 cd vtop-engine
 ```
 

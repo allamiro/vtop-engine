@@ -20,6 +20,45 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.0-rc.3 to v0.12.0-rc.4
+
+A release candidate, published as a pre-release: the image's `latest` tag
+stays on v0.11.2, so pull `0.12.0-rc.4` by name. Coming from an earlier
+release, follow the v0.12.0-rc.3 steps below first (and the earlier steps
+before them).
+
+1. **Check every data node's `group_commit:` section first.** Group commit is
+   on by default for the data node from this release (#752).
+   - A **follower** config with a `group_commit:` section that does not say
+     `enabled: false` (an empty `group_commit: {}`, or tuning keys alone)
+     stops the node at startup: a follower refuses group commit, and a
+     section that leaves `enabled` out now asks for it. Set `enabled: false`
+     in it or remove it. A follower config without the section is unaffected.
+   - A **leader, candidate or standalone** config without the section, or
+     with one that does not set `enabled`, runs group commit after the
+     upgrade. To keep one fsync and one replication round per request, set
+     `group_commit: { enabled: false }`.
+   - The Helm chart writes no `group_commit:` section and has no value for
+     one, so its data pods run with group commit on after the upgrade.
+2. **Replace the binaries or the image** of every engine, metadata voter and
+   data node, in any order. No config key, feature level, schema marker or
+   frame changes, nothing is one-way (`enabled: false` turns group commit off
+   again), and the Helm chart (0.7.6) changes only its `appVersion`.
+
+What behaves differently:
+
+- **Concurrent produce requests on a data node's range share one fsync and
+  one replication round.** Each is still acknowledged only after its group's
+  fsync and a quorum covering its offsets, and a lone request waits for
+  nothing (`max_delay_ms` 0). A node with it on logs `group commit on for
+  range ...` at INFO at startup, exports `vtop_broker_group_commit_enabled` 1
+  and the `vtop_broker_group_commit_*` series, and answers a produce request
+  `Overloaded` (retryable, nothing appended) when 256 are already queued for a
+  group. Dashboards and alerts on those series start to see data.
+
+The notes are in
+[v0.12.0-rc.4](../ROADMAP.md#v0120-rc4--group-commit-on-by-default-for-the-data-node).
+
 ## Upgrading from v0.12.0-rc.2 to v0.12.0-rc.3
 
 A release candidate, published as a pre-release: the image's `latest` tag
