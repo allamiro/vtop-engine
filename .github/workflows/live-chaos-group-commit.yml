@@ -6,9 +6,9 @@ name: live chaos (group commit on)
 # `group_commit: { enabled: true }` (scripts/live-chaos/lib.sh,
 # emit_group_commit_yaml), with the data node config section's defaults
 # otherwise (a window of 0, natural batching). The live-chaos job in ci.yml runs the same scenarios at
-# the binary's default, which is off today; scenario 25 is the one that turns
-# group commit on there. One of #752's gates for making it the default is the
-# live-chaos suite passing with it on, and this lane is that run.
+# the binary's default, which is on since #752's gates held; this lane was the
+# live-chaos one of those gates, and because it writes the section explicitly
+# it runs with group commit on whatever the default is.
 #
 # The scenarios (CHAOS_SCENARIOS below), and why the others are not here:
 #   00 01 04 05 05b 08 09 10 12 13 14 15   native produce through a leader,

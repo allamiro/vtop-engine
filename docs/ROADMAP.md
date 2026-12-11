@@ -1777,11 +1777,11 @@ The third release candidate of v0.12.0, published as a GitHub pre-release: the c
 see the licence change in the v0.12.0-rc.2 notes above.
 
 The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
-against a release candidate (#726); a full 24-hour campaign that is green with
+against a release candidate (#726), and a full 24-hour campaign that is green with
 the fix for the metadata-leader elections that stalled in the first one (#991,
-in v0.12.0-rc.1); and
-the A/B of group commit on a release, which decides whether it turns on by
-default for the data node's quorum write (#752). Beyond v0.12.0, the criteria
+in v0.12.0-rc.1). The A/B of group commit on a release, which decided
+whether it turns on by default for the data node's quorum write (#752), has
+passed, and it is on by default on `main` (below). Beyond v0.12.0, the criteria
 in #714 that must be met before VTOP is called anything but a prototype: the
 7-day cluster-plane soak (#727), the format freeze (#743), an independent
 security review (#730), the runbooks completed by someone who did not write
@@ -1789,6 +1789,42 @@ them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
 pilot (#738). The head-to-head throughput run against Apache Kafka stays open
 (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
+
+On `main` since v0.12.0-rc.3:
+
+- **Group commit is on by default for the data node (#752).** A leader,
+  candidate or standalone data node whose config has no `group_commit:`
+  section, or a section that does not set `enabled`, now lets concurrent
+  produce requests on its range share one fsync and one replication round,
+  with natural batching (`max_delay_ms` 0, so a lone request waits for
+  nothing) and the coordinator's bounds (1,024 records or 1 MiB per group,
+  256 requests queued). Each request is still acknowledged only after its
+  group's fsync and a quorum covering its offsets. It turned on after the
+  evidence gates in #752 held, with it on and off on c6i.4xlarge hosts with
+  EBS gp3: on v0.12.0-rc.2, throughput with it on within 2% of off at 1 and
+  2 producers and p50 and p99 no worse within noise (at 16 producers, off
+  failed every repetition with client delivery timeouts, nothing acknowledged
+  lost, while on ran); on v0.12.0-rc.3, 30 power-loss crashes per
+  configuration, every one with no acknowledged record lost; and on
+  v0.12.0-rc.2 with it on, live-chaos scenarios 25 (a leader killed under
+  group commit) and 23 (the acknowledged suffix across failovers).
+
+  **Upgrade note.**
+  - To keep the previous path, one fsync and one replication round per
+    request, set `group_commit: { enabled: false }` on the leader, candidate
+    and standalone configs.
+  - A follower config with a `group_commit:` section that does not say
+    `enabled: false` (an empty `group_commit: {}`, or tuning keys alone) now
+    stops the node at startup: the section follows the default, and a
+    follower refuses group commit enabled. Set `enabled: false` in it or
+    remove it; a follower config without the section is unaffected.
+  - A node with it on logs `group commit on for range ...` at INFO at
+    startup, exports `vtop_broker_group_commit_enabled` 1 and the
+    `vtop_broker_group_commit_*` series, and answers a produce request
+    `Overloaded` (retryable, nothing appended) when 256 are already queued
+    for a group. Dashboards and alerts on those series start to see data.
+  - No frame, on-disk format, feature level or config key changes; nodes
+    can be upgraded in any order.
 
 ## Planned for v0.13
 

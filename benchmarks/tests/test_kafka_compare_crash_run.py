@@ -488,7 +488,9 @@ def test_the_flush_setting_the_broker_reports_must_match_the_profile():
 def test_the_smoke_profile_is_small_and_covers_every_configuration_in_both_modes():
     args = crash.parse_args(["--smoke"])
     matrix = crash.build_matrix(args)
-    assert matrix["crashes"] == 2 and set(matrix["configs"]) == set(ca.default_configs(False))
+    # The VTOP pair is the shipped default and its opposite, read from the node's source (#752).
+    assert matrix["crashes"] == 2
+    assert set(matrix["configs"]) == set(ca.default_configs(crash.shipped_group_commit()))
     assert set(matrix["crash_modes"]) == set(ca.CRASH_MODES)
     assert matrix["trigger_window_s"][1] <= 15
     assert cs.projected_seconds(matrix) / 3600 < 1.5
