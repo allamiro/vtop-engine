@@ -3596,21 +3596,21 @@ mod tests {
     /// `enabled: false` decides it whatever the default.
     #[test]
     fn group_commit_defaults_are_natural_batching() {
-        assert!(
-            GROUP_COMMIT_ON_BY_DEFAULT,
-            "group commit is on by default since #752's gates held"
-        );
+        // On by default since #752's gates held: pinned through what a
+        // config yields, not the constant itself, so the test says what a
+        // node without the section runs with.
         assert!(data_config("").group_commit.is_none());
+        let absent =
+            group_commit_in_force(None).expect("a config without the section runs group commit");
         assert_eq!(
-            group_commit_in_force(None).is_some(),
-            GROUP_COMMIT_ON_BY_DEFAULT,
-            "an absent section follows the default"
+            absent.max_delay,
+            std::time::Duration::ZERO,
+            "the default is natural batching"
         );
         let empty = data_config("group_commit: {}\n");
-        assert_eq!(
+        assert!(
             group_commit_in_force(empty.group_commit.as_ref()).is_some(),
-            GROUP_COMMIT_ON_BY_DEFAULT,
-            "an empty section follows the default too"
+            "an empty section follows the default (on) too"
         );
 
         let on = data_config("group_commit: { enabled: true }\n");
