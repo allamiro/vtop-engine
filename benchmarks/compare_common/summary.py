@@ -22,7 +22,8 @@ plans run the store-kill cells, the time-kill and fault cells, the crash cells
 and the rotation cells as runs of their own) is drawn from all of them. Each
 chart takes its rows from every run that measured one of its cells, names each
 of those runs as a source, and refuses (exit 2) two runs that both measured
-the same cell, since their repetitions are not one sample.
+the same cell, since their repetitions are not one sample. One run committed
+under two directories (the same run id) is one run, drawn once.
 
 It works with nothing measured, with some kinds measured and with all of them:
 a kind with no committed run is "not measured yet" in every one of its cells,
@@ -375,6 +376,24 @@ def combine(chart: SummaryChart, parts: Sequence[Measured]) -> Measured:
     return first._replace(rows=rows, footer="\n".join(footer))
 
 
+def distinct_runs(kind: str, loaded: Sequence[Measured]) -> list[Measured]:
+    """The runs of a kind, each once: a run committed under a second directory as well (the same run id, a copy
+    given its own `report.json` to write a second page) is one run, so one sample, drawn from its first directory.
+    RunRefused when two directories carry one run id but not the same results (that is not a copy)."""
+    out: list[Measured] = []
+    seen: dict[str, Measured] = {}
+    for m in loaded:
+        run_id = m.env["run_id"]
+        first = seen.get(run_id)
+        if first is None:
+            seen[run_id] = m
+            out.append(m)
+        elif (first.rows, first.env) != (m.rows, m.env):
+            raise schema.RunRefused(f"the {kind} runs in {first.run_dir} and {m.run_dir} both carry the run id "
+                                    f"{run_id} but not the same results; a run id names one run")
+    return out
+
+
 def kind_page(kind: str, run_dir: str | None = None) -> str:
     """The page that holds a run's full report, relative to the summary: the kind's default page, or the page the
     run's `report.json` names (a split plan's runs each write their own, see run_outputs.py)."""
@@ -397,7 +416,8 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
 
     `runs` maps a kind to the directory of its run, or to the directories of its runs (a split plan); a kind
     missing from it, or with none, is not measured yet. RunRefused, before anything is written, for a run the
-    loader refuses, a kind it does not know, or two runs of a kind that measured the same cell.
+    loader refuses, a kind it does not know, or two runs of a kind that measured the same cell (one run under
+    two directories, the same run id and results, is drawn once).
     """
     reg = registry.load()
     registry.check(reg)
@@ -409,7 +429,8 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
     img_dir = img_dir or os.path.join(repo, IMG_REL)
     doc_dir = os.path.dirname(doc_path)
     dirs = {kind: [runs[kind]] if isinstance(runs[kind], str) else list(runs[kind]) for kind in runs}
-    measured = {kind: [load(kind, run_dir, reg) for run_dir in dirs[kind]] for kind in KIND_ORDER if dirs.get(kind)}
+    measured = {kind: distinct_runs(kind, [load(kind, run_dir, reg) for run_dir in dirs[kind]])
+                for kind in KIND_ORDER if dirs.get(kind)}
     sources = {chart.name: chart_runs(chart, measured[chart.kind])
                for case in USE_CASES for chart in case.charts if chart.kind in measured}
     drawn_from = {chart.name: combine(chart, sources[chart.name])
