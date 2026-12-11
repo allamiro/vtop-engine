@@ -110,7 +110,7 @@ def test_the_products_table_states_licence_version_and_evidence_from_the_registr
         row = next(line for line in table.splitlines() if line.startswith(f"| {entry['name']} |"))
         assert f" {entry['licence']} " in row, row
         assert f"[licence]({entry['evidence_url']})" in row and entry["retrieved"] in row
-    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only"
+    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only (MIT through v0.12.0-rc.1)"
     assert "VTOP's licence is AGPL-3.0-only" in page
 
 

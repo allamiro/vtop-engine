@@ -81,7 +81,6 @@ def not_applicable(system: str, profile: str, gets: int, trace: Iterable[dict[st
     if gets > 0:
         return None
     methods = Counter(row.get("method", "") for row in trace)
-    return (f"verify-fault does not apply to {system} {profile}: the tap saw 0 object GETs from it "
-            f"({methods['HEAD']} HEAD, {methods['PUT']} PUT in the trace), so there was nothing to corrupt; "
-            "however it verifies an upload, it does not read the object back, so no \"committed past\" figure is "
-            "scored")
+    return (f"verify-fault does not apply to {system} {profile}: the tap answered 0 object GETs from it with a "
+            f"success status ({methods['HEAD']} HEAD, {methods['PUT']} PUT in the trace), so there was nothing to "
+            "corrupt and no \"committed past\" figure is scored")

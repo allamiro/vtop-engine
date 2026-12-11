@@ -545,6 +545,20 @@ def test_a_resume_that_repeats_a_different_plan_is_refused(monkeypatch, tmp_path
     assert len(seen) == 1
 
 
+def test_a_resumed_laptop_plan_on_a_cloud_instance_is_refused(monkeypatch, tmp_path, capsys):
+    # Review of #976: the #747 guard ran for new runs only, so a laptop plan could be continued on EC2.
+    from compare_common import hostmeta
+
+    seen = _stub_the_lab(monkeypatch, tmp_path)
+    common = ["--results", str(tmp_path), "--max-hours", "1000"]
+    monkeypatch.setattr(hostmeta, "instance_type", lambda *a, **k: hostmeta.UNKNOWN)
+    assert run.main(["--plan", "smoke", "--run-id", "spool-x"] + common) == 0
+    monkeypatch.setattr(hostmeta, "instance_type", lambda *a, **k: "c6i.4xlarge")
+    assert run.main(["--resume", "spool-x"] + common) == 2
+    assert "the smoke plan is labelled laptop but this host is c6i.4xlarge" in capsys.readouterr().err
+    assert len(seen) == 1
+
+
 def _crash_rows(tmp_path):
     run_dir = fixture.write_run(str(tmp_path))
     rows, env = schema.load_run(run_dir, KIND)

@@ -1279,18 +1279,21 @@ What a refusal means on the day:
 ### What a run records about its host and its commits (after the v0.11.1 round)
 
 - **`vtop_commit` is the engine, `harness_commit` the checkout.** Every harness records as `vtop_commit` the last
-  commit that changed what the VTOP image is built from (`crates`, `Cargo.toml`, `Cargo.lock`, `docker`), not
-  HEAD, so a release tag with a newer `benchmarks/` laid over it and committed (an overlay) is recorded as the
-  release's engine. `VTOP_ENGINE_REF=<tag or sha>` names it explicitly; it is refused unless those four paths are
-  the same trees at the ref as at HEAD, since the image is built from the checkout. The checkout's HEAD is the
-  top-level `harness_commit` of `environment.json` (the failover and crash kinds keep theirs in `comparable`, as
-  before); it is outside the fingerprint, so a resume after a harness-only commit is not refused for it, and a
-  page's footer names it only when it differs from `vtop_commit`.
+  commit that changed what the VTOP image is built from (`crates`, `Cargo.toml`, `Cargo.lock`, `.cargo`,
+  `docker`), not HEAD, so a release tag with a newer `benchmarks/` laid over it and committed (an overlay) is
+  recorded as the release's engine. `VTOP_ENGINE_REF=<tag or sha>` names it explicitly; it is refused, before any
+  Docker work, unless those five paths are the same trees at the ref as at HEAD, since the image is built from the
+  checkout. The checkout's HEAD is the top-level `harness_commit` of `environment.json` (the failover and crash
+  kinds keep theirs in `comparable`, as before); it is outside the fingerprint, so a resume after a harness-only
+  commit is not refused for it, and a resume keeps the one that started the run (a throughput resume from another
+  checkout is recorded as an event). The throughput and cross-product footers name it only when it differs from
+  `vtop_commit`; the failover and crash footers do not show it.
 - **`label`** says what `docker version` called the server (`Docker Desktop` or a Linux `Docker Engine`), never
   an assumed one. **`worktree_dirty`** ignores untracked files under `benchmarks/*/results/` (another run's
   output); a modified tracked file, results included, still counts.
 - **Host class.** A `laptop`-class plan (the smokes) is refused on a host whose EC2 instance type IMDSv2 names,
-  unless `--host-class dedicated` or `--host-class hosted` says which it is (archive, link and spool). The link
+  unless `--host-class dedicated` or `--host-class hosted` says which it is (archive, link and spool);
+  `--host-class laptop` there is refused too, and so is a resume of a run recorded as `laptop`. The link
   comparison probes the host's disk unless `--no-disk-probe` is given, as the archive and spool ones do; the
   GitHub-hosted workflow passes it, and a resume of a run that recorded no probe adds none.
 - **The S3 tap counts object PUTs.** K1 and K2 count a PUT only when it names a key below the bucket (an object,

@@ -14,7 +14,7 @@
 > - s5cmd: files [`benchmarks/link_compare/tools/s5cmd/defaults.args`](../../benchmarks/link_compare/tools/s5cmd/defaults.args); and everything in [`benchmarks/link_compare/tools/s5cmd/`](../../benchmarks/link_compare/tools/s5cmd/)
 > - As rendered for each cell (all tools): all files in [`benchmarks/link_compare/results/link-hosted-v0111/configs/`](../../benchmarks/link_compare/results/link-hosted-v0111/configs/)
 
-How does VTOP's actual job, archiving telemetry to object storage under the commit rule (a source's progress moves only after the object is stored and verified), compare with the other products people use for it, per use case? Every figure on this page is generated from a committed run's CSV, and where VTOP is behind the page says so from the scoreboard rows, not from prose. VTOP's licence is AGPL-3.0-only; each comparand's licence, version and the evidence it may be published under are in the [products table](#products-versions-and-licences).
+How does VTOP's actual job, archiving telemetry to object storage under the commit rule (a source's progress moves only after the object is stored and verified), compare with the other products people use for it, per use case? Every figure on this page is generated from a committed run's CSV, and where VTOP is behind the page says so from the scoreboard rows, not from prose. VTOP's licence is AGPL-3.0-only (MIT through v0.12.0-rc.1); each comparand's licence, version and the evidence it may be published under are in the [products table](#products-versions-and-licences).
 
 ## What is measured yet
 
@@ -338,7 +338,7 @@ Scoreboard (each system in its primary profile; VTOP's row is always present):
 | product | role | licence | version | profile drawn (what its commit means) | use cases | evidence |
 |---|---|---|---|---|---|---|
 | Kafka Connect S3 (Lenses) | comparand | Apache-2.0 | 12.1.2 | `exactly-once` | (a), (d), (e) | [licence](https://github.com/lensesio/stream-reactor/blob/master/LICENSE), read 2026-11-14; publish_ok true |
-| VTOP | subject | AGPL-3.0-only | commit 14edf8bc9519, commit a7b4491e5b60 | `strong` | (a), (b), (c), (d), (e) | [licence](https://github.com/allamiro/vtop-engine/blob/main/LICENSE), read 2026-11-24; publish_ok true |
+| VTOP | subject | AGPL-3.0-only (MIT through v0.12.0-rc.1) | commit 14edf8bc9519, commit a7b4491e5b60 | `strong` | (a), (b), (c), (d), (e) | [licence](https://github.com/allamiro/vtop-engine/blob/main/LICENSE), read 2026-12-10; publish_ok true |
 | Vector | comparand | MPL-2.0 | 0.61.0 | `acks` | (a), (b), (d), (e) | [licence](https://github.com/vectordotdev/vector/blob/master/LICENSE), read 2026-11-14; publish_ok true |
 | Fluent Bit | comparand | Apache-2.0 | 5.2.0 | `durable` | (b), (d) | [licence](https://github.com/fluent/fluent-bit/blob/master/LICENSE), read 2026-11-14; publish_ok true |
 | OpenTelemetry Collector | comparand | Apache-2.0 | 0.165.0 (pinned, not run yet) |  | (b), (d) | [licence](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/LICENSE), read 2026-11-14; publish_ok true |
