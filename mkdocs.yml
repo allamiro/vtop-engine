@@ -184,6 +184,9 @@ nav:
       - Several engines (HA): deploy/ha.md
       - Kubernetes with Helm: deploy/kubernetes.md
       - Native cluster plane: deploy/cluster-plane.md
+      - Industrial edge sites: deploy/industrial-edge.md
+      - OT network placement: deploy/ot-network-placement.md
+      - Store credentials, CAs and proxies: deploy/store-identity.md
   - Configure:
       - configure/index.md
       - Config basics: configure/basics.md

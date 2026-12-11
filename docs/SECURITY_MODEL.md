@@ -88,7 +88,7 @@ Every boundary above, and the cluster planes and the Kafka gateway the table onl
 ### TLS for S3-compatible endpoints
 
 - Connections to S3-compatible object storage endpoints **SHOULD** use TLS (HTTPS).
-- Custom CA bundles **MAY** be supplied for private/self-hosted endpoints.
+- Custom CA bundles **MAY** be supplied for private/self-hosted endpoints, through `SSL_CERT_FILE` or `SSL_CERT_DIR` in the engine's environment; there is no setting that turns certificate verification off ([Store credentials, private CAs and proxies](deploy/store-identity.md)).
 
 ### TLS for PostgreSQL state stores
 

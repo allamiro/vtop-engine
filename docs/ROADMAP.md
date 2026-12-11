@@ -1804,3 +1804,30 @@ directory or a verified backup taken before the upgrade.
 
 Which releases get fixes, what a 0.x minor may break, and what 1.x will
 commit to are in [Versioning and support](SUPPORT.md).
+
+## Planned for v0.13
+
+Work that the v0.12 guides for edge sites name as missing
+([industrial edge sites](deploy/industrial-edge.md#what-is-not-shown-yet)):
+
+- **Edge footprint measurements.** Memory, CPU per GiB, binary size, ledger
+  and staging write volume, and bytes on the wire per archived byte (with a
+  HEAD verification and with a read-back), measured on an aarch64 board with
+  the [edge profile](../examples/industrial-edge/config.yaml), through a link
+  outage, and published with their conditions. Until then they are "not yet
+  measured" ([limitations](reference/limitations.md)).
+- **Event time from file and spool sources.** Read a record's time from a
+  JSON field or a CSV column of a file, and from a spool's line (RFC 3164 with
+  a configured year and zone), into the batch's earliest and latest times, so
+  that `partitioning.time_source: event` files late data after an outage
+  under when it was measured. A replay must rebuild the same object key, as
+  the Kafka path already does.
+- **A read pass bounded by bytes.** The file source reads up to
+  `max_bytes` from every matching file in one pass, so a spool's backlog is
+  held in memory at once after an outage. Stop a pass at a byte budget and
+  read the remaining files in later passes, so memory stays bounded however
+  many files wait.
+- **A byte budget for metered links, with upload windows.** A budget of
+  bytes per period and the times of day uploads may run, gating uploads and
+  never commits, with read-back downloads counted in the budget and in a
+  metric.

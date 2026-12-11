@@ -4313,6 +4313,7 @@ dependencies = [
  "quote",
  "rcgen",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "syn 3.0.10",

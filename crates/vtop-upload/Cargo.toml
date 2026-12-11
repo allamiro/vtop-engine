@@ -52,8 +52,11 @@ quote = { workspace = true }
 vtop-s3-testkit = { workspace = true }
 # The multipart resume tests' forwarder reaches a store over TLS (AWS, gate
 # row B1), verified against the system trust store, and its own tests check
-# that hop against a loopback store with a certificate they make. All three
-# are already in the tree (vtop-observe, vtop-meta).
+# that hop against a loopback store with a certificate they make.
+# tests/store_identity.rs: a store behind a proxy, with a certificate from a
+# private CA the test makes (docs/deploy/store-identity.md).
+# All four are already in the tree (vtop-observe, vtop-meta).
 hyper-rustls = { workspace = true }
 rcgen = { workspace = true }
+rustls = { workspace = true }
 tokio-rustls = { workspace = true }

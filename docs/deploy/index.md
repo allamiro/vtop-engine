@@ -18,6 +18,12 @@ yet.
 
 </div>
 
+For a single engine at a remote or industrial site (a spool of finished
+files, a slow or metered uplink, an OT network), see
+[Industrial edge sites](industrial-edge.md),
+[OT network placement](ot-network-placement.md) and
+[Store credentials, private CAs and proxies](store-identity.md).
+
 !!! note "The archive engine on Kubernetes"
 
     The Helm chart does not run the archive engine; an engine chart is
