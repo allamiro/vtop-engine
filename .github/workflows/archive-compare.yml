@@ -7,9 +7,11 @@ name: archive comparison (VTOP, Vector, Kafka Connect S3)
 # benchmarks/archive_compare/plans.json that a hosted runner is valid for:
 # `smoke` (the default, and the nightly run: every tool, 2,000 records read back byte for byte, one K2 kill; about
 # 25 minutes with the image builds), `hosted-store-kills` (smoke, then crash-K1 and crash-K2: 9 kills per kind per
-# tool) or `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault). Each tool gets 1 CPU, as #746 asks of a
-# hosted run. Durations are the plan's: the durations of a plan are settings in plans.json, and a plan that does not
-# fit a job is split, not stretched.
+# tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault) or `hosted-verify-readback` (smoke, then one
+# verify-fault run with VTOP's `verify-readback` profile, which is designed to read every object back; the job then
+# fails unless `archive_compare.assert_readback` finds VTOP read a corrupted object back, logged the mismatch and
+# committed none of it). Each tool gets 1 CPU, as #746 asks of a hosted run. Durations are the plan's: the durations
+# of a plan are settings in plans.json, and a plan that does not fit a job is split, not stretched.
 #
 # WHAT IT IS NOT. A hosted runner is valid for correctness metrics only (gaps, duplicates, torn and orphan objects,
 # corrupted read-backs): the schema refuses a performance row from a hosted host (#744 section 4.4), so the drain
@@ -23,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-store-kills or hosted-time-kills-fault"
+        description: "smoke, hosted-store-kills, hosted-time-kills-fault or hosted-verify-readback"
         required: false
         default: "smoke"
   schedule:
@@ -51,8 +53,8 @@ jobs:
       - name: The plan input is one a hosted runner is valid for
         run: |
           case "${PLAN}" in
-            smoke|hosted-store-kills|hosted-time-kills-fault) ;;
-            *) echo "::error::plan must be smoke, hosted-store-kills or hosted-time-kills-fault, got '${PLAN}'"; exit 1 ;;
+            smoke|hosted-store-kills|hosted-time-kills-fault|hosted-verify-readback) ;;
+            *) echo "::error::plan must be smoke, hosted-store-kills, hosted-time-kills-fault or hosted-verify-readback, got '${PLAN}'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -73,6 +75,15 @@ jobs:
           python3 benchmarks/archive_compare/run.py --plan "${PLAN}" --host-class hosted --tool-cpus 1 \
             --no-disk-probe --run-id "archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --max-hours 5 \
             2>&1 | tee "${RUNNER_TEMP}/archive-run.log"
+
+      # run.py exits 0 on a complete run whatever its rows say (README "Known limits"). This plan exists to prove the
+      # fault reaches VTOP's read-back verification, so its job fails when VTOP's rows do not show that.
+      - name: VTOP read a corrupted object back and committed none of it
+        if: env.PLAN == 'hosted-verify-readback'
+        working-directory: benchmarks
+        run: |
+          python3 -m archive_compare.assert_readback \
+            "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Upload the run directory
         if: always()

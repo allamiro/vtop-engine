@@ -17,11 +17,23 @@ was nothing to corrupt, so the run is a `refused` row with the reason, never a "
 v0.11.1 AWS round the tap saw no GET from VTOP `strong` (its SHA-256 check uses the store's own checksum over HEAD,
 docs/configure/reference.md "checksum"), and the page scored it behind for objects it was never shown corrupt
 (docs/benchmarks/aws-v0.11.1.md).
+
+VTOP's `verify-readback` profile (`checksum.algorithm: blake3`) is designed to read every object back with a GET
+streamed through BLAKE3 (crates/vtop-upload/src/s3_native.rs `verify_object`), so the tap's flip reaches its
+verification. The engine is designed to fail that batch (`batch failed`, "object verification failed: stored content
+BLAKE3 mismatch", or "failed the checksum the store sent" when the SDK's own response check fires first), hand the
+range back, and write the replay under a fresh attempt key once its probe of the derived key reads the flipped bytes
+again (`object_key_fallback`, `fallback_differs`); the derived key is never written over. Both keys then hold the
+records, so `duplicates` is above 0 in this cell by design, and the replay counts as noticed (`run.py`'s `replayed`).
+`readback_evidence` reads those lines from the tool's log and `exercised` says whether a VTOP row shows the whole
+chain: a GET, a corrupted read-back, a mismatch logged, a pass logged, and no failed batch committed.
 """
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import NamedTuple
 
 from compare_common import tap
@@ -84,3 +96,111 @@ def not_applicable(system: str, profile: str, gets: int, trace: Iterable[dict[st
     return (f"verify-fault does not apply to {system} {profile}: the tap answered 0 object GETs from it with a "
             f"success status ({methods['HEAD']} HEAD, {methods['PUT']} PUT in the trace), so there was nothing to "
             "corrupt and no \"committed past\" figure is scored")
+
+
+# What VTOP logs when a read-back does not match (crates/vtop-upload/src/s3_native.rs): its own BLAKE3 over the
+# stored body, or the SDK's check of the checksum the store sent with the body, whichever fails first.
+READBACK_FAILURES = ("BLAKE3 mismatch", "failed the checksum the store sent")
+READBACK_PASSED = "BLAKE3 verified"
+EVIDENCE_KEYS = ("gets", "readback_failures", "readback_verified", "key_fallbacks", "failed_then_committed")
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_BATCH_ID = re.compile(r'\bbatch_id=("?)([^"\s]+)\1')
+# In the text log the message follows the target ("vtop_cli::engine: batch failed batch_id=..."): anchoring on ": "
+# keeps "recovery: VERIFIED batch failed storage re-check" from reading as a failed batch.
+_TEXT_MESSAGE = re.compile(r"(?:^|: )(batch failed|verification_passed|(?:recovered: )?source_committed)(?=[\s(]|$)")
+
+
+def _event(line: str) -> tuple[str, str, str] | None:
+    """(message, batch_id, the line's text) of one log line, from the engine's text or JSON log format."""
+    line = _ANSI.sub("", line).strip()
+    if line.startswith("{"):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return None
+        fields = record.get("fields", record) if isinstance(record, dict) else {}
+        if not isinstance(fields, dict):
+            return None
+        message = str(fields.get("message", ""))
+        return message, str(fields.get("batch_id", "")), " ".join(str(v) for v in fields.values())
+    found = _TEXT_MESSAGE.search(line)
+    batch = _BATCH_ID.search(line)
+    if found:
+        return found.group(1), batch.group(2) if batch else "", line
+    return "", batch.group(2) if batch else "", line
+
+
+def readback_evidence(log_text: str) -> dict:
+    """What VTOP's log says its read-back verification did in one run.
+
+    - `readback_failures`: `batch failed` lines whose error names a read-back mismatch (READBACK_FAILURES);
+    - `readback_verified`: `verification_passed` lines whose check is a BLAKE3 read-back;
+    - `key_fallbacks`: `object_key_fallback` lines with `fallback_differs`: a replay found the derived key's bytes
+      differ (they were flipped again on the probe's read) and wrote under its attempt key instead;
+    - `failed_then_committed`: batches that failed on a read-back mismatch and were later logged `source_committed`
+      (must be 0: a batch id names one attempt, and a failed attempt is never committed), with their ids in
+      `failed_then_committed_ids`."""
+    failures = verified = fallbacks = 0
+    failed: list[str] = []
+    committed: set[str] = set()
+    for line in log_text.splitlines():
+        event = _event(line)
+        if event is None:
+            continue
+        message, batch_id, text = event
+        if message == "batch failed" and any(why in text for why in READBACK_FAILURES):
+            failures += 1
+            if batch_id:
+                failed.append(batch_id)
+        elif message.startswith("verification_passed") and READBACK_PASSED in text:
+            verified += 1
+        elif "source_committed" in message:
+            if batch_id:
+                committed.add(batch_id)
+        elif "object_key_fallback" in text and "fallback_differs" in text:
+            fallbacks += 1
+    both = sorted(set(failed) & committed)
+    return {"readback_failures": failures, "readback_verified": verified, "key_fallbacks": fallbacks,
+            "failed_then_committed": len(both), "failed_then_committed_ids": both}
+
+
+def _count(value: object) -> int:
+    return int(float(str(value))) if str(value if value is not None else "").strip() else 0
+
+
+def exercised(row: Mapping[str, object], evidence: Mapping[str, object]) -> str | None:
+    """None when a VTOP `verify-fault` row shows the read-back chain end to end, else what is missing. `row` holds
+    the fault columns; `evidence` is `readback_evidence`'s dict, with the tap's `gets` when known."""
+    missing = []
+    if "gets" in evidence and _count(evidence["gets"]) == 0:
+        missing.append("the tap answered no object GET")
+    if _count(row.get("corrupted_read_back")) < 1:
+        missing.append("no selected object was read back corrupted")
+    if _count(row.get("corrupted_noticed")) < 1:
+        missing.append("no corrupted read-back was noticed")
+    if _count(row.get("corrupted_committed_past")) != 0:
+        missing.append(f"{_count(row.get('corrupted_committed_past'))} corrupted objects committed past")
+    if _count(evidence.get("readback_failures")) < 1:
+        missing.append("no `batch failed` line names a read-back mismatch")
+    if _count(evidence.get("readback_verified")) < 1:
+        missing.append("no `verification_passed` line names a BLAKE3 read-back")
+    if _count(evidence.get("failed_then_committed")) != 0:
+        ids = ", ".join(str(batch) for batch in list(evidence.get("failed_then_committed_ids") or [])[:3])
+        missing.append(f"{_count(evidence['failed_then_committed'])} batches failed verification and were later "
+                       "logged source_committed" + (f" ({ids})" if ids else ""))
+    return "; ".join(missing) or None
+
+
+def evidence_note(evidence: Mapping[str, object]) -> str:
+    """The evidence as the row's note carries it, `key=value` pairs that `parse_evidence_note` reads back."""
+    return "read-back evidence: " + " ".join(f"{key}={_count(evidence.get(key))}" for key in EVIDENCE_KEYS
+                                             if key in evidence)
+
+
+def parse_evidence_note(note: str) -> dict[str, int]:
+    """The `key=value` pairs `evidence_note` wrote into a row's note; empty when the note has none."""
+    found = re.search(r"read-back evidence:((?: \w+=\d+)+)", note or "")
+    if not found:
+        return {}
+    return {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", found.group(1))}

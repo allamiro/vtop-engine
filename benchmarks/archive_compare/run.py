@@ -331,13 +331,19 @@ class Lab:
     def timeline(self) -> commits.Timeline:
         return commits.Timeline(commits.read(self.commits_path), TOOLS[self.system]["group"], TOPIC)
 
+    def log_text(self) -> str:
+        """The tool container's whole log (every life of it, since a restart keeps the container), or ''."""
+        name = self.container()
+        if not name:
+            return ""
+        text = lab.sh(["docker", "logs", name], check=False)
+        return text.stdout + text.stderr
+
     def save_logs(self, out_dir: str) -> None:
         os.makedirs(out_dir, exist_ok=True)
-        name = self.container()
-        if name:
-            text = lab.sh(["docker", "logs", name], check=False)
+        if self.container():
             with open(os.path.join(out_dir, f"{self.system}.log"), "w", encoding="utf-8") as handle:
-                handle.write(text.stdout + text.stderr)
+                handle.write(self.log_text())
 
     def down(self) -> None:
         self.compose("down", "-v", "--remove-orphans", timeout=300, check=False)
@@ -766,11 +772,20 @@ class Runner:
                             "committed_p99_ms": f"{stats.percentile(committed, 99):.0f}"})
         if item.cell == "verify-fault":
             # A tool that read nothing back was shown nothing corrupt: refuse the row rather than score it (#746).
-            reason = faults.not_applicable(item.system, item.profile, int(tool.tap_ctl("/state").get("gets", 0)),
-                                           read_trace(logs))
+            gets = int(tool.tap_ctl("/state").get("gets", 0))
+            reason = faults.not_applicable(item.system, item.profile, gets, read_trace(logs))
             if reason:
                 raise runner.CellRefused(reason)
             out.update(self._fault_columns(item, tool, snap, timeline, logs, partitions, total))
+            if item.system == "vtop":
+                # What VTOP's own log says its verification did: a mismatch logged, a pass logged, no failed batch
+                # committed (faults.readback_evidence). The counts go in the note, and assert_readback reads them.
+                evidence = {"gets": gets, **faults.readback_evidence(tool.log_text())}
+                missing = faults.exercised(out, evidence)
+                copies = (f"{out['duplicates']} duplicates: a failed batch's object and its replay under a fresh "
+                          "attempt key hold the same records, expected in this cell" if out["duplicates"] else None)
+                out["note"] = "; ".join(filter(None, (out.get("note"), faults.evidence_note(evidence), copies,
+                                                      f"not exercised: {missing}" if missing else None)))
         if sampler.errors:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))

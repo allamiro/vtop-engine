@@ -9,7 +9,7 @@ bucket checker's key rules, the three tools' configurations and the lab.
 
 | system | profile | what "committed" means, from its docs |
 |---|---|---|
-| VTOP (commit under test, AGPL-3.0-only) Kafka source, `s3_native` | `strong` (default); `verify-off` (non-default, labelled: isolates the cost of verification, never run in a crash or fault cell) | the consumer offset is committed only after the batch is VERIFIED against the stored object; auto-commit is refused |
+| VTOP (commit under test, AGPL-3.0-only) Kafka source, `s3_native` | `strong` (default); `verify-off` (non-default, labelled: isolates the cost of verification, never run in a crash or fault cell); `verify-readback` (non-default, labelled: `strong` with `checksum.algorithm: blake3`, designed to verify by reading the object back, and 4 MiB objects instead of 32 MiB; for the `verify-fault` cell, in no drain or live cell of a shipped plan) | the consumer offset is committed only after the batch is VERIFIED against the stored object; auto-commit is refused |
 | Vector 0.61.0 (MPL-2.0) `kafka` source, `aws_s3` sink | `acks` (sink acknowledgements, memory buffer, `when_full: block`) and `disk-buffer` | with acknowledgements the offset advances after the sink delivered the event; with a disk buffer once the event is in the buffer (synced every 500 ms) |
 | Kafka Connect S3 sink, Lenses Stream Reactor 12.1.2 (Apache-2.0), on the Connect runtime of `apache/kafka` 4.3.2 | `exactly-once` | `connect.s3.exactly.once.enable` (the documented default): the object is staged under `.temp-upload/`, copied to its final key under an ETag fence, and the offset moves only after the `.indexes/` entry is updated |
 
@@ -52,7 +52,7 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
 | `live` | performance | a producer at 50% of the slowest tool's median drain rate for the size; 2 min warm-up excluded, 10 min measured; per record the time to store-visible (MinIO's LastModified) and the time to source-committed (the broker's stamp on the group's first commit past it), p50 and p99; `achieved_rate` is the sink's rate, the records a second the tool's group committed past in the measured window (the producer is open-loop, so its own count is only the offer); `sustained` is true only if that rate is within 5% of the offered rate, the group's lag did not grow by more than 5% of the window's offered records, and no record was lost, so a tool that drains its backlog after the window is `sustained = false` and not ranked (a tool that commits before delivering, such as Vector's disk buffer, is judged on its commits) |
 | `crash-K1`, `crash-K2` | correctness | through the S3 tap: `kill -9` at the start of the Nth object PUT (K1), or right after the store answered it (K2; a PUT answered with an error does not fire it); a bucket-level PUT such as CreateBucket is not counted (#748); restart at once; three kills per run; after the last, run unfaulted to quiescence, then check. A run whose tool went idle before every trigger fired keeps its observed counts and says so in `note` |
 | `crash-K3` | correctness | `kill -9` at a seeded time after each (re)start |
-| `verify-fault` | correctness | the tap flips one bit in the body of a read-back for one object in ten (a seeded hash of the key). Per run: objects selected, read back, noticed, and committed past ([`faults.py`](faults.py)). A tool the tap saw issue no object GET in the run is a `refused` row whose note gives its HEAD and PUT counts, not a score: it was shown nothing corrupt (VTOP `strong` verifies with the store's own SHA-256 over HEAD, so it is refused here) |
+| `verify-fault` | correctness | the tap flips one bit in the body of a read-back for one object in ten (one in five in the `verify-readback` plans; a seeded hash of the key). Per run: objects selected, read back, noticed, and committed past ([`faults.py`](faults.py)). A tool the tap saw issue no object GET in the run is a `refused` row whose note gives its HEAD and PUT counts, not a score: it was shown nothing corrupt (VTOP `strong` verifies with the store's own SHA-256 over HEAD, so it is refused here). VTOP's `verify-readback` profile is designed to read every object back, so that the flip reaches its BLAKE3 check: the batch is designed to fail, its range to be replayed, and the replay to go under a fresh attempt key while the corrupt-looking key is left as it is. Its row's `note` carries the evidence from VTOP's own log (`read-back evidence: gets=... readback_failures=... readback_verified=... key_fallbacks=... failed_then_committed=...`), and `duplicates` above 0 is expected there: the failed batch's object and its replay hold the same records |
 
 The kill schedule (the Nth PUT, the seconds) comes from a recorded seed and the run number, never from the tool, so
 every tool meets the same schedule. `kills.csv` records each kill, its trigger and the time to the first object after
@@ -70,6 +70,8 @@ Docker work. **Durations are plan settings**: a plan lists each cell's size, rep
 | `hosted-store-kills` | smoke, then K1 and K2 (100,000 x 1 KiB, 3 kills x 3 runs per kind) | about 3.4 hours | a hosted runner (correctness only) |
 | `hosted-time-kills-fault` | smoke, then K3 and `verify-fault` | about 3 hours | a hosted runner (correctness only) |
 | `hosted` | the two above as one plan | about 6.2 hours | one machine; over a hosted job's limit |
+| `hosted-verify-readback` | smoke, then one `verify-fault` run (100,000 x 1 KiB, one in five) with VTOP in `verify-readback`; the job fails unless `assert_readback` passes | about 0.5 hours | a hosted runner (correctness only) |
+| `verify-readback` | the same with three `verify-fault` runs | about 1.1 hours | the dedicated Linux host |
 | `full` | every cell at the sizes #746 names, Vector in both profiles, VTOP in `strong` and `verify-off` for `drain` and `live` | about 16 hours | the dedicated Linux host, in resumable pieces |
 
 The projections are estimates from per-run costs, not measurements. `python3 benchmarks/archive_compare/run.py --plan
@@ -91,6 +93,10 @@ python3 benchmarks/archive_compare/run.py --resume archive-<stamp> --budget-minu
 
 # What a run directory still lacks: exit 0 when complete, 2 with the missing keys listed.
 python3 benchmarks/archive_compare/run.py --check benchmarks/archive_compare/results/archive-<stamp>
+
+# Whether a verify-readback run reached VTOP's read-back check: exit 0 when every VTOP verify-readback fault row read
+# a corrupted object back, logged the mismatch, replayed it and committed none of it; the tap's GETs per tool either way.
+(cd benchmarks && python3 -m archive_compare.assert_readback archive_compare/results/archive-<stamp>)
 
 # The checker alone, on a mirror of a bucket.
 python3 benchmarks/archive_compare/check_bucket.py --objects <dir> --tag <run tag> --expected <N>
@@ -117,7 +123,8 @@ understated but does not grow with the length of the run.
 
 The correctness plans also run on a GitHub-hosted runner:
 [`archive-compare.yml`](../../.github/workflows/archive-compare.yml) (`workflow_dispatch` with `plan` = `smoke`,
-`hosted-store-kills` or `hosted-time-kills-fault`; `smoke` nightly, never on a pull request). The run directory is
+`hosted-store-kills`, `hosted-time-kills-fault` or `hosted-verify-readback`; `smoke` nightly, never on a pull
+request). The run directory is
 uploaded as an artifact; a data PR commits it under `results/` by hand.
 
 ## Adding a tool or a profile
@@ -146,7 +153,9 @@ offset commits, the producer's log, the bucket snapshot the checker read).
   and writes it again. The checker reads the id token in either form; MiB/s is of source bytes.
 - Each tool's documented threshold nearest to "about 32 MiB uncompressed or 60 s": VTOP `batching.max_bytes` and
   Vector `batch.max_bytes` count uncompressed payload, Connect's `flush.size` counts the staged file. The measured
-  object sizes are reported.
+  object sizes are reported. VTOP's `verify-readback` profile uses 4 MiB instead, so a 100,000-record fault run has
+  about 25 objects for the tap's rule to select from; it is a correctness profile, and its configuration's header
+  (recorded verbatim with the run) says so.
 - Connect's `.indexes/` entries are permanent bookkeeping and are counted as orphans, as the issue specifies; its
   orphan count has a floor.
 - Connect's offsets are committed by the worker at `offset.flush.interval.ms` (60 s), Vector's source every 5 s,
