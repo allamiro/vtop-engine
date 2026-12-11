@@ -4308,6 +4308,7 @@ dependencies = [
  "futures",
  "hex",
  "http-body 1.1.0",
+ "hyper-rustls",
  "prometheus",
  "quote",
  "rcgen",

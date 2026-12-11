@@ -28,7 +28,14 @@
 #                 docs/reference/compatibility.md); each cell's name says
 #                 which one it is;
 #   push to main  the same as a pull request;
-#   on demand     the same as nightly.
+#   on demand     the same as nightly, or (input `only: upgrade`) the two
+#                 upgrade-under-load jobs without the cells and their report.
+#
+# Two jobs beside the cells run nightly and on demand only, never on a pull
+# request: a rolling upgrade of a whole cluster under load (rolling-upgrade,
+# live-chaos scenario 34) and the archive engine's binary swapped mid-run
+# (engine-upgrade, scripts/live-chaos/engine/run-upgrade.sh). They are row C4
+# of the 1.0 release gate (docs/reference/release-gate.md).
 name: Compat
 
 on:
@@ -62,6 +69,15 @@ on:
   schedule:
     - cron: '23 4 * * *'
   workflow_dispatch:
+    inputs:
+      only:
+        description: "all: every cell and the upgrade jobs (the nightly run); upgrade: the two upgrade-under-load jobs without the cells"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - upgrade
 
 permissions:
   contents: read
@@ -168,6 +184,9 @@ jobs:
   cell:
     name: ${{ matrix.cell }} ${{ matrix.direction }} ${{ matrix.tag }} (${{ matrix.age }}, expect ${{ matrix.expect }})
     needs: [select, build-head]
+    # Every event but a dispatch that asked for the upgrade jobs alone (on a
+    # schedule or a pull request the input is empty).
+    if: inputs.only != 'upgrade'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -279,7 +298,7 @@ jobs:
   report:
     name: compatibility matrix
     needs: [select, cell]
-    if: always() && needs.select.result == 'success'
+    if: always() && needs.select.result == 'success' && inputs.only != 'upgrade'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -306,12 +325,211 @@ jobs:
           echo "$ok of $expected cells succeeded; $got reported"
           [[ "$got" -eq "$expected" && "$ok" -eq "$expected" ]]
 
+  # A rolling upgrade of the whole cluster under load (#743, row C4 of #714):
+  # three metadata voters and three data-node candidates start on released
+  # binaries and are restarted one at a time on the next release, then on
+  # this build, while a producer writes; every acknowledged record must read
+  # back, both history checkers must pass, and the tier must end at this
+  # build's highest feature level (live-chaos scenario 34). A rolling fleet
+  # mixing N-2 and N is not supported (docs/reference/compatibility.md), so
+  # N-2 reaches this build through N-1, one minor a hop. The releases are the
+  # published archives, checked by fetch-release.sh; their tags are fetched
+  # because the scenario reads each release's feature level from its source.
+  rolling-upgrade:
+    name: rolling upgrade under load (${{ matrix.name }})
+    needs: build-head
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: N-1 to this build
+            minors: 1
+          - name: N-2 to this build through N-1
+            minors: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compat-head-bin
+          path: head
+      - run: chmod +x head/vtopctl head/vtop-node
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.0.2'
+      # The newest patch of each of the last `minors` released minors, oldest
+      # first (select_cells.py's own rule for which releases the cells run).
+      - name: Fetch and check the releases to roll through
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINORS: ${{ matrix.minors }}
+        run: |
+          set -euo pipefail
+          tags="$(gh release list --limit 200 --json tagName,isDraft,isPrerelease \
+            | python3 -c 'import json, sys; sys.path.insert(0, "scripts/compat"); import select_cells as s; r = s.releases(s.published_tags(json.load(sys.stdin))); n = int(sys.argv[1]); print(" ".join(r[-n:]) if len(r) >= n else "")' "$MINORS")"
+          [[ "$(wc -w <<< "$tags")" -eq "$MINORS" ]] || { echo "::error::need $MINORS released minors, found: '$tags'"; exit 1; }
+          bins=""
+          for tag in $tags; do
+            dir="$(scripts/compat/fetch-release.sh "$tag" released "$COMPAT_TARGET")"
+            git fetch --no-tags --depth=1 origin "+refs/tags/$tag:refs/tags/$tag"
+            bins="${bins:+$bins }$dir/vtop-node"
+          done
+          echo "rolling through: $tags"
+          echo "bins=$bins" >> "$GITHUB_OUTPUT"
+      - name: Roll the cluster under load
+        env:
+          CHAOS_UPGRADE_FROM: ${{ steps.releases.outputs.bins }}
+        run: |
+          CHAOS_PROFILE=debug CHAOS_KEEP=1 CHAOS_WORKDIR="$RUNNER_TEMP/rolling" \
+            CHAOS_VTOP_NODE="$PWD/head/vtop-node" CHAOS_VTOPCTL="$PWD/head/vtopctl" \
+            scripts/live-chaos/scenarios/34-rolling-upgrade-under-load.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: rolling-upgrade-logs-${{ matrix.minors }}
+          path: |
+            ${{ runner.temp }}/rolling/logs/
+            ${{ runner.temp }}/rolling/history/
+            ${{ runner.temp }}/rolling/*.yaml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The archive engine's binary swapped mid-run (#743, row C4 of #714): a
+  # released `vtopctl run` archives a Kafka topic that is still being written
+  # to the lab's MinIO, is stopped, and this build takes over the same ledger,
+  # work directory and consumer group and drains the topic; then this build's
+  # audit-coverage --check-storage must find no hole, scrub must read every
+  # object back clean, and every record must be in the store
+  # (scripts/live-chaos/engine/run-upgrade.sh). N-1 is swapped by SIGKILL,
+  # mid-batch; N-2 is the at-rest upgrade the policy supports for it (an
+  # orderly stop, then this build).
+  engine-upgrade:
+    name: engine upgrade under load (${{ matrix.name }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: N-1, swapped by SIGKILL
+            minors: 1
+            stop: kill
+          - name: N-2 at rest, stopped by SIGTERM
+            minors: 2
+            stop: term
+    services:
+      # As engine-crash-sweep.yml runs it.
+      kafka:
+        image: apache/kafka:4.3.1
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+          --health-start-period 20s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      # Restore only, from the kafka-integration job's entry, as the engine
+      # crash sweep does: no new entry in an Actions cache already over its
+      # limit.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install librdkafka build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      # The default features, as the published archives are built: the Kafka
+      # source is one of them.
+      - name: Build this commit's vtopctl
+        run: cargo build -p vtop-cli --bin vtopctl --locked
+      - name: Warm up the Kafka group coordinator
+        run: |
+          set -euo pipefail
+          cid=$(docker ps --filter "ancestor=apache/kafka:4.3.1" --format '{{.ID}}' | head -1)
+          docker exec "$cid" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+            --create --if-not-exists --topic upgrade_warmup --partitions 1 --replication-factor 1
+          echo warmup | docker exec -i "$cid" /opt/kafka/bin/kafka-console-producer.sh \
+            --bootstrap-server localhost:9092 --topic upgrade_warmup
+          docker exec "$cid" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server localhost:9092 --topic upgrade_warmup \
+            --group upgrade-warmup --from-beginning --max-messages 1 --timeout-ms 30000
+      - name: Build and start the lab's MinIO
+        run: |
+          set -euo pipefail
+          docker compose build minio
+          docker compose up -d --wait minio
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.0.2'
+      # The newest patch of the `minors`-th previous released minor.
+      - name: Fetch and check the release to swap from
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINORS: ${{ matrix.minors }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release list --limit 200 --json tagName,isDraft,isPrerelease \
+            | python3 -c 'import json, sys; sys.path.insert(0, "scripts/compat"); import select_cells as s; r = s.releases(s.published_tags(json.load(sys.stdin))); n = int(sys.argv[1]); print(r[-n] if len(r) >= n else "")' "$MINORS")"
+          [[ -n "$tag" ]] || { echo "::error::no release $MINORS minor(s) back"; exit 1; }
+          dir="$(scripts/compat/fetch-release.sh "$tag" released "$COMPAT_TARGET")"
+          echo "swapping from: $tag"
+          echo "bin=$dir/vtopctl" >> "$GITHUB_OUTPUT"
+      - name: Swap the engine under load
+        id: upgrade
+        env:
+          ENGINE_UPGRADE_FROM: ${{ steps.release.outputs.bin }}
+          ENGINE_UPGRADE_STOP: ${{ matrix.stop }}
+        run: |
+          CHAOS_PROFILE=debug CHAOS_KEEP=1 CHAOS_WORKDIR="$RUNNER_TEMP/engine-upgrade" \
+            scripts/live-chaos/engine/run-upgrade.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: engine-upgrade-logs-${{ matrix.minors }}-${{ matrix.stop }}
+          path: |
+            ${{ runner.temp }}/engine-upgrade/**/*.log
+            ${{ runner.temp }}/engine-upgrade/**/*.json
+            ${{ runner.temp }}/engine-upgrade/**/config.yaml
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: MinIO logs on failure
+        if: failure()
+        run: docker compose logs --tail=200 minio || true
+
   # A nightly failure mails only whoever last edited the schedule, so it
   # files (or adds to) one issue instead: the nightly run is how a new tag
   # or a change on the runners is seen.
   alert:
     name: report a nightly failure
-    needs: [select, provenance, build-head, cell, report]
+    needs: [select, provenance, build-head, cell, report, rolling-upgrade, engine-upgrade]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -1740,6 +1740,15 @@ On `main` since v0.12.0-rc.2:
   syncs cost a write. It stays preview at 1.0. No code, config key or default
   changes.
 
+- **PostgreSQL 14 is no longer supported.** It left upstream support on
+  2026-11-12, v0.11.0 kept it, and, as
+  [Supported PostgreSQL versions](POSTGRES_DEPLOYMENT.md#supported-postgresql-versions)
+  promised, v0.12.0 drops it: the state-store matrix runs PostgreSQL 15 to
+  18, nightly, and 15 and 18 on pull requests. Upgrade note: move a ledger
+  on PostgreSQL 14 to 15 or later before upgrading to v0.12.0. The engine
+  does not check the server's major when it connects, so it still starts
+  against PostgreSQL 14, untested.
+
 ---
 
 ## Versioning

@@ -118,14 +118,18 @@ interval of 8 seconds and `archive_timeout` of 5 seconds. Every run archived
 every source record (430 to 980 of them) and passed the checks under
 [The drill](#the-drill).
 
-- **CI** is a GitHub-hosted `ubuntu-latest` runner, the images pinned in
+- **CI** is a GitHub-hosted `ubuntu-latest` runner, the images then pinned in
   `postgres-matrix.yml`, in the run of this page's pull request for the
   SQLite and dump modes.
 - **laptop** is Docker Desktop on an arm64 laptop with two CPUs, PostgreSQL
-  from `postgres:18-alpine` and the pinned `postgres:14` image. The WAL
+  from `postgres:18-alpine` and the `postgres:14` image then pinned in
+  `postgres-matrix.yml` (14.25). The WAL
   archiving rows are from here because they were measured with the disaster
   placed late in an archive interval (below); CI measures them the same way
   from the nightly on, and keeps the figures as an artifact.
+- **PostgreSQL 14** is not supported from v0.12.0 and the drill no longer runs
+  on it ([Supported PostgreSQL versions](../POSTGRES_DEPLOYMENT.md#supported-postgresql-versions)).
+  Its rows are kept as they were measured.
 
 Reading them:
 

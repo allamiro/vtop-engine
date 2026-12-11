@@ -79,8 +79,8 @@ record what it saw the store do (`observation`, a fact the case never
 judges); the page lists them under "Observations".
 
 `not_run` is a case the test harness cannot run against the server, with
-the reason in `detail` (the multipart tests' fault-injecting forwarder needs
-a plain-HTTP endpoint, so on AWS they are not run); the report shows its
+the reason in `detail` (on AWS, the engine case that shortens a governance
+retention, which the leg's role cannot bypass); the report shows its
 capabilities as not tested.
 
 An unexpected outcome fails the test with a line such as:
