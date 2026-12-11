@@ -16,6 +16,7 @@ pytest.importorskip("matplotlib")
 Image = pytest.importorskip("PIL.Image")
 
 from kafka_compare import colours, crash_report, schema  # noqa: E402
+from kafka_compare import crash_analysis as ca  # noqa: E402
 from kafka_compare import crash_schema as cs  # noqa: E402
 from kafka_compare import report as kreport  # noqa: E402
 
@@ -29,12 +30,15 @@ def read_rows(run_dir):
 
 
 def synthetic_run(directory, crashes=12, modes=("flakey-drop",), kafka_defaults_loses=True, refuse=(),
-                  comparable=None):
+                  comparable=None, configs=None):
     """A complete run of the AWS round's shape. Kafka's defaults lose records in every power-loss crash, the
-    fsync-parity configuration and VTOP lose none. `refuse` is a set of (config, crash) written as refused."""
+    fsync-parity configuration and VTOP lose none. `refuse` is a set of (config, crash) written as refused.
+    `configs` replaces the smoke run's configurations; a VTOP one it lacks takes VTOP as shipped's rows."""
     with open(os.path.join(SMOKE, "environment.json")) as handle:
         env = json.load(handle)
     env["matrix"].update(crashes=crashes, crash_modes=list(modes), smoke=False)
+    if configs is not None:
+        env["matrix"]["configs"] = list(configs)
     env["comparable"].update(comparable or {})
     env["run_id"] = "crash-synthetic"
     env["run_state"] = "complete"
@@ -44,7 +48,8 @@ def synthetic_run(directory, crashes=12, modes=("flakey-drop",), kafka_defaults_
     for config in env["matrix"]["configs"]:
         for mode in modes:
             for crash in range(1, crashes + 1):
-                row = dict(template[(config, mode)])
+                row = dict(template.get((config, mode)) or template[("vtop-shipped", mode)])
+                row.update(config=config, profile=ca.CONFIGS[config][1])
                 acked = 9000 + 37 * crash
                 row.update(run_id=env["run_id"], env_fingerprint=fingerprint, crash=str(crash), acked=str(acked),
                            kill_to_drop_ms=row["kill_to_drop_ms"] and str(120 + crash))
@@ -245,3 +250,38 @@ def test_the_loss_chart_is_599_s_chart_of_acknowledged_records_lost_per_profile(
     flakey = [text.get_text() for text in fig.axes[0].texts]
     assert flakey[0] == "2 of 2 lost records"
     assert flakey[1] == "0 of 2 lost records\n95 % bound: 77.6 %"
+
+
+def test_a_run_without_kafka_names_no_kafka_in_its_title_charts_footer_or_limits(tmp_path, monkeypatch):
+    # #752's crash stage crashed VTOP's group-commit pair and no Kafka. Its page once said "VTOP vs Apache Kafka",
+    # listed Kafka's image in its footer and a limit about Kafka's client: claims about a system it never ran.
+    drawn = {}
+    real_save = kreport._save
+
+    def capture(fig, img_dir, name, text):
+        drawn[name] = fig
+        return real_save(fig, img_dir, name, text)
+
+    monkeypatch.setattr(crash_report.base, "_save", capture)
+    client = "AckProducer 4.3.2 (crash/client: kafka-clients from the pinned image, values padded to 1024 bytes)"
+    run = synthetic_run(tmp_path / "vtop-only", configs=["vtop-group-commit-off", "vtop-group-commit-on"],
+                        comparable={"client": client})
+    _, img, doc = render(run, tmp_path)
+    page = doc.read_text()
+    assert page.splitlines()[2] == ("# Whole-replica-set crash: acknowledged records after power loss, "
+                                    "VTOP with group commit off vs on")
+    assert "Apache Kafka" not in page and "KRaft" not in page and "kafka-verifiable-producer" not in page
+    assert "compose.kafka" not in page and "both systems share" not in page
+    assert "| VTOP, group commit off | flakey-drop | 12 of 12 |" in page
+    assert "client: AckProducer 4.3.2, acks=all, 1,000 records/s" in page
+    texts = [t.get_text() for fig in drawn.values() for t in fig.texts]
+    assert any("crashes, VTOP with group commit off vs on" in t for t in texts)
+    assert not any("Kafka:" in t or "Apache Kafka" in t for t in texts)
+
+
+def test_a_run_with_kafka_keeps_its_title_footer_and_limits(tmp_path):
+    _, _, doc = render(synthetic_run(tmp_path / "with-kafka"), tmp_path)
+    page = doc.read_text()
+    assert "# Whole-replica-set crash: acknowledged records after power loss, VTOP vs Apache Kafka" in page
+    assert "Kafka: apache/kafka" in page and "- **Small records.**" in page
+    assert "All three replicas of both systems share" in page and "Kafka runs its full KRaft quorum." in page
