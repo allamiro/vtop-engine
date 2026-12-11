@@ -408,8 +408,9 @@ local disk, or relieve the PostgreSQL server. Larger batches (`batching.
 max_records`, `batching.max_bytes`) make fewer ledger writes for the same
 data. Pruning the ledger (`vtopctl prune-ledger`) keeps its indexes small,
 if it runs often enough to keep up: each run deletes at most `--limit` rows
-(default 500). A SQLite ledger created by this release also gives the freed
-pages back to the filesystem after each prune; an older one stays at its
+(default 500). A SQLite ledger created by this release also gives freed
+pages back to the filesystem, up to 8 MiB (2,048 pages) per prune, so a
+large backlog comes back over several runs; an older one stays at its
 largest size until it is converted once
 ([The file's size after a prune](backup-and-recovery.md#the-files-size-after-a-prune)).
 

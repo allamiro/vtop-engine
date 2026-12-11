@@ -91,8 +91,11 @@ changes. The full rollout, grants and schema rules are in
     beyond its list wait for the next scheduled run. Small passes keep each
     digest, and each hold of the table, small.
 
-    Keep autovacuum on for `batches`: on PostgreSQL the table's files level
-    off at their largest size rather than shrink.
+    Keep autovacuum on for `batches`: it makes deleted rows' space reusable,
+    so the table's files level off rather than grow. It gives back only the
+    empty pages at the end of the table (`vacuum_truncate`, on by default);
+    to return the rest, the table must be rewritten (`VACUUM FULL` or
+    `pg_repack`, under a lock).
 
 ## Verify it works
 

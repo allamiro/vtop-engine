@@ -701,7 +701,10 @@ pub fn resolve_endpoint(endpoint: &str) -> TransportResult<SocketAddr> {
 }
 
 /// Whether an admin frame asks for a change: a proposal, bootstrap or a
-/// membership change. Everything else is a read.
+/// membership change, in the legacy form (kinds 15 to 17) or the one that
+/// carries a request id (kind 33, which `vtopctl meta` sends first since
+/// #706; leaving it out silenced the anonymous-write warning for those
+/// commands). Everything else is a read.
 fn is_write(kind: u16) -> bool {
     matches!(
         kind,
@@ -709,6 +712,7 @@ fn is_write(kind: u16) -> bool {
             | KIND_ADMIN_INIT_REQ
             | KIND_ADMIN_ADD_LEARNER_REQ
             | KIND_ADMIN_CHANGE_MEMBERSHIP_REQ
+            | KIND_ADMIN_CLUSTER_CHANGE_REQ
     )
 }
 
@@ -2291,6 +2295,29 @@ mod tests {
 
     const NODE_A: Uuid = Uuid::from_u128(0xa1);
     const NODE_B: Uuid = Uuid::from_u128(0xb2);
+
+    /// Review of #998: the request-id form of bootstrap and membership
+    /// changes (kind 33) is a write, so a plaintext caller sending it gets
+    /// the anonymous-write warning the legacy kinds get.
+    #[test]
+    fn every_change_frame_is_a_write_and_reads_are_not() {
+        for kind in [
+            KIND_ADMIN_PROPOSE_REQ,
+            KIND_ADMIN_INIT_REQ,
+            KIND_ADMIN_ADD_LEARNER_REQ,
+            KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
+            KIND_ADMIN_CLUSTER_CHANGE_REQ,
+        ] {
+            assert!(is_write(kind), "kind {kind} changes the cluster");
+        }
+        for kind in [
+            KIND_ADMIN_STATUS_REQ,
+            KIND_ADMIN_READ_RANGE_LEASE_REQ,
+            crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+        ] {
+            assert!(!is_write(kind), "kind {kind} is a read");
+        }
+    }
 
     /// Counts what actually reached the backend.
     ///
