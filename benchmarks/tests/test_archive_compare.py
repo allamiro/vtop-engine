@@ -100,6 +100,24 @@ def test_live_writes_open_loop_at_the_rate_and_logs_every_record_with_its_offset
     assert all(1000.0 <= float(r[3]) <= 1002.0 for r in rows)
 
 
+def test_a_rerun_live_producer_logs_only_its_own_records(tmp_path, monkeypatch):
+    """A resumed cell reruns the producer on a fresh topic in the same logs directory: the log must hold the
+    second attempt's records only, or the cell waits for offsets the new topic never held."""
+    path = tmp_path / "produced.csv"
+    args = ["live", "--tag", TAG, "--size", "100", "--rate", "400", "--seconds", "0.1", "--log", str(path)]
+    runs = []
+    for _ in range(2):
+        out = io.TextIOWrapper(io.BytesIO())
+        monkeypatch.setattr("sys.stdout", out)
+        assert producer.main(args) == 0
+        out.flush()
+        runs.append(out.buffer.getvalue().count(b"\n"))
+    rows = commits.read_produced(str(path))
+    assert runs[1] > 0, "the second attempt produced nothing"
+    assert len(rows) == runs[1], f"the log holds {len(rows)} rows, the second attempt produced {runs[1]} (both {runs})"
+    assert [row[0] for row in rows] == list(range(runs[1]))
+
+
 # ------------------------------------------- 2, 3 the checker on a fake bucket
 
 
