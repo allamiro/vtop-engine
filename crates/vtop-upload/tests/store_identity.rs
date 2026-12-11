@@ -90,11 +90,15 @@ fn in_child(test: &str, case: &str, env: &[(&str, String)]) {
         command.env(name, value);
     }
     let out = command.output().unwrap();
+    // The child's panic goes to its stderr (it runs with --nocapture); its
+    // stdout holds only the harness's summary. Stderr first, so the cause
+    // leads the message.
     assert!(
         out.status.success(),
-        "case {case} failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        "case {case} failed ({}).\nchild stderr:\n{}\nchild stdout:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
     );
 }
 
@@ -360,10 +364,16 @@ async fn proxy_case(
         let result = result.unwrap();
         assert!(result.passed, "{}", result.message);
         assert_eq!(result.method, Some(VerificationMethod::StoreChecksum));
+        // The SDK's client marks a tunnelled connection as proxied, so hyper
+        // writes the target in absolute form inside the tunnel too. The store
+        // must accept either form (RFC 9112, 3.2.2); both name this object
+        // on this store.
+        let origin_form = "tunnelled HEAD /b/key ";
+        let absolute_form = format!("tunnelled HEAD https://{STORE_HOST}/b/key ");
         assert!(
             seen.iter()
-                .any(|line| line.starts_with("tunnelled HEAD /b/key")),
-            "the HEAD did not cross the tunnel: {seen:#?}"
+                .any(|line| line.starts_with(origin_form) || line.starts_with(&absolute_form)),
+            "the HEAD of the object did not cross the tunnel: {seen:#?}"
         );
     } else {
         if let Ok(passed) = result.as_ref().map(|r| r.passed) {
