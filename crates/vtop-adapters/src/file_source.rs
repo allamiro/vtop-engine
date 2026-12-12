@@ -3567,12 +3567,14 @@ impl FileSource {
             return (PassOutcome::Nothing, drained);
         }
         // Only a read that can return records takes from the pass's bound
-        // (#736). The ones exempt cannot: an empty file, and the file the
-        // cursor last saw (same inode) at the position the cursor reads,
+        // (#736). The ones exempt here should not: an empty file, and the file
+        // the cursor last saw (same inode) at the position the cursor reads,
         // which a restart's seeded cursor is checked by. Any other file at the
         // path - one appended to, truncated, or replaced by another of the
         // same length (review of #1046: its read restarts at byte 0) - takes
-        // from it. A path that cannot be stat'd goes to a read that fails.
+        // from it before it is read, and an exempt read that returns records
+        // all the same takes from it after (below). A path that cannot be
+        // stat'd goes to a read that fails.
         let at_its_end = current.as_ref().is_some_and(|current| {
             current.file_size == 0
                 || (current.file_size == job.start
@@ -3593,20 +3595,30 @@ impl FileSource {
             _ if may_return_records && !take_read(budget) => PassOutcome::Deferred,
             _ => {
                 let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
-                PassOutcome::Read(
-                    Self::read_slice(
-                        job.path.clone(),
-                        job.start,
-                        max_records,
-                        max_bytes,
-                        whole_file,
-                        last_seen,
-                        job.held_inode,
-                        job.cut,
-                        job.prefix,
-                    )
-                    .await,
+                let read = Self::read_slice(
+                    job.path.clone(),
+                    job.start,
+                    max_records,
+                    max_bytes,
+                    whole_file,
+                    last_seen,
+                    job.held_inode,
+                    job.cut,
+                    job.prefix,
                 )
+                .await;
+                // An exempt read that found the file rewritten in place (the
+                // same inode and length, other bytes: the read restarts at
+                // byte 0) returns records after all, and takes from the bound
+                // (review of #1046). With none left it is dropped unapplied,
+                // the cursor untouched, and a later pass reads it again: one
+                // read per concurrent job is all a pass of such files holds.
+                let returned_records = read.as_ref().is_ok_and(|slice| !slice.records.is_empty());
+                if !may_return_records && returned_records && !take_read(budget) {
+                    PassOutcome::Deferred
+                } else {
+                    PassOutcome::Read(read)
+                }
             }
         };
         (outcome, drained)
@@ -7171,6 +7183,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sources_read(&report).len(), 4, "the other 4 replacements");
+    }
+
+    /// Review of #1046: the exemption for a read of the file the cursor last
+    /// saw at its end let a file rewritten in place, the same inode and
+    /// length with other bytes, through: its read restarts at byte 0 and
+    /// returns records. Such a read takes from the bound after it is made,
+    /// and is dropped unapplied when none is left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_rewritten_in_place_to_the_same_length_are_bounded() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = (0..8)
+            .map(|n| {
+                let path = dir.path().join(format!("f{n:02}.log"));
+                std::fs::write(&path, format!("file-{n}\n")).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report).len(), 8);
+        // Past a coarse filesystem clock's tick, so every rewrite moves the
+        // mtime and no file is skipped as unchanged.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for (n, path) in paths.iter().enumerate() {
+            let inode = std::fs::metadata(path).unwrap().ino();
+            std::fs::write(path, format!("FILE-{n}\n")).unwrap();
+            assert_eq!(
+                std::fs::metadata(path).unwrap().ino(),
+                inode,
+                "rewritten in place"
+            );
+        }
+        fs.limit_next_pass(Some(4), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let read = sources_read(&report);
+        assert_eq!(
+            read.len(),
+            4,
+            "8 in-place rewrites of the same length with a bound of 4: read {read:?}"
+        );
+        for outcome in &report.outcomes {
+            if let Ok(reads) = &outcome.result {
+                for r in reads.iter().filter(|r| !r.records.is_empty()) {
+                    assert_eq!(r.records.len(), 1);
+                    assert!(r.records[0].starts_with(b"FILE-"), "the new bytes, from 0");
+                }
+            }
+        }
+        // The files left were not applied: the next pass reads their new
+        // bytes from byte 0.
+        fs.limit_next_pass(Some(4), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report).len(), 4, "the other 4 rewrites");
     }
 
     // ---- rotation and truncation (#558) -------------------------------------
