@@ -777,15 +777,11 @@ class Runner:
             if reason:
                 raise runner.CellRefused(reason)
             out.update(self._fault_columns(item, tool, snap, timeline, logs, partitions, total))
-            if item.system == "vtop":
-                # What VTOP's own log says its verification did: a mismatch logged, a pass logged, no failed batch
-                # committed (faults.readback_evidence). The counts go in the note, and assert_readback reads them.
-                evidence = {"gets": gets, **faults.readback_evidence(tool.log_text())}
-                missing = faults.exercised(out, evidence)
-                copies = (f"{out['duplicates']} duplicates: a failed batch's object and its replay under a fresh "
-                          "attempt key hold the same records, expected in this cell" if out["duplicates"] else None)
-                out["note"] = "; ".join(filter(None, (out.get("note"), faults.evidence_note(evidence), copies,
-                                                      f"not exercised: {missing}" if missing else None)))
+            if item.system == "vtop" and item.profile == faults.READBACK_PROFILE:
+                # What VTOP's own log says its verification did, key by key against the objects the tap flipped
+                # (faults.readback_evidence). The counts go in the note; assert_readback checks them.
+                out["note"] = "; ".join(filter(None, (out.get("note"), readback_note(
+                    out, gets, tool.log_text(), tool.tap_ctl("/state").get("corrupted", [])))))
         if sampler.errors:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
@@ -816,6 +812,19 @@ class Runner:
                 holders.setdefault(seq, set()).add(key)
         replayed = {key for key in selected if any(len(holders.get(seq, ())) > 1 for seq in ids.get(key, ()))}
         return faults.classify(selected, flipped, reacted | replayed, committed).columns()
+
+
+def readback_note(out: dict[str, Any], gets: int, log_text: str, tap_corrupted: list[str]) -> str:
+    """The note a VTOP `verify-readback` fault row carries: the read-back evidence from its log, judged against the
+    data objects the tap flipped, why its duplicates are expected, and what is missing if the chain is not shown."""
+    flipped = {key for key in faults.flipped_keys(tap_corrupted, BUCKET)
+               if not check_bucket.is_metadata(key) and not check_bucket.is_orphan(key)}
+    evidence = {"gets": gets, **faults.readback_evidence(log_text, flipped)}
+    missing = faults.exercised(out, evidence)
+    copies = (f"{out['duplicates']} duplicates: a failed batch's object and its replay under a fresh attempt key hold "
+              "the same records, expected in this cell" if out.get("duplicates") else None)
+    return "; ".join(filter(None, (faults.evidence_note(evidence), copies,
+                                   f"not exercised: {missing}" if missing else None)))
 
 
 # --------------------------------------------------------------------- main

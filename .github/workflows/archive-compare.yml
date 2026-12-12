@@ -9,9 +9,10 @@ name: archive comparison (VTOP, Vector, Kafka Connect S3)
 # 25 minutes with the image builds), `hosted-store-kills` (smoke, then crash-K1 and crash-K2: 9 kills per kind per
 # tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault) or `hosted-verify-readback` (smoke, then one
 # verify-fault run with VTOP's `verify-readback` profile, which is designed to read every object back; the job then
-# fails unless `archive_compare.assert_readback` finds VTOP read a corrupted object back, logged the mismatch and
-# committed none of it). Each tool gets 1 CPU, as #746 asks of a hosted run. Durations are the plan's: the durations
-# of a plan are settings in plans.json, and a plan that does not fit a job is split, not stretched.
+# fails unless `archive_compare.assert_readback` finds VTOP read a corrupted object back, failed its batch on the
+# read-back check and committed none of it). Each tool gets 1 CPU, as #746 asks of a hosted run. Durations are the
+# plan's: the durations of a plan are settings in plans.json, and a plan that does not fit a job is split, not
+# stretched.
 #
 # WHAT IT IS NOT. A hosted runner is valid for correctness metrics only (gaps, duplicates, torn and orphan objects,
 # corrupted read-backs): the schema refuses a performance row from a hosted host (#744 section 4.4), so the drain
@@ -78,7 +79,7 @@ jobs:
 
       # run.py exits 0 on a complete run whatever its rows say (README "Known limits"). This plan exists to prove the
       # fault reaches VTOP's read-back verification, so its job fails when VTOP's rows do not show that.
-      - name: VTOP read a corrupted object back and committed none of it
+      - name: VTOP refused every corrupted read-back and committed none of it
         if: env.PLAN == 'hosted-verify-readback'
         working-directory: benchmarks
         run: |

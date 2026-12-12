@@ -26,7 +26,9 @@ range back, and write the replay under a fresh attempt key once its probe of the
 again (`object_key_fallback`, `fallback_differs`); the derived key is never written over. Both keys then hold the
 records, so `duplicates` is above 0 in this cell by design, and the replay counts as noticed (`run.py`'s `replayed`).
 `readback_evidence` reads those lines from the tool's log and `exercised` says whether a VTOP row shows the whole
-chain: a GET, a corrupted read-back, a mismatch logged, a pass logged, and no failed batch committed.
+chain: a GET, a corrupted read-back, a read-back failure logged, a replay under its attempt key, a pass logged, and,
+key by key, every flipped data object refused (a failed verification on its range for each, and no flipped attempt
+key's batch passed or committed).
 """
 from __future__ import annotations
 
@@ -98,17 +100,35 @@ def not_applicable(system: str, profile: str, gets: int, trace: Iterable[dict[st
             "corrupt and no \"committed past\" figure is scored")
 
 
-# What VTOP logs when a read-back does not match (crates/vtop-upload/src/s3_native.rs): its own BLAKE3 over the
-# stored body, or the SDK's check of the checksum the store sent with the body, whichever fails first.
+# What VTOP logs when a read-back fails (crates/vtop-upload/src/s3_native.rs): its own BLAKE3 over the stored body
+# does not match, or the SDK's check of the checksum the store sent with the body fails first.
 READBACK_FAILURES = ("BLAKE3 mismatch", "failed the checksum the store sent")
 READBACK_PASSED = "BLAKE3 verified"
-EVIDENCE_KEYS = ("gets", "readback_failures", "readback_verified", "key_fallbacks", "failed_then_committed")
+# The VTOP profile whose fault rows carry this evidence (tools.json); assert_readback checks its rows.
+READBACK_PROFILE = "verify-readback"
+EVIDENCE_KEYS = ("gets", "readback_failures", "object_readback_failures", "readback_verified", "key_fallbacks",
+                 "failed_then_committed", "flipped_data_keys", "ranges_short", "flipped_attempts_accepted")
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _BATCH_ID = re.compile(r'\bbatch_id=("?)([^"\s]+)\1')
 # In the text log the message follows the target ("vtop_cli::engine: batch failed batch_id=..."): anchoring on ": "
 # keeps "recovery: VERIFIED batch failed storage re-check" from reading as a failed batch.
 _TEXT_MESSAGE = re.compile(r"(?:^|: )(batch failed|verification_passed|(?:recovered: )?source_committed)(?=[\s(]|$)")
+# A Kafka range token at the end of a batch id or an object key's stem: `...-p0-0-3949-ac07c608` (an attempt key,
+# which is its batch id) or `...-p0-0-3949-<digest>` (the derived key).
+_RANGE = re.compile(r"-(p\d+-\d+-\d+)-[0-9a-f]+$")
+
+
+def key_stem(key: str) -> str:
+    """An object key's last segment without its extensions: an attempt key's stem is its batch id."""
+    return key.rsplit("/", 1)[-1].split(".", 1)[0]
+
+
+def range_of(name: str) -> str:
+    """The source range a batch id or object key names (`p0-0-3949`), or its stem when it names none."""
+    stem = key_stem(name)
+    found = _RANGE.search(stem)
+    return found.group(1) if found else stem
 
 
 def _event(line: str) -> tuple[str, str, str] | None:
@@ -131,18 +151,30 @@ def _event(line: str) -> tuple[str, str, str] | None:
     return "", batch.group(2) if batch else "", line
 
 
-def readback_evidence(log_text: str) -> dict:
-    """What VTOP's log says its read-back verification did in one run.
+def readback_evidence(log_text: str, flipped_data_keys: Iterable[str] = ()) -> dict:
+    """What VTOP's log says its read-back verification did in one run, judged key by key against the data objects
+    the tap flipped (`flipped_data_keys`, bucket keys, manifests left out).
 
-    - `readback_failures`: `batch failed` lines whose error names a read-back mismatch (READBACK_FAILURES);
+    - `readback_failures`: `batch failed` lines whose error names a read-back failure (READBACK_FAILURES), of the
+      object or of the manifest; `object_readback_failures`: those of the object;
     - `readback_verified`: `verification_passed` lines whose check is a BLAKE3 read-back;
     - `key_fallbacks`: `object_key_fallback` lines with `fallback_differs`: a replay found the derived key's bytes
       differ (they were flipped again on the probe's read) and wrote under its attempt key instead;
-    - `failed_then_committed`: batches that failed on a read-back mismatch and were later logged `source_committed`
-      (must be 0: a batch id names one attempt, and a failed attempt is never committed), with their ids in
-      `failed_then_committed_ids`."""
+    - `failed_then_committed`: batches that failed on a read-back and were later logged `source_committed` (must be
+      0: a batch id names one attempt, and a failed attempt is never committed), ids in `failed_then_committed_ids`;
+    - `flipped_data_keys`: how many data objects the tap flipped. Every GET of a selected key is flipped, so each
+      costs exactly one failed first verification (a replay's probe of it is a key fallback, not a failed batch);
+    - `ranges_short`: source ranges with more flipped data keys than object read-back failures, so at least one
+      flipped object there passed its verification (ranges in `ranges_short_ids`);
+    - `flipped_attempts_accepted`: flipped attempt keys (an attempt key's stem is its batch id) whose batch was then
+      logged `verification_passed` or `source_committed` (ids in `flipped_attempts_accepted_ids`).
+
+    The last two tie "noticed" to the verification step: a replay's copy of the records alone does not show that the
+    flipped object itself was refused (review of #1043)."""
     failures = verified = fallbacks = 0
     failed: list[str] = []
+    object_failures: Counter[str] = Counter()
+    accepted: set[str] = set()
     committed: set[str] = set()
     for line in log_text.splitlines():
         event = _event(line)
@@ -153,16 +185,29 @@ def readback_evidence(log_text: str) -> dict:
             failures += 1
             if batch_id:
                 failed.append(batch_id)
-        elif message.startswith("verification_passed") and READBACK_PASSED in text:
-            verified += 1
+            if "object verification failed" in text:
+                object_failures[range_of(batch_id)] += 1
+        elif message.startswith("verification_passed"):
+            if READBACK_PASSED in text:
+                verified += 1
+            if batch_id:
+                accepted.add(batch_id)
         elif "source_committed" in message:
             if batch_id:
                 committed.add(batch_id)
+                accepted.add(batch_id)
         elif "object_key_fallback" in text and "fallback_differs" in text:
             fallbacks += 1
+    flipped = sorted(set(flipped_data_keys))
+    flipped_by_range = Counter(range_of(key) for key in flipped)
+    short = sorted(r for r, n in flipped_by_range.items() if n > object_failures[r])
+    taken = sorted(key_stem(key) for key in flipped if key_stem(key) in accepted)
     both = sorted(set(failed) & committed)
-    return {"readback_failures": failures, "readback_verified": verified, "key_fallbacks": fallbacks,
-            "failed_then_committed": len(both), "failed_then_committed_ids": both}
+    return {"readback_failures": failures, "object_readback_failures": sum(object_failures.values()),
+            "readback_verified": verified, "key_fallbacks": fallbacks,
+            "failed_then_committed": len(both), "failed_then_committed_ids": both,
+            "flipped_data_keys": len(flipped), "ranges_short": len(short), "ranges_short_ids": short,
+            "flipped_attempts_accepted": len(taken), "flipped_attempts_accepted_ids": taken}
 
 
 def _count(value: object) -> int:
@@ -172,23 +217,41 @@ def _count(value: object) -> int:
 def exercised(row: Mapping[str, object], evidence: Mapping[str, object]) -> str | None:
     """None when a VTOP `verify-fault` row shows the read-back chain end to end, else what is missing. `row` holds
     the fault columns; `evidence` is `readback_evidence`'s dict, with the tap's `gets` when known."""
+    def ids(name: str) -> str:
+        found = ", ".join(str(item) for item in list(evidence.get(f"{name}_ids") or [])[:3])
+        return f" ({found})" if found else ""
+
     missing = []
+    read_back = _count(row.get("corrupted_read_back"))
     if "gets" in evidence and _count(evidence["gets"]) == 0:
         missing.append("the tap answered no object GET")
-    if _count(row.get("corrupted_read_back")) < 1:
+    if read_back < 1:
         missing.append("no selected object was read back corrupted")
     if _count(row.get("corrupted_noticed")) < 1:
         missing.append("no corrupted read-back was noticed")
     if _count(row.get("corrupted_committed_past")) != 0:
         missing.append(f"{_count(row.get('corrupted_committed_past'))} corrupted objects committed past")
     if _count(evidence.get("readback_failures")) < 1:
-        missing.append("no `batch failed` line names a read-back mismatch")
+        missing.append("no `batch failed` line names a read-back failure")
     if _count(evidence.get("readback_verified")) < 1:
         missing.append("no `verification_passed` line names a BLAKE3 read-back")
+    if _count(evidence.get("key_fallbacks")) < 1:
+        missing.append("no replay wrote under its attempt key (`object_key_fallback`, `fallback_differs`)")
+    if _count(evidence.get("flipped_data_keys")) < read_back:
+        missing.append(f"the evidence names {_count(evidence.get('flipped_data_keys'))} flipped data objects, the "
+                       f"row {read_back} read back corrupted")
+    if _count(evidence.get("object_readback_failures")) < read_back:
+        missing.append(f"{_count(evidence.get('object_readback_failures'))} object read-back failures for "
+                       f"{read_back} corrupted read-backs")
+    if _count(evidence.get("ranges_short")) != 0:
+        missing.append(f"{_count(evidence['ranges_short'])} ranges have more flipped objects than failed "
+                       f"verifications" + ids("ranges_short"))
+    if _count(evidence.get("flipped_attempts_accepted")) != 0:
+        missing.append(f"{_count(evidence['flipped_attempts_accepted'])} flipped attempt keys were logged "
+                       "verification_passed or source_committed" + ids("flipped_attempts_accepted"))
     if _count(evidence.get("failed_then_committed")) != 0:
-        ids = ", ".join(str(batch) for batch in list(evidence.get("failed_then_committed_ids") or [])[:3])
         missing.append(f"{_count(evidence['failed_then_committed'])} batches failed verification and were later "
-                       "logged source_committed" + (f" ({ids})" if ids else ""))
+                       "logged source_committed" + ids("failed_then_committed"))
     return "; ".join(missing) or None
 
 
