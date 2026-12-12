@@ -3462,12 +3462,18 @@ impl FileSource {
     /// pass, within what is left of the budgets (#626): the bytes after a
     /// rebuilt window are the next window, and leaving them to the next pass
     /// would slow every replay by a pass.
+    ///
+    /// `room` is what is left of a bounded pass's byte room (#736), which
+    /// these reads take from and stop at (Codex review of #1046): a window's
+    /// slot is settled at the bytes up to its cut, so without it a pass of
+    /// many small replayed windows could read `max_bytes` after each.
     async fn read_on_after_cuts(
         &mut self,
         path: &str,
         reads: &mut Vec<ReadResult>,
         max_records: usize,
         max_bytes: usize,
+        room: &mut usize,
     ) {
         // A bound on the extra reads of one pass: each stops at a cut or at
         // the budget, and the cuts of one path are bounded too.
@@ -3482,7 +3488,13 @@ impl FileSource {
                 .flat_map(|r| r.records.iter())
                 .map(|r| r.len() + 1)
                 .sum();
-            if records >= max_records || bytes >= max_bytes {
+            if records >= max_records || bytes >= max_bytes || *room == 0 {
+                return;
+            }
+            let budget = (max_bytes - bytes).min(*room);
+            // A whole file is read whole or refused, so one that may not fit
+            // what is left is left for the next pass.
+            if self.whole_file && budget < max_bytes - bytes {
                 return;
             }
             let job = self.read_job(path);
@@ -3490,16 +3502,18 @@ impl FileSource {
             // The read on from a cut goes on with a file this pass already
             // read, within that read's budgets: it takes nothing from the
             // pass's bound of files (#736).
-            let (outcome, drained, _) = Self::run_job(
-                job,
-                max_records - records,
-                max_bytes - bytes,
-                self.whole_file,
-                None,
-            )
-            .await;
+            let (outcome, drained, _) =
+                Self::run_job(job, max_records - records, budget, self.whole_file, None).await;
             match self.apply_outcome(path, start, outcome, drained) {
-                Ok(more) => reads.extend(more.into_iter().filter(|r| !r.is_empty())),
+                Ok(more) => {
+                    let got: usize = more
+                        .iter()
+                        .flat_map(|r| r.records.iter())
+                        .map(|r| r.len() + 1)
+                        .sum();
+                    *room = room.saturating_sub(got);
+                    reads.extend(more.into_iter().filter(|r| !r.is_empty()));
+                }
                 Err(error) => {
                     // The window before the cut is already read; this read is
                     // the next pass's to retry.
@@ -4746,6 +4760,11 @@ impl PassBudget {
         }
     }
 
+    /// The byte room the reads of the pass left.
+    fn bytes_left(&self) -> usize {
+        self.limit.bytes.saturating_sub(self.state().kept_bytes)
+    }
+
     /// A read holding a slot of `want` bytes (and a file of the bound when
     /// `file`) is done: it keeps the slot, at the `got` bytes of records it
     /// returned, or gives it back.
@@ -5026,7 +5045,9 @@ impl SourceAdapter for FileSource {
         let (outcome, drained, _) =
             Self::run_job(job, max_records, max_bytes, self.whole_file, None).await;
         let mut reads = self.apply_outcome(&path, start, outcome, drained)?;
-        self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes)
+        // A read of one source is not a bounded pass: no byte room.
+        let mut room = usize::MAX;
+        self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes, &mut room)
             .await;
         Ok(reads)
     }
@@ -5210,6 +5231,9 @@ impl SourceAdapter for FileSource {
         };
         let mut any_records = false;
         let mut any_failed = false;
+        // What the reads on after cuts may take (#736): the byte room less
+        // what the pass's reads kept.
+        let mut room = budget.map_or(usize::MAX, PassBudget::bytes_left);
         // One loop in source order — the sort above already restored it, and
         // a skipped file reports an empty read at the cursor it already
         // holds, so the caller sees one outcome per source however the cycle
@@ -5217,7 +5241,7 @@ impl SourceAdapter for FileSource {
         for (source_index, path, start, outcome, drained) in results {
             let mut result = self.apply_outcome(&path, start, outcome, drained);
             if let Ok(reads) = &mut result {
-                self.read_on_after_cuts(&path, reads, max_records, max_bytes)
+                self.read_on_after_cuts(&path, reads, max_records, max_bytes, &mut room)
                     .await;
             }
             match &result {
@@ -14164,6 +14188,69 @@ mod tests {
             ["a1", "a2", "a3"],
             "and the whole record budget"
         );
+    }
+
+    /// Codex review of #1046: a replayed window's slot is settled at the
+    /// bytes up to its cut, and the read on after the cut took nothing from
+    /// the pass's byte room, so a pass of many small replayed windows could
+    /// read `max_bytes` after each. The reads on take from what the pass's
+    /// reads left of the room, and stop when it is used.
+    #[tokio::test]
+    async fn reads_on_after_cuts_take_from_the_pass_byte_room() {
+        // Each file: "a1\na2\na3\n" (9 bytes) replayed as a window, then
+        // b1..b4 (12 bytes) after it.
+        let mut files = vec![
+            write_log(&["a1", "a2", "a3"]),
+            write_log(&["a1", "a2", "a3"]),
+        ];
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| f.path().to_string_lossy().into_owned())
+            .collect();
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let first = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let mut ranges = Vec::new();
+        for (f, outcome) in files.iter_mut().zip(&first.outcomes) {
+            let read = &outcome.result.as_ref().unwrap()[0];
+            for tag in ["b1", "b2", "b3", "b4"] {
+                writeln!(f, "{tag}").unwrap();
+            }
+            f.flush().unwrap();
+            fs.replay_from_marker(&read.progress_start).await.unwrap();
+            ranges.push(ReplayRange {
+                start: read.progress_start.clone(),
+                end: read.progress_end.clone(),
+            });
+        }
+        assert_eq!(fs.bound_replays(&ranges), [true, true]);
+        // Room for both windows (each charged its 21 bytes in turn, settled
+        // at 9), and 12 bytes after them: one file's b1..b4.
+        let room = PassLimit {
+            files: 4,
+            bytes: 30,
+        };
+        fs.limit_next_pass(Some(room), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let lines_of = |i: usize| -> Vec<String> {
+            report.outcomes[i]
+                .result
+                .as_ref()
+                .unwrap()
+                .iter()
+                .flat_map(|r| r.records.iter())
+                .map(|r| String::from_utf8_lossy(r).into_owned())
+                .collect()
+        };
+        // 30 bytes of room: both windows, and the bytes after one of them.
+        assert_eq!(lines_of(0), ["a1", "a2", "a3", "b1", "b2", "b3", "b4"]);
+        assert_eq!(lines_of(1), ["a1", "a2", "a3"], "no room left to read on");
     }
 
     /// A pass over a file that has not changed since it was read to its end
