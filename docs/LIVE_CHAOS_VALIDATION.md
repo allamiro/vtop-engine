@@ -917,16 +917,17 @@ the store down or the disk full combined with the file source or PostgreSQL
 ## Engine upgrade under load (#743)
 
 `scripts/live-chaos/engine/run-upgrade.sh` swaps the archive engine's binary
-mid-run, from a released `vtopctl` to this build, over the same SQLite ledger,
-work directory, Kafka consumer group and bucket, while a producer is still
+mid-run, from a released `vtopctl` to this build, over the same SQLite or
+PostgreSQL ledger, work directory, Kafka consumer group and bucket, while a producer is still
 writing the topic (row C4 of the [release gate](reference/release-gate.md)).
 It reuses the crash sweep's engine config (one batch in flight), its ledger
 reader and commit-rule check (`sweep_checks.py`) and its read-back of the
 store.
 
 **System model.** One crash-recovery engine process at a time, a real Kafka
-broker, the lab's MinIO and a SQLite ledger; a partially synchronous network;
-honest processes. The fault is the operator's swap: each released binary runs
+broker, the lab's MinIO and a SQLite or PostgreSQL ledger
+(`ENGINE_UPGRADE_BACKEND`); a partially synchronous network; honest
+processes. The fault is the operator's swap: each released binary runs
 until it has committed `ENGINE_UPGRADE_STEP_RECORDS` (600) more records and is
 stopped with `SIGKILL` (`ENGINE_UPGRADE_STOP=kill`: a poller reads the ledger
 read-only every 5 ms and sends the signal the moment a batch is past BATCHING
@@ -935,7 +936,22 @@ flight after the kill, so the new binary always has the old one's batch to
 recover) or `SIGTERM` (`term`: the stop, upgrade, start that the
 [compatibility policy](reference/compatibility.md#upgrade) supports for N-2's
 state at rest). This build runs last and drains the topic (3,000 records in
-batches of 50, produced in chunks of 100 about every second).
+batches of 50, produced in chunks of 100 about every second). On PostgreSQL
+the operator's steps are part of the swap: the release runs `vtopctl migrate`
+on a fresh database before it starts, and this build runs its own before it
+takes over. A PostgreSQL run swaps from one release only, since only N-1
+shares a PostgreSQL ledger with this build, and drops its database at exit.
+The poller there keeps one `psql` session open in the server's container,
+rather than a `docker exec` per poll. The server finishes a `COMMIT` it has
+already received even from a frozen client, so after freezing the engine the
+poller waits, for up to 2 s, until no other session on the ledger's database
+is `active` in `pg_stat_activity`, and only then reads the ledger again; if
+that does not happen, or cannot be read, the run fails rather than kill on a
+guess. The read after the kill counts a sealed batch only (BATCHING is the
+next window, not the batch the kill left), so a `COMMIT` that still landed
+after the kill fails the swap. The poller's exit says which of these
+happened: a kill, no batch in flight, an unreadable ledger, an engine that had
+already exited, or a fault of its own.
 
 **Invariants.** Safety: the commit rule at every swap and at the end (the
 group's committed offset never passes the highest VERIFIED range, and no
@@ -945,14 +961,25 @@ everything both binaries wrote, the older release's manifests included, and
 every produced record found in the store by an independent count); duplicates
 only for a `SIGKILL` swap, at most one batch per swap. Liveness: each released
 binary commits its step within `ENGINE_UPGRADE_TIMEOUT_SECONDS` (180), and
-this build commits the rest and exits 0 on `SIGTERM`. The manifest versions in
-the archive are reported, since the releases and this build can write
-different ones.
+this build commits the rest and exits 0 on `SIGTERM`. On PostgreSQL also: this
+build's `vtopctl migrate` exits 0 on the ledger the release wrote, and once
+this build has drained, the release's `status` and `list-batches` exit 0 on
+the ledger this build wrote and list the same batches in the same states (the
+downgrade read the [compatibility policy](reference/compatibility.md#downgrade)
+records for N-1). The manifest versions in the archive are reported, since the
+releases and this build can write different ones.
 
 **Where it runs.** The Compat workflow's `engine-upgrade` job, nightly and on
 dispatch (`only: upgrade` runs it and `rolling-upgrade` without the cells):
 the newest release (N-1) swapped by `SIGKILL`, and the newest patch of the
-minor before it (N-2) stopped by `SIGTERM`.
+minor before it (N-2) stopped by `SIGTERM`, both on SQLite from the published
+archives; and N-1 swapped by `SIGKILL` on PostgreSQL 18, built from its tag
+with the `postgres` feature, which the published archives lack. Only N-1 runs
+on PostgreSQL because only N-1 shares a PostgreSQL ledger with this build;
+N-2's PostgreSQL ledger at rest is the `ledger-postgres` cell's. The
+workflow's `alert` job posts a nightly failure to the open issue titled
+"compat: the nightly compatibility matrix failed" when there is one, and to
+#743 otherwise.
 
 The first dispatched run with the in-flight kill
 ([run](https://github.com/allamiro/vtop-engine/actions/runs/48445826661)):
@@ -960,7 +987,21 @@ v0.11.2 committed 650 records and was killed with a batch at CHECKSUMMED;
 this build handed it back for replay, archived all 3,000 records with no
 duplicate copy, and audit-coverage and scrub passed over 60 manifests (14 at
 manifest 0.3 from v0.11.2, 46 at 0.4). v0.10.4 committed 700 records, exited 0
-on `SIGTERM`, and the same checks passed with no duplicate.
+on `SIGTERM`, and the same checks passed with no duplicate. Both legs passed
+again in the
+[nightly run of 2026-12-11](https://github.com/allamiro/vtop-engine/actions/runs/48876175926)
+on main. The PostgreSQL leg's first
+[dispatched run](https://github.com/allamiro/vtop-engine/actions/runs/48892770529):
+v0.11.2 migrated a fresh database, committed 600 records and was killed with
+a batch at CHECKSUMMED; this build's `vtopctl migrate` exited 0, it handed
+the batch back for replay and archived all 3,000 records with no duplicate
+copy; audit-coverage and scrub passed over 60 manifests (12 at 0.3, 48 at
+0.4); and v0.11.2's `status` and `list-batches` over the ledger this build
+wrote listed the same 61 batches in the same states. With the bounded settle
+on `pg_stat_activity` and the sealed-only read after the kill, it passed
+again ([run](https://github.com/allamiro/vtop-engine/actions/runs/48900134745)): v0.11.2 was killed with a batch at COMPRESSED after
+650 records, and the same checks passed over 60 manifests (14 at 0.3, 46 at
+0.4), with no duplicate and the same 61 batches read back.
 
 ## Scope boundaries
 
