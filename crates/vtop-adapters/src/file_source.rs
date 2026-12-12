@@ -3372,9 +3372,12 @@ impl FileSource {
     /// fully archived tree is still looked over whole every pass. A file
     /// replaced by another of the same length is read from byte 0, and is
     /// bounded. A re-read of a range from a rotated file (#621) is never
-    /// held back, and neither is a read of a file in `continuing`, whose
-    /// buffer the engine has already counted (review of #1046): a buffer
-    /// filling up is not stalled behind the files waiting for a first read.
+    /// held back. A read of a file in `continuing`, whose buffer the engine
+    /// has already counted, takes no file of the bound (review of #1046), so
+    /// a buffer filling up is not stalled behind the files waiting for a
+    /// first read; it still takes its bytes from the byte room (Codex review
+    /// of #1046), so a wide live tree cannot read `max_bytes` into every
+    /// buffer in one pass.
     pub fn limit_next_pass(
         &mut self,
         limit: Option<PassLimit>,
@@ -3581,6 +3584,7 @@ impl FileSource {
     ) -> (PassOutcome, bool, bool) {
         let mut turn = turn;
         let budget = turn.as_ref().map(|turn| turn.budget);
+        let file = turn.as_ref().is_some_and(|turn| turn.file);
         let mut drained = false;
         if let Some(rotated) = job.rotated {
             match Self::read_rotated(rotated, &job.path, max_records, max_bytes, whole_file).await {
@@ -3624,9 +3628,15 @@ impl FileSource {
         });
         let may_return_records = current.is_some() && !at_its_end;
         // The bytes the read may return, which its slot is sized at: what is
-        // above the cursor, or the whole file when it is read again from 0.
+        // above the cursor when the file is the one the cursor last saw (the
+        // same inode, known on both sides, and no shorter), or else the whole
+        // file, which the read starts again from 0 (Codex review of #1046).
+        // A same-inode file rewritten in place is the one case sized short;
+        // `settle` charges what it returned.
+        let seen_inode = job.seen.as_ref().and_then(|seen| seen.inode);
         let want = current.as_ref().map_or(0, |current| {
-            let left = if current.file_size > job.start {
+            let same_file = current.inode.is_some() && current.inode == seen_inode;
+            let left = if same_file && current.file_size >= job.start {
                 current.file_size - job.start
             } else {
                 current.file_size
@@ -3684,8 +3694,8 @@ impl FileSource {
                     // records, and gives it back otherwise (review of #1046,
                     // B1).
                     Some(budget) if counted => {
-                        budget.settle(want, got);
-                        admitted = got.is_some();
+                        budget.settle(want, file, got);
+                        admitted = file && got.is_some();
                         PassOutcome::Read(read)
                     }
                     // An exempt read that found the file rewritten in place
@@ -3699,7 +3709,7 @@ impl FileSource {
                     Some(_) => match (late, got) {
                         (Some(place), Some(got)) => {
                             if place.keep(got).await {
-                                admitted = true;
+                                admitted = file;
                                 PassOutcome::Read(read)
                             } else {
                                 PassOutcome::Deferred
@@ -4652,10 +4662,13 @@ struct BudgetState {
     next: usize,
     /// Orders above `next` whose turn has passed.
     passed: std::collections::BTreeSet<usize>,
-    /// Slots kept by reads that returned records, and their bytes.
+    /// Reads that returned records and kept their slots, how many of them
+    /// took a file of the bound, and their bytes.
+    kept_reads: usize,
     kept_files: usize,
     kept_bytes: usize,
-    /// Slots held by reads still running, and the bytes they may return.
+    /// The same for reads still running, at the bytes they may return.
+    held_reads: usize,
     held_files: usize,
     held_bytes: usize,
 }
@@ -4670,10 +4683,11 @@ enum Grant {
 }
 
 impl BudgetState {
-    fn grant(&self, limit: PassLimit, want: usize) -> Grant {
-        let used = self.kept_files + self.held_files;
-        let first = used == 0 && limit.files > 0;
-        let fits = used < limit.files
+    /// A read of up to `want` bytes; `file` when it takes a file of the bound
+    /// (a read into a buffer the engine already holds takes only bytes).
+    fn grant(&self, limit: PassLimit, want: usize, file: bool) -> Grant {
+        let first = self.kept_reads + self.held_reads == 0 && (!file || limit.files > 0);
+        let fits = (!file || self.kept_files + self.held_files < limit.files)
             && self
                 .kept_bytes
                 .saturating_add(self.held_bytes)
@@ -4681,7 +4695,7 @@ impl BudgetState {
                 <= limit.bytes;
         if first || fits {
             Grant::Take
-        } else if self.held_files == 0 {
+        } else if self.held_reads == 0 {
             Grant::Defer
         } else {
             Grant::Wait
@@ -4732,15 +4746,18 @@ impl PassBudget {
         }
     }
 
-    /// A read holding a slot of `want` bytes is done: it keeps the slot, at
-    /// the `got` bytes of records it returned, or gives it back.
-    fn settle(&self, want: usize, got: Option<usize>) {
+    /// A read holding a slot of `want` bytes (and a file of the bound when
+    /// `file`) is done: it keeps the slot, at the `got` bytes of records it
+    /// returned, or gives it back.
+    fn settle(&self, want: usize, file: bool, got: Option<usize>) {
         {
             let mut state = self.state();
-            state.held_files -= 1;
+            state.held_reads -= 1;
+            state.held_files -= usize::from(file);
             state.held_bytes -= want;
             if let Some(got) = got {
-                state.kept_files += 1;
+                state.kept_reads += 1;
+                state.kept_files += usize::from(file);
                 state.kept_bytes = state.kept_bytes.saturating_add(got);
             }
         }
@@ -4755,6 +4772,10 @@ struct Turn<'a> {
     budget: &'a PassBudget,
     order: usize,
     passed: bool,
+    /// Whether a read at this turn takes a file of the bound: not for a file
+    /// whose buffer the engine already counts, whose reads take only bytes
+    /// (Codex review of #1046).
+    file: bool,
 }
 
 impl Turn<'_> {
@@ -4776,21 +4797,23 @@ impl Turn<'_> {
     }
 
     async fn decide(mut self, want: usize, kept: bool) -> bool {
-        let (order, limit) = (self.order, self.budget.limit);
+        let (order, limit, file) = (self.order, self.budget.limit, self.file);
         let taken = self
             .budget
             .until(|state| {
                 if state.next != order {
                     return None;
                 }
-                let taken = match state.grant(limit, want) {
+                let taken = match state.grant(limit, want, file) {
                     Grant::Take if kept => {
-                        state.kept_files += 1;
+                        state.kept_reads += 1;
+                        state.kept_files += usize::from(file);
                         state.kept_bytes = state.kept_bytes.saturating_add(want);
                         true
                     }
                     Grant::Take => {
-                        state.held_files += 1;
+                        state.held_reads += 1;
+                        state.held_files += usize::from(file);
                         state.held_bytes += want;
                         true
                     }
@@ -5102,18 +5125,16 @@ impl SourceAdapter for FileSource {
         let results: Vec<(usize, usize, String, u64, PassOutcome, bool, bool)> =
             futures::stream::iter(jobs.into_iter().enumerate().map(|(order, (i, job))| {
                 // Every job of a bounded pass has a turn, in start order. A
-                // file whose buffer the engine already counts passes its turn
-                // at once (dropped here) and reads unbounded.
+                // file whose buffer the engine already counts takes no file
+                // of the bound, only bytes (Codex review of #1046): unbounded,
+                // a pass over a wide live tree could read `max_bytes` into
+                // every buffer at once.
                 let turn = budget.map(|budget| Turn {
                     budget,
                     order,
                     passed: false,
+                    file: !continuing.contains(&job.path),
                 });
-                let turn = if continuing.contains(&job.path) {
-                    None
-                } else {
-                    turn
-                };
                 async move {
                     let (path, start) = (job.path.clone(), job.start);
                     let (outcome, drained, admitted) =
@@ -7521,6 +7542,73 @@ mod tests {
             Vec::<usize>::new()
         );
         assert_eq!(fs.files_left_last_pass(), 1);
+    }
+
+    /// Codex review of #1046: reads into buffers the engine already holds
+    /// took neither a file of the bound nor any bytes, so a pass over a wide
+    /// live tree could read `max_bytes` into every buffer at once. They take
+    /// no file, but take their bytes from the room, with the same floor of
+    /// one read; the shutdown flush (no room for files) still reads them on.
+    #[tokio::test]
+    async fn reads_into_held_buffers_take_bytes_from_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 4, |i| format!("file-{i}\n"));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(
+            bounded_pass(&mut fs, &paths, limit(4)).await,
+            vec![0, 1, 2, 3]
+        );
+        // 100 bytes more in each: 99 and a newline.
+        for path in &paths {
+            append(path, &"y".repeat(99));
+        }
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        let held: std::collections::HashSet<String> = paths.iter().cloned().collect();
+        let room = PassLimit {
+            files: 0,
+            bytes: 250,
+        };
+        fs.limit_next_pass(Some(room), held);
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            sources_read(&report),
+            vec![0, 1],
+            "two reads of 100 bytes fit 250"
+        );
+        assert!(fs.left_files_unread());
+        assert!(
+            fs.take_admitted().is_empty(),
+            "a read into a held buffer is not a new file"
+        );
+    }
+
+    /// Codex review of #1046: a file replaced by a longer one was charged
+    /// only the bytes above the old cursor, though its read starts again
+    /// from byte 0, so many such reads could each return `max_bytes` on a
+    /// room sized for a few bytes. A read of a file that is not the one the
+    /// cursor last saw is charged the whole file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_file_is_charged_for_a_read_from_byte_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 2, |_| format!("{}\n", "a".repeat(49)));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(4)).await, vec![0, 1]);
+        // Each replaced, by rename, with a file one byte longer: 51 bytes.
+        for path in &paths {
+            let next = format!("{path}.next");
+            std::fs::write(&next, format!("{}\n", "b".repeat(50))).unwrap();
+            std::fs::rename(&next, path).unwrap();
+        }
+        let room = PassLimit {
+            files: 4,
+            bytes: 60,
+        };
+        // Charged 1 byte each, both fit; charged 51 each, one does.
+        assert_eq!(bounded_pass(&mut fs, &paths, room).await, vec![0]);
     }
 
     /// Review of #1046, N2: when the file a pass would resume at was gone,

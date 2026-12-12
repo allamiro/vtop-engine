@@ -4558,7 +4558,8 @@ impl Engine {
         let file_room = self.file_read_room(source_type);
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
             // Reads that go on filling a buffer are not new admissions: they
-            // are counted in the room already (review of #1046).
+            // are counted in the room already (review of #1046), and take
+            // only bytes of it.
             let continuing = self
                 .pending
                 .iter()
@@ -9817,7 +9818,8 @@ mod tests {
     /// Review of #1046: the files whose buffers are counted in the room were
     /// also counted again when read, so with the room used up a pass read
     /// one file, and buffers that were filling up stopped. Reads that go on
-    /// filling a buffer are not new admissions and are not bounded.
+    /// filling a buffer are not new admissions: they take no file of the
+    /// bound, only bytes.
     #[tokio::test]
     async fn a_buffered_file_is_read_on_whatever_the_room_left() {
         let dir = tempfile::tempdir().unwrap();
