@@ -3342,13 +3342,14 @@ impl FileSource {
     ///
     /// A file over the bound is not opened. It reports an empty read at its
     /// cursor, as a file skipped unchanged does, and nothing about it changes:
-    /// it is read by a later pass. Only a read that can return records counts:
-    /// one of a file whose length is not where its cursor reads. A stat that
-    /// finds a file unchanged reads nothing, and a read of a file whose length
-    /// is its cursor's position only checks it is the same file (a restart's
-    /// seeded cursors, review of #1046) and returns nothing, so neither is
-    /// bounded: an idle or fully archived tree is still looked over whole
-    /// every pass. A re-read of a range from a rotated file (#621) is never
+    /// it is read by a later pass. Only a read that can return records counts.
+    /// A stat that finds a file unchanged reads nothing, and a read of the
+    /// file the cursor last saw (same inode) whose length is the cursor's
+    /// position only checks it is still that file (a restart's seeded cursors,
+    /// review of #1046) and returns nothing, so neither is bounded: an idle or
+    /// fully archived tree is still looked over whole every pass. A file
+    /// replaced by another of the same length is read from byte 0, and is
+    /// bounded. A re-read of a range from a rotated file (#621) is never
     /// held back, and neither is a read of a file in `continuing`, whose
     /// buffer the engine has already counted (review of #1046): a buffer
     /// filling up is not stalled behind the files waiting for a first read.
@@ -3566,11 +3567,19 @@ impl FileSource {
             return (PassOutcome::Nothing, drained);
         }
         // Only a read that can return records takes from the pass's bound
-        // (#736): one of a file whose length is not where the cursor reads
-        // (longer: appended to; shorter: truncated, read again from 0).
-        let may_return_records = current
-            .as_ref()
-            .is_some_and(|current| current.file_size != job.start);
+        // (#736). The ones exempt cannot: an empty file, and the file the
+        // cursor last saw (same inode) at the position the cursor reads,
+        // which a restart's seeded cursor is checked by. Any other file at the
+        // path - one appended to, truncated, or replaced by another of the
+        // same length (review of #1046: its read restarts at byte 0) - takes
+        // from it. A path that cannot be stat'd goes to a read that fails.
+        let at_its_end = current.as_ref().is_some_and(|current| {
+            current.file_size == 0
+                || (current.file_size == job.start
+                    && current.inode.is_some()
+                    && job.seen.as_ref().and_then(|seen| seen.inode) == current.inode)
+        });
+        let may_return_records = current.is_some() && !at_its_end;
         let snapshot = FileCursor {
             read_byte: job.start,
             seen: job.seen,
@@ -7111,6 +7120,57 @@ mod tests {
             .unwrap();
         assert_eq!(sources_read(&report).len(), 10);
         assert!(!fs.left_files_unread(), "an unbounded pass leaves nothing");
+    }
+
+    /// Review of #1046: a read of a file whose length is where its cursor
+    /// reads was exempt from the bound, to let a restart check its seeded
+    /// cursors for free. A file replaced by another of the same length passed
+    /// that test too, and its read restarts at byte 0 and returns records, so
+    /// a tree of such replacements was read whole in one pass. Only the file
+    /// the cursor last saw is exempt now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_replaced_by_others_of_the_same_length_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = (0..8)
+            .map(|n| {
+                let path = dir.path().join(format!("f{n:02}.log"));
+                std::fs::write(&path, format!("file-{n}\n")).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report).len(), 8);
+        // Each file is replaced by a new one (a new inode) of the same length.
+        for (n, path) in paths.iter().enumerate() {
+            let next = dir.path().join(format!("next-{n:02}"));
+            std::fs::write(&next, format!("FILE-{n}\n")).unwrap();
+            std::fs::rename(&next, path).unwrap();
+        }
+        fs.limit_next_pass(Some(4), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let read = sources_read(&report);
+        assert_eq!(
+            read.len(),
+            4,
+            "8 same-length replacements with a bound of 4: read {read:?}"
+        );
+        // The 4 read are at their end and not counted: the next pass, with
+        // the same bound, reads the 4 left.
+        fs.limit_next_pass(Some(4), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report).len(), 4, "the other 4 replacements");
     }
 
     // ---- rotation and truncation (#558) -------------------------------------
