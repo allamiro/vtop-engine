@@ -3650,14 +3650,17 @@ impl FileSource {
                 // later pass, unopened. Any other read lets the next job have
                 // its turn at once.
                 let counted = may_return_records && turn.is_some();
-                match turn.take() {
+                // An exempt read keeps its turn while it reads, and decides
+                // at it afterwards (below), so later jobs wait for it.
+                let late = match turn.take() {
                     Some(place) if counted => {
                         if !place.take(want).await {
                             break 'read PassOutcome::Deferred;
                         }
+                        None
                     }
-                    other => drop(other),
-                }
+                    other => other,
+                };
                 let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
                 let read = Self::read_slice(
                     job.path.clone(),
@@ -3688,19 +3691,24 @@ impl FileSource {
                     // An exempt read that found the file rewritten in place
                     // (the same inode and length, other bytes: the read
                     // restarts at byte 0) returns records after all, and
-                    // takes a slot now (review of #1046). With none left it
-                    // is dropped unapplied, the cursor untouched, and a later
-                    // pass reads it again: one read per concurrent job is all
-                    // a pass of such files holds.
-                    Some(budget) if got.is_some() => {
-                        if budget.take_late(got.unwrap_or_default()).await {
-                            admitted = true;
-                            PassOutcome::Read(read)
-                        } else {
-                            PassOutcome::Deferred
+                    // takes a slot at its turn (review of #1046). With none
+                    // left it is dropped unapplied, the cursor untouched, and
+                    // a later pass, which starts with it, reads it again: one
+                    // read per concurrent job is all a pass of such files
+                    // holds.
+                    Some(_) => match (late, got) {
+                        (Some(place), Some(got)) => {
+                            if place.keep(got).await {
+                                admitted = true;
+                                PassOutcome::Read(read)
+                            } else {
+                                PassOutcome::Deferred
+                            }
                         }
-                    }
-                    _ => PassOutcome::Read(read),
+                        // Nothing returned: the turn passes (dropped here).
+                        _ => PassOutcome::Read(read),
+                    },
+                    None => PassOutcome::Read(read),
                 }
             }
         };
@@ -4738,23 +4746,6 @@ impl PassBudget {
         }
         self.changed.send_replace(());
     }
-
-    /// A slot for a read that has already returned `got` bytes of records
-    /// without one (an exempt read, see `run_job`); `false` when the bound is
-    /// used up.
-    async fn take_late(&self, got: usize) -> bool {
-        let limit = self.limit;
-        self.until(|state| match state.grant(limit, got) {
-            Grant::Take => {
-                state.kept_files += 1;
-                state.kept_bytes = state.kept_bytes.saturating_add(got);
-                Some(true)
-            }
-            Grant::Defer => Some(false),
-            Grant::Wait => None,
-        })
-        .await
-    }
 }
 
 /// One job's place in a bounded pass ([`PassBudget`]). Its turn passes when
@@ -4770,7 +4761,21 @@ impl Turn<'_> {
     /// At this job's turn, take a slot for a read of up to `want` bytes;
     /// `false` when the bound is used up and the file is left for a later
     /// pass.
-    async fn take(mut self, want: usize) -> bool {
+    async fn take(self, want: usize) -> bool {
+        self.decide(want, false).await
+    }
+
+    /// At this job's turn, take a slot for a read that has already returned
+    /// `got` bytes of records without one (an exempt read, see `run_job`),
+    /// and keep it; `false` when the bound is used up. The read ran before
+    /// its turn came, but the slot is still decided in start order (Codex
+    /// review of #1046): decided as it finished, a file that keeps growing
+    /// could take the room ahead of it on every pass.
+    async fn keep(self, got: usize) -> bool {
+        self.decide(got, true).await
+    }
+
+    async fn decide(mut self, want: usize, kept: bool) -> bool {
         let (order, limit) = (self.order, self.budget.limit);
         let taken = self
             .budget
@@ -4779,6 +4784,11 @@ impl Turn<'_> {
                     return None;
                 }
                 let taken = match state.grant(limit, want) {
+                    Grant::Take if kept => {
+                        state.kept_files += 1;
+                        state.kept_bytes = state.kept_bytes.saturating_add(want);
+                        true
+                    }
                     Grant::Take => {
                         state.held_files += 1;
                         state.held_bytes += want;
@@ -7650,6 +7660,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sources_read(&report).len(), 4, "the other 4 rewrites");
+    }
+
+    /// Codex review of #1046: an exempt read (the file the cursor last saw,
+    /// at its end) let its turn pass before it read, and took its slot when
+    /// the read finished. A file rewritten in place, whose read restarts at
+    /// byte 0, then raced the jobs after it for the room, and a later file
+    /// that keeps growing could take the room first on every pass, so the
+    /// rewrite was dropped every time, even on the pass that started with
+    /// it. It now keeps its turn while it reads and decides at it: in start
+    /// order, as every other read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewritten_file_keeps_its_place_ahead_of_a_growing_one() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rewritten = dir.path().join("f00.log").to_string_lossy().into_owned();
+        let growing = dir.path().join("f01.log").to_string_lossy().into_owned();
+        // Large, so its read is the slower of the two.
+        let body: String = (0..20_000).map(|i| format!("line-{i:05}\n")).collect();
+        std::fs::write(&rewritten, &body).unwrap();
+        std::fs::write(&growing, "first\n").unwrap();
+        let paths = vec![rewritten.clone(), growing.clone()];
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        // Read both to their ends (max_records covers every line).
+        let report = fs
+            .read_all_batch_candidates(&sources, 100_000, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report), vec![0, 1]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let inode = std::fs::metadata(&rewritten).unwrap().ino();
+        std::fs::write(&rewritten, body.to_uppercase()).unwrap();
+        assert_eq!(std::fs::metadata(&rewritten).unwrap().ino(), inode);
+        append(&growing, &"x".repeat(100));
+        // Room for one read only: the first decided takes it by the floor.
+        let one = PassLimit { files: 4, bytes: 1 };
+        fs.limit_next_pass(Some(one), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            sources_read(&report),
+            vec![0],
+            "the rewrite, first in start order, takes the one read"
+        );
+        assert_eq!(fs.pass_resume.as_deref(), Some(growing.as_str()));
+        // The growing file was left untouched, and the next pass starts
+        // with it.
+        fs.limit_next_pass(Some(one), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report), vec![1], "then the growing file");
     }
 
     // ---- rotation and truncation (#558) -------------------------------------
