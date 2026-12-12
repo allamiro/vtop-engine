@@ -937,7 +937,7 @@ pub struct FileSource {
     /// How many files the next read pass may read (#736), set by the engine
     /// before each pass ([`Self::limit_next_pass`]) and used up by it. `None`
     /// reads every file that has something new, as before.
-    pass_limit: Option<usize>,
+    pass_limit: Option<PassLimit>,
     /// The file the last bounded pass stopped at, first of those it left
     /// unread: the next pass starts there, so files further down the list
     /// are not starved by ones near the top that keep growing (#736).
@@ -945,6 +945,19 @@ pub struct FileSource {
     /// Files whose reads the next pass does not count against its bound
     /// (#736): the engine's buffers for them are already counted.
     pass_continuing: std::collections::HashSet<String>,
+    /// The files whose reads the last bounded pass took in, for the engine
+    /// to seal on a backlog (review of #1046, S2).
+    pass_admitted: std::collections::HashSet<String>,
+    /// How many files with new data the last pass left for a later one.
+    pass_deferred: usize,
+}
+
+/// What one read pass may take in (#736): `files` files with new data, and
+/// `bytes` of reads, the first read whatever its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassLimit {
+    pub files: usize,
+    pub bytes: usize,
 }
 
 /// How many files that left their paths [`FileSource`] remembers (#748).
@@ -1332,6 +1345,8 @@ impl FileSource {
             pass_limit: None,
             pass_resume: None,
             pass_continuing: std::collections::HashSet::new(),
+            pass_admitted: std::collections::HashSet::new(),
+            pass_deferred: 0,
             delete_quiet: DEFAULT_DELETE_QUIET,
             #[cfg(test)]
             before_delete: None,
@@ -3329,8 +3344,8 @@ impl FileSource {
     }
 
     /// Let the next read pass ([`SourceAdapter::read_all_batch_candidates`])
-    /// read at most `files` files (#736); `None` for no bound. Used up by that
-    /// pass.
+    /// take in at most `limit.files` files with new data and `limit.bytes` of
+    /// reads (#736); `None` for no bound. Used up by that pass.
     ///
     /// WHY. A pass used to read every file that had anything new, and the
     /// engine sealed each into a batch of its own and queued it, all in that
@@ -3342,7 +3357,14 @@ impl FileSource {
     ///
     /// A file over the bound is not opened. It reports an empty read at its
     /// cursor, as a file skipped unchanged does, and nothing about it changes:
-    /// it is read by a later pass. Only a read that can return records counts.
+    /// it is read by a later pass. A read holds a slot, sized at the bytes it
+    /// may return (`max_bytes` at most), while it runs, and keeps it only if
+    /// it returned records: a file that gives nothing (a last line with no
+    /// newline, a `whole_file` file over `max_bytes`, a read that fails)
+    /// gives its slot back (review of #1046), so such files cannot use the
+    /// bound up and keep new files out. Slots are handed out in the order the
+    /// reads are started, not the order their stats finish (see
+    /// [`PassBudget`]). Only a read that can return records takes a slot.
     /// A stat that finds a file unchanged reads nothing, and a read of the
     /// file the cursor last saw (same inode) whose length is the cursor's
     /// position only checks it is still that file (a restart's seeded cursors,
@@ -3355,10 +3377,10 @@ impl FileSource {
     /// filling up is not stalled behind the files waiting for a first read.
     pub fn limit_next_pass(
         &mut self,
-        files: Option<usize>,
+        limit: Option<PassLimit>,
         continuing: std::collections::HashSet<String>,
     ) {
-        self.pass_limit = files;
+        self.pass_limit = limit;
         self.pass_continuing = continuing;
     }
 
@@ -3367,6 +3389,18 @@ impl FileSource {
     /// than holding each slice of it for its age.
     pub fn left_files_unread(&self) -> bool {
         self.pass_resume.is_some()
+    }
+
+    /// How many files with new data the last read pass left for a later one.
+    pub fn files_left_last_pass(&self) -> usize {
+        self.pass_deferred
+    }
+
+    /// The files whose reads the last bounded pass took in (review of #1046,
+    /// S2): on a backlog the engine seals these, and leaves the buffers it
+    /// was already filling to their thresholds.
+    pub fn take_admitted(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.pass_admitted)
     }
 
     /// The windows a read could not rebuild as cut since the last call
@@ -3453,7 +3487,7 @@ impl FileSource {
             // The read on from a cut goes on with a file this pass already
             // read, within that read's budgets: it takes nothing from the
             // pass's bound of files (#736).
-            let (outcome, drained) = Self::run_job(
+            let (outcome, drained, _) = Self::run_job(
                 job,
                 max_records - records,
                 max_bytes - bytes,
@@ -3532,20 +3566,26 @@ impl FileSource {
     }
 
     /// One file's read. A rotated file's range being re-read comes first;
-    /// only when it has nothing more is the path read. `true` alongside means
-    /// that re-read reached its end in this pass.
+    /// only when it has nothing more is the path read. The first `bool`
+    /// alongside means that re-read reached its end in this pass; the second,
+    /// that the read took a slot of the pass's bound and kept it (#736).
+    ///
+    /// `turn` is the job's place in a bounded pass ([`PassBudget`]); `None`
+    /// for a read the bound does not apply to.
     async fn run_job(
         job: ReadJob,
         max_records: usize,
         max_bytes: usize,
         whole_file: bool,
-        budget: Option<&std::sync::atomic::AtomicUsize>,
-    ) -> (PassOutcome, bool) {
+        turn: Option<Turn<'_>>,
+    ) -> (PassOutcome, bool, bool) {
+        let mut turn = turn;
+        let budget = turn.as_ref().map(|turn| turn.budget);
         let mut drained = false;
         if let Some(rotated) = job.rotated {
             match Self::read_rotated(rotated, &job.path, max_records, max_bytes, whole_file).await {
                 Ok(slice) if slice.records.is_empty() => drained = true,
-                other => return (PassOutcome::Rotated(other), false),
+                other => return (PassOutcome::Rotated(other), false, false),
             }
         }
         // A path that cannot be stat'd is NOT skipped: it goes to the read,
@@ -3557,14 +3597,15 @@ impl FileSource {
             .map(|md| Self::identity_of(&md));
         if let Some(rewound) = job.rewound {
             if current.as_ref().and_then(|current| current.inode) != Some(rewound.inode) {
+                drop(turn.take());
                 let read =
                     Self::read_rotated(rewound, &job.path, max_records, max_bytes, whole_file)
                         .await;
-                return (PassOutcome::Rewound(read), drained);
+                return (PassOutcome::Rewound(read), drained, false);
             }
         }
         if drained && current.is_none() {
-            return (PassOutcome::Nothing, drained);
+            return (PassOutcome::Nothing, drained, false);
         }
         // Only a read that can return records takes from the pass's bound
         // (#736). The ones exempt here should not: an empty file, and the file
@@ -3582,18 +3623,41 @@ impl FileSource {
                     && job.seen.as_ref().and_then(|seen| seen.inode) == current.inode)
         });
         let may_return_records = current.is_some() && !at_its_end;
+        // The bytes the read may return, which its slot is sized at: what is
+        // above the cursor, or the whole file when it is read again from 0.
+        let want = current.as_ref().map_or(0, |current| {
+            let left = if current.file_size > job.start {
+                current.file_size - job.start
+            } else {
+                current.file_size
+            };
+            usize::try_from(left).unwrap_or(usize::MAX).min(max_bytes)
+        });
         let snapshot = FileCursor {
             read_byte: job.start,
             seen: job.seen,
             ..FileCursor::default()
         };
+        let mut admitted = false;
         let outcome = match current {
             Some(current) if Self::can_skip(&snapshot, &current) => {
+                drop(turn.take());
                 PassOutcome::SkippedUnchanged(current)
             }
-            // Over the pass's bound (#736): left for a later pass, unopened.
-            _ if may_return_records && !take_read(budget) => PassOutcome::Deferred,
-            _ => {
+            _ => 'read: {
+                // A read that can return records waits for its turn and
+                // takes a slot; over the pass's bound (#736) it is left for a
+                // later pass, unopened. Any other read lets the next job have
+                // its turn at once.
+                let counted = may_return_records && turn.is_some();
+                match turn.take() {
+                    Some(place) if counted => {
+                        if !place.take(want).await {
+                            break 'read PassOutcome::Deferred;
+                        }
+                    }
+                    other => drop(other),
+                }
                 let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
                 let read = Self::read_slice(
                     job.path.clone(),
@@ -3607,21 +3671,40 @@ impl FileSource {
                     job.prefix,
                 )
                 .await;
-                // An exempt read that found the file rewritten in place (the
-                // same inode and length, other bytes: the read restarts at
-                // byte 0) returns records after all, and takes from the bound
-                // (review of #1046). With none left it is dropped unapplied,
-                // the cursor untouched, and a later pass reads it again: one
-                // read per concurrent job is all a pass of such files holds.
-                let returned_records = read.as_ref().is_ok_and(|slice| !slice.records.is_empty());
-                if !may_return_records && returned_records && !take_read(budget) {
-                    PassOutcome::Deferred
-                } else {
-                    PassOutcome::Read(read)
+                let got = read
+                    .as_ref()
+                    .ok()
+                    .filter(|slice| !slice.records.is_empty())
+                    .map(|slice| slice.records.iter().map(|r| r.len() + 1).sum::<usize>());
+                match budget {
+                    // A counted read keeps its slot only if it returned
+                    // records, and gives it back otherwise (review of #1046,
+                    // B1).
+                    Some(budget) if counted => {
+                        budget.settle(want, got);
+                        admitted = got.is_some();
+                        PassOutcome::Read(read)
+                    }
+                    // An exempt read that found the file rewritten in place
+                    // (the same inode and length, other bytes: the read
+                    // restarts at byte 0) returns records after all, and
+                    // takes a slot now (review of #1046). With none left it
+                    // is dropped unapplied, the cursor untouched, and a later
+                    // pass reads it again: one read per concurrent job is all
+                    // a pass of such files holds.
+                    Some(budget) if got.is_some() => {
+                        if budget.take_late(got.unwrap_or_default()).await {
+                            admitted = true;
+                            PassOutcome::Read(read)
+                        } else {
+                            PassOutcome::Deferred
+                        }
+                    }
+                    _ => PassOutcome::Read(read),
                 }
             }
         };
-        (outcome, drained)
+        (outcome, drained, admitted)
     }
 
     /// Fold one file's read into the adapter and build what the engine sees.
@@ -4530,22 +4613,194 @@ enum PassOutcome {
     Deferred,
 }
 
-/// Take one read from a pass's bound (#736); always `true` with none. A
-/// compare-exchange loop rather than `fetch_update`, which is deprecated on
-/// current stable while its replacement is newer than the MSRV.
-fn take_read(budget: Option<&std::sync::atomic::AtomicUsize>) -> bool {
-    use std::sync::atomic::Ordering;
-    let Some(budget) = budget else {
-        return true;
-    };
-    let mut left = budget.load(Ordering::Relaxed);
-    loop {
-        if left == 0 {
-            return false;
+/// One read pass's bound (#736): how many files with new data, and how many
+/// bytes of reads, it may take in ([`PassLimit`]).
+///
+/// A read that can return records holds a slot, sized at the bytes it may
+/// return, while it runs, and keeps it only if it returned records (review
+/// of #1046, B1). The first read of a pass is taken whatever its size, so a
+/// file larger than the byte room still moves (the floor, review of #1046,
+/// S4).
+///
+/// Slots are handed out in the order the jobs were started (review of #1046,
+/// N1): each job takes its [`Turn`] after its stat, and a job whose turn has
+/// not come waits for the ones before it to decide. Without it the slots
+/// went in the order the stats finished, and with a room of one the file a
+/// pass resumed at could lose its slot to a later one on every pass. Only
+/// the decisions are in order; the stats and the reads still overlap. A job
+/// whose read needs a slot while every slot is held by a read still running
+/// waits for one to settle, rather than leave its file for a later pass when
+/// that read may give its slot back.
+struct PassBudget {
+    limit: PassLimit,
+    state: std::sync::Mutex<BudgetState>,
+    /// Signalled whenever a turn passes or a slot is settled.
+    changed: tokio::sync::watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    /// The start order whose turn it is.
+    next: usize,
+    /// Orders above `next` whose turn has passed.
+    passed: std::collections::BTreeSet<usize>,
+    /// Slots kept by reads that returned records, and their bytes.
+    kept_files: usize,
+    kept_bytes: usize,
+    /// Slots held by reads still running, and the bytes they may return.
+    held_files: usize,
+    held_bytes: usize,
+}
+
+/// What a read that wants a slot gets.
+enum Grant {
+    Take,
+    /// The bound is used up by reads that kept their slots.
+    Defer,
+    /// The bound is used up, but by reads still running that may give back.
+    Wait,
+}
+
+impl BudgetState {
+    fn grant(&self, limit: PassLimit, want: usize) -> Grant {
+        let used = self.kept_files + self.held_files;
+        let first = used == 0 && limit.files > 0;
+        let fits = used < limit.files
+            && self
+                .kept_bytes
+                .saturating_add(self.held_bytes)
+                .saturating_add(want)
+                <= limit.bytes;
+        if first || fits {
+            Grant::Take
+        } else if self.held_files == 0 {
+            Grant::Defer
+        } else {
+            Grant::Wait
         }
-        match budget.compare_exchange_weak(left, left - 1, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(now) => left = now,
+    }
+
+    fn pass(&mut self, order: usize) {
+        self.passed.insert(order);
+        while self.passed.remove(&self.next) {
+            self.next += 1;
+        }
+    }
+}
+
+impl PassBudget {
+    fn new(limit: PassLimit) -> Self {
+        Self {
+            limit,
+            state: std::sync::Mutex::default(),
+            changed: tokio::sync::watch::channel(()).0,
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        // A panic elsewhere cannot leave the counts half-written: every
+        // change is a few additions under the lock.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until `decide` answers, re-asking whenever a turn passes or a
+    /// slot is settled. The sender lives as long as the budget, which
+    /// outlives every job, so `changed` never fails while one waits.
+    async fn until<T>(&self, mut decide: impl FnMut(&mut BudgetState) -> Option<T>) -> T {
+        let mut changed = self.changed.subscribe();
+        loop {
+            changed.mark_unchanged();
+            let answer = decide(&mut self.state());
+            if let Some(answer) = answer {
+                self.changed.send_replace(());
+                return answer;
+            }
+            if changed.changed().await.is_err() {
+                // Unreachable (see above); deciding again is always safe.
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// A read holding a slot of `want` bytes is done: it keeps the slot, at
+    /// the `got` bytes of records it returned, or gives it back.
+    fn settle(&self, want: usize, got: Option<usize>) {
+        {
+            let mut state = self.state();
+            state.held_files -= 1;
+            state.held_bytes -= want;
+            if let Some(got) = got {
+                state.kept_files += 1;
+                state.kept_bytes = state.kept_bytes.saturating_add(got);
+            }
+        }
+        self.changed.send_replace(());
+    }
+
+    /// A slot for a read that has already returned `got` bytes of records
+    /// without one (an exempt read, see `run_job`); `false` when the bound is
+    /// used up.
+    async fn take_late(&self, got: usize) -> bool {
+        let limit = self.limit;
+        self.until(|state| match state.grant(limit, got) {
+            Grant::Take => {
+                state.kept_files += 1;
+                state.kept_bytes = state.kept_bytes.saturating_add(got);
+                Some(true)
+            }
+            Grant::Defer => Some(false),
+            Grant::Wait => None,
+        })
+        .await
+    }
+}
+
+/// One job's place in a bounded pass ([`PassBudget`]). Its turn passes when
+/// it takes or declines a slot, or when it is dropped: every job passes its
+/// turn exactly once, whichever way it ends, so no later job waits for ever.
+struct Turn<'a> {
+    budget: &'a PassBudget,
+    order: usize,
+    passed: bool,
+}
+
+impl Turn<'_> {
+    /// At this job's turn, take a slot for a read of up to `want` bytes;
+    /// `false` when the bound is used up and the file is left for a later
+    /// pass.
+    async fn take(mut self, want: usize) -> bool {
+        let (order, limit) = (self.order, self.budget.limit);
+        let taken = self
+            .budget
+            .until(|state| {
+                if state.next != order {
+                    return None;
+                }
+                let taken = match state.grant(limit, want) {
+                    Grant::Take => {
+                        state.held_files += 1;
+                        state.held_bytes += want;
+                        true
+                    }
+                    Grant::Defer => false,
+                    Grant::Wait => return None,
+                };
+                state.pass(order);
+                Some(taken)
+            })
+            .await;
+        self.passed = true;
+        taken
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if !self.passed {
+            self.budget.state().pass(self.order);
+            self.budget.changed.send_replace(());
         }
     }
 }
@@ -4735,7 +4990,7 @@ impl SourceAdapter for FileSource {
         self.holders = None;
         let job = self.read_job(&path);
         let start = job.start;
-        let (outcome, drained) =
+        let (outcome, drained, _) =
             Self::run_job(job, max_records, max_bytes, self.whole_file, None).await;
         let mut reads = self.apply_outcome(&path, start, outcome, drained)?;
         self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes)
@@ -4817,28 +5072,43 @@ impl SourceAdapter for FileSource {
         // reads are started in (and so which take the bound) changes.
         let limit = self.pass_limit.take();
         let continuing = std::mem::take(&mut self.pass_continuing);
+        // Where the last bounded pass stopped; when that file is gone, the
+        // first one whose name sorts after it (review of #1046, N2), so the
+        // pass does not fall back to the top of the list.
         let resume_at = self.pass_resume.take().and_then(|resume| {
             jobs.iter()
                 .position(|(i, _)| sources[*i].source_name == resume)
+                .or_else(|| {
+                    jobs.iter()
+                        .position(|(i, _)| sources[*i].source_name > resume)
+                })
         });
         if let Some(at) = resume_at {
             jobs.rotate_left(at);
         }
-        let budget = limit.map(std::sync::atomic::AtomicUsize::new);
+        let budget = limit.map(PassBudget::new);
         let budget = budget.as_ref();
 
-        let results: Vec<(usize, usize, String, u64, PassOutcome, bool)> =
+        let results: Vec<(usize, usize, String, u64, PassOutcome, bool, bool)> =
             futures::stream::iter(jobs.into_iter().enumerate().map(|(order, (i, job))| {
-                let budget = if continuing.contains(&job.path) {
+                // Every job of a bounded pass has a turn, in start order. A
+                // file whose buffer the engine already counts passes its turn
+                // at once (dropped here) and reads unbounded.
+                let turn = budget.map(|budget| Turn {
+                    budget,
+                    order,
+                    passed: false,
+                });
+                let turn = if continuing.contains(&job.path) {
                     None
                 } else {
-                    budget
+                    turn
                 };
                 async move {
                     let (path, start) = (job.path.clone(), job.start);
-                    let (outcome, drained) =
-                        Self::run_job(job, max_records, max_bytes, whole_file, budget).await;
-                    (i, order, path, start, outcome, drained)
+                    let (outcome, drained, admitted) =
+                        Self::run_job(job, max_records, max_bytes, whole_file, turn).await;
+                    (i, order, path, start, outcome, drained, admitted)
                 }
             }))
             .buffer_unordered(FILE_READ_CONCURRENCY)
@@ -4848,24 +5118,30 @@ impl SourceAdapter for FileSource {
         // left unread: the next pass starts with it.
         let deferred = results
             .iter()
-            .filter(|(.., outcome, _)| matches!(outcome, PassOutcome::Deferred))
+            .filter(|(.., outcome, _, _)| matches!(outcome, PassOutcome::Deferred))
             .count();
+        self.pass_deferred = deferred;
         self.pass_resume = results
             .iter()
-            .filter(|(.., outcome, _)| matches!(outcome, PassOutcome::Deferred))
+            .filter(|(.., outcome, _, _)| matches!(outcome, PassOutcome::Deferred))
             .min_by_key(|(_, order, ..)| *order)
             .map(|(_, _, path, ..)| path.clone());
+        self.pass_admitted = results
+            .iter()
+            .filter(|(.., admitted)| *admitted)
+            .map(|(_, _, path, ..)| path.clone())
+            .collect();
         if deferred > 0 {
             tracing::debug!(
                 deferred,
-                limit = limit.unwrap_or_default(),
+                admitted = self.pass_admitted.len(),
                 "file_cycle_deferred: files with new data left for a later pass, which bounds \
                  what one pass holds in memory"
             );
         }
         let mut results: Vec<(usize, String, u64, PassOutcome, bool)> = results
             .into_iter()
-            .map(|(i, _, path, start, outcome, drained)| (i, path, start, outcome, drained))
+            .map(|(i, _, path, start, outcome, drained, _)| (i, path, start, outcome, drained))
             .collect();
         results.extend(deleted.into_iter().map(|i| {
             (
@@ -7036,6 +7312,41 @@ mod tests {
         }
     }
 
+    /// A bound of `files` files and no byte limit.
+    fn limit(files: usize) -> PassLimit {
+        PassLimit {
+            files,
+            bytes: usize::MAX,
+        }
+    }
+
+    /// `n` files `f00.log`.. in `dir`, each holding `body(n)`.
+    fn files_in(dir: &Path, n: usize, body: impl Fn(usize) -> String) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let path = dir.join(format!("f{i:02}.log"));
+                std::fs::write(&path, body(i)).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    /// One bounded pass over `paths`: the indexes of the files it read.
+    async fn bounded_pass(fs: &mut FileSource, paths: &[String], bound: PassLimit) -> Vec<usize> {
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        fs.limit_next_pass(Some(bound), Default::default());
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        sources_read(&report)
+    }
+
+    fn append(path: &str, line: &str) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
     /// The sources of a pass whose read returned records.
     fn sources_read(report: &AdapterReadReport) -> Vec<usize> {
         report
@@ -7069,7 +7380,7 @@ mod tests {
         let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
 
-        fs.limit_next_pass(Some(4), Default::default());
+        fs.limit_next_pass(Some(limit(4)), Default::default());
         let report = fs
             .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
             .await
@@ -7080,7 +7391,12 @@ mod tests {
             "one outcome per source, read or not"
         );
         let first = sources_read(&report);
-        assert_eq!(first.len(), 4, "a pass bounded to 4 read {first:?}");
+        // Slots go in the order the reads were started (review of #1046, N1).
+        assert_eq!(
+            first,
+            vec![0, 1, 2, 3],
+            "a pass bounded to 4 read {first:?}"
+        );
         // A file left unread is untouched: its cursor has not moved, and the
         // next pass starts with the first of them.
         assert!(fs.left_files_unread());
@@ -7098,15 +7414,17 @@ mod tests {
             "a deferred file's cursor moved"
         );
 
-        // Two files keep growing. Each pass reads at most 4, and the eight
-        // that do not grow are all read by the third pass.
+        // As many files keep growing as the bound lets in (review of #1046,
+        // S3). Started from the top every pass, they would take every slot
+        // and the other six would never be read; started where the last pass
+        // stopped, every file is reached by the third pass.
         let mut read: std::collections::BTreeSet<usize> = first.into_iter().collect();
-        for pass in 1..=3 {
-            for path in &paths[..2] {
+        for pass in 1..=2 {
+            for path in &paths[..4] {
                 let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
                 writeln!(f, "more-{pass}").unwrap();
             }
-            fs.limit_next_pass(Some(4), Default::default());
+            fs.limit_next_pass(Some(limit(4)), Default::default());
             let report = fs
                 .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
                 .await
@@ -7118,7 +7436,7 @@ mod tests {
             );
             read.extend(this);
         }
-        assert_eq!(read.len(), 10, "files never read in four passes: {read:?}");
+        assert_eq!(read.len(), 10, "files never read in three passes: {read:?}");
 
         // The bound is used up by its pass: an unbounded one reads every
         // file with new data, as before.
@@ -7132,6 +7450,90 @@ mod tests {
             .unwrap();
         assert_eq!(sources_read(&report).len(), 10);
         assert!(!fs.left_files_unread(), "an unbounded pass leaves nothing");
+    }
+
+    /// Review of #1046, B1: a read that returns nothing (a last line with no
+    /// newline, here) kept its slot, so files that never give records used
+    /// the bound up on every pass and the new files behind them were never
+    /// read. Such a read gives its slot back.
+    #[tokio::test]
+    async fn reads_that_return_nothing_give_their_slot_back() {
+        let dir = tempfile::tempdir().unwrap();
+        // Eight files whose only line is unterminated, then four new ones.
+        let mut paths = files_in(dir.path(), 8, |i| format!("partial-{i}"));
+        for i in 0..4 {
+            let path = dir.path().join(format!("g{i:02}.log"));
+            std::fs::write(&path, format!("line-{i}\n")).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let read = bounded_pass(&mut fs, &paths, limit(4)).await;
+        assert_eq!(
+            read,
+            vec![8, 9, 10, 11],
+            "the new files, past the partial ones"
+        );
+        assert!(
+            !fs.left_files_unread(),
+            "nothing left: the partial ones gave nothing"
+        );
+    }
+
+    /// Review of #1046, S4: the bound counted files, not bytes, so a pass of
+    /// large files could still hold the bound times `max_bytes`. A pass takes
+    /// in at most its byte room, and always its first read.
+    #[tokio::test]
+    async fn a_pass_takes_in_at_most_its_byte_room_and_always_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // Four files of 100 bytes each: 99 bytes and a newline.
+        let body = |_| format!("{}\n", "x".repeat(99));
+        let paths = files_in(dir.path(), 4, body);
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let room = PassLimit {
+            files: 10,
+            bytes: 250,
+        };
+        assert_eq!(bounded_pass(&mut fs, &paths, room).await, vec![0, 1]);
+        assert!(fs.left_files_unread());
+        // No byte room at all: the first read is still taken.
+        let none = PassLimit {
+            files: 10,
+            bytes: 0,
+        };
+        assert_eq!(bounded_pass(&mut fs, &paths, none).await, vec![2]);
+        // No room for new files (the shutdown flush): nothing is taken.
+        let shut = PassLimit {
+            files: 0,
+            bytes: usize::MAX,
+        };
+        assert_eq!(
+            bounded_pass(&mut fs, &paths, shut).await,
+            Vec::<usize>::new()
+        );
+        assert_eq!(fs.files_left_last_pass(), 1);
+    }
+
+    /// Review of #1046, N2: when the file a pass would resume at was gone,
+    /// the pass started at the top again, where growing files took the
+    /// slots. It starts at the first file whose name sorts after it.
+    #[tokio::test]
+    async fn a_pass_whose_resume_file_is_gone_goes_on_after_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 6, |i| format!("file-{i}\n"));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(2)).await, vec![0, 1]);
+        assert_eq!(fs.pass_resume.as_deref(), Some(paths[2].as_str()));
+        std::fs::remove_file(&paths[2]).unwrap();
+        let left: Vec<String> = paths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 2)
+            .map(|(_, p)| p.clone())
+            .collect();
+        append(&left[0], "more");
+        append(&left[1], "more");
+        // f03 and f04 (indexes 2 and 3 of what is left), not the growing top.
+        assert_eq!(bounded_pass(&mut fs, &left, limit(2)).await, vec![2, 3]);
     }
 
     /// Review of #1046: a read of a file whose length is where its cursor
@@ -7164,7 +7566,7 @@ mod tests {
             std::fs::write(&next, format!("FILE-{n}\n")).unwrap();
             std::fs::rename(&next, path).unwrap();
         }
-        fs.limit_next_pass(Some(4), Default::default());
+        fs.limit_next_pass(Some(limit(4)), Default::default());
         let report = fs
             .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
             .await
@@ -7177,7 +7579,7 @@ mod tests {
         );
         // The 4 read are at their end and not counted: the next pass, with
         // the same bound, reads the 4 left.
-        fs.limit_next_pass(Some(4), Default::default());
+        fs.limit_next_pass(Some(limit(4)), Default::default());
         let report = fs
             .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
             .await
@@ -7221,7 +7623,7 @@ mod tests {
                 "rewritten in place"
             );
         }
-        fs.limit_next_pass(Some(4), Default::default());
+        fs.limit_next_pass(Some(limit(4)), Default::default());
         let report = fs
             .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
             .await
@@ -7242,7 +7644,7 @@ mod tests {
         }
         // The files left were not applied: the next pass reads their new
         // bytes from byte 0.
-        fs.limit_next_pass(Some(4), Default::default());
+        fs.limit_next_pass(Some(limit(4)), Default::default());
         let report = fs
             .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
             .await
