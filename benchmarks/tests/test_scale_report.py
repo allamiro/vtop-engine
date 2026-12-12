@@ -500,3 +500,138 @@ def test_the_smoke_runs_on_a_change_to_any_crate_linked_into_vtopctl():
     filt = re.search(r"^ +scale_smoke:\n((?: +- .*\n| +#.*\n)+)", ci_text(), re.M).group(1)
     missing = sorted(c for c in linked if f"'crates/{c}/**'" not in filt)
     assert not missing, f"scale_smoke's path filter does not cover {missing}"
+
+
+# ------------------------------------------------------------------ a failed point is stated, never dropped
+
+
+def edit_step(run_dir, point, step, **fields):
+    """Rewrite one steps.csv row's fields, as the harness would have written them for that outcome."""
+    import csv
+
+    path = os.path.join(run_dir, schema.STEPS)
+    with open(path, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    hit = [r for r in rows if r["point"] == str(point) and r["step"] == step]
+    assert len(hit) == 1, (point, step)
+    hit[0].update({key: str(value) for key, value in fields.items()})
+    os.remove(path)
+    harness.append_csv(path, schema.STEP_COLUMNS, rows)
+
+
+def failures_section(text):
+    return text.split("## Failures", 1)[1].split("## Every measured point", 1)[0]
+
+
+GIB = 1024**3
+
+
+def oom_run(repo, peak=int(15.0 * GIB), detail=None):
+    """The shape of the first files run (#736): the largest point's archive ends in a SIGKILL the harness did not
+    send, near the host's 16 GiB, with nothing committed; its later steps are skipped."""
+    run_dir = write_run(repo, fail_from=2, fail_step="archive")
+    edit_step(
+        run_dir,
+        2,
+        "archive",
+        exit_code=-9,
+        wall_seconds="3233.961",
+        peak_rss_bytes=peak,
+        detail=detail or "the engine exited -9 before every file was committed: 0 of 100000 (poll every 1 s)",
+    )
+    commit(repo)
+    return run_dir
+
+
+def test_an_out_of_memory_kill_is_stated_with_its_figures_and_the_row_is_kept(repo):
+    run_dir = oom_run(repo)
+    report.write_page(repo)
+    text = page(repo)
+
+    warning = text.split("## Measured", 1)[1].split("| what |", 1)[0]
+    assert "> [!WARNING]" in warning
+    assert "The archive (`vtopctl run`) ran out of memory at 100,000 files of 4.0 KiB (390.6 MiB)" in warning
+
+    failures = failures_section(text)
+    assert "**`scale-files-a`, point 2, 100,000 files of 4.0 KiB (390.6 MiB)**" in failures
+    assert (
+        "the archive (`vtopctl run`) ran out of memory: killed with exit -9 (SIGKILL, not sent by the harness) "
+        "after 53.9 min, at a peak RSS of 15.0 GiB on a host with 16.0 GiB of memory (94%); "
+        "0 of 100,000 files committed to their end." in failures
+    )
+    assert "later steps (idle_pass, audit_coverage, audit_coverage_storage, scrub) were skipped" in failures
+    # How the memory grew to the limit: the same step's peak at each smaller point, smallest first.
+    assert (
+        "Its peak RSS where it finished in this run: 20.1 MiB at 1,000 files, 21.0 MiB at 10,000 files "
+        "(2.1 KiB a file at 10,000)." in failures
+    )
+
+    # "Tested up to" stops at the largest point where the archive finished; the failure is named past it.
+    rows = {row.what: row for row in report.rows_for(report.load_committed(repo)[0])}
+    archive = rows["Archive every file (`vtopctl run`)"]
+    assert archive.tested_up_to.startswith("10,000 files")
+    assert "100,000 files of 4.0 KiB (390.6 MiB): failed (out of memory: killed with exit -9" in archive.not_tested
+    ledger = rows["Ledger size (SQLite file after the archive)"]
+    assert "the archive (`vtopctl run`) ran out of memory" in ledger.not_tested
+
+    # The measured row is on the page as it is in the CSV, not dropped or edited.
+    points = text.split("## Every measured point", 1)[1]
+    assert "| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | archive | failed | 53.9 min | 15.0 GiB |" in points
+
+    gap = text.split("## Not measured yet", 1)[1]
+    assert "**File count and data volume past the committed points**" in gap
+    assert "the archive finished cleanly up to 10,000 files of 4.0 KiB (39.1 MiB) in `scale-files-a`" in gap
+    assert "at 100,000 files of 4.0 KiB (390.6 MiB) in `scale-files-a` it ran out of memory" in gap
+    assert "nothing between 10,000 and 100,000 files of 4.0 KiB is measured" in gap
+    assert run_dir  # the run itself is committed untouched: load_committed refused nothing
+
+
+def test_a_sigkill_well_below_the_hosts_memory_is_a_kill_not_out_of_memory(repo):
+    oom_run(repo, peak=2 * GIB)
+    report.write_page(repo)
+    text = page(repo)
+    assert "ran out of memory" not in text and "out of memory:" not in text
+    failures = failures_section(text)
+    assert "the archive (`vtopctl run`) was killed (exit -9): killed with exit -9 (SIGKILL, not sent by the" in failures
+    assert "at a peak RSS of 2.0 GiB on a host with 16.0 GiB of memory (12%)" in failures_section(text)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "timed out after 100 s with 5 of 100000 files committed (poll every 1 s)",
+        "all 100000 files committed, but the engine did not stop within 100 s of SIGTERM and was killed",
+    ],
+)
+def test_a_kill_the_harness_sent_is_not_called_out_of_memory(repo, detail):
+    # The harness's own SIGKILL at a deadline also exits -9, at whatever memory the engine held then.
+    oom_run(repo, detail=detail)
+    report.write_page(repo)
+    text = page(repo)
+    assert "ran out of memory" not in text and "out of memory:" not in text
+    assert "not sent by the harness" not in text
+    assert f"the archive (`vtopctl run`) failed: {detail}." in failures_section(text)
+
+
+def test_a_run_with_no_failed_step_has_no_failures_section_or_warning(repo):
+    write_run(repo)
+    commit(repo)
+    report.write_page(repo)
+    text = page(repo)
+    assert "## Failures" not in text and "[!WARNING]" not in text
+    assert "the archive finished cleanly up to 100,000 files of 4.0 KiB (390.6 MiB) in `scale-files-a`." in text
+
+
+def test_a_slow_archive_rate_is_not_rounded_to_zero():
+    assert report.fmt_rate(16 / 74.484) == "0.2"
+    assert report.fmt_rate(100_000 / 1498.684) == "67"
+
+
+def test_an_archive_that_never_finished_is_not_called_no_step_finishing(repo):
+    # Discovery passed at every point, so "no step finished cleanly" would be false.
+    write_run(repo, fail_from=0, fail_step="archive")
+    commit(repo)
+    report.write_page(repo)
+    gap = page(repo).split("## Not measured yet", 1)[1]
+    assert "the archive did not finish cleanly at any point of the committed runs." in gap
+    assert "no point at which a step finished cleanly" not in gap
