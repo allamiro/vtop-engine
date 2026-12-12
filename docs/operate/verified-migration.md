@@ -200,10 +200,11 @@ published: [Sizing from measurements](sizing.md) gives figures only for runs
 that were made. What the code does:
 
 - each file is read into memory whole, at its size;
-- one read pass reads every matched file that has unread bytes, up to eight
-  files at a time, and holds what it read until the files are routed to
-  batches. A first pass over a directory of new files can therefore hold
-  them all at once;
+- one read pass takes in at most 4,096 files with unread bytes, up to eight
+  at a time, and only while their bytes, with what is already buffered or
+  waiting to be uploaded, fit in `max_concurrent_batches` times `max_bytes`;
+  it always takes in at least one file, whatever its size. The files it
+  leaves are read by later passes;
 - sealed batches waiting to be uploaded are bounded: reading pauses while
   they hold `max_concurrent_batches` times `max_bytes`
   ([reference](../configure/reference.md#batching)).
@@ -223,9 +224,12 @@ For a fixed estate, one pass at a time:
 vtopctl process-once --source file --config /etc/vtop/migration.yaml
 ```
 
-It reads every matched file once, archives and verifies what it read, and
-exits. Or run the engine (`vtopctl run`) while waves are renamed in; it
-stops after the current pass on SIGTERM
+It makes one read pass, archives and verifies what it read, and exits. A
+pass takes in at most 4,096 files with new data (above), so against a larger
+estate one run archives part of it and prints how many files with new data
+it left for the next run; run it again until it prints
+`no records available`. Or run the engine (`vtopctl run`) while waves are
+renamed in; it stops after the current pass on SIGTERM
 ([CLI](../reference/cli.md#stopping-vtopctl-run)). Run windows (off hours,
 say) are a cron job or a systemd timer around either; there is no schedule
 inside the engine. `upload.max_egress_bytes_per_second` caps the upload
@@ -235,8 +239,10 @@ rate of the process (`s3_native` only); it is read at startup.
 
 1. **Freeze.** Stop every writer of the estate. Move the last files in by
    rename. Nothing in the watched directory may change from here on.
-2. **Drain.** Run `vtopctl process-once --source file` (or let `run` go
-   idle), then stop the engine.
+2. **Drain.** Run `vtopctl process-once --source file` again and again
+   until it prints `no records available` (or let `run` go idle), then stop
+   the engine. One run stops at 4,096 files with new data and prints how
+   many it left.
 3. **Every file is committed.** List the ledger:
 
    ```bash
@@ -309,7 +315,7 @@ the ledger, the manifests, the receipts and the scrub output. An
 
 | Limit | What it means here | What to do |
 |---|---|---|
-| `max_bytes` is the largest file, and memory grows with it | A file over `batching.max_bytes` is refused on every pass; each file is held in memory whole; a pass reads every new file at once. | Find large files first (`find -size`), feed waves, size memory as in [Size and memory](#size-and-memory). Streaming whole files is planned for v0.13. |
+| `max_bytes` is the largest file, and memory grows with it | A file over `batching.max_bytes` is refused on every pass; each file is held in memory whole; a pass takes in at most 4,096 files, each up to `max_bytes`, and stops taking in files once their bytes would pass `max_concurrent_batches` times `max_bytes` (after its first). | Find large files first (`find -size`), feed waves, size memory as in [Size and memory](#size-and-memory). Streaming whole files is planned for v0.13. |
 | Empty files are not archived | A zero-byte file produces no object, manifest or ledger row, so it is missing from the bucket and from `list-batches`. | List them with `find -type f -empty` before the run and keep the list with the migration record; recreate them from it if the destination needs them. |
 | No "file is finished" check | A file read while it grows is archived as several pieces. | Write, then rename into the watched directory. A settled-file gate is planned. |
 | No source-side plan or dry run | Nothing reports in advance how many files, how many bytes, which are too large or how many requests the run will make. | `find` and `du` on the source; a test run on a copy of a sample. `vtopctl plan` is planned. |

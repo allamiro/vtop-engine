@@ -625,6 +625,21 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             let mut engine = Engine::new_exclusive(cfg, streams).await?;
             engine.recover().await?;
             let outcomes = engine.process_once((*source).into()).await?;
+            // A run takes in a bounded number of files (#736), so against a
+            // larger backlog it archives part of it: say so, on stderr under
+            // --json so stdout stays one JSON document.
+            let left = engine.files_left_for_next_run();
+            if left > 0 {
+                let line = format!(
+                    "{left} file(s) with new data were left for the next run: run process-once \
+                     again until it prints \"no records available\", or use `run`"
+                );
+                if cli.json {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
+            }
             if cli.json {
                 let v: Vec<_> = outcomes
                     .iter()
@@ -640,7 +655,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
-            } else if outcomes.is_empty() {
+            } else if outcomes.is_empty() && left == 0 {
                 println!("no records available for source type {:?}", source);
             } else {
                 for o in outcomes {

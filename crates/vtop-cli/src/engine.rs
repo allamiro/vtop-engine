@@ -20,7 +20,7 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
-use vtop_adapters::file_source::{ArchivedEnd, CommittedFile};
+use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, PassLimit};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
 use vtop_adapters::{FileSource, SyslogSpoolSource};
@@ -53,6 +53,28 @@ use crate::verification_mode::{self, Recheck};
 /// batch by a wide margin so a crashed engine's work transfers reasonably
 /// fast. Renewal-per-transition can shorten this later if needed.
 const LEASE_TTL_SECS: i64 = 600;
+
+/// How many file sources with new data one read pass may hold between read
+/// and settlement, counting those already buffered or in flight (#736).
+///
+/// A pass used to read every file that had anything new and seal each into a
+/// batch with a task of its own, in that one pass: the in-flight bound
+/// ([`Engine::inflight_is_full`]) is checked only before a pass, so it never
+/// saw them. Each held its records, its markers, its window and a spawned
+/// task, about 17 KB for a 4 KiB file, and the rows of every one were written
+/// before the first could settle. 100,000 small files peaked at 1.73 GB and a
+/// million were killed for memory on a 16 GiB host with none committed (the
+/// scale benchmark, `benchmarks/scale`). With the bound, a pass reads at most
+/// this many and the rest wait for later passes, which reach them in turn.
+///
+/// Every pass still globs and stats every matched file whatever it takes in,
+/// so a backlog of N files costs about N / this many passes of that. The
+/// number is chosen to keep that small next to the reads it hands on, but
+/// that is not measured yet: a bounded pass logs its discovery and read time
+/// at INFO (`file_pass_bounded`) so the next scale run can. A constant for
+/// now, with no config key; the pass also stops at the in-flight byte budget
+/// (review of #1046, S4).
+const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
 
 /// Outcome of processing a single batch.
 #[derive(Debug, Clone)]
@@ -3440,6 +3462,16 @@ pub struct Engine {
     /// task is withdrawn there, so a narrower width holds for the batches
     /// already queued behind the slots as well as for the next ones.
     upload_slots_debt: Arc<AtomicUsize>,
+    /// How many file sources with new data a read pass may hold, buffered
+    /// and in flight together ([`MAX_FILE_SOURCES_PER_PASS`], #736). A field
+    /// so a test can make it small.
+    file_sources_per_pass: usize,
+    /// Set for the shutdown flush: a flush finishes what is buffered and
+    /// takes in no new files (review of #1046, N3).
+    shutting_down: bool,
+    /// How many files with new data the last file pass left for a later one
+    /// (#736), for `process-once` to report.
+    files_left: usize,
     /// Exclusive work-dir lock held for the engine's lifetime (#66).
     /// Held only by [`Engine::new_exclusive`] instances; empty for read-only
     /// construction (#66).
@@ -3926,6 +3958,9 @@ impl Engine {
             upload_slots_size,
             width_seen: (0, 0),
             upload_slots_debt: Arc::new(AtomicUsize::new(0)),
+            file_sources_per_pass: MAX_FILE_SOURCES_PER_PASS,
+            shutting_down: false,
+            files_left: 0,
             _instance_locks: Vec::new(),
         })
     }
@@ -4115,11 +4150,32 @@ impl Engine {
     /// `process-once` CLI command and the integration tests: whatever is read
     /// (plus anything already buffered) is sealed and pushed through the
     /// pipeline immediately.
+    ///
+    /// A file pass takes in at most [`MAX_FILE_SOURCES_PER_PASS`] files with
+    /// new data (#736), so against a larger backlog one call archives part
+    /// of it: [`Self::files_left_for_next_run`] says how many it left, and it
+    /// is logged.
     pub async fn process_once(
         &mut self,
         source_type: SourceType,
     ) -> Result<Vec<BatchOutcome>, VtopError> {
-        self.run_source(source_type, true).await
+        let outcomes = self.run_source(source_type.clone(), true).await?;
+        if source_type == SourceType::File && self.files_left > 0 {
+            tracing::info!(
+                files_left = self.files_left,
+                "process-once left {} file(s) with new data for the next run: a pass takes in \
+                 at most {MAX_FILE_SOURCES_PER_PASS} (#736). Run it again until it reports no \
+                 records available, or use `run`",
+                self.files_left
+            );
+        }
+        Ok(outcomes)
+    }
+
+    /// How many files with new data the last file pass left for a later one
+    /// (#736): non-zero after `process-once` means the backlog is not drained.
+    pub fn files_left_for_next_run(&self) -> usize {
+        self.files_left
     }
 
     /// Run one read+accumulate(+flush) cycle for a source type. When
@@ -4423,7 +4479,9 @@ impl Engine {
             self.resize_upload_slots(limit);
             return self.settle_inflight(adapter, source_type).await;
         }
+        let discovery_started = Instant::now();
         let sources = adapter.discover_sources().await?;
+        let discovery_ms = discovery_started.elapsed().as_millis() as u64;
         // How long ONE PASS may wait for data. Whether that is paid once or
         // once per source is the adapter's business, not this loop's: the
         // Kafka adapter multiplexes every topic-partition into a single poll
@@ -4494,6 +4552,22 @@ impl Engine {
                 cap.saturating_mul(self.config.batching.max_bytes),
             )
         };
+        // Bound what this pass reads (#736): the files already buffered or in
+        // flight count against it, so what a pass adds is bounded and so is
+        // what passes add up to while earlier batches are still on the wire.
+        let file_room = self.file_read_room(source_type);
+        if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
+            // Reads that go on filling a buffer are not new admissions: they
+            // are counted in the room already (review of #1046), and take
+            // only bytes of it.
+            let continuing = self
+                .pending
+                .iter()
+                .filter(|((st, _), buf)| st == source_type && !buf.is_empty())
+                .map(|((_, name), _)| name.clone())
+                .collect();
+            files.limit_next_pass(Some(file_room), continuing);
+        }
         let read_started = Instant::now();
         match adapter
             .read_all_batch_candidates(
@@ -4684,9 +4758,31 @@ impl Engine {
         // the bytes it was held for) is missing from the archive just as a
         // refused rewind is, and is counted the same way (review of #621). The
         // read error above only says a read failed.
+        // On a backlog, the files this pass took in (review of #1046, S2): the
+        // buffers to seal at once below.
+        let mut admitted: Option<std::collections::HashSet<String>> = None;
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
             for path in files.take_refused_rereads() {
                 self.count_refused_replay_of(source_type, &path);
+            }
+            self.files_left = files.files_left_last_pass();
+            let taken = files.take_admitted();
+            if files.left_files_unread() {
+                // What a bounded pass costs over a large tree, which every
+                // pass pays whatever it takes in (review of #1046, N4): the
+                // discovery and the stat of every matched file.
+                tracing::info!(
+                    source_type = %source_type,
+                    discovered = sources.len(),
+                    discovery_ms,
+                    read_pass_ms = read_started.elapsed().as_millis() as u64,
+                    taken_in = taken.len(),
+                    left = self.files_left,
+                    room_files = file_room.files,
+                    room_bytes = file_room.bytes,
+                    "file_pass_bounded: files with new data were left for a later pass"
+                );
+                admitted = Some(taken);
             }
         }
         self.settle_refused_cuts(adapter, source_type, overshot);
@@ -4727,6 +4823,15 @@ impl Engine {
 
         // ---- Decide which buffers to flush -----------------------------
         let now = Utc::now();
+        // A file pass that left files unread for its bound (#736) seals what
+        // it took in instead of waiting out `max_batch_age_seconds`: the files
+        // it left wait for the room these buffers hold, so a backlog would
+        // otherwise be archived one bound per age, which with the default 60 s
+        // is about half the rate a backlog of small files is archived at.
+        // Only the files it took in this pass (review of #1046, S2): buffers
+        // it was already filling are counted in the room and keep to their
+        // thresholds, so a wide live tree is not cut into small batches. A
+        // pass that read every file with new data seals nothing early.
         let mut flush_keys: Vec<(SourceType, String)> = Vec::new();
         for (key, buf) in self.pending.iter() {
             if &buf.source.source_type != source_type || buf.is_empty() {
@@ -4745,7 +4850,11 @@ impl Engine {
             if let Some(reason) = buf.should_seal(now) {
                 tracing::info!(source = %buf.source.source_name, ?reason, "batch_seal_threshold");
                 flush_keys.push(key.clone());
-            } else if force_flush {
+            } else if force_flush
+                || admitted
+                    .as_ref()
+                    .is_some_and(|taken| taken.contains(&key.1))
+            {
                 flush_keys.push(key.clone());
             }
         }
@@ -4981,6 +5090,37 @@ impl Engine {
         let batches = self.inflight.get(source_type).map_or(0, VecDeque::len);
         batches >= self.upload_width().max(1).saturating_mul(2)
             || self.inflight_bytes(source_type) >= self.inflight_byte_budget()
+    }
+
+    /// What the next file read pass may take in (#736). Files: the bound
+    /// less the sources of `source_type` already buffered or in flight, and
+    /// at least one, so a pass always moves something on. Bytes (review of
+    /// #1046, S4): the in-flight byte budget less the bytes buffered and in
+    /// flight; the adapter takes the first read whatever its size, the same
+    /// floor. Buffers seal on their age whether or not their files are read,
+    /// and in-flight batches settle, so the room comes back. The shutdown
+    /// flush takes in no new files (review of #1046, N3): it finishes what is
+    /// buffered, and a new file read then would only be waited for.
+    fn file_read_room(&self, source_type: &SourceType) -> PassLimit {
+        let (buffered, buffered_bytes) = self
+            .pending
+            .iter()
+            .filter(|((st, _), buf)| st == source_type && !buf.is_empty())
+            .fold((0_usize, 0_usize), |(n, bytes), (_, buf)| {
+                (n + 1, bytes.saturating_add(buf.batcher.byte_len()))
+            });
+        let in_flight = self.inflight.get(source_type).map_or(0, VecDeque::len);
+        let files = if self.shutting_down {
+            0
+        } else {
+            self.file_sources_per_pass
+                .saturating_sub(buffered.saturating_add(in_flight))
+                .max(1)
+        };
+        let bytes = self
+            .inflight_byte_budget()
+            .saturating_sub(buffered_bytes.saturating_add(self.inflight_bytes(source_type)));
+        PassLimit { files, bytes }
     }
 
     /// Bytes held by the batches of `source_type` that have not settled.
@@ -7005,7 +7145,9 @@ impl Engine {
         // is returned once every type has been tried. A source that cannot be
         // READ is deliberately not one: `run_cycle` logs it and still flushes
         // what is buffered, and the unread data never left the source, so the
-        // next start reads it like data that arrives after the flush.
+        // next start reads it like data that arrives after the flush. It
+        // takes in no new files (review of #1046, N3): see `file_read_room`.
+        self.shutting_down = true;
         let flush = async {
             let mut first_failure: Option<String> = None;
             for st in &types {
@@ -7038,7 +7180,7 @@ impl Engine {
                 Some(cause) => Err(cause),
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             second = shutdown.next_request() => {
                 tracing::error!(
@@ -7064,7 +7206,9 @@ impl Engine {
                     Err(VtopError::Other(format!("shutdown flush incomplete: {cause}")))
                 }
             }
-        }
+        };
+        self.shutting_down = false;
+        result
     }
 }
 
@@ -9557,6 +9701,433 @@ mod tests {
         }
         let len = std::fs::metadata(dir.path().join("in.log")).unwrap().len() as i128;
         assert_committed_without_a_gap("after the stall", &engine, len).await;
+    }
+
+    /// #736: one pass read every file with new data and sealed each into a
+    /// batch with a task of its own, whatever was already in flight: the
+    /// in-flight bound is checked only before a pass. A backlog of many small
+    /// files was then held in memory all at once, and a million 4 KiB files
+    /// were killed for memory on a 16 GiB host before any committed. A pass
+    /// now holds at most `file_sources_per_pass` files, buffered and in
+    /// flight together, and later passes archive the rest.
+    #[tokio::test]
+    async fn a_pass_holds_at_most_its_bound_of_files_and_later_passes_archive_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..12 {
+            std::fs::write(src.join(format!("f{n:02}.log")), format!("line {n}\n")).unwrap();
+        }
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        // Each file's one line seals its own batch at once.
+        cfg.batching.max_records = 1;
+        cfg.batching.max_batch_age_seconds = 3_600;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let store = GatedObjects::new();
+        engine.backend = store.clone();
+        engine.file_sources_per_pass = 4;
+        // Every object put waits: nothing settles while the pass runs, and
+        // the width (8) leaves the in-flight bound (16 batches) out of it.
+        let gate = store.gate("");
+        engine.run_source(SourceType::File, false).await.unwrap();
+        let in_flight = engine
+            .inflight
+            .get(&SourceType::File)
+            .map_or(0, VecDeque::len);
+        let buffered = engine.pending.values().filter(|b| !b.is_empty()).count();
+        assert_eq!(
+            in_flight + buffered,
+            4,
+            "one pass over 12 new files held {in_flight} in flight and {buffered} buffered, with a \
+             bound of 4"
+        );
+        gate.add_permits(1_000);
+        for _ in 0..20 {
+            let _ = engine.run_source(SourceType::File, true).await;
+        }
+        let committed: std::collections::BTreeSet<String> = engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.state == BatchState::SourceCommitted)
+            .map(|b| b.source_name)
+            .collect();
+        assert_eq!(
+            committed.len(),
+            12,
+            "later passes must archive every file the bound left: committed {committed:?}"
+        );
+    }
+
+    /// Review of #1046: `process-once` builds a fresh engine, whose recovery
+    /// seeds each archived file's cursor without an mtime, so the file is
+    /// read once to check it is the same file. Those reads counted against
+    /// the bound, and the resume point does not outlive the process, so each
+    /// run spent the bound on the files the last ones archived. A read of a
+    /// file whose length is where its cursor reads can return nothing and is
+    /// no longer counted: each run archives a full bound of new files.
+    #[tokio::test]
+    async fn fresh_engines_on_one_ledger_each_archive_a_full_bound_of_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..12 {
+            std::fs::write(src.join(format!("f{n:02}.log")), format!("line {n}\n")).unwrap();
+        }
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        for run in 1..=3 {
+            let cfg = file_config(
+                dir.path().join(format!("work-{run}")).to_str().unwrap(),
+                &url,
+                vec![src.join("*.log").to_string_lossy().into_owned()],
+                "mock",
+            );
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            engine.file_sources_per_pass = 4;
+            engine.recover().await.unwrap();
+            engine.process_once(SourceType::File).await.unwrap();
+            let committed: std::collections::BTreeSet<String> = engine
+                .store
+                .list_batches()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|b| b.state == BatchState::SourceCommitted)
+                .map(|b| b.source_name)
+                .collect();
+            assert_eq!(
+                committed.len(),
+                4 * run,
+                "run {run} of process-once with a bound of 4 over 12 files: committed \
+                 {committed:?}"
+            );
+        }
+    }
+
+    /// Review of #1046: the files whose buffers are counted in the room were
+    /// also counted again when read, so with the room used up a pass read
+    /// one file, and buffers that were filling up stopped. Reads that go on
+    /// filling a buffer are not new admissions: they take no file of the
+    /// bound, only bytes.
+    #[tokio::test]
+    async fn a_buffered_file_is_read_on_whatever_the_room_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let paths: Vec<std::path::PathBuf> =
+            (0..4).map(|n| src.join(format!("f{n:02}.log"))).collect();
+        for path in &paths {
+            std::fs::write(path, "first\n").unwrap();
+        }
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        // No threshold trips: the buffers wait for an age an hour away.
+        cfg.batching.max_batch_age_seconds = 3_600;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.file_sources_per_pass = 4;
+        engine.run_source(SourceType::File, false).await.unwrap();
+        for path in &paths {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "second").unwrap();
+        }
+        // The four buffers fill the room: only continuing reads are left.
+        engine.run_source(SourceType::File, false).await.unwrap();
+        let mut held: Vec<usize> = engine
+            .pending
+            .values()
+            .filter(|b| !b.is_empty())
+            .map(|b| b.batcher.len())
+            .collect();
+        held.sort_unstable();
+        assert_eq!(
+            held,
+            vec![2, 2, 2, 2],
+            "each buffered file read on into its buffer (records per buffer)"
+        );
+        assert_eq!(
+            engine
+                .inflight
+                .get(&SourceType::File)
+                .map_or(0, VecDeque::len),
+            0,
+            "nothing sealed early: no file was left unread"
+        );
+    }
+
+    /// #736: a pass that left files unread for its bound seals what it read
+    /// at once. Held for its age instead, it would hold the room the files it
+    /// left are waiting for, and a backlog would be archived one bound per
+    /// `max_batch_age_seconds`. A pass that read every file leaves its
+    /// buffers to the age, as before.
+    #[tokio::test]
+    async fn a_pass_that_left_files_unread_seals_what_it_read_without_waiting_for_its_age() {
+        for (bound, in_flight_after, buffered_after) in [(4, 4, 0), (100, 0, 12)] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            for n in 0..12 {
+                std::fs::write(src.join(format!("f{n:02}.log")), format!("line {n}\n")).unwrap();
+            }
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                "sqlite::memory:",
+                vec![src.join("*.log").to_string_lossy().into_owned()],
+                "mock",
+            );
+            // No threshold trips: only the age would seal, an hour away.
+            cfg.batching.max_batch_age_seconds = 3_600;
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let store = GatedObjects::new();
+            engine.backend = store.clone();
+            engine.file_sources_per_pass = bound;
+            let _gate = store.gate("");
+            engine.run_source(SourceType::File, false).await.unwrap();
+            let in_flight = engine
+                .inflight
+                .get(&SourceType::File)
+                .map_or(0, VecDeque::len);
+            let buffered = engine.pending.values().filter(|b| !b.is_empty()).count();
+            assert_eq!(
+                (in_flight, buffered),
+                (in_flight_after, buffered_after),
+                "a pass over 12 new files with a bound of {bound}: (in flight, buffered)"
+            );
+        }
+    }
+
+    /// The source names committed so far, in the ledger of `engine`.
+    async fn committed_sources(engine: &Engine) -> std::collections::BTreeSet<String> {
+        engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.state == BatchState::SourceCommitted)
+            .map(|b| b.source_name)
+            .collect()
+    }
+
+    /// Review of #1046 (B1): a read took its slot before it was made, and
+    /// files that are read on every pass but never return records kept it: a
+    /// file whose last line has no newline, a `whole_file` file over
+    /// `max_bytes`, a file the read fails on. `process-once` starts each run
+    /// at the head of the list, so a tree with a bound's worth of such files
+    /// ahead of new ones archived none of the new ones, on any run, and said
+    /// "no records available". A read that returns nothing now gives its
+    /// slot back.
+    #[tokio::test]
+    async fn files_that_never_return_records_do_not_keep_new_files_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..8 {
+            // No newline: the cursor stops before the partial line for ever.
+            std::fs::write(src.join(format!("a{n:02}.log")), format!("partial {n}")).unwrap();
+        }
+        let new: std::collections::BTreeSet<String> = (0..4)
+            .map(|n| {
+                let path = src.join(format!("n{n:02}.log"));
+                std::fs::write(&path, format!("line {n}\n")).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        for run in 1..=2 {
+            let cfg = file_config(
+                dir.path().join(format!("work-{run}")).to_str().unwrap(),
+                &url,
+                vec![src.join("*.log").to_string_lossy().into_owned()],
+                "mock",
+            );
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            engine.file_sources_per_pass = 4;
+            engine.recover().await.unwrap();
+            engine.process_once(SourceType::File).await.unwrap();
+            assert_eq!(
+                committed_sources(&engine).await,
+                new,
+                "run {run} of process-once with a bound of 4, 8 unterminated files ahead of 4 \
+                 new ones"
+            );
+            assert_eq!(
+                engine.files_left_for_next_run(),
+                0,
+                "run {run}: no file with new data was left"
+            );
+        }
+    }
+
+    /// Review of #1046 (S2): a pass that left files unread sealed every
+    /// buffer of the type, so buffers that were filling from live files were
+    /// cut into a batch each time a burst of new files outran the bound, and
+    /// for good on a tree wider than the bound. Only the files the pass took
+    /// in are sealed at once; buffers it went on filling keep to their
+    /// thresholds, as they are counted in the room already.
+    #[tokio::test]
+    async fn a_backlog_seals_only_the_files_its_pass_took_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let live: Vec<std::path::PathBuf> =
+            (0..4).map(|n| src.join(format!("a{n:02}.log"))).collect();
+        for path in &live {
+            std::fs::write(path, "first\n").unwrap();
+        }
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        // No threshold trips: the buffers wait for an age an hour away.
+        cfg.batching.max_batch_age_seconds = 3_600;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let store = GatedObjects::new();
+        engine.backend = store.clone();
+        engine.file_sources_per_pass = 6;
+        let _gate = store.gate("");
+        engine.run_source(SourceType::File, false).await.unwrap();
+        for path in &live {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "second").unwrap();
+        }
+        for n in 0..4 {
+            std::fs::write(src.join(format!("n{n:02}.log")), format!("line {n}\n")).unwrap();
+        }
+        // Room for 2 of the 4 new files: the pass leaves 2 and seals what it
+        // took in.
+        engine.run_source(SourceType::File, false).await.unwrap();
+        assert_eq!(engine.files_left_for_next_run(), 2);
+        let mut held: Vec<(String, usize)> = engine
+            .pending
+            .iter()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|((_, name), b)| (name.clone(), b.batcher.len()))
+            .collect();
+        held.sort_unstable();
+        let expected: Vec<(String, usize)> = live
+            .iter()
+            .map(|p| (p.to_string_lossy().into_owned(), 2))
+            .collect();
+        assert_eq!(
+            held, expected,
+            "the live buffers went on filling and were not sealed"
+        );
+        assert_eq!(
+            engine
+                .inflight
+                .get(&SourceType::File)
+                .map_or(0, VecDeque::len),
+            2,
+            "the 2 new files the pass took in were sealed at once"
+        );
+    }
+
+    /// Review of #1046 (S3), with the fault between two steps: the process
+    /// stops mid-backlog, with a bound's worth of batches on the wire and
+    /// the rest of the files never read. The restart recovers the batches it
+    /// left and archives every file once, from its start to its end: the
+    /// deferral moved no cursor and wrote no row, so nothing is skipped and
+    /// nothing is archived twice.
+    #[tokio::test]
+    async fn a_stop_mid_backlog_archives_every_file_once_after_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let mut lengths = std::collections::BTreeMap::new();
+        for n in 0..12 {
+            let path = src.join(format!("f{n:02}.log"));
+            std::fs::write(&path, format!("line {n}\nmore {n}\n")).unwrap();
+            let len = std::fs::metadata(&path).unwrap().len() as i128;
+            lengths.insert(path.to_string_lossy().into_owned(), len);
+        }
+        let cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            &format!("sqlite://{}", dir.path().join("state.db").display()),
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        let mut engine = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let store = GatedObjects::new();
+        engine.backend = store.clone();
+        engine.file_sources_per_pass = 4;
+        let gate = store.gate("");
+        engine.run_source(SourceType::File, false).await.unwrap();
+        assert_eq!(
+            (
+                engine
+                    .inflight
+                    .get(&SourceType::File)
+                    .map_or(0, VecDeque::len),
+                engine.files_left_for_next_run()
+            ),
+            (4, 8),
+            "(in flight, left) when the process stops"
+        );
+        drop(engine);
+
+        gate.add_permits(1_000);
+        let mut restarted = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        restarted.backend = store.clone();
+        restarted.file_sources_per_pass = 4;
+        restarted.recover().await.unwrap();
+        for _ in 0..20 {
+            let _ = restarted.run_source(SourceType::File, true).await;
+        }
+        let mut ranges: std::collections::BTreeMap<String, Vec<(i128, i128)>> = Default::default();
+        for row in restarted.store.list_batches().await.unwrap() {
+            if row.state == BatchState::SourceCommitted {
+                ranges
+                    .entry(row.source_name.clone())
+                    .or_default()
+                    .push(unit_range(&row));
+            }
+        }
+        for (path, len) in &lengths {
+            let mut file_ranges = ranges.remove(path).unwrap_or_default();
+            file_ranges.sort_unstable();
+            let mut covered = 0;
+            for &(start, end) in &file_ranges {
+                assert_eq!(
+                    start, covered,
+                    "{path}: committed ranges must tile the file once: {file_ranges:?}"
+                );
+                covered = end;
+            }
+            assert_eq!(
+                covered, *len,
+                "{path}: the committed ranges stop short of its end: {file_ranges:?}"
+            );
+        }
+        assert!(ranges.is_empty(), "rows for unknown sources: {ranges:?}");
     }
 
     /// Review of #895: batch tasks answer between cycles, so a throttle can
