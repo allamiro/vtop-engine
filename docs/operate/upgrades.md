@@ -20,6 +20,15 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.0-rc.4 to v0.12.0
+
+The final release of v0.12.0, built from the same engine code as
+v0.12.0-rc.4: only version strings and documentation changed. Replace the
+binaries or the image; there is no config, format or feature-level step.
+The image's `latest` tag moves to 0.12.0. Coming from v0.11.2 or an earlier
+release candidate, follow the v0.12.0-rc.4 steps below first (and the
+earlier steps before them).
+
 ## Upgrading from v0.12.0-rc.3 to v0.12.0-rc.4
 
 A release candidate, published as a pre-release: the image's `latest` tag
