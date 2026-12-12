@@ -48,7 +48,9 @@ the files whose batches are still buffered or in flight. Every pass still
 looks over every matched file (a file found unchanged costs a `stat`, not a
 read), and the files over the bound are read by later passes, starting where
 the last pass stopped, so a backlog of many small files is archived a slice at
-a time instead of being held in memory all at once. `vtopctl process-once`
+a time instead of being held in memory all at once. While files are left
+for later passes, each pass seals what it read at once instead of holding it
+for `batching.max_batch_age_seconds`. `vtopctl process-once`
 makes one such pass, so against a larger backlog it archives the first 4,096
 and the next run goes on from there.
 

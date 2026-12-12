@@ -4755,6 +4755,17 @@ impl Engine {
 
         // ---- Decide which buffers to flush -----------------------------
         let now = Utc::now();
+        // A file pass that left files unread for its bound (#736) seals what
+        // it holds instead of waiting out `max_batch_age_seconds`: the files
+        // it left wait for the room these buffers hold, so a backlog would
+        // otherwise be archived one bound per age, which with the default 60 s
+        // is about half the rate a backlog of small files is archived at.
+        // Only while a backlog lasts: a pass that read every file with new
+        // data leaves its buffers to the thresholds, as before.
+        let backlog = adapter
+            .as_any_mut()
+            .downcast_mut::<FileSource>()
+            .is_some_and(|files| files.left_files_unread());
         let mut flush_keys: Vec<(SourceType, String)> = Vec::new();
         for (key, buf) in self.pending.iter() {
             if &buf.source.source_type != source_type || buf.is_empty() {
@@ -4773,7 +4784,7 @@ impl Engine {
             if let Some(reason) = buf.should_seal(now) {
                 tracing::info!(source = %buf.source.source_name, ?reason, "batch_seal_threshold");
                 flush_keys.push(key.clone());
-            } else if force_flush {
+            } else if force_flush || backlog {
                 flush_keys.push(key.clone());
             }
         }
@@ -9667,6 +9678,49 @@ mod tests {
             12,
             "later passes must archive every file the bound left: committed {committed:?}"
         );
+    }
+
+    /// #736: a pass that left files unread for its bound seals what it read
+    /// at once. Held for its age instead, it would hold the room the files it
+    /// left are waiting for, and a backlog would be archived one bound per
+    /// `max_batch_age_seconds`. A pass that read every file leaves its
+    /// buffers to the age, as before.
+    #[tokio::test]
+    async fn a_pass_that_left_files_unread_seals_what_it_read_without_waiting_for_its_age() {
+        for (bound, in_flight_after, buffered_after) in [(4, 4, 0), (100, 0, 12)] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            for n in 0..12 {
+                std::fs::write(src.join(format!("f{n:02}.log")), format!("line {n}\n")).unwrap();
+            }
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                "sqlite::memory:",
+                vec![src.join("*.log").to_string_lossy().into_owned()],
+                "mock",
+            );
+            // No threshold trips: only the age would seal, an hour away.
+            cfg.batching.max_batch_age_seconds = 3_600;
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let store = GatedObjects::new();
+            engine.backend = store.clone();
+            engine.file_sources_per_pass = bound;
+            let _gate = store.gate("");
+            engine.run_source(SourceType::File, false).await.unwrap();
+            let in_flight = engine
+                .inflight
+                .get(&SourceType::File)
+                .map_or(0, VecDeque::len);
+            let buffered = engine.pending.values().filter(|b| !b.is_empty()).count();
+            assert_eq!(
+                (in_flight, buffered),
+                (in_flight_after, buffered_after),
+                "a pass over 12 new files with a bound of {bound}: (in flight, buffered)"
+            );
+        }
     }
 
     /// Review of #895: batch tasks answer between cycles, so a throttle can

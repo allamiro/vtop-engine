@@ -3346,6 +3346,13 @@ impl FileSource {
         self.pass_limit = files;
     }
 
+    /// Whether the last read pass left files with new data unread for its
+    /// bound (#736): a backlog, which the engine seals as it reads rather
+    /// than holding each slice of it for its age.
+    pub fn left_files_unread(&self) -> bool {
+        self.pass_resume.is_some()
+    }
+
     /// The windows a read could not rebuild as cut since the last call
     /// (#626): the engine counts each and reads on as before.
     pub fn take_refused_cuts(&mut self) -> Vec<RefusedCut> {
@@ -7024,6 +7031,7 @@ mod tests {
         assert_eq!(first.len(), 4, "a pass bounded to 4 read {first:?}");
         // A file left unread is untouched: its cursor has not moved, and the
         // next pass starts with the first of them.
+        assert!(fs.left_files_unread());
         let resume = fs
             .pass_resume
             .clone()
@@ -7071,6 +7079,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sources_read(&report).len(), 10);
+        assert!(!fs.left_files_unread(), "an unbounded pass leaves nothing");
     }
 
     // ---- rotation and truncation (#558) -------------------------------------
