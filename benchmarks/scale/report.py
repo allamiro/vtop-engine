@@ -9,8 +9,10 @@ Every figure on the page is read from a run directory COMMITTED under `benchmark
 `steps.csv` and `points.csv` (schema in `schema.py`) and its `environment.json` for the conditions. Each row of
 the measured table cites the CSV it came from and the point in it, and carries a "tested up to" column (the
 largest point at which that step finished ok in that run) and a "not tested" column (what lies past it,
-including a larger point that failed, and what the harness does not vary). What no committed run measures is
-listed as not measured yet, with no number.
+including a larger point that failed, and what the harness does not vary). A failed step is never dropped: the
+page lists every one under "Failures" with its reason, and names a SIGKILL the harness did not send, at a peak
+RSS near the host's memory, as out of memory, with the exit code, the peak RSS and the host's memory beside it.
+What no committed run measures is listed as not measured yet, with no number.
 
 Refuses, exit 2, writing nothing:
 - a committed run directory without all three of its files committed (a row needs a committed CSV);
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -56,8 +59,29 @@ STEP_ROWS = (
     ("audit_coverage_storage", "Coverage audit with storage (`audit-coverage --check-storage`)"),
     ("scrub", "Full scrub (`vtopctl scrub`)"),
 )
+# The same steps as the subject of a sentence ("the archive ... ran out of memory at ...").
+STEP_NOUNS = {
+    "discover": "discovery (`vtopctl discover`)",
+    "archive": "the archive (`vtopctl run`)",
+    "idle_pass": "the idle pass (`vtopctl process-once`)",
+    "audit_coverage": "the coverage audit (`vtopctl audit-coverage`)",
+    "audit_coverage_storage": "the coverage audit with storage (`audit-coverage --check-storage`)",
+    "scrub": "the scrub (`vtopctl scrub`)",
+}
 # What the harness holds fixed, so no run says anything about it.
 NOT_VARIED = "a PostgreSQL ledger; an S3 or other networked store"
+
+# A step's exit code when a signal 9 ended it (`os.waitstatus_to_exitcode`). The harness sends SIGKILL only at a
+# deadline or when the engine outlives its SIGTERM, and says so in the detail ("timed out", "was killed"); a
+# SIGKILL with neither came from outside the harness. On a dedicated host, one at a peak resident set this close
+# to the host's memory is the kernel's out-of-memory killer: the 1,000,000-file archive of the first files run
+# died that way at 96% of a 16 GB host's memory. The harness does not read the kernel log, so the page states the
+# figures (exit -9, peak RSS, host memory) beside the conclusion rather than the conclusion alone.
+SIGKILL_EXIT = -9
+OOM_FRACTION = 0.9
+_HARNESS_KILL = ("timed out", "was killed")
+# "... before every file was committed: 0 of 1000000 (poll ...)" and "... with 5 of 10 files committed (poll ...)".
+_ARCHIVE_COMMITTED = re.compile(r"(\d+) of (\d+)")
 
 # The sizing quantities #736 asks for that this harness does not measure. A statement each, never a number.
 ELSEWHERE = (
@@ -172,8 +196,90 @@ def cell(text: str) -> str:
     return str(text).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
 
 
+def fmt_rate(r: float) -> str:
+    # 16 files in 74 s is 0.2 files/s, not "0 files/s".
+    return f"{r:.1f}" if r < 10 else f"{r:,.0f}"
+
+
 def describe_point(p: dict[str, Any]) -> str:
     return f"{p['files']:,} files of {fmt_bytes(p['file_bytes'])} ({fmt_bytes(p['total_bytes'])})"
+
+
+# ------------------------------------------------------------------ failures, in words
+
+
+def killed_from_outside(s: dict[str, Any]) -> bool:
+    """A failed step ended by a SIGKILL the harness did not send (no deadline, no kill after SIGTERM)."""
+    return (
+        s["outcome"] == "failed"
+        and s["exit_code"] == SIGKILL_EXIT
+        and not any(mark in s["detail"] for mark in _HARNESS_KILL)
+    )
+
+
+def host_memory(env: dict[str, Any]) -> int | None:
+    mem = (env.get("host") or {}).get("memory_bytes")
+    return mem if isinstance(mem, int) and mem > 0 else None
+
+
+def out_of_memory(s: dict[str, Any], env: dict[str, Any]) -> bool:
+    mem = host_memory(env)
+    return (
+        killed_from_outside(s)
+        and mem is not None
+        and s["peak_rss_bytes"] is not None
+        and s["peak_rss_bytes"] >= OOM_FRACTION * mem
+    )
+
+
+def kill_figures(s: dict[str, Any], env: dict[str, Any]) -> str:
+    """A kill from outside the harness in figures: the exit code, wall time, peak RSS against the host's memory,
+    and for the archive how many files were committed to their end."""
+    text = f"killed with exit {SIGKILL_EXIT} (SIGKILL, not sent by the harness)"
+    if s["wall_seconds"] is not None:
+        text += f" after {fmt_seconds(s['wall_seconds'])}"
+    mem = host_memory(env)
+    if s["peak_rss_bytes"] is not None:
+        text += f", at a peak RSS of {fmt_bytes(s['peak_rss_bytes'])}"
+        if mem is not None:
+            text += f" on a host with {fmt_bytes(mem)} of memory ({s['peak_rss_bytes'] / mem:.0%})"
+    if s["step"] == "archive":
+        m = _ARCHIVE_COMMITTED.search(s["detail"])
+        if m:
+            text += f"; {int(m.group(1)):,} of {int(m.group(2)):,} files committed to their end"
+    return text
+
+
+def failure_reason(s: dict[str, Any], env: dict[str, Any]) -> str:
+    """Why a failed step failed: a kill from outside the harness in figures, named out of memory when its peak was
+    near the host's memory; any other failure is the harness's own detail."""
+    if not killed_from_outside(s):
+        return s["detail"]
+    return ("out of memory: " if out_of_memory(s, env) else "") + kill_figures(s, env)
+
+
+def failure_verb(s: dict[str, Any], env: dict[str, Any]) -> str:
+    if out_of_memory(s, env):
+        return "ran out of memory"
+    if killed_from_outside(s):
+        return f"was killed (exit {SIGKILL_EXIT})"
+    return "failed"
+
+
+def step_outcome(s: dict[str, Any], env: dict[str, Any]) -> str:
+    """A step that did not pass, for a "not tested" cell."""
+    if s["outcome"] == "skipped":
+        return f"skipped ({s['detail'].removeprefix('skipped: ')})"
+    return f"{s['outcome']} ({failure_reason(s, env)})"
+
+
+def point_outcome(run: dict[str, Any], p: dict[str, Any]) -> str:
+    """A failed point, named by its first failed step."""
+    failed = [s for s in run["steps"] if s["point"] == p["point"] and s["outcome"] == "failed"]
+    if not failed:
+        return f"failed ({p['detail']})"
+    first = min(failed, key=lambda s: schema.STEPS_ORDER.index(s["step"]))
+    return f"failed: {STEP_NOUNS[first['step']]} {failure_verb(first, run['environment'])}"
 
 
 def conditions(env: dict[str, Any]) -> str:
@@ -228,7 +334,7 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
             continue
         point = points[best["point"]]
         failures = [
-            f"{describe_point(points[s['point']])}: {s['outcome']} ({s['detail']})"
+            f"{describe_point(points[s['point']])}: {step_outcome(s, run['environment'])}"
             for s in mine
             if s["outcome"] != "ok"
             and (points[s["point"]]["files"], points[s["point"]]["total_bytes"])
@@ -241,7 +347,7 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
         )
         if step == "archive" and best["wall_seconds"] > 0:
             measured += (
-                f"; {point['files'] / best['wall_seconds']:,.0f} files/s, "
+                f"; {fmt_rate(point['files'] / best['wall_seconds'])} files/s, "
                 f"{fmt_bytes(point['total_bytes'] / best['wall_seconds'])}/s"
             )
         rows.append(
@@ -260,7 +366,7 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
     best_point = _largest(ok_points)
     if best_point is not None:
         failures = [
-            f"{describe_point(p)}: failed ({p['detail']})"
+            f"{describe_point(p)}: {point_outcome(run, p)}"
             for p in run["points"]
             if p["outcome"] != "ok"
             and (p["files"], p["total_bytes"]) > (best_point["files"], best_point["total_bytes"])
@@ -292,6 +398,117 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
             )
         )
     return rows
+
+
+# ------------------------------------------------------------------ where the runs stopped
+
+
+def failed_steps(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every step that failed (not one skipped after it), in the run's order."""
+    return [s for s in run["steps"] if s["outcome"] == "failed"]
+
+
+def failure_lines(run: dict[str, Any]) -> list[str]:
+    """One paragraph per failed step: where, why, and, for a kill from outside, the same step's peak RSS at each
+    smaller point of the run, which is how the memory grew towards the limit."""
+    env = run["environment"]
+    points = {p["point"]: p for p in run["points"]}
+    out = []
+    for s in failed_steps(run):
+        p = points[s["point"]]
+        size = (p["files"], p["total_bytes"])
+        text = (
+            f"- **`{run['run_id']}`, point {p['point']}, {describe_point(p)}**: {STEP_NOUNS[s['step']]} "
+            f"{failure_verb(s, env)}: {kill_figures(s, env) if killed_from_outside(s) else s['detail']}."
+        )
+        skipped = [x["step"] for x in run["steps"] if x["point"] == p["point"] and x["outcome"] == "skipped"]
+        if skipped:
+            text += f" The point's later steps ({', '.join(skipped)}) were skipped."
+        if killed_from_outside(s):
+            smaller = sorted(
+                (
+                    x
+                    for x in run["steps"]
+                    if x["step"] == s["step"]
+                    and x["outcome"] == "ok"
+                    and (points[x["point"]]["files"], points[x["point"]]["total_bytes"]) < size
+                ),
+                key=lambda x: (points[x["point"]]["files"], points[x["point"]]["total_bytes"]),
+            )
+            if smaller:
+                largest = smaller[-1]
+                at = points[largest["point"]]
+                text += (
+                    " Its peak RSS where it finished in this run: "
+                    + ", ".join(
+                        f"{fmt_bytes(x['peak_rss_bytes'])} at {points[x['point']]['files']:,} files" for x in smaller
+                    )
+                    + f" ({fmt_bytes(largest['peak_rss_bytes'] / at['files'])} a file at {at['files']:,})."
+                )
+        out.append(text)
+    return out
+
+
+def failure_warning(runs: list[dict[str, Any]]) -> list[str]:
+    """A short alert above the table, so a failed point is the first thing read, not the last."""
+    said = []
+    for run in runs:
+        points = {p["point"]: p for p in run["points"]}
+        for s in failed_steps(run):
+            said.append(
+                f"{STEP_NOUNS[s['step']]} {failure_verb(s, run['environment'])} at "
+                f"{describe_point(points[s['point']])} in `{run['run_id']}`"
+            )
+    if not said:
+        return []
+    text = "; ".join(said)
+    return [
+        "> [!WARNING]",
+        f"> Not every point finished. {text[0].upper()}{text[1:]}. No figure below is taken from a step that "
+        "failed; [Failures](#failures) has the figures of each failure.",
+        "",
+    ]
+
+
+def scale_gap(runs: list[dict[str, Any]]) -> str:
+    """The "not measured yet" entry for file count and data volume, from what the committed runs reached."""
+    reached, gaps, ok_points = [], [], []
+    for run in runs:
+        points = {p["point"]: p for p in run["points"]}
+        archived = [points[s["point"]] for s in run["steps"] if s["step"] == "archive" and s["outcome"] == "ok"]
+        best = _largest(archived)
+        if best is None:
+            continue
+        ok_points += archived
+        reached.append(f"{describe_point(best)} in `{run['run_id']}`")
+        for s in run["steps"]:
+            p = points[s["point"]]
+            if s["step"] != "archive" or s["outcome"] != "failed":
+                continue
+            if (p["files"], p["total_bytes"]) <= (best["files"], best["total_bytes"]):
+                continue
+            between = (
+                f"{best['files']:,} and {p['files']:,} files of {fmt_bytes(p['file_bytes'])}"
+                if p["file_bytes"] == best["file_bytes"]
+                else f"{fmt_bytes(best['total_bytes'])} and {fmt_bytes(p['total_bytes'])} in all"
+            )
+            gaps.append(
+                f"at {describe_point(p)} in `{run['run_id']}` it {failure_verb(s, run['environment'])} (see "
+                f"[Failures](#failures)), and nothing between {between} is measured"
+            )
+    if not reached:
+        if any(s["outcome"] == "ok" for run in runs for s in run["steps"]):
+            return "the archive did not finish cleanly at any point of the committed runs."
+        return "the committed runs have no point at which a step finished cleanly."
+    text = f"the archive finished cleanly up to {' and up to '.join(reached)}"
+    if gaps:
+        text += "; " + "; ".join(gaps)
+    most = max(p["total_bytes"] for p in ok_points)
+    biggest = max(p["file_bytes"] for p in ok_points)
+    return (
+        f"{text}. Not measured: more than {fmt_bytes(most)} in all, a file larger than {fmt_bytes(biggest)}, "
+        f"{NOT_VARIED.replace('; ', ', or ')}."
+    )
 
 
 # ------------------------------------------------------------------ the page
@@ -351,6 +568,7 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
             "[Every measured point](#every-measured-point).",
             "",
         ]
+    out += failure_warning(runs)
     if rows:
         out += [
             "| what | measured | conditions | tested up to | not tested | measurement |",
@@ -365,6 +583,18 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
                 + f" | {link(row.source)}, point {row.point} |"
             )
         out.append("")
+    if any(failed_steps(run) for run in runs):
+        out += [
+            "## Failures",
+            "",
+            "Every step that failed, kept as measured: where the tested range ends and why. A SIGKILL the "
+            "harness did not send, at a peak RSS of "
+            f"{OOM_FRACTION:.0%} or more of the host's memory, is named out of memory; the harness does not read "
+            "the kernel log, so the exit code, the peak RSS and the host's memory are stated beside it.",
+            "",
+            *[line for run in runs for line in failure_lines(run)],
+            "",
+        ]
     if runs:
         out += ["## Every measured point", ""]
         for run in runs:
@@ -412,15 +642,15 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
         "No figure is given for these; each needs a measurement committed before this page can state one.",
         "",
     ]
-    if not rows:
+    if not runs:
         out.append(
             "- **File count and data volume** (discovery, archive, coverage audit and scrub cost, "
-            "ledger size, memory): "
-            + (
-                "the harness exists, no run is committed."
-                if not runs
-                else "the committed runs have no point at which a step finished cleanly."
-            )
+            "ledger size, memory): the harness exists, no run is committed."
+        )
+    else:
+        out.append(
+            "- **File count and data volume past the committed points** (discovery, archive, coverage audit "
+            "and scrub cost, ledger size, memory): " + scale_gap(runs)
         )
     for what, why in ELSEWHERE:
         out.append(f"- **{what}**: {why}.")

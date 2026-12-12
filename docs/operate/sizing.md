@@ -9,14 +9,97 @@ The archive's end is found by polling the ledger, so its wall time is late by up
 
 ## Measured
 
-> [!NOTE]
-> Nothing is measured yet: no run is committed under `benchmarks/scale/results/`. The harness that measures discovery, archive, audit and scrub cost, ledger size and memory against file count (up to a million files) and data volume is [`benchmarks/scale/`](../../benchmarks/scale/README.md); its runs need a dedicated host and are the maintainer's to take and commit.
+> [!WARNING]
+> Not every point finished. The archive (`vtopctl run`) ran out of memory at 1,000,000 files of 4.0 KiB (3.8 GiB) in `scale-files-rc4`. No figure below is taken from a step that failed; [Failures](#failures) has the figures of each failure.
+
+| what | measured | conditions | tested up to | not tested | measurement |
+|---|---|---|---|---|---|
+| File discovery (`vtopctl discover`) | 4.26 s wall, 677.0 MiB peak RSS, 4.25 s CPU, at 1,000,000 files of 4.0 KiB (3.8 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 1,000,000 files of 4.0 KiB (3.8 GiB) | more than 1,000,000 files or 3.8 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv), point 3 |
+| Archive every file (`vtopctl run`) | 25.0 min wall, 1.6 GiB peak RSS, 656.6 s CPU; 67 files/s, 266.9 KiB/s, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): failed (out of memory: killed with exit -9 (SIGKILL, not sent by the harness) after 53.9 min, at a peak RSS of 14.7 GiB on a host with 15.3 GiB of memory (96%); 0 of 1,000,000 files committed to their end); a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv), point 2 |
+| Restart and an idle pass (`vtopctl process-once`) | 11.7 s wall, 557.1 MiB peak RSS, 17.9 s CPU, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): skipped (the archive did not complete); a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv), point 2 |
+| Coverage audit, ledger only (`vtopctl audit-coverage`) | 2.91 s wall, 829.7 MiB peak RSS, 3.15 s CPU, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): skipped (the archive did not complete); a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv), point 2 |
+| Coverage audit with storage (`audit-coverage --check-storage`) | 3.99 s wall, 843.4 MiB peak RSS, 5.84 s CPU, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): skipped (the archive did not complete); a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv), point 2 |
+| Full scrub (`vtopctl scrub`) | 11.1 s wall, 757.2 MiB peak RSS, 15.2 s CPU, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): skipped (the archive did not complete); a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv), point 2 |
+| Ledger size (SQLite file after the archive) | 456.1 MiB and 0 B of WAL for 100,000 rows (100,000 committed), 4,783 bytes a row, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): failed: the archive (`vtopctl run`) ran out of memory; a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/points.csv`](../../benchmarks/scale/results/scale-files-rc4/points.csv), point 2 |
+| Store footprint (localfs: objects, manifests, checksum sidecars) | 226.0 MiB in 400,000 files, at 100,000 files of 4.0 KiB (390.6 MiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 100,000 files of 4.0 KiB (390.6 MiB) | more than 100,000 files or 390.6 MiB; 1,000,000 files of 4.0 KiB (3.8 GiB): failed: the archive (`vtopctl run`) ran out of memory; a PostgreSQL ledger; an S3 or other networked store | [`scale-files-rc4/points.csv`](../../benchmarks/scale/results/scale-files-rc4/points.csv), point 2 |
+| File discovery (`vtopctl discover`) | 1.56 s wall, 29.2 MiB peak RSS, 0.01 s CPU, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv), point 2 |
+| Archive every file (`vtopctl run`) | 74.5 s wall, 110.8 MiB peak RSS, 71.1 s CPU; 0.2 files/s, 55.0 MiB/s, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv), point 2 |
+| Restart and an idle pass (`vtopctl process-once`) | 0.04 s wall, 29.4 MiB peak RSS, 0.04 s CPU, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv), point 2 |
+| Coverage audit, ledger only (`vtopctl audit-coverage`) | 0.09 s wall, 45.0 MiB peak RSS, 0.09 s CPU, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv), point 2 |
+| Coverage audit with storage (`audit-coverage --check-storage`) | 0.13 s wall, 46.3 MiB peak RSS, 0.18 s CPU, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv), point 2 |
+| Full scrub (`vtopctl scrub`) | 0.48 s wall, 49.8 MiB peak RSS, 0.62 s CPU, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv), point 2 |
+| Ledger size (SQLite file after the archive) | 15.5 MiB and 0 B of WAL for 3,360 rows (3,360 committed), 4,834 bytes a row, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/points.csv`](../../benchmarks/scale/results/scale-volume-rc4/points.csv), point 2 |
+| Store footprint (localfs: objects, manifests, checksum sidecars) | 104.5 MiB in 13,440 files, at 16 files of 256.0 MiB (4.0 GiB) | 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws | 16 files of 256.0 MiB (4.0 GiB) | more than 16 files or 4.0 GiB; a PostgreSQL ledger; an S3 or other networked store | [`scale-volume-rc4/points.csv`](../../benchmarks/scale/results/scale-volume-rc4/points.csv), point 2 |
+
+## Failures
+
+Every step that failed, kept as measured: where the tested range ends and why. A SIGKILL the harness did not send, at a peak RSS of 90% or more of the host's memory, is named out of memory; the harness does not read the kernel log, so the exit code, the peak RSS and the host's memory are stated beside it.
+
+- **`scale-files-rc4`, point 3, 1,000,000 files of 4.0 KiB (3.8 GiB)**: the archive (`vtopctl run`) ran out of memory: killed with exit -9 (SIGKILL, not sent by the harness) after 53.9 min, at a peak RSS of 14.7 GiB on a host with 15.3 GiB of memory (96%); 0 of 1,000,000 files committed to their end. The point's later steps (idle_pass, audit_coverage, audit_coverage_storage, scrub) were skipped. Its peak RSS where it finished in this run: 56.1 MiB at 1,000 files, 213.1 MiB at 10,000 files, 1.6 GiB at 100,000 files (16.9 KiB a file at 100,000).
+
+## Every measured point
+
+### scale-files-rc4
+
+Profile `files`, 2026-12-11T23:12:57+00:00 to 2026-12-12T00:40:19+00:00; 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws. From [`scale-files-rc4/steps.csv`](../../benchmarks/scale/results/scale-files-rc4/steps.csv).
+
+| point | files | size | step | outcome | wall | peak RSS | CPU | detail |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 1,000 | 4.0 KiB each, 3.9 MiB | discover | ok | 0.02 s | 26.2 MiB | 0.01 s | 1000 of 1000 sources discovered |
+| 0 | 1,000 | 4.0 KiB each, 3.9 MiB | archive | ok | 15.4 s | 56.1 MiB | 4.36 s | all 1000 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0 |
+| 0 | 1,000 | 4.0 KiB each, 3.9 MiB | idle_pass | ok | 0.13 s | 28.5 MiB | 0.18 s | nothing new to archive |
+| 0 | 1,000 | 4.0 KiB each, 3.9 MiB | audit_coverage | ok | 0.03 s | 28.5 MiB | 0.03 s | 1000 ledger rows, 1000 of 1000 source units |
+| 0 | 1,000 | 4.0 KiB each, 3.9 MiB | audit_coverage_storage | ok | 0.04 s | 28.5 MiB | 0.06 s | 1000 ledger rows, 1000 of 1000 source units; every object and manifest present |
+| 0 | 1,000 | 4.0 KiB each, 3.9 MiB | scrub | ok | 0.12 s | 30.6 MiB | 0.16 s | scrubbed 1000 of 1000 committed batches |
+| 1 | 10,000 | 4.0 KiB each, 39.1 MiB | discover | ok | 0.07 s | 29.0 MiB | 0.04 s | 10000 of 10000 sources discovered |
+| 1 | 10,000 | 4.0 KiB each, 39.1 MiB | archive | ok | 147.1 s | 213.1 MiB | 45.4 s | all 10000 files committed to their end (poll every 0.1 s); stopped 0.1 s after SIGTERM, exit 0 |
+| 1 | 10,000 | 4.0 KiB each, 39.1 MiB | idle_pass | ok | 1.17 s | 76.1 MiB | 1.79 s | nothing new to archive |
+| 1 | 10,000 | 4.0 KiB each, 39.1 MiB | audit_coverage | ok | 0.30 s | 100.0 MiB | 0.32 s | 10000 ledger rows, 10000 of 10000 source units |
+| 1 | 10,000 | 4.0 KiB each, 39.1 MiB | audit_coverage_storage | ok | 0.38 s | 101.1 MiB | 0.56 s | 10000 ledger rows, 10000 of 10000 source units; every object and manifest present |
+| 1 | 10,000 | 4.0 KiB each, 39.1 MiB | scrub | ok | 1.09 s | 93.6 MiB | 1.49 s | scrubbed 10000 of 10000 committed batches |
+| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | discover | ok | 0.42 s | 75.0 MiB | 0.37 s | 100000 of 100000 sources discovered |
+| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | archive | ok | 25.0 min | 1.6 GiB | 656.6 s | all 100000 files committed to their end (poll every 1 s); stopped 1.8 s after SIGTERM, exit 0 |
+| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | idle_pass | ok | 11.7 s | 557.1 MiB | 17.9 s | nothing new to archive |
+| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | audit_coverage | ok | 2.91 s | 829.7 MiB | 3.15 s | 100000 ledger rows, 100000 of 100000 source units |
+| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | audit_coverage_storage | ok | 3.99 s | 843.4 MiB | 5.84 s | 100000 ledger rows, 100000 of 100000 source units; every object and manifest present |
+| 2 | 100,000 | 4.0 KiB each, 390.6 MiB | scrub | ok | 11.1 s | 757.2 MiB | 15.2 s | scrubbed 100000 of 100000 committed batches |
+| 3 | 1,000,000 | 4.0 KiB each, 3.8 GiB | discover | ok | 4.26 s | 677.0 MiB | 4.25 s | 1000000 of 1000000 sources discovered |
+| 3 | 1,000,000 | 4.0 KiB each, 3.8 GiB | archive | failed | 53.9 min | 14.7 GiB | 642.1 s | the engine exited -9 before every file was committed: 0 of 1000000 (poll every 10 s) |
+| 3 | 1,000,000 | 4.0 KiB each, 3.8 GiB | idle_pass | skipped | - | - | - | skipped: the archive did not complete |
+| 3 | 1,000,000 | 4.0 KiB each, 3.8 GiB | audit_coverage | skipped | - | - | - | skipped: the archive did not complete |
+| 3 | 1,000,000 | 4.0 KiB each, 3.8 GiB | audit_coverage_storage | skipped | - | - | - | skipped: the archive did not complete |
+| 3 | 1,000,000 | 4.0 KiB each, 3.8 GiB | scrub | skipped | - | - | - | skipped: the archive did not complete |
+
+### scale-volume-rc4
+
+Profile `volume`, 2026-12-11T22:44:14+00:00 to 2026-12-11T22:46:04+00:00; 1,000 files a directory; SQLite ledger; localfs store on ext4; vtopctl 0.12.0-rc.4; 4 CPUs, 15.3 GiB RAM, m6i.xlarge, Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, Linux 7.0.0-1021-aws. From [`scale-volume-rc4/steps.csv`](../../benchmarks/scale/results/scale-volume-rc4/steps.csv).
+
+| point | files | size | step | outcome | wall | peak RSS | CPU | detail |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 16 | 1.0 MiB each, 16.0 MiB | discover | ok | 0.03 s | 29.0 MiB | 0.01 s | 16 of 16 sources discovered |
+| 0 | 16 | 1.0 MiB each, 16.0 MiB | archive | ok | 1.31 s | 51.7 MiB | 0.29 s | all 16 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0 |
+| 0 | 16 | 1.0 MiB each, 16.0 MiB | idle_pass | ok | 0.01 s | 29.0 MiB | 0.01 s | nothing new to archive |
+| 0 | 16 | 1.0 MiB each, 16.0 MiB | audit_coverage | ok | 0.01 s | 29.0 MiB | 0.01 s | 16 ledger rows, 16 of 16 source units |
+| 0 | 16 | 1.0 MiB each, 16.0 MiB | audit_coverage_storage | ok | 0.01 s | 29.0 MiB | 0.01 s | 16 ledger rows, 16 of 16 source units; every object and manifest present |
+| 0 | 16 | 1.0 MiB each, 16.0 MiB | scrub | ok | 0.01 s | 29.0 MiB | 0.01 s | scrubbed 16 of 16 committed batches |
+| 1 | 16 | 16.0 MiB each, 256.0 MiB | discover | ok | 0.02 s | 29.2 MiB | 0.01 s | 16 of 16 sources discovered |
+| 1 | 16 | 16.0 MiB each, 256.0 MiB | archive | ok | 4.16 s | 79.7 MiB | 4.53 s | all 16 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0 |
+| 1 | 16 | 16.0 MiB each, 256.0 MiB | idle_pass | ok | 0.01 s | 29.2 MiB | 0.01 s | nothing new to archive |
+| 1 | 16 | 16.0 MiB each, 256.0 MiB | audit_coverage | ok | 0.01 s | 29.2 MiB | 0.01 s | 224 ledger rows, 16 of 16 source units |
+| 1 | 16 | 16.0 MiB each, 256.0 MiB | audit_coverage_storage | ok | 0.01 s | 29.2 MiB | 0.02 s | 224 ledger rows, 16 of 16 source units; every object and manifest present |
+| 1 | 16 | 16.0 MiB each, 256.0 MiB | scrub | ok | 0.06 s | 29.2 MiB | 0.07 s | scrubbed 224 of 224 committed batches |
+| 2 | 16 | 256.0 MiB each, 4.0 GiB | discover | ok | 1.56 s | 29.2 MiB | 0.01 s | 16 of 16 sources discovered |
+| 2 | 16 | 256.0 MiB each, 4.0 GiB | archive | ok | 74.5 s | 110.8 MiB | 71.1 s | all 16 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0 |
+| 2 | 16 | 256.0 MiB each, 4.0 GiB | idle_pass | ok | 0.04 s | 29.4 MiB | 0.04 s | nothing new to archive |
+| 2 | 16 | 256.0 MiB each, 4.0 GiB | audit_coverage | ok | 0.09 s | 45.0 MiB | 0.09 s | 3360 ledger rows, 16 of 16 source units |
+| 2 | 16 | 256.0 MiB each, 4.0 GiB | audit_coverage_storage | ok | 0.13 s | 46.3 MiB | 0.18 s | 3360 ledger rows, 16 of 16 source units; every object and manifest present |
+| 2 | 16 | 256.0 MiB each, 4.0 GiB | scrub | ok | 0.48 s | 49.8 MiB | 0.62 s | scrubbed 3360 of 3360 committed batches |
 
 ## Not measured yet
 
 No figure is given for these; each needs a measurement committed before this page can state one.
 
-- **File count and data volume** (discovery, archive, coverage audit and scrub cost, ledger size, memory): the harness exists, no run is committed.
+- **File count and data volume past the committed points** (discovery, archive, coverage audit and scrub cost, ledger size, memory): the archive finished cleanly up to 100,000 files of 4.0 KiB (390.6 MiB) in `scale-files-rc4` and up to 16 files of 256.0 MiB (4.0 GiB) in `scale-volume-rc4`; at 1,000,000 files of 4.0 KiB (3.8 GiB) in `scale-files-rc4` it ran out of memory (see [Failures](#failures)), and nothing between 100,000 and 1,000,000 files of 4.0 KiB is measured. Not measured: more than 4.0 GiB in all, a file larger than 256.0 MiB, a PostgreSQL ledger, or an S3 or other networked store.
 - **Records per second per engine core**: no committed run reports throughput per core.
 - **Memory per Kafka partition or per stream at steady state**: the scale runs record each command's peak memory against file count and data volume, not memory per stream over time.
 - **Ledger growth with pruning (`vtopctl prune-ledger`) over time**: no run prunes.
