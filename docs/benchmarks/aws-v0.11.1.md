@@ -117,7 +117,13 @@ correctness cells only, against the lab MinIO.
 **The verify-fault cell does not test VTOP.** The page scores VTOP "behind", with 2 corrupt objects committed past,
 but the fault corrupts only the body of a GET. VTOP's shipped profile verifies with the store's SHA-256 checksum
 over HEAD and issues no GET: the tap saw 0 GETs from VTOP. So VTOP's verification was never exercised, and nothing
-in the bucket was corrupt. The cell needs a fault that the checksum path sees.
+in the bucket was corrupt. The cell needs a fault that the checksum path sees. Since this round, #1043 added one:
+the `verify-readback` cell runs VTOP with `checksum.algorithm: blake3`, which verifies by reading each object back,
+so the tap's flipped GET reaches it. Its hosted run
+([48893502204](https://github.com/allamiro/vtop-engine/actions/runs/48893502204), 100,000 records, the tap selecting
+one object in five) reached VTOP's read-back verification: 14 of 14 flipped data objects failed their batch on the
+read-back check, and 0 were committed past. That run is a correctness check on a hosted runner, not a committed
+result; the run on a dedicated AWS host is planned for January.
 
 ### #747 upload over a policed link
 
@@ -206,8 +212,9 @@ These do not change any result above, but each one needs fixing before the next 
 after the round; the results above are unchanged, and a fix that changes a measurement needs a re-run to show:
 
 - The #746 verify-fault cell cannot exercise VTOP's checksum verification (above). Fixed in the harness: a tool the
-  tap saw issue no object GET is now a `refused` row with the reason, not a "committed past" score. A fault that
-  VTOP's checksum path sees is still to be designed.
+  tap saw issue no object GET is now a `refused` row with the reason, not a "committed past" score. The
+  `verify-readback` cell (#1043) is the fault VTOP's checksum path sees; its run on a dedicated AWS host is planned
+  for January (above).
 - In #597, the "p99 30 s before" column for VTOP tracks the fault's outage, about 12 s to 39 s, while its steady
   gap is about 30 ms. That column appears to include records acknowledged after the fault. It did: "before" was
   selected by each record's due time, and VTOP, acknowledging about 4,250 of the offered 5,000 records/s in the
