@@ -38,7 +38,8 @@ DEFAULTS: dict[str, Any] = {
     # Seed WHILE the engine works, instead of between cycles.
     #
     # The serial loop cannot produce a backlog at any volume or multiplier:
-    # `process-once` drains everything it can see before returning, and only
+    # `process-once` drains everything it can see before returning (for a
+    # file source, up to 4,096 files with new data per run, #736), and only
     # then is more work added, so the engine is caught up by construction at
     # the end of every cycle. That is why the original 1M rec/s framing of #98
     # would not have measured what it wanted either — the deficit came from

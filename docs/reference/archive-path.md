@@ -44,15 +44,23 @@ Only `VERIFIED → SOURCE_COMMITTED` reaches the commit. Transitions such as
 | **Syslog spool** | spool ID, byte range | Treats rsyslog or syslog-ng spool files as append-only inputs. External collectors own syslog delivery; VTOP owns batching, upload, verification, replay, and commit safety. |
 
 A file source reads at most 4,096 files with new data in one pass, counting
-the files whose batches are still buffered or in flight. Every pass still
+the files whose batches are still buffered or in flight, and only while their
+bytes, with the bytes buffered and in flight, fit in
+`batching.max_concurrent_batches` times `batching.max_bytes`; it always reads
+at least one. A read that returns no records (a file whose last line has no
+newline yet, a whole file over `max_bytes`, a read that fails) gives its slot
+back, and files are taken in the order their reads start. Every pass still
 looks over every matched file (a file found unchanged costs a `stat`, not a
 read), and the files over the bound are read by later passes, starting where
 the last pass stopped, so a backlog of many small files is archived a slice at
 a time instead of being held in memory all at once. While files are left
-for later passes, each pass seals what it read at once instead of holding it
-for `batching.max_batch_age_seconds`. `vtopctl process-once`
-makes one such pass, so against a larger backlog it archives the first 4,096
-and the next run goes on from there.
+for later passes, each pass seals the files it took in at once instead of
+holding them for `batching.max_batch_age_seconds`; buffers that the pass went
+on filling keep to their thresholds. `vtopctl process-once` makes one such pass, so
+against a larger backlog it archives the first 4,096 files with new data,
+prints how many it left, and logs it at INFO; the next run takes in the next
+ones.
+To drain, run it until it prints `no records available`, or use `vtopctl run`.
 
 ## Format detection
 

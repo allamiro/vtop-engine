@@ -377,9 +377,10 @@ to sustain load and samples system metrics throughout. Each run gets its own
 ### Sustained backpressure (#98)
 
 Sustained load is not the same as a **backlog**. `process-once` drains
-everything it can see before returning, so work added between cycles is work
-the engine was never behind on: serially the deficit is zero at the end of
-every cycle, at any volume. That is the property the original "1M records/sec
+everything it can see before returning (for a file source, up to 4,096 files
+with new data per run, #736; a larger file backlog takes more runs), so work
+added between cycles is work the engine was never behind on: serially the
+deficit is zero at the end of every cycle, at any volume. That is the property the original "1M records/sec
 for 5 minutes" framing was really after — Kafka's producers do not wait — and
 it comes from the *source*, not from the record rate.
 
