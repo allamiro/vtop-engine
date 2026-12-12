@@ -3434,11 +3434,15 @@ impl FileSource {
             }
             let job = self.read_job(path);
             let start = job.start;
+            // The read on from a cut goes on with a file this pass already
+            // read, within that read's budgets: it takes nothing from the
+            // pass's bound of files (#736).
             let (outcome, drained) = Self::run_job(
                 job,
                 max_records - records,
                 max_bytes - bytes,
                 self.whole_file,
+                None,
             )
             .await;
             match self.apply_outcome(path, start, outcome, drained) {
@@ -4780,7 +4784,7 @@ impl SourceAdapter for FileSource {
         let budget = limit.map(std::sync::atomic::AtomicUsize::new);
         let budget = budget.as_ref();
 
-        let mut results: Vec<(usize, usize, String, u64, PassOutcome, bool)> =
+        let results: Vec<(usize, usize, String, u64, PassOutcome, bool)> =
             futures::stream::iter(jobs.into_iter().enumerate().map(
                 |(order, (i, job))| async move {
                     let (path, start) = (job.path.clone(), job.start);
