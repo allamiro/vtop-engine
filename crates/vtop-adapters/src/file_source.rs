@@ -942,6 +942,9 @@ pub struct FileSource {
     /// unread: the next pass starts there, so files further down the list
     /// are not starved by ones near the top that keep growing (#736).
     pass_resume: Option<String>,
+    /// Files whose reads the next pass does not count against its bound
+    /// (#736): the engine's buffers for them are already counted.
+    pass_continuing: std::collections::HashSet<String>,
 }
 
 /// How many files that left their paths [`FileSource`] remembers (#748).
@@ -1328,6 +1331,7 @@ impl FileSource {
             holders: None,
             pass_limit: None,
             pass_resume: None,
+            pass_continuing: std::collections::HashSet::new(),
             delete_quiet: DEFAULT_DELETE_QUIET,
             #[cfg(test)]
             before_delete: None,
@@ -3338,12 +3342,23 @@ impl FileSource {
     ///
     /// A file over the bound is not opened. It reports an empty read at its
     /// cursor, as a file skipped unchanged does, and nothing about it changes:
-    /// it is read by a later pass. Only the read of the file at its path
-    /// counts: a stat that finds a file unchanged reads nothing and is not
-    /// bounded, so an idle tree is still looked over whole every pass, and a
-    /// re-read of a range from a rotated file (#621) is never held back.
-    pub fn limit_next_pass(&mut self, files: Option<usize>) {
+    /// it is read by a later pass. Only a read that can return records counts:
+    /// one of a file whose length is not where its cursor reads. A stat that
+    /// finds a file unchanged reads nothing, and a read of a file whose length
+    /// is its cursor's position only checks it is the same file (a restart's
+    /// seeded cursors, review of #1046) and returns nothing, so neither is
+    /// bounded: an idle or fully archived tree is still looked over whole
+    /// every pass. A re-read of a range from a rotated file (#621) is never
+    /// held back, and neither is a read of a file in `continuing`, whose
+    /// buffer the engine has already counted (review of #1046): a buffer
+    /// filling up is not stalled behind the files waiting for a first read.
+    pub fn limit_next_pass(
+        &mut self,
+        files: Option<usize>,
+        continuing: std::collections::HashSet<String>,
+    ) {
         self.pass_limit = files;
+        self.pass_continuing = continuing;
     }
 
     /// Whether the last read pass left files with new data unread for its
@@ -3550,6 +3565,12 @@ impl FileSource {
         if drained && current.is_none() {
             return (PassOutcome::Nothing, drained);
         }
+        // Only a read that can return records takes from the pass's bound
+        // (#736): one of a file whose length is not where the cursor reads
+        // (longer: appended to; shorter: truncated, read again from 0).
+        let may_return_records = current
+            .as_ref()
+            .is_some_and(|current| current.file_size != job.start);
         let snapshot = FileCursor {
             read_byte: job.start,
             seen: job.seen,
@@ -3560,7 +3581,7 @@ impl FileSource {
                 PassOutcome::SkippedUnchanged(current)
             }
             // Over the pass's bound (#736): left for a later pass, unopened.
-            _ if !take_read(budget) => PassOutcome::Deferred,
+            _ if may_return_records && !take_read(budget) => PassOutcome::Deferred,
             _ => {
                 let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
                 PassOutcome::Read(
@@ -4774,6 +4795,7 @@ impl SourceAdapter for FileSource {
         // outcomes are put back in source order below, so only the order the
         // reads are started in (and so which take the bound) changes.
         let limit = self.pass_limit.take();
+        let continuing = std::mem::take(&mut self.pass_continuing);
         let resume_at = self.pass_resume.take().and_then(|resume| {
             jobs.iter()
                 .position(|(i, _)| sources[*i].source_name == resume)
@@ -4785,14 +4807,19 @@ impl SourceAdapter for FileSource {
         let budget = budget.as_ref();
 
         let results: Vec<(usize, usize, String, u64, PassOutcome, bool)> =
-            futures::stream::iter(jobs.into_iter().enumerate().map(
-                |(order, (i, job))| async move {
+            futures::stream::iter(jobs.into_iter().enumerate().map(|(order, (i, job))| {
+                let budget = if continuing.contains(&job.path) {
+                    None
+                } else {
+                    budget
+                };
+                async move {
                     let (path, start) = (job.path.clone(), job.start);
                     let (outcome, drained) =
                         Self::run_job(job, max_records, max_bytes, whole_file, budget).await;
                     (i, order, path, start, outcome, drained)
-                },
-            ))
+                }
+            }))
             .buffer_unordered(FILE_READ_CONCURRENCY)
             .collect()
             .await;
@@ -7021,7 +7048,7 @@ mod tests {
         let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
 
-        fs.limit_next_pass(Some(4));
+        fs.limit_next_pass(Some(4), Default::default());
         let report = fs
             .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
             .await
@@ -7058,7 +7085,7 @@ mod tests {
                 let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
                 writeln!(f, "more-{pass}").unwrap();
             }
-            fs.limit_next_pass(Some(4));
+            fs.limit_next_pass(Some(4), Default::default());
             let report = fs
                 .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
                 .await

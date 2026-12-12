@@ -4520,7 +4520,15 @@ impl Engine {
         // flight count against it, so what a pass adds is bounded and so is
         // what passes add up to while earlier batches are still on the wire.
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
-            files.limit_next_pass(Some(self.file_read_room(source_type)));
+            // Reads that go on filling a buffer are not new admissions: they
+            // are counted in the room already (review of #1046).
+            let continuing = self
+                .pending
+                .iter()
+                .filter(|((st, _), buf)| st == source_type && !buf.is_empty())
+                .map(|((_, name), _)| name.clone())
+                .collect();
+            files.limit_next_pass(Some(self.file_read_room(source_type)), continuing);
         }
         let read_started = Instant::now();
         match adapter
@@ -9677,6 +9685,108 @@ mod tests {
             committed.len(),
             12,
             "later passes must archive every file the bound left: committed {committed:?}"
+        );
+    }
+
+    /// Review of #1046: `process-once` builds a fresh engine, whose recovery
+    /// seeds each archived file's cursor without an mtime, so the file is
+    /// read once to check it is the same file. Those reads counted against
+    /// the bound, and the resume point does not outlive the process, so each
+    /// run spent the bound on the files the last ones archived. A read of a
+    /// file whose length is where its cursor reads can return nothing and is
+    /// no longer counted: each run archives a full bound of new files.
+    #[tokio::test]
+    async fn fresh_engines_on_one_ledger_each_archive_a_full_bound_of_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..12 {
+            std::fs::write(src.join(format!("f{n:02}.log")), format!("line {n}\n")).unwrap();
+        }
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        for run in 1..=3 {
+            let cfg = file_config(
+                dir.path().join(format!("work-{run}")).to_str().unwrap(),
+                &url,
+                vec![src.join("*.log").to_string_lossy().into_owned()],
+                "mock",
+            );
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            engine.file_sources_per_pass = 4;
+            engine.recover().await.unwrap();
+            engine.process_once(SourceType::File).await.unwrap();
+            let committed: std::collections::BTreeSet<String> = engine
+                .store
+                .list_batches()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|b| b.state == BatchState::SourceCommitted)
+                .map(|b| b.source_name)
+                .collect();
+            assert_eq!(
+                committed.len(),
+                4 * run,
+                "run {run} of process-once with a bound of 4 over 12 files: committed \
+                 {committed:?}"
+            );
+        }
+    }
+
+    /// Review of #1046: the files whose buffers are counted in the room were
+    /// also counted again when read, so with the room used up a pass read
+    /// one file, and buffers that were filling up stopped. Reads that go on
+    /// filling a buffer are not new admissions and are not bounded.
+    #[tokio::test]
+    async fn a_buffered_file_is_read_on_whatever_the_room_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let paths: Vec<std::path::PathBuf> =
+            (0..4).map(|n| src.join(format!("f{n:02}.log"))).collect();
+        for path in &paths {
+            std::fs::write(path, "first\n").unwrap();
+        }
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        // No threshold trips: the buffers wait for an age an hour away.
+        cfg.batching.max_batch_age_seconds = 3_600;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.file_sources_per_pass = 4;
+        engine.run_source(SourceType::File, false).await.unwrap();
+        for path in &paths {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "second").unwrap();
+        }
+        // The four buffers fill the room: only continuing reads are left.
+        engine.run_source(SourceType::File, false).await.unwrap();
+        let mut held: Vec<usize> = engine
+            .pending
+            .values()
+            .filter(|b| !b.is_empty())
+            .map(|b| b.batcher.len())
+            .collect();
+        held.sort_unstable();
+        assert_eq!(
+            held,
+            vec![2, 2, 2, 2],
+            "each buffered file read on into its buffer (records per buffer)"
+        );
+        assert_eq!(
+            engine
+                .inflight
+                .get(&SourceType::File)
+                .map_or(0, VecDeque::len),
+            0,
+            "nothing sealed early: no file was left unread"
         );
     }
 
