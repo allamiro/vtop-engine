@@ -1,0 +1,25 @@
+point,files,file_bytes,step,outcome,wall_seconds,peak_rss_bytes,user_cpu_seconds,sys_cpu_seconds,exit_code,timeout_seconds,detail
+0,1000,4096,discover,ok,0.023,27439104,0.001,0.009,0,21600,1000 of 1000 sources discovered
+0,1000,4096,archive,ok,15.388,58859520,2.061,2.298,0,43200,"all 1000 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0"
+0,1000,4096,idle_pass,ok,0.132,29855744,0.090,0.093,0,21600,nothing new to archive
+0,1000,4096,audit_coverage,ok,0.031,29855744,0.020,0.013,0,21600,"1000 ledger rows, 1000 of 1000 source units"
+0,1000,4096,audit_coverage_storage,ok,0.041,29855744,0.022,0.038,0,21600,"1000 ledger rows, 1000 of 1000 source units; every object and manifest present"
+0,1000,4096,scrub,ok,0.116,32092160,0.100,0.056,0,21600,scrubbed 1000 of 1000 committed batches
+1,10000,4096,discover,ok,0.075,30441472,0.019,0.022,0,21600,10000 of 10000 sources discovered
+1,10000,4096,archive,ok,147.077,223498240,23.219,22.216,0,43200,"all 10000 files committed to their end (poll every 0.1 s); stopped 0.1 s after SIGTERM, exit 0"
+1,10000,4096,idle_pass,ok,1.167,79843328,0.843,0.947,0,21600,nothing new to archive
+1,10000,4096,audit_coverage,ok,0.296,104906752,0.194,0.129,0,21600,"10000 ledger rows, 10000 of 10000 source units"
+1,10000,4096,audit_coverage_storage,ok,0.383,105984000,0.255,0.305,0,21600,"10000 ledger rows, 10000 of 10000 source units; every object and manifest present"
+1,10000,4096,scrub,ok,1.086,98127872,0.939,0.548,0,21600,scrubbed 10000 of 10000 committed batches
+2,100000,4096,discover,ok,0.418,78680064,0.172,0.201,0,21600,100000 of 100000 sources discovered
+2,100000,4096,archive,ok,1498.684,1732530176,437.897,218.714,0,43200,"all 100000 files committed to their end (poll every 1 s); stopped 1.8 s after SIGTERM, exit 0"
+2,100000,4096,idle_pass,ok,11.655,584183808,8.887,9.056,0,21600,nothing new to archive
+2,100000,4096,audit_coverage,ok,2.914,870031360,2.041,1.109,0,21600,"100000 ledger rows, 100000 of 100000 source units"
+2,100000,4096,audit_coverage_storage,ok,3.986,884375552,2.888,2.950,0,21600,"100000 ledger rows, 100000 of 100000 source units; every object and manifest present"
+2,100000,4096,scrub,ok,11.140,794025984,9.680,5.498,0,21600,scrubbed 100000 of 100000 committed batches
+3,1000000,4096,discover,ok,4.264,709853184,2.330,1.916,0,21600,1000000 of 1000000 sources discovered
+3,1000000,4096,archive,failed,3233.961,15755673600,300.949,341.193,-9,43200,the engine exited -9 before every file was committed: 0 of 1000000 (poll every 10 s)
+3,1000000,4096,idle_pass,skipped,,,,,,21600,skipped: the archive did not complete
+3,1000000,4096,audit_coverage,skipped,,,,,,21600,skipped: the archive did not complete
+3,1000000,4096,audit_coverage_storage,skipped,,,,,,21600,skipped: the archive did not complete
+3,1000000,4096,scrub,skipped,,,,,,21600,skipped: the archive did not complete

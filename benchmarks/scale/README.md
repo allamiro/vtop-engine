@@ -65,6 +65,9 @@ python3 benchmarks/scale/report.py --check-run DIR # what rows an uncommitted ru
 ```
 
 The page is drawn from committed runs only. A committed run missing a file, edited on disk, or incomplete is
-refused; an uncommitted run is ignored; with no run the page says nothing is measured. CI regenerates the page
+refused; an uncommitted run is ignored; with no run the page says nothing is measured. A failed step is kept on
+the page, under a warning and in its own "Failures" list: a SIGKILL the harness did not send (no deadline, no kill
+after SIGTERM), at a peak RSS of 90% or more of the host's memory, is named out of memory, with the exit code, the
+peak RSS and the host's memory beside it, since the harness does not read the kernel log. CI regenerates the page
 and fails when it differs from the committed one. Big runs (the `files` and `volume` profiles) need a dedicated
 host and are committed by hand in a data PR.

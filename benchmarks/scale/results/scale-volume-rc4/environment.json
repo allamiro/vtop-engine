@@ -1,0 +1,61 @@
+{
+  "complete": true,
+  "conditions": {
+    "archive_timeout_seconds": 14400,
+    "child_env_removed": "RUST_LOG and every VTOP_* and OTEL_* variable",
+    "files_per_dir": 1000,
+    "ledger": "SQLite, one file per point, the engine's own settings (WAL)",
+    "line_bytes": 128,
+    "log_level": "warn",
+    "peak_rss": "wait4 ru_maxrss: the process's own peak resident set, as the kernel counted it",
+    "step_timeout_seconds": 14400,
+    "store": "localfs on the work filesystem (no network, no S3)",
+    "wall": "the harness's monotonic clock from process start to exit (the archive: to the poll that saw every file committed)"
+  },
+  "deviations": [
+    "batching.max_batch_age_seconds is 1 (default larger), so a small file is committed within a second rather than waiting for the default age; the archive's wall time is the engine's work, not its batching window",
+    "--log-level warn: info logs one line per batch, which at a million files is its own load"
+  ],
+  "engine_config": "engine:\n  name: scale\n  state_store: \"sqlite://<work>/state.db\"\n  work_dir: \"<work>/engine\"\n  ledger_digest_dir: \"<work>/digests\"\nbatching:\n  max_batch_age_seconds: 1\n  idle_poll_interval_ms: 200\ncompression: {type: gzip, level: 1}\nchecksum: {algorithm: sha256}\nsources:\n  file:\n    enabled: true\n    paths: [\"<work>/src/d*/f*.log\"]\nupload:\n  backend: localfs\n  bucket: scale\n  local_path: \"<work>/store\"\npartitioning: {}\n",
+  "finished_utc": "2026-12-11T22:46:04+00:00",
+  "harness_commit": "364cf16201b58054b07e1b4f6e035cadbb6f3cd5",
+  "host": {
+    "cpus": 4,
+    "host_metadata": {
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+      "instance_type": "m6i.xlarge",
+      "kernel": "Linux 7.0.0-1021-aws"
+    },
+    "memory_bytes": 16464216064,
+    "open_files_limit": 1048576,
+    "platform": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "sqlite": "3.45.1",
+    "work_filesystem": "ext4",
+    "work_free_bytes": 260836425728,
+    "work_free_inodes": 33304717
+  },
+  "points": [
+    {
+      "file_bytes": 1048576,
+      "files": 16
+    },
+    {
+      "file_bytes": 16777216,
+      "files": 16
+    },
+    {
+      "file_bytes": 268435456,
+      "files": 16
+    }
+  ],
+  "profile": "volume",
+  "run_id": "scale-volume-rc4",
+  "schema_version": 1,
+  "started_utc": "2026-12-11T22:44:14+00:00",
+  "vtopctl": {
+    "name": "vtopctl",
+    "sha256": "5b57b0181e6e5e687027f65308d78179e7ab2f78e86bbac56e0ef6b3dd38f445",
+    "version": "vtopctl 0.12.0-rc.4"
+  }
+}
