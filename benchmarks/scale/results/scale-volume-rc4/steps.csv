@@ -1,0 +1,19 @@
+point,files,file_bytes,step,outcome,wall_seconds,peak_rss_bytes,user_cpu_seconds,sys_cpu_seconds,exit_code,timeout_seconds,detail
+0,16,1048576,discover,ok,0.031,30449664,0.003,0.004,0,14400,16 of 16 sources discovered
+0,16,1048576,archive,ok,1.311,54198272,0.216,0.071,0,14400,"all 16 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0"
+0,16,1048576,idle_pass,ok,0.009,30449664,0.006,0.005,0,14400,nothing new to archive
+0,16,1048576,audit_coverage,ok,0.006,30449664,0.004,0.002,0,14400,"16 ledger rows, 16 of 16 source units"
+0,16,1048576,audit_coverage_storage,ok,0.006,30449664,0.003,0.004,0,14400,"16 ledger rows, 16 of 16 source units; every object and manifest present"
+0,16,1048576,scrub,ok,0.008,30449664,0.005,0.005,0,14400,scrubbed 16 of 16 committed batches
+1,16,16777216,discover,ok,0.022,30593024,0.003,0.005,0,14400,16 of 16 sources discovered
+1,16,16777216,archive,ok,4.157,83533824,3.875,0.650,0,14400,"all 16 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0"
+1,16,16777216,idle_pass,ok,0.011,30593024,0.007,0.006,0,14400,nothing new to archive
+1,16,16777216,audit_coverage,ok,0.011,30593024,0.010,0.002,0,14400,"224 ledger rows, 16 of 16 source units"
+1,16,16777216,audit_coverage_storage,ok,0.014,30593024,0.013,0.006,0,14400,"224 ledger rows, 16 of 16 source units; every object and manifest present"
+1,16,16777216,scrub,ok,0.058,30593024,0.026,0.042,0,14400,scrubbed 224 of 224 committed batches
+2,16,268435456,discover,ok,1.561,30658560,0.004,0.004,0,14400,16 of 16 sources discovered
+2,16,268435456,archive,ok,74.484,116215808,60.719,10.348,0,14400,"all 16 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0"
+2,16,268435456,idle_pass,ok,0.037,30871552,0.029,0.010,0,14400,nothing new to archive
+2,16,268435456,audit_coverage,ok,0.086,47173632,0.053,0.041,0,14400,"3360 ledger rows, 16 of 16 source units"
+2,16,268435456,audit_coverage_storage,ok,0.129,48513024,0.084,0.100,0,14400,"3360 ledger rows, 16 of 16 source units; every object and manifest present"
+2,16,268435456,scrub,ok,0.478,52264960,0.407,0.214,0,14400,scrubbed 3360 of 3360 committed batches
