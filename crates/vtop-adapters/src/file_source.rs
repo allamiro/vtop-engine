@@ -14199,7 +14199,7 @@ mod tests {
     async fn reads_on_after_cuts_take_from_the_pass_byte_room() {
         // Each file: "a1\na2\na3\n" (9 bytes) replayed as a window, then
         // b1..b4 (12 bytes) after it.
-        let mut files = vec![
+        let mut files = [
             write_log(&["a1", "a2", "a3"]),
             write_log(&["a1", "a2", "a3"]),
         ];
