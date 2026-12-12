@@ -331,13 +331,19 @@ class Lab:
     def timeline(self) -> commits.Timeline:
         return commits.Timeline(commits.read(self.commits_path), TOOLS[self.system]["group"], TOPIC)
 
+    def log_text(self) -> str:
+        """The tool container's whole log (every life of it, since a restart keeps the container), or ''."""
+        name = self.container()
+        if not name:
+            return ""
+        text = lab.sh(["docker", "logs", name], check=False)
+        return text.stdout + text.stderr
+
     def save_logs(self, out_dir: str) -> None:
         os.makedirs(out_dir, exist_ok=True)
-        name = self.container()
-        if name:
-            text = lab.sh(["docker", "logs", name], check=False)
+        if self.container():
             with open(os.path.join(out_dir, f"{self.system}.log"), "w", encoding="utf-8") as handle:
-                handle.write(text.stdout + text.stderr)
+                handle.write(self.log_text())
 
     def down(self) -> None:
         self.compose("down", "-v", "--remove-orphans", timeout=300, check=False)
@@ -766,11 +772,16 @@ class Runner:
                             "committed_p99_ms": f"{stats.percentile(committed, 99):.0f}"})
         if item.cell == "verify-fault":
             # A tool that read nothing back was shown nothing corrupt: refuse the row rather than score it (#746).
-            reason = faults.not_applicable(item.system, item.profile, int(tool.tap_ctl("/state").get("gets", 0)),
-                                           read_trace(logs))
+            gets = int(tool.tap_ctl("/state").get("gets", 0))
+            reason = faults.not_applicable(item.system, item.profile, gets, read_trace(logs))
             if reason:
                 raise runner.CellRefused(reason)
             out.update(self._fault_columns(item, tool, snap, timeline, logs, partitions, total))
+            if item.system == "vtop" and item.profile == faults.READBACK_PROFILE:
+                # What VTOP's own log says its verification did, key by key against the objects the tap flipped
+                # (faults.readback_evidence). The counts go in the note; assert_readback checks them.
+                out["note"] = "; ".join(filter(None, (out.get("note"), readback_note(
+                    out, gets, tool.log_text(), tool.tap_ctl("/state").get("corrupted", [])))))
         if sampler.errors:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
@@ -801,6 +812,19 @@ class Runner:
                 holders.setdefault(seq, set()).add(key)
         replayed = {key for key in selected if any(len(holders.get(seq, ())) > 1 for seq in ids.get(key, ()))}
         return faults.classify(selected, flipped, reacted | replayed, committed).columns()
+
+
+def readback_note(out: dict[str, Any], gets: int, log_text: str, tap_corrupted: list[str]) -> str:
+    """The note a VTOP `verify-readback` fault row carries: the read-back evidence from its log, judged against the
+    data objects the tap flipped, why its duplicates are expected, and what is missing if the chain is not shown."""
+    flipped = {key for key in faults.flipped_keys(tap_corrupted, BUCKET)
+               if not check_bucket.is_metadata(key) and not check_bucket.is_orphan(key)}
+    evidence = {"gets": gets, **faults.readback_evidence(log_text, flipped)}
+    missing = faults.exercised(out, evidence)
+    copies = (f"{out['duplicates']} duplicates: a failed batch's object and its replay under a fresh attempt key hold "
+              "the same records, expected in this cell" if out.get("duplicates") else None)
+    return "; ".join(filter(None, (faults.evidence_note(evidence), copies,
+                                   f"not exercised: {missing}" if missing else None)))
 
 
 # --------------------------------------------------------------------- main

@@ -10,14 +10,18 @@ Cells (#746 "Cells"):
   drain rate; time to store-visible and time to source-committed;
 - `crash-K1..K3` (correctness): three `kill -9` per run through the S3 tap
   (K1, K2) or at a seeded time (K3); gaps, duplicates, torn and orphan objects;
-- `verify-fault` (correctness): the tap flips a bit in one read-back in ten;
-  corrupt objects committed past. A tool the tap saw issue no object GET is
-  refused in this cell, not scored (`faults.not_applicable`): it was shown
-  nothing corrupt.
+- `verify-fault` (correctness): the tap flips a bit in one read-back in ten
+  (one in five in the `verify-readback` plans); corrupt objects committed past.
+  A tool the tap saw issue no object GET is refused in this cell, not scored
+  (`faults.not_applicable`): it was shown nothing corrupt. A VTOP row carries
+  its own log's read-back evidence in `note` (`faults.readback_evidence`).
 
-Profiles (#746 "Output normalisation"): VTOP `strong` (the default) and the
+Profiles (#746 "Output normalisation"): VTOP `strong` (the default), the
 labelled `verify-off` (non-default, isolates the cost of verification; never in
-a crash or fault cell); Vector `acks` (sink acknowledgements, memory buffer,
+a crash or fault cell) and the labelled `verify-readback` (non-default: BLAKE3,
+designed to verify by reading the object back, so the fault cell's corrupted GET
+reaches it; 4 MiB objects; a correctness profile, in no drain or live cell of
+a shipped plan); Vector `acks` (sink acknowledgements, memory buffer,
 `when_full: block`) and `disk-buffer`; Connect (Lenses) `exactly-once`.
 """
 from __future__ import annotations

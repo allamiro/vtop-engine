@@ -1,0 +1,80 @@
+# VTOP, profile `verify-readback` (non-default, labelled), for the archive comparison's `verify-fault` cell (#746).
+# The same configuration as `strong` except for two settings, both stated here and checked by a test:
+#
+# - `checksum.algorithm: blake3`. docs/configure/reference.md "checksum": with `upload.backend: s3_native`, `sha256`
+#   (the default, and `strong`'s) is verified from the store's own checksum over HEAD, and `blake3` by reading the
+#   stored bytes back (`validate --print-effective` prints `verification_method: read_back`). The S3 tap corrupts
+#   only GET bodies, so only a profile that reads the object back is shown the fault: in the v0.11.1 AWS round the
+#   tap saw no GET from `strong`. `upload.require_strong_verification` stays true.
+# - `batching.max_bytes: 4194304` (4 MiB, not `strong`'s 32 MiB), so a 100,000 x 1 KiB run makes about 25 objects
+#   and the tap's one-in-five rule selects several of them. This is a correctness cell, not a performance one: no
+#   drain or live figure is taken with this profile, and the deviation is in the plan's rows by profile name.
+#
+# telemetry: as `strong`; the compose file sets OTEL_SDK_DISABLED=true.
+#
+# commit rule: as `strong`, the Kafka offset is committed only after the batch is VERIFIED
+# (docs/install/kafka.md, `enable_auto_commit` must be false).
+
+engine:
+  name: archive-bench
+  tenant: bench
+  # docs/configure/reference.md "engine.state_store": SQLite on the tool's own data volume,
+  # the same volume class as every other tool's state.
+  state_store: "sqlite:///data/state/vtop-state.db"
+  work_dir: /data/work
+  work_retention_seconds: 86400
+  work_max_bytes: 10737418240
+  log_level: INFO
+
+batching:
+  # `strong` follows #744 rule 15 (about 32 MiB or 60 s per object); this profile does not, for the bytes: see the
+  # header. docs/configure/reference.md "batching.max_bytes", "batching.max_batch_age_seconds".
+  max_records: 100000000
+  # The deviation from `strong` stated in the header: about 25 objects per 100,000 x 1 KiB records.
+  max_bytes: 4194304
+  max_batch_age_seconds: 60
+  # The shipped default (examples/config.yaml "max_concurrent_batches").
+  max_concurrent_batches: 8
+
+compression:
+  # #744 rule 15: gzip at the tool's documented default level (examples/config.yaml
+  # "compression": the code default is gzip level 6).
+  type: gzip
+  level: 6
+
+# docs/configure/reference.md "checksum.algorithm": `blake3` is verified by reading the stored bytes back.
+checksum:
+  algorithm: blake3
+
+sources:
+  kafka:
+    # docs/configure/reference.md "sources.kafka": one topic, a group of its own, from the start.
+    enabled: true
+    bootstrap_servers:
+      - kafka:9092
+    consumer_group: vtop-bench
+    topic_include_regex: "^bench$"
+    auto_offset_reset: earliest
+    # Must be false: offsets commit only after VERIFIED (the commit rule).
+    enable_auto_commit: false
+
+upload:
+  # docs/configure/reference.md "upload": the native S3 backend against the lab MinIO.
+  # In crash and fault cells `minio` resolves to the S3 tap, which forwards to the store.
+  backend: s3_native
+  bucket: bench
+  prefix: "vtop/"
+  endpoint_url: http://minio:9000
+  region: us-east-1
+  force_path_style: true
+  # The lab store is plaintext (examples/config.yaml "verify_tls": the explicit lab opt-out).
+  verify_tls: false
+  # The lab creates the bucket before any tool starts (the harness's `mc mb`), so the tool need not create it.
+  # See docs/configure/reference.md "upload.create_bucket" (default false). The S3 tap counts object PUTs only,
+  # so a bucket PUT would not move a K1 or K2 trigger either (#748).
+  create_bucket: false
+  # The default: VERIFIED needs a digest derived from stored content.
+  require_strong_verification: true
+
+partitioning:
+  template: "source={source}/format={format}/"
