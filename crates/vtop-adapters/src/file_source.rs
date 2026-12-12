@@ -934,6 +934,14 @@ pub struct FileSource {
     /// a pass that reads thousands of new files looks each one up instead
     /// of scanning every cursor for each (#748).
     holders: Option<HashMap<u64, Vec<String>>>,
+    /// How many files the next read pass may read (#736), set by the engine
+    /// before each pass ([`Self::limit_next_pass`]) and used up by it. `None`
+    /// reads every file that has something new, as before.
+    pass_limit: Option<usize>,
+    /// The file the last bounded pass stopped at, first of those it left
+    /// unread: the next pass starts there, so files further down the list
+    /// are not starved by ones near the top that keep growing (#736).
+    pass_resume: Option<String>,
 }
 
 /// How many files that left their paths [`FileSource`] remembers (#748).
@@ -1318,6 +1326,8 @@ impl FileSource {
             refused_cuts: Vec::new(),
             departed: std::collections::VecDeque::new(),
             holders: None,
+            pass_limit: None,
+            pass_resume: None,
             delete_quiet: DEFAULT_DELETE_QUIET,
             #[cfg(test)]
             before_delete: None,
@@ -3314,6 +3324,28 @@ impl FileSource {
         std::mem::take(&mut self.refused_rereads)
     }
 
+    /// Let the next read pass ([`SourceAdapter::read_all_batch_candidates`])
+    /// read at most `files` files (#736); `None` for no bound. Used up by that
+    /// pass.
+    ///
+    /// WHY. A pass used to read every file that had anything new, and the
+    /// engine sealed each into a batch of its own and queued it, all in that
+    /// one pass: its in-flight bound is checked only before a pass. Against a
+    /// backlog of many small files that held every file's records, markers
+    /// and batch task in memory at once, about 17 KB a file, and a million
+    /// 4 KiB files were killed for memory on a 16 GiB host before the first
+    /// batch committed.
+    ///
+    /// A file over the bound is not opened. It reports an empty read at its
+    /// cursor, as a file skipped unchanged does, and nothing about it changes:
+    /// it is read by a later pass. Only the read of the file at its path
+    /// counts: a stat that finds a file unchanged reads nothing and is not
+    /// bounded, so an idle tree is still looked over whole every pass, and a
+    /// re-read of a range from a rotated file (#621) is never held back.
+    pub fn limit_next_pass(&mut self, files: Option<usize>) {
+        self.pass_limit = files;
+    }
+
     /// The windows a read could not rebuild as cut since the last call
     /// (#626): the engine counts each and reads on as before.
     pub fn take_refused_cuts(&mut self) -> Vec<RefusedCut> {
@@ -3480,6 +3512,7 @@ impl FileSource {
         max_records: usize,
         max_bytes: usize,
         whole_file: bool,
+        budget: Option<&std::sync::atomic::AtomicUsize>,
     ) -> (PassOutcome, bool) {
         let mut drained = false;
         if let Some(rotated) = job.rotated {
@@ -3515,6 +3548,8 @@ impl FileSource {
             Some(current) if Self::can_skip(&snapshot, &current) => {
                 PassOutcome::SkippedUnchanged(current)
             }
+            // Over the pass's bound (#736): left for a later pass, unopened.
+            _ if !take_read(budget) => PassOutcome::Deferred,
             _ => {
                 let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
                 PassOutcome::Read(
@@ -3578,7 +3613,9 @@ impl FileSource {
                 );
                 Err(error)
             }
-            PassOutcome::Nothing | PassOutcome::Deleted => Ok(Vec::new()),
+            // A deferred file reports nothing, and its cursor is untouched: it
+            // is read by a later pass from where it stands (#736).
+            PassOutcome::Nothing | PassOutcome::Deleted | PassOutcome::Deferred => Ok(Vec::new()),
         }
     }
 
@@ -4435,6 +4472,29 @@ enum PassOutcome {
     /// Deleted by `delete_after_commit` before the pass (#619): fully
     /// archived, so there was nothing left to read.
     Deleted,
+    /// Not read: the pass had read as many files as it was allowed to
+    /// (#736, [`FileSource::limit_next_pass`]). A later pass reads it.
+    Deferred,
+}
+
+/// Take one read from a pass's bound (#736); always `true` with none. A
+/// compare-exchange loop rather than `fetch_update`, which is deprecated on
+/// current stable while its replacement is newer than the MSRV.
+fn take_read(budget: Option<&std::sync::atomic::AtomicUsize>) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(budget) = budget else {
+        return true;
+    };
+    let mut left = budget.load(Ordering::Relaxed);
+    loop {
+        if left == 0 {
+            return false;
+        }
+        match budget.compare_exchange_weak(left, left - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => left = now,
+        }
+    }
 }
 
 #[async_trait]
@@ -4622,7 +4682,8 @@ impl SourceAdapter for FileSource {
         self.holders = None;
         let job = self.read_job(&path);
         let start = job.start;
-        let (outcome, drained) = Self::run_job(job, max_records, max_bytes, self.whole_file).await;
+        let (outcome, drained) =
+            Self::run_job(job, max_records, max_bytes, self.whole_file, None).await;
         let mut reads = self.apply_outcome(&path, start, outcome, drained)?;
         self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes)
             .await;
@@ -4691,23 +4752,62 @@ impl SourceAdapter for FileSource {
         }
         self.reached_cut.clear();
         self.holders = None;
-        let jobs: Vec<(usize, ReadJob)> = sources
+        let mut jobs: Vec<(usize, ReadJob)> = sources
             .iter()
             .enumerate()
             .filter(|(i, _)| !deleted.contains(i))
             .map(|(i, s)| (i, self.read_job(&s.source_name)))
             .collect();
+        // A bounded pass (#736) starts where the last one stopped, so every
+        // file with something new gets its turn however many there are. The
+        // outcomes are put back in source order below, so only the order the
+        // reads are started in (and so which take the bound) changes.
+        let limit = self.pass_limit.take();
+        let resume_at = self.pass_resume.take().and_then(|resume| {
+            jobs.iter()
+                .position(|(i, _)| sources[*i].source_name == resume)
+        });
+        if let Some(at) = resume_at {
+            jobs.rotate_left(at);
+        }
+        let budget = limit.map(std::sync::atomic::AtomicUsize::new);
+        let budget = budget.as_ref();
 
-        let mut results: Vec<(usize, String, u64, PassOutcome, bool)> =
-            futures::stream::iter(jobs.into_iter().map(|(i, job)| async move {
-                let (path, start) = (job.path.clone(), job.start);
-                let (outcome, drained) =
-                    Self::run_job(job, max_records, max_bytes, whole_file).await;
-                (i, path, start, outcome, drained)
-            }))
+        let mut results: Vec<(usize, usize, String, u64, PassOutcome, bool)> =
+            futures::stream::iter(jobs.into_iter().enumerate().map(
+                |(order, (i, job))| async move {
+                    let (path, start) = (job.path.clone(), job.start);
+                    let (outcome, drained) =
+                        Self::run_job(job, max_records, max_bytes, whole_file, budget).await;
+                    (i, order, path, start, outcome, drained)
+                },
+            ))
             .buffer_unordered(FILE_READ_CONCURRENCY)
             .collect()
             .await;
+        // The first file, in the order the reads were started, that the bound
+        // left unread: the next pass starts with it.
+        let deferred = results
+            .iter()
+            .filter(|(.., outcome, _)| matches!(outcome, PassOutcome::Deferred))
+            .count();
+        self.pass_resume = results
+            .iter()
+            .filter(|(.., outcome, _)| matches!(outcome, PassOutcome::Deferred))
+            .min_by_key(|(_, order, ..)| *order)
+            .map(|(_, _, path, ..)| path.clone());
+        if deferred > 0 {
+            tracing::debug!(
+                deferred,
+                limit = limit.unwrap_or_default(),
+                "file_cycle_deferred: files with new data left for a later pass, which bounds \
+                 what one pass holds in memory"
+            );
+        }
+        let mut results: Vec<(usize, String, u64, PassOutcome, bool)> = results
+            .into_iter()
+            .map(|(i, _, path, start, outcome, drained)| (i, path, start, outcome, drained))
+            .collect();
         results.extend(deleted.into_iter().map(|i| {
             (
                 i,
@@ -6875,6 +6975,102 @@ mod tests {
                 "no re-read after cursor advance"
             );
         }
+    }
+
+    /// The sources of a pass whose read returned records.
+    fn sources_read(report: &AdapterReadReport) -> Vec<usize> {
+        report
+            .outcomes
+            .iter()
+            .filter(|o| {
+                o.result
+                    .as_ref()
+                    .is_ok_and(|reads| reads.iter().any(|read| !read.records.is_empty()))
+            })
+            .map(|o| o.source_index)
+            .collect()
+    }
+
+    /// #736: a pass read every file with new data, and the engine held them
+    /// all at once; a million small files ran a 16 GiB host out of memory. A
+    /// bounded pass reads at most its bound, leaves the other files' cursors
+    /// where they were, and the next pass starts with the first file it left.
+    /// Files that keep growing take their share of each pass, and the rest
+    /// still get theirs.
+    #[tokio::test]
+    async fn a_bounded_pass_reads_its_bound_and_later_passes_take_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = (0..10)
+            .map(|n| {
+                let path = dir.path().join(format!("f{n:02}.log"));
+                std::fs::write(&path, format!("file-{n}\n")).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+
+        fs.limit_next_pass(Some(4));
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.outcomes.len(),
+            10,
+            "one outcome per source, read or not"
+        );
+        let first = sources_read(&report);
+        assert_eq!(first.len(), 4, "a pass bounded to 4 read {first:?}");
+        // A file left unread is untouched: its cursor has not moved, and the
+        // next pass starts with the first of them.
+        let resume = fs
+            .pass_resume
+            .clone()
+            .expect("a bounded pass names where to go on");
+        let left = paths.iter().position(|p| *p == resume).unwrap();
+        assert!(
+            !first.contains(&left),
+            "the pass resumes at {resume}, which it read"
+        );
+        assert_eq!(
+            fs.cursors[&resume].read_byte, 0,
+            "a deferred file's cursor moved"
+        );
+
+        // Two files keep growing. Each pass reads at most 4, and the eight
+        // that do not grow are all read by the third pass.
+        let mut read: std::collections::BTreeSet<usize> = first.into_iter().collect();
+        for pass in 1..=3 {
+            for path in &paths[..2] {
+                let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                writeln!(f, "more-{pass}").unwrap();
+            }
+            fs.limit_next_pass(Some(4));
+            let report = fs
+                .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let this = sources_read(&report);
+            assert!(
+                this.len() <= 4,
+                "pass {pass} read {this:?} with a bound of 4"
+            );
+            read.extend(this);
+        }
+        assert_eq!(read.len(), 10, "files never read in four passes: {read:?}");
+
+        // The bound is used up by its pass: an unbounded one reads every
+        // file with new data, as before.
+        for path in &paths {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "last").unwrap();
+        }
+        let report = fs
+            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(sources_read(&report).len(), 10);
     }
 
     // ---- rotation and truncation (#558) -------------------------------------

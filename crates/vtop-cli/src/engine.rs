@@ -54,6 +54,23 @@ use crate::verification_mode::{self, Recheck};
 /// fast. Renewal-per-transition can shorten this later if needed.
 const LEASE_TTL_SECS: i64 = 600;
 
+/// How many file sources with new data one read pass may hold between read
+/// and settlement, counting those already buffered or in flight (#736).
+///
+/// A pass used to read every file that had anything new and seal each into a
+/// batch with a task of its own, in that one pass: the in-flight bound
+/// ([`Engine::inflight_is_full`]) is checked only before a pass, so it never
+/// saw them. Each held its records, its markers, its window and a spawned
+/// task, about 17 KB for a 4 KiB file, and the rows of every one were written
+/// before the first could settle. 100,000 small files peaked at 1.73 GB and a
+/// million were killed for memory on a 16 GiB host with none committed (the
+/// scale benchmark, `benchmarks/scale`). With the bound, a pass reads at most
+/// this many and the rest wait for later passes, which reach them in turn.
+///
+/// Large enough that one pass's discovery of a big tree, which every pass
+/// pays whatever it reads, stays a small part of the work it hands on.
+const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
+
 /// Outcome of processing a single batch.
 #[derive(Debug, Clone)]
 pub struct BatchOutcome {
@@ -3440,6 +3457,10 @@ pub struct Engine {
     /// task is withdrawn there, so a narrower width holds for the batches
     /// already queued behind the slots as well as for the next ones.
     upload_slots_debt: Arc<AtomicUsize>,
+    /// How many file sources with new data a read pass may hold, buffered
+    /// and in flight together ([`MAX_FILE_SOURCES_PER_PASS`], #736). A field
+    /// so a test can make it small.
+    file_sources_per_pass: usize,
     /// Exclusive work-dir lock held for the engine's lifetime (#66).
     /// Held only by [`Engine::new_exclusive`] instances; empty for read-only
     /// construction (#66).
@@ -3926,6 +3947,7 @@ impl Engine {
             upload_slots_size,
             width_seen: (0, 0),
             upload_slots_debt: Arc::new(AtomicUsize::new(0)),
+            file_sources_per_pass: MAX_FILE_SOURCES_PER_PASS,
             _instance_locks: Vec::new(),
         })
     }
@@ -4494,6 +4516,12 @@ impl Engine {
                 cap.saturating_mul(self.config.batching.max_bytes),
             )
         };
+        // Bound what this pass reads (#736): the files already buffered or in
+        // flight count against it, so what a pass adds is bounded and so is
+        // what passes add up to while earlier batches are still on the wire.
+        if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
+            files.limit_next_pass(Some(self.file_read_room(source_type)));
+        }
         let read_started = Instant::now();
         match adapter
             .read_all_batch_candidates(
@@ -4981,6 +5009,23 @@ impl Engine {
         let batches = self.inflight.get(source_type).map_or(0, VecDeque::len);
         batches >= self.upload_width().max(1).saturating_mul(2)
             || self.inflight_bytes(source_type) >= self.inflight_byte_budget()
+    }
+
+    /// How many file sources the next read pass may read (#736): the bound
+    /// less the sources of `source_type` already buffered or in flight, and at
+    /// least one, so a pass always moves something on. Buffers seal on their
+    /// age whether or not their files are read, and in-flight batches settle,
+    /// so the room comes back.
+    fn file_read_room(&self, source_type: &SourceType) -> usize {
+        let buffered = self
+            .pending
+            .iter()
+            .filter(|((st, _), buf)| st == source_type && !buf.is_empty())
+            .count();
+        let in_flight = self.inflight.get(source_type).map_or(0, VecDeque::len);
+        self.file_sources_per_pass
+            .saturating_sub(buffered.saturating_add(in_flight))
+            .max(1)
     }
 
     /// Bytes held by the batches of `source_type` that have not settled.
@@ -9557,6 +9602,71 @@ mod tests {
         }
         let len = std::fs::metadata(dir.path().join("in.log")).unwrap().len() as i128;
         assert_committed_without_a_gap("after the stall", &engine, len).await;
+    }
+
+    /// #736: one pass read every file with new data and sealed each into a
+    /// batch with a task of its own, whatever was already in flight: the
+    /// in-flight bound is checked only before a pass. A backlog of many small
+    /// files was then held in memory all at once, and a million 4 KiB files
+    /// were killed for memory on a 16 GiB host before any committed. A pass
+    /// now holds at most `file_sources_per_pass` files, buffered and in
+    /// flight together, and later passes archive the rest.
+    #[tokio::test]
+    async fn a_pass_holds_at_most_its_bound_of_files_and_later_passes_archive_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..12 {
+            std::fs::write(src.join(format!("f{n:02}.log")), format!("line {n}\n")).unwrap();
+        }
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        // Each file's one line seals its own batch at once.
+        cfg.batching.max_records = 1;
+        cfg.batching.max_batch_age_seconds = 3_600;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let store = GatedObjects::new();
+        engine.backend = store.clone();
+        engine.file_sources_per_pass = 4;
+        // Every object put waits: nothing settles while the pass runs, and
+        // the width (8) leaves the in-flight bound (16 batches) out of it.
+        let gate = store.gate("");
+        engine.run_source(SourceType::File, false).await.unwrap();
+        let in_flight = engine
+            .inflight
+            .get(&SourceType::File)
+            .map_or(0, VecDeque::len);
+        let buffered = engine.pending.values().filter(|b| !b.is_empty()).count();
+        assert_eq!(
+            in_flight + buffered,
+            4,
+            "one pass over 12 new files held {in_flight} in flight and {buffered} buffered, with a \
+             bound of 4"
+        );
+        gate.add_permits(1_000);
+        for _ in 0..20 {
+            let _ = engine.run_source(SourceType::File, true).await;
+        }
+        let committed: std::collections::BTreeSet<String> = engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.state == BatchState::SourceCommitted)
+            .map(|b| b.source_name)
+            .collect();
+        assert_eq!(
+            committed.len(),
+            12,
+            "later passes must archive every file the bound left: committed {committed:?}"
+        );
     }
 
     /// Review of #895: batch tasks answer between cycles, so a throttle can

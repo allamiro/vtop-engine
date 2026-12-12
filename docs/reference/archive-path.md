@@ -43,6 +43,15 @@ Only `VERIFIED → SOURCE_COMMITTED` reaches the commit. Transitions such as
 | **File** | path, inode, byte range | Reads append-only files line-oriented, or whole-file for binary/compressed sources (`whole_file`). Partial trailing lines are not committed. Replay resumes from the last safe byte offset. A whole-file read archives the file as far as it has been written, and bytes added later go into further objects for the later ranges, so files should be dropped atomically (written elsewhere on the same filesystem, then renamed into place); a file larger than `batching.max_bytes` is refused. |
 | **Syslog spool** | spool ID, byte range | Treats rsyslog or syslog-ng spool files as append-only inputs. External collectors own syslog delivery; VTOP owns batching, upload, verification, replay, and commit safety. |
 
+A file source reads at most 4,096 files with new data in one pass, counting
+the files whose batches are still buffered or in flight. Every pass still
+looks over every matched file (a file found unchanged costs a `stat`, not a
+read), and the files over the bound are read by later passes, starting where
+the last pass stopped, so a backlog of many small files is archived a slice at
+a time instead of being held in memory all at once. `vtopctl process-once`
+makes one such pass, so against a larger backlog it archives the first 4,096
+and the next run goes on from there.
+
 ## Format detection
 
 When a stream does not explicitly define a format in
