@@ -2,7 +2,15 @@
 //! every storage operation and during every write at every byte cut. After
 //! reopening, each producer's durable epoch must be exactly a prefix of the
 //! accepted history (old or new value, never an invented one), acknowledged
-//! epochs must survive, and torn entries must be detected as corruption.
+//! epochs must survive, and the journal must reopen and take new epochs:
+//! every crash point brings the node back (#727).
+//!
+//! A torn write used to be refused as corruption at the next open. A crash or
+//! a full disk in the middle of an `accept` then kept the node down until an
+//! operator intervened: in the 7-day soak data-1 stayed down for 6.5 days.
+//! The torn part was never acknowledged, so the open now cuts it off; real
+//! corruption (a bad checksum in a whole entry) is still refused, and the
+//! unit tests beside the journal check that.
 
 use std::path::Path;
 use uuid::Uuid;
@@ -57,6 +65,36 @@ fn state_matches(journal: &ProducerEpochJournal, state: &[(Uuid, u64)]) -> bool 
         .all(|(producer, _)| journal.current(*producer) == expected.get(producer).copied())
 }
 
+/// The node comes back: the reopened journal admits a producer it has never
+/// seen, still fences a stale epoch, and the next open reads both back.
+fn takes_new_epochs(env: &Env, mut journal: ProducerEpochJournal, context: &str) {
+    let newcomer = Uuid::from_u128(23);
+    journal.accept(newcomer, 1).unwrap_or_else(|error| {
+        panic!("the reopened journal refused a new epoch ({context}): {error}")
+    });
+    let held: Vec<(Uuid, u64)> = accepts()
+        .iter()
+        .filter_map(|(producer, _)| journal.current(*producer).map(|epoch| (*producer, epoch)))
+        .collect();
+    drop(journal);
+    let mut again = ProducerEpochJournal::open_in(env, JOURNAL_PATH)
+        .unwrap_or_else(|error| panic!("the second reopen failed ({context}): {error}"));
+    assert_eq!(again.dropped_torn_bytes(), 0, "{context}");
+    assert_eq!(again.current(newcomer), Some(1), "{context}");
+    for (producer, epoch) in held {
+        assert_eq!(again.current(producer), Some(epoch), "{context}");
+        if epoch > 0 {
+            assert!(
+                matches!(
+                    again.accept(producer, epoch - 1),
+                    Err(BrokerError::ProducerFenced { .. })
+                ),
+                "a stale epoch was not fenced after the second reopen ({context})"
+            );
+        }
+    }
+}
+
 fn verify_reopened(journal: &ProducerEpochJournal, acked: &[(Uuid, u64)], context: &str) {
     let matched = allowed_states()
         .iter()
@@ -107,16 +145,20 @@ fn epoch_journal_crash_before_every_operation_preserves_exactly_the_acked_epochs
                 "stale epoch was not fenced after reopen ({context})"
             );
         }
+        takes_new_epochs(&env, journal, &context);
     }
 }
 
+/// Before #727 a torn entry was "detected corruption" and the open refused;
+/// against that code this sweep fails at the first torn byte of an entry.
 #[test]
-fn epoch_journal_torn_writes_yield_old_value_new_value_or_detected_corruption() {
+fn epoch_journal_torn_writes_reopen_with_the_acked_epochs_and_take_new_ones() {
     let clean = SimStorage::new();
     clean.create_dir_all(Path::new("/log"));
     run_workload(&clean.env(SEED));
     let trace = clean.trace();
 
+    let mut torn_entries = 0;
     for entry in trace
         .iter()
         .filter(|entry| entry.kind == TraceKind::HandleWrite)
@@ -137,35 +179,32 @@ fn epoch_journal_torn_writes_yield_old_value_new_value_or_detected_corruption() 
             assert!(sim.has_crashed(), "{context}");
             sim.reboot();
 
-            let is_entry_write = entry.len == EPOCH_ENTRY_BYTES;
-            match ProducerEpochJournal::open_in(&env, JOURNAL_PATH) {
-                Ok(journal) => {
-                    if is_entry_write {
-                        assert!(
-                            cut == 0 || cut == EPOCH_ENTRY_BYTES as usize,
-                            "torn entry was silently accepted ({context})"
-                        );
-                    }
-                    verify_reopened(&journal, &acked, &context);
+            let journal =
+                ProducerEpochJournal::open_in(&env, JOURNAL_PATH).unwrap_or_else(|error| {
+                    panic!("a torn write left a journal that refuses to open ({context}): {error}")
+                });
+            verify_reopened(&journal, &acked, &context);
+            let partial = cut > 0 && cut < entry.len as usize;
+            if partial {
+                // The fragment is what the open cut off, and the write it
+                // belonged to was never acknowledged: the durable epochs are
+                // exactly the acknowledged ones.
+                assert_eq!(journal.dropped_torn_bytes(), cut as u64, "{context}");
+                assert!(
+                    state_matches(&journal, &acked),
+                    "a torn write's epoch was read back ({context})"
+                );
+                if entry.len == EPOCH_ENTRY_BYTES {
+                    torn_entries += 1;
                 }
-                Err(BrokerError::EpochJournalCorrupt(_)) => {
-                    assert!(
-                        !is_entry_write || (cut > 0 && cut < EPOCH_ENTRY_BYTES as usize),
-                        "intact journal reported corrupt ({context})"
-                    );
-                    // Detection never destroys acknowledged entries: every
-                    // acked entry was synced before the torn write started.
-                    if !acked.is_empty() {
-                        let durable = sim.snapshot();
-                        let bytes = &durable.files[&Path::new(JOURNAL_PATH).to_path_buf()];
-                        assert!(
-                            bytes.len() as u64 >= 10 + acked.len() as u64 * EPOCH_ENTRY_BYTES,
-                            "acked entries missing from durable journal ({context})"
-                        );
-                    }
-                }
-                Err(other) => panic!("unexpected reopen error ({context}): {other}"),
+            } else {
+                assert_eq!(journal.dropped_torn_bytes(), 0, "{context}");
             }
+            takes_new_epochs(&env, journal, &context);
         }
     }
+    assert!(
+        torn_entries > 0,
+        "the sweep never tore an epoch entry; the workload no longer writes one"
+    );
 }

@@ -6,7 +6,9 @@
 //! gap-free prefix of the group ending on a record boundary, and every
 //! request that was acknowledged before the crash is in it. Nothing is
 //! acknowledged before the group's final barrier, so an acknowledged member
-//! means the whole group survived.
+//! means the whole group survived. The producer epoch journal the group
+//! writes to reopens after every one of those crashes, holding the epoch of
+//! every acknowledged member (#727).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -164,6 +166,22 @@ fn check(env: &Env, acked: &BTreeSet<u128>, context: &str) {
             members.contains(member),
             "member {member} was acknowledged and is missing after recovery ({context}): \
              recovered {log:?}"
+        );
+    }
+    // The producer epoch journal the group wrote to must reopen too (#727).
+    // A crash in the middle of an epoch entry used to leave one that refused
+    // to open, and nothing here reopened it, so the sweep passed over a node
+    // that could never start again. An acknowledged member's epoch was
+    // fsynced before its record was acknowledged, so it is still there.
+    let epochs = ProducerEpochJournal::open_in(env, Path::new("/range").join("epochs"))
+        .unwrap_or_else(|error| {
+            panic!("the producer epoch journal refuses to reopen ({context}): {error}")
+        });
+    for member in acked {
+        assert_eq!(
+            epochs.current(Uuid::from_u128(0xB0 + member)),
+            Some(1),
+            "member {member} was acknowledged and its producer epoch is missing ({context})"
         );
     }
 }
