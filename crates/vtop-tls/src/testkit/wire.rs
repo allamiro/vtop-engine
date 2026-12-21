@@ -186,15 +186,11 @@ fn extensions(cursor: &mut Cursor<'_>) -> Option<Vec<(u16, Vec<u8>)>> {
 }
 
 fn u16_list(bytes: &[u8]) -> Option<Vec<u16>> {
-    if bytes.len() % 2 != 0 {
+    let (pairs, odd) = bytes.as_chunks::<2>();
+    if !odd.is_empty() {
         return None;
     }
-    Some(
-        bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect(),
-    )
+    Some(pairs.iter().map(|&pair| u16::from_be_bytes(pair)).collect())
 }
 
 /// What a ClientHello offered for key exchange.

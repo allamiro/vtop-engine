@@ -366,9 +366,7 @@ impl ServerSide {
         }
         let mut bytes = bytes;
         if self.preamble_pending {
-            let Some((&answer, rest)) = bytes.split_first() else {
-                return None;
-            };
+            let (&answer, rest) = bytes.split_first()?;
             self.preamble_pending = false;
             match answer {
                 b'S' => bytes = rest,
