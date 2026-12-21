@@ -72,6 +72,27 @@ Every boundary above, and the cluster planes and the Kafka gateway the table onl
 
 ## 2. Transport security
 
+### Key exchange offered by each TLS client
+
+What each TLS client offers in its ClientHello today, and whether the engine
+records what was negotiated. "Hybrid" is the post-quantum hybrid group
+X25519MLKEM768 (ML-KEM-768 combined with X25519). It is negotiated only under
+TLS 1.3, and only when the other end supports it. Otherwise the handshake
+completes on a classical group. None of these clients can be told to refuse a
+classical handshake today.
+
+| Connection | TLS stack | Groups offered, most preferred first | Negotiated group recorded? |
+|---|---|---|---|
+| Kafka source | librdkafka with the OpenSSL it is built with (3.6.3, vendored) | OpenSSL's default: X25519MLKEM768, then X25519 (a key share for each), then P-256, X448, P-384, P-521, ffdhe2048, ffdhe3072. VTOP sets no curve list. | No |
+| S3 upload | AWS SDK default client: rustls with aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 | No |
+| PostgreSQL state store | sqlx with rustls on ring | P-384, X25519, P-256 (ring has no ML-KEM); never the hybrid group | No |
+| Cluster planes (admin, Raft peer, replica, native) | rustls with aws-lc-rs, TLS 1.3 only | X25519MLKEM768, X25519, P-256 (§16.2) | No |
+| OTLP export | rustls with aws-lc-rs (the `/metrics` TLS listener uses the same provider) | X25519MLKEM768, X25519, P-256 ([OpenTelemetry export](#opentelemetry-export-683)) | No |
+
+The Kafka, S3 and PostgreSQL rows come from the libraries' defaults, not from
+VTOP code, so a dependency bump can change them. The cluster-plane and OTLP
+order is set in VTOP and pinned by tests (§16.2).
+
 ### TLS for Kafka
 
 - Connections to Kafka brokers **SHOULD** use TLS.
@@ -84,17 +105,44 @@ Every boundary above, and the cluster planes and the Kafka gateway the table onl
   hostname that resolves to loopback is not recognised as loopback, so it is
   warned about.
 - Certificate validation **SHOULD** be enabled; disabling validation **MUST** be an explicit, logged, non-default configuration.
+- Key exchange. The Kafka client is librdkafka, built from source against
+  OpenSSL 3.6.3, which is also built from source and compiled into the
+  binary (`rdkafka` feature `ssl-vendored`; `openssl-src` 300.6.1+3.6.3 in
+  `Cargo.lock`, since #677). The binaries do not load the host's OpenSSL.
+  librdkafka passes a curve list to OpenSSL only when `ssl.curves.list` is
+  set, and VTOP never sets it, so the ClientHello carries OpenSSL 3.6's
+  default group list. That list starts with X25519MLKEM768 and sends key
+  shares for both X25519MLKEM768 and X25519. A broker whose TLS stack lacks
+  the hybrid group therefore completes on X25519 without a HelloRetryRequest,
+  and a TLS 1.2 broker negotiates a classical group. The engine does not
+  record which group a broker chose. A packager build with
+  `OPENSSL_NO_VENDOR=1` links the system OpenSSL instead. OpenSSL 1.1.1 and
+  3.0 to 3.4 have no ML-KEM, so such a build offers classical groups only.
 
 ### TLS for S3-compatible endpoints
 
 - Connections to S3-compatible object storage endpoints **SHOULD** use TLS (HTTPS).
 - Custom CA bundles **MAY** be supplied for private/self-hosted endpoints, through `SSL_CERT_FILE` or `SSL_CERT_DIR` in the engine's environment; there is no setting that turns certificate verification off ([Store credentials, private CAs and proxies](deploy/store-identity.md)).
+- Key exchange. The S3 client is the AWS SDK's default HTTPS client
+  (`aws-smithy-http-client` 1.1.13), which builds rustls 0.23 on rustls's
+  `aws_lc_rs::default_provider()` and keeps its key-exchange groups. In
+  rustls 0.23.48 and 0.23.49 they are X25519MLKEM768, P-384, X25519 and P-256, so the
+  hybrid group is offered first by default. VTOP installs no HTTP client of
+  its own for the default `tcp_tls` transport and does not set the order. A
+  rustls or SDK bump can change it. The SDK exposes no TLS state for a
+  connection, so the engine does not record which group the endpoint chose.
 
 ### TLS for PostgreSQL state stores
 
 - PostgreSQL over a Unix socket or loopback address **MAY** use plaintext for local development and CI.
 - Every non-loopback PostgreSQL connection **MUST** use `sslmode=verify-full`, which verifies both the issuing CA and the database hostname.
 - A private database CA **MUST** be supplied with `sslrootcert` when it is not in the bundled public trust roots. `sslmode=require` and `verify-ca` are rejected for remote databases because they do not provide the required hostname verification.
+- Key exchange. The PostgreSQL client is sqlx with its `tls-rustls-ring-webpki`
+  stack (`crates/vtop-state/Cargo.toml`), which builds rustls on ring's
+  default provider. ring has no ML-KEM, so the client offers only P-384,
+  X25519 and P-256 (the ring order in rustls 0.23.48 and 0.23.49) and never negotiates a
+  post-quantum group, whatever the server supports. sqlx accepts no rustls configuration from its caller, so
+  VTOP cannot change the offer without changing sqlx's TLS feature.
 
 ### OpenTelemetry export (#683)
 
@@ -963,10 +1011,10 @@ flagged and collected below the tables.
 | Family | Stack | Function | Class |
 |---|---|---|---|
 | Cluster-plane TLS (admin, Raft peer, replica, native client; each plane's transport is a node config knob defaulting to TLS; plaintext is selectable per plane, loopback-only unless named, and confidentiality holds only on the planes left at `tls`, §2) | rustls 0.23, **aws-lc-rs pinned at every construction site** (`vtop_meta::transport::tls::crypto_provider`), TLS 1.3 only, mutual; key exchange offers the hybrid post-quantum group X25519MLKEM768 first, then X25519 and P-256, so a peer on a release without the hybrid group still completes on X25519 with no HelloRetryRequest (P-384 is not offered: a rustls 0.23.49 server ranks it above X25519 and would draw such a peer onto it after a retry); CN identity via `x509-parser` after chain validation on the admin, Raft-peer and replica planes — and, on the native-client plane, the leaf CN must equal the node's `principal_id` (Q3 below) | peer authentication, confidentiality; authorization input where the CN is read (CN is a Raft **safety** input on the peer plane) — a native session is admitted only for the configured principal and only on the certificate issued to it | security function |
-| Kafka source transport | librdkafka (vendored C, cmake) + **system OpenSSL** (`ssl`) + **system Cyrus SASL** (`sasl`) | broker TLS + SASL auth; plaintext unless configured (SHOULD-level, §2); missing password env is a hard startup error, never a silent downgrade | security function |
-| S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
+| Kafka source transport | librdkafka (vendored C, cmake) + **OpenSSL 3.6.3 built from source and compiled in** (`ssl-vendored`, `openssl-src` 300.6.1, since #677; `OPENSSL_NO_VENDOR=1` links the system OpenSSL instead); SASL PLAIN, SCRAM and OAUTHBEARER built into librdkafka, **system Cyrus SASL** only for GSSAPI with the opt-in `kafka-gssapi` feature; key exchange is OpenSSL's default list, X25519MLKEM768 first with an X25519 share beside it, because VTOP sets no `ssl.curves.list` (§2); the negotiated group is not recorded | broker TLS + SASL auth; plaintext unless configured (SHOULD-level, §2); missing password env is a hard startup error, never a silent downgrade | security function |
+| S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; key exchange is rustls's aws-lc-rs default (0.23.48 and 0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is first by default, set by the SDK and rustls rather than VTOP, and the negotiated group is not recorded (the SDK exposes no TLS state, §2); SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
 | OpenTelemetry export (off until configured, #683) | opentelemetry-otlp (traces) and opentelemetry-proto (metrics), HTTP/protobuf over the hyper 1 + hyper-rustls client already in the tree; rustls 0.23 with **aws-lc-rs pinned** at its one construction site (`crates/vtop-observe/src/otel/http.rs`, provider from `crates/vtop-observe/src/tls.rs`, which the `/metrics` TLS endpoint uses too), X25519MLKEM768 offered first, system roots | collector TLS for `https://` endpoints (verification not disableable); authentication only as the operator's `OTEL_EXPORTER_OTLP_HEADERS` | security function |
-| Postgres state store (`--features postgres`) | sqlx with `tls-rustls-ring-webpki` (the one place the workspace picks the stack); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
+| Postgres state store (`--features postgres`) | sqlx with `tls-rustls-ring-webpki` (the one place the workspace picks the stack), so rustls on **ring**, whose key exchange is P-384, X25519 and P-256 only: no ML-KEM, never a post-quantum group (§2); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
 | Release supply chain | cosign keyless (Sigstore), SPDX SBOM, provenance, SHA256SUMS | image + artifact authenticity; SHA256SUMS alone is integrity only, and the release notes say so | security function |
 | Test-only material | `rcgen` (dev-deps), ECDSA P-256 + SHA-256 cert minting in `gen-certs.sh` / `k8s-smoke.sh`, PEM key loading (`TlsMaterial::from_pem_files`) as the production ingestion boundary | throwaway harness PKI; production operators bring their own PEM | security function (test scope) |
 
@@ -985,7 +1033,9 @@ helper rather than taken from rustls, whose default order changes with
 crate features and versions, and a test pins it. This TLS is **not** a
 FIPS-validated module: the default aws-lc-rs build is not aws-lc's FIPS
 build (`aws-lc-fips-sys`, a different native build), and no FIPS claim is
-made for any TLS plane. First-party code contains **no HMAC, no SHA-1, no MD5**;
+made for any TLS plane. The AWS SDK's S3 client is not built through
+that helper: it keeps rustls's default order (§2), which no VTOP test
+pins. First-party code contains **no HMAC, no SHA-1, no MD5**;
 those appear only inside the delegated stacks above. Of the delegated
 stacks, only the Postgres client will actually execute MD5 as an
 authentication primitive, and only when the server requests it. Closing
