@@ -682,10 +682,11 @@ impl FencingEpochJournal {
                 "warning: fencing-epoch journal {} ended in a partial entry ({} bytes at byte \
                  {valid_bytes}), left by an append that a crash or a full disk cut short. That \
                  append never completed, so the node removed the bytes, kept the {whole} whole \
-                 entries before them, and is starting normally. Nothing to do, unless the disk \
-                 is still full: then free space (#727)",
+                 {} before them, and is starting normally. Nothing to do, unless the disk is \
+                 still full: then free space (#727)",
                 path.display(),
-                len - valid_bytes
+                len - valid_bytes,
+                if whole == 1 { "entry" } else { "entries" },
             );
         }
         file.seek(SeekFrom::End(0))
