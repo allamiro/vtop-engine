@@ -17,10 +17,12 @@ on:
 permissions:
   contents: read
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   pins:
     name: every S3 server image pin resolves
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

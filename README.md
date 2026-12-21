@@ -189,7 +189,7 @@ Data, latency and consume results: [kafka-comparison.md](docs/benchmarks/kafka-c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/card-tested-dark.svg">
-  <img alt="Tested against: Apache Kafka 3.7.2 to 4.4.0 (8 releases, live-broker tests, nightly); Apache Kafka 4.3.2 (benchmarks); Apache Kafka 4.3.1 (Docker lab and live-broker tests in CI); Kafka JVM client 4.3.2 (benchmarks); librdkafka 2.16.0 (the engine's Kafka source); PostgreSQL 14 to 18 (5 majors, state-store tests, nightly); MinIO RELEASE.2025-09-07T16-13-09Z (Docker lab and live S3 tests in CI); AWS S3 as of 2026-11-23 (S3 compatibility matrix); Zenko CloudServer 9.5.5 (S3 compatibility matrix); Garage v2.5.0 (S3 compatibility matrix); RustFS 1.0.5 (S3 compatibility matrix); SeaweedFS 4.53 (S3 compatibility matrix); Versity S3 Gateway v1.11.0 (S3 compatibility matrix)." src="docs/assets/readme/card-tested-light.svg" width="600">
+  <img alt="Tested against: Apache Kafka 3.7.2 to 4.4.0 (8 releases, live-broker tests, nightly); Apache Kafka 4.3.2 (benchmarks); Apache Kafka 4.3.1 (Docker lab and live-broker tests in CI); Kafka JVM client 4.3.2 (benchmarks); librdkafka 2.16.0 (the engine's Kafka source); PostgreSQL 15 to 18 (4 majors, state-store tests, nightly); MinIO RELEASE.2025-09-07T16-13-09Z (Docker lab and live S3 tests in CI); AWS S3 as of 2026-11-23 (S3 compatibility matrix); Zenko CloudServer 9.5.5 (S3 compatibility matrix); Garage v2.5.0 (S3 compatibility matrix); RustFS 1.0.5 (S3 compatibility matrix); SeaweedFS 4.53 (S3 compatibility matrix); Versity S3 Gateway v1.11.0 (S3 compatibility matrix)." src="docs/assets/readme/card-tested-light.svg" width="600">
 </picture>
 
 ---
@@ -344,7 +344,7 @@ The limits that matter most when evaluating it:
   million files is built, and no run is committed
   ([sizing](docs/operate/sizing.md)).
 
-Data-safety bugs were still being found as late as November 2026; each one is
+Data-safety bugs were still being found as late as December 2026; each one is
 in the [data-safety register](docs/reference/data-safety-register.md). Keep the
 source data until a scrub of the archive passes.
 
@@ -409,7 +409,7 @@ If you use VTOP Engine in research, please cite it. GitHub's **Cite this reposit
   author  = {Suliman, Tamir},
   title   = {{VTOP Engine: Verified Telemetry Object Protocol Engine}},
   year    = {2026},
-  version = {0.12.0-rc.2},
+  version = {0.12.0-rc.4},
   url     = {https://github.com/allamiro/vtop-engine},
   license = {AGPL-3.0-only}
 }

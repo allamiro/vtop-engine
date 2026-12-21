@@ -16,6 +16,10 @@ right in Python than in shell, and that the evaluator must agree with:
   shim-source   the clock-skew shim's C source, read out of live-chaos
                 scenario 07 the way the engine soak reads it
   field         print one value out of the profile, for the shell
+  binaries      record what the run runs, as binaries.json: a release's tag
+                and archive digest (checked against its SHA256SUMS once more,
+                so the digest recorded is one that was checked) or a build;
+                each binary's digest and version; this harness's commit
 
 Times in the records are seconds since the run started on the system's
 monotonic clock (`origin` in the run directory), which every process on the
@@ -25,9 +29,11 @@ host shares and which the clock-step fault does not move.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -436,6 +442,154 @@ def leaders(log_dir: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# What the run runs (binaries.json)
+# ---------------------------------------------------------------------------
+
+RELEASE_REPOSITORY = "allamiro/vtop-engine"
+# A final release or a release candidate: no other pre-release gates a release.
+RELEASE_TAG = re.compile(r"^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ReleaseError(Exception):
+    """The release's files do not check out, or a binary is not the release's."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def listed_digest(sums_text: str, name: str) -> str:
+    """The digest SHA256SUMS gives `name`. The release job writes
+    `<hex>  ./<name>` (sha256sum over ./*); a bare or `*`-prefixed name is
+    accepted too. Refuses a name listed other than exactly once."""
+    found = []
+    for line in sums_text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        listed = parts[1].strip().lstrip("*")
+        if listed in (name, "./" + name):
+            found.append(parts[0].lower())
+    if len(found) != 1:
+        raise ReleaseError(f"{name} is listed {len(found)} times in SHA256SUMS; it must be listed once")
+    if not SHA256_HEX.match(found[0]):
+        raise ReleaseError(f"SHA256SUMS gives {name} the digest {found[0]!r}, which is not a SHA-256")
+    return found[0]
+
+
+def verify_archive(archive: Path, sums: Path) -> str:
+    """The archive's SHA-256, when it is the one SHA256SUMS lists for it."""
+    try:
+        text = sums.read_text()
+    except OSError as error:
+        raise ReleaseError(f"cannot read {sums}: {error}") from None
+    expected = listed_digest(text, archive.name)
+    try:
+        actual = sha256_file(archive)
+    except OSError as error:
+        raise ReleaseError(f"cannot read {archive}: {error}") from None
+    if actual != expected:
+        raise ReleaseError(f"{archive.name} has sha256 {actual}; SHA256SUMS says {expected}")
+    return actual
+
+
+def binary_record(path: Path) -> dict:
+    """A binary's path, digest and what `--version` prints (None when it does not run)."""
+    try:
+        done = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=60, check=False)
+        version = done.stdout.strip().splitlines()[-1] if done.returncode == 0 and done.stdout.strip() else None
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    return {"path": str(path), "sha256": sha256_file(path), "version": version}
+
+
+def harness_commit(repo: Path = REPO_ROOT) -> dict:
+    """The commit this harness runs from, and whether the checkout differs from it."""
+
+    def git(*args: str) -> str | None:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"commit": git("rev-parse", "HEAD"), "dirty": None if status is None else bool(status)}
+
+
+def binaries_record(
+    *,
+    vtop_node: Path,
+    vtopctl: Path,
+    feature_level: int,
+    feature_level_source: str,
+    release: str | None = None,
+    target: str | None = None,
+    archive: Path | None = None,
+    sums: Path | None = None,
+    repository: str = RELEASE_REPOSITORY,
+    verified_by_fetch_release: bool = False,
+) -> dict:
+    """What binaries.json says. For a release, the archive must match its
+    SHA256SUMS line, its Sigstore bundle must sit beside it, both binaries
+    must report the tag's version, and the caller must have had
+    scripts/compat/fetch-release.sh verify the files against `repository`
+    (`verified_by_fetch_release`): this function checks the digest and the
+    versions again but not the signature, so it records a release only when
+    that verification ran."""
+    record: dict = {
+        "source": "release" if release else "build",
+        "harness": harness_commit(),
+        "feature_level": feature_level,
+        "feature_level_source": feature_level_source,
+        "vtop_node": binary_record(vtop_node),
+        "vtopctl": binary_record(vtopctl),
+        "release": None,
+    }
+    if release:
+        match = RELEASE_TAG.match(release)
+        if not match:
+            raise ReleaseError(f"{release!r} is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)")
+        if archive is None or sums is None or not target:
+            raise ReleaseError("a release record needs its target, archive and SHA256SUMS")
+        if not verified_by_fetch_release:
+            raise ReleaseError(
+                "a release record needs the files verified by scripts/compat/fetch-release.sh first "
+                "(cluster-soak.sh --release does it); this records no signature check it did not see"
+            )
+        expected_name = f"vtop-engine-{match[1]}-{target}.tar.gz"
+        if archive.name != expected_name:
+            raise ReleaseError(f"{archive.name} is not {release}'s archive for {target} ({expected_name})")
+        digest = verify_archive(archive, sums)
+        bundle = archive.with_name(archive.name + ".sigstore.json")
+        if not bundle.is_file():
+            raise ReleaseError(f"{bundle.name} is not beside {archive.name}: fetch-release.sh verifies with it")
+        for name in ("vtop_node", "vtopctl"):
+            reported = record[name]["version"]
+            if not reported or not reported.endswith(" " + match[1]):
+                raise ReleaseError(f"{record[name]['path']} reports {reported!r}, not version {match[1]}")
+        record["release"] = {
+            "tag": release,
+            "repository": repository,
+            "target": target,
+            "archive": archive.name,
+            "archive_sha256": digest,
+            "sha256sums_sha256": sha256_file(sums),
+            "sigstore_bundle_sha256": sha256_file(bundle),
+            "verified_by": "scripts/compat/fetch-release.sh: SHA256SUMS, the Sigstore bundle, the archive's layout",
+            "sigstore_identity": f"https://github.com/{repository}/.github/workflows/release.yml@refs/tags/{release}",
+        }
+    return record
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -462,7 +616,37 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("leaders")
     p.add_argument("log_dir", type=Path)
     sub.add_parser("shim-source")
+    p = sub.add_parser("binaries", help="write binaries.json: what the run runs")
+    p.add_argument("out", type=Path)
+    p.add_argument("--vtop-node", required=True, type=Path)
+    p.add_argument("--vtopctl", required=True, type=Path)
+    p.add_argument("--feature-level", required=True, type=int)
+    p.add_argument("--feature-level-source", required=True)
+    p.add_argument("--release", help="the release tag the binaries came from (vX.Y.Z or vX.Y.Z-rc.N)")
+    p.add_argument("--target", help="the release archive's target triple")
+    p.add_argument("--archive", type=Path, help="the release archive, checked against --sums")
+    p.add_argument("--sums", type=Path, help="the release's SHA256SUMS")
+    p.add_argument(
+        "--repository",
+        default=RELEASE_REPOSITORY,
+        help=f"the repository fetch-release.sh verified the release against (default {RELEASE_REPOSITORY})",
+    )
+    p.add_argument(
+        "--verified-by-fetch-release",
+        action="store_true",
+        help="scripts/compat/fetch-release.sh verified the release's files (SHA256SUMS, Sigstore bundle, layout); "
+        "required with --release",
+    )
     args = parser.parse_args(argv)
+    if (
+        args.command == "binaries"
+        and not args.release
+        and (args.archive or args.sums or args.target or args.verified_by_fetch_release)
+    ):
+        parser.error(
+            "--archive, --sums, --target and --verified-by-fetch-release describe a release: "
+            "give --release TAG with them"
+        )
     try:
         if args.command == "plan":
             for fault in build_plan(load(args.profile)):
@@ -489,6 +673,23 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(row, sort_keys=True))
         elif args.command == "shim-source":
             sys.stdout.write(soak_lab.extract_skew_shim_source())
+        elif args.command == "binaries":
+            record = binaries_record(
+                vtop_node=args.vtop_node,
+                vtopctl=args.vtopctl,
+                feature_level=args.feature_level,
+                feature_level_source=args.feature_level_source,
+                release=args.release,
+                target=args.target,
+                archive=args.archive,
+                sums=args.sums,
+                repository=args.repository,
+                verified_by_fetch_release=args.verified_by_fetch_release,
+            )
+            args.out.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    except ReleaseError as error:
+        print(f"cluster_soak: {error}", file=sys.stderr)
+        return 2
     except ProfileError as error:
         print(f"cluster_soak: {error}", file=sys.stderr)
         return 2

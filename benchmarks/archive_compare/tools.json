@@ -16,7 +16,8 @@
       "group": "vtop-bench",
       "profiles": {
         "strong": "benchmarks/archive_compare/tools/vtop/strong.yaml",
-        "verify-off": "benchmarks/archive_compare/tools/vtop/verify-off.yaml"
+        "verify-off": "benchmarks/archive_compare/tools/vtop/verify-off.yaml",
+        "verify-readback": "benchmarks/archive_compare/tools/vtop/verify-readback.yaml"
       },
       "telemetry": "no usage reporting; OpenTelemetry export off (OTEL_SDK_DISABLED=true, no endpoint set)"
     },

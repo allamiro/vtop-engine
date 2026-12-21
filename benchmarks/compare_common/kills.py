@@ -9,8 +9,8 @@ same schedule:
   object or a part; a bucket-level PUT such as CreateBucket is not counted,
   #748), counted since the tool's last (re)start; the request is never
   forwarded;
-- `K2`: right AFTER the store's answer to the Nth PUT was delivered to the
-  tool, before the tool's next request is forwarded;
+- `K2`: right AFTER the store's answer to the Nth object PUT (counted as for
+  `K1`) was delivered to the tool, before the tool's next request is forwarded;
 - `K3`: at a random time, `at_seconds` after the tool's last (re)start;
 - `K4` (spool kind): inside a rotation window the harness holds: the harness
   rotates the file at `at_seconds`, and the kill follows `window_ms` later.

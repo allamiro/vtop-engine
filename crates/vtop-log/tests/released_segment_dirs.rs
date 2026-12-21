@@ -39,6 +39,7 @@ const FLOOR: &[(&str, &[&str])] = &[
     ("v0.5.0", &["rolling", "rolling-v2"]),
     ("v0.8.0", &["rolling", "rolling-v2"]),
     ("v0.10.1", &["rolling", "rolling-v2"]),
+    ("v0.11.2", &["rolling", "rolling-v2"]),
 ];
 
 /// What the OLD phase of `scripts/upgrade-compat.sh` produces and acknowledges

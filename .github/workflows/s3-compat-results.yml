@@ -21,11 +21,13 @@ concurrency:
 permissions:
   contents: read
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   refresh:
     name: refresh the committed S3 compatibility results
     if: github.repository == 'allamiro/vtop-engine'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read

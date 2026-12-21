@@ -9,17 +9,13 @@
   padding: 2px;
 }
 
-/* Long identifiers and URLs in table cells wrap instead of widening the
-   table past the viewport; very wide tables still scroll inside their own
-   container, never the page. */
+/* Long identifiers in table cells keep their whole word: a table wider than
+   the column scrolls inside Material's own table box, never the page.
+   (`overflow-wrap: anywhere` shrank columns below their longest word and
+   split names mid-word.) */
 .md-typeset table:not([class]) td,
-.md-typeset table:not([class]) th {
-  overflow-wrap: anywhere;
-}
-.md-typeset table:not([class]) code {
-  overflow-wrap: anywhere;
-  word-break: normal;
-}
+.md-typeset table:not([class]) th { overflow-wrap: break-word; }
+.md-typeset table:not([class]) code { overflow-wrap: break-word; word-break: normal; }
 
 /* Keep the home page cards at a readable measure on wide screens. */
 .md-typeset .grid.cards > ul > li {
@@ -55,4 +51,31 @@
   .comparison table:not([class]) td:nth-child(3)::before { content: "What it needs"; }
   .comparison table:not([class]) td:nth-child(4)::before { content: "When it fails"; }
   .comparison table:not([class]) td:nth-child(5)::before { content: "When to use it"; }
+}
+
+/* Links in running text are underlined, so they are not told apart from the
+   text by colour alone (WCAG 1.4.1). Buttons, heading permalinks, the
+   page's edit icon and footnote back-links keep Material's look. */
+.md-typeset a:not(.md-button):not(.headerlink):not(.footnote-backref):not(.md-content__button) {
+  text-decoration: underline;
+  text-decoration-thickness: 0.06em;
+  text-underline-offset: 0.2em;
+}
+
+/* Material's teal accent (#00bda4) is 2.4:1 on white; links, nav items and
+   tabs take it on hover and keyboard focus. A darker teal for the light
+   scheme only (5.3:1); the dark scheme passes as it is. */
+[data-md-color-scheme="default"] {
+  --md-accent-fg-color: #00796b;
+  --md-accent-fg-color--transparent: #00796b1a;
+}
+
+/* Below the width where the drawer replaces the sidebar, breadcrumbs and the
+   drawer's links and section expanders are at least 44px tall (and the
+   expanders 44px wide), so they can be tapped. Material's root font size is
+   20px at these widths, so 2.2rem is 44px. */
+@media screen and (max-width: 76.1875em) {
+  .md-path__link { min-height: 2.2rem; }
+  .md-nav--primary .md-nav__link { min-height: 2.2rem; align-items: center; margin-top: 0; }
+  .md-nav--primary .md-nav__container > label.md-nav__link { min-width: 2.2rem; justify-content: center; }
 }

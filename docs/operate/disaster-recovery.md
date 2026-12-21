@@ -241,11 +241,17 @@ committed range.
    by default, and is refused with Object Lock):
 
    ```bash
+   # Add --object-lock-enabled-for-bucket when upload.object_lock is set;
+   # omit --create-bucket-configuration in us-east-1.
    aws s3api create-bucket --bucket <bucket> --region <region> \
-     --create-bucket-configuration LocationConstraint=<region>   # omit the last flag in us-east-1
+     --create-bucket-configuration LocationConstraint=<region>
    aws s3api put-bucket-versioning --bucket <bucket> \
      --versioning-configuration Status=Enabled
    ```
+
+   With `upload.object_lock` set, the engine uploads nothing to a bucket
+   without Object Lock: every batch fails and is read again until the bucket
+   has it.
 
 2. **Find out what is gone.**
 

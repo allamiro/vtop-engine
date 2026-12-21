@@ -106,8 +106,8 @@ async fn committed_ranges(engine: &Engine) -> Ranges {
     out
 }
 
-/// Whether `ranges` (sorted) cover `[0, len)` with no gap; with `exact`,
-/// also with no overlap.
+/// Whether `ranges` (sorted) cover `[0, len)` with no gap and nothing past
+/// `len`; with `exact`, also with no overlap.
 fn covers(ranges: &[(u64, u64)], len: u64, exact: bool) -> Result<(), String> {
     let mut at = 0;
     for &(start, end) in ranges {
@@ -116,6 +116,11 @@ fn covers(ranges: &[(u64, u64)], len: u64, exact: bool) -> Result<(), String> {
         }
         if exact && start < at {
             return Err(format!("[{start}, {at}) archived twice in {ranges:?}"));
+        }
+        if end > len {
+            return Err(format!(
+                "[{start}, {end}) extends past the file's length {len} in {ranges:?}"
+            ));
         }
         at = at.max(end);
     }

@@ -194,11 +194,18 @@ The first run, on v0.11.1 ([run 45127198938](https://github.com/allamiro/vtop-en
 `unknown` with a note for the three that only the fault-injecting multipart
 cases name (`multipart_abort`, `multipart_list_uploads`, `multipart_resume`).
 
-What the AWS run cannot do: the multipart tests that inject faults through
-a local forwarder need a plain-HTTP endpoint, so on AWS they are recorded
-`not_run`, with that reason, and the capability shows as not tested. The
-engine test's clean-up cannot bypass governance retention with this role;
-it leaves those objects to the lifecycle rule, and says so in the log. The
+The multipart tests that inject faults through a local forwarder were
+`not_run` on that run: their forwarder then needed a plain-HTTP endpoint.
+It is now the test process's HTTP proxy, so the backend signs the store's
+own host, and it relays each request to AWS over TLS, verified against the
+system trust store, with every header unchanged
+(`crates/vtop-upload/tests/live_s3_multipart_resume.rs`). The next
+release's AWS run records them; settle the three capabilities only they
+name from it.
+
+What the AWS run cannot do: the engine test's clean-up cannot bypass
+governance retention with this role; it leaves those objects to the
+lifecycle rule, and says so in the log. The
 replay-over-an-ended-lock engine test shortens a governance retention, which
 needs `s3:BypassGovernanceRetention`, so on AWS it is recorded `not_run` with
 that reason.

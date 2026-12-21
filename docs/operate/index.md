@@ -93,6 +93,16 @@ archive is complete, then the procedures you will need less often.
 
     [:octicons-arrow-right-24: Disaster recovery](disaster-recovery.md)
 
+-   **Whole-file archives**
+
+    ---
+
+    Move a finished file estate into S3 with each file's `sha256sum` proved,
+    or archive instrument data under retention with scheduled fixity checks.
+
+    [:octicons-arrow-right-24: Verified migration](verified-migration.md) ·
+    [Science archive](science-archive.md)
+
 -   **Pilot readiness and report**
 
     ---

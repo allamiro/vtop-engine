@@ -56,8 +56,9 @@ def config_drift(paths: Iterable[str], repo: str = REPO) -> list[str]:
     return [line[3:] for line in out.splitlines() if line.strip()]
 
 
-# What docker/Dockerfile builds the VTOP image from (kafka_compare.run.BUILD_INPUTS less the tool settings).
-ENGINE_INPUTS = ("crates", "Cargo.toml", "Cargo.lock", "docker")
+# What docker/Dockerfile builds the VTOP image from: kafka_compare.run.BUILD_INPUTS and lab.engine_tree() name the
+# same paths. `.cargo/config.toml` sets build flags, so a commit that changes only it is a new engine.
+ENGINE_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "docker")
 
 
 class EngineRefRefused(ValueError):
@@ -90,6 +91,16 @@ def engine_commit(repo: str = REPO, ref: str | None = None) -> str:
         raise EngineRefRefused(f"VTOP_ENGINE_REF={ref!r} ({sha[:12]}) is not the engine this checkout builds: "
                                f"{', '.join(differ)} differ from HEAD's, so the image would be misdescribed")
     return sha
+
+
+def engine_ref_refusal(repo: str = REPO) -> str | None:
+    """Why VTOP_ENGINE_REF is refused (`engine_commit`), for a runner to print and exit 2 on before any Docker work,
+    or None when it is unset or names this checkout's engine."""
+    try:
+        engine_commit(repo=repo)
+    except EngineRefRefused as exc:
+        return f"refused: {exc}"
+    return None
 
 
 def harness_commit(repo: str = REPO) -> str:
@@ -127,16 +138,16 @@ def host_label(docker_platform: str) -> str:
 
 
 def check_host_class(plan: dict[str, Any], requested: str | None, instance_type: str | None = None) -> None:
-    """Refuse a plan labelled `laptop` on a cloud instance when `--host-class` was not given (#747: the v0.11.1
-    link smoke on EC2 was recorded as `laptop`). Whether that host is `dedicated` or `hosted` is the operator's
-    statement, so it is refused, never guessed. A host whose instance type is unknown (a laptop, a non-EC2 runner,
-    `VTOP_BENCH_NO_IMDS=1`) passes."""
-    if plan.get("host_class") != "laptop" or requested:
+    """Refuse a `laptop` host class on a cloud instance (#747: the v0.11.1 link smoke on EC2 was recorded as
+    `laptop`), whether the plan says it or `--host-class laptop` does, and whether the run is new or resumed.
+    Whether that host is `dedicated` or `hosted` is the operator's statement, so it is refused, never guessed. A
+    host whose instance type is unknown (a laptop, a non-EC2 runner, `VTOP_BENCH_NO_IMDS=1`) passes."""
+    if (requested or plan.get("host_class")) != "laptop":
         return
     found = hostmeta.instance_type() if instance_type is None else instance_type
     if found and found != hostmeta.UNKNOWN:
-        raise plans.PlanRefused(f"the {plan.get('name')} plan is labelled laptop but this host is {found}; pass "
-                                "--host-class dedicated or hosted")
+        said = "--host-class laptop was given" if requested else f"the {plan.get('name')} plan is labelled laptop"
+        raise plans.PlanRefused(f"{said} but this host is {found}; pass --host-class dedicated or hosted")
 
 
 def record_configs(files: dict[str, dict[str, str]], repo: str = REPO) -> dict[str, dict[str, dict[str, str]]]:

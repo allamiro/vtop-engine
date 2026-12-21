@@ -1,0 +1,166 @@
+[kafka-compare 15:22:27] 72 result rows, projected 4.3 h at most, 2.5 h if every fixed-rate leg is on time (--max-hours 5)
+[kafka-compare 15:22:27] 1 partition(s), 16 producer(s): the end-to-end stage is measured at 1 and 1 only, so this run has none
+[kafka-compare 15:22:28] run ab-p16-v0120rc2 -> /srv/vtop/benchmarks/kafka_compare/results/ab-p16-v0120rc2 (fingerprint 40e0e4ef2d5413ad)
+[kafka-compare 15:22:28] kafka-100B: bringing the cluster up fresh
+[kafka-compare 15:22:38] kafka-100B: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 15:22:46] kafka-100B: warm-up run (not recorded)
+[kafka-compare 15:22:56] kafka-100B: saturation rep 1/3 (2000000 records)
+[kafka-compare 15:23:15] kafka-100B: -> 224058.255152 records/s
+[kafka-compare 15:23:15] kafka-100B: saturation rep 2/3 (2000000 records)
+[kafka-compare 15:23:34] kafka-100B: -> 257981.296352 records/s
+[kafka-compare 15:23:34] kafka-100B: saturation rep 3/3 (2000000 records)
+[kafka-compare 15:23:52] kafka-100B: -> 308522.9464 records/s
+[kafka-compare 15:23:52] kafka-100B: fixed rate 25% = 64495 records/s, rep 1/3
+[kafka-compare 15:24:31] kafka-100B: -> p50 5.0 ms p99 44.0 ms achieved 64361.33056808317 sustained=True
+[kafka-compare 15:24:31] kafka-100B: fixed rate 50% = 128990 records/s, rep 1/3
+[kafka-compare 15:25:10] kafka-100B: -> p50 6.0 ms p99 85.0 ms achieved 128540.27570136788 sustained=True
+[kafka-compare 15:25:10] kafka-100B: fixed rate 75% = 193485 records/s, rep 1/3
+[kafka-compare 15:25:49] kafka-100B: -> p50 5.0 ms p99 80.0 ms achieved 192395.094464 sustained=True
+[kafka-compare 15:25:49] kafka-100B: fixed rate 25% = 64495 records/s, rep 2/3
+[kafka-compare 15:26:27] kafka-100B: -> p50 5.0 ms p99 102.0 ms achieved 64390.78164613637 sustained=True
+[kafka-compare 15:26:27] kafka-100B: fixed rate 50% = 128990 records/s, rep 2/3
+[kafka-compare 15:27:06] kafka-100B: -> p50 5.0 ms p99 48.0 ms achieved 128684.5408797712 sustained=True
+[kafka-compare 15:27:06] kafka-100B: fixed rate 75% = 193485 records/s, rep 2/3
+[kafka-compare 15:27:44] kafka-100B: -> p50 6.0 ms p99 124.0 ms achieved 193010.848336 sustained=True
+[kafka-compare 15:27:44] kafka-100B: fixed rate 25% = 64495 records/s, rep 3/3
+[kafka-compare 15:28:23] kafka-100B: -> p50 5.0 ms p99 40.0 ms achieved 64147.94861237629 sustained=True
+[kafka-compare 15:28:23] kafka-100B: fixed rate 50% = 128990 records/s, rep 3/3
+[kafka-compare 15:29:02] kafka-100B: -> p50 6.0 ms p99 165.0 ms achieved 127823.77472758546 sustained=True
+[kafka-compare 15:29:02] kafka-100B: fixed rate 75% = 193485 records/s, rep 3/3
+[kafka-compare 15:29:41] kafka-100B: -> p50 6.0 ms p99 152.0 ms achieved 192506.757312 sustained=True
+[kafka-compare 15:29:47] vtop-100B-gc-off: bringing the cluster up fresh
+[kafka-compare 15:29:52] vtop-100B-gc-off: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 15:29:58] vtop-100B-gc-off: warm-up run (not recorded)
+[kafka-compare 15:30:48] vtop-100B-gc-off: saturation rep 1/3 (2000000 records)
+[kafka-compare 15:33:00] vtop-100B-gc-off: -> producer 1 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; producer 2 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; producer 3 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 130 record(s) for bench-0:120002 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye records/s
+[kafka-compare 15:33:00] vtop-100B-gc-off: saturation rep 2/3 (2000000 records)
+[kafka-compare 15:35:12] vtop-100B-gc-off: -> producer 1 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; producer 2 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 147 record(s) for bench-0:120003 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; producer 3 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 112 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye records/s
+[kafka-compare 15:35:12] vtop-100B-gc-off: saturation rep 3/3 (2000000 records)
+[kafka-compare 15:37:24] vtop-100B-gc-off: -> producer 1 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; producer 2 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 109 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; producer 3 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 118 record(s) for bench-0:120017 ms has passed since batch creation. The request has not been sent, or no server response has been received ye; org.apache.kafka.common.errors.TimeoutException: Expiring 148 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received ye records/s
+[kafka-compare 15:37:24] vtop-100B-gc-off: fixed rate 25% = 64495 records/s, rep 1/3
+[kafka-compare 15:39:58] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 15:39:58] vtop-100B-gc-off: fixed rate 50% = 128990 records/s, rep 1/3
+[kafka-compare 15:42:36] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 15:42:36] vtop-100B-gc-off: fixed rate 75% = 193485 records/s, rep 1/3
+[kafka-compare 15:45:20] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 15:45:20] vtop-100B-gc-off: fixed rate 25% = 64495 records/s, rep 2/3
+[kafka-compare 15:47:57] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 15:47:57] vtop-100B-gc-off: fixed rate 50% = 128990 records/s, rep 2/3
+[kafka-compare 15:48:07] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:48:07] vtop-100B-gc-off: fixed rate 75% = 193485 records/s, rep 2/3
+[kafka-compare 15:48:16] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:48:16] vtop-100B-gc-off: fixed rate 25% = 64495 records/s, rep 3/3
+[kafka-compare 15:48:25] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:48:25] vtop-100B-gc-off: fixed rate 50% = 128990 records/s, rep 3/3
+[kafka-compare 15:48:34] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:48:34] vtop-100B-gc-off: fixed rate 75% = 193485 records/s, rep 3/3
+[kafka-compare 15:48:43] vtop-100B-gc-off: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:48:43] vtop-100B-gc-on: bringing the cluster up fresh
+[kafka-compare 15:48:48] vtop-100B-gc-on: smoke - 10000 records of 100 B, produced and read back byte-exact
+[kafka-compare 15:48:54] vtop-100B-gc-on: warm-up run (not recorded)
+[kafka-compare 15:49:12] vtop-100B-gc-on: saturation rep 1/3 (2000000 records)
+[kafka-compare 15:50:10] vtop-100B-gc-on: -> 32312.787792 records/s
+[kafka-compare 15:50:10] vtop-100B-gc-on: saturation rep 2/3 (2000000 records)
+[kafka-compare 15:51:08] vtop-100B-gc-on: -> 32265.220112 records/s
+[kafka-compare 15:51:08] vtop-100B-gc-on: saturation rep 3/3 (2000000 records)
+[kafka-compare 15:52:06] vtop-100B-gc-on: -> 32289.31224 records/s
+[kafka-compare 15:52:06] vtop-100B-gc-on: fixed rate 25% = 64495 records/s, rep 1/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:52:39] vtop-100B-gc-on: -> p50 7081.0 ms p99 10615.0 ms achieved 34145.935234862285 sustained=False
+[kafka-compare 15:52:39] vtop-100B-gc-on: fixed rate 50% = 128990 records/s, rep 1/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:53:12] vtop-100B-gc-on: -> p50 11491.0 ms p99 17869.0 ms achieved 32356.659708693107 sustained=False
+[kafka-compare 15:53:12] vtop-100B-gc-on: fixed rate 75% = 193485 records/s, rep 1/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:53:45] vtop-100B-gc-on: -> p50 12889.0 ms p99 20240.0 ms achieved 31827.74766572957 sustained=False
+[kafka-compare 15:53:45] vtop-100B-gc-on: fixed rate 25% = 64495 records/s, rep 2/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:56:09] vtop-100B-gc-on: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:56:09] vtop-100B-gc-on: fixed rate 50% = 128990 records/s, rep 2/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:56:18] vtop-100B-gc-on: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:56:18] vtop-100B-gc-on: fixed rate 75% = 193485 records/s, rep 2/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:56:27] vtop-100B-gc-on: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:56:27] vtop-100B-gc-on: fixed rate 25% = 64495 records/s, rep 3/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:56:36] vtop-100B-gc-on: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:56:36] vtop-100B-gc-on: fixed rate 50% = 128990 records/s, rep 3/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:56:45] vtop-100B-gc-on: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:56:45] vtop-100B-gc-on: fixed rate 75% = 193485 records/s, rep 3/3 (968670 records, sized from this system's saturation)
+[kafka-compare 15:56:54] vtop-100B-gc-on: -> p50 None ms p99 None ms achieved None sustained=None
+[kafka-compare 15:56:55] kafka-1024B: bringing the cluster up fresh
+[kafka-compare 15:57:04] kafka-1024B: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 15:57:10] kafka-1024B: warm-up run (not recorded)
+[kafka-compare 15:57:23] kafka-1024B: saturation rep 1/3 (600000 records)
+[kafka-compare 15:57:52] kafka-1024B: -> 32076.984768 records/s
+[kafka-compare 15:57:52] kafka-1024B: saturation rep 2/3 (600000 records)
+[kafka-compare 15:58:18] kafka-1024B: -> 36979.969184 records/s
+[kafka-compare 15:58:18] kafka-1024B: saturation rep 3/3 (600000 records)
+[kafka-compare 15:58:46] kafka-1024B: -> 34438.226432 records/s
+[kafka-compare 15:58:46] kafka-1024B: fixed rate 25% = 8609 records/s, rep 1/3
+[kafka-compare 15:59:24] kafka-1024B: -> p50 5.0 ms p99 148.0 ms achieved 8571.393017103763 sustained=True
+[kafka-compare 15:59:24] kafka-1024B: fixed rate 50% = 17219 records/s, rep 1/3
+[kafka-compare 16:00:02] kafka-1024B: -> p50 5.0 ms p99 96.0 ms achieved 17115.676116423107 sustained=True
+[kafka-compare 16:00:02] kafka-1024B: fixed rate 75% = 25828 records/s, rep 1/3
+[kafka-compare 16:00:41] kafka-1024B: -> p50 6.0 ms p99 128.0 ms achieved 25802.530808333075 sustained=True
+[kafka-compare 16:00:41] kafka-1024B: fixed rate 25% = 8609 records/s, rep 2/3
+[kafka-compare 16:01:20] kafka-1024B: -> p50 5.0 ms p99 40.0 ms achieved 8589.56557720226 sustained=True
+[kafka-compare 16:01:20] kafka-1024B: fixed rate 50% = 17219 records/s, rep 2/3
+[kafka-compare 16:01:59] kafka-1024B: -> p50 6.0 ms p99 101.0 ms achieved 17049.300718273964 sustained=True
+[kafka-compare 16:01:59] kafka-1024B: fixed rate 75% = 25828 records/s, rep 2/3
+[kafka-compare 16:02:38] kafka-1024B: -> p50 6.0 ms p99 265.0 ms achieved 25398.672460248825 sustained=True
+[kafka-compare 16:02:38] kafka-1024B: fixed rate 25% = 8609 records/s, rep 3/3
+[kafka-compare 16:03:17] kafka-1024B: -> p50 5.0 ms p99 94.0 ms achieved 8577.085921999225 sustained=True
+[kafka-compare 16:03:17] kafka-1024B: fixed rate 50% = 17219 records/s, rep 3/3
+[kafka-compare 16:03:57] kafka-1024B: -> p50 6.0 ms p99 63.0 ms achieved 17153.328906673738 sustained=True
+[kafka-compare 16:03:57] kafka-1024B: fixed rate 75% = 25828 records/s, rep 3/3
+[kafka-compare 16:04:35] kafka-1024B: -> p50 6.0 ms p99 224.0 ms achieved 25755.359815557276 sustained=True
+[kafka-compare 16:04:42] vtop-1024B-gc-off: bringing the cluster up fresh
+[kafka-compare 16:04:47] vtop-1024B-gc-off: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 16:05:05] vtop-1024B-gc-off: warm-up run (not recorded)
+[kafka-compare 16:07:12] vtop-1024B-gc-off: saturation rep 1/3 (600000 records)
+[kafka-compare 16:10:49] vtop-1024B-gc-off: -> producer 1 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; producer 2 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; producer 3 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet records/s
+[kafka-compare 16:10:49] vtop-1024B-gc-off: saturation rep 2/3 (600000 records)
+[kafka-compare 16:14:27] vtop-1024B-gc-off: -> producer 1 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; producer 2 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; producer 3 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet records/s
+[kafka-compare 16:14:27] vtop-1024B-gc-off: saturation rep 3/3 (600000 records)
+[kafka-compare 16:18:05] vtop-1024B-gc-off: -> producer 1 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; producer 2 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 14 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; producer 3 of 16: exit 0; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120000 ms has passed since batch creation. The request has not been sent, or no server response has been received yet; org.apache.kafka.common.errors.TimeoutException: Expiring 15 record(s) for bench-0:120001 ms has passed since batch creation. The request has not been sent, or no server response has been received yet records/s
+[kafka-compare 16:18:05] vtop-1024B-gc-off: fixed rate 25% = 8609 records/s, rep 1/3
+[kafka-compare 16:20:39] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:20:39] vtop-1024B-gc-off: fixed rate 50% = 17219 records/s, rep 1/3
+[kafka-compare 16:23:13] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:23:13] vtop-1024B-gc-off: fixed rate 75% = 25828 records/s, rep 1/3
+[kafka-compare 16:25:47] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:25:47] vtop-1024B-gc-off: fixed rate 25% = 8609 records/s, rep 2/3
+[kafka-compare 16:28:21] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:28:21] vtop-1024B-gc-off: fixed rate 50% = 17219 records/s, rep 2/3
+[kafka-compare 16:30:55] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:30:55] vtop-1024B-gc-off: fixed rate 75% = 25828 records/s, rep 2/3
+[kafka-compare 16:33:30] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:33:30] vtop-1024B-gc-off: fixed rate 25% = 8609 records/s, rep 3/3
+[kafka-compare 16:36:04] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:36:04] vtop-1024B-gc-off: fixed rate 50% = 17219 records/s, rep 3/3
+[kafka-compare 16:38:38] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:38:38] vtop-1024B-gc-off: fixed rate 75% = 25828 records/s, rep 3/3
+[kafka-compare 16:41:12] vtop-1024B-gc-off: -> p50 None ms p99 None ms achieved None sustained=False
+[kafka-compare 16:41:13] vtop-1024B-gc-on: bringing the cluster up fresh
+[kafka-compare 16:41:18] vtop-1024B-gc-on: smoke - 10000 records of 1024 B, produced and read back byte-exact
+[kafka-compare 16:41:36] vtop-1024B-gc-on: warm-up run (not recorded)
+[kafka-compare 16:42:12] vtop-1024B-gc-on: saturation rep 1/3 (600000 records)
+[kafka-compare 16:44:21] vtop-1024B-gc-on: -> 3974.464064 records/s
+[kafka-compare 16:44:21] vtop-1024B-gc-on: saturation rep 2/3 (600000 records)
+[kafka-compare 16:46:31] vtop-1024B-gc-on: -> 3981.783344 records/s
+[kafka-compare 16:46:31] vtop-1024B-gc-on: saturation rep 3/3 (600000 records)
+[kafka-compare 16:48:40] vtop-1024B-gc-on: -> 3964.124672 records/s
+[kafka-compare 16:48:40] vtop-1024B-gc-on: fixed rate 25% = 8609 records/s, rep 1/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:49:13] vtop-1024B-gc-on: -> p50 7440.0 ms p99 11383.0 ms achieved 4234.218242250922 sustained=False
+[kafka-compare 16:49:13] vtop-1024B-gc-on: fixed rate 50% = 17219 records/s, rep 1/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:49:46] vtop-1024B-gc-on: -> p50 11647.0 ms p99 18411.0 ms achieved 3963.4323764972323 sustained=False
+[kafka-compare 16:49:46] vtop-1024B-gc-on: fixed rate 75% = 25828 records/s, rep 1/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:50:18] vtop-1024B-gc-on: -> p50 12869.0 ms p99 20465.0 ms achieved 3919.618635057876 sustained=False
+[kafka-compare 16:50:18] vtop-1024B-gc-on: fixed rate 25% = 8609 records/s, rep 2/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:50:51] vtop-1024B-gc-on: -> p50 7391.0 ms p99 11525.0 ms achieved 4206.580221513169 sustained=False
+[kafka-compare 16:50:51] vtop-1024B-gc-on: fixed rate 50% = 17219 records/s, rep 2/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:51:23] vtop-1024B-gc-on: -> p50 11647.0 ms p99 18249.0 ms achieved 3986.7915001207853 sustained=False
+[kafka-compare 16:51:23] vtop-1024B-gc-on: fixed rate 75% = 25828 records/s, rep 2/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:51:56] vtop-1024B-gc-on: -> p50 13009.0 ms p99 20507.0 ms achieved 3941.810973749371 sustained=False
+[kafka-compare 16:51:56] vtop-1024B-gc-on: fixed rate 25% = 8609 records/s, rep 3/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:52:28] vtop-1024B-gc-on: -> p50 7368.0 ms p99 11294.0 ms achieved 4251.013956953531 sustained=False
+[kafka-compare 16:52:28] vtop-1024B-gc-on: fixed rate 50% = 17219 records/s, rep 3/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:53:00] vtop-1024B-gc-on: -> p50 11377.0 ms p99 18000.0 ms achieved 4032.8104458772227 sustained=False
+[kafka-compare 16:53:00] vtop-1024B-gc-on: fixed rate 75% = 25828 records/s, rep 3/3 (119220 records, sized from this system's saturation)
+[kafka-compare 16:53:33] vtop-1024B-gc-on: -> p50 13089.0 ms p99 20764.0 ms achieved 3888.6170949303805 sustained=False
+[kafka-compare 16:53:34] done: /srv/vtop/benchmarks/kafka_compare/results/ab-p16-v0120rc2/results.csv

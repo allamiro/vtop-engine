@@ -31,6 +31,8 @@ concurrency:
 permissions:
   contents: read
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   # Says whether the run is configured, and skips cleanly when it is not.
   # The role ARN is a repository SECRET (the one thing the maintainer adds to
@@ -44,7 +46,7 @@ jobs:
   configured:
     name: AWS S3 tests configured?
     if: github.repository == 'allamiro/vtop-engine'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       configured: ${{ steps.check.outputs.configured }}
@@ -79,7 +81,7 @@ jobs:
     name: live S3 tests (AWS S3)
     needs: configured
     if: needs.configured.outputs.configured == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: aws-s3-tests
     permissions:
@@ -131,6 +133,14 @@ jobs:
       # then with AWS_REQUEST_CHECKSUM_CALCULATION=when_required, a client
       # setting many deployments use with third-party stores, recorded beside
       # them (when_required-aws.jsonl).
+      #
+      # live_s3_multipart_resume's three fault-injection cases run here too
+      # (gate row B1): the test makes its forwarder the process's HTTP proxy,
+      # so the backend signs the store's own host, and the forwarder relays
+      # each request to AWS over TLS, verified against the runner's trust
+      # store. The plaintext hop is loopback only, and each case first
+      # proves the SDK sends through the forwarder before it signs a request
+      # for AWS.
       - name: Run the live tests, in both checksum modes
         run: |
           set -uo pipefail

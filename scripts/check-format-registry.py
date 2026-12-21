@@ -320,10 +320,35 @@ def sha256_of(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def git_ignored(root: pathlib.Path, files: list[str]) -> set[str]:
+    """The files of ``files`` (posix paths from the root) that git ignores and
+    does not track: what a fuzzer or a build wrote beside the committed
+    inputs (fuzz/.gitignore keeps only the ``*.seed`` files of a corpus). A
+    root that is not a git work tree ignores nothing."""
+    if not files:
+        return set()
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "--stdin"],
+            input="\n".join(files) + "\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return set()
+    # 0: some are ignored, 1: none is, 128: not a work tree (nothing is).
+    if done.returncode != 0:
+        return set()
+    return {line for line in done.stdout.splitlines() if line}
+
+
 def expand(root: pathlib.Path, pattern: str) -> list[str]:
     """The files a registry path stands for, as sorted posix paths from the
     root: the file itself, every file under a directory, or the files a glob
-    matches. Prose (README.md) is not a golden file."""
+    matches. Prose (README.md) is not a golden file, and neither is a file
+    git ignores (fuzzer-generated corpus inputs beside the committed seeds),
+    so a local fuzz run does not change the lock (review of #941)."""
     if any(c in pattern for c in "*?["):
         found = [p for p in root.glob(pattern) if p.is_file()]
     else:
@@ -331,9 +356,9 @@ def expand(root: pathlib.Path, pattern: str) -> list[str]:
         found = [p for p in target.rglob("*") if p.is_file()] if target.is_dir() else (
             [target] if target.is_file() else []
         )
-    return sorted(
-        p.relative_to(root).as_posix() for p in found if p.name not in GOLDEN_SKIP
-    )
+    files = [p.relative_to(root).as_posix() for p in found if p.name not in GOLDEN_SKIP]
+    ignored = git_ignored(root, files)
+    return sorted(f for f in files if f not in ignored)
 
 
 def entry_golden(root: pathlib.Path, entry: dict) -> list[str]:
@@ -421,11 +446,7 @@ def check_golden(root: pathlib.Path, registry: dict) -> list[str]:
             )
     found: set[str] = set()
     for pattern in GOLDEN_GLOBS:
-        found.update(
-            p.relative_to(root).as_posix()
-            for p in root.glob(pattern)
-            if p.is_file() and p.name not in GOLDEN_SKIP
-        )
+        found.update(expand(root, pattern))
     for file in sorted(found - set(named)):
         problems.append(
             f"{file} is a golden file that belongs to no format: name it under an entry's fixtures or "

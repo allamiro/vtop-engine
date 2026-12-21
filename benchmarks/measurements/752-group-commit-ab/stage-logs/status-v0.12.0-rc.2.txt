@@ -1,0 +1,10 @@
+2026-12-10T08:55:26Z start
+2026-12-10T08:56:01Z verified v0.12.0-rc.2 archive and image ghcr.io/allamiro/vtop-engine@sha256:00e18228aec51a3d37415b967ab56722c50fe0ffe85c6923bb3920bc03269938
+2026-12-10T08:56:16Z 25-group-commit-under-kill exit 0
+2026-12-10T08:56:43Z 23-acked-suffix-failover exit 0
+2026-12-10T11:44:00Z p1 exit 0
+2026-12-10T13:38:24Z p2 exit 0
+2026-12-10T13:38:28Z crash exit 1
+2026-12-10T15:22:23Z p4 exit 0
+2026-12-10T16:53:34Z p16 exit 0
+2026-12-10T16:53:43Z done

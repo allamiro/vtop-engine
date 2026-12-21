@@ -30,12 +30,14 @@ allow = [
     "CDLA-Permissive-2.0",
     "BSL-1.0",
     "MPL-2.0",       # file-level copyleft only; no static-link obligation
-    "OpenSSL",       # ring's and aws-lc-sys's licence expressions
 ]
 confidence-threshold = 0.9
 # The workspace's own crates carry the project's licence, AGPL-3.0-only (from
-# v0.12.0). It is allowed for them alone, so a third-party dependency under
-# AGPL is still refused until someone decides to take it.
+# v0.12.0). It is allowed for these crate names alone, so a third-party
+# dependency under AGPL is still refused until someone decides to take it. The
+# match is by name, not version: a pin would have to change with every version
+# bump, and a crates.io crate of one of these names would show in Cargo.lock
+# with a registry source where ours have none.
 exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "vtop-adapters" },
     { allow = ["AGPL-3.0-only"], crate = "vtop-broker" },

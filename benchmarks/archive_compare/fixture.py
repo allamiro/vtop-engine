@@ -95,3 +95,14 @@ def refuse_verify_fault(run_dir: str, system: str, note: str) -> None:
             row.update({column: "" for column in REQUIRED["verify-fault"]})
             row.update({"status": "refused", "note": note})
         schema.append_row(path, KIND, row)
+
+
+def update_rows(run_dir: str, system: str, cell: str, **values: str) -> None:
+    """Set `values` on every row of `system` in `cell`, as a run with those measurements would have written them."""
+    path = os.path.join(run_dir, f"{KIND.name}.csv")
+    rows = schema.read_rows(path, KIND)
+    os.remove(path)
+    for row in rows:
+        if row["system"] == system and row["cell"] == cell:
+            row.update(values)
+        schema.append_row(path, KIND, row)

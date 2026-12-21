@@ -5240,6 +5240,148 @@ mod tests {
         }
     }
 
+    /// Threat N5 (#730): sockets cannot hold more than `max_sessions` session
+    /// slots. With the cap at two and two sessions open, the third socket is
+    /// closed at accept without a frame and counted on
+    /// `sessions_refused_at_capacity_total` (the node exports it as
+    /// `vtop_broker_sessions_refused_total{reason="capacity"}`); a slot an
+    /// open session gives back then serves the next client. The cap is taken
+    /// at accept, before the TLS handshake, so a plaintext plane exercises
+    /// the same path a TLS one does.
+    #[tokio::test]
+    async fn a_session_over_max_sessions_is_refused_counted_and_a_freed_slot_is_served() {
+        use tokio::io::AsyncReadExt;
+        struct Anyone;
+        impl SessionAuthorizer for Anyone {
+            fn authorize(&self, _: &[Vec<u8>], _: Uuid, _: Role) -> bool {
+                true
+            }
+            fn authorize_unverified(&self, _: Uuid, _: Role) -> bool {
+                true
+            }
+        }
+        /// One hello on a new connection: the reply, or `None` when the
+        /// socket was closed without one.
+        async fn hello(
+            address: SocketAddr,
+            cluster_id: Uuid,
+            limits: ProtocolLimits,
+        ) -> Option<WireFrame> {
+            let mut stream = TcpStream::connect(address).await.ok()?;
+            write_frame(
+                &mut stream,
+                &WireFrame {
+                    request_id: 0,
+                    stream_id: 0,
+                    message: Message::ClientHello(ClientHello {
+                        cluster_id,
+                        principal_id: Uuid::from_u128(32),
+                        role: Role::Producer,
+                        minimum_major: PROTOCOL_MAJOR,
+                        maximum_major: PROTOCOL_MAJOR,
+                        requested_max_frame_bytes: limits.max_frame_bytes,
+                        requested_max_records: limits.max_records,
+                        requested_max_inflight_requests: 1,
+                        initial_window_bytes: u64::from(limits.max_frame_bytes),
+                        session_nonce: [7; 32],
+                    }),
+                },
+                limits,
+            )
+            .await
+            .ok()?;
+            read_frame(&mut stream, limits).await.ok()?
+        }
+
+        const CAP: usize = 2;
+        let (_dir, broker, _range) = fixture();
+        let cluster_id = Uuid::from_u128(30);
+        let server = NativeServer::plaintext(
+            broker,
+            Arc::new(Anyone),
+            ServerConfig {
+                max_sessions: CAP,
+                idle_timeout: Duration::from_secs(30),
+                ..test_server_config(cluster_id)
+            },
+        )
+        .unwrap();
+        let metrics = Arc::clone(server.metrics());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(server.serve(listener, shutdown_rx));
+        let limits = ProtocolLimits {
+            max_frame_bytes: 16 * 1024,
+            max_records: 32,
+        };
+
+        let mut held = Vec::new();
+        for slot in 1..=CAP {
+            let (stream, reply) = open_plaintext_and_hello(
+                address,
+                cluster_id,
+                Uuid::from_u128(32),
+                Role::Producer,
+                limits,
+            )
+            .await;
+            assert!(
+                matches!(reply.message, Message::ServerHello(_)),
+                "session {slot} of {CAP} is served: {reply:?}"
+            );
+            held.push(stream);
+        }
+        assert_eq!(
+            metrics.sessions_refused_at_capacity_total(),
+            0,
+            "nothing is refused while the sessions fit under the cap"
+        );
+
+        // max_sessions + 1.
+        let mut over = TcpStream::connect(address).await.unwrap();
+        let mut reply = [0_u8; 8];
+        match tokio::time::timeout(Duration::from_secs(5), over.read(&mut reply)).await {
+            Ok(Ok(0)) => {}
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!(
+                "session {} with max_sessions {CAP} must be closed at accept without a frame; \
+                 got {other:?}",
+                CAP + 1
+            ),
+        }
+        assert_eq!(
+            metrics.sessions_refused_at_capacity_total(),
+            1,
+            "the socket over the cap is counted once"
+        );
+
+        // A slot given back is a slot served. The server frees it when the
+        // session's task ends on the closed socket, so wait for that, bounded.
+        drop(held.pop());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let served = loop {
+            match hello(address, cluster_id, limits).await {
+                Some(frame) => break frame,
+                None if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                None => panic!(
+                    "no session served within 5 s of one of {CAP} closing; refused at capacity \
+                     {} times",
+                    metrics.sessions_refused_at_capacity_total()
+                ),
+            }
+        };
+        assert!(
+            matches!(served.message, Message::ServerHello(_)),
+            "the freed slot serves the next client: {served:?}"
+        );
+        drop(held);
+        shutdown_tx.send(()).unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
     /// #294 slice 6: a TLS client on a plaintext native plane is refused by
     /// name — counted as a refused handshake and closed before any frame is
     /// read — rather than failing as a bad magic that names neither side.

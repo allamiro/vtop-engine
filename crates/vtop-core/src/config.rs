@@ -927,6 +927,16 @@ pub struct FileSourceConfig {
     /// Read each file as a single whole-file record instead of line by line.
     /// Required for binary / already-compressed source files (which have no
     /// line structure). Default false (line-oriented).
+    ///
+    /// There is no "file is finished" check: each read archives the file as
+    /// far as it has been written, and bytes added later go into further
+    /// objects for the later byte ranges; readers put a file back together
+    /// from its manifests by path, inode and range. Files should be dropped
+    /// atomically: written under a name the `paths` patterns do not match,
+    /// on the same filesystem, then renamed into place. A file changed in
+    /// place is archived again in full only when its first 4 KiB or the
+    /// 4 KiB below the archived end changes; other changes are not seen. A
+    /// file larger than `batching.max_bytes` is refused.
     #[serde(default)]
     pub whole_file: bool,
 }

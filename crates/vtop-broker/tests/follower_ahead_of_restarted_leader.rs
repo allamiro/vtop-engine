@@ -853,3 +853,50 @@ fn a_retry_whose_records_are_not_at_consecutive_offsets_is_not_a_conflict() {
         }
     }
 }
+
+/// Review of #937: a retried member that spans records the follower holds
+/// byte for byte, below its mark, ahead of a record it disputes above the
+/// mark. The conflict starts at the disputed record, not at the member's
+/// base: the follower discards its unacknowledged tail from there and keeps
+/// the acknowledged prefix. Truncating from the base crossed the mark, so
+/// the truncation was refused and the record no quorum acknowledged stayed
+/// under the leader's.
+///
+/// The member itself is still refused: it begins below the follower's new
+/// tip, and a follower does not append part of a request.
+#[test]
+fn a_conflict_inside_a_retried_member_discards_from_the_first_differing_record() {
+    for v2 in [false, true] {
+        let range = range_identity();
+        let meta = MetaFencingEpoch::new(EPOCH);
+        let dir = tempfile::tempdir().unwrap();
+        let mark = ClusterCommittedOffset::new(SHARED);
+        let follower = follower_with_tail(FOLLOWERS[0], &dir, 0xE5, &range, v2, &meta, &mark);
+        let held = |sequence: u64| String::from_utf8(record_value(sequence)).unwrap();
+        let (two, one) = (held(SHARED - 2), held(SHARED - 1));
+        let result = follower.apply_append(&member(
+            &range,
+            SHARED - 2,
+            PRODUCER,
+            SHARED - 2,
+            &[&two, &one, "after-restart"],
+        ));
+        assert!(
+            result.is_err(),
+            "v2={v2}: a member starting below the tip is not appended in part"
+        );
+        assert_eq!(
+            follower.next_offset(),
+            SHARED,
+            "v2={v2}: the unacknowledged tail from the first differing record ({SHARED}) is \
+             discarded, and only it ({result:?})"
+        );
+        assert_eq!(follower.local_committed_offset(), SHARED, "v2={v2}");
+        let expected: Vec<String> = (0..SHARED).map(held).collect();
+        assert_eq!(
+            served_values(&follower),
+            expected,
+            "v2={v2}: every acknowledged record is kept"
+        );
+    }
+}

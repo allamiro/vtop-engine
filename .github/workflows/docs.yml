@@ -33,6 +33,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - "Cargo.toml"
       - "scripts/docs_hooks.py"
+      - "scripts/tests/test_docs_hooks.py"
       - "scripts/check-config-reference.py"
       - "scripts/check-security-policy.py"
       - "scripts/tests/test_check_security_policy.py"
@@ -64,6 +65,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - "Cargo.toml"
       - "scripts/docs_hooks.py"
+      - "scripts/tests/test_docs_hooks.py"
       - "scripts/check-config-reference.py"
       - "scripts/check-security-policy.py"
       - "scripts/tests/test_check_security_policy.py"
@@ -89,10 +91,12 @@ concurrency:
   group: docs-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   build:
     name: build (mkdocs --strict)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # The release gate check reads issues, pull requests and CI runs; the
     # component status check reads issues and pull requests.
@@ -119,6 +123,9 @@ jobs:
 
       - name: Every config.yaml key has a reference row
         run: python scripts/check-config-reference.py
+
+      - name: The build hooks name the phone header's menu and search buttons
+        run: python -m unittest discover -s scripts/tests -p 'test_docs_hooks.py' -v
 
       - name: SECURITY.md keeps what the disclosure policy needs
         run: |
@@ -168,7 +175,7 @@ jobs:
     name: deploy (GitHub Pages)
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       pages: write

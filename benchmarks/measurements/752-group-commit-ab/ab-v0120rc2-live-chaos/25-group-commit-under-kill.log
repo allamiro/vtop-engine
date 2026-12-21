@@ -1,0 +1,14 @@
+[25-group-commit-under-kill] workdir=/srv/chaos/25-group-commit-under-kill
+[25-group-commit-under-kill] three-node data plane up; group commit on (window 2 ms); the leader serves Kafka on 127.0.0.1:9425 (pid 3620)
+[25-group-commit-under-kill] before the kill: 32 produce requests shared 13 barriers (watermark past 3200, all four producers streaming)
+[25-group-commit-under-kill] leader killed with SIGKILL mid-stream
+[25-group-commit-under-kill] leader restarted from the same config (pid 3984); the producers reconnect and retry
+[25-group-commit-under-kill] all 4 producers finished their 4000 records across the kill
+[25-group-commit-under-kill] all 16000 records read back: each producer's byte-exact and in its own order, no key twice, none missing
+[25-group-commit-under-kill] after the restart the leader sealed 23 more group(s)
+[25-group-commit-under-kill] both followers committed every one of the 16000 records: each acknowledgement was a quorum's
+[25-group-commit-under-kill] leader sealed artifact passed vtopctl segment verify
+[25-group-commit-under-kill] follower-1 sealed artifact passed vtopctl segment verify
+[25-group-commit-under-kill] PASS
+[25-group-commit-under-kill] workdir kept: /srv/chaos/25-group-commit-under-kill
+[25-group-commit-under-kill] PASS

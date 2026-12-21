@@ -591,11 +591,7 @@ mod tests {
     fn a_fifo_at_the_path_is_refused_not_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("app.log");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo runs");
-        assert!(made.success());
+        crate::make_fifo(&fifo);
         let (sent, received) = std::sync::mpsc::channel();
         let path = fifo.clone();
         std::thread::spawn(move || {
@@ -631,11 +627,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("app.log");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo runs");
-        assert!(made.success());
+        crate::make_fifo(&fifo);
         let refused = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             open_regular_async(&fifo),

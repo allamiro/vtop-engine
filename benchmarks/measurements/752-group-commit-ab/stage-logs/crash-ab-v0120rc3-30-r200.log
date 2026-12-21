@@ -1,0 +1,126 @@
+[kafka-compare 15:55:15] 2 cells x 30 crashes = 60 crash rows, projected 1.7 h (--max-hours 3)
+[kafka-compare 15:55:15] setting up the dm-flakey filesystem at /var/lib/kc599/data (10240 MiB)
+[kafka-compare 15:55:19] building kc-crash-client:def6294f1ae7 (the producer with a record size)
+[kafka-compare 15:55:46] run crash-ab-v0120rc3-30-r200 -> /srv/vtop/benchmarks/kafka_compare/results/crash-ab-v0120rc3-30-r200 (fingerprint b83c29f52ce7edda)
+[kafka-compare 15:55:46] crash 1/30 vtop-group-commit-off flakey-drop (trigger 45.356 s)
+[kafka-compare 15:56:54]   -> ok: acked 9030, lost 0
+[kafka-compare 15:56:54] crash 1/30 vtop-group-commit-on flakey-drop (trigger 45.356 s)
+[kafka-compare 15:58:02]   -> ok: acked 9046, lost 0
+[kafka-compare 15:58:02] crash 2/30 vtop-group-commit-off flakey-drop (trigger 31.03 s)
+[kafka-compare 15:58:56]   -> ok: acked 6158, lost 0
+[kafka-compare 15:58:56] crash 2/30 vtop-group-commit-on flakey-drop (trigger 31.03 s)
+[kafka-compare 15:59:49]   -> ok: acked 6164, lost 0
+[kafka-compare 15:59:49] crash 3/30 vtop-group-commit-off flakey-drop (trigger 31.88 s)
+[kafka-compare 16:00:43]   -> ok: acked 6342, lost 0
+[kafka-compare 16:00:43] crash 3/30 vtop-group-commit-on flakey-drop (trigger 31.88 s)
+[kafka-compare 16:01:37]   -> ok: acked 6337, lost 0
+[kafka-compare 16:01:37] crash 4/30 vtop-group-commit-off flakey-drop (trigger 48.849 s)
+[kafka-compare 16:02:49]   -> ok: acked 9735, lost 0
+[kafka-compare 16:02:49] crash 4/30 vtop-group-commit-on flakey-drop (trigger 48.849 s)
+[kafka-compare 16:04:00]   -> ok: acked 9728, lost 0
+[kafka-compare 16:04:00] crash 5/30 vtop-group-commit-off flakey-drop (trigger 47.218 s)
+[kafka-compare 16:05:09]   -> ok: acked 9410, lost 0
+[kafka-compare 16:05:09] crash 5/30 vtop-group-commit-on flakey-drop (trigger 47.218 s)
+[kafka-compare 16:06:19]   -> ok: acked 9393, lost 0
+[kafka-compare 16:06:19] crash 6/30 vtop-group-commit-off flakey-drop (trigger 53.933 s)
+[kafka-compare 16:07:35]   -> ok: acked 10738, lost 0
+[kafka-compare 16:07:35] crash 6/30 vtop-group-commit-on flakey-drop (trigger 53.933 s)
+[kafka-compare 16:08:52]   -> ok: acked 10742, lost 0
+[kafka-compare 16:08:52] crash 7/30 vtop-group-commit-off flakey-drop (trigger 42.057 s)
+[kafka-compare 16:09:56]   -> ok: acked 8368, lost 0
+[kafka-compare 16:09:56] crash 7/30 vtop-group-commit-on flakey-drop (trigger 42.057 s)
+[kafka-compare 16:11:00]   -> ok: acked 8365, lost 0
+[kafka-compare 16:11:00] crash 8/30 vtop-group-commit-off flakey-drop (trigger 37.134 s)
+[kafka-compare 16:12:00]   -> ok: acked 7390, lost 0
+[kafka-compare 16:12:00] crash 8/30 vtop-group-commit-on flakey-drop (trigger 37.134 s)
+[kafka-compare 16:12:59]   -> ok: acked 7374, lost 0
+[kafka-compare 16:12:59] crash 9/30 vtop-group-commit-off flakey-drop (trigger 49.709 s)
+[kafka-compare 16:14:11]   -> ok: acked 9896, lost 0
+[kafka-compare 16:14:11] crash 9/30 vtop-group-commit-on flakey-drop (trigger 49.709 s)
+[kafka-compare 16:15:23]   -> ok: acked 9908, lost 0
+[kafka-compare 16:15:23] crash 10/30 vtop-group-commit-off flakey-drop (trigger 37.986 s)
+[kafka-compare 16:16:24]   -> ok: acked 7550, lost 0
+[kafka-compare 16:16:24] crash 10/30 vtop-group-commit-on flakey-drop (trigger 37.986 s)
+[kafka-compare 16:17:24]   -> ok: acked 7554, lost 0
+[kafka-compare 16:17:24] crash 11/30 vtop-group-commit-off flakey-drop (trigger 42.657 s)
+[kafka-compare 16:18:29]   -> ok: acked 8484, lost 0
+[kafka-compare 16:18:29] crash 11/30 vtop-group-commit-on flakey-drop (trigger 42.657 s)
+[kafka-compare 16:19:34]   -> ok: acked 8500, lost 0
+[kafka-compare 16:19:34] crash 12/30 vtop-group-commit-off flakey-drop (trigger 49.189 s)
+[kafka-compare 16:20:46]   -> ok: acked 9789, lost 0
+[kafka-compare 16:20:46] crash 12/30 vtop-group-commit-on flakey-drop (trigger 49.189 s)
+[kafka-compare 16:21:58]   -> ok: acked 9814, lost 0
+[kafka-compare 16:21:58] crash 13/30 vtop-group-commit-off flakey-drop (trigger 49.645 s)
+[kafka-compare 16:23:10]   -> ok: acked 9896, lost 0
+[kafka-compare 16:23:10] crash 13/30 vtop-group-commit-on flakey-drop (trigger 49.645 s)
+[kafka-compare 16:24:22]   -> ok: acked 9892, lost 0
+[kafka-compare 16:24:22] crash 14/30 vtop-group-commit-off flakey-drop (trigger 40.372 s)
+[kafka-compare 16:25:25]   -> ok: acked 8046, lost 0
+[kafka-compare 16:25:25] crash 14/30 vtop-group-commit-on flakey-drop (trigger 40.372 s)
+[kafka-compare 16:26:28]   -> ok: acked 8030, lost 0
+[kafka-compare 16:26:28] crash 15/30 vtop-group-commit-off flakey-drop (trigger 33.042 s)
+[kafka-compare 16:27:23]   -> ok: acked 6572, lost 0
+[kafka-compare 16:27:23] crash 15/30 vtop-group-commit-on flakey-drop (trigger 33.042 s)
+[kafka-compare 16:28:19]   -> ok: acked 6566, lost 0
+[kafka-compare 16:28:19] crash 16/30 vtop-group-commit-off flakey-drop (trigger 38.77 s)
+[kafka-compare 16:29:20]   -> ok: acked 7720, lost 0
+[kafka-compare 16:29:20] crash 16/30 vtop-group-commit-on flakey-drop (trigger 38.77 s)
+[kafka-compare 16:30:21]   -> ok: acked 7716, lost 0
+[kafka-compare 16:30:21] crash 17/30 vtop-group-commit-off flakey-drop (trigger 30.019 s)
+[kafka-compare 16:31:13]   -> ok: acked 5978, lost 0
+[kafka-compare 16:31:13] crash 17/30 vtop-group-commit-on flakey-drop (trigger 30.019 s)
+[kafka-compare 16:32:06]   -> ok: acked 5991, lost 0
+[kafka-compare 16:32:06] crash 18/30 vtop-group-commit-off flakey-drop (trigger 48.166 s)
+[kafka-compare 16:33:17]   -> ok: acked 9612, lost 0
+[kafka-compare 16:33:17] crash 18/30 vtop-group-commit-on flakey-drop (trigger 48.166 s)
+[kafka-compare 16:34:28]   -> ok: acked 9609, lost 0
+[kafka-compare 16:34:28] crash 19/30 vtop-group-commit-off flakey-drop (trigger 29.466 s)
+[kafka-compare 16:35:19]   -> ok: acked 5874, lost 0
+[kafka-compare 16:35:19] crash 19/30 vtop-group-commit-on flakey-drop (trigger 29.466 s)
+[kafka-compare 16:36:11]   -> ok: acked 5865, lost 0
+[kafka-compare 16:36:11] crash 20/30 vtop-group-commit-off flakey-drop (trigger 27.576 s)
+[kafka-compare 16:37:01]   -> ok: acked 5483, lost 0
+[kafka-compare 16:37:01] crash 20/30 vtop-group-commit-on flakey-drop (trigger 27.576 s)
+[kafka-compare 16:37:51]   -> ok: acked 5480, lost 0
+[kafka-compare 16:37:51] crash 21/30 vtop-group-commit-off flakey-drop (trigger 28.402 s)
+[kafka-compare 16:38:42]   -> ok: acked 5642, lost 0
+[kafka-compare 16:38:42] crash 21/30 vtop-group-commit-on flakey-drop (trigger 28.402 s)
+[kafka-compare 16:39:32]   -> ok: acked 5641, lost 0
+[kafka-compare 16:39:32] crash 22/30 vtop-group-commit-off flakey-drop (trigger 47.632 s)
+[kafka-compare 16:40:42]   -> ok: acked 9491, lost 0
+[kafka-compare 16:40:42] crash 22/30 vtop-group-commit-on flakey-drop (trigger 47.632 s)
+[kafka-compare 16:41:53]   -> ok: acked 9484, lost 0
+[kafka-compare 16:41:53] crash 23/30 vtop-group-commit-off flakey-drop (trigger 42.311 s)
+[kafka-compare 16:42:57]   -> ok: acked 8431, lost 0
+[kafka-compare 16:42:57] crash 23/30 vtop-group-commit-on flakey-drop (trigger 42.311 s)
+[kafka-compare 16:44:02]   -> ok: acked 8439, lost 0
+[kafka-compare 16:44:02] crash 24/30 vtop-group-commit-off flakey-drop (trigger 32.611 s)
+[kafka-compare 16:44:57]   -> ok: acked 6504, lost 0
+[kafka-compare 16:44:57] crash 24/30 vtop-group-commit-on flakey-drop (trigger 32.611 s)
+[kafka-compare 16:45:52]   -> ok: acked 6496, lost 0
+[kafka-compare 16:45:52] crash 25/30 vtop-group-commit-off flakey-drop (trigger 34.397 s)
+[kafka-compare 16:46:49]   -> ok: acked 6835, lost 0
+[kafka-compare 16:46:49] crash 25/30 vtop-group-commit-on flakey-drop (trigger 34.397 s)
+[kafka-compare 16:47:46]   -> ok: acked 6858, lost 0
+[kafka-compare 16:47:46] crash 26/30 vtop-group-commit-off flakey-drop (trigger 27.085 s)
+[kafka-compare 16:48:35]   -> ok: acked 5374, lost 0
+[kafka-compare 16:48:35] crash 26/30 vtop-group-commit-on flakey-drop (trigger 27.085 s)
+[kafka-compare 16:49:25]   -> ok: acked 5373, lost 0
+[kafka-compare 16:49:25] crash 27/30 vtop-group-commit-off flakey-drop (trigger 41.083 s)
+[kafka-compare 16:50:28]   -> ok: acked 8190, lost 0
+[kafka-compare 16:50:28] crash 27/30 vtop-group-commit-on flakey-drop (trigger 41.083 s)
+[kafka-compare 16:51:32]   -> ok: acked 8197, lost 0
+[kafka-compare 16:51:32] crash 28/30 vtop-group-commit-off flakey-drop (trigger 45.681 s)
+[kafka-compare 16:52:40]   -> ok: acked 9081, lost 0
+[kafka-compare 16:52:40] crash 28/30 vtop-group-commit-on flakey-drop (trigger 45.681 s)
+[kafka-compare 16:53:48]   -> ok: acked 9085, lost 0
+[kafka-compare 16:53:48] crash 29/30 vtop-group-commit-off flakey-drop (trigger 49.208 s)
+[kafka-compare 16:55:00]   -> ok: acked 9819, lost 0
+[kafka-compare 16:55:00] crash 29/30 vtop-group-commit-on flakey-drop (trigger 49.208 s)
+[kafka-compare 16:56:11]   -> ok: acked 9817, lost 0
+[kafka-compare 16:56:11] crash 30/30 vtop-group-commit-off flakey-drop (trigger 45.455 s)
+[kafka-compare 16:57:20]   -> ok: acked 9047, lost 0
+[kafka-compare 16:57:20] crash 30/30 vtop-group-commit-on flakey-drop (trigger 45.455 s)
+[kafka-compare 16:58:28]   -> ok: acked 9060, lost 0
+[kafka-compare 16:58:28] flakey teardown: clean
+[kafka-compare 16:58:28] complete: /srv/vtop/benchmarks/kafka_compare/results/crash-ab-v0120rc3-30-r200/crash.csv

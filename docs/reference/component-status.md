@@ -103,10 +103,11 @@ met; its row says what changed.
 Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
-code and the issues on 2026-12-09. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 4 rows
-found and fixed in pull requests, the most recent found on 2026-11-23 (#937 and
-#957). Every one is fixed; a component's are listed on its *Data-safety bugs*
+code and the issues on 2026-12-09, and the data-safety counts and dates
+against the register on 2026-12-11. "Data-safety bugs" counts the rows of the
+[data-safety register](data-safety-register.md): 24 labelled issues and 5 rows
+found and fixed in pull requests, the most recent found on 2026-12-08 (#1030,
+in the file source); before it, #937 and #957 on 2026-11-23. Every one is fixed; a component's are listed on its *Data-safety bugs*
 line, and they hold its *Open criteria* open only through A1, the quiet period
 counted from the most recent of them. An *Open criteria* line names only open
 issues as `#N`, and a merged pull request it cites as `PR #N`. The criterion
@@ -116,7 +117,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period; the engine's most recent data-safety bug was found on 2026-11-22); A3 engine soak, #726; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-08 in the file source, PR #1030; the engine's own most recent was found on 2026-11-22, PR #924); A3 engine soak, #726; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -130,10 +131,10 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### File source
 
-- **Why:** `preview`: the source with the most data-safety bugs (seven register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
+- **Why:** `preview`: the source with the most data-safety bugs (eight register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
-- **Open criteria:** A1 (the quiet period, as for the engine, with the source-side residuals listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
-- **Data-safety bugs:** seven, all fixed: #65, #558, #578, #619, #620 and #621 labelled, #891 found in a pull request.
+- **Open criteria:** A1 (the quiet period, as for the engine; this source's PR #1030, found on 2026-12-08, is the register's most recent; the source-side residuals are listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
+- **Data-safety bugs:** eight, all fixed: #65, #558, #578, #619, #620 and #621 labelled, #891 and #1030 found in pull requests.
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
 
 ### Syslog spool source
@@ -148,7 +149,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: the live tests run against MinIO and five other open-source servers, and against AWS S3 once per release, but multipart resume and a cleared retention are not shown against AWS (B1 is partial); `production` at 1.0 for the providers B1 names.
 - **Tests and CI:** `crates/vtop-upload/src/s3_native.rs`; `crates/vtop-upload/tests` (`live_s3_verification`, `live_s3_multipart_resume`, `live_s3_object_lock`, `request_deadline`, `slow_link_deadline`, `transport_conformance`); the `minio integration` job against MinIO built from release 2025-09-07; the README's lossy-link and policed-uplink measurements.
-- **Open criteria:** B1 (partial in the [release gate](release-gate.md), held by #741): the live tests run against RustFS, Garage, SeaweedFS, Versity and CloudServer beside MinIO with a generated compatibility table (PR #764, PR #837, PR #841), and against AWS S3 once per release: the first AWS run, on v0.11.1 (2026-11-23), passed every case it could run, with `store_checksum` verification for a single PUT and Object Lock enforced (`tests/s3-compat/results/aws.json`). Its multipart resume cases cannot run against AWS (their fault-injecting forwarder needs a plain-HTTP endpoint), so resume is proven on the lab's servers only.
+- **Open criteria:** B1 (partial in the [release gate](release-gate.md), held by #741): the live tests run against RustFS, Garage, SeaweedFS, Versity and CloudServer beside MinIO with a generated compatibility table (PR #764, PR #837, PR #841), and against AWS S3 once per release: the first AWS run, on v0.11.1 (2026-11-23), passed every case it could run, with `store_checksum` verification for a single PUT and Object Lock enforced (`tests/s3-compat/results/aws.json`). Its multipart resume cases were not run there (their fault-injecting forwarder then needed a plain-HTTP endpoint); the forwarder now relays to AWS over verified TLS with the signed host unchanged, so they run at the next release's AWS leg, and until that run resume is proven on the lab's servers only.
 - **Docs:** `limitations.md` says "any S3-compatible store"; ROADMAP says Object Lock behaviour on AWS is taken from its documentation.
 
 ### Local directory upload (`localfs`)
@@ -174,9 +175,9 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### PostgreSQL state store
 
-- **Why:** `preview`, `production` at 1.0: the best-matrixed backend (five majors nightly) and the container image has it from v0.11.0 (#867), but the release binaries are built without it.
-- **Tests and CI:** `crates/vtop-state/tests/pg_battery.rs`; `postgres_migrate_restore.rs`; the `postgres matrix` workflow on PostgreSQL 14 to 18 (14 and 18 on pull requests, all five nightly); an opt-in managed-service smoke job.
-- **Open criteria:** the release binaries need a source build with `--features postgres` for it (the image has it from v0.11.0), so D6 is half met; managed services and `pg_upgrade` are outside the matrix; PostgreSQL 14 reached end of life on 2026-11-12 and is dropped at the next minor. E3 (a restore drill on every major, nightly) and A2 (crash sweep legs on PostgreSQL) are met.
+- **Why:** `preview`, `production` at 1.0: the best-matrixed backend (four majors nightly) and the container image has it from v0.11.0 (#867), but the release binaries are built without it.
+- **Tests and CI:** `crates/vtop-state/tests/pg_battery.rs`; `postgres_migrate_restore.rs`; the `postgres matrix` workflow on PostgreSQL 15 to 18 (15 and 18 on pull requests, all four nightly); the previous release's engine swapped for this build under load on a PostgreSQL ledger, nightly (`scripts/live-chaos/engine/run-upgrade.sh`); an opt-in managed-service smoke job.
+- **Open criteria:** the release binaries need a source build with `--features postgres` for it (the image has it from v0.11.0), so D6 is half met; managed services and `pg_upgrade` are outside the matrix; PostgreSQL 14 reached end of life on 2026-11-12 and is not supported from v0.12.0. E3 (a restore drill on every major, nightly) and A2 (crash sweep legs on PostgreSQL) are met.
 - **Docs:** `POSTGRES_DEPLOYMENT.md` is precise about versions; `when-to-use.md` offers PostgreSQL as an option without saying it is a source build.
 
 ### Manifests 0.1 to 0.3
@@ -242,14 +243,14 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had three data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
-- **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane); group commit is wired into the data node and off by default until its A/B gates hold (#752).
+- **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
 - **Data-safety bugs:** three, all fixed: #449, #611, #641.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)
 
 - **Why:** `preview` at both stages: quorum replication with fenced epochs and the segment log (`vtop-log`), with the most crash-sweep coverage in the repository, and the most bugs.
-- **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, #752).
+- **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, on dispatch, and on a pull request that changes the lane, the harness or the group commit and data node code, #752).
 - **Open criteria:** A3, A4, D1; segment format v2 is evolving.
 - **Data-safety bugs:** eight, all fixed: #261, #264, #315, #553, #635 and #640 labelled, #937 and #957 found in pull requests.
 - **Docs:** `LIVE_CHAOS_VALIDATION.md`.
@@ -258,7 +259,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `experimental` today, `preview` at 1.0: its advertised APIs are `experimental` in the compatibility inventory, and a client following a failover is measured on one host class only, one GitHub-hosted runner with every process on it (#751).
 - **Tests and CI:** `crates/vtop-kafka` tests; the `kafka_request` fuzz target; live-chaos scenarios 16 to 21 and 24 with `kcat` (librdkafka) as the stock client; scenarios 27 (`kcat`) and 28 (the JVM client of Apache Kafka 4.4.0) kill the range leader under a producer served from candidate nodes, 30 and 31 do it on co-located `vtop-node node` processes, 32 pauses the leader past its lease (it acknowledges nothing and refuses by name), and 33 kills it under a stock consumer group; in 27, 28, 30 and 31 every acknowledged record read back once and in order, and in 33 every record was delivered at least once, from the group's committed offset. With release binaries and the chart's 15 s lease (`kafka-failover-release.yml`, four runs, one GitHub-hosted runner) producers resumed 12.5 s to 15.9 s after the kill and a consumer group read on 13.0 s to 14.4 s after it, from its committed offset; with debug binaries and a 6 s lease, 5.5 s to 6.6 s. The README's comparison against Apache Kafka.
-- **Open criteria:** the failover is measured on one host class (a second, dedicated hardware, is #737's); a group's membership is not carried across a failover (members rejoin and read again what they consumed after their last commit); #752; 12.0x to 13.9x lower throughput than Apache Kafka at saturation on one laptop (#596; the repeat on dedicated hardware is #737); transactions are out of scope (a transactional `InitProducerId` is refused by name); A3, A4.
+- **Open criteria:** the failover is measured on one host class (a second, dedicated hardware, is #737's); a group's membership is not carried across a failover (members rejoin and read again what they consumed after their last commit); 12.0x to 13.9x lower throughput than Apache Kafka at saturation on one laptop (#596; the repeat on dedicated hardware is #737), and 59.1x at 100 B on one AWS c6i.4xlarge with a gp3 data volume (v0.11.1, one producer on one partition, group commit off and on alike), where each durable append took about 24 ms against about 6 ms on the laptop; that run was stopped before most of its 1 KiB VTOP cells, so it is partial and not drawn (`docs/benchmarks/aws-v0.11.1.md`); transactions are out of scope (a transactional `InitProducerId` is refused by name); A3, A4. Group commit on the produce path is met: on by default for the data node since PR #1020.
 - **Docs:** README, `when-to-use.md` ("a prototype, measured well below Apache Kafka's throughput") and the benchmark pages.
 
 ### Helm chart

@@ -20,7 +20,7 @@ from compare_common import tap as tap_module
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARCHIVE = os.path.join(os.path.dirname(HERE), "archive_compare")
 TAG = "abcd1234"
-WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault")
+WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-verify-readback")
 
 
 def _read(rel):
@@ -98,6 +98,24 @@ def test_live_writes_open_loop_at_the_rate_and_logs_every_record_with_its_offset
     assert [int(r[0]) for r in rows] == list(range(nxt))
     assert [(int(r[1]), int(r[2])) for r in rows] == producer.layout(nxt)
     assert all(1000.0 <= float(r[3]) <= 1002.0 for r in rows)
+
+
+def test_a_rerun_live_producer_logs_only_its_own_records(tmp_path, monkeypatch):
+    """A resumed cell reruns the producer on a fresh topic in the same logs directory: the log must hold the
+    second attempt's records only, or the cell waits for offsets the new topic never held."""
+    path = tmp_path / "produced.csv"
+    args = ["live", "--tag", TAG, "--size", "100", "--rate", "400", "--seconds", "0.1", "--log", str(path)]
+    runs = []
+    for _ in range(2):
+        out = io.TextIOWrapper(io.BytesIO())
+        monkeypatch.setattr("sys.stdout", out)
+        assert producer.main(args) == 0
+        out.flush()
+        runs.append(out.buffer.getvalue().count(b"\n"))
+    rows = commits.read_produced(str(path))
+    assert runs[1] > 0, "the second attempt produced nothing"
+    assert len(rows) == runs[1], f"the log holds {len(rows)} rows, the second attempt produced {runs[1]} (both {runs})"
+    assert [row[0] for row in rows] == list(range(runs[1]))
 
 
 # ------------------------------------------- 2, 3 the checker on a fake bucket
@@ -476,6 +494,9 @@ def test_verify_fault_refuses_a_tool_the_tap_saw_issue_no_get():
     assert reason is not None
     for part in ("vtop strong", "0 object GETs", "18 HEAD", "12 PUT", "nothing to corrupt", "committed past"):
         assert part in reason, (part, reason)
+    # The tap counts only GETs it answered under 300, so the reason states that count and nothing about how the
+    # tool verifies an upload.
+    assert "success status" in reason and "does not read the object back" not in reason
 
 
 def test_verify_fault_scores_a_tool_that_did_issue_gets():
@@ -503,6 +524,41 @@ def test_a_refused_verify_fault_row_loads(tmp_path):
     assert all(r["config_sha256"] and "0 object GETs" in r["note"] for r in refused)
 
 
+def _fault_row(system, selected, read_back, past):
+    return {"cell": "verify-fault", "system": system, "status": "ok", "corrupted_objects": str(selected),
+            "corrupted_read_back": str(read_back), "corrupted_noticed": "0", "corrupted_committed_past": str(past)}
+
+
+def test_a_vtop_fault_row_that_read_back_none_of_its_selected_objects_is_not_scored():
+    from archive_compare.kind import unusable
+
+    # The v0.11.1 run: two objects selected for VTOP, none read back (it verified over HEAD), "2 committed past".
+    assert unusable(_fault_row("vtop", 2, 0, 2)) == "not exercised"
+    # Nothing selected, so nothing read back: that repetition did not test VTOP's verification either.
+    assert unusable(_fault_row("vtop", 0, 0, 0)) == "not exercised"
+    # Exercised: VTOP read the corrupted objects back, so its count stands.
+    assert unusable(_fault_row("vtop", 2, 2, 0)) is None
+    # A tool that never reads back is scored as the cell always scored it (faults.py).
+    assert unusable(_fault_row("vector", 1, 0, 1)) is None
+    assert unusable({**_fault_row("vtop", 2, 0, 2), "cell": "crash-K3"}) is None
+
+
+def test_the_committed_fault_run_does_not_rank_vtop_on_a_fault_it_never_saw():
+    from archive_compare.report import REPORT
+    from compare_common import report as creport
+
+    run_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "archive_compare",
+                           "results", "archive-time-kills-fault-v0111")
+    rows, env = schema.load_run(run_dir, KIND)
+    metric = next(m for c in REPORT.charts for m in c.metrics if m.id == "past")
+    profiles = {s: creport.primary_profile(env["plan"], s) for s in ("connect-lenses", "vector", "vtop")}
+    scores = creport.scoreboard(rows, KIND, [metric], list(profiles), profiles, REPORT.group_label)
+    assert [s.standing for s in scores] == ["no comparison"]
+    assert scores[0].vtop == "not exercised"
+    # The other tools' counts are still drawn.
+    assert scores[0].best == "connect-lenses" and scores[0].best_value == 1
+
+
 def test_the_taps_paths_and_trace_map_back_to_bucket_keys():
     assert faults.flipped_keys(["/bench/vtop/a.gz", "/other/x"], "bench") == {"vtop/a.gz"}
     trace = [{"t_start": "1.0", "method": "GET", "path": "/bench/vtop/a.gz", "flipped": "1"},
@@ -512,6 +568,367 @@ def test_the_taps_paths_and_trace_map_back_to_bucket_keys():
     assert faults.put_after_flip(trace, "bench") == {"vtop/a.gz"}  # b's PUT came before its flipped read
     selected = faults.selected_keys(["a", "b", "c"], "bench", 3, 1)
     assert selected == {"a", "b", "c"}  # one in one
+
+
+# ------------------------------------------- 9a verify-fault on VTOP's read-back profile
+
+
+def _strip_comments(text):
+    """The YAML without comment lines, trailing comments or blank lines: the settings alone."""
+    lines = (re.sub(r"\s+#.*$", "", line).rstrip() for line in text.splitlines() if not line.lstrip().startswith("#"))
+    return [line for line in lines if line]
+
+
+def test_verify_readback_differs_from_strong_only_in_checksum_and_max_bytes():
+    strong = _strip_comments(_read(TOOLS["vtop"]["profiles"]["strong"]))
+    readback = _strip_comments(_read(TOOLS["vtop"]["profiles"]["verify-readback"]))
+    expected = []
+    for line in strong:
+        if line == "sources:":
+            expected += ["checksum:", "  algorithm: blake3"]
+        expected.append("  max_bytes: 4194304" if line == "  max_bytes: 33554432" else line)
+    assert readback == expected
+    header = _read(TOOLS["vtop"]["profiles"]["verify-readback"]).split("\nengine:")[0]
+    # The deviation is stated where the configuration is recorded verbatim with every run.
+    assert "4 MiB" in header and "correctness cell, not a performance one" in header and "read_back" in header
+
+
+def test_verify_readback_is_allowed_in_crash_and_fault_cells():
+    for cell in ("crash-K1", "crash-K2", "crash-K3", "verify-fault", "smoke"):
+        assert KIND.forbidden("vtop", "verify-readback", cell) is None
+    loaded = plans.load_plans(os.path.join(ARCHIVE, "plans.json"))
+    for name, repetitions in (("hosted-verify-readback", 1), ("verify-readback", 3)):
+        plan = plans.select(loaded, name)
+        assert plan["profiles"] == {"connect-lenses": ["exactly-once"], "vtop": ["verify-readback"],
+                                    "vector": ["acks"]}
+        fault = next(c for c in plan["cells"] if c["cell"] == "verify-fault")
+        assert fault["repetitions"] == repetitions and fault["params"]["fault_one_in"] == 5
+        assert fault["variants"] == [{"record_size": 1024, "records": 100000}]
+    # The other plans keep their one-in-ten rule and VTOP's default profile.
+    for name in ("hosted", "hosted-time-kills-fault", "full"):
+        plan = plans.select(loaded, name)
+        assert plan["profiles"]["vtop"] == ["strong"]
+        assert next(c for c in plan["cells"] if c["cell"] == "verify-fault")["params"]["fault_one_in"] == 10
+
+
+# VTOP's log for a fault run, in tracing's text format and (the last lines) its JSON format. Range p0: the derived key
+# D0 is read back flipped, so batch B1 fails; its replay B2 finds D0's bytes differ, writes under its own attempt key
+# and is committed. Range p2: D2 is read back flipped (B4 fails on the store's checksum); its replay B6's attempt key
+# is selected too and fails (JSON); B7's replay falls back again (JSON) and is committed. Range p1: B8's manifest read
+# back fails; B0 passed and was committed throughout.
+_ENGINE = "vtop_cli::engine:"
+_PASS = "object_check=stored content BLAKE3 verified manifest_check=stored content BLAKE3 verified"
+_PREFIX = "vtop/source=bench/format=jsonl/"
+
+
+def _batch(stamp, part):
+    """A batch id as the engine names one: its seal stamp, the source, its range, a random hex suffix."""
+    return f"vtop-20261211T1000{stamp}Z-bench-{part}-{stamp * 4}aaaa"
+
+
+B0, B1, B2 = _batch("00", "p1-0-49"), _batch("01", "p0-0-99"), _batch("02", "p0-0-99")
+B4, B5, B6 = _batch("04", "p2-0-99"), _batch("05", "p1-50-99"), _batch("06", "p2-0-99")
+B7, B8 = _batch("07", "p2-0-99"), _batch("08", "p1-50-99")
+D0 = f"{_PREFIX}vtop-bench-p0-0-99-{'d0' * 16}.jsonl.gz"
+D2 = f"{_PREFIX}vtop-bench-p2-0-99-{'d2' * 16}.jsonl.gz"
+A6 = f"{_PREFIX}{B6}.jsonl.gz"
+A2 = f"{_PREFIX}{B2}.jsonl.gz"
+READBACK_FLIPPED = {D0, D2, A6}
+
+
+def _json_line(message, **fields):
+    return json.dumps({"timestamp": "2026-12-11T10:00:09Z", "level": "INFO", "target": "vtop_cli::engine",
+                       "fields": {"message": message, **fields}})
+
+
+def _fallback(batch, derived):
+    return (f"object at s3://bench/{derived} exists but its bytes differ from this batch (stored content BLAKE3 "
+            f"mismatch); writing range r of bench under s3://bench/{_PREFIX}{batch}.jsonl.gz instead of overwriting it")
+
+
+READBACK_LOG = "\n".join([
+    f'2026-12-11T10:00:00.1Z  INFO {_ENGINE} verification_passed batch_id="{B0}" verification_class="strong" {_PASS}',
+    f'2026-12-11T10:00:00.2Z  INFO {_ENGINE} source_committed batch_id="{B0}"',
+    f'2026-12-11T10:00:01.0Z ERROR {_ENGINE} batch failed batch_id="{B1}" '
+    "error=object verification failed: stored content BLAKE3 mismatch",
+    f"2026-12-11T10:00:01.5Z  WARN {_ENGINE} recovery: VERIFIED batch failed storage re-check; replaying instead of "
+    'committing batch_id="b-9" error=stored content BLAKE3 mismatch',
+    f'2026-12-11T10:00:02.0Z  WARN {_ENGINE} {_fallback(B2, D0)} event="object_key_fallback" batch_id="{B2}" '
+    'decision="fallback_differs" suppressed=0',
+    f'2026-12-11T10:00:03.0Z ERROR {_ENGINE} batch failed batch_id="{B4}" error=object verification failed: stored '
+    "content failed the checksum the store sent with it while it was read back: io error: streaming error",
+    f'2026-12-11T10:00:03.5Z ERROR {_ENGINE} batch failed batch_id="{B5}" error=upload failed: connection reset',
+    f'2026-12-11T10:00:03.7Z ERROR {_ENGINE} batch failed batch_id="{B8}" error=manifest verification failed: stored '
+    "content failed the checksum the store sent with it while it was read back: io error: streaming error",
+    f'2026-12-11T10:00:04.0Z  INFO {_ENGINE} verification_passed batch_id="{B2}" verification_class="strong" {_PASS}',
+    f'2026-12-11T10:00:04.1Z  INFO {_ENGINE} source_committed batch_id="{B2}"',
+    _json_line("batch failed", batch_id=B6, error="object verification failed: stored content BLAKE3 mismatch"),
+    _json_line(_fallback(B7, D2), event="object_key_fallback", batch_id=B7, decision="fallback_differs"),
+    _json_line("verification_passed", batch_id=B7, object_check="stored content BLAKE3 verified"),
+    _json_line("source_committed", batch_id=B7),
+]) + "\n"
+
+
+def test_readback_evidence_counts_a_mismatch_a_pass_and_no_commit_of_the_failed_batch():
+    evidence = faults.readback_evidence(READBACK_LOG, READBACK_FLIPPED)
+    # B1's BLAKE3 mismatch, B4's store-checksum failure, B6's (JSON) and B8's manifest; not B5 (an upload error) nor
+    # the recovery line. Three of them are of the object, one per flipped data key on its range.
+    assert evidence["readback_failures"] == 4 and evidence["object_readback_failures"] == 3
+    assert evidence["readback_verified"] == 3 and evidence["key_fallbacks"] == 2  # one text, one JSON
+    assert evidence["failed_then_committed"] == 0 and evidence["failed_then_committed_ids"] == []
+    assert evidence["flipped_data_keys"] == 3 and evidence["ranges_short"] == 0
+    assert evidence["flipped_attempts_accepted"] == 0
+    # A failed attempt that is later logged committed is the finding the cell exists to catch.
+    bad = faults.readback_evidence(READBACK_LOG + f'2026-12-11T10:00:06Z  INFO {_ENGINE} source_committed '
+                                                  f'batch_id="{B1}"\n')
+    assert bad["failed_then_committed"] == 1 and bad["failed_then_committed_ids"] == [B1]
+    # Colour codes, as a terminal-attached log would carry them, do not hide a line.
+    ansi = f'\x1b[31mERROR\x1b[0m {_ENGINE} batch failed batch_id="{B1}" error=object verification failed: ' \
+           "stored content BLAKE3 mismatch\n"
+    assert faults.readback_evidence(ansi)["object_readback_failures"] == 1
+    assert faults.readback_evidence("")["readback_failures"] == 0
+    # The note carries the counts and gives them back.
+    note = faults.evidence_note({"gets": 31, **evidence})
+    assert note == ("read-back evidence: gets=31 readback_failures=4 object_readback_failures=3 readback_verified=3 "
+                    "key_fallbacks=2 failed_then_committed=0 flipped_data_keys=3 ranges_short=0 "
+                    "flipped_attempts_accepted=0")
+    assert faults.parse_evidence_note(f"12 duplicates; {note}; other") == {
+        "gets": 31, "readback_failures": 4, "object_readback_failures": 3, "readback_verified": 3,
+        "key_fallbacks": 2, "failed_then_committed": 0, "flipped_data_keys": 3, "ranges_short": 0,
+        "flipped_attempts_accepted": 0}
+    assert faults.parse_evidence_note("") == {}
+    assert faults.range_of(D0) == faults.range_of(B1) == "p0-0-99" and faults.key_stem(A6) == B6
+
+
+def _readback_row(read_back=3, noticed=3, past=0):
+    return {"cell": "verify-fault", "system": "vtop", "status": "ok", "corrupted_objects": "4",
+            "corrupted_read_back": str(read_back), "corrupted_noticed": str(noticed),
+            "corrupted_committed_past": str(past)}
+
+
+def test_a_vtop_readback_row_with_no_get_or_no_notice_is_not_exercised():
+    evidence = {"gets": 31, **faults.readback_evidence(READBACK_LOG, READBACK_FLIPPED)}
+    assert faults.exercised(_readback_row(), evidence) is None
+    assert "no object GET" in faults.exercised(_readback_row(), {**evidence, "gets": 0})
+    assert "read back corrupted" in faults.exercised(_readback_row(read_back=0, noticed=0), evidence)
+    assert "noticed" in faults.exercised(_readback_row(noticed=0, past=2), evidence)
+    assert "2 corrupted objects committed past" in faults.exercised(_readback_row(past=2), evidence)
+    assert "read-back failure" in faults.exercised(_readback_row(), {**evidence, "readback_failures": 0})
+    assert "BLAKE3 read-back" in faults.exercised(_readback_row(), {**evidence, "readback_verified": 0})
+    assert "attempt key" in faults.exercised(_readback_row(), {**evidence, "key_fallbacks": 0})
+    assert "2 object read-back failures for 3" in faults.exercised(_readback_row(),
+                                                                   {**evidence, "object_readback_failures": 2})
+    assert "names 0 flipped data objects" in faults.exercised(_readback_row(), {**evidence, "flipped_data_keys": 0})
+    committed = faults.readback_evidence(READBACK_LOG + f'x INFO {_ENGINE} source_committed batch_id="{B1}"\n',
+                                         READBACK_FLIPPED)
+    assert f"later logged source_committed ({B1})" in faults.exercised(_readback_row(), committed)
+    # No log at all is not evidence.
+    assert faults.exercised(_readback_row(), {}) is not None
+
+
+# The review of #1043's scenario: D0 fails and is replayed as B2, whose attempt key A2 is selected too, so its
+# verification GET is flipped; the engine wrongly passes A2 and commits it. A2 still counts as "noticed" (D0 holds the
+# same records) and nothing is committed past, so only the per-key evidence can see it.
+ACCEPTED_FLIP_LOG = "\n".join([
+    f'2026-12-11T10:00:01.0Z ERROR {_ENGINE} batch failed batch_id="{B1}" '
+    "error=object verification failed: stored content BLAKE3 mismatch",
+    f'2026-12-11T10:00:02.0Z  WARN {_ENGINE} {_fallback(B2, D0)} event="object_key_fallback" batch_id="{B2}" '
+    'decision="fallback_differs" suppressed=0',
+    f'2026-12-11T10:00:04.0Z  INFO {_ENGINE} verification_passed batch_id="{B2}" verification_class="strong" {_PASS}',
+    f'2026-12-11T10:00:04.1Z  INFO {_ENGINE} source_committed batch_id="{B2}"',
+]) + "\n"
+
+
+def test_a_flipped_attempt_key_that_passed_verification_is_not_exercised():
+    evidence = {"gets": 3, **faults.readback_evidence(ACCEPTED_FLIP_LOG, {D0, A2})}
+    assert evidence["ranges_short"] == 1 and evidence["ranges_short_ids"] == ["p0-0-99"]
+    assert evidence["flipped_attempts_accepted"] == 1 and evidence["flipped_attempts_accepted_ids"] == [B2]
+    missing = faults.exercised(_readback_row(read_back=2, noticed=2), evidence)
+    assert "1 ranges have more flipped objects than failed verifications (p0-0-99)" in missing
+    assert f"1 flipped attempt keys were logged verification_passed or source_committed ({B2})" in missing
+    assert "1 object read-back failures for 2 corrupted read-backs" in missing
+    # The same log with only D0 flipped is the chain working: one flip, one failed verification, a replay.
+    assert faults.exercised(_readback_row(read_back=1, noticed=1),
+                            {"gets": 3, **faults.readback_evidence(ACCEPTED_FLIP_LOG, {D0})}) is None
+
+
+def test_a_replay_under_a_new_key_counts_as_noticed(tmp_path):
+    # The derived key K was read back flipped, so its batch failed; the replay wrote the same records under its
+    # attempt key K2 (K is never written over), and the group then committed past them. K is noticed through the
+    # second copy of its records, not through a PUT to K.
+    candidates = [f"vtop/source=bench/format=jsonl/k-{i}.jsonl.gz" for i in range(64)]
+    derived = next(k for k in candidates if tap_module.fault_selected(746, f"/bench/{k}", 2))
+    attempt = next(k for k in candidates if not tap_module.fault_selected(746, f"/bench/{k}", 2))
+    other = next(k for k in candidates if k not in (derived, attempt))
+    driver = run.Runner(None, fixture.environment("r"), str(tmp_path), "")
+
+    def body(seqs):
+        return gzip.compress(b"".join(producer.record(746, driver.tag, s, 100, 3) + b"\n" for s in seqs), mtime=0)
+
+    objects = {derived: body(range(0, 50)), attempt: body(range(0, 50)), other: body(range(50, 100))}
+    snap = checker.Snapshot(objects, {}, [])
+
+    class Tool:
+        def tap_ctl(self, path, body=None):
+            return {"corrupted": [f"/bench/{derived}"], "gets": 9}
+
+    class Timeline:
+        def committed_at(self, partition, offset):
+            return 1.0
+
+    item = plans.Planned("vtop", "verify-readback", "verify-fault", 1, {"record_size": 100},
+                         {"fault_seed": 746, "fault_one_in": 2, "partitions": 3}, "correctness")
+    columns = driver._fault_columns(item, Tool(), snap, Timeline(), str(tmp_path), 3, 100)
+    selected = faults.selected_keys(objects, "bench", 746, 2)
+    assert derived in selected and attempt not in selected
+    assert columns["corrupted_read_back"] == 1 and columns["corrupted_noticed"] == 1
+    assert columns["corrupted_committed_past"] == len(selected) - 1  # only an unread selected object, if any
+    # Without the replay's second copy the same flipped key is committed past, not noticed.
+    del objects[attempt]
+    alone = driver._fault_columns(item, Tool(), checker.Snapshot(objects, {}, []), Timeline(), str(tmp_path), 3, 100)
+    assert alone["corrupted_noticed"] == 0 and alone["corrupted_committed_past"] >= 1
+
+
+def _write_row_logs(run_dir, repetition, log_text, flipped_keys, gets=3):
+    """A VTOP verify-readback fault row's logs as run.py keeps them: the tool log and the tap trace."""
+    logs = os.path.join(run_dir, "logs", f"vtop-verify-readback-verify-fault-{repetition}-1024")
+    os.makedirs(logs, exist_ok=True)
+    with open(os.path.join(logs, "vtop.log"), "w", encoding="utf-8") as handle:
+        handle.write(log_text)
+    rows = [f"1.0,1.1,1,GET,/bench/{key.replace('=', '%3D')},,200,0,9,,1,\n" for key in sorted(flipped_keys)]
+    rows += [f"2.0,2.1,1,GET,/bench/{_PREFIX}clean-{i}.jsonl.gz,,200,0,9,,,\n" for i in range(gets - len(rows))]
+    with open(os.path.join(logs, "tap.csv"), "w", encoding="utf-8") as handle:
+        handle.write(",".join(tap_module.TRACE_COLUMNS) + "\n" + "".join(rows))
+
+
+def test_assert_readback_cli_exit_codes(tmp_path, capsys):
+    from archive_compare import assert_readback
+
+    run_dir = fixture.write_run(str(tmp_path), plan_name="verify-readback")
+    # The fixture's VTOP fault rows read back 3 and noticed 3, but carry no log evidence: not proof.
+    assert assert_readback.main([run_dir]) == 1
+    assert "no read-back evidence" in capsys.readouterr().out
+    evidence = {"gets": 40, **faults.readback_evidence(READBACK_LOG, READBACK_FLIPPED)}
+    fixture.update_rows(run_dir, "vtop", "verify-fault", note=faults.evidence_note(evidence))
+    assert assert_readback.main([run_dir]) == 0
+    out = capsys.readouterr().out
+    assert "ok: 3 vtop verify-readback verify-fault rows read a corrupted object back, failed its batch on the " \
+           "read-back check" in out
+    assert "vector acks repetition 1: ok, tap object GETs no trace" in out
+    # A tap trace gives the GET count it answered under 300 for the object (not the bucket, not a failed GET).
+    logs = os.path.join(run_dir, "logs", "vector-acks-verify-fault-1-1024")
+    os.makedirs(logs)
+    with open(os.path.join(logs, "tap.csv"), "w", encoding="utf-8") as handle:
+        handle.write(",".join(tap_module.TRACE_COLUMNS) + "\n" + "1.0,1.1,1,GET,/bench/v/a.gz,,200,0,9,,,\n"
+                     + "1.2,1.3,1,GET,/bench/v/b.gz,,404,0,0,,,\n" + "1.4,1.5,1,GET,/bench,list-type=2,200,0,9,,,\n")
+    assert assert_readback.main([run_dir]) == 0
+    assert "vector acks repetition 1: ok, tap object GETs 1" in capsys.readouterr().out
+    # When the run kept the row's VTOP log and tap trace, the row is judged by them, key by key, whatever its note
+    # says: a flipped attempt key that passed fails the run (the review of #1043's scenario) ...
+    _write_row_logs(run_dir, 2, ACCEPTED_FLIP_LOG, {D0, A2})
+    assert assert_readback.main([run_dir]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: vtop verify-readback verify-fault repetition 2" in out and "(evidence from the row's logs)" in out
+    assert "flipped attempt keys were logged verification_passed" in out and "repetition 1:" not in out.split("FAIL")[1]
+    # ... and the same row's logs with every flip refused pass it.
+    _write_row_logs(run_dir, 2, READBACK_LOG, READBACK_FLIPPED)
+    assert assert_readback.main([run_dir]) == 0
+    assert "vtop verify-readback repetition 2: ok, tap object GETs 3" in capsys.readouterr().out
+    # A failed batch later committed, a committed-past object, or a refused row: exit 1, naming the row.
+    fixture.update_rows(run_dir, "vtop", "verify-fault", note=faults.evidence_note({**evidence,
+                                                                                   "failed_then_committed": 1}))
+    assert assert_readback.main([run_dir]) == 1
+    assert "FAIL: vtop verify-readback verify-fault repetition 1" in capsys.readouterr().out
+    fixture.update_rows(run_dir, "vtop", "verify-fault", note=faults.evidence_note(evidence),
+                        corrupted_committed_past="1")
+    assert assert_readback.main([run_dir]) == 1
+    fixture.refuse_verify_fault(run_dir, "vtop", faults.not_applicable("vtop", "verify-readback", 0, NO_GET_TRACE))
+    assert assert_readback.main([run_dir]) == 1
+    assert "status refused" in capsys.readouterr().out
+    # A run with no VTOP verify-readback row (the plan ran VTOP `strong`) proves nothing.
+    other = fixture.write_run(str(tmp_path), run_id="archive-strong", plan_name="hosted-time-kills-fault",
+                              host_class="hosted")
+    assert assert_readback.main([other]) == 1
+    assert "holds no vtop verify-readback verify-fault row" in capsys.readouterr().out
+    assert assert_readback.main([str(tmp_path / "missing")]) == 1
+    assert assert_readback.PROFILE == faults.READBACK_PROFILE == "verify-readback"
+
+
+@pytest.mark.parametrize("profile, evidence", [("verify-readback", True), ("strong", False)])
+def test_the_fault_cell_writes_the_readback_evidence_only_into_a_vtop_verify_readback_row(tmp_path, monkeypatch,
+                                                                                          profile, evidence):
+    # _cell end to end with the lab stubbed: the tool's log and the tap's flips reach the row's note for VTOP's
+    # verify-readback profile, and only for it (a `strong` row that ever reads back is scored without them).
+    driver = run.Runner(None, fixture.environment("r"), str(tmp_path), "")
+    records, partitions = 120, 3
+    objects = {}
+    for start, key in ((0, D0), (0, A2), (40, D2), (80, f"{_PREFIX}{B0}.jsonl.gz")):
+        body = b"".join(producer.record(746, driver.tag, s, 100, partitions) + b"\n" for s in range(start, start + 40))
+        objects[key] = gzip.compress(body, mtime=0)
+
+    class Timeline:
+        def committed_at(self, partition, offset):
+            return 1.0
+
+        def lag(self, ends):
+            return 0
+
+    class Tool:
+        def backlog(self, *args):
+            pass
+
+        def end_offsets(self):
+            return producer.counts(0, records, partitions)
+
+        def create_tool(self):
+            return "container"
+
+        def start_tool(self):
+            return 0.0
+
+        def listing(self):
+            return [{"key": key} for key in objects]
+
+        def running(self):
+            return True
+
+        def snapshot(self, out_dir):
+            return checker.Snapshot(dict(objects), {}, [])
+
+        def timeline(self):
+            return Timeline()
+
+        def tap_ctl(self, path, body=None):
+            return {"gets": 9, "corrupted": [f"/bench/{D0}", f"/bench/{D2}"]}
+
+        def log_text(self):
+            return READBACK_LOG
+
+    class Sampler:
+        samples, errors, interval = [], [], 0.5
+
+        def __init__(self, *args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(run.cgroup, "Sampler", Sampler)
+    monkeypatch.setattr(run, "quiesce", lambda *args, **kwargs: [])
+    item = plans.Planned("vtop", profile, "verify-fault", 1, {"record_size": 100},
+                         {"records": records, "partitions": partitions, "fault_seed": 746, "fault_one_in": 5},
+                         "correctness")
+    out = driver._cell(item, Tool(), str(tmp_path))
+    assert out["duplicates"] == 40
+    note = faults.parse_evidence_note(out.get("note", ""))
+    if evidence:
+        assert note["gets"] == 9 and note["flipped_data_keys"] == 2 and note["object_readback_failures"] == 3
+        assert "40 duplicates: a failed batch's object and its replay" in out["note"]
+    else:
+        assert note == {} and "duplicates:" not in out.get("note", "")
 
 
 # ----------------------------------------------------------- kill points
@@ -533,7 +950,8 @@ def test_every_tool_meets_the_same_kill_schedule_for_a_cell_and_repetition():
 
 def test_tools_json_is_the_one_list_of_tools_and_every_profile_has_a_committed_config():
     assert {s: tuple(v["profiles"]) for s, v in TOOLS.items()} == KIND.profiles == {
-        "connect-lenses": ("exactly-once",), "vtop": ("strong", "verify-off"), "vector": ("acks", "disk-buffer")}
+        "connect-lenses": ("exactly-once",), "vtop": ("strong", "verify-off", "verify-readback"),
+        "vector": ("acks", "disk-buffer")}
     for spec in TOOLS.values():
         compose_service = spec["service"]
         assert re.search(rf"(?m)^  {re.escape(compose_service)}:\s*$", _read("benchmarks/archive_compare/compose.yml"))
@@ -613,6 +1031,10 @@ def test_each_tools_commit_rule_setting_is_the_one_the_profile_names():
     assert "consumer_group: vtop-bench" in vtop and 'topic_include_regex: "^bench$"' in vtop
     assert "require_strong_verification: false" in off and "algorithm: none" in off
     assert "enable_auto_commit: false" in off
+    readback = _read(TOOLS["vtop"]["profiles"]["verify-readback"])
+    assert re.search(r"(?m)^checksum:\s*\n\s+algorithm: blake3\s*$", readback)
+    assert re.search(r"(?m)^\s+require_strong_verification: true\s*$", readback)
+    assert re.search(r"(?m)^\s+enable_auto_commit: false\s*$", readback)
     acks = _read(TOOLS["vector"]["profiles"]["acks"])
     disk = _read(TOOLS["vector"]["profiles"]["disk-buffer"])
     assert re.search(r"acknowledgements:\s*\n\s+enabled: true", acks) and "when_full: block" in acks
@@ -625,7 +1047,8 @@ def test_each_tools_commit_rule_setting_is_the_one_the_profile_names():
 
 def test_the_licence_recorded_for_vtop_is_agpl():
     reg = registry.load()
-    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only"
+    # AGPL from v0.12.0-rc.2; the v0.11.x commits the committed runs measured are MIT (review of #958).
+    assert registry.product(reg, "vtop")["licence"] == "AGPL-3.0-only (MIT through v0.12.0-rc.1)"
     for rel in ("benchmarks/archive_compare/README.md",):
         assert "Apache-2.0" not in re.findall(r"(?m)^.*VTOP.*Apache-2\.0.*$", _read(rel)), rel
     assert re.search(r"VTOP[^\n]*\bAGPL-3\.0-only\b", _read("benchmarks/archive_compare/README.md"))
@@ -646,7 +1069,8 @@ def test_the_archive_package_names_no_tooling_that_wrote_it():
 # ---------------------------------------------- plans and durations
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted", "hosted-store-kills", "hosted-time-kills-fault", "full"])
+@pytest.mark.parametrize("name", ["smoke", "hosted", "hosted-store-kills", "hosted-time-kills-fault",
+                                  "hosted-verify-readback", "verify-readback", "full"])
 def test_every_shipped_plan_is_one_the_kind_can_run_and_names_committed_configs(name):
     plan = plans.select(plans.load_plans(os.path.join(ARCHIVE, "plans.json")), name)
     plans.check_plan(plan, KIND)
@@ -656,7 +1080,7 @@ def test_every_shipped_plan_is_one_the_kind_can_run_and_names_committed_configs(
 
 
 def test_hosted_plans_hold_correctness_cells_only_and_a_hosted_plan_with_a_performance_cell_is_refused():
-    for name in ("smoke", "hosted", "hosted-store-kills", "hosted-time-kills-fault"):
+    for name in ("smoke", "hosted", "hosted-store-kills", "hosted-time-kills-fault", "hosted-verify-readback"):
         plan = plans.select(plans.load_plans(os.path.join(ARCHIVE, "plans.json")), name)
         assert {KIND.cells[c["cell"]] for c in plan["cells"]} == {"correctness"}
     plan = plans.select(plans.load_plans(os.path.join(ARCHIVE, "plans.json")), "full")

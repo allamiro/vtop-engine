@@ -123,6 +123,23 @@ def _kind_of(config: str) -> str:
     return ca.CONFIGS[config][0]
 
 
+def has_kafka(configs: list[str]) -> bool:
+    """Whether the run crashed Kafka at all. A run of VTOP's configurations alone (the group-commit pair, #752)
+    must not name Kafka in its title, its charts, its footer or its limits: it measured no Kafka."""
+    return any(_kind_of(config) == "kafka" for config in configs)
+
+
+GROUP_COMMIT_SETTING = {"vtop-group-commit-off": "off", "vtop-group-commit-on": "on"}
+
+
+def vtop_subject(configs: list[str]) -> str:
+    """What a VTOP-only run compares, from its configurations: `VTOP with group commit off vs on` for the pair."""
+    settings = [GROUP_COMMIT_SETTING.get(config) for config in configs]
+    if len(settings) > 1 and all(settings):
+        return "VTOP with group commit " + " vs ".join(settings)
+    return "VTOP"
+
+
 # ------------------------------------------------------------------------------ footer
 
 
@@ -144,10 +161,13 @@ def footer_text(env: dict[str, Any]) -> str:
         ("Docker", f"{c['docker_platform']} {c.get('docker_server_version', '')}".strip()),
         ("per node", f"{limits['cpus']} CPUs, {limits['mem_limit']} RAM"),
     ]
+    kafka = has_kafka(m["configs"])
+    # A VTOP-only run names the client it recorded (its name and version, before the description).
+    client = "kafka-verifiable-producer" if kafka else c["client"].split(" (")[0]
     second = [
-        ("Kafka", c["kafka_image"].split("@")[0] + " (KRaft, 3 brokers)"),
+        *([("Kafka", c["kafka_image"].split("@")[0] + " (KRaft, 3 brokers)")] if kafka else []),
         ("VTOP", c["vtop_commit"][:12] + " (3 nodes, Kafka gateway)"),
-        ("client", f"kafka-verifiable-producer, acks=all, {m['rate']:,} records/s"),
+        ("client", f"{client}, acks=all, {m['rate']:,} records/s"),
         ("crashes", f"{m['crashes']} per configuration and mode, seed {m['seed']}"),
         ("run", env["run_id"]),
         ("date", env["started_at"][:10]),
@@ -213,7 +233,8 @@ def loss_chart(plt, run: cs.CrashRun, img_dir: str, text: str) -> list[str]:
     handles.append(Line2D([], [], color=base.INK, linewidth=1.3, label="median over the ok crashes"))
     fig.legend(handles=handles, loc="upper left", ncol=len(handles), fontsize=8, handlelength=1.4,
                bbox_to_anchor=(0.06, 1 - 1.18 / height_in))
-    base._header(fig, height_in, "Acknowledged records lost when the whole replica set crashes, Apache Kafka vs VTOP",
+    compared = "Apache Kafka vs VTOP" if has_kafka(configs) else vtop_subject(configs)
+    base._header(fig, height_in, f"Acknowledged records lost when the whole replica set crashes, {compared}",
                  base._wrap("One dot per crash that measured; zero is on the axis. Acknowledged means the client "
                             "printed the acknowledgement (acks=all) before the kill. A crash whose canary did not "
                             "behave is refused and not drawn. The 95 % bound is the exact binomial upper bound on the "
@@ -504,20 +525,32 @@ DEFINITIONS = """\
 - **Failed:** the crash could not be measured to the end, for example because the cluster did not serve after the
   restart (the row then says `needed_manual_repair`). Kept, with its reason, and never counted as ok."""
 
-LIMITS = """\
-- **One host.** All three replicas of both systems share one machine, one kernel, one filesystem and one
+_LIMIT_ONE_HOST = """\
+- **One host.** All three replicas of {whose} share one machine, one kernel, one filesystem and one
   failure domain, on purpose: the crash takes all three at once. This is the loss of one host's page cache, not a
-  rack, a zone or independent failures.
+  rack, a zone or independent failures."""
+_LIMIT_POWER_LOSS = """\
 - **A simulation of power loss.** `flakey-drop` kills the processes and then drops every write the page cache had not
   flushed (dm-flakey `drop_writes`), which is a kernel panic or power loss with a disk that honours flushes. It does
   not model a drive whose volatile write cache lies about flushes, a torn write inside a block, or a hardware
   write-back cache. It is not the `echo b > /proc/sysrq-trigger` of a virtual machine that #599 preferred, which
-  needs a second machine for the client.
+  needs a second machine for the client."""
+_LIMIT_SMALL_RECORDS = """\
 - **Small records.** The client is `kafka-verifiable-producer.sh`, whose value prefix must be an integer and which
   has no record-size flag, so a record is a few bytes of text. The loss window of a page cache depends on time, not
-  on bytes.
+  on bytes."""
+_LIMIT_NO_METADATA_PLANE = """\
 - **VTOP without its metadata plane.** VTOP runs as a static range leader with two followers, so there is no lease
-  and no election after the restart; Kafka runs its full KRaft quorum."""
+  and no election after the restart{kafka}."""
+
+
+def limits(configs: list[str]) -> str:
+    """The page's fixed limits. The client and quorum bullets are about Kafka, so a run without it has neither."""
+    if has_kafka(configs):
+        return "\n".join((_LIMIT_ONE_HOST.format(whose="both systems"), _LIMIT_POWER_LOSS, _LIMIT_SMALL_RECORDS,
+                          _LIMIT_NO_METADATA_PLANE.format(kafka="; Kafka runs its full KRaft quorum")))
+    return "\n".join((_LIMIT_ONE_HOST.format(whose="every configuration"), _LIMIT_POWER_LOSS,
+                      _LIMIT_NO_METADATA_PLANE.format(kafka="")))
 
 
 def write_markdown(run: cs.CrashRun, images: dict[str, str], csv_rel: dict[str, str], text: str,
@@ -532,14 +565,18 @@ def write_markdown(run: cs.CrashRun, images: dict[str, str], csv_rel: dict[str, 
     add(f"<!-- Generated by benchmarks/kafka_compare/crash_report.py from {csv_rel['crash']}. Do not edit by hand: "
         "change the generator or re-run the benchmark. -->")
     add("")
-    add("# Whole-replica-set crash: acknowledged records after power loss, VTOP vs Apache Kafka")
+    kafka = has_kafka(m["configs"])
+    add("# Whole-replica-set crash: acknowledged records after power loss, "
+        + ("VTOP vs Apache Kafka" if kafka else vtop_subject(m["configs"])))
     add("")
     where = c.get("host_instance") or c["host_cpu"]
     add(f"> **Single host, {_cell(where)}, {_cell(c['docker_platform'])}; indicative, not a production benchmark.** "
         "Each crash brings up a fresh three-node cluster, kills all three nodes at once and reads back what the "
         "producer had been told was safe.")
     add("")
-    lines.extend(reply_note.lines(reply_note.kafka_tools("crash", env), reply_note.prefix_for(doc_path),
+    # The run records Kafka's Compose files whether or not it crashed Kafka; list them only when it did.
+    tools = [tool for tool in reply_note.kafka_tools("crash", env) if kafka or tool.name != "Apache Kafka"]
+    lines.extend(reply_note.lines(tools, reply_note.prefix_for(doc_path),
                                   reply_note.rules_href(doc_path)))
     add("[#599](https://github.com/allamiro/vtop-engine/issues/599), part of "
         "[#595](https://github.com/allamiro/vtop-engine/issues/595); charts per "
@@ -653,7 +690,7 @@ def write_markdown(run: cs.CrashRun, images: dict[str, str], csv_rel: dict[str, 
     add(f"- **Few crashes.** {m['crashes']} per configuration and mode. A configuration that loses nothing in "
         f"{m['crashes']} crashes is bounded to {percent(ca.upper_bound_95(0, int(m['crashes'])))} at 95 % "
         "confidence, not proven safe; the bound is printed beside every cell that lost nothing.")
-    add(LIMITS)
+    add(limits(m["configs"]))
     add("")
     add("## Environment")
     add("")

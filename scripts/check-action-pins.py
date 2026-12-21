@@ -42,9 +42,6 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-USES_LINE = re.compile(
-    r"""^\s*(?:-\s+)?(?P<q>["']?)uses(?P=q):\s*(?P<value>["']?[^\s"'#]+["']?)\s*(?P<comment>#.*)?$"""
-)
 PINNED = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 DOCKER = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 
@@ -61,27 +58,6 @@ def pin_problem(value: object) -> str | None:
         return f"`{value}` is an image by tag; pin it by digest (docker://image@sha256:...)"
     if not PINNED.match(value):
         return f"`{value}` is not pinned to a 40-character commit SHA"
-    return None
-
-
-def check_line(line: str) -> str | None:
-    """Why a block-style `uses:` line is unpinned or has no comment; None otherwise.
-
-    Lines that are not a block-style `uses:` are not judged here: the YAML
-    walk in `check_file` finds every `uses` key, whatever its form.
-    """
-    if line.lstrip().startswith("#"):
-        return None
-    match = USES_LINE.match(line)
-    if not match:
-        return None
-    value = match.group("value").strip("\"'")
-    problem = pin_problem(value)
-    if problem:
-        return problem
-    comment = (match.group("comment") or "").lstrip("#").strip()
-    if not value.startswith(("./", "docker://")) and not comment:
-        return f"`{value}` has no trailing `# <version>` comment naming what the SHA stands for"
     return None
 
 

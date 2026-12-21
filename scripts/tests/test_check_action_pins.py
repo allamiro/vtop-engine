@@ -33,32 +33,63 @@ def load():
 MOD = load()
 
 
+def step(line: str) -> str:
+    """A workflow whose one job's steps hold `line`."""
+    return f"jobs:\n  a:\n    steps:\n      - run: echo\n{line}\n"
+
+
+def job(line: str) -> str:
+    """A workflow whose one job holds `line` (a reusable workflow call)."""
+    return f"jobs:\n  a:\n{line}\n"
+
+
 class ActionPins(unittest.TestCase):
+    """Each case goes through check_file, the scanner the check runs, so a
+    test cannot pass against a copy of the validation the check no longer
+    uses (review of #1006)."""
+
+    def file_problems(self, text: str) -> tuple[list[str], int]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            path = root / ".github/workflows/w.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text(text)
+            problems, _, count = MOD.check_file(root, path)
+            return problems, count
+
     def test_a_tag_a_branch_or_a_short_sha_is_refused(self):
         for value in ("actions/checkout@v7", "actions/checkout@main", "actions/checkout@3d3c42e", f"actions/checkout@{SHA[:39]}",
                       f"actions/checkout@{SHA.upper()}", "actions/checkout"):
-            for line in (f"      - uses: {value} # v7", f"    uses: {value}", f"      - uses: '{value}'"):
-                with self.subTest(line=line):
-                    self.assertIsNotNone(MOD.check_line(line), f"{line!r} was accepted")
+            for text in (step(f"      - uses: {value} # v7"), job(f"    uses: {value}"), step(f"      - uses: '{value}'")):
+                with self.subTest(text=text):
+                    problems, count = self.file_problems(text)
+                    self.assertEqual(count, 1)
+                    self.assertTrue(problems, f"{text!r} was accepted")
 
     def test_a_commit_with_its_version_is_accepted(self):
-        for line in (f"      - uses: actions/checkout@{SHA} # v7",
-                     f"      - uses: \"github/codeql-action/upload-sarif@{SHA}\" # v4.1.0",
-                     f"    uses: org/repo/.github/workflows/x.yml@{SHA} # v1"):
-            with self.subTest(line=line):
-                self.assertIsNone(MOD.check_line(line))
+        for text in (step(f"      - uses: actions/checkout@{SHA} # v7"),
+                     step(f"      - uses: \"github/codeql-action/upload-sarif@{SHA}\" # v4.1.0"),
+                     job(f"    uses: org/repo/.github/workflows/x.yml@{SHA} # v1")):
+            with self.subTest(text=text):
+                self.assertEqual(self.file_problems(text), ([], 1))
 
     def test_a_commit_without_its_version_comment_is_refused(self):
-        self.assertIn("comment", MOD.check_line(f"      - uses: actions/checkout@{SHA}"))
+        problems, _ = self.file_problems(step(f"      - uses: actions/checkout@{SHA}"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("comment", problems[0])
 
     def test_local_and_digest_pinned_docker_references_are_accepted(self):
-        self.assertIsNone(MOD.check_line("    uses: ./.github/workflows/kafka-matrix.yml"))
-        self.assertIsNone(MOD.check_line("      - uses: docker://alpine@sha256:" + "a" * 64))
-        self.assertIsNotNone(MOD.check_line("      - uses: docker://alpine:3.20"))
+        self.assertEqual(self.file_problems(job("    uses: ./.github/workflows/kafka-matrix.yml")), ([], 1))
+        self.assertEqual(self.file_problems(step("      - uses: docker://alpine@sha256:" + "a" * 64)), ([], 1))
+        problems, _ = self.file_problems(step("      - uses: docker://alpine:3.20"))
+        self.assertTrue(problems)
 
     def test_comments_and_other_keys_are_not_uses(self):
-        self.assertIsNone(MOD.check_line("      # the restore drill uses: actions/cache@v4"))
-        self.assertIsNone(MOD.check_line("        run: echo uses: actions/checkout@v7"))
+        for text in (step("      # the restore drill uses: actions/cache@v4"),
+                     step("      - run: 'echo uses: actions/checkout@v7'"),
+                     step("      - run: |\n          echo uses: actions/checkout@v7")):
+            with self.subTest(text=text):
+                self.assertEqual(self.file_problems(text), ([], 0))
 
     def run_tree(self, files: dict[str, str]) -> tuple[int, str]:
         """Run the check over a temporary tree holding `files`."""

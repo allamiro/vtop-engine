@@ -61,6 +61,7 @@ _K = "benchmarks/kafka_compare/"
 KAFKA_FILES: dict[str, dict[str, tuple[str, str]]] = {
     "throughput": {
         "kafka_compose": ("Apache Kafka", _K + "compose.kafka.yml"),
+        "kafka_fsync_parity_override": ("Apache Kafka", _K + "compose.kafka.fsync-parity.yml"),
         "vtop_compose": ("VTOP", _K + "compose.vtop.yml"),
         "vtop_leader": ("VTOP", _K + "vtop/leader.yaml"),
         "vtop_follower_1": ("VTOP", _K + "vtop/follower-1.yaml"),
@@ -104,10 +105,21 @@ KAFKA_CODE: dict[str, tuple[Tool, ...]] = {
 }
 
 
+def _ran_fsync_parity(env: Mapping[str, object]) -> bool:
+    """Whether a throughput run's end-to-end stage ran Kafka under `fsync-parity`, which layers
+    compose.kafka.fsync-parity.yml over the base file (run.py `compose_files`)."""
+    matrix = env.get("matrix")
+    e2e = matrix.get("e2e") if isinstance(matrix, Mapping) else None
+    return isinstance(e2e, Mapping) and "fsync-parity" in (e2e.get("extra_profiles") or [])
+
+
 def kafka_tools(page: str, env: Mapping[str, object]) -> list[Tool]:
     """The tools of one Kafka comparison page: the committed files the run recorded under `configs`, then the
-    code that sets the client and the faults."""
-    recorded = (env.get("configs") or {})
+    code that sets the client and the faults. A throughput run recorded before run.py wrote the `fsync-parity`
+    override under `configs` still used it when its matrix ran that profile, so it is listed for such a run too."""
+    recorded = dict(env.get("configs") or {})
+    if page == "throughput" and _ran_fsync_parity(env):
+        recorded.setdefault("kafka_fsync_parity_override", "")
     order: list[str] = []
     files: dict[str, list[str]] = {}
     for key in recorded:
@@ -152,12 +164,15 @@ def tools_from_configs(names: Mapping[str, str], configs: Mapping[str, Mapping[s
 
 
 def rendered(run_dir: str, repo: str) -> list[Tool]:
-    """The run's own `configs/` directory (the files as rendered for each cell), when it has one."""
+    """The run's own `configs/` directory (the files as rendered for each cell), when it has one. It is named by
+    its run: a page that reads several runs (the summary) lists only the runs that keep one, so "all tools" would
+    claim files the other runs' tools never had."""
     path = os.path.join(run_dir, "configs")
     if not os.path.isdir(path):
         return []
     rel = os.path.relpath(path, repo).replace(os.sep, "/") + "/"
-    return [Tool("As rendered for each cell (all tools)", dirs=[rel])]
+    run_id = os.path.basename(os.path.normpath(run_dir))
+    return [Tool(f"As rendered for each cell of run `{run_id}`", dirs=[rel])]
 
 
 def merge(tools: Sequence[Tool]) -> list[Tool]:

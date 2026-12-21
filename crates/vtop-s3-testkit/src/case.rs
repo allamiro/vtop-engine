@@ -54,7 +54,7 @@ pub enum Outcome {
     /// Nothing ran: the capability does not apply.
     NotApplicable,
     /// The test harness cannot run this case against this server (not the
-    /// server's gap: the fault-injecting forwarder needs plain HTTP, say).
+    /// server's gap: the test's role lacks a permission it needs, say).
     /// Shown as "not tested", never as a pass.
     NotRun,
     /// An `xfail` passed.
@@ -329,8 +329,8 @@ impl LiveS3 {
     }
 
     /// Record a case the test harness cannot run against this server, and
-    /// why (#722, the AWS leg: the multipart tests' forwarder speaks plain
-    /// HTTP). Its line says `not_run` with the reason, and the report shows
+    /// why (#722, the AWS leg: its role cannot bypass governance retention).
+    /// Its line says `not_run` with the reason, and the report shows
     /// the capability as not tested; it never counts as a pass.
     pub fn not_run(&self, name: &str, needs: &[Capability], why: &str) {
         let mut needs = needs.to_vec();

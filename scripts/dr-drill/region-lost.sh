@@ -78,6 +78,22 @@ replicated() {
   [[ "$primary" == "$dr" && "$primary" != 0 ]]
 }
 
+# dr_peer_host: the address the primary store's container reaches the DR
+# store's on. With DR_DRILL_NETWORK the helpers share one network namespace and
+# 127.0.0.1 is right; without it each container has its own, where 127.0.0.1
+# is itself, so the DR container's address on docker's bridge (it listens on
+# the same port there).
+dr_peer_host() {
+  if [[ -n "${DR_DRILL_NETWORK:-}" ]]; then
+    echo 127.0.0.1
+    return
+  fi
+  local ip
+  ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "${DR_CONT[minio-dr]}" | awk '{print $1}')"
+  [[ -n "$ip" ]] || fail "could not find the address of ${DR_CONT[minio-dr]} on docker's network"
+  echo "$ip"
+}
+
 # ctx <leg>: the leg's names, the same in every phase.
 ctx() {
   L_LEG="$1"
@@ -110,7 +126,7 @@ lab() {
   dr_bucket_make primary "$BUCKET" versioning
   dr_bucket_make dr "$BUCKET" versioning
   dr_mc primary replicate add "local/$BUCKET" \
-    --remote-bucket "http://$DR_S3_USER:$DR_S3_PASSWORD@127.0.0.1:${DR_PORT[minio-dr]}/$BUCKET" \
+    --remote-bucket "http://$DR_S3_USER:$DR_S3_PASSWORD@$(dr_peer_host):${DR_PORT[minio-dr]}/$BUCKET" \
     --replicate "delete,delete-marker,existing-objects" > "$DR_LOGS/$L_LEG-replicate-add.log" 2>&1 \
     || fail "could not set up bucket replication; see $DR_LOGS/$L_LEG-replicate-add.log"
   dr_pg_start primary

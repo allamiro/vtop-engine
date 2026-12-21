@@ -20,6 +20,10 @@ that way: these hooks adapt it at build time instead of forking it.
    site reads as one path. It is added here rather than written into each
    file, so it follows the nav when the nav changes and GitHub readers of the
    deep documents never see it.
+5. The phone header's menu and search buttons are icon-only `<label>`s in
+   Material's template, with no name a screen reader can announce. Each page's
+   HTML gets `role="button"` and an `aria-label` (and a matching `title`) on
+   those two labels, so the template is not forked for two attributes.
 """
 
 from __future__ import annotations
@@ -221,3 +225,19 @@ def on_page_markdown(markdown, page, config, files, **kwargs):
     markdown = _convert_alerts(markdown)
     markdown = _rewrite_links(markdown, page_dir, config, files)
     return markdown.rstrip("\n") + "\n" + _next_link(page, page_dir)
+
+
+# The two icon-only header labels, exactly as Material writes them, and the
+# name each one gets. Other labels for the same inputs (the drawer's title,
+# the overlays, the search box's back arrow) are not matched.
+_HEADER_LABELS = (
+    ('<label class="md-header__button md-icon" for="__drawer">', "Open menu"),
+    ('<label class="md-header__button md-icon" for="__search">', "Search"),
+)
+
+
+def on_post_page(output, page, config, **kwargs):
+    for tag, name in _HEADER_LABELS:
+        if output.count(tag) == 1:  # exact and unique; gone after the rewrite, so idempotent
+            output = output.replace(tag, tag[:-1] + f' role="button" aria-label="{name}" title="{name}">')
+    return output

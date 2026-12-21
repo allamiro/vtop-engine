@@ -6,12 +6,15 @@ hide:
   - toc
 ---
 
-# VTOP Engine
+# Archive Kafka, files and syslog spools to S3-compatible storage
 
-VTOP Engine moves telemetry from **Kafka topics, log files and syslog spools**
-into **S3-compatible object storage**, and never loses track of what has been
-archived. Each batch is compressed, checksummed and uploaded with a manifest,
-and the copy in storage is checked before the source moves on.
+VTOP Engine packs each batch into a compressed, checksummed object with a
+manifest. It checks the stored copy, and only then commits the Kafka offset,
+file offset or spool offset. If anything fails first, the data is read again.
+It is a prototype: see the [known limitations](reference/limitations.md).
+
+[Get started](getting-started/index.md){ .md-button .md-button--primary }
+[What VTOP is](introduction/what-is-vtop.md){ .md-button }
 
 !!! info "The one rule"
 
@@ -22,9 +25,6 @@ and the copy in storage is checked before the source moves on.
     If anything fails before that point, the data is still in the source and
     is read again. The normative statement is
     [protocol §13, the commit rule](VTOP_PROTOCOL_DRAFT.md#13-commit-rule).
-
-VTOP is a prototype and reference implementation. Read the
-[known limitations](reference/limitations.md) before you depend on it.
 
 <div class="grid cards" markdown>
 

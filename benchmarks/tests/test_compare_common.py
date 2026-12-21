@@ -334,6 +334,24 @@ def test_vtop_engine_ref_is_honoured_and_checked_against_the_checkout(tmp_path, 
         environment.engine_commit(repo=str(repo))
 
 
+def test_a_cargo_config_change_is_an_engine_change(tmp_path, monkeypatch):
+    """`.cargo/config.toml` is a build input of the image (`COPY . .`), as kafka_compare's BUILD_INPUTS says."""
+    from compare_common import environment
+    from kafka_compare import run as kafka_run
+
+    assert set(environment.ENGINE_INPUTS) == set(kafka_run.BUILD_INPUTS)
+    monkeypatch.delenv("VTOP_ENGINE_REF", raising=False)
+    repo, engine, _head = _engine_repo(tmp_path)
+    (repo / ".cargo").mkdir()
+    (repo / ".cargo" / "config.toml").write_text("[build]\nrustflags = []\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "build flags only")
+    flags = _git(repo, "rev-parse", "HEAD")
+    assert environment.engine_commit(repo=str(repo)) == flags
+    with pytest.raises(environment.EngineRefRefused, match=r"\.cargo differ from HEAD"):
+        environment.engine_commit(repo=str(repo), ref=engine)
+
+
 def test_another_runs_untracked_results_do_not_make_the_worktree_dirty(tmp_path):
     from compare_common import environment
 
@@ -379,6 +397,12 @@ def test_the_footer_names_the_harness_only_when_it_is_not_the_engine():
     assert creport.harness_note(env) == ""  # a committed run has no harness_commit: nothing printed
     assert creport.harness_note({**env, "harness_commit": "a" * 40}) == ""
     assert creport.harness_note({**env, "harness_commit": "b" * 40}) == ", harness " + "b" * 12
+    # One rule for both footers: the Kafka comparison's reads the same helper (review of #976).
+    from kafka_compare import footer as kfooter
+
+    for case in (env, {**env, "harness_commit": "a" * 40}, {**env, "harness_commit": "b" * 40}):
+        assert creport.harness_note(case) == (f", harness {kfooter.overlay_harness(case)}"
+                                              if kfooter.overlay_harness(case) else "")
 
 
 # ------------------------------------------------------------ 5. host classes
@@ -1014,8 +1038,27 @@ def test_a_laptop_plan_on_a_cloud_instance_is_refused_without_a_host_class(kind,
     assert ("the smoke plan is labelled laptop but this host is c6i.4xlarge; pass --host-class dedicated or hosted"
             in capsys.readouterr().err)
     assert main(["--plan", "smoke", "--host-class", "dedicated", "--dry-run"]) == 0
+    # Saying `laptop` outright is the same mislabel, not a way past the refusal (review of #976).
+    assert main(["--plan", "smoke", "--host-class", "laptop", "--dry-run"]) == 2
+    assert ("--host-class laptop was given but this host is c6i.4xlarge; pass --host-class dedicated or hosted"
+            in capsys.readouterr().err)
     monkeypatch.setattr(hostmeta, "instance_type", lambda *a, **k: hostmeta.UNKNOWN)
     assert main(["--plan", "smoke", "--dry-run"]) == 0  # a laptop, or a runner that is not EC2
+    assert main(["--plan", "smoke", "--host-class", "laptop", "--dry-run"]) == 0
+
+
+@pytest.mark.parametrize("kind", ["archive", "link", "spool"])
+def test_a_bad_engine_ref_is_refused_before_any_docker_work(kind, monkeypatch, capsys):
+    from compare_common import registry
+
+    def no_docker_work():
+        raise AssertionError("went on past a bad VTOP_ENGINE_REF")
+
+    main = _main_of(kind)
+    monkeypatch.setattr(registry, "load", no_docker_work)
+    monkeypatch.setenv("VTOP_ENGINE_REF", "no-such-ref-anywhere")
+    assert main(["--plan", "smoke", "--host-class", "dedicated"]) == 2
+    assert "refused: VTOP_ENGINE_REF='no-such-ref-anywhere' names no commit" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("kind", ["archive", "spool"])

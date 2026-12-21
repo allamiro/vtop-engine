@@ -57,9 +57,12 @@ own. The transports differ by listener:
 - the four cluster planes (peer, admin, replica, native) each have a node
   config knob that defaults to `tls`; `plaintext` binds only to loopback,
   and `plaintext-on-any-interface` must be spelled out. A plane in
-  plaintext authenticates no peer, so what can reach it (on Kubernetes, a
-  NetworkPolicy such as the chart's `networkPolicy.clientFrom`) is its only
-  gate; the chart can render that shape (`helm/vtop/ci/plaintext-values.yaml`);
+  plaintext authenticates no peer, so what can reach it is its only gate.
+  In the chart that gate exists only with `networkPolicy.enabled: true`
+  (off by default): the policy then admits the peer plane from the
+  release's own pods only, and the admin, replica and native planes from
+  those pods and from the peers listed in `networkPolicy.clientFrom`. The
+  chart can render that shape (`helm/vtop/ci/plaintext-values.yaml`);
 - the Kafka gateway has no TLS and no SASL at all;
 - the node's observability endpoint is plaintext unless `observability.tls`
   is set, and the engine's unless `VTOP_METRICS_TLS_CERT` and `_KEY` are.

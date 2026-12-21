@@ -1219,4 +1219,146 @@ mod tests {
         ));
         server_task.abort();
     }
+
+    /// Counts the votes that reach the backend, and answers like `EchoHandler`.
+    #[derive(Default)]
+    struct CountingVotes(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl PeerRpcHandler for CountingVotes {
+        async fn handle_vote(&self, request: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            EchoHandler.handle_vote(request).await
+        }
+
+        async fn handle_append(
+            &self,
+            request: PeerAppendRequest,
+        ) -> TransportResult<PeerAppendResponse> {
+            EchoHandler.handle_append(request).await
+        }
+
+        async fn handle_install(
+            &self,
+            request: PeerInstallRequest,
+        ) -> TransportResult<PeerInstallResponse> {
+            EchoHandler.handle_install(request).await
+        }
+    }
+
+    /// One vote on a new connection through `connector`, as raw frames so a
+    /// client with no certificate can send one too: the reply's frame, or
+    /// where the attempt died.
+    async fn raw_vote(
+        connector: &TlsConnector,
+        addr: SocketAddr,
+        vote: &PeerVoteRequest,
+    ) -> Result<VtpmFrame, String> {
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|error| format!("connect: {error}"))?;
+        let mut stream = connector
+            .connect(server_name("localhost").unwrap(), tcp)
+            .await
+            .map_err(|error| format!("tls: {error}"))?;
+        // Under TLS 1.3 a refused client certificate surfaces here, on the
+        // first write or read, not in the client's own handshake.
+        write_frame(
+            &mut stream,
+            &VtpmFrame {
+                kind: KIND_VOTE_REQ,
+                payload: vote.encode().unwrap(),
+            },
+        )
+        .await
+        .map_err(|error| format!("write: {error}"))?;
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+            .await
+            .map_err(|_| "no reply within 5 s".to_owned())?
+            .map_err(|error| format!("read: {error}"))
+    }
+
+    /// Threat T1 (#730), on the Raft peer plane: a peer with no certificate,
+    /// and one whose certificate the node's trust roots did not issue (node
+    /// 2's Common Name, another key and issuer), gets no vote counted. Node
+    /// 2's own certificate is served over the same raw path, so a refusal is
+    /// the certificate and not the test's client.
+    #[tokio::test]
+    async fn mtls_refuses_a_peer_with_no_certificate_or_one_from_another_ca() {
+        let (server_leaf, server_key) = mint_leaf("1");
+        let (client_leaf, client_key) = mint_leaf("2");
+        let (stranger_leaf, stranger_key) = mint_leaf("2");
+        let mut server_roots = RootCertStore::empty();
+        server_roots.add(client_leaf.clone()).unwrap();
+        let mut trusts_server = RootCertStore::empty();
+        trusts_server.add(server_leaf.clone()).unwrap();
+
+        let votes = Arc::new(CountingVotes::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = PeerServer::new(
+            TlsMaterial {
+                certificate_chain: vec![server_leaf],
+                private_key: server_key.into(),
+                trust_roots: server_roots,
+            },
+            MetaNodeId(1),
+            Arc::clone(&votes) as Arc<dyn PeerRpcHandler>,
+        )
+        .unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let vote = PeerVoteRequest {
+            vote: HardState {
+                term: 3,
+                voted_for: Some(MetaNodeId(2)),
+                vote_committed: false,
+            },
+            last_log_id: None,
+        };
+        let trusted = build_client_connector(TlsMaterial {
+            certificate_chain: vec![client_leaf],
+            private_key: client_key.into(),
+            trust_roots: trusts_server.clone(),
+        })
+        .unwrap();
+        match raw_vote(&trusted, addr, &vote).await {
+            Ok(frame) => assert_eq!(frame.kind, KIND_VOTE_RESP, "node 2's reply"),
+            Err(error) => panic!("node 2's own certificate must be served: {error}"),
+        }
+        assert_eq!(votes.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let bare =
+            rustls::ClientConfig::builder_with_provider(crate::transport::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(trusts_server.clone())
+                .with_no_client_auth();
+        let refused = raw_vote(&TlsConnector::from(Arc::new(bare)), addr, &vote).await;
+        assert!(
+            refused.is_err(),
+            "a peer with no certificate was answered: {refused:?}"
+        );
+
+        let stranger = build_client_connector(TlsMaterial {
+            certificate_chain: vec![stranger_leaf],
+            private_key: stranger_key.into(),
+            trust_roots: trusts_server,
+        })
+        .unwrap();
+        let refused = raw_vote(&stranger, addr, &vote).await;
+        assert!(
+            refused.is_err(),
+            "a peer certificate from another CA was answered: {refused:?}"
+        );
+        assert_eq!(
+            votes.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no vote from an untrusted peer reached the backend"
+        );
+        server_task.abort();
+    }
 }

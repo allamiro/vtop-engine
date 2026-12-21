@@ -1,8 +1,9 @@
-"""The AWS results page's skeleton (docs/benchmarks/aws-v0.11.0.md) stays what it promises (no plotting stack needed).
+"""The AWS plan page (docs/benchmarks/aws-v0.11.0.md) stays what it promises (no plotting stack needed).
 
 It is hand-written, not generated: it must not carry a generator's mark (the drift check would call it stale output),
-it must be in the site's nav (a page outside it fails `mkdocs build --strict`), and it must name every issue the
-round is meant to close and every benchmark's limits before any result exists.
+and it must be in the site's nav (a page outside it fails `mkdocs build --strict`). It is the plan the round was run
+against: it names every issue the round was meant to close and every benchmark's limits as stated before any result
+existed, and points each expected result at the v0.11.1 page, where the round's results are. No FILL marker is left.
 """
 import os
 import re
@@ -25,14 +26,21 @@ def test_the_page_is_hand_written_and_in_the_nav():
         assert "benchmarks/aws-v0.11.0.md" in handle.read()
 
 
-def test_the_closes_table_names_every_issue_once_with_a_result_to_fill():
+def test_the_closes_table_names_every_issue_once_and_points_at_the_results():
     table = page().split("## What this closes", 1)[1].split("\n## ", 1)[0]
     rows = [line for line in table.splitlines() if line.startswith("| [#")]
     assert sorted(int(re.search(r"#(\d+)", row).group(1)) for row in rows) == sorted(ISSUES)
-    assert all(row.rstrip().endswith("| **FILL** |") for row in rows)
+    assert all(row.rstrip().endswith("| [v0.11.1](aws-v0.11.1.md#what-this-closes) |") for row in rows)
 
 
-def test_every_benchmark_states_its_limits_and_the_sizing_section_is_marked_to_fill():
+def test_the_page_is_titled_a_plan_and_has_no_fill_marker():
+    text = page()
+    assert text.startswith("# AWS plan, v0.11.0\n")
+    assert "[AWS results, v0.11.1](aws-v0.11.1.md)" in text
+    assert "FILL" not in text
+
+
+def test_every_benchmark_states_its_limits_and_the_sizing_section_stays():
     text = page()
     for heading in ("### #596", "### #597", "### #599", "### #746", "### #747", "### #748"):
         section = text.split(heading, 1)[1].split("\n### ", 1)[0]

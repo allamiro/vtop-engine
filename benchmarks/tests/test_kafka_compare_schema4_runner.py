@@ -5,7 +5,8 @@ The AWS round's data was written by the harness at 22e18046 as schema 4, and thi
 run that runner wrote: 22e18046's `run.main` with `--group-commit off,on`, one repetition, 100 B, the
 end-to-end stage with Kafka also under fsync-parity, and the resource windows, its Docker calls replaced by
 `kafka_compare_stub` (so the numbers are the stub's, the shape is the runner's). `expected-report.md` and
-`expected-report-sha256.json` are what 22e18046's report drew from it.
+`expected-report-sha256.json` are what 22e18046's report drew from it, with the review-status note as the
+current generator writes it (it lists the fsync-parity override the run's end-to-end stage used).
 """
 import hashlib
 import json

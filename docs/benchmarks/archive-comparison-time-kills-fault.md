@@ -19,9 +19,10 @@ Not run in this plan, so not drawn: Drain throughput, What draining costs, Store
 
 Generated from the scoreboard below; "level" is within 5% of the best other system.
 
-- VTOP is behind on: corrupt objects committed past, verify-fault, 1 KiB (2 against Kafka Connect S3 (Lenses)'s 1).
+- VTOP is behind on no metric.
 - VTOP is level on: records lost (gaps), crash-K3, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); duplicate records, crash-K3, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); torn objects, crash-K3, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); orphan objects, crash-K3, 1 KiB (0 against Vector's 0).
 - VTOP is ahead on no metric.
+- No comparison (a system had no usable value): corrupt objects committed past, verify-fault, 1 KiB.
 
 ## Scoreboard
 
@@ -33,7 +34,7 @@ Each system in its primary profile: Kafka Connect S3 (Lenses) `exactly-once`, VT
 | duplicate records | crash-K3, 1 KiB | Kafka Connect S3 (Lenses) | 0 | 0 |  | level |
 | torn objects | crash-K3, 1 KiB | Kafka Connect S3 (Lenses) | 0 | 0 |  | level |
 | orphan objects | crash-K3, 1 KiB | Vector | 0 | 0 |  | level |
-| corrupt objects committed past | verify-fault, 1 KiB | Kafka Connect S3 (Lenses) | 1 | 2 | 2.00 | behind |
+| corrupt objects committed past | verify-fault, 1 KiB | Kafka Connect S3 (Lenses) | 1 | not exercised |  | no comparison |
 
 ## What a kill -9 costs
 
@@ -75,7 +76,7 @@ The tap flips one bit in the body of a read-back of one object in ten. A tool th
 
 | cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
-| verify-fault, 1 KiB | 1 | 2 | 2 | 1 |
+| verify-fault, 1 KiB | 1 | not exercised | 2 | 1 |
 
 ## Reading this
 

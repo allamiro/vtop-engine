@@ -488,7 +488,9 @@ def test_the_flush_setting_the_broker_reports_must_match_the_profile():
 def test_the_smoke_profile_is_small_and_covers_every_configuration_in_both_modes():
     args = crash.parse_args(["--smoke"])
     matrix = crash.build_matrix(args)
-    assert matrix["crashes"] == 2 and set(matrix["configs"]) == set(ca.default_configs(False))
+    # The VTOP pair is the shipped default and its opposite, read from the node's source (#752).
+    assert matrix["crashes"] == 2
+    assert set(matrix["configs"]) == set(ca.default_configs(crash.shipped_group_commit()))
     assert set(matrix["crash_modes"]) == set(ca.CRASH_MODES)
     assert matrix["trigger_window_s"][1] <= 15
     assert cs.projected_seconds(matrix) / 3600 < 1.5
@@ -560,6 +562,25 @@ def test_powercut_leftovers_names_only_what_setup_made_for_the_root(tmp_path):
     assert done.returncode == 1
     assert f"image file {root}.img" in done.stdout and f"state file {root}.flakey" in done.stdout
     assert "unrelated" not in done.stdout
+
+
+def test_powercut_leftovers_finds_a_loop_device_whose_image_teardown_removed(tmp_path):
+    # Review of #976: teardown removes the image even when `losetup -d` fails, so the check cannot ask
+    # `losetup -j` about a path that is gone. A stand-in losetup lists the devices as util-linux does.
+    script = os.path.join(KC, "crash", "powercut.sh")
+    root = tmp_path / "data"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "losetup"
+    fake.write_text("#!/bin/sh\n"
+                    f"echo '/dev/loop3 /var/lib/other.img'\n"
+                    f"echo '/dev/loop7 {root}.img (deleted)'\n"
+                    f"echo '/dev/loop8 {root}.img.bak'\n")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    done = subprocess.run(["bash", script, "leftovers", str(root)], capture_output=True, text=True, env=env)
+    assert done.returncode == 1, done
+    assert done.stdout == f"loop device /dev/loop7 backed by {root}.img (deleted)\n"
 
 
 def test_the_crash_run_checks_for_leftovers_after_its_teardown():

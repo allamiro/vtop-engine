@@ -102,6 +102,7 @@ def unmet_commit_requirement(scenario, success: int, failed: int,
     if success == 0:
         return "no object committed"
     whole_file = scenario.get("whole_file", False) or scenario.get("format") == "binary"
+    # One object per file holds only for files dropped whole; a growing file commits as several.
     if whole_file and success < files_seeded:
         return f"{success} of {files_seeded} seeded object(s) committed"
     return ""

@@ -632,8 +632,10 @@ bounds, an over-long window, and a group the replica plane could not frame in
 one append (`max_bytes` and `max_records` with the per-request overhead
 against the frame limit) stop the node, and so does the section enabled on a follower. A follower
 accepts a disabled section and logs at INFO that it ignores it, so one config
-can be shared across roles. It is off by default until the evidence gates in #752 hold; a node
-that has it on logs its settings at INFO and exports
+can be shared across roles. It is on by default since the evidence gates in #752 held
+(`GROUP_COMMIT_ON_BY_DEFAULT`): a section that leaves `enabled` out follows the default, so on
+a follower only `enabled: false` is accepted, and `group_commit: { enabled: false }` returns a
+leader to one barrier per request. A node that has it on logs its settings at INFO and exports
 `vtop_broker_group_commit_enabled` and the `vtop_broker_group_commit_*`
 series (see [node observability](NODE_OBSERVABILITY.md)).
 

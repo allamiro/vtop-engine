@@ -70,6 +70,32 @@
          "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 10}}
       ]
     },
+    "hosted-verify-readback": {
+      "_comment": "VTOP's `verify-readback` profile (BLAKE3, verified by reading the object back) in the corrupted read-back cell, one repetition, on a hosted runner: the proof that the cell reaches VTOP's verification. `fault_one_in` is 5 so the profile's 4 MiB objects give several selected ones; the other tools run as in the hosted plans.",
+      "host_class": "hosted",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once"], "vtop": ["verify-readback"], "vector": ["acks"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "verify-fault", "repetitions": 1, "minutes_per_run": 6,
+         "variants": [{"record_size": 1024, "records": 100000}],
+         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 5}}
+      ]
+    },
+    "verify-readback": {
+      "_comment": "The same cell on the dedicated host, three repetitions: the run a published result comes from.",
+      "host_class": "dedicated",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once"], "vtop": ["verify-readback"], "vector": ["acks"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "verify-fault", "repetitions": 3, "minutes_per_run": 6,
+         "variants": [{"record_size": 1024, "records": 100000}],
+         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 5}}
+      ]
+    },
     "full": {
       "_comment": "The dedicated Linux host: every cell at the sizes #746 names.",
       "host_class": "dedicated",

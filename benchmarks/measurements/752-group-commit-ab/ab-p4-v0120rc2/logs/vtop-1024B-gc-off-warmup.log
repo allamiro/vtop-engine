@@ -1,0 +1,623 @@
+--- producer 1 of 4 ---
+[2026-12-10 14:20:56,990] INFO ProducerConfig values: 
+	acks = -1
+	batch.size = 16384
+	bootstrap.servers = [vtop-1:9092]
+	buffer.memory = 33554432
+	client.dns.lookup = use_all_dns_ips
+	client.id = perf-producer-client
+	compression.gzip.level = -1
+	compression.lz4.level = 9
+	compression.type = none
+	compression.zstd.level = 3
+	config.providers = []
+	connections.max.idle.ms = 540000
+	delivery.timeout.ms = 120000
+	enable.idempotence = true
+	enable.metrics.push = true
+	interceptor.classes = []
+	key.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+	linger.ms = 5
+	max.block.ms = 60000
+	max.in.flight.requests.per.connection = 5
+	max.request.size = 1048576
+	metadata.max.age.ms = 300000
+	metadata.max.idle.ms = 300000
+	metadata.recovery.rebootstrap.trigger.ms = 300000
+	metadata.recovery.strategy = rebootstrap
+	metric.reporters = [org.apache.kafka.common.metrics.JmxReporter]
+	metrics.num.samples = 2
+	metrics.recording.level = INFO
+	metrics.sample.window.ms = 30000
+	partitioner.adaptive.partitioning.enable = true
+	partitioner.availability.timeout.ms = 0
+	partitioner.class = null
+	partitioner.ignore.keys = false
+	receive.buffer.bytes = 32768
+	reconnect.backoff.max.ms = 1000
+	reconnect.backoff.ms = 50
+	request.timeout.ms = 30000
+	retries = 2147483647
+	retry.backoff.max.ms = 1000
+	retry.backoff.ms = 100
+	sasl.client.callback.handler.class = null
+	sasl.jaas.config = null
+	sasl.kerberos.kinit.cmd = /usr/bin/kinit
+	sasl.kerberos.min.time.before.relogin = 60000
+	sasl.kerberos.service.name = null
+	sasl.kerberos.ticket.renew.jitter = 0.05
+	sasl.kerberos.ticket.renew.window.factor = 0.8
+	sasl.login.callback.handler.class = null
+	sasl.login.class = null
+	sasl.login.connect.timeout.ms = null
+	sasl.login.read.timeout.ms = null
+	sasl.login.refresh.buffer.seconds = 300
+	sasl.login.refresh.min.period.seconds = 60
+	sasl.login.refresh.window.factor = 0.8
+	sasl.login.refresh.window.jitter = 0.05
+	sasl.login.retry.backoff.max.ms = 10000
+	sasl.login.retry.backoff.ms = 100
+	sasl.mechanism = GSSAPI
+	sasl.oauthbearer.assertion.algorithm = RS256
+	sasl.oauthbearer.assertion.claim.aud = null
+	sasl.oauthbearer.assertion.claim.exp.seconds = 300
+	sasl.oauthbearer.assertion.claim.iss = null
+	sasl.oauthbearer.assertion.claim.jti.include = false
+	sasl.oauthbearer.assertion.claim.nbf.seconds = 60
+	sasl.oauthbearer.assertion.claim.sub = null
+	sasl.oauthbearer.assertion.file = null
+	sasl.oauthbearer.assertion.private.key.file = null
+	sasl.oauthbearer.assertion.private.key.passphrase = null
+	sasl.oauthbearer.assertion.template.file = null
+	sasl.oauthbearer.client.credentials.client.id = null
+	sasl.oauthbearer.client.credentials.client.secret = null
+	sasl.oauthbearer.clock.skew.seconds = 30
+	sasl.oauthbearer.expected.audience = []
+	sasl.oauthbearer.expected.issuer = null
+	sasl.oauthbearer.header.urlencode = false
+	sasl.oauthbearer.jwks.endpoint.refresh.ms = 3600000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms = 10000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms = 100
+	sasl.oauthbearer.jwks.endpoint.url = null
+	sasl.oauthbearer.jwt.retriever.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever
+	sasl.oauthbearer.jwt.validator.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator
+	sasl.oauthbearer.scope = null
+	sasl.oauthbearer.scope.claim.name = scope
+	sasl.oauthbearer.sub.claim.name = sub
+	sasl.oauthbearer.token.endpoint.url = null
+	security.protocol = PLAINTEXT
+	security.providers = null
+	send.buffer.bytes = 131072
+	socket.connection.setup.timeout.max.ms = 30000
+	socket.connection.setup.timeout.ms = 10000
+	ssl.cipher.suites = []
+	ssl.enabled.protocols = [TLSv1.2, TLSv1.3]
+	ssl.endpoint.identification.algorithm = https
+	ssl.engine.factory.class = null
+	ssl.key.password = null
+	ssl.keymanager.algorithm = SunX509
+	ssl.keystore.certificate.chain = null
+	ssl.keystore.key = null
+	ssl.keystore.location = null
+	ssl.keystore.password = null
+	ssl.keystore.type = JKS
+	ssl.protocol = TLSv1.3
+	ssl.provider = null
+	ssl.secure.random.implementation = null
+	ssl.trustmanager.algorithm = PKIX
+	ssl.truststore.certificates = null
+	ssl.truststore.location = null
+	ssl.truststore.password = null
+	ssl.truststore.type = JKS
+	transaction.timeout.ms = 60000
+	transaction.two.phase.commit.enable = false
+	transactional.id = null
+	value.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+ (org.apache.kafka.common.config.AbstractConfig)
+[2026-12-10 14:20:57,022] INFO initializing Kafka metrics collector (org.apache.kafka.common.telemetry.internals.KafkaMetricsCollector)
+[2026-12-10 14:20:57,040] INFO [Producer clientId=perf-producer-client] Instantiated an idempotent producer. (org.apache.kafka.clients.producer.KafkaProducer)
+[2026-12-10 14:20:57,083] INFO Kafka version: 4.3.2 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,084] INFO Kafka commitId: 0a6c96d3b61167f1 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,084] INFO Kafka startTimeMs: 1796912457080 (org.apache.kafka.common.utils.AppInfoParser)
+Warmup first 7500 records. Steady state results will print after the complete test summary.
+[2026-12-10 14:20:57,363] INFO [Producer clientId=perf-producer-client] Cluster ID: 11111111-2222-3333-4444-555555555555 (org.apache.kafka.clients.Metadata)
+[2026-12-10 14:20:57,365] INFO [Producer clientId=perf-producer-client] ProducerId set to 460009589083195905 with epoch 0 (org.apache.kafka.clients.producer.internals.TransactionManager)
+[2026-12-10 14:21:22,352] INFO [Producer clientId=perf-producer-client] Closing the Kafka producer with timeoutMillis = 9223372036854775807 ms. (org.apache.kafka.clients.producer.KafkaProducer)
+In steady state.
+1 records sent, 0.0 records/sec (0.00 MB/sec), 27360.0 ms avg latency, 27360.0 ms max latency.
+1459 records sent, 290.1 records/sec (0.28 MB/sec), 29864.9 ms avg latency, 32375.0 ms max latency.
+1455 records sent, 288.9 records/sec (0.28 MB/sec), 34846.2 ms avg latency, 37383.0 ms max latency.
+1455 records sent, 290.3 records/sec (0.28 MB/sec), 39850.9 ms avg latency, 42379.0 ms max latency.
+1455 records sent, 290.5 records/sec (0.28 MB/sec), 44860.9 ms avg latency, 47373.0 ms max latency.
+1455 records sent, 288.6 records/sec (0.28 MB/sec), 49869.0 ms avg latency, 52392.0 ms max latency.
+1455 records sent, 290.5 records/sec (0.28 MB/sec), 54865.7 ms avg latency, 57386.0 ms max latency.
+1455 records sent, 290.5 records/sec (0.28 MB/sec), 59856.5 ms avg latency, 62383.0 ms max latency.
+1455 records sent, 288.4 records/sec (0.28 MB/sec), 64871.8 ms avg latency, 67415.0 ms max latency.
+1470 records sent, 293.6 records/sec (0.29 MB/sec), 69888.8 ms avg latency, 72404.0 ms max latency.
+1455 records sent, 289.0 records/sec (0.28 MB/sec), 74896.7 ms avg latency, 77419.0 ms max latency.
+1470 records sent, 292.9 records/sec (0.29 MB/sec), 79909.2 ms avg latency, 82420.0 ms max latency.
+1440 records sent, 287.0 records/sec (0.28 MB/sec), 84901.0 ms avg latency, 87426.0 ms max latency.
+1440 records sent, 287.9 records/sec (0.28 MB/sec), 89891.7 ms avg latency, 92417.0 ms max latency.
+1455 records sent, 288.9 records/sec (0.28 MB/sec), 94897.1 ms avg latency, 97442.0 ms max latency.
+1470 records sent, 291.1 records/sec (0.28 MB/sec), 99933.7 ms avg latency, 102476.0 ms max latency.
+1440 records sent, 287.2 records/sec (0.28 MB/sec), 104945.9 ms avg latency, 107471.0 ms max latency.
+1455 records sent, 290.4 records/sec (0.28 MB/sec), 107411.4 ms avg latency, 107625.0 ms max latency.
+1455 records sent, 290.8 records/sec (0.28 MB/sec), 107007.9 ms avg latency, 107253.0 ms max latency.
+1455 records sent, 289.1 records/sec (0.28 MB/sec), 106646.3 ms avg latency, 106872.0 ms max latency.
+1470 records sent, 292.7 records/sec (0.29 MB/sec), 106301.9 ms avg latency, 106520.0 ms max latency.
+[2026-12-10 14:23:08,273] INFO Metrics scheduler closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,274] INFO Closing reporter org.apache.kafka.common.metrics.JmxReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,274] INFO Closing reporter org.apache.kafka.common.telemetry.internals.ClientTelemetryReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,274] INFO Metrics reporters closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,275] INFO App info kafka.producer for perf-producer-client unregistered (org.apache.kafka.common.utils.AppInfoParser)
+37500 records sent, 285.855852 records/sec (0.28 MB/sec), 63691.98 ms avg latency, 107625.00 ms max latency, 66012 ms 50th, 107119 ms 95th, 107502 ms 99th, 107561 ms 99.9th.
+30000 steady state records sent, 229.385858 records/sec (0.22 MB/sec), 76169.64 ms avg latency, 107625.00 ms max latency, 78880 ms 50th, 107221 ms 95th, 107515 ms 99th, 107573 ms 99.9th.
+
+
+--- producer 2 of 4 ---
+[2026-12-10 14:20:57,082] INFO ProducerConfig values: 
+	acks = -1
+	batch.size = 16384
+	bootstrap.servers = [vtop-1:9092]
+	buffer.memory = 33554432
+	client.dns.lookup = use_all_dns_ips
+	client.id = perf-producer-client
+	compression.gzip.level = -1
+	compression.lz4.level = 9
+	compression.type = none
+	compression.zstd.level = 3
+	config.providers = []
+	connections.max.idle.ms = 540000
+	delivery.timeout.ms = 120000
+	enable.idempotence = true
+	enable.metrics.push = true
+	interceptor.classes = []
+	key.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+	linger.ms = 5
+	max.block.ms = 60000
+	max.in.flight.requests.per.connection = 5
+	max.request.size = 1048576
+	metadata.max.age.ms = 300000
+	metadata.max.idle.ms = 300000
+	metadata.recovery.rebootstrap.trigger.ms = 300000
+	metadata.recovery.strategy = rebootstrap
+	metric.reporters = [org.apache.kafka.common.metrics.JmxReporter]
+	metrics.num.samples = 2
+	metrics.recording.level = INFO
+	metrics.sample.window.ms = 30000
+	partitioner.adaptive.partitioning.enable = true
+	partitioner.availability.timeout.ms = 0
+	partitioner.class = null
+	partitioner.ignore.keys = false
+	receive.buffer.bytes = 32768
+	reconnect.backoff.max.ms = 1000
+	reconnect.backoff.ms = 50
+	request.timeout.ms = 30000
+	retries = 2147483647
+	retry.backoff.max.ms = 1000
+	retry.backoff.ms = 100
+	sasl.client.callback.handler.class = null
+	sasl.jaas.config = null
+	sasl.kerberos.kinit.cmd = /usr/bin/kinit
+	sasl.kerberos.min.time.before.relogin = 60000
+	sasl.kerberos.service.name = null
+	sasl.kerberos.ticket.renew.jitter = 0.05
+	sasl.kerberos.ticket.renew.window.factor = 0.8
+	sasl.login.callback.handler.class = null
+	sasl.login.class = null
+	sasl.login.connect.timeout.ms = null
+	sasl.login.read.timeout.ms = null
+	sasl.login.refresh.buffer.seconds = 300
+	sasl.login.refresh.min.period.seconds = 60
+	sasl.login.refresh.window.factor = 0.8
+	sasl.login.refresh.window.jitter = 0.05
+	sasl.login.retry.backoff.max.ms = 10000
+	sasl.login.retry.backoff.ms = 100
+	sasl.mechanism = GSSAPI
+	sasl.oauthbearer.assertion.algorithm = RS256
+	sasl.oauthbearer.assertion.claim.aud = null
+	sasl.oauthbearer.assertion.claim.exp.seconds = 300
+	sasl.oauthbearer.assertion.claim.iss = null
+	sasl.oauthbearer.assertion.claim.jti.include = false
+	sasl.oauthbearer.assertion.claim.nbf.seconds = 60
+	sasl.oauthbearer.assertion.claim.sub = null
+	sasl.oauthbearer.assertion.file = null
+	sasl.oauthbearer.assertion.private.key.file = null
+	sasl.oauthbearer.assertion.private.key.passphrase = null
+	sasl.oauthbearer.assertion.template.file = null
+	sasl.oauthbearer.client.credentials.client.id = null
+	sasl.oauthbearer.client.credentials.client.secret = null
+	sasl.oauthbearer.clock.skew.seconds = 30
+	sasl.oauthbearer.expected.audience = []
+	sasl.oauthbearer.expected.issuer = null
+	sasl.oauthbearer.header.urlencode = false
+	sasl.oauthbearer.jwks.endpoint.refresh.ms = 3600000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms = 10000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms = 100
+	sasl.oauthbearer.jwks.endpoint.url = null
+	sasl.oauthbearer.jwt.retriever.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever
+	sasl.oauthbearer.jwt.validator.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator
+	sasl.oauthbearer.scope = null
+	sasl.oauthbearer.scope.claim.name = scope
+	sasl.oauthbearer.sub.claim.name = sub
+	sasl.oauthbearer.token.endpoint.url = null
+	security.protocol = PLAINTEXT
+	security.providers = null
+	send.buffer.bytes = 131072
+	socket.connection.setup.timeout.max.ms = 30000
+	socket.connection.setup.timeout.ms = 10000
+	ssl.cipher.suites = []
+	ssl.enabled.protocols = [TLSv1.2, TLSv1.3]
+	ssl.endpoint.identification.algorithm = https
+	ssl.engine.factory.class = null
+	ssl.key.password = null
+	ssl.keymanager.algorithm = SunX509
+	ssl.keystore.certificate.chain = null
+	ssl.keystore.key = null
+	ssl.keystore.location = null
+	ssl.keystore.password = null
+	ssl.keystore.type = JKS
+	ssl.protocol = TLSv1.3
+	ssl.provider = null
+	ssl.secure.random.implementation = null
+	ssl.trustmanager.algorithm = PKIX
+	ssl.truststore.certificates = null
+	ssl.truststore.location = null
+	ssl.truststore.password = null
+	ssl.truststore.type = JKS
+	transaction.timeout.ms = 60000
+	transaction.two.phase.commit.enable = false
+	transactional.id = null
+	value.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+ (org.apache.kafka.common.config.AbstractConfig)
+[2026-12-10 14:20:57,116] INFO initializing Kafka metrics collector (org.apache.kafka.common.telemetry.internals.KafkaMetricsCollector)
+[2026-12-10 14:20:57,134] INFO [Producer clientId=perf-producer-client] Instantiated an idempotent producer. (org.apache.kafka.clients.producer.KafkaProducer)
+[2026-12-10 14:20:57,175] INFO Kafka version: 4.3.2 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,175] INFO Kafka commitId: 0a6c96d3b61167f1 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,175] INFO Kafka startTimeMs: 1796912457172 (org.apache.kafka.common.utils.AppInfoParser)
+Warmup first 7500 records. Steady state results will print after the complete test summary.
+[2026-12-10 14:20:57,523] INFO [Producer clientId=perf-producer-client] Cluster ID: 11111111-2222-3333-4444-555555555555 (org.apache.kafka.clients.Metadata)
+[2026-12-10 14:20:57,552] INFO [Producer clientId=perf-producer-client] ProducerId set to 460009589122377985 with epoch 0 (org.apache.kafka.clients.producer.internals.TransactionManager)
+[2026-12-10 14:21:22,584] INFO [Producer clientId=perf-producer-client] Closing the Kafka producer with timeoutMillis = 9223372036854775807 ms. (org.apache.kafka.clients.producer.KafkaProducer)
+In steady state.
+1 records sent, 0.0 records/sec (0.00 MB/sec), 27287.0 ms avg latency, 27287.0 ms max latency.
+1470 records sent, 291.7 records/sec (0.28 MB/sec), 29772.1 ms avg latency, 32314.0 ms max latency.
+1455 records sent, 289.6 records/sec (0.28 MB/sec), 34791.7 ms avg latency, 37329.0 ms max latency.
+1455 records sent, 289.7 records/sec (0.28 MB/sec), 39807.7 ms avg latency, 42343.0 ms max latency.
+1455 records sent, 290.7 records/sec (0.28 MB/sec), 44820.2 ms avg latency, 47335.0 ms max latency.
+1455 records sent, 288.6 records/sec (0.28 MB/sec), 49836.0 ms avg latency, 52367.0 ms max latency.
+1455 records sent, 290.9 records/sec (0.28 MB/sec), 54840.1 ms avg latency, 57359.0 ms max latency.
+1455 records sent, 290.5 records/sec (0.28 MB/sec), 59834.9 ms avg latency, 62357.0 ms max latency.
+1455 records sent, 289.4 records/sec (0.28 MB/sec), 64853.4 ms avg latency, 67375.0 ms max latency.
+1470 records sent, 292.2 records/sec (0.29 MB/sec), 69852.8 ms avg latency, 72398.0 ms max latency.
+1470 records sent, 291.1 records/sec (0.28 MB/sec), 74890.7 ms avg latency, 77438.0 ms max latency.
+1455 records sent, 290.4 records/sec (0.28 MB/sec), 79920.3 ms avg latency, 82441.0 ms max latency.
+1440 records sent, 287.9 records/sec (0.28 MB/sec), 84920.8 ms avg latency, 87433.0 ms max latency.
+1455 records sent, 288.2 records/sec (0.28 MB/sec), 89929.0 ms avg latency, 92473.0 ms max latency.
+1455 records sent, 288.2 records/sec (0.28 MB/sec), 94966.9 ms avg latency, 97505.0 ms max latency.
+1455 records sent, 290.0 records/sec (0.28 MB/sec), 99983.6 ms avg latency, 102514.0 ms max latency.
+1455 records sent, 287.9 records/sec (0.28 MB/sec), 105004.0 ms avg latency, 107560.0 ms max latency.
+1470 records sent, 291.5 records/sec (0.28 MB/sec), 107392.7 ms avg latency, 107627.0 ms max latency.
+1470 records sent, 292.2 records/sec (0.29 MB/sec), 106967.4 ms avg latency, 107214.0 ms max latency.
+1455 records sent, 289.3 records/sec (0.28 MB/sec), 106590.6 ms avg latency, 106817.0 ms max latency.
+1455 records sent, 290.9 records/sec (0.28 MB/sec), 106270.0 ms avg latency, 106473.0 ms max latency.
+[2026-12-10 14:23:08,387] INFO Metrics scheduler closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,387] INFO Closing reporter org.apache.kafka.common.metrics.JmxReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,388] INFO Closing reporter org.apache.kafka.common.telemetry.internals.ClientTelemetryReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,388] INFO Metrics reporters closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,389] INFO App info kafka.producer for perf-producer-client unregistered (org.apache.kafka.common.utils.AppInfoParser)
+37500 records sent, 285.805744 records/sec (0.28 MB/sec), 63647.52 ms avg latency, 107627.00 ms max latency, 65997 ms 50th, 107103 ms 95th, 107504 ms 99th, 107571 ms 99.9th.
+30000 steady state records sent, 229.805814 records/sec (0.22 MB/sec), 76121.10 ms avg latency, 107627.00 ms max latency, 78838 ms 50th, 107194 ms 95th, 107515 ms 99th, 107571 ms 99.9th.
+
+
+--- producer 3 of 4 ---
+[2026-12-10 14:20:57,024] INFO ProducerConfig values: 
+	acks = -1
+	batch.size = 16384
+	bootstrap.servers = [vtop-1:9092]
+	buffer.memory = 33554432
+	client.dns.lookup = use_all_dns_ips
+	client.id = perf-producer-client
+	compression.gzip.level = -1
+	compression.lz4.level = 9
+	compression.type = none
+	compression.zstd.level = 3
+	config.providers = []
+	connections.max.idle.ms = 540000
+	delivery.timeout.ms = 120000
+	enable.idempotence = true
+	enable.metrics.push = true
+	interceptor.classes = []
+	key.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+	linger.ms = 5
+	max.block.ms = 60000
+	max.in.flight.requests.per.connection = 5
+	max.request.size = 1048576
+	metadata.max.age.ms = 300000
+	metadata.max.idle.ms = 300000
+	metadata.recovery.rebootstrap.trigger.ms = 300000
+	metadata.recovery.strategy = rebootstrap
+	metric.reporters = [org.apache.kafka.common.metrics.JmxReporter]
+	metrics.num.samples = 2
+	metrics.recording.level = INFO
+	metrics.sample.window.ms = 30000
+	partitioner.adaptive.partitioning.enable = true
+	partitioner.availability.timeout.ms = 0
+	partitioner.class = null
+	partitioner.ignore.keys = false
+	receive.buffer.bytes = 32768
+	reconnect.backoff.max.ms = 1000
+	reconnect.backoff.ms = 50
+	request.timeout.ms = 30000
+	retries = 2147483647
+	retry.backoff.max.ms = 1000
+	retry.backoff.ms = 100
+	sasl.client.callback.handler.class = null
+	sasl.jaas.config = null
+	sasl.kerberos.kinit.cmd = /usr/bin/kinit
+	sasl.kerberos.min.time.before.relogin = 60000
+	sasl.kerberos.service.name = null
+	sasl.kerberos.ticket.renew.jitter = 0.05
+	sasl.kerberos.ticket.renew.window.factor = 0.8
+	sasl.login.callback.handler.class = null
+	sasl.login.class = null
+	sasl.login.connect.timeout.ms = null
+	sasl.login.read.timeout.ms = null
+	sasl.login.refresh.buffer.seconds = 300
+	sasl.login.refresh.min.period.seconds = 60
+	sasl.login.refresh.window.factor = 0.8
+	sasl.login.refresh.window.jitter = 0.05
+	sasl.login.retry.backoff.max.ms = 10000
+	sasl.login.retry.backoff.ms = 100
+	sasl.mechanism = GSSAPI
+	sasl.oauthbearer.assertion.algorithm = RS256
+	sasl.oauthbearer.assertion.claim.aud = null
+	sasl.oauthbearer.assertion.claim.exp.seconds = 300
+	sasl.oauthbearer.assertion.claim.iss = null
+	sasl.oauthbearer.assertion.claim.jti.include = false
+	sasl.oauthbearer.assertion.claim.nbf.seconds = 60
+	sasl.oauthbearer.assertion.claim.sub = null
+	sasl.oauthbearer.assertion.file = null
+	sasl.oauthbearer.assertion.private.key.file = null
+	sasl.oauthbearer.assertion.private.key.passphrase = null
+	sasl.oauthbearer.assertion.template.file = null
+	sasl.oauthbearer.client.credentials.client.id = null
+	sasl.oauthbearer.client.credentials.client.secret = null
+	sasl.oauthbearer.clock.skew.seconds = 30
+	sasl.oauthbearer.expected.audience = []
+	sasl.oauthbearer.expected.issuer = null
+	sasl.oauthbearer.header.urlencode = false
+	sasl.oauthbearer.jwks.endpoint.refresh.ms = 3600000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms = 10000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms = 100
+	sasl.oauthbearer.jwks.endpoint.url = null
+	sasl.oauthbearer.jwt.retriever.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever
+	sasl.oauthbearer.jwt.validator.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator
+	sasl.oauthbearer.scope = null
+	sasl.oauthbearer.scope.claim.name = scope
+	sasl.oauthbearer.sub.claim.name = sub
+	sasl.oauthbearer.token.endpoint.url = null
+	security.protocol = PLAINTEXT
+	security.providers = null
+	send.buffer.bytes = 131072
+	socket.connection.setup.timeout.max.ms = 30000
+	socket.connection.setup.timeout.ms = 10000
+	ssl.cipher.suites = []
+	ssl.enabled.protocols = [TLSv1.2, TLSv1.3]
+	ssl.endpoint.identification.algorithm = https
+	ssl.engine.factory.class = null
+	ssl.key.password = null
+	ssl.keymanager.algorithm = SunX509
+	ssl.keystore.certificate.chain = null
+	ssl.keystore.key = null
+	ssl.keystore.location = null
+	ssl.keystore.password = null
+	ssl.keystore.type = JKS
+	ssl.protocol = TLSv1.3
+	ssl.provider = null
+	ssl.secure.random.implementation = null
+	ssl.trustmanager.algorithm = PKIX
+	ssl.truststore.certificates = null
+	ssl.truststore.location = null
+	ssl.truststore.password = null
+	ssl.truststore.type = JKS
+	transaction.timeout.ms = 60000
+	transaction.two.phase.commit.enable = false
+	transactional.id = null
+	value.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+ (org.apache.kafka.common.config.AbstractConfig)
+[2026-12-10 14:20:57,055] INFO initializing Kafka metrics collector (org.apache.kafka.common.telemetry.internals.KafkaMetricsCollector)
+[2026-12-10 14:20:57,073] INFO [Producer clientId=perf-producer-client] Instantiated an idempotent producer. (org.apache.kafka.clients.producer.KafkaProducer)
+[2026-12-10 14:20:57,114] INFO Kafka version: 4.3.2 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,114] INFO Kafka commitId: 0a6c96d3b61167f1 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,114] INFO Kafka startTimeMs: 1796912457110 (org.apache.kafka.common.utils.AppInfoParser)
+Warmup first 7500 records. Steady state results will print after the complete test summary.
+[2026-12-10 14:20:57,406] INFO [Producer clientId=perf-producer-client] Cluster ID: 11111111-2222-3333-4444-555555555555 (org.apache.kafka.clients.Metadata)
+[2026-12-10 14:20:57,440] INFO [Producer clientId=perf-producer-client] ProducerId set to 460009589094305537 with epoch 0 (org.apache.kafka.clients.producer.internals.TransactionManager)
+[2026-12-10 14:21:22,437] INFO [Producer clientId=perf-producer-client] Closing the Kafka producer with timeoutMillis = 9223372036854775807 ms. (org.apache.kafka.clients.producer.KafkaProducer)
+In steady state.
+1 records sent, 0.0 records/sec (0.00 MB/sec), 27447.0 ms avg latency, 27447.0 ms max latency.
+1470 records sent, 293.2 records/sec (0.29 MB/sec), 29920.2 ms avg latency, 32445.0 ms max latency.
+1455 records sent, 289.0 records/sec (0.28 MB/sec), 34923.8 ms avg latency, 37463.0 ms max latency.
+1455 records sent, 290.1 records/sec (0.28 MB/sec), 39934.4 ms avg latency, 42465.0 ms max latency.
+1455 records sent, 290.2 records/sec (0.28 MB/sec), 44945.8 ms avg latency, 47463.0 ms max latency.
+1455 records sent, 288.8 records/sec (0.28 MB/sec), 49957.9 ms avg latency, 52488.0 ms max latency.
+1455 records sent, 290.7 records/sec (0.28 MB/sec), 54953.4 ms avg latency, 57470.0 ms max latency.
+1455 records sent, 290.8 records/sec (0.28 MB/sec), 59941.0 ms avg latency, 62463.0 ms max latency.
+1455 records sent, 290.7 records/sec (0.28 MB/sec), 64944.9 ms avg latency, 67454.0 ms max latency.
+1470 records sent, 293.1 records/sec (0.29 MB/sec), 69938.7 ms avg latency, 72458.0 ms max latency.
+1455 records sent, 289.1 records/sec (0.28 MB/sec), 74957.3 ms avg latency, 77481.0 ms max latency.
+1470 records sent, 292.8 records/sec (0.29 MB/sec), 79968.4 ms avg latency, 82487.0 ms max latency.
+1455 records sent, 287.7 records/sec (0.28 MB/sec), 84981.9 ms avg latency, 87531.0 ms max latency.
+1440 records sent, 287.0 records/sec (0.28 MB/sec), 89998.5 ms avg latency, 92537.0 ms max latency.
+1455 records sent, 289.2 records/sec (0.28 MB/sec), 95008.5 ms avg latency, 97554.0 ms max latency.
+1470 records sent, 291.6 records/sec (0.28 MB/sec), 100041.5 ms avg latency, 102578.0 ms max latency.
+1440 records sent, 287.6 records/sec (0.28 MB/sec), 105051.6 ms avg latency, 107550.0 ms max latency.
+1470 records sent, 292.0 records/sec (0.29 MB/sec), 107321.0 ms avg latency, 107546.0 ms max latency.
+1470 records sent, 291.3 records/sec (0.28 MB/sec), 106892.7 ms avg latency, 107138.0 ms max latency.
+1455 records sent, 289.0 records/sec (0.28 MB/sec), 106522.9 ms avg latency, 106755.0 ms max latency.
+1470 records sent, 292.4 records/sec (0.29 MB/sec), 106185.4 ms avg latency, 106402.0 ms max latency.
+[2026-12-10 14:23:08,263] INFO Metrics scheduler closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,264] INFO Closing reporter org.apache.kafka.common.metrics.JmxReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,264] INFO Closing reporter org.apache.kafka.common.telemetry.internals.ClientTelemetryReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,264] INFO Metrics reporters closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,265] INFO App info kafka.producer for perf-producer-client unregistered (org.apache.kafka.common.utils.AppInfoParser)
+37500 records sent, 285.938679 records/sec (0.28 MB/sec), 63705.05 ms avg latency, 107550.00 ms max latency, 66073 ms 50th, 107037 ms 95th, 107437 ms 99th, 107494 ms 99.9th.
+30000 steady state records sent, 229.482364 records/sec (0.22 MB/sec), 76171.83 ms avg latency, 107550.00 ms max latency, 78933 ms 50th, 107127 ms 95th, 107452 ms 99th, 107502 ms 99.9th.
+
+
+--- producer 4 of 4 ---
+[2026-12-10 14:20:57,071] INFO ProducerConfig values: 
+	acks = -1
+	batch.size = 16384
+	bootstrap.servers = [vtop-1:9092]
+	buffer.memory = 33554432
+	client.dns.lookup = use_all_dns_ips
+	client.id = perf-producer-client
+	compression.gzip.level = -1
+	compression.lz4.level = 9
+	compression.type = none
+	compression.zstd.level = 3
+	config.providers = []
+	connections.max.idle.ms = 540000
+	delivery.timeout.ms = 120000
+	enable.idempotence = true
+	enable.metrics.push = true
+	interceptor.classes = []
+	key.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+	linger.ms = 5
+	max.block.ms = 60000
+	max.in.flight.requests.per.connection = 5
+	max.request.size = 1048576
+	metadata.max.age.ms = 300000
+	metadata.max.idle.ms = 300000
+	metadata.recovery.rebootstrap.trigger.ms = 300000
+	metadata.recovery.strategy = rebootstrap
+	metric.reporters = [org.apache.kafka.common.metrics.JmxReporter]
+	metrics.num.samples = 2
+	metrics.recording.level = INFO
+	metrics.sample.window.ms = 30000
+	partitioner.adaptive.partitioning.enable = true
+	partitioner.availability.timeout.ms = 0
+	partitioner.class = null
+	partitioner.ignore.keys = false
+	receive.buffer.bytes = 32768
+	reconnect.backoff.max.ms = 1000
+	reconnect.backoff.ms = 50
+	request.timeout.ms = 30000
+	retries = 2147483647
+	retry.backoff.max.ms = 1000
+	retry.backoff.ms = 100
+	sasl.client.callback.handler.class = null
+	sasl.jaas.config = null
+	sasl.kerberos.kinit.cmd = /usr/bin/kinit
+	sasl.kerberos.min.time.before.relogin = 60000
+	sasl.kerberos.service.name = null
+	sasl.kerberos.ticket.renew.jitter = 0.05
+	sasl.kerberos.ticket.renew.window.factor = 0.8
+	sasl.login.callback.handler.class = null
+	sasl.login.class = null
+	sasl.login.connect.timeout.ms = null
+	sasl.login.read.timeout.ms = null
+	sasl.login.refresh.buffer.seconds = 300
+	sasl.login.refresh.min.period.seconds = 60
+	sasl.login.refresh.window.factor = 0.8
+	sasl.login.refresh.window.jitter = 0.05
+	sasl.login.retry.backoff.max.ms = 10000
+	sasl.login.retry.backoff.ms = 100
+	sasl.mechanism = GSSAPI
+	sasl.oauthbearer.assertion.algorithm = RS256
+	sasl.oauthbearer.assertion.claim.aud = null
+	sasl.oauthbearer.assertion.claim.exp.seconds = 300
+	sasl.oauthbearer.assertion.claim.iss = null
+	sasl.oauthbearer.assertion.claim.jti.include = false
+	sasl.oauthbearer.assertion.claim.nbf.seconds = 60
+	sasl.oauthbearer.assertion.claim.sub = null
+	sasl.oauthbearer.assertion.file = null
+	sasl.oauthbearer.assertion.private.key.file = null
+	sasl.oauthbearer.assertion.private.key.passphrase = null
+	sasl.oauthbearer.assertion.template.file = null
+	sasl.oauthbearer.client.credentials.client.id = null
+	sasl.oauthbearer.client.credentials.client.secret = null
+	sasl.oauthbearer.clock.skew.seconds = 30
+	sasl.oauthbearer.expected.audience = []
+	sasl.oauthbearer.expected.issuer = null
+	sasl.oauthbearer.header.urlencode = false
+	sasl.oauthbearer.jwks.endpoint.refresh.ms = 3600000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.max.ms = 10000
+	sasl.oauthbearer.jwks.endpoint.retry.backoff.ms = 100
+	sasl.oauthbearer.jwks.endpoint.url = null
+	sasl.oauthbearer.jwt.retriever.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtRetriever
+	sasl.oauthbearer.jwt.validator.class = class org.apache.kafka.common.security.oauthbearer.DefaultJwtValidator
+	sasl.oauthbearer.scope = null
+	sasl.oauthbearer.scope.claim.name = scope
+	sasl.oauthbearer.sub.claim.name = sub
+	sasl.oauthbearer.token.endpoint.url = null
+	security.protocol = PLAINTEXT
+	security.providers = null
+	send.buffer.bytes = 131072
+	socket.connection.setup.timeout.max.ms = 30000
+	socket.connection.setup.timeout.ms = 10000
+	ssl.cipher.suites = []
+	ssl.enabled.protocols = [TLSv1.2, TLSv1.3]
+	ssl.endpoint.identification.algorithm = https
+	ssl.engine.factory.class = null
+	ssl.key.password = null
+	ssl.keymanager.algorithm = SunX509
+	ssl.keystore.certificate.chain = null
+	ssl.keystore.key = null
+	ssl.keystore.location = null
+	ssl.keystore.password = null
+	ssl.keystore.type = JKS
+	ssl.protocol = TLSv1.3
+	ssl.provider = null
+	ssl.secure.random.implementation = null
+	ssl.trustmanager.algorithm = PKIX
+	ssl.truststore.certificates = null
+	ssl.truststore.location = null
+	ssl.truststore.password = null
+	ssl.truststore.type = JKS
+	transaction.timeout.ms = 60000
+	transaction.two.phase.commit.enable = false
+	transactional.id = null
+	value.serializer = class org.apache.kafka.common.serialization.ByteArraySerializer
+ (org.apache.kafka.common.config.AbstractConfig)
+[2026-12-10 14:20:57,107] INFO initializing Kafka metrics collector (org.apache.kafka.common.telemetry.internals.KafkaMetricsCollector)
+[2026-12-10 14:20:57,124] INFO [Producer clientId=perf-producer-client] Instantiated an idempotent producer. (org.apache.kafka.clients.producer.KafkaProducer)
+[2026-12-10 14:20:57,160] INFO Kafka version: 4.3.2 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,160] INFO Kafka commitId: 0a6c96d3b61167f1 (org.apache.kafka.common.utils.AppInfoParser)
+[2026-12-10 14:20:57,160] INFO Kafka startTimeMs: 1796912457157 (org.apache.kafka.common.utils.AppInfoParser)
+Warmup first 7500 records. Steady state results will print after the complete test summary.
+[2026-12-10 14:20:57,456] INFO [Producer clientId=perf-producer-client] Cluster ID: 11111111-2222-3333-4444-555555555555 (org.apache.kafka.clients.Metadata)
+[2026-12-10 14:20:57,488] INFO [Producer clientId=perf-producer-client] ProducerId set to 460009589106647297 with epoch 0 (org.apache.kafka.clients.producer.internals.TransactionManager)
+[2026-12-10 14:21:22,505] INFO [Producer clientId=perf-producer-client] Closing the Kafka producer with timeoutMillis = 9223372036854775807 ms. (org.apache.kafka.clients.producer.KafkaProducer)
+In steady state.
+1 records sent, 0.0 records/sec (0.00 MB/sec), 27448.0 ms avg latency, 27448.0 ms max latency.
+1470 records sent, 292.1 records/sec (0.29 MB/sec), 29933.7 ms avg latency, 32467.0 ms max latency.
+1455 records sent, 289.1 records/sec (0.28 MB/sec), 34943.5 ms avg latency, 37484.0 ms max latency.
+1455 records sent, 290.1 records/sec (0.28 MB/sec), 39954.4 ms avg latency, 42486.0 ms max latency.
+1455 records sent, 290.7 records/sec (0.28 MB/sec), 44965.4 ms avg latency, 47478.0 ms max latency.
+1455 records sent, 288.6 records/sec (0.28 MB/sec), 49979.4 ms avg latency, 52507.0 ms max latency.
+1455 records sent, 290.6 records/sec (0.28 MB/sec), 54972.8 ms avg latency, 57490.0 ms max latency.
+1455 records sent, 290.7 records/sec (0.28 MB/sec), 59958.7 ms avg latency, 62478.0 ms max latency.
+1470 records sent, 291.6 records/sec (0.28 MB/sec), 64984.0 ms avg latency, 67505.0 ms max latency.
+1485 records sent, 294.4 records/sec (0.29 MB/sec), 69999.5 ms avg latency, 72535.0 ms max latency.
+1455 records sent, 289.1 records/sec (0.28 MB/sec), 75032.6 ms avg latency, 77555.0 ms max latency.
+1440 records sent, 287.0 records/sec (0.28 MB/sec), 80044.0 ms avg latency, 82558.0 ms max latency.
+1455 records sent, 288.6 records/sec (0.28 MB/sec), 85048.7 ms avg latency, 87585.0 ms max latency.
+1440 records sent, 287.7 records/sec (0.28 MB/sec), 90053.0 ms avg latency, 92576.0 ms max latency.
+1440 records sent, 287.4 records/sec (0.28 MB/sec), 95037.4 ms avg latency, 97568.0 ms max latency.
+1470 records sent, 291.3 records/sec (0.28 MB/sec), 100056.8 ms avg latency, 102603.0 ms max latency.
+1455 records sent, 288.6 records/sec (0.28 MB/sec), 105089.8 ms avg latency, 107610.0 ms max latency.
+1455 records sent, 291.0 records/sec (0.28 MB/sec), 107388.0 ms avg latency, 107615.0 ms max latency.
+1470 records sent, 292.0 records/sec (0.29 MB/sec), 106970.0 ms avg latency, 107220.0 ms max latency.
+1455 records sent, 288.9 records/sec (0.28 MB/sec), 106599.8 ms avg latency, 106829.0 ms max latency.
+1455 records sent, 289.8 records/sec (0.28 MB/sec), 106278.3 ms avg latency, 106481.0 ms max latency.
+[2026-12-10 14:23:08,377] INFO Metrics scheduler closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,377] INFO Closing reporter org.apache.kafka.common.metrics.JmxReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,378] INFO Closing reporter org.apache.kafka.common.telemetry.internals.ClientTelemetryReporter (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,379] INFO Metrics reporters closed (org.apache.kafka.common.metrics.Metrics)
+[2026-12-10 14:23:08,380] INFO App info kafka.producer for perf-producer-client unregistered (org.apache.kafka.common.utils.AppInfoParser)
+37500 records sent, 285.792675 records/sec (0.28 MB/sec), 63737.40 ms avg latency, 107615.00 ms max latency, 66088 ms 50th, 107107 ms 95th, 107497 ms 99th, 107559 ms 99.9th.
+30000 steady state records sent, 229.385858 records/sec (0.22 MB/sec), 76210.41 ms avg latency, 107615.00 ms max latency, 78903 ms 50th, 107198 ms 95th, 107509 ms 99th, 107560 ms 99.9th.
+

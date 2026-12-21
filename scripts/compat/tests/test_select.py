@@ -360,8 +360,9 @@ class TheCommittedFile(unittest.TestCase):
                 fields = dict(line.split(" ", 1) for line in expect.read_text().splitlines() if " " in line)
                 levels[fixture.name] = int(fields["feature_level"])
         self.assertTrue(levels, f"no released meta fixture under {META_FIXTURES}")
-        # The newest patch of each minor is the one the matrix runs.
-        at_attributed = ["v0.11.2"]
+        # The newest patch of each minor is the one the matrix runs: v0.11.2
+        # and v0.12.0 (released 2026-12-12, still level 9, no fixture yet).
+        at_attributed = ["v0.11.2", "v0.12.0"]
         full = select.matrix(
             select.load(select.DEFAULT_EXPECTED), TAGS + list(levels) + at_attributed, "full"
         )

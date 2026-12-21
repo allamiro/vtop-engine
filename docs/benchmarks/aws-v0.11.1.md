@@ -7,7 +7,8 @@ The v0.11.1 release (`a7b4491e`) was tested on AWS from 2026-11-23 to 2026-11-24
 - a stuck-leader check (#923);
 - a Linux check of the #932 CPU fix.
 
-The 72-hour soak (#726) is still running and is reported when it ends.
+The 72-hour soak on v0.11.1 (#726) ran from 2026-11-23 to 2026-11-26; its verdict is in the
+[release gate](../reference/release-gate.md), row A3 ([below](#722-and-726)).
 
 **No run in this round found VTOP losing, skipping or duplicating an acknowledged record** after a failover, a
 whole-replica-set power loss, a `kill -9` of the archiver, or an upload over a policed link. The one duplication
@@ -26,7 +27,7 @@ kernel `7.0.0-1018-aws`, Docker Engine 29.10.0. Each run's host file is in
 |---|---|---|---|
 | benchmarks | c6i.4xlarge (16 vCPU, 32 GiB) | 150 GiB gp3 data volume, 3,000 IOPS, 125 MiB/s, encrypted | #597, #599, #746, #747, #748, scenario 29, nocomp, one at a time |
 | #596 | a second c6i.4xlarge, same disk | as above | #596 alone |
-| soak | m6i.xlarge | 200 GiB gp3 data disk | #726 (running until about 2026-11-26) |
+| soak | m6i.xlarge | 200 GiB gp3 data disk | #726 (ran until 2026-11-26) |
 
 **Versions.**
 
@@ -116,7 +117,13 @@ correctness cells only, against the lab MinIO.
 **The verify-fault cell does not test VTOP.** The page scores VTOP "behind", with 2 corrupt objects committed past,
 but the fault corrupts only the body of a GET. VTOP's shipped profile verifies with the store's SHA-256 checksum
 over HEAD and issues no GET: the tap saw 0 GETs from VTOP. So VTOP's verification was never exercised, and nothing
-in the bucket was corrupt. The cell needs a fault that the checksum path sees.
+in the bucket was corrupt. The cell needs a fault that the checksum path sees. Since this round, #1043 added one:
+the `verify-readback` cell runs VTOP with `checksum.algorithm: blake3`, which verifies by reading each object back,
+so the tap's flipped GET reaches it. Its hosted run
+([48893502204](https://github.com/allamiro/vtop-engine/actions/runs/48893502204), 100,000 records, the tap selecting
+one object in five) reached VTOP's read-back verification: 14 of 14 flipped data objects failed their batch on the
+read-back check, and 0 were committed past. That run is a correctness check on a hosted runner, not a committed
+result; the run on a dedicated AWS host is planned for January.
 
 ### #747 upload over a policed link
 
@@ -193,7 +200,11 @@ The saturation "latency" in the CSV is the client's buffer draining. Never read 
 ### #722 and #726
 
 - **#722**, the live S3 suite against AWS S3, was closed by #934 before this round.
-- **#726**, the 72-hour soak on v0.11.1, started 2026-11-23 06:57 UTC and ends about 2026-11-26 07:00 UTC. Its verdict and evidence are added when it finishes.
+- **#726**, the 72-hour soak on v0.11.1, started 2026-11-23 06:57 UTC and ended on 2026-11-26
+  ([run](https://github.com/allamiro/vtop-engine/actions/runs/45127370404)). Its verdict is in the
+  [release gate](../reference/release-gate.md), row A3: re-judged with the evaluator of #973, it passes 19 of 21
+  criteria, and the ledger grew because every scheduled prune after the third stopped at its cap. A new 72-hour soak,
+  on v0.12.0-rc.3, started on 2026-12-11.
 
 ## Harness findings from this round
 
@@ -201,13 +212,15 @@ These do not change any result above, but each one needs fixing before the next 
 after the round; the results above are unchanged, and a fix that changes a measurement needs a re-run to show:
 
 - The #746 verify-fault cell cannot exercise VTOP's checksum verification (above). Fixed in the harness: a tool the
-  tap saw issue no object GET is now a `refused` row with the reason, not a "committed past" score. A fault that
-  VTOP's checksum path sees is still to be designed.
+  tap saw issue no object GET is now a `refused` row with the reason, not a "committed past" score. The
+  `verify-readback` cell (#1043) is the fault VTOP's checksum path sees; its run on a dedicated AWS host is planned
+  for January (above).
 - In #597, the "p99 30 s before" column for VTOP tracks the fault's outage, about 12 s to 39 s, while its steady
   gap is about 30 ms. That column appears to include records acknowledged after the fault. It did: "before" was
   selected by each record's due time, and VTOP, acknowledging about 4,250 of the offered 5,000 records/s in the
   10 s before the fault (`timeline.csv`), was seconds behind its schedule at the fault. Fixed in the harness: "before" is now what was acknowledged
-  before the fault, and the rest counts after. Needs a re-run; the offered rate above VTOP's capacity is a separate
+  before the fault, and "after" is what was acknowledged at or after the fault and was due before the post-fault
+  window closed. Needs a re-run; the offered rate above VTOP's capacity is a separate
   matrix decision.
 - In #748, crash-K2 never fires on VTOP: the bucket-create 409 is counted as a PUT. Fixed in the harness: the tap
   counts object PUTs only. VTOP's crash-K2 cell needs a re-run.
@@ -225,12 +238,13 @@ after the round; the results above are unchanged, and a fix that changes a measu
 
 | issue | result |
 |---|---|
-| [#597](https://github.com/allamiro/vtop-engine/issues/597) failover | Open: zero loss in all 30 failovers, but only three of the issue's faults, five repetitions, `defaults` only |
-| [#599](https://github.com/allamiro/vtop-engine/issues/599) whole-replica-set crash | Open: 30 ok crashes per configuration and the generated page and chart exist. Whether this meets the issue is the maintainer's call |
+| [#597](https://github.com/allamiro/vtop-engine/issues/597) failover | Open: closed when #983 (the harness's cell matrix and `matched-timeouts` profile) merged on 2026-12-08, although #983 said it did not close it, and [reopened on 2026-12-11](https://github.com/allamiro/vtop-engine/issues/597#issuecomment-7638135105). Its run on a v0.12.0 release is in the January AWS round. This round: zero loss in all 30 failovers, but only three of the issue's faults, five repetitions, `defaults` only |
+| [#599](https://github.com/allamiro/vtop-engine/issues/599) whole-replica-set crash | Closed on 2026-12-08 by the maintainer's decision, on this round's evidence: 30 ok crashes per configuration, the per-crash CSV and the generated page and chart |
 | [#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency | Open: the run was interrupted, and the issue's full matrix was not run |
-| [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#748](https://github.com/allamiro/vtop-engine/issues/748), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run |
-| [#600](https://github.com/allamiro/vtop-engine/issues/600) charts and report | Open: this round's crash, failover and cross-product pages are generated and drift-checked; #596's run is not drawn |
-| [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Open until the soak ends |
+| [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run |
+| [#748](https://github.com/allamiro/vtop-engine/issues/748) | Open: closed on 2026-12-08 by mistake, by a closing keyword in the squash message of #980 (a file renamed while the engine runs resumes at its committed end), which said it did not close it, and [reopened on 2026-12-11](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7638133286). This round ran its correctness plan only; `drain`, `live` and the full plan were not run. Its closing condition, an AWS re-run against a v0.12.0 release ([comment of 2026-12-08](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7516486236)), is in the January AWS round |
+| [#600](https://github.com/allamiro/vtop-engine/issues/600) charts and report | Closed on 2026-12-08: this round's crash, failover and cross-product pages are generated and drift-checked, and the refusals are tested. #596's run is not drawn, which belongs to #596 |
+| [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Open: the v0.11.1 soak ended on 2026-11-26 and did not pass (see [above](#722-and-726)); a new one, on v0.12.0-rc.3, started on 2026-12-11 |
 | #923 stuck leader | Confirmed on v0.11.1 (already merged) |
 | #932 CPU fix | Confirmed on Linux: no regression |
 

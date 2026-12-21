@@ -33,7 +33,9 @@ name: extended tests
 # A filter that matches no test passes having run nothing, so each step
 # first lists what its filter selects and fails if that is empty.
 #
-# A scheduled failure files (or adds to) one issue, as compat.yml does.
+# A scheduled failure comments on an issue, as compat.yml does: the open
+# issue with the alert's title if there is one, otherwise #741. It never
+# opens an issue.
 
 on:
   schedule:
@@ -60,10 +62,12 @@ env:
   CARGO_TERM_COLOR: never
   RUST_BACKTRACE: 1
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   extended:
     name: extended tests (ignored)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -183,21 +187,24 @@ jobs:
           fi
 
   # A nightly failure mails only whoever last edited the schedule, so it
-  # files (or adds to) one issue instead, as compat.yml does.
+  # comments on an issue instead, as compat.yml does: the open issue with the
+  # alert's title if there is one, otherwise #741, the 1.0.0 gate status
+  # issue this workflow was added under. It never opens an issue.
   alert:
     name: report a nightly failure
     needs: [extended]
     if: failure() && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       issues: write
     steps:
-      - name: File or update the issue
+      - name: Comment on the issue
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
           title="extended tests: the nightly run failed"
@@ -207,5 +214,9 @@ jobs:
           if [[ -n "$number" ]]; then
             gh issue comment "$number" --body "$body"
           else
-            gh issue create --title "$title" --body "$body (#741)."
+            # No issue with that title is open: comment on #741 rather than
+            # open one, with what the issue's body would have said.
+            failed="$(jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$NEEDS")"
+            gh issue comment 741 --body "$(printf '**%s**\n\n%s\n\n- Failed jobs: %s\n\nWhich test or filesystem failed is in the run summary.' \
+              "$title" "$body" "${failed:-unknown}")"
           fi

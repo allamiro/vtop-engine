@@ -29,18 +29,20 @@ order = ["fluent-bit", "vtop", "vector", "otel-collector"]
 [products.vtop]
 name = "VTOP"
 role = "subject"
-licence = "AGPL-3.0-only"
+# AGPL-3.0-only from v0.12.0-rc.2 (#958, #1005); v0.12.0-rc.1 and every earlier commit, the
+# v0.11.x commits the committed runs measured among them, are MIT. Read on main after #958 merged.
+licence = "AGPL-3.0-only (MIT through v0.12.0-rc.1)"
 publish_ok = true
 private_ok = true
 evidence_url = "https://github.com/allamiro/vtop-engine/blob/main/LICENSE"
-retrieved = "2026-11-24"
+retrieved = "2026-12-10"
 clause = "none"
 clause_sha256 = "140bedbf9c3f6d56a9846d2ba7088798683f4da0c248231336e6a05679e4fdfe"
 version = "commit under test"
 # Built from docker/Dockerfile at the commit under test; the run records the
 # image id and the commit.
 built_from = "docker/Dockerfile"
-pinned = "2026-11-24"
+pinned = "2026-12-10"
 use_cases = ["a", "b", "c", "d", "e"]
 
 [products.kafka]

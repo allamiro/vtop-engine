@@ -1,0 +1,5 @@
+point,files,file_bytes,total_bytes,files_per_dir,outcome,seed_seconds,ledger_rows,committed_rows,state_db_bytes,state_wal_bytes,store_files,store_bytes,detail
+0,1000,4096,4096000,1000,ok,0.049,1000,1000,4841472,0,4000,2370357,every step ok
+1,10000,4096,40960000,1000,ok,0.501,10000,10000,47763456,0,40000,23710467,every step ok
+2,100000,4096,409600000,1000,ok,5.078,100000,100000,478281728,0,400000,236990454,every step ok
+3,1000000,4096,4096000000,1000,failed,52.623,,,,,,,"not ok: archive, idle_pass, audit_coverage, audit_coverage_storage, scrub"

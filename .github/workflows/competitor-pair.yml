@@ -50,10 +50,12 @@ concurrency:
   group: competitor-pair-${{ github.ref }}
   cancel-in-progress: true
 
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   pair:
     name: competitor pair (ifb + netem, uncapped vs capped)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       REPETITIONS: ${{ inputs.repetitions || '3' }}

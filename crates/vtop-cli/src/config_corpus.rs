@@ -7,7 +7,8 @@
 //! their configs from scratch. This test reads the files themselves.
 //!
 //! - `examples/config.yaml` parses as an engine config and passes `validate`;
-//!   `examples/streams.yaml` parses as the per-source overrides.
+//!   `examples/streams.yaml` parses as the per-source overrides. So does every
+//!   profile in [`EXAMPLE_PROFILES`].
 //! - Every fenced `yaml` block in the Markdown (the docs, the README, the Helm
 //!   chart's README) is classified by what it is, and each kind is checked:
 //!   an engine config fragment (top-level keys are engine sections) is
@@ -128,12 +129,118 @@ fn the_example_config_parses_and_validates() {
     parse_engine(&example_config_text(), "examples/config.yaml");
 }
 
+/// Complete engine configs a guide offers as a profile to start from, beside
+/// `examples/config.yaml`. Each must parse and validate as it stands.
+const EXAMPLE_PROFILES: &[&str] = &["examples/industrial-edge/config.yaml"];
+
+#[test]
+fn every_example_profile_parses_and_validates() {
+    for profile in EXAMPLE_PROFILES {
+        let text = std::fs::read_to_string(root().join(profile))
+            .unwrap_or_else(|error| panic!("{profile}: {error}"));
+        parse_engine(&text, profile);
+    }
+}
+
+/// The edge profile's claims about itself (docs/deploy/industrial-edge.md):
+/// SHA-256, and a multipart threshold above the largest object a batch can
+/// make, so every object is one PUT verified by the store's checksum; one or
+/// two batches in flight; an egress cap; finished files deleted only after
+/// their commit.
+#[test]
+fn the_edge_profile_keeps_every_object_below_the_multipart_threshold() {
+    let text = std::fs::read_to_string(root().join("examples/industrial-edge/config.yaml"))
+        .expect("examples/industrial-edge/config.yaml");
+    let config = VtopConfig::from_yaml_str(&text).expect("the edge profile parses");
+    assert_eq!(
+        config.checksum.algorithm,
+        vtop_core::ChecksumAlgorithm::Sha256
+    );
+    // A whole file is one record of at most max_bytes, and compression can
+    // add a little to data that does not compress: the threshold sits well
+    // above it, not at it.
+    let max_bytes = config.batching.max_bytes as u64;
+    assert!(
+        config.upload.multipart_threshold_bytes >= 2 * max_bytes,
+        "multipart_threshold_bytes {} is not well above batching.max_bytes {max_bytes}",
+        config.upload.multipart_threshold_bytes
+    );
+    assert!((1..=2).contains(&config.batching.max_concurrent_batches));
+    assert!(config.upload.max_egress_bytes_per_second.is_some());
+    assert!(config.upload.require_strong_verification);
+    let file = config.sources.file.as_ref().expect("a file source");
+    assert!(file.whole_file && file.delete_after_commit);
+    assert!(!file.delete_without_open_check);
+}
+
 #[test]
 fn the_example_streams_file_parses() {
     let text = std::fs::read_to_string(root().join("examples/streams.yaml")).expect("streams");
     let streams = StreamsConfig::from_yaml_str(&text)
         .unwrap_or_else(|error| panic!("examples/streams.yaml does not parse: {error}"));
     assert!(!streams.streams.is_empty());
+}
+
+/// The whole-file profiles (docs/operate/verified-migration.md and
+/// docs/operate/science-archive.md) parse and validate, and still set what
+/// their guides rely on: whole files, stored uncompressed, SHA-256, strong
+/// verification, a versioned bucket, a 0.4 manifest under a MAC keyring with
+/// receipts, and one PUT per object below `max_bytes`. Lose any of these and
+/// the manifest's digest is no longer the `sha256sum` of the source file, or
+/// it is no longer proved by the store's own checksum.
+#[test]
+fn the_whole_file_profiles_parse_validate_and_keep_what_their_guides_rely_on() {
+    use vtop_core::config::ObjectLockMode;
+    use vtop_core::manifest::ManifestWriteVersion;
+    use vtop_core::types::{ChecksumAlgorithm, CompressionType};
+    for path in [
+        "examples/migration/config.yaml",
+        "examples/science-archive/config.yaml",
+    ] {
+        let text = std::fs::read_to_string(root().join(path)).expect(path);
+        parse_engine(&text, path);
+        let config = VtopConfig::from_yaml_str(&text).expect(path);
+        let file = config
+            .sources
+            .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("{path}: no sources.file"));
+        assert!(file.enabled && file.whole_file, "{path}: whole_file");
+        assert!(!file.delete_after_commit, "{path}: the source is kept");
+        assert_eq!(config.compression.kind, CompressionType::None, "{path}");
+        assert_eq!(
+            config.checksum.algorithm,
+            ChecksumAlgorithm::Sha256,
+            "{path}"
+        );
+        assert_eq!(
+            config.manifest.write_version,
+            ManifestWriteVersion::V0_4,
+            "{path}"
+        );
+        assert!(config.manifest.mac.is_some(), "{path}: the MAC keyring");
+        assert!(config.manifest.verification_receipts, "{path}: receipts");
+        let upload = &config.upload;
+        assert_eq!(upload.backend, "s3_native", "{path}");
+        assert!(upload.require_strong_verification, "{path}: strong");
+        assert!(upload.require_object_versioning, "{path}: versioning");
+        assert!(
+            upload.multipart_threshold_bytes > config.batching.max_bytes as u64,
+            "{path}: every object one PUT, verified by the store's checksum"
+        );
+        if path.contains("science") {
+            let lock = upload
+                .object_lock
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path}: upload.object_lock is gone"));
+            assert_eq!(lock.mode, ObjectLockMode::Governance, "{path}");
+            assert!(lock.legal_hold, "{path}: legal hold");
+            assert!(
+                upload.server_side_encryption.is_requested(),
+                "{path}: server-side encryption is off"
+            );
+        }
+    }
 }
 
 /// What a block is, by its top-level keys.
