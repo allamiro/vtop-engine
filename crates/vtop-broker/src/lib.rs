@@ -225,12 +225,17 @@ impl ProducerEpochJournal {
     /// soak (#727) data-1 stayed down for 6.5 days on "journal has a torn
     /// epoch entry at byte 4042" after a 300 s disk-full fault.
     ///
-    /// Still refused, because no crash of this code produces them: a bad
-    /// magic or version, a whole entry whose checksum does not match, an
-    /// entry that does not advance its producer, and a journal over the size
-    /// cap (`accept` checks the cap for the whole entry before it writes, so
-    /// a fragment cannot take the file over it). A whole entry is validated
-    /// before anything is cut, so a journal that is refused is left as found.
+    /// Still refused: a bad magic or version, a whole entry whose checksum
+    /// does not match, an entry that does not advance its producer, and a
+    /// journal over the size cap (`accept` checks the cap for the whole entry
+    /// before it writes, so a fragment cannot take the file over it). A
+    /// crash that only cuts a write short produces none of them. One that
+    /// leaves a whole last entry of zeros can (a filesystem that persisted
+    /// the file's new size but not its data, after an `accept` whose fsync
+    /// failed); that entry was never acknowledged either, but it reads the
+    /// same as damage, so it is refused rather than guessed at. A whole
+    /// entry is validated before anything is cut, so a journal that is
+    /// refused is left as found.
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = env
