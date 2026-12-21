@@ -155,8 +155,9 @@ async fn the_sniffer_reads_the_hybrid_group_from_a_real_handshake() {
     assert_eq!(
         recorded.outcome,
         Ok(Negotiated {
-            group: expected.0,
-            version: expected.1
+            group: Some(expected.0),
+            version: expected.1,
+            resumed: false,
         }),
         "the server's view"
     );
@@ -195,7 +196,7 @@ async fn a_server_without_the_hybrid_group_completes_on_x25519_and_the_sniffer_s
     assert_eq!(client, Ok((NamedGroup::X25519, ProtocolVersion::TLSv1_3)));
     assert_eq!(
         recorded.outcome.map(|n| n.group),
-        Ok(NamedGroup::X25519),
+        Ok(Some(NamedGroup::X25519)),
         "the server's view"
     );
     assert_eq!(sniffed.group(), Some(NamedGroup::X25519), "{sniffed:?}");
@@ -216,7 +217,10 @@ async fn a_client_without_the_hybrid_group_completes_on_x25519() {
     let (client, recorded, sniffed) =
         through_the_sniffer(ServerOptions::hybrid(), (classical_provider(), TLS13_ONLY)).await;
     assert_eq!(client, Ok((NamedGroup::X25519, ProtocolVersion::TLSv1_3)));
-    assert_eq!(recorded.outcome.map(|n| n.group), Ok(NamedGroup::X25519));
+    assert_eq!(
+        recorded.outcome.map(|n| n.group),
+        Ok(Some(NamedGroup::X25519))
+    );
     assert_eq!(sniffed.group(), Some(NamedGroup::X25519), "{sniffed:?}");
     assert_eq!(
         sniffed.hello_retry_request, None,
@@ -243,7 +247,10 @@ async fn a_hello_retry_request_is_reported_with_the_group_it_asked_for() {
         client,
         Ok((NamedGroup::secp256r1, ProtocolVersion::TLSv1_3))
     );
-    assert_eq!(recorded.outcome.map(|n| n.group), Ok(NamedGroup::secp256r1));
+    assert_eq!(
+        recorded.outcome.map(|n| n.group),
+        Ok(Some(NamedGroup::secp256r1))
+    );
     assert_eq!(sniffed.hello_retry_request, Some(NamedGroup::secp256r1));
     assert_eq!(sniffed.group(), Some(NamedGroup::secp256r1), "{sniffed:?}");
 }
@@ -262,8 +269,9 @@ async fn a_tls12_server_negotiates_a_classical_group_and_the_sniffer_reads_it() 
     assert_eq!(
         recorded.outcome,
         Ok(Negotiated {
-            group: NamedGroup::X25519,
-            version: ProtocolVersion::TLSv1_2
+            group: Some(NamedGroup::X25519),
+            version: ProtocolVersion::TLSv1_2,
+            resumed: false,
         })
     );
     match sniffed.server {
@@ -295,6 +303,7 @@ async fn a_resumed_tls12_session_is_reported_with_no_group() {
         .unwrap();
     let config = client_config(&pki, crypto_provider_for(KxPolicy::Offer), TLS13_AND_12);
     let mut clients = Vec::new();
+    let mut recorded = Vec::new();
     let mut sniffed = Vec::new();
     for _ in 0..2 {
         let tcp = TcpStream::connect(sniffer.local_addr()).await.unwrap();
@@ -312,10 +321,13 @@ async fn a_resumed_tls12_session_is_reported_with_no_group() {
             conn.negotiated_key_exchange_group().map(|g| g.name()),
         ));
         stream.shutdown().await.ok();
-        server
-            .next(WAIT)
-            .await
-            .expect("the server recorded the connection");
+        recorded.push(
+            server
+                .next(WAIT)
+                .await
+                .expect("the server recorded the connection")
+                .outcome,
+        );
         sniffed.push(
             sniffer
                 .next(WAIT)
@@ -330,6 +342,22 @@ async fn a_resumed_tls12_session_is_reported_with_no_group() {
             (Some(HandshakeKind::Resumed), None),
         ],
         "the client's view: a full handshake, then a resumed one"
+    );
+    assert_eq!(
+        recorded,
+        [
+            Ok(Negotiated {
+                group: Some(NamedGroup::X25519),
+                version: ProtocolVersion::TLSv1_2,
+                resumed: false,
+            }),
+            Ok(Negotiated {
+                group: None,
+                version: ProtocolVersion::TLSv1_2,
+                resumed: true,
+            }),
+        ],
+        "the server's view: the resumed session succeeded, with no key exchange"
     );
     let cipher_suite = sniffed_suite(&sniffed[0]);
     assert_eq!(
@@ -405,7 +433,7 @@ async fn the_postgres_ssl_request_is_answered_and_stepped_over() {
     let recorded = server.next(WAIT).await.expect("recorded");
     assert_eq!(
         recorded.outcome.map(|n| n.group),
-        Ok(NamedGroup::X25519MLKEM768)
+        Ok(Some(NamedGroup::X25519MLKEM768))
     );
     let sniffed = sniffer.next(WAIT).await.expect("sniffed");
     assert_eq!(

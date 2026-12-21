@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use rustls::{NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion};
+use rustls::{HandshakeKind, NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Semaphore};
@@ -71,8 +71,12 @@ impl ServerOptions {
 /// What a handshake settled on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Negotiated {
-    pub group: NamedGroup,
+    /// The key-exchange group. `None` only for a resumed TLS 1.2 session,
+    /// which has no key exchange; every other completed handshake has one.
+    pub group: Option<NamedGroup>,
     pub version: ProtocolVersion,
+    /// The handshake resumed an earlier session.
+    pub resumed: bool,
 }
 
 /// One connection, as the server saw it.
@@ -195,13 +199,20 @@ async fn serve(mut tcp: TcpStream, config: Arc<ServerConfig>, preamble: Preamble
     let outcome = match start.into_stream(config).await {
         Ok(mut stream) => {
             let (_, conn) = stream.get_ref();
+            let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
             let negotiated = match (
                 conn.negotiated_key_exchange_group(),
                 conn.protocol_version(),
             ) {
                 (Some(group), Some(version)) => Ok(Negotiated {
-                    group: group.name(),
+                    group: Some(group.name()),
                     version,
+                    resumed,
+                }),
+                (None, Some(ProtocolVersion::TLSv1_2)) if resumed => Ok(Negotiated {
+                    group: None,
+                    version: ProtocolVersion::TLSv1_2,
+                    resumed,
                 }),
                 (group, version) => Err(format!(
                     "the handshake completed but rustls reports group {:?} and version {version:?}",
