@@ -190,11 +190,17 @@ pub enum BrokerError {
 
 pub type BrokerResult<T> = Result<T, BrokerError>;
 
+/// Which epoch each producer holds, appended and fsynced by
+/// [`ProducerEpochJournal::accept`] before any record of a new epoch is
+/// acknowledged.
 pub struct ProducerEpochJournal {
     path: PathBuf,
     file: Box<dyn StorageFile>,
     current: HashMap<Uuid, u64>,
     poisoned: bool,
+    /// Bytes of an unfinished last write this open cut off: a partial entry,
+    /// or a partial header. Zero when the journal was whole.
+    dropped_torn_bytes: u64,
 }
 
 impl ProducerEpochJournal {
@@ -202,6 +208,34 @@ impl ProducerEpochJournal {
         Self::open_in(&Env::real(), path)
     }
 
+    /// Open the journal, cutting off an unfinished last write (#727).
+    ///
+    /// [`Self::accept`] admits an epoch only once its whole entry is written
+    /// AND fsynced, and a write or fsync that fails poisons the writer, so
+    /// nothing is ever appended after a fragment. A trailing fragment shorter
+    /// than one entry is therefore what is left of an `accept` that returned
+    /// an error: no producer was told that epoch was admitted, and no record
+    /// of it was acknowledged. Cutting it off loses nothing. The same holds
+    /// for a file shorter than the header whose bytes are the start of the
+    /// header: the header is fsynced before the first open returns, so no
+    /// entry was ever written after it.
+    ///
+    /// Before this, the fragment was refused as corruption. A node whose disk
+    /// filled during an `accept` could then never start again: in the 7-day
+    /// soak (#727) data-1 stayed down for 6.5 days on "journal has a torn
+    /// epoch entry at byte 4042" after a 300 s disk-full fault.
+    ///
+    /// Still refused: a bad magic or version, a whole entry whose checksum
+    /// does not match, an entry that does not advance its producer, and a
+    /// journal over the size cap (`accept` checks the cap for the whole entry
+    /// before it writes, so a fragment cannot take the file over it). A
+    /// crash that only cuts a write short produces none of them. One that
+    /// leaves a whole last entry of zeros can (a filesystem that persisted
+    /// the file's new size but not its data, after an `accept` whose fsync
+    /// failed); that entry was never acknowledged either, but it reads the
+    /// same as damage, so it is refused rather than guessed at. A whole
+    /// entry is validated before anything is cut, so a journal that is
+    /// refused is left as found.
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = env
@@ -214,18 +248,30 @@ impl ProducerEpochJournal {
                 "journal is {len} bytes; maximum is {MAX_EPOCH_JOURNAL_BYTES}"
             )));
         }
+        let mut dropped_torn_bytes = 0;
+        if len > 0 && len < EPOCH_HEADER_BYTES {
+            let mut partial = vec![0_u8; len as usize];
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_exact(&mut partial))
+                .map_err(|source| io_error(&path, source))?;
+            if !epoch_journal_header().starts_with(&partial) {
+                return Err(BrokerError::EpochJournalCorrupt(format!(
+                    "truncated journal header: {len} bytes that are not the start of a \
+                     producer epoch journal header"
+                )));
+            }
+            cut_unfinished_write(env, file.as_mut(), &path, 0)?;
+            eprintln!("warning: {}", torn_header_warning(&path, len));
+            dropped_torn_bytes = len;
+            len = 0;
+        }
         if len == 0 {
-            file.write_all(EPOCH_MAGIC)
-                .and_then(|()| file.write_all(&EPOCH_VERSION.to_be_bytes()))
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.write_all(&epoch_journal_header()))
                 .and_then(|()| file.sync_data())
                 .map_err(|source| io_error(&path, source))?;
             sync_parent(env.storage.as_ref(), &path)?;
             len = EPOCH_HEADER_BYTES;
-        }
-        if len < EPOCH_HEADER_BYTES {
-            return Err(BrokerError::EpochJournalCorrupt(
-                "truncated journal header".to_owned(),
-            ));
         }
         file.seek(SeekFrom::Start(0))
             .map_err(|source| io_error(&path, source))?;
@@ -245,15 +291,10 @@ impl ProducerEpochJournal {
         }
 
         let payload_len = len - EPOCH_HEADER_BYTES;
-        if !payload_len.is_multiple_of(EPOCH_ENTRY_BYTES) {
-            return Err(BrokerError::EpochJournalCorrupt(format!(
-                "journal has a torn epoch entry at byte {}",
-                EPOCH_HEADER_BYTES + payload_len - (payload_len % EPOCH_ENTRY_BYTES)
-            )));
-        }
+        let torn = payload_len % EPOCH_ENTRY_BYTES;
+        let entries = payload_len / EPOCH_ENTRY_BYTES;
         let mut current = HashMap::new();
         let mut entry = [0_u8; EPOCH_ENTRY_BYTES as usize];
-        let entries = payload_len / EPOCH_ENTRY_BYTES;
         for index in 0..entries {
             file.read_exact(&mut entry)
                 .map_err(|source| io_error(&path, source))?;
@@ -274,6 +315,20 @@ impl ProducerEpochJournal {
                 )));
             }
         }
+        if torn > 0 {
+            // Cut from the FILE, not only skipped in memory: the next accept
+            // would otherwise land after the fragment, misaligning every
+            // entry from then on, and the open after that would refuse a
+            // journal this one had recovered. FencingEpochJournal applies
+            // the same rule to its own torn tail.
+            let whole_end = EPOCH_HEADER_BYTES + entries * EPOCH_ENTRY_BYTES;
+            cut_unfinished_write(env, file.as_mut(), &path, whole_end)?;
+            eprintln!(
+                "warning: {}",
+                torn_entry_warning(&path, whole_end, torn, entries)
+            );
+            dropped_torn_bytes = torn;
+        }
         file.seek(SeekFrom::End(0))
             .map_err(|source| io_error(&path, source))?;
         Ok(Self {
@@ -281,7 +336,14 @@ impl ProducerEpochJournal {
             file,
             current,
             poisoned: false,
+            dropped_torn_bytes,
         })
+    }
+
+    /// Bytes of an unfinished last write this open cut off (#727); zero when
+    /// the journal was whole.
+    pub fn dropped_torn_bytes(&self) -> u64 {
+        self.dropped_torn_bytes
     }
 
     pub fn current(&self, producer_id: Uuid) -> Option<u64> {
@@ -352,6 +414,57 @@ impl ProducerEpochJournal {
     fn still_admits(&self, producer_id: Uuid, epoch: u64, left_at: u64) -> bool {
         !self.poisoned && epoch <= left_at && self.current(producer_id) == Some(left_at)
     }
+}
+
+/// The ten header bytes every producer epoch journal starts with.
+fn epoch_journal_header() -> [u8; EPOCH_HEADER_BYTES as usize] {
+    let mut header = [0_u8; EPOCH_HEADER_BYTES as usize];
+    header[..8].copy_from_slice(EPOCH_MAGIC);
+    header[8..].copy_from_slice(&EPOCH_VERSION.to_be_bytes());
+    header
+}
+
+/// Cut the journal back to `keep` bytes and make the cut durable: the file's
+/// data and size, then its directory entry, so a crash right after the open
+/// cannot bring the fragment back under a journal that has moved on.
+fn cut_unfinished_write(
+    env: &Env,
+    file: &mut dyn StorageFile,
+    path: &Path,
+    keep: u64,
+) -> BrokerResult<()> {
+    file.set_len(keep)
+        .and_then(|()| file.sync_data())
+        .map_err(|source| io_error(path, source))?;
+    sync_parent(env.storage.as_ref(), path)
+}
+
+/// The WARN an open prints when it cut a partial last entry (#727): what was
+/// found, what the engine did, and what the operator should do.
+fn torn_entry_warning(path: &Path, at: u64, dropped: u64, kept: u64) -> String {
+    format!(
+        "producer epoch journal {} ended in a partial entry ({dropped} bytes at byte {at}), \
+         left by an epoch write that a crash or a full disk cut short. That write was never \
+         acknowledged, so the node removed the {dropped} bytes, kept the {kept} whole {} \
+         before them, and is starting normally; no producer epoch and no acknowledged record \
+         is lost. Nothing to do, unless the disk is still full: then free space, or producers \
+         cannot open new epochs (#727)",
+        path.display(),
+        if kept == 1 { "entry" } else { "entries" },
+    )
+}
+
+/// The WARN an open prints when it found only the start of the header
+/// (#727): the journal was being created when a crash or a full disk cut the
+/// write short, so it never held an entry.
+fn torn_header_warning(path: &Path, found: u64) -> String {
+    format!(
+        "producer epoch journal {} held only {found} of its {EPOCH_HEADER_BYTES} header bytes, \
+         left by a creation that a crash or a full disk cut short. It never held an epoch, so \
+         the node wrote the header again and is starting with an empty journal; nothing is \
+         lost. Nothing to do, unless the disk is still full: then free space (#727)",
+        path.display(),
+    )
 }
 
 fn epoch_checksum(producer_id: Uuid, epoch: u64) -> blake3::Hash {
@@ -4499,8 +4612,11 @@ mod tests {
         );
     }
 
+    /// The real-file form of #727: four bytes of an unfinished entry after a
+    /// whole one. The journal used to refuse to open; it now cuts them off,
+    /// keeps the whole entry, and appends after it.
     #[test]
-    fn producer_epoch_journal_rejects_partial_tail() {
+    fn producer_epoch_journal_drops_a_partial_tail() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("epochs");
         let producer = Uuid::from_u128(21);
@@ -4508,16 +4624,330 @@ mod tests {
             let mut journal = ProducerEpochJournal::open(&path).unwrap();
             journal.accept(producer, 9).unwrap();
         }
+        let whole_len = std::fs::metadata(&path).unwrap().len();
         OpenOptions::new()
             .append(true)
             .open(&path)
             .unwrap()
             .write_all(b"torn")
             .unwrap();
-        assert!(matches!(
-            ProducerEpochJournal::open(&path),
-            Err(BrokerError::EpochJournalCorrupt(_))
-        ));
+        let mut reopened = ProducerEpochJournal::open(&path)
+            .unwrap_or_else(|error| panic!("a 4-byte partial entry refused the open: {error}"));
+        assert_eq!(reopened.dropped_torn_bytes(), 4);
+        assert_eq!(reopened.current(producer), Some(9));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            whole_len,
+            "the partial entry must leave the file, not only memory"
+        );
+        reopened.accept(producer, 10).unwrap();
+        drop(reopened);
+        let again = ProducerEpochJournal::open(&path).unwrap();
+        assert_eq!(again.dropped_torn_bytes(), 0);
+        assert_eq!(again.current(producer), Some(10));
+    }
+
+    const SIM_EPOCHS: &str = "/node/epochs";
+
+    /// A simulated disk, rebooted, whose journal holds exactly `bytes`.
+    fn sim_journal(bytes: &[u8]) -> (vtop_log::sim::SimStorage, Env) {
+        let sim = vtop_log::sim::SimStorage::new();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(PathBuf::from(SIM_EPOCHS), bytes.to_vec());
+        let dirs = [PathBuf::from("/"), PathBuf::from("/node")]
+            .into_iter()
+            .collect();
+        sim.restore(&vtop_log::sim::SimDiskState { files, dirs });
+        let env = sim.env(0x0727);
+        (sim, env)
+    }
+
+    fn durable_journal(sim: &vtop_log::sim::SimStorage) -> Vec<u8> {
+        sim.snapshot().files[Path::new(SIM_EPOCHS)].clone()
+    }
+
+    fn encoded_epoch_entry(producer: Uuid, epoch: u64) -> Vec<u8> {
+        let mut entry = producer.as_bytes().to_vec();
+        entry.extend_from_slice(&epoch.to_be_bytes());
+        entry.extend_from_slice(epoch_checksum(producer, epoch).as_bytes());
+        entry
+    }
+
+    fn journal_bytes(entries: &[(Uuid, u64)]) -> Vec<u8> {
+        let mut bytes = epoch_journal_header().to_vec();
+        for (producer, epoch) in entries {
+            bytes.extend_from_slice(&encoded_epoch_entry(*producer, *epoch));
+        }
+        bytes
+    }
+
+    /// #727. Fault #10 of the 7-day soak filled data-1's disk for 300 s while
+    /// an `accept` was writing, and every restart after it refused "journal
+    /// has a torn epoch entry at byte 4042": the node stayed down for 6.5
+    /// days. A fragment shorter than one entry is what a failed `accept`
+    /// leaves, and that `accept` admitted nothing, so the open cuts it off,
+    /// durably (file data, then the directory), and the journal takes new
+    /// epochs after it. Every length a fragment can have is tried, as the
+    /// prefix of the entry that was being written.
+    #[test]
+    fn a_partial_last_entry_of_any_length_is_cut_off_and_new_epochs_follow() {
+        use vtop_log::sim::TraceKind;
+        let producer = Uuid::from_u128(21);
+        let in_flight = Uuid::from_u128(22);
+        let whole = journal_bytes(&[(producer, 9)]);
+        let next = encoded_epoch_entry(in_flight, 4);
+        for torn in 1..EPOCH_ENTRY_BYTES as usize {
+            let mut bytes = whole.clone();
+            bytes.extend_from_slice(&next[..torn]);
+            let (sim, env) = sim_journal(&bytes);
+            let mut journal =
+                ProducerEpochJournal::open_in(&env, SIM_EPOCHS).unwrap_or_else(|error| {
+                    panic!("a {torn}-byte partial entry refused the open: {error}")
+                });
+            assert_eq!(journal.dropped_torn_bytes(), torn as u64);
+            assert_eq!(journal.current(producer), Some(9));
+            assert_eq!(
+                journal.current(in_flight),
+                None,
+                "a {torn}-byte fragment of an entry was read as an admitted epoch"
+            );
+            assert_eq!(
+                durable_journal(&sim),
+                whole,
+                "the cut of a {torn}-byte fragment is not durable"
+            );
+            let trace = sim.trace();
+            let cut = trace
+                .iter()
+                .position(|entry| entry.kind == TraceKind::HandleSetLen)
+                .unwrap_or_else(|| panic!("no truncation for a {torn}-byte fragment"));
+            assert!(
+                trace[cut..]
+                    .iter()
+                    .any(|entry| entry.kind == TraceKind::HandleSyncData)
+                    && trace[cut..]
+                        .iter()
+                        .any(|entry| entry.kind == TraceKind::SyncDir
+                            && entry.path == Path::new("/node")),
+                "the cut of a {torn}-byte fragment was not followed by a file sync and a \
+                 directory sync: {trace:?}"
+            );
+            journal.accept(in_flight, 4).unwrap();
+            journal.accept(producer, 10).unwrap();
+            drop(journal);
+            sim.crash();
+            sim.reboot();
+            let mut reopened = ProducerEpochJournal::open_in(&env, SIM_EPOCHS).unwrap();
+            assert_eq!(reopened.dropped_torn_bytes(), 0);
+            assert_eq!(reopened.current(in_flight), Some(4));
+            assert_eq!(reopened.current(producer), Some(10));
+            assert!(matches!(
+                reopened.accept(producer, 9),
+                Err(BrokerError::ProducerFenced { .. })
+            ));
+        }
+    }
+
+    /// The same reasoning for the header: it is fsynced before the first
+    /// open returns, so a file holding only its first bytes never held an
+    /// epoch. The open writes it again and starts empty.
+    #[test]
+    fn a_partial_header_is_written_again_and_the_journal_starts_empty() {
+        let header = epoch_journal_header();
+        let producer = Uuid::from_u128(21);
+        for found in 1..EPOCH_HEADER_BYTES as usize {
+            let (sim, env) = sim_journal(&header[..found]);
+            let mut journal =
+                ProducerEpochJournal::open_in(&env, SIM_EPOCHS).unwrap_or_else(|error| {
+                    panic!("a {found}-byte partial header refused the open: {error}")
+                });
+            assert_eq!(journal.dropped_torn_bytes(), found as u64);
+            assert!(journal.producers().is_empty());
+            assert_eq!(durable_journal(&sim), header.to_vec());
+            journal.accept(producer, 1).unwrap();
+            drop(journal);
+            let reopened = ProducerEpochJournal::open_in(&env, SIM_EPOCHS).unwrap();
+            assert_eq!(reopened.current(producer), Some(1));
+        }
+    }
+
+    /// What no crash of this code produces is still refused, and a refused
+    /// journal is left exactly as found: a whole entry whose checksum does
+    /// not match, an entry that does not advance its producer, a bad magic
+    /// or version, and a short file that is not the start of a header. A
+    /// partial entry after the damage does not hide it: before #727 the open
+    /// blamed the fragment ("torn epoch entry") and never looked at the
+    /// damaged entry; it now validates every whole entry first.
+    #[test]
+    fn real_corruption_is_still_refused_and_left_as_found() {
+        let producer = Uuid::from_u128(21);
+        let fragment = &encoded_epoch_entry(producer, 11)[..17];
+        let mut bad_checksum = journal_bytes(&[(producer, 9), (producer, 10)]);
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0x01;
+        let not_advancing = journal_bytes(&[(producer, 9), (producer, 9)]);
+        let mut bad_magic = journal_bytes(&[(producer, 9)]);
+        bad_magic[0] = b'X';
+        let mut bad_version = journal_bytes(&[(producer, 9)]);
+        bad_version[9] = 2;
+        let cases: [(&str, Vec<u8>, &str); 5] = [
+            (
+                "a checksum mismatch",
+                bad_checksum,
+                "entry 1 checksum mismatch",
+            ),
+            (
+                "a repeated epoch",
+                not_advancing,
+                "entry 1 does not advance",
+            ),
+            ("a bad magic", bad_magic, "magic mismatch"),
+            (
+                "a bad version",
+                bad_version,
+                "unsupported journal version 2",
+            ),
+            (
+                "a short foreign file",
+                b"VTOPX".to_vec(),
+                "truncated journal header",
+            ),
+        ];
+        for (name, damaged, expected) in cases {
+            let with_fragment = {
+                let mut bytes = damaged.clone();
+                if bytes.len() as u64 >= EPOCH_HEADER_BYTES {
+                    bytes.extend_from_slice(fragment);
+                }
+                bytes
+            };
+            for bytes in [damaged, with_fragment] {
+                let (sim, env) = sim_journal(&bytes);
+                let error = match ProducerEpochJournal::open_in(&env, SIM_EPOCHS) {
+                    Ok(_) => panic!("{name} ({} bytes) was accepted", bytes.len()),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(&error, BrokerError::EpochJournalCorrupt(message)
+                        if message.contains(expected)),
+                    "{name} ({} bytes): expected a refusal naming {expected:?}, got {error}",
+                    bytes.len()
+                );
+                assert_eq!(
+                    durable_journal(&sim),
+                    bytes,
+                    "{name}: a refused journal was changed"
+                );
+            }
+        }
+    }
+
+    /// A journal over the size cap is refused before anything is read or
+    /// cut: `accept` checks the cap for a whole entry before writing, so no
+    /// fragment can take a journal it wrote over it.
+    #[test]
+    fn a_journal_over_the_size_cap_is_refused_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs");
+        drop(ProducerEpochJournal::open(&path).unwrap());
+        let oversized = MAX_EPOCH_JOURNAL_BYTES + 17;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(oversized)
+            .unwrap();
+        let error = match ProducerEpochJournal::open(&path) {
+            Ok(_) => panic!("a journal over the size cap was accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, BrokerError::EpochJournalCorrupt(message)
+                if message.contains("maximum is")),
+            "{error}"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), oversized);
+    }
+
+    /// A crash in the middle of `accept`'s write, at every byte it can be
+    /// cut at, under the storage simulator: the writer poisons itself and
+    /// reports the failure (so nothing was admitted), and after the reboot
+    /// the journal reopens holding exactly the epochs accepted before, and
+    /// admits the interrupted epoch afresh.
+    #[test]
+    fn a_crash_in_the_middle_of_accept_leaves_a_journal_that_reopens() {
+        use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
+        let producer = Uuid::from_u128(21);
+        let in_flight = Uuid::from_u128(22);
+        let workload = |env: &Env| {
+            let mut journal = ProducerEpochJournal::open_in(env, SIM_EPOCHS).unwrap();
+            journal.accept(producer, 9).unwrap();
+            journal
+        };
+        let clean = SimStorage::new();
+        clean.create_dir_all(Path::new("/node"));
+        let mut journal = workload(&clean.env(0x0727));
+        journal.accept(in_flight, 4).unwrap();
+        let write = clean
+            .trace()
+            .into_iter()
+            .rfind(|entry| entry.kind == TraceKind::HandleWrite)
+            .expect("the clean run wrote the in-flight entry");
+        assert_eq!(write.len, EPOCH_ENTRY_BYTES);
+        for byte_cut in 1..EPOCH_ENTRY_BYTES as usize {
+            let sim = SimStorage::new();
+            sim.create_dir_all(Path::new("/node"));
+            let env = sim.env(0x0727);
+            let mut journal = workload(&env);
+            sim.set_fault(FaultPlan::CrashDuringWrite {
+                op: write.index,
+                byte_cut,
+            });
+            assert!(
+                journal.accept(in_flight, 4).is_err(),
+                "an accept cut at byte {byte_cut} reported success"
+            );
+            assert!(
+                sim.has_crashed(),
+                "the fault at byte {byte_cut} did not fire"
+            );
+            assert!(
+                journal.poisoned,
+                "a failed accept left the writer able to append after its fragment"
+            );
+            drop(journal);
+            sim.reboot();
+            let mut reopened = ProducerEpochJournal::open_in(&env, SIM_EPOCHS).unwrap_or_else(
+                |error| panic!("a crash at byte {byte_cut} of accept left a journal that refuses to open: {error}"),
+            );
+            assert_eq!(reopened.dropped_torn_bytes(), byte_cut as u64);
+            assert_eq!(reopened.current(producer), Some(9));
+            assert_eq!(reopened.current(in_flight), None);
+            reopened.accept(in_flight, 4).unwrap();
+            drop(reopened);
+            let again = ProducerEpochJournal::open_in(&env, SIM_EPOCHS).unwrap();
+            assert_eq!(again.current(in_flight), Some(4));
+        }
+    }
+
+    /// The WARN names the file, the byte count, where the fragment began,
+    /// what the node did and what to do (#727).
+    #[test]
+    fn the_torn_entry_warning_says_what_happened_what_was_done_and_what_to_do() {
+        let message = torn_entry_warning(Path::new("/data/epochs"), 4042, 30, 72);
+        for part in [
+            "/data/epochs",
+            "30 bytes at byte 4042",
+            "a crash or a full disk",
+            "never acknowledged",
+            "kept the 72 whole entries",
+            "starting normally",
+            "free space",
+        ] {
+            assert!(message.contains(part), "missing {part:?}: {message}");
+        }
+        let header = torn_header_warning(Path::new("/data/epochs"), 8);
+        assert!(header.contains("8 of its 10 header bytes"), "{header}");
     }
 
     #[tokio::test]
