@@ -39,7 +39,11 @@ case "$DIRECTION" in
     adopt_ledger "$HEAD" "$DIR"
     batch_states "$DIR/state.db" > "$WORKDIR/before.txt"
     [[ -s "$WORKDIR/before.txt" ]] || fail "the release wrote no rows"
-    log "the release left $(wc -l < "$WORKDIR/before.txt") rows, schema version $(user_version "$DIR/state.db")"
+    # The mode the release created the file in: NONE (0) before v0.12.0,
+    # INCREMENTAL (2) from it (#726). Read here, before this build opens the
+    # file, so the check below holds for every release in the matrix.
+    released_vacuum="$(vacuum_mode "$DIR/state.db")"
+    log "the release left $(wc -l < "$WORKDIR/before.txt") rows, schema version $(user_version "$DIR/state.db"), auto_vacuum $released_vacuum"
 
     must_pass head-status "$HEAD" status --config "$DIR/good.yaml"
     must_pass head-list-batches "$HEAD" --json list-batches --config "$DIR/good.yaml"
@@ -67,10 +71,10 @@ case "$DIRECTION" in
     must_pass head-audit-coverage-after "$HEAD" audit-coverage --config "$DIR/good.yaml"
     [[ "$(user_version "$DIR/state.db")" == 1 ]] \
       || fail "after this build's open the ledger is at schema version $(user_version "$DIR/state.db"), not 1"
-    # The release created the file in auto_vacuum NONE; this build never
-    # converts an existing ledger (#726).
-    [[ "$(vacuum_mode "$DIR/state.db")" == 0 ]] \
-      || fail "this build changed the vacuum mode of the release's ledger to $(vacuum_mode "$DIR/state.db"), not 0"
+    # This build never converts an existing ledger (#726): the file keeps the
+    # mode the release created it in.
+    [[ "$(vacuum_mode "$DIR/state.db")" == "$released_vacuum" ]] \
+      || fail "this build changed the vacuum mode of the release's ledger to $(vacuum_mode "$DIR/state.db"), not $released_vacuum"
     log "ok: opened, read, audited, scrubbed and archived new input; $(grep -c ' source_committed$' "$WORKDIR/after.txt") committed"
     ;;
 
