@@ -604,11 +604,15 @@ impl SqliteStateStore {
     /// which on an idle ledger is never. A pass that deletes nothing on a
     /// file with an empty freelist (the usual idle pass) only reads two
     /// pragmas: it takes no write transaction for the engine's writers to
-    /// wait on.
-    async fn reclaim_after_prune(&self, deleted: u64) {
-        if deleted > 0 || self.holds_returnable_pages().await {
+    /// wait on. Returns whether it ran the reclaim: a pass that deleted rows
+    /// always does, and a NONE-mode file or an empty freelist look the same
+    /// from outside either way, so the tests read the decision here.
+    async fn reclaim_after_prune(&self, deleted: u64) -> bool {
+        let reclaim = deleted > 0 || self.holds_returnable_pages().await;
+        if reclaim {
             self.return_freed_pages().await;
         }
+        reclaim
     }
 
     /// Whether the file is in `auto_vacuum = INCREMENTAL` mode (2) with
@@ -3311,6 +3315,281 @@ mod tests {
         assert!(
             cut <= limit,
             "the WAL is {cut} bytes after a checkpoint and one write; the limit is {limit}"
+        );
+    }
+
+    /// Puts about 50 pages on the file's freelist: a scratch table of 50
+    /// rows of 4,000 bytes, dropped. In either vacuum mode the pages stay on
+    /// the freelist until an `incremental_vacuum` returns them.
+    const FREE_SOME_PAGES: &str = "CREATE TABLE scratch (x BLOB); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) \
+         INSERT INTO scratch SELECT randomblob(4000) FROM n; \
+         DROP TABLE scratch";
+
+    /// Closes both pools, so the next connection to the file is the only one.
+    async fn close(store: SqliteStateStore) {
+        store.pool.close().await;
+        store.durable.close().await;
+    }
+
+    /// #726, review of #972: a prune pass that deletes nothing on a ledger
+    /// with no page to give back only reads two pragmas; it takes no write
+    /// lock, so it never waits on an engine writer. `incremental_vacuum`
+    /// takes the write lock even when it has nothing to return, so a pass
+    /// that ran it here would wait out the 10 second busy timeout behind the
+    /// writer that holds the lock for the whole pass.
+    #[tokio::test]
+    async fn an_idle_prune_pass_does_not_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("idle-lock.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        store
+            .save_batch_state(&test_battery::sample_record("kept"))
+            .await
+            .unwrap();
+        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 2);
+        assert_eq!(
+            pool_pragma(&store, "PRAGMA freelist_count").await,
+            0,
+            "the test needs a ledger with no page to give back"
+        );
+        let mut writer = sqlx::ConnectOptions::connect(&parse_sqlite_opts(&url).unwrap())
+            .await
+            .unwrap();
+        sqlx::raw_sql("BEGIN IMMEDIATE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let pass = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            store.prune_listed("2031-01-01T00:00:00Z", &[]),
+        )
+        .await;
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let deleted = pass
+            .unwrap_or_else(|_| {
+                panic!(
+                    "an idle prune pass waited 3 seconds for another writer: it took the write \
+                     lock on a ledger with no page to give back"
+                )
+            })
+            .unwrap();
+        assert_eq!(deleted, 0);
+        assert!(store.get_batch("kept").await.unwrap().is_some());
+    }
+
+    /// #726: `holds_returnable_pages` is true only for a file in
+    /// INCREMENTAL mode with pages on its freelist. A new ledger (INCREMENTAL)
+    /// with an empty freelist has none to give; after a drop it has some;
+    /// a ledger an earlier release created (NONE) with pages on its freelist
+    /// has none either, because no vacuum this code runs can return them.
+    #[tokio::test]
+    async fn only_an_incremental_file_with_free_pages_holds_returnable_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("returnable.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 2);
+        assert_eq!(pool_pragma(&store, "PRAGMA freelist_count").await, 0);
+        assert!(
+            !store.holds_returnable_pages().await,
+            "an INCREMENTAL file with an empty freelist"
+        );
+        store.execute_raw(FREE_SOME_PAGES).await.unwrap();
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert!(free > 0, "dropping the scratch table freed no page");
+        assert!(
+            store.holds_returnable_pages().await,
+            "an INCREMENTAL file with {free} pages on its freelist"
+        );
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/state.db");
+        let db = dir.path().join("none.db");
+        std::fs::copy(&fixture, &db).unwrap();
+        let store = SqliteStateStore::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        store.execute_raw(FREE_SOME_PAGES).await.unwrap();
+        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 0);
+        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
+        assert!(free > 0, "dropping the scratch table freed no page");
+        assert!(
+            !store.holds_returnable_pages().await,
+            "a NONE-mode file with {free} pages on its freelist"
+        );
+    }
+
+    /// #726: a prune pass that deleted rows always runs the reclaim (its
+    /// checkpoint copies the delete back into the file even when the vacuum
+    /// has nothing to return); a pass that deleted none runs it only when
+    /// the file holds returnable pages. An in-memory store is in NONE mode
+    /// with an empty freelist, so here the rows alone decide.
+    #[tokio::test]
+    async fn a_prune_pass_that_deleted_rows_always_reclaims() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        assert!(!store.holds_returnable_pages().await);
+        assert!(
+            !store.reclaim_after_prune(0).await,
+            "a pass that deleted nothing reclaimed with no page to give back"
+        );
+        for deleted in [1, 500] {
+            assert!(
+                store.reclaim_after_prune(deleted).await,
+                "a pass that deleted {deleted} row(s) did not reclaim"
+            );
+        }
+    }
+
+    async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+
+    /// #664: migrating a ledger already at the open version commits no
+    /// change to it: every table, column, index and trigger is there, and
+    /// the version is not written again. Another connection's `PRAGMA
+    /// data_version` moves on every commit that changes the file, and it
+    /// stays put across the migration; the write after it shows it would
+    /// have moved.
+    #[tokio::test]
+    async fn migrating_an_up_to_date_ledger_commits_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("current.db").display());
+        close(SqliteStateStore::connect(&url).await.unwrap()).await;
+        assert_eq!(user_version(&url).await, SQLITE_OPEN_VERSION);
+        let opts = parse_sqlite_opts(&url).unwrap();
+        let mut observer = sqlx::ConnectOptions::connect(&opts).await.unwrap();
+        let mut conn = sqlx::ConnectOptions::connect(&opts).await.unwrap();
+        let before = data_version(&mut observer).await;
+        migrate(&mut conn, Opening::Open, ONE_WAY_STEPS)
+            .await
+            .unwrap();
+        assert_eq!(
+            data_version(&mut observer).await,
+            before,
+            "migrating a ledger at version {SQLITE_OPEN_VERSION} committed a change to it"
+        );
+        sqlx::raw_sql("PRAGMA user_version = 1")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_ne!(
+            data_version(&mut observer).await,
+            before,
+            "the observer did not see a write: the check above proves nothing"
+        );
+    }
+
+    /// Of the `ALTER TABLE ... ADD COLUMN` errors, only "duplicate column
+    /// name" means the column is already there. Any other one fails the
+    /// open: a ledger the engine cannot write (`query_only` here, standing
+    /// in for a read-only file or mount) that lacks a column must not open
+    /// as if it had it and fail on the first batch write instead. Once it
+    /// can be written, the same file opens and gains the column.
+    #[tokio::test]
+    async fn an_open_that_cannot_add_a_missing_column_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("read-only.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        store
+            .execute_raw("ALTER TABLE batches DROP COLUMN sealed_at")
+            .await
+            .unwrap();
+        close(store).await;
+        let mut conn = sqlx::ConnectOptions::connect(&parse_sqlite_opts(&url).unwrap())
+            .await
+            .unwrap();
+        sqlx::raw_sql("PRAGMA query_only = ON")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let refused = match migrate_in_transaction(&mut conn, Opening::Open, ONE_WAY_STEPS).await {
+            Ok(_) => panic!("a ledger that lacks sealed_at and cannot be written was migrated"),
+            Err(e) => e.to_string(),
+        };
+        assert!(refused.contains("readonly"), "{refused}");
+        drop(conn);
+
+        // `save_batch_state` writes sealed_at, so it fails without the column.
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        store
+            .save_batch_state(&test_battery::sample_record("after"))
+            .await
+            .unwrap();
+        assert!(store.get_batch("after").await.unwrap().is_some());
+    }
+
+    /// What a migration reports it changed decides what `migrate` tells the
+    /// operator: a column added to a table that already existed is reported
+    /// under its own name and no other, and a one-way step only when it was
+    /// taken on a file that already held a ledger (a new file is created at
+    /// the newest version, which is no step for anyone).
+    #[tokio::test]
+    async fn a_migration_reports_only_what_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("report.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        store
+            .execute_raw("ALTER TABLE batches DROP COLUMN manifest_version_id")
+            .await
+            .unwrap();
+        close(store).await;
+        let mut conn = sqlx::ConnectOptions::connect(&parse_sqlite_opts(&url).unwrap())
+            .await
+            .unwrap();
+
+        let added = migrate_in_transaction(&mut conn, Opening::Open, ONE_WAY_STEPS)
+            .await
+            .unwrap();
+        assert!(
+            !added.sealed_at,
+            "adding manifest_version_id was reported as sealed_at"
+        );
+        assert!(
+            !added.verification_class,
+            "adding manifest_version_id was reported as verification_class"
+        );
+        assert!(added.steps.is_empty());
+
+        sqlx::raw_sql("ALTER TABLE batches DROP COLUMN sealed_at")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let added = migrate_in_transaction(&mut conn, Opening::Open, ONE_WAY_STEPS)
+            .await
+            .unwrap();
+        assert!(added.sealed_at, "adding sealed_at was not reported");
+        assert!(!added.verification_class);
+
+        let added = migrate_in_transaction(&mut conn, Opening::Migrate, PROBE_STEPS)
+            .await
+            .unwrap();
+        let taken: Vec<i64> = added.steps.iter().map(|s| s.version).collect();
+        assert_eq!(
+            taken,
+            vec![SQLITE_OPEN_VERSION + 1],
+            "the step taken on an existing ledger"
+        );
+
+        let mut new = sqlx::ConnectOptions::connect(&parse_sqlite_opts("sqlite::memory:").unwrap())
+            .await
+            .unwrap();
+        let added = migrate_in_transaction(&mut new, Opening::Open, PROBE_STEPS)
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut new)
+            .await
+            .unwrap();
+        assert_eq!(version, SQLITE_OPEN_VERSION + 1, "a new file");
+        assert!(
+            added.steps.is_empty(),
+            "a new file created at the newest version reported a one-way step"
         );
     }
 }
