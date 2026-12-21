@@ -540,7 +540,42 @@ impl FencingEpochJournal {
             .storage
             .open(&path, OpenMode::CreateAppend)
             .map_err(|source| Self::io(&path, source))?;
-        let len = file.len().map_err(|source| Self::io(&path, source))?;
+        let mut len = file.len().map_err(|source| Self::io(&path, source))?;
+        if len > 0 && len < HEADER_BYTES {
+            // Only the journal's creation writes a file this short, and it
+            // fsyncs the header before the first open returns, so no entry
+            // was ever written after one cut short by a crash or a full disk.
+            // Written again rather than refused (#727): refusing kept a node
+            // down over a journal that never held an epoch. A short file
+            // that is not the start of a header was not written by this
+            // code, and is still refused.
+            let mut partial = vec![0_u8; len as usize];
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| file.read_exact(&mut partial))
+                .map_err(|source| Self::io(&path, source))?;
+            let mut header = MAGIC.to_vec();
+            header.extend_from_slice(&VERSION.to_be_bytes());
+            if !header.starts_with(&partial) {
+                return Err(Self::corrupt(format!(
+                    "journal is {len} bytes, shorter than its {HEADER_BYTES}-byte header, and \
+                     they are not the start of one"
+                )));
+            }
+            file.set_len(0)
+                .and_then(|()| file.sync_data())
+                .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
+                .map_err(|source| Self::io(&path, source))?;
+            Self::sync_parent(env, &path)?;
+            eprintln!(
+                "warning: fencing-epoch journal {} held only {len} of its {HEADER_BYTES} header \
+                 bytes, left by a creation that a crash or a full disk cut short. It never held \
+                 an epoch, so the node wrote the header again and is starting with an empty \
+                 history, as a new replica does; nothing is lost. Nothing to do, unless the \
+                 disk is still full: then free space (#727)",
+                path.display()
+            );
+            len = 0;
+        }
         if len == 0 {
             file.write_all(MAGIC)
                 .and_then(|()| file.write_all(&VERSION.to_be_bytes()))
@@ -568,11 +603,6 @@ impl FencingEpochJournal {
                 dispute_gate: false,
                 kept_dispute,
             });
-        }
-        if len < HEADER_BYTES {
-            return Err(Self::corrupt(format!(
-                "journal is {len} bytes, shorter than its {HEADER_BYTES}-byte header"
-            )));
         }
         // Bounded BEFORE allocating. The length comes off a file this process
         // did not necessarily write, and reserving on it lets a malformed or
@@ -646,6 +676,17 @@ impl FencingEpochJournal {
             file.set_len(valid_bytes)
                 .and_then(|()| file.sync_data())
                 .map_err(|source| Self::io(&path, source))?;
+            // Said, not done silently (#727): the same cut on the producer
+            // epoch journal prints the same kind of line.
+            eprintln!(
+                "warning: fencing-epoch journal {} ended in a partial entry ({} bytes at byte \
+                 {valid_bytes}), left by an append that a crash or a full disk cut short. That \
+                 append never completed, so the node removed the bytes, kept the {whole} whole \
+                 entries before them, and is starting normally. Nothing to do, unless the disk \
+                 is still full: then free space (#727)",
+                path.display(),
+                len - valid_bytes
+            );
         }
         file.seek(SeekFrom::End(0))
             .map_err(|source| Self::io(&path, source))?;
@@ -2663,6 +2704,50 @@ mod tests {
         let recovered = FencingEpochJournal::open(&path).expect("torn tail is recoverable");
         assert_eq!(recovered.entries().len(), 2);
         assert_eq!(recovered.latest().unwrap().epoch, 2);
+    }
+
+    /// #727: a crash or a full disk in the journal's creation leaves only
+    /// the start of its header. The header is fsynced before the first open
+    /// returns, so such a file never held an epoch; it is written again and
+    /// the journal starts empty, as a new replica's does. It used to refuse
+    /// to open, keeping the node down. A short file that is not the start of
+    /// a header is still refused, and left as found.
+    #[test]
+    fn a_partial_header_is_written_again_and_a_foreign_short_file_is_refused() {
+        let mut header = MAGIC.to_vec();
+        header.extend_from_slice(&VERSION.to_be_bytes());
+        for found in 1..HEADER_BYTES as usize {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("fencing-epochs");
+            std::fs::write(&path, &header[..found]).unwrap();
+            let mut recovered = FencingEpochJournal::open(&path).unwrap_or_else(|error| {
+                panic!("a {found}-byte partial header refused the open: {error}")
+            });
+            assert!(recovered.entries().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), header);
+            recovered.record(3, 0).unwrap();
+            drop(recovered);
+            let again = FencingEpochJournal::open(&path).unwrap();
+            assert_eq!(
+                again.entries(),
+                &[EpochStart {
+                    epoch: 3,
+                    start_offset: 0
+                }]
+            );
+        }
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fencing-epochs");
+        std::fs::write(&path, b"VTOPX").unwrap();
+        let error = match FencingEpochJournal::open(&path) {
+            Ok(_) => panic!("a short file that is not a header was accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("not the start of one"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"VTOPX");
     }
 
     /// A file whose entries go backwards was not written by this code, and
