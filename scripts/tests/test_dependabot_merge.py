@@ -54,6 +54,7 @@ class FakeGitHub:
         self.merged = []
         self.labelled = []
         self.refuse_merge = None
+        self.main = MAIN
 
     # -- set-up helpers ---------------------------------------------------
     def add_pull(self, number, title, ref="dependabot/cargo/cargo-minor-patch-abc", sha=None,
@@ -83,7 +84,7 @@ class FakeGitHub:
 
     # -- the interface ----------------------------------------------------
     def default_branch_sha(self, branch):
-        return MAIN
+        return self.main
 
     def open_dependabot_pulls(self):
         return [p for p in self.pulls.values() if p["state"] == "open"]
@@ -92,7 +93,7 @@ class FakeGitHub:
         return self.pulls[number]
 
     def behind_by(self, base, head):
-        assert base == MAIN
+        assert base == self.main, "compared with a main that has moved since"
         return self.behind[head]
 
     def checks(self, sha):
@@ -119,6 +120,11 @@ class FakeGitHub:
         assert self.pulls[number]["head"]["sha"] == sha, "merge not pinned to the judged head"
         self.merged.append((number, sha, title))
         self.pulls[number].update(state="closed", merged=True)
+        # The squash is a new commit on main that no other head contains.
+        self.main = f"{len(self.merged):040x}"
+        for other in self.pulls.values():
+            if other["state"] == "open":
+                self.behind[other["head"]["sha"]] += 1
 
     def attention_issues(self):
         return [dict(i) for i in self.issues.values()]
@@ -198,6 +204,20 @@ class Runs(unittest.TestCase):
         # The label is added once, not on every run.
         run(gh)
         self.assertEqual(gh.labelled, [(1070, dm.NEEDS_REVIEW)])
+
+    def test_one_merge_makes_the_next_pull_request_wait_for_a_rebase(self):
+        # Review of #1063: two pull requests green on the same main. Merging
+        # the first moves main, so the second no longer contains it, and its
+        # CI never ran with the first update in the tree: it is asked to
+        # rebase, not merged on the main read before the first merge.
+        gh = FakeGitHub()
+        gh.add_pull(1, "deps: bump the cargo-minor-patch group with 1 update")
+        gh.add_pull(2, "ci: bump the actions-minor-patch group with 1 update",
+                    ref="dependabot/github_actions/actions-minor-patch-1")
+        run(gh)
+        self.assertEqual([m[0] for m in gh.merged], [1])
+        self.assertEqual(gh.comments_on(2), [dm.REBASE_COMMAND])
+        self.assertEqual(gh.pulls[2]["state"], "open")
 
     def test_pending_checks_wait(self):
         cases = {

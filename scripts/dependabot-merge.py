@@ -479,10 +479,14 @@ class Run:
             self.close_issue(pr.number, f"#{pr.number} was merged")
 
     def __call__(self, main_branch: str = "main") -> int:
-        main_sha = self.gh.default_branch_sha(main_branch)
         open_pulls = self.gh.open_dependabot_pulls()
         for raw in open_pulls:
             try:
+                # Read main again for each one (review of #1063): a merge
+                # earlier in this run moved it, and a head that does not
+                # contain the new main was never tested with that merge in
+                # its tree. The merge's `sha` pins only the head, not main.
+                main_sha = self.gh.default_branch_sha(main_branch)
                 self.one(raw, main_sha)
             except ApiError as e:
                 self.errors += 1
