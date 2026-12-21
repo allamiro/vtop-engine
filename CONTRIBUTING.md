@@ -40,6 +40,47 @@ git push -u origin fix/short-description
 `refs/heads/main`, which is how an unreviewed commit once reached `main` from a
 feature branch. `git push -u origin <name>` on the first push repoints it.
 
+### Dependency updates
+
+Dependabot's pull requests go the same way, but the merge can be made by a
+workflow rather than a person. `.github/workflows/dependabot-merge.yml` runs
+every two hours (and by hand, with a dry-run option) and handles each open
+dependabot pull request. `scripts/dependabot-merge.py` makes each decision,
+and its docstring holds the rules:
+
+- **Merged.** A minor or patch update is squash-merged, pinned to its head
+  SHA, when all of these hold:
+  - it is a grouped `*-minor-patch` pull request, a Docker image digest bump,
+    or one dependency whose version stays within its major (within its minor
+    below 1.0);
+  - its head contains current `main`;
+  - every check on that exact head has finished, and none failed or was
+    cancelled (skipped and neutral count as passed);
+  - at least 10 checks have finished, and the newest of them finished at
+    least 15 minutes ago.
+
+  The squash commit is titled `<dependabot's title> (#N)`.
+- **Rebase asked.** A pull request behind `main` gets one
+  `@dependabot rebase` comment per head.
+- **Issue opened.** A merge conflict, a failed check on the current head, a
+  merge GitHub refused, or a rebase dependabot has not done within six hours
+  opens one issue, `dependabot: #N needs attention`, labelled `dependencies`
+  and `ci`. The issue lists the failing checks with links. Later runs update
+  the same issue, and it is closed when the pull request is merged or closed.
+- **Left for a person.** A major update, a downgrade, or a title that does
+  not say what it moves from and to is labelled `needs-review` and left.
+  The same goes for a commit-SHA bump of an action, which names no version.
+  Drafts and pull requests labelled `do-not-merge` are left alone.
+
+No ruleset requires a check, so GitHub's own auto-merge would merge before CI
+had run. That is why the decision lives in this workflow. The merge is made
+with the workflow's token, which starts no `push` workflow on `main`. That
+leaves nothing untested: the merged tree is the head's tree, which the pull
+request's CI already ran on, and the scheduled workflows run on `main` that
+night.
+
+To keep a dependabot pull request from merging, label it `do-not-merge`.
+
 ## What CI expects
 
 The pull request must be green before it merges. Locally, the checks that fail
