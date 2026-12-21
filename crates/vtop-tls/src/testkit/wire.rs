@@ -45,7 +45,10 @@ pub(crate) enum Item {
     Handshake { kind: u8, body: Vec<u8> },
     /// A plaintext alert: its description (the level is not kept).
     Alert { description: u8 },
-    /// An encrypted record (TLS 1.3 after the ServerHello).
+    /// A ChangeCipherSpec record.
+    ChangeCipherSpec,
+    /// An encrypted record: application data, or under TLS 1.2 any record
+    /// after the sender's ChangeCipherSpec.
     Encrypted,
 }
 
@@ -55,6 +58,15 @@ pub(crate) enum Item {
 pub(crate) struct Reader {
     records: Vec<u8>,
     handshake: Vec<u8>,
+    /// A TLS 1.2 ServerHello has gone by, so a ChangeCipherSpec from this
+    /// side means what follows is encrypted.
+    tls12_server_hello: bool,
+    /// Past a TLS 1.2 ChangeCipherSpec: every record is encrypted,
+    /// whatever its content type (the Finished is a handshake record).
+    /// Under TLS 1.3 a ChangeCipherSpec is only for middlebox
+    /// compatibility and can come between a HelloRetryRequest and a
+    /// plaintext ServerHello, so it does not switch this on.
+    encrypted: bool,
 }
 
 impl Reader {
@@ -86,6 +98,10 @@ impl Reader {
             }
             let fragment: Vec<u8> = self.records[RECORD_HEADER..RECORD_HEADER + length].to_vec();
             self.records.drain(..RECORD_HEADER + length);
+            if self.encrypted {
+                out.push(Item::Encrypted);
+                continue;
+            }
             match kind {
                 CONTENT_HANDSHAKE => {
                     self.handshake.extend_from_slice(&fragment);
@@ -99,7 +115,10 @@ impl Reader {
                 CONTENT_ALERT => out.push(Item::Alert {
                     description: fragment.get(1).copied().unwrap_or(0),
                 }),
-                CONTENT_CHANGE_CIPHER_SPEC => {}
+                CONTENT_CHANGE_CIPHER_SPEC => {
+                    out.push(Item::ChangeCipherSpec);
+                    self.encrypted = self.tls12_server_hello;
+                }
                 _ => out.push(Item::Encrypted),
             }
         }
@@ -119,6 +138,11 @@ impl Reader {
             }
             let body = self.handshake[4..4 + length].to_vec();
             self.handshake.drain(..4 + length);
+            if kind == HANDSHAKE_SERVER_HELLO {
+                self.tls12_server_hello = server_hello(&body).is_ok_and(|hello| {
+                    !hello.hello_retry_request && hello.version != ProtocolVersion::TLSv1_3
+                });
+            }
             out.push(Item::Handshake { kind, body });
         }
         Ok(())
@@ -362,6 +386,18 @@ pub(crate) mod build {
         handshake(HANDSHAKE_SERVER_HELLO, &body)
     }
 
+    /// A TLS 1.2 ServerHello choosing `suite`: no supported_versions
+    /// extension, so the legacy version stands.
+    pub(crate) fn tls12_server_hello(suite: u16) -> Vec<u8> {
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[7; 32]);
+        body.push(0); // empty session id
+        body.extend_from_slice(&suite.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&vec16(&[]));
+        handshake(HANDSHAKE_SERVER_HELLO, &body)
+    }
+
     /// A ClientHello offering `groups` with key shares for `shares`.
     pub(crate) fn client_hello(groups: &[u16], shares: &[u16]) -> Vec<u8> {
         let mut body = vec![3, 3];
@@ -438,9 +474,12 @@ mod tests {
         let out = items(&flight, 7).unwrap();
         let hellos: Vec<ServerHello> = out
             .iter()
+            .filter(|item| **item != Item::ChangeCipherSpec)
             .map(|item| match item {
                 Item::Handshake { body, .. } => server_hello(body).unwrap(),
-                other => panic!("{other:?}"),
+                other => {
+                    panic!("a TLS 1.3 ChangeCipherSpec left the ServerHello unread: {other:?}")
+                }
             })
             .collect();
         assert_eq!(hellos.len(), 2, "{out:?}");
@@ -549,6 +588,34 @@ mod tests {
     }
 
     const ECDHE_SUITE: CipherSuite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+
+    /// A resumed TLS 1.2 session: ServerHello, ChangeCipherSpec, then a
+    /// Finished that is encrypted although its record type is handshake.
+    /// Whatever its bytes, it is reported as encrypted, never parsed. The
+    /// garbage here would otherwise read as an oversized message.
+    #[test]
+    fn after_a_tls12_change_cipher_spec_every_record_is_encrypted() {
+        let mut flight = build::record(CONTENT_HANDSHAKE, &build::tls12_server_hello(0xc02f));
+        flight.extend_from_slice(&build::record(CONTENT_CHANGE_CIPHER_SPEC, &[1]));
+        flight.extend_from_slice(&build::record(CONTENT_HANDSHAKE, &[0xff; 40]));
+        flight.extend_from_slice(&build::record(CONTENT_ALERT, &[0xee; 26]));
+        for chunk in [1, 7, flight.len()] {
+            let out = items(&flight, chunk).expect("an encrypted Finished is not an error");
+            assert_eq!(out.len(), 4, "{out:?}");
+            assert!(matches!(
+                out[0],
+                Item::Handshake {
+                    kind: HANDSHAKE_SERVER_HELLO,
+                    ..
+                }
+            ));
+            assert_eq!(
+                out[1..],
+                [Item::ChangeCipherSpec, Item::Encrypted, Item::Encrypted],
+                "chunks of {chunk}"
+            );
+        }
+    }
 
     #[test]
     fn a_tls12_ecdhe_server_key_exchange_names_its_curve() {

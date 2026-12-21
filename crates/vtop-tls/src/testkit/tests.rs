@@ -11,7 +11,7 @@ use std::time::Duration;
 use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, NamedGroup, ProtocolVersion, SupportedProtocolVersion};
+use rustls::{ClientConfig, HandshakeKind, NamedGroup, ProtocolVersion, SupportedProtocolVersion};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -273,6 +273,82 @@ async fn a_tls12_server_negotiates_a_classical_group_and_the_sniffer_reads_it() 
         }
         other => panic!("the sniffer saw no choice: {other:?}"),
     }
+}
+
+/// A resumed TLS 1.2 session, from a real client and server: the second
+/// connection with the same client config resumes the first's session, so
+/// the server sends ServerHello, ChangeCipherSpec and an encrypted Finished,
+/// with no key exchange. The sniffer reports TLS 1.2 and the first
+/// connection's suite with no group, as the client does, rather than
+/// reading the encrypted Finished as a handshake message.
+#[tokio::test]
+async fn a_resumed_tls12_session_is_reported_with_no_group() {
+    let pki = TestPki::new(&["localhost"]);
+    let server = RecordingServer::start(
+        &pki,
+        ServerOptions::hybrid().versions(&[&rustls::version::TLS12]),
+    )
+    .await
+    .unwrap();
+    let sniffer = GroupSniffer::start(server.local_addr(), Preamble::None)
+        .await
+        .unwrap();
+    let config = client_config(&pki, crypto_provider_for(KxPolicy::Offer), TLS13_AND_12);
+    let mut clients = Vec::new();
+    let mut sniffed = Vec::new();
+    for _ in 0..2 {
+        let tcp = TcpStream::connect(sniffer.local_addr()).await.unwrap();
+        let name = ServerName::try_from("localhost").expect("a valid name");
+        let mut stream = tokio::time::timeout(
+            WAIT,
+            TlsConnector::from(Arc::clone(&config)).connect(name, tcp),
+        )
+        .await
+        .expect("the client handshake finished in time")
+        .expect("the client handshake completed");
+        let (_, conn) = stream.get_ref();
+        clients.push((
+            conn.handshake_kind(),
+            conn.negotiated_key_exchange_group().map(|g| g.name()),
+        ));
+        stream.shutdown().await.ok();
+        server
+            .next(WAIT)
+            .await
+            .expect("the server recorded the connection");
+        sniffed.push(
+            sniffer
+                .next(WAIT)
+                .await
+                .expect("the sniffer reported the connection"),
+        );
+    }
+    assert_eq!(
+        clients,
+        [
+            (Some(HandshakeKind::Full), Some(NamedGroup::X25519)),
+            (Some(HandshakeKind::Resumed), None),
+        ],
+        "the client's view: a full handshake, then a resumed one"
+    );
+    let cipher_suite = sniffed_suite(&sniffed[0]);
+    assert_eq!(
+        sniffed[0].server,
+        ServerOutcome::Chose {
+            version: ProtocolVersion::TLSv1_2,
+            group: Some(NamedGroup::X25519),
+            cipher_suite,
+        }
+    );
+    assert_eq!(
+        sniffed[1].server,
+        ServerOutcome::Chose {
+            version: ProtocolVersion::TLSv1_2,
+            group: None,
+            cipher_suite,
+        },
+        "the resumed session, as the sniffer saw it"
+    );
 }
 
 /// A client that requires the hybrid group, against a server without it:

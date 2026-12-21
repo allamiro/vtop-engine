@@ -28,7 +28,8 @@ pub enum ServerOutcome {
     /// The server chose. `group` is the ServerHello's `key_share` group
     /// under TLS 1.3, and the group a TLS 1.2 ECDHE ServerKeyExchange
     /// names. It is `None` for a TLS 1.2 key exchange that names no group
-    /// (RSA, or finite-field DHE).
+    /// (RSA, or finite-field DHE), and for a resumed TLS 1.2 session, which
+    /// has no key exchange.
     Chose {
         version: ProtocolVersion,
         group: Option<NamedGroup>,
@@ -310,6 +311,9 @@ impl ClientSide {
                 Item::Alert { description } => Err(format!(
                     "the client sent alert {description} before a ClientHello"
                 )),
+                Item::ChangeCipherSpec => {
+                    Err("the client sent a ChangeCipherSpec before a ClientHello".to_owned())
+                }
                 Item::Encrypted => Err("the client sent encrypted records first".to_owned()),
             }),
         };
@@ -428,6 +432,21 @@ impl ServerSide {
                     }
                 }
                 Item::Handshake { .. } => {}
+                // After a TLS 1.2 ServerHello, the server's ChangeCipherSpec
+                // comes first only in a resumed session (RFC 5246 section
+                // 7.3): ServerHello, ChangeCipherSpec, an encrypted Finished,
+                // and no key exchange. A full handshake has been decided by
+                // then, at its ServerKeyExchange or ServerHelloDone. Under
+                // TLS 1.3 the record is for middlebox compatibility only.
+                Item::ChangeCipherSpec => {
+                    if let Some((version, cipher_suite)) = self.tls12 {
+                        return self.decide(ServerOutcome::Chose {
+                            version,
+                            group: None,
+                            cipher_suite,
+                        });
+                    }
+                }
                 Item::Alert { description } => {
                     return self.decide(ServerOutcome::Alert { description })
                 }
@@ -480,6 +499,52 @@ mod tests {
         );
         assert_eq!(side.feed(&hello), None, "decided once");
         assert_eq!(side.finish(), None, "decided once");
+    }
+
+    /// A resumed TLS 1.2 session: the version and suite, no group, and the
+    /// encrypted Finished after the ChangeCipherSpec is not read.
+    #[test]
+    fn a_resumed_tls12_session_is_reported_with_no_group() {
+        let mut side = ServerSide::new(Preamble::None);
+        let mut flight = build::record(HANDSHAKE, &build::tls12_server_hello(0xc02f));
+        flight.extend_from_slice(&build::record(20, &[1]));
+        flight.extend_from_slice(&build::record(HANDSHAKE, &[0xff; 40]));
+        let (retry, outcome) = side.feed(&flight).expect("the ChangeCipherSpec decides");
+        assert_eq!(retry, None);
+        assert_eq!(
+            outcome,
+            ServerOutcome::Chose {
+                version: ProtocolVersion::TLSv1_2,
+                group: None,
+                cipher_suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            }
+        );
+    }
+
+    /// Under TLS 1.3 a ChangeCipherSpec between a HelloRetryRequest and
+    /// the ServerHello changes nothing: the ServerHello is still read.
+    #[test]
+    fn a_tls13_change_cipher_spec_after_a_retry_is_stepped_over() {
+        let mut side = ServerSide::new(Preamble::None);
+        let mut flight = build::record(HANDSHAKE, &build::server_hello(0x0017, true));
+        flight.extend_from_slice(&build::record(20, &[1]));
+        flight.extend_from_slice(&build::record(
+            HANDSHAKE,
+            &build::server_hello(0x0017, false),
+        ));
+        let (retry, outcome) = side.feed(&flight).expect("the ServerHello decides");
+        assert_eq!(retry, Some(NamedGroup::secp256r1));
+        assert!(
+            matches!(
+                outcome,
+                ServerOutcome::Chose {
+                    version: ProtocolVersion::TLSv1_3,
+                    group: Some(NamedGroup::secp256r1),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
     }
 
     #[test]
