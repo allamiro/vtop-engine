@@ -77,8 +77,8 @@ the Kafka gateway ship at 1.0 labelled preview, as #714 recommends, because
 making them production needs the 7-day soak (A3, #727) and a green 24-hour
 history-checker campaign (A4) for them. Today nothing is production, because
 the quiet period (A1), the real-S3 evidence (B1) and a pilot (G1, #738) are
-still open for the engine too. The engine's 72-hour soak (A3, #726) passed on
-v0.12.0-rc.3 on 2026-12-14.
+still open for the engine too. The engine's 72-hour soak (A3) passed on
+v0.12.0-rc.3 (#726).
 
 ## What the maintainer decides
 
