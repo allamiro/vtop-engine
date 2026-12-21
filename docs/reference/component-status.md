@@ -76,8 +76,9 @@ formats it writes.** The cluster plane (metadata plane, data node, broker) and
 the Kafka gateway ship at 1.0 labelled preview, as #714 recommends, because
 making them production needs the 7-day soak (A3, #727) and a green 24-hour
 history-checker campaign (A4) for them. Today nothing is production, because
-the quiet period (A1), the 72-hour soak (A3, #726), the real-S3 evidence (B1)
-and a pilot (G1, #738) are still open for the engine too.
+the quiet period (A1), the real-S3 evidence (B1) and a pilot (G1, #738) are
+still open for the engine too. The 72-hour engine soak (A3's engine half,
+#726) passed on the published v0.12.0-rc.3.
 
 ## What the maintainer decides
 
@@ -116,8 +117,8 @@ IDs (A1, B1 and so on) are those of #714.
 ### Archive engine core
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
-- **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-08 in the file source, PR #1030; the engine's own most recent was found on 2026-11-22, PR #924); A3 engine soak, #726; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (#726), which passed all 21 of its criteria on the published v0.12.0-rc.3 (2026-12-11 to 2026-12-14, one AWS m6i.xlarge host).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-08 in the file source, PR #1030; the engine's own most recent was found on 2026-11-22, PR #924); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
