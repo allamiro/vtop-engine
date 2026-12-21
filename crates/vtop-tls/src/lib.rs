@@ -70,12 +70,20 @@ pub fn crypto_provider_for(policy: KxPolicy) -> Arc<CryptoProvider> {
 /// Under [`KxPolicy::Offer`], X25519 comes second. That also makes rustls
 /// send an X25519 key share beside the hybrid one, so a peer without
 /// X25519MLKEM768 (a release on ring, or sqlx today) completes on X25519
-/// without a HelloRetryRequest. The classical groups keep the order the ring
-/// provider used to offer.
+/// without a HelloRetryRequest. P-256 follows, as the group every TLS 1.3
+/// peer must implement (RFC 8446 section 9.1).
+///
+/// P-384 is not offered. Since 0.23.49 a rustls server no longer takes the
+/// client's first common group: it ranks P-384 above X25519 and P-256
+/// whatever either side's order. With P-384 in this list, a v0.11.2 peer
+/// (ring: X25519, P-256, P-384, one X25519 share) calling a server built
+/// here would be sent a HelloRetryRequest and settle on P-384. Without it,
+/// the groups such a peer shares with us rank equally and its first one,
+/// X25519, is taken from the ClientHello.
 pub fn kx_groups(policy: KxPolicy) -> Vec<&'static dyn SupportedKxGroup> {
-    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
     match policy {
-        KxPolicy::Offer => vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+        KxPolicy::Offer => vec![X25519MLKEM768, X25519, SECP256R1],
         KxPolicy::Require => vec![X25519MLKEM768],
     }
 }
@@ -103,14 +111,13 @@ mod tests {
     /// client offer, in order. The same list the tests in vtop-meta and
     /// vtop-observe pin through their re-exports.
     #[test]
-    fn the_offered_groups_are_the_hybrid_group_then_x25519_p256_p384() {
+    fn the_offered_groups_are_the_hybrid_group_then_x25519_and_p256() {
         assert_eq!(
             group_names(&crypto_provider()),
             [
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
-                NamedGroup::secp384r1,
             ],
             "key-exchange groups in preference order"
         );

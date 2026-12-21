@@ -31,7 +31,6 @@ mod tests {
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
-                NamedGroup::secp384r1,
             ],
             "key-exchange groups in preference order"
         );

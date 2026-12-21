@@ -39,8 +39,8 @@ fn client_config(
     )
 }
 
-/// What a peer without ML-KEM offers: rustls on ring today (sqlx's stack),
-/// or a VTOP release before the hybrid group.
+/// What a VTOP release before the hybrid group offers: v0.11.2 is rustls
+/// 0.23.46 on ring, X25519, P-256, P-384, with one X25519 share.
 fn classical_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         kx_groups: vec![X25519, SECP256R1, SECP384R1],
@@ -108,7 +108,7 @@ async fn through_the_sniffer(
 }
 
 /// What VTOP offers, read off the wire: the hybrid group first, then
-/// X25519, P-256, P-384, with key shares for the hybrid group and X25519.
+/// X25519 and P-256, with key shares for the hybrid group and X25519.
 /// rustls's own parse of the same ClientHello (the server's record) agrees.
 #[tokio::test]
 async fn the_offered_groups_and_key_shares_are_on_the_wire_in_order() {
@@ -121,7 +121,6 @@ async fn the_offered_groups_and_key_shares_are_on_the_wire_in_order() {
         NamedGroup::X25519MLKEM768,
         NamedGroup::X25519,
         NamedGroup::secp256r1,
-        NamedGroup::secp384r1,
     ];
     let hello = sniffed
         .client_hello
@@ -206,9 +205,12 @@ async fn a_server_without_the_hybrid_group_completes_on_x25519_and_the_sniffer_s
     );
 }
 
-/// The other direction of the same fallback: a client without ML-KEM (as
-/// sqlx's ring stack is today) reaches a server that offers the hybrid
-/// group first, and they settle on X25519.
+/// The other direction of the same fallback: a client without ML-KEM (a
+/// v0.11.2 node) reaches a server that offers the hybrid group first, and
+/// they settle on X25519, the group it sent a share for, with no
+/// HelloRetryRequest. The server runs this tree's rustls, so a bump that
+/// changes how a server picks its group fails here: 0.23.49 ranks P-384
+/// above X25519, and would have retried onto it while VTOP offered P-384.
 #[tokio::test]
 async fn a_client_without_the_hybrid_group_completes_on_x25519() {
     let (client, recorded, sniffed) =
@@ -216,6 +218,10 @@ async fn a_client_without_the_hybrid_group_completes_on_x25519() {
     assert_eq!(client, Ok((NamedGroup::X25519, ProtocolVersion::TLSv1_3)));
     assert_eq!(recorded.outcome.map(|n| n.group), Ok(NamedGroup::X25519));
     assert_eq!(sniffed.group(), Some(NamedGroup::X25519), "{sniffed:?}");
+    assert_eq!(
+        sniffed.hello_retry_request, None,
+        "the client's X25519 share was taken: {sniffed:?}"
+    );
     let hello = sniffed.client_hello.unwrap();
     assert!(
         !hello.supported_groups.contains(&NamedGroup::X25519MLKEM768),
@@ -225,21 +231,21 @@ async fn a_client_without_the_hybrid_group_completes_on_x25519() {
 
 /// A server that takes none of the client's key shares asks for another
 /// with a HelloRetryRequest. The sniffer reports the retry and the group
-/// the handshake then settled on.
+/// the handshake then settled on: P-256, which VTOP offers without a share.
 #[tokio::test]
 async fn a_hello_retry_request_is_reported_with_the_group_it_asked_for() {
     let (client, recorded, sniffed) = through_the_sniffer(
-        ServerOptions::with_groups(vec![SECP384R1]),
+        ServerOptions::with_groups(vec![SECP256R1]),
         (crypto_provider_for(KxPolicy::Offer), TLS13_ONLY),
     )
     .await;
     assert_eq!(
         client,
-        Ok((NamedGroup::secp384r1, ProtocolVersion::TLSv1_3))
+        Ok((NamedGroup::secp256r1, ProtocolVersion::TLSv1_3))
     );
-    assert_eq!(recorded.outcome.map(|n| n.group), Ok(NamedGroup::secp384r1));
-    assert_eq!(sniffed.hello_retry_request, Some(NamedGroup::secp384r1));
-    assert_eq!(sniffed.group(), Some(NamedGroup::secp384r1), "{sniffed:?}");
+    assert_eq!(recorded.outcome.map(|n| n.group), Ok(NamedGroup::secp256r1));
+    assert_eq!(sniffed.hello_retry_request, Some(NamedGroup::secp256r1));
+    assert_eq!(sniffed.group(), Some(NamedGroup::secp256r1), "{sniffed:?}");
 }
 
 /// TLS 1.2 has no hybrid group. The sniffer reads the group from the
