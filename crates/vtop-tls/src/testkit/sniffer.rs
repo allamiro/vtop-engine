@@ -410,7 +410,7 @@ impl ServerSide {
                     if let Some((version, cipher_suite)) = self.tls12 {
                         return self.decide(ServerOutcome::Chose {
                             version,
-                            group: server_key_exchange_group(&body),
+                            group: server_key_exchange_group(cipher_suite, &body),
                             cipher_suite,
                         });
                     }

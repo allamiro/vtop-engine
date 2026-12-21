@@ -280,11 +280,23 @@ pub(crate) fn server_hello(body: &[u8]) -> Result<ServerHello, String> {
     Ok(hello)
 }
 
-/// The group a TLS 1.2 ServerKeyExchange names, when it is ECDHE over a
-/// named curve (RFC 8422 section 5.4: curve type 3, then the group).
-/// `None` for any other key exchange (DHE, or RSA, which sends none).
-pub(crate) fn server_key_exchange_group(body: &[u8]) -> Option<NamedGroup> {
+/// The group a TLS 1.2 ServerKeyExchange names, when the ServerHello chose
+/// an ECDHE suite and the message is over a named curve (RFC 8422 section
+/// 5.4: curve type 3, then the group). `None` for any other key exchange.
+///
+/// The suite decides how the body is read, not the body: a DHE
+/// ServerKeyExchange starts with the prime's length, and a 768-byte prime
+/// (FFDHE6144) begins `0x03 0x00`, which would otherwise read as a named
+/// curve. ECDHE_PSK suites put an identity hint first, so only the
+/// ECDHE_ECDSA and ECDHE_RSA suites are read.
+pub(crate) fn server_key_exchange_group(suite: CipherSuite, body: &[u8]) -> Option<NamedGroup> {
     const NAMED_CURVE: u8 = 3;
+    let ecdhe = suite.as_str().is_some_and(|name| {
+        name.starts_with("TLS_ECDHE_ECDSA_") || name.starts_with("TLS_ECDHE_RSA_")
+    });
+    if !ecdhe {
+        return None;
+    }
     let mut c = Cursor::new(body);
     if c.u8()? != NAMED_CURVE {
         return None;
@@ -529,24 +541,58 @@ mod tests {
                     if let Item::Handshake { body, .. } = item {
                         let _ = server_hello(&body);
                         let _ = client_hello(&body);
-                        let _ = server_key_exchange_group(&body);
+                        let _ = server_key_exchange_group(ECDHE_SUITE, &body);
                     }
                 }
             }
         }
     }
 
+    const ECDHE_SUITE: CipherSuite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+
     #[test]
     fn a_tls12_ecdhe_server_key_exchange_names_its_curve() {
         assert_eq!(
-            server_key_exchange_group(&[3, 0x00, 0x1d, 32, 1, 2]),
+            server_key_exchange_group(ECDHE_SUITE, &[3, 0x00, 0x1d, 32, 1, 2]),
             Some(NamedGroup::X25519)
         );
         assert_eq!(
-            server_key_exchange_group(&[1, 0, 0]),
+            server_key_exchange_group(
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                &[3, 0x00, 0x17, 65, 4]
+            ),
+            Some(NamedGroup::secp256r1)
+        );
+        assert_eq!(
+            server_key_exchange_group(ECDHE_SUITE, &[1, 0, 0]),
             None,
             "not a named curve"
         );
-        assert_eq!(server_key_exchange_group(&[3, 0]), None, "truncated");
+        assert_eq!(
+            server_key_exchange_group(ECDHE_SUITE, &[3, 0]),
+            None,
+            "truncated"
+        );
+    }
+
+    /// A DHE ServerKeyExchange whose 768-byte prime (FFDHE6144) begins
+    /// `0x03 0x00` is not read as a named curve: the suite says DHE.
+    #[test]
+    fn a_dhe_server_key_exchange_is_not_read_as_a_curve() {
+        let mut body = vec![0x03, 0x00];
+        body.extend_from_slice(&[0xff; 768]);
+        assert_eq!(
+            server_key_exchange_group(CipherSuite::TLS_DHE_RSA_WITH_AES_128_GCM_SHA256, &body),
+            None
+        );
+        assert_eq!(
+            server_key_exchange_group(CipherSuite::TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256, &body),
+            None,
+            "ECDHE_PSK puts an identity hint first"
+        );
+        assert_eq!(
+            server_key_exchange_group(CipherSuite::Unknown(0xfefe), &body),
+            None
+        );
     }
 }
