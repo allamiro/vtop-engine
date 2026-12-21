@@ -26,13 +26,15 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
 
 /// Most preferred first: the hybrid post-quantum group, then X25519 (which
 /// also makes rustls send an X25519 share beside the hybrid one, so a peer
-/// without the hybrid group needs no HelloRetryRequest), then the NIST
-/// curves. Set here rather than taken from rustls, whose default order moves
-/// with crate features (`prefer-post-quantum`) and versions (0.23.48 puts
-/// P-384 ahead of X25519).
+/// without the hybrid group needs no HelloRetryRequest), then P-256. Set
+/// here rather than taken from rustls, whose default order moves with crate
+/// features (`prefer-post-quantum`) and versions (0.23.48 puts P-384 ahead
+/// of X25519). P-384 is left out because a rustls 0.23.49 server ranks it
+/// above X25519 whatever the client's order, which would send a classical
+/// client a HelloRetryRequest; vtop-meta's copy explains this in full.
 fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
-    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
-    vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
+    vec![X25519MLKEM768, X25519, SECP256R1]
 }
 
 #[cfg(test)]
@@ -52,7 +54,6 @@ mod tests {
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
-                NamedGroup::secp384r1,
             ],
             "key-exchange groups in preference order"
         );
