@@ -80,5 +80,14 @@ pub fn init_registry() -> Result<&'static telemetry::Metrics, String> {
     if let Err(e) = vtop_observe::otel::register_registry(&m.registry) {
         tracing::warn!(error = %e, "OpenTelemetry counters could not be registered");
     }
+    // What each TLS handshake negotiated (vtop_tls_*). The families carry no
+    // series until a connection records one.
+    if let Err(e) = vtop_tls::metrics::register(&m.registry) {
+        tracing::warn!(
+            error = %e,
+            "the TLS key-exchange counters could not be registered; they will be missing from \
+             /metrics, and batches are unaffected"
+        );
+    }
     Ok(m)
 }

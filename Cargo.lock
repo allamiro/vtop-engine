@@ -4101,6 +4101,7 @@ dependencies = [
  "vtop-s3-testkit",
  "vtop-state",
  "vtop-surface",
+ "vtop-tls",
  "vtop-upload",
 ]
 
@@ -4181,6 +4182,7 @@ dependencies = [
  "tokio-rustls",
  "uuid",
  "vtop-log",
+ "vtop-tls",
  "x509-parser",
 ]
 
@@ -4244,6 +4246,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vtop-surface",
+ "vtop-tls",
 ]
 
 [[package]]
@@ -4291,6 +4294,18 @@ version = "0.12.0-rc.4"
 dependencies = [
  "clap",
  "prometheus",
+]
+
+[[package]]
+name = "vtop-tls"
+version = "0.12.0-rc.4"
+dependencies = [
+ "prometheus",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "vtop-surface",
 ]
 
 [[package]]

@@ -19,6 +19,8 @@ openraft = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 vtop-log = { workspace = true }
+# The rustls provider the cluster planes use (`transport::tls::crypto_provider`).
+vtop-tls = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 x509-parser = { workspace = true }

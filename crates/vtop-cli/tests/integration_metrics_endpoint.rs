@@ -150,6 +150,22 @@ fn populated() -> String {
             .with_label_values(&["default", r])
             .inc_by(0);
     }
+    // The TLS key-exchange counters, registered as `init_registry` does,
+    // with every label value they can take.
+    vtop_tls::metrics::register(&m.registry).expect("the TLS counters register");
+    let tls = vtop_tls::metrics::stats();
+    for peer in vtop_tls::metrics::Peer::ALL {
+        tls.pq_refused
+            .with_label_values(&[peer.as_label()])
+            .inc_by(0);
+        for version in vtop_tls::TlsVersion::ALL {
+            for group in vtop_tls::GroupName::ALL {
+                tls.handshakes
+                    .with_label_values(&[peer.as_label(), version.as_label(), group.as_label()])
+                    .inc_by(0);
+            }
+        }
+    }
     m.inflight_batches.set(2);
     m.encode().expect("encode must succeed")
 }
@@ -363,7 +379,11 @@ fn every_exported_label_is_from_a_bounded_set() {
     // "mode" is the Object Lock mode of `vtop_object_lock_mode` (#684): off,
     // governance or compliance (and strong or size_only on
     // `vtop_verification_mode`).
-    const BOUNDED: [&str; 18] = [
+    // "peer", "tls_version" and "group" label the TLS key-exchange counters:
+    // the connection (s3, kafka_probe, postgres_probe), tls12, tls13 or
+    // other, and one of eight key-exchange groups or other, all fixed in
+    // vtop-tls. Never a host, region or endpoint.
+    const BOUNDED: [&str; 21] = [
         "tenant",
         "source_type",
         "format",
@@ -382,6 +402,9 @@ fn every_exported_label_is_from_a_bounded_set() {
         "sink",
         "key_id",
         "mode",
+        "peer",
+        "tls_version",
+        "group",
     ];
     let text = populated();
     let mut seen = std::collections::BTreeSet::new();
@@ -451,6 +474,50 @@ fn the_audit_counters_are_exported_with_bounded_labels() {
         .map(|s| s.as_str())
         .collect();
     assert_eq!(sinks, telemetry::AUDIT_SINKS);
+}
+
+/// The TLS key-exchange counters are exported under their names, labelled
+/// only by the closed sets vtop-tls defines: never a host, region, endpoint
+/// or error.
+#[test]
+fn the_tls_counters_are_exported_with_bounded_labels() {
+    let text = populated();
+    for (name, labels) in [
+        (
+            "vtop_tls_handshakes_total",
+            &["peer=", "tls_version=", "group="][..],
+        ),
+        ("vtop_tls_pq_refused_total", &["peer="][..]),
+    ] {
+        assert!(
+            text.contains(&format!("# TYPE {name} counter")),
+            "{name} is not exported:\n{text}"
+        );
+        let series: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with(&format!("{name}{{")))
+            .collect();
+        assert!(!series.is_empty(), "{name} has no series");
+        for line in series {
+            let inside = &line[line.find('{').unwrap() + 1..line.find('}').unwrap()];
+            let keys: Vec<_> = inside
+                .split(',')
+                .filter_map(|pair| pair.split_once('=').map(|(k, _)| k))
+                .collect();
+            assert_eq!(
+                keys.len(),
+                labels.len(),
+                "{line} carries labels other than {labels:?}"
+            );
+            for label in labels {
+                assert!(line.contains(label), "{line} lacks {label}");
+            }
+        }
+    }
+    assert!(text.contains(r#"vtop_tls_pq_refused_total{peer="s3"} "#));
+    assert!(text.contains(
+        r#"vtop_tls_handshakes_total{group="x25519mlkem768",peer="s3",tls_version="tls13"} "#
+    ));
 }
 
 /// #733: the count of secret files accepted under

@@ -973,14 +973,15 @@ flagged and collected below the tables.
 Every first-party rustls endpoint (cluster planes, `/metrics`, OTLP) and the
 AWS SDK's S3 client use one provider, **aws-lc-rs**. First-party code still
 names it explicitly at every construction site, through
-`vtop_meta::transport::tls::crypto_provider` and its copy in
-`crates/vtop-observe/src/tls.rs`, and never installs a process default:
+`vtop_tls::crypto_provider` (`crates/vtop-tls/src/lib.rs`, which
+`vtop_meta::transport::tls` and `crates/vtop-observe/src/tls.rs`
+re-export), and never installs a process default:
 **ring** is still compiled in with the opt-in Postgres client (sqlx's
 `tls-rustls-ring-webpki` above, which also turns on rustls's ring backend)
 and with `rcgen` in tests, and with two rustls backends present a rustls
 call that leaves the provider implicit fails at run time instead of
-choosing. The key-exchange order is set in those two
-helpers rather than taken from rustls, whose default order changes with
+choosing. The key-exchange order is set in that one
+helper rather than taken from rustls, whose default order changes with
 crate features and versions, and a test pins it. This TLS is **not** a
 FIPS-validated module: the default aws-lc-rs build is not aws-lc's FIPS
 build (`aws-lc-fips-sys`, a different native build), and no FIPS claim is
