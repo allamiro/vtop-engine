@@ -77,8 +77,8 @@ the Kafka gateway ship at 1.0 labelled preview, as #714 recommends, because
 making them production needs the 7-day soak (A3, #727) and a green 24-hour
 history-checker campaign (A4) for them. Today nothing is production, because
 the quiet period (A1), the real-S3 evidence (B1) and a pilot (G1, #738) are
-still open for the engine too. The 72-hour engine soak (A3's engine half,
-#726) passed on the published v0.12.0-rc.3.
+still open for the engine too. The engine's 72-hour soak (A3) passed on
+v0.12.0-rc.3 (#726).
 
 ## What the maintainer decides
 
@@ -105,7 +105,8 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register on 2026-12-11. "Data-safety bugs" counts the rows of the
+against the register on 2026-12-11, and A3's engine soak against #726 on
+2026-12-21. "Data-safety bugs" counts the rows of the
 [data-safety register](data-safety-register.md): 24 labelled issues and 5 rows
 found and fixed in pull requests, the most recent found on 2026-12-08 (#1030,
 in the file source); before it, #937 and #957 on 2026-11-23. Every one is fixed; a component's are listed on its *Data-safety bugs*
@@ -117,7 +118,7 @@ IDs (A1, B1 and so on) are those of #714.
 ### Archive engine core
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
-- **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (#726), which passed all 21 of its criteria on the published v0.12.0-rc.3 (2026-12-11 to 2026-12-14, one AWS m6i.xlarge host).
+- **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (`soak.yml`, `docs/SOAK_VALIDATION.md`: Kafka to the engine on a SQLite ledger to MinIO, with scheduled faults), which passed all 21 of its criteria on v0.12.0-rc.3 from 2026-12-11 to 2026-12-14 (#726).
 - **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-08 in the file source, PR #1030; the engine's own most recent was found on 2026-11-22, PR #924); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
@@ -126,7 +127,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: tested nightly on every Apache Kafka line from 3.7 to 4.4 and on Redpanda, with TLS, SASL and mutual TLS listeners and on a three-broker cluster; `production` at 1.0 for the tested configurations the page names.
 - **Tests and CI:** `crates/vtop-adapters/src/kafka_source.rs`; the live-broker suite `tests/integration_kafka_to_minio.rs` including the stale-commit and stall-recovery tests; `kafka matrix` nightly on every Apache Kafka line from 3.7 to 4.4, and on pull requests that change the Kafka path; `engine crash sweep` (Kafka is its source).
-- **Open criteria:** A1 and A3, as for the engine (B2 is met: the nightly matrix has TLS and SASL listeners, mutual TLS on one `mtls` leg (PR #873) and Redpanda, and a three-broker cluster with a leader stopped mid-read); Kafka fleet mode (several engines in one group) is not built.
+- **Open criteria:** A1, as for the engine (B2 is met: the nightly matrix has TLS and SASL listeners, mutual TLS on one `mtls` leg (PR #873) and Redpanda, and a three-broker cluster with a leader stopped mid-read); Kafka fleet mode (several engines in one group) is not built.
 - **Data-safety bugs:** three, all fixed: #614 and #623 labelled, #891 found in a pull request.
 - **Docs:** `install/kafka.md` states exactly what is and is not tested.
 
@@ -171,7 +172,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`, `production` at 1.0: the default single-engine ledger, with the shared battery and power-loss tests and a restore drill in CI (E3).
 - **Tests and CI:** `crates/vtop-state/src/test_battery.rs`; `ledger_power_loss.rs`, `ledger_v0_9_0.rs` (a ledger a released binary wrote opens under this build); the crash sweep uses it.
-- **Open criteria:** A1 and A3, as for the engine; a SQLite one-way schema step is taken only by `vtopctl migrate` (PR #866): an existing ledger below a step refuses to open and names the command, and the step list is empty today, so no step has been needed yet; one engine per ledger.
+- **Open criteria:** A1, as for the engine; a SQLite one-way schema step is taken only by `vtopctl migrate` (PR #866): an existing ledger below a step refuses to open and names the command, and the step list is empty today, so no step has been needed yet; one engine per ledger.
 - **Docs:** `deploy/single-node.md`.
 
 ### PostgreSQL state store
@@ -213,9 +214,9 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### Audit trail
 
-- **Why:** `preview`, `production` at 1.0: one attributable record for every state-changing command, with a hash chain in the ledger's `audit_events` table. On the cluster plane each replica delivers its applied records at least once (#767); from feature level 9 an attributed command's actor is in the replicated log (#850), on each of its applied records as `requested_by` (#940), and `vtopctl meta audit-tail` reads the last 1024 back; from feature level 10 so is who asked for an add-learner or a change of voters, committed as a membership intent before the change starts (#706).
+- **Why:** `preview`, `production` at 1.0: one attributable record for every state-changing command, with a hash chain in the ledger's `audit_events` table. On the cluster plane each replica delivers its applied records at least once (#767); from feature level 9 an attributed command's actor is in the replicated log (#850), on each of its applied records as `requested_by` (#940), and `vtopctl meta audit-tail` reads the last 1024 back.
 - **Tests and CI:** `crates/vtop-cli/tests/audit_trail.rs`, `audit_cluster_client.rs`; the `audit_events` trigger in `pg_battery`; the `audit_record` fuzz target.
-- **Open criteria:** below feature level 9 the actor of a cluster command is in the admin endpoint's record only, and below level 10 so is the actor of a membership change; a bootstrap's actor is in the client's and the endpoint's records at every level, since it runs before any level exists; a mixed fleet's trail is only as complete as its least-upgraded node.
+- **Open criteria:** #706 (below feature level 9 the actor of a cluster command is in the admin endpoint's record only; who asked for a bootstrap or membership change is in the endpoint's record only at every level, since the replicated log has no entry for it below a new feature level, though the request carries the client's request id and the endpoint's record names the membership entry); a mixed fleet's trail is only as complete as its least-upgraded node.
 - **Docs:** `operate/auditing.md`, `operate/logs-and-auditing.md`.
 
 ### Prometheus metrics, alert rules and dashboards

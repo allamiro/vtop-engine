@@ -36,13 +36,14 @@ case "$DIRECTION" in
     (umask 022 && "$here/../ledger-scenario.sh" "$RELEASED" "$DIR") > /dev/null 2> "$WORKDIR/scenario.log" \
       || { cat "$WORKDIR/scenario.log" >&2; fail "the released $TAG could not write the ledger"; }
     require_ledger "$DIR" "the released $TAG"
-    # Read before this build opens the file: a release before v0.12.0 creates
-    # it in auto_vacuum NONE (0), v0.12.0 and later in INCREMENTAL (2, #972).
-    release_vacuum="$(vacuum_mode "$DIR/state.db")"
     adopt_ledger "$HEAD" "$DIR"
     batch_states "$DIR/state.db" > "$WORKDIR/before.txt"
     [[ -s "$WORKDIR/before.txt" ]] || fail "the release wrote no rows"
-    log "the release left $(wc -l < "$WORKDIR/before.txt") rows, schema version $(user_version "$DIR/state.db")"
+    # The mode the release created the file in: NONE (0) before v0.12.0,
+    # INCREMENTAL (2) from it (#726). Read here, before this build opens the
+    # file, so the check below holds for every release in the matrix.
+    released_vacuum="$(vacuum_mode "$DIR/state.db")"
+    log "the release left $(wc -l < "$WORKDIR/before.txt") rows, schema version $(user_version "$DIR/state.db"), auto_vacuum $released_vacuum"
 
     must_pass head-status "$HEAD" status --config "$DIR/good.yaml"
     must_pass head-list-batches "$HEAD" --json list-batches --config "$DIR/good.yaml"
@@ -71,10 +72,9 @@ case "$DIRECTION" in
     [[ "$(user_version "$DIR/state.db")" == 1 ]] \
       || fail "after this build's open the ledger is at schema version $(user_version "$DIR/state.db"), not 1"
     # This build never converts an existing ledger (#726): the file keeps the
-    # mode the release created it in. Compared with what the release left,
-    # not with 0: from v0.12.0 the release itself creates it at 2.
-    [[ "$(vacuum_mode "$DIR/state.db")" == "$release_vacuum" ]] \
-      || fail "this build changed the vacuum mode of the release's ledger from $release_vacuum to $(vacuum_mode "$DIR/state.db")"
+    # mode the release created it in.
+    [[ "$(vacuum_mode "$DIR/state.db")" == "$released_vacuum" ]] \
+      || fail "this build changed the vacuum mode of the release's ledger to $(vacuum_mode "$DIR/state.db"), not $released_vacuum"
     log "ok: opened, read, audited, scrubbed and archived new input; $(grep -c ' source_committed$' "$WORKDIR/after.txt") committed"
     ;;
 
