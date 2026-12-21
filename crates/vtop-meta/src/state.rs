@@ -2207,6 +2207,51 @@ impl MetaStateMachine {
         response
     }
 
+    /// Whether the membership intent this replica's tail holds at
+    /// `apply_index` is `request_id`'s and asked for `change` (#706, level
+    /// 10). `None` when the tail holds no intent there: never recorded, or
+    /// evicted past [`AUDIT_TAIL_ENTRIES`].
+    ///
+    /// Why it exists: the dedup table answers a reused request id with the
+    /// first intent's response whatever the change, and the change itself
+    /// runs outside the state machine. A leader that took that answer as
+    /// "recorded" would start a change no intent names. The digest is over
+    /// the whole intent, envelope included, so it is rebuilt here with the
+    /// recorded envelope (the retry stamped its own `issued_at_ms`).
+    pub fn recorded_membership_intent_matches(
+        &self,
+        apply_index: u64,
+        request_id: Uuid,
+        change: &crate::command::MembershipChange,
+    ) -> Option<bool> {
+        let entry = match self
+            .records
+            .get(&MetaKey::AuditEntry { apply_index }.encode())
+        {
+            Some(MetaValue::AuditEntry(entry))
+                if matches!(entry.subject, AuditSubject::MembershipIntent { .. }) =>
+            {
+                entry
+            }
+            _ => return None,
+        };
+        if entry.request_id != request_id {
+            return Some(false);
+        }
+        let asked = MetadataCommand::MembershipIntent {
+            env: crate::command::CommandEnvelope {
+                request_id,
+                issued_at_ms: entry.issued_at_ms,
+            },
+            change: change.clone(),
+        };
+        Some(
+            attributed_subject(&asked).is_some_and(|(what, digest)| {
+                what == entry.subject && digest == entry.subject_digest
+            }),
+        )
+    }
+
     /// The tail of attributed commands, oldest first (#706): at most
     /// [`AUDIT_TAIL_ENTRIES`] entries, each with the apply index it was
     /// recorded at.

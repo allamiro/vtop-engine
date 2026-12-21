@@ -341,8 +341,9 @@ impl OpenraftConsensus {
     /// Before a learner is added or the voters changed, commit who asked
     /// (#706, feature level 10): an attributed membership intent with the
     /// client's request id (a fresh one for the older frames), and only once
-    /// it is committed may the change start. Returns the intent's log id;
-    /// `None` below the level, where the actor stays in the endpoint's
+    /// it is committed may the change start. Returns the log index the
+    /// intent is recorded at (for a retry, the first attempt's); `None`
+    /// below the level, where the actor stays in the endpoint's
     /// record only, and for a façade without applied state.
     ///
     /// Only a leader records it, as only a leader wraps a command: a
@@ -358,13 +359,14 @@ impl OpenraftConsensus {
     /// after it: who asked is still true, and the endpoint's record and the
     /// absence of the entry say the change did not happen. A retry with the
     /// same request id records the intent once (the dedup table) and starts
-    /// the change again.
+    /// the change again; the same request id with a different change is
+    /// refused, and nothing is started.
     async fn record_membership_intent(
         &self,
         change: crate::command::MembershipChange,
         request_id: Option<Uuid>,
         caller: &ProposalCaller,
-    ) -> TransportResult<Option<WireLogId>> {
+    ) -> TransportResult<Option<u64>> {
         use crate::command::{CommandEnvelope, MEMBERSHIP_INTENT_FEATURE_LEVEL};
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
@@ -380,13 +382,15 @@ impl OpenraftConsensus {
             }));
         }
         let operation = change.operation_name();
+        let asked = change.clone();
+        let request_id_sent = request_id.unwrap_or_else(Uuid::new_v4);
         let intent = MetadataCommand::Attributed {
             attribution: self
                 .attribution_of(caller, metrics.id)
                 .map_err(to_transport_error)?,
             subject: Box::new(MetadataCommand::MembershipIntent {
                 env: CommandEnvelope {
-                    request_id: request_id.unwrap_or_else(Uuid::new_v4),
+                    request_id: request_id_sent,
                     issued_at_ms: self.leader_now_ms(),
                 },
                 change,
@@ -402,7 +406,49 @@ impl OpenraftConsensus {
                      at log index {} ({error}). Membership is unchanged{the_request}",
                     receipt.log_id.index
                 ))),
-                _ => Ok(Some(receipt.log_id)),
+                // The state machine answers an intent with the index it is
+                // recorded at. A retry under the same request id is answered
+                // from the dedup table with the FIRST intent's index, and
+                // its own entry records nothing (review of #1014): the index
+                // the endpoint names must be the recorded one, or it joins
+                // no replica's record.
+                MetadataResponse::Ack {
+                    generation: recorded,
+                } if recorded == receipt.log_id.index => Ok(Some(recorded)),
+                MetadataResponse::Ack {
+                    generation: recorded,
+                } => {
+                    // A dedup hit. The table is keyed by request id alone, so
+                    // the recorded intent may name another change; the change
+                    // runs outside the state machine, so starting this one
+                    // would leave it with no intent (review of #1014).
+                    let request_id = request_id_sent;
+                    let matches = store.with_storage(|storage| {
+                        storage
+                            .state()
+                            .recorded_membership_intent_matches(recorded, request_id, &asked)
+                    });
+                    match matches {
+                        Some(true) => Ok(Some(recorded)),
+                        Some(false) => Err(TransportError::Refused(format!(
+                            "{operation} was not started: request {request_id} already \
+                             recorded a different membership change at log index {recorded}. \
+                             Membership is unchanged. Send a new change with a new request id"
+                        ))),
+                        None => Err(TransportError::Refused(format!(
+                            "{operation} was not started: request {request_id} was already \
+                             used at log index {recorded}, and that entry has left the audit \
+                             tail, so this change cannot be shown to be the one it recorded. \
+                             Membership is unchanged. Retry with a new request id"
+                        ))),
+                    }
+                }
+                other => Err(TransportError::Refused(format!(
+                    "{operation} was not started: its audit entry at log index {} was \
+                     answered with {other:?}, not with the index it was recorded at. \
+                     Membership is unchanged{the_request}",
+                    receipt.log_id.index
+                ))),
             },
             // The client asks the leader, which records the intent there.
             Err(error @ ConsensusError::NotLeader { .. }) => Err(to_transport_error(error)),
@@ -1743,7 +1789,7 @@ impl AdminHandler for OpenraftConsensus {
                 })
             }
         };
-        let intent_log_id = match intent {
+        let intent_log_index = match intent {
             Some(intent) => {
                 self.record_membership_intent(intent, request_id, caller)
                     .await?
@@ -1751,7 +1797,7 @@ impl AdminHandler for OpenraftConsensus {
             None => None,
         };
         let mut done = AdminHandler::cluster_change(self, change).await?;
-        done.intent_log_id = intent_log_id;
+        done.intent_log_index = intent_log_index;
         Ok(done)
     }
 
@@ -1770,7 +1816,7 @@ impl AdminHandler for OpenraftConsensus {
                 Ok(ClusterChangeDone {
                     response,
                     log_id: Some(audit_log_id(openraft::LogId::default())),
-                    intent_log_id: None,
+                    intent_log_index: None,
                 })
             }
             AdminClusterChange::AddLearner(request) => {
@@ -1809,7 +1855,7 @@ impl OpenraftConsensus {
         Ok(ClusterChangeDone {
             response: self.current_membership()?,
             log_id: Some(audit_log_id(written.log_id)),
-            intent_log_id: None,
+            intent_log_index: None,
         })
     }
 
@@ -1832,7 +1878,7 @@ impl OpenraftConsensus {
         Ok(ClusterChangeDone {
             response: self.current_membership()?,
             log_id: Some(audit_log_id(written.log_id)),
-            intent_log_id: None,
+            intent_log_index: None,
         })
     }
 }

@@ -94,7 +94,7 @@ pub trait AdminHandler: Send + Sync {
         Ok(ClusterChangeDone {
             response,
             log_id: None,
-            intent_log_id: None,
+            intent_log_index: None,
         })
     }
     /// [`AdminHandler::cluster_change`] on behalf of `caller`, with the
@@ -206,10 +206,14 @@ pub struct ClusterChangeDone {
     /// The membership entry this operation committed; `None` when the
     /// handler cannot say.
     pub log_id: Option<WireLogId>,
-    /// The membership intent the leader committed before the change, naming
-    /// who asked (#706, feature level 10); `None` below the level, for a
-    /// bootstrap, and when the handler records none.
-    pub intent_log_id: Option<WireLogId>,
+    /// The log index of the membership intent the leader committed before
+    /// the change, naming who asked (#706, feature level 10): for a retry
+    /// under the same request id, the index the first attempt recorded it
+    /// at, which is the one the replicas' records carry. An index and no
+    /// term: a retry's leader knows the first index from the dedup table,
+    /// not its term. `None` below the level, for a bootstrap, and when the
+    /// handler records none.
+    pub intent_log_index: Option<u64>,
 }
 
 /// What [`AdminClient::cluster_change_or_older`] sent and got back.
@@ -1080,11 +1084,11 @@ async fn audited_cluster_change(
             }
             // The intent that named who asked (#706, level 10): the record
             // joins the replicas' applied records of it on this index, and
-            // their membership records on the one above.
-            if let Some(intent) = done.intent_log_id {
+            // their membership records on `log_index`.
+            if let Some(intent_index) = done.intent_log_index {
                 record
                     .params
-                    .push(("intent_log_index", intent.index.to_string()));
+                    .push(("intent_log_index", intent_index.to_string()));
             }
             crate::audit::emit(&record);
         }
@@ -3148,7 +3152,7 @@ mod tests {
                     membership: crate::storage::log::MetaMembership::default(),
                 },
                 log_id: Some(WireLogId { term: 3, index: 57 }),
-                intent_log_id: None,
+                intent_log_index: None,
             })
         }
         async fn read_range_lease(
@@ -3278,7 +3282,7 @@ mod tests {
                     membership: crate::storage::log::MetaMembership::default(),
                 },
                 log_id: Some(WireLogId { term: 3, index: 57 }),
-                intent_log_id: Some(WireLogId { term: 3, index: 56 }),
+                intent_log_index: Some(56),
             })
         }
         async fn read_range_lease(

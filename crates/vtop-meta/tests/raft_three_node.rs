@@ -3286,7 +3286,7 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
         .await
         .unwrap_or_else(|e| panic!("change at level 9 (seed={seed:#x}): {e}"));
     assert_eq!(
-        done.intent_log_id, None,
+        done.intent_log_index, None,
         "an intent below level 10 (seed={seed:#x})"
     );
     assert!(done.log_id.is_some());
@@ -3301,12 +3301,12 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
         .await
         .unwrap_or_else(|e| panic!("change at level 10 (seed={seed:#x}): {e}"));
     let intent = done
-        .intent_log_id
+        .intent_log_index
         .unwrap_or_else(|| panic!("no intent at level 10 (seed={seed:#x})"));
     let change = done.log_id.expect("the change names its entry");
     assert!(
-        intent.index < change.index,
-        "the intent ({intent:?}) is committed before the change ({change:?})"
+        intent < change.index,
+        "the intent (index {intent}) is committed before the change ({change:?})"
     );
     let _ = cluster.leader().raft.trigger().heartbeat().await;
     cluster.wait_applied_at_least(change.index - 1).await;
@@ -3317,7 +3317,7 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
             .collect();
         assert_eq!(tail.len(), 1, "node {id} (seed={seed:#x}): {tail:?}");
         let (index, entry) = &tail[0];
-        assert_eq!(*index, intent.index, "node {id}");
+        assert_eq!(*index, intent, "node {id}");
         assert_eq!(entry.request_id, request_id, "the client's request id");
         assert_eq!(
             entry.subject,
@@ -3362,7 +3362,7 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
             record.action,
             vtop_meta::audit::AuditAction::ClusterMembership
         );
-        assert_eq!(record.log_index, Some(intent.index));
+        assert_eq!(record.log_index, Some(intent));
         assert_eq!(
             param(record, "command").as_deref(),
             Some("MembershipIntent")
@@ -3384,12 +3384,18 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
     }
 
     // A retry with the same request id records the intent once (the dedup
-    // table) and runs the change again.
+    // table) and runs the change again. The endpoint's record names the
+    // index the intent IS recorded at, the first attempt's, not the index of
+    // the retry's own entry, which records nothing (review of #1014).
     let retried =
         AdminHandler::cluster_change_as(&consensus, same_voters(), Some(request_id), &alice)
             .await
             .unwrap_or_else(|e| panic!("retry (seed={seed:#x}): {e}"));
-    assert!(retried.intent_log_id.is_some());
+    assert_eq!(
+        retried.intent_log_index,
+        Some(intent),
+        "a retry named an index no replica's record of the intent carries (seed={seed:#x})"
+    );
     let _ = cluster.leader().raft.trigger().heartbeat().await;
     cluster
         .wait_applied_at_least(retried.log_id.unwrap().index - 1)
@@ -3399,6 +3405,53 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
             intents(node),
             1,
             "node {id}: a retry recorded a second intent (seed={seed:#x})"
+        );
+    }
+
+    // The same request id with a DIFFERENT change is refused before the
+    // change starts: the dedup table answers it with the first intent, which
+    // names other voters, and the change runs outside the state machine, so
+    // it would have run with no intent naming it (review of #1014).
+    let voters_of = |node: &NodeHandle| -> Vec<u64> {
+        let metrics = node.raft.metrics().borrow().clone();
+        let mut voters: Vec<u64> = metrics.membership_config.membership().voter_ids().collect();
+        voters.sort_unstable();
+        voters
+    };
+    let reused = AdminHandler::cluster_change_as(
+        &consensus,
+        AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+            voters: vec![1, 2],
+            retain_removed_as_learners: false,
+        }),
+        Some(request_id),
+        &alice,
+    )
+    .await;
+    match reused {
+        Err(error) => {
+            let text = error.to_string();
+            assert!(
+                text.contains("already recorded a different membership change"),
+                "seed={seed:#x}: {text}"
+            );
+            assert!(text.contains("Membership is unchanged"), "{text}");
+        }
+        Ok(done) => panic!(
+            "a reused request id started a change its intent does not name \
+             (seed={seed:#x}): {done:?}"
+        ),
+    }
+    assert_eq!(
+        voters_of(cluster.leader()),
+        vec![1, 2, 3],
+        "the voters changed (seed={seed:#x})"
+    );
+    for (id, node) in &cluster.nodes {
+        assert_eq!(
+            intents(node),
+            1,
+            "node {id}: a reused request id recorded an intent (seed={seed:#x})"
         );
     }
 
@@ -3501,7 +3554,7 @@ async fn a_level_9_voter_is_never_sent_an_intent_and_only_it_stalls_when_forced(
         AdminHandler::cluster_change_as(&consensus, same_voters(), Some(Uuid::new_v4()), &caller)
             .await
             .unwrap_or_else(|e| panic!("change at level 9 (seed={seed:#x}): {e}"));
-    assert_eq!(done.intent_log_id, None);
+    assert_eq!(done.intent_log_index, None);
     assert_eq!(
         cluster.router.undecodable(),
         Vec::new(),
@@ -3559,7 +3612,7 @@ async fn a_level_9_voter_is_never_sent_an_intent_and_only_it_stalls_when_forced(
         AdminHandler::cluster_change_as(&consensus, same_voters(), Some(Uuid::new_v4()), &caller)
             .await
             .unwrap_or_else(|e| panic!("change at level 10 (seed={seed:#x}): {e}"));
-    assert!(done.intent_log_id.is_some());
+    assert!(done.intent_log_index.is_some());
     let _ = cluster.leader().raft.trigger().heartbeat().await;
     cluster
         .wait_until("the upgraded follower applied the intent", |cluster| {
