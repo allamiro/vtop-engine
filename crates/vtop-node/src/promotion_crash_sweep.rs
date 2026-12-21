@@ -89,7 +89,9 @@
 //! * Replicas agree below the final high-water mark.
 //!
 //! And liveness: some candidate is established, and every node catches up,
-//! within a bounded number of elections once faults stop.
+//! within a bounded number of elections once faults stop. Every node reopens
+//! after its fault: a replica whose own open refuses after a crash is a
+//! failed run, not a node that is merely out (#727).
 //!
 //! # Known gaps: none open
 //!
@@ -234,6 +236,15 @@ enum Fault {
         node: usize,
         step: u64,
     },
+    /// A storage fault after which the node's disk is lost: once it fires,
+    /// the node is never restarted. Not swept; a reproduction uses it to
+    /// take a replica out for good. Before #727 a torn producer-epoch entry
+    /// did that, because the journal refused to reopen; a refusal to reopen
+    /// is now a failure of the run.
+    DiskLost {
+        node: usize,
+        plan: FaultPlan,
+    },
 }
 
 impl fmt::Display for Fault {
@@ -243,6 +254,9 @@ impl fmt::Display for Fault {
             Fault::Storage { node, plan } => write!(f, "{} disk {plan:?}", NAMES[*node]),
             Fault::ProcessDeath { node, step } => {
                 write!(f, "{} killed and restarted after step {step}", NAMES[*node])
+            }
+            Fault::DiskLost { node, plan } => {
+                write!(f, "{} disk {plan:?}, then the disk is lost", NAMES[*node])
             }
         }
     }
@@ -440,8 +454,6 @@ struct Outcome {
     first_promotion: Option<(usize, Promotion)>,
     final_leader: Option<usize>,
     acknowledged: BTreeMap<u64, String>,
-    /// Nodes whose open refused after the crash, and why.
-    refused_to_open: Vec<(usize, String)>,
     /// The last election's result, for the failure report.
     last_promotion: Option<Promotion>,
     history: ClientHistory,
@@ -491,8 +503,9 @@ struct Node {
     /// Kept down by the scenario (L after it dies), not restarted on the
     /// next step.
     held_down: bool,
-    /// Why this node's open refused after a crash; it stays down.
-    refuses_to_open: Option<String>,
+    /// Why this node stays down for the rest of the run: its disk was lost
+    /// (`Fault::DiskLost`), or its open refused, which is also a violation.
+    stays_out: Option<String>,
 }
 
 struct Cluster {
@@ -607,7 +620,7 @@ fn setup_disks() -> Vec<SimDiskState> {
                     meta: MetaFencingEpoch::new(OLD_EPOCH),
                     replica: None,
                     held_down: false,
-                    refuses_to_open: None,
+                    stays_out: None,
                 }
             })
             .collect(),
@@ -716,6 +729,10 @@ impl Cluster {
                 self.note(format!("{}'s disk crashed (fault)", NAMES[index]));
                 self.kill(index);
                 self.nodes[index].disk.reboot();
+                if matches!(self.fault, Fault::DiskLost { node, .. } if node == index) {
+                    self.note(format!("{}'s disk is lost; it stays down", NAMES[index]));
+                    self.nodes[index].stays_out = Some("its disk was lost (fault)".to_owned());
+                }
                 if !self.nodes[index].held_down {
                     self.restart(index);
                 }
@@ -745,7 +762,7 @@ impl Cluster {
     /// watcher does. A restart whose own storage crashes is retried once; a
     /// fault fires once.
     fn restart(&mut self, node: usize) {
-        if self.nodes[node].refuses_to_open.is_some() {
+        if self.nodes[node].stays_out.is_some() {
             return;
         }
         for _ in 0..2 {
@@ -780,16 +797,21 @@ impl Cluster {
                     self.nodes[node].disk.reboot();
                 }
                 Err(error) => {
-                    // The open detected damage and refused, which is the
-                    // storage layer's deliberate answer to a torn journal
-                    // entry (see `epoch_journal_crash_sweep`). The node is
-                    // out until an operator repairs it; the other two must
-                    // still keep every acknowledged record.
+                    // Every file a replica opens either reopens after a crash
+                    // or a full disk, or names real corruption, and no crash
+                    // here corrupts anything. A refusal is a node kept down
+                    // by its own recovery: the #727 failure, where a torn
+                    // producer-epoch entry kept data-1 down for 6.5 days of
+                    // the soak. It used to pass here as "the node is out".
                     self.note(format!(
                         "{} refuses to reopen and stays down: {error}",
                         NAMES[node]
                     ));
-                    self.nodes[node].refuses_to_open = Some(error);
+                    self.violations.push(Violation::Liveness(format!(
+                        "{} refuses to reopen after the fault: {error}",
+                        NAMES[node]
+                    )));
+                    self.nodes[node].stays_out = Some(error);
                     return;
                 }
             }
@@ -1217,7 +1239,7 @@ impl Cluster {
     /// Bring `follower` up to the leader's log, from where its reconnect
     /// status says it ends.
     fn catch_up(&mut self, leader: usize, epoch: u64, follower: usize) -> bool {
-        if self.nodes[follower].refuses_to_open.is_some() {
+        if self.nodes[follower].stays_out.is_some() {
             return true;
         }
         if !self.session(leader, epoch, follower) {
@@ -1480,12 +1502,6 @@ impl Cluster {
             first_promotion: self.first_promotion,
             final_leader,
             acknowledged: self.acknowledged,
-            refused_to_open: self
-                .nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(node, state)| state.refuses_to_open.clone().map(|why| (node, why)))
-                .collect(),
         }
     }
 
@@ -1527,7 +1543,7 @@ impl Cluster {
             .up(leader)
             .map_or(0, |replica| replica.cluster_committed().get());
         for node in (0..3).filter(|node| *node != leader) {
-            if self.nodes[node].refuses_to_open.is_some() {
+            if self.nodes[node].stays_out.is_some() {
                 continue;
             }
             let held = durable_records(&self.nodes[node].disk);
@@ -1564,7 +1580,7 @@ fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
             meta: MetaFencingEpoch::new(OLD_EPOCH),
             replica: None,
             held_down: false,
-            refuses_to_open: None,
+            stays_out: None,
         });
     }
     let mut cluster = Cluster {
@@ -1604,7 +1620,7 @@ fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
         first_op[node] = cluster.nodes[node].disk.op_count();
     }
     cluster.open_setup_sessions();
-    if let Fault::Storage { node, plan } = fault {
+    if let Fault::Storage { node, plan } | Fault::DiskLost { node, plan } = fault {
         cluster.nodes[node].disk.set_fault(plan);
     }
     cluster.fault = fault;
@@ -1652,8 +1668,6 @@ fn faults_for(clean: &Outcome) -> Vec<Fault> {
 struct Sweep {
     runs: usize,
     passed: usize,
-    /// Passed with a node out because its open refused after the crash.
-    passed_with_a_node_refusing_to_open: Vec<String>,
     /// Failures matching a known issue: the issue numbers, then the case.
     known: Vec<(BTreeSet<u32>, String)>,
     new_failures: Vec<(String, String)>,
@@ -1736,7 +1750,6 @@ fn sweep(shape: Shape, setup: &[SimDiskState]) -> Sweep {
     let mut result = Sweep {
         runs: 0,
         passed: 0,
-        passed_with_a_node_refusing_to_open: Vec::new(),
         known: Vec::new(),
         new_failures: Vec::new(),
     };
@@ -1765,11 +1778,6 @@ fn sweep(shape: Shape, setup: &[SimDiskState]) -> Sweep {
         }
         if outcome.violations.is_empty() {
             result.passed += 1;
-            for (node, why) in &outcome.refused_to_open {
-                result
-                    .passed_with_a_node_refusing_to_open
-                    .push(format!("{fault}: {} stayed down: {why}", NAMES[*node]));
-            }
         } else if let Some(issues) = known {
             result
                 .known
@@ -1788,17 +1796,13 @@ fn assert_sweep(shape: Shape) {
     let setup = setup_disks();
     let result = sweep(shape, &setup);
     eprintln!(
-        "{shape:?}: {} runs, {} passed ({} of them with a node whose open refused after the \
-         crash), {} matching a known issue (none is open); {} new failures",
+        "{shape:?}: {} runs, {} passed, {} matching a known issue (none is open); {} new \
+         failures",
         result.runs,
         result.passed,
-        result.passed_with_a_node_refusing_to_open.len(),
         result.known.len(),
         result.new_failures.len()
     );
-    for case in &result.passed_with_a_node_refusing_to_open {
-        eprintln!("  passed, node out: {case}");
-    }
     for (issues, case) in &result.known {
         eprintln!("  EXPECTED FAILURE ({}): {case}", issue_labels(issues));
     }
@@ -1964,10 +1968,11 @@ fn nth_op(
 }
 
 /// #640, the guard. R leads at 20 after catching C up on 5..10, and L, back
-/// before the election, has caught up too. R's producer-epoch journal entry
-/// is torn as it takes its marker (its sixth write there), so R refuses to
-/// reopen and stays out (that journal's designed answer to a torn entry). L
-/// and C hold identical bytes. Before the fix each filed the records it
+/// before the election, has caught up too. R's disk crashes as R takes its
+/// marker, tearing its sixth write to the producer-epoch journal, and is lost,
+/// so R stays out. (Until #727 the torn entry alone kept R out, because the
+/// journal refused to reopen; it now reopens, so the fault says the disk is
+/// lost.) L and C hold identical bytes. Before the fix each filed the records it
 /// caught up on under the epoch it adopted at its own tail, so each judged
 /// the other's answer Unknown and neither was ever established: the range
 /// was unavailable with two healthy replicas. Each now files them under the
@@ -1983,7 +1988,7 @@ fn reproduction_two_caught_up_replicas_cannot_prove_a_quorum_after_the_leader_is
         PRODUCER_EPOCHS,
         6,
     );
-    let fault = Fault::Storage {
+    let fault = Fault::DiskLost {
         node: R,
         plan: FaultPlan::CrashDuringWrite { op, byte_cut: 28 },
     };
