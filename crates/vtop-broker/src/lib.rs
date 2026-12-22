@@ -203,6 +203,9 @@ pub struct ProducerEpochJournal {
     path: PathBuf,
     file: Box<dyn StorageFile>,
     current: HashMap<Uuid, u64>,
+    /// The epochs each producer held before its current one, oldest first.
+    /// Only producers that had more than one are here.
+    superseded: HashMap<Uuid, Vec<u64>>,
     poisoned: bool,
     /// Bytes of an unfinished last write this open cut off: a partial entry,
     /// or a partial header. Zero when the journal was whole.
@@ -300,6 +303,7 @@ impl ProducerEpochJournal {
         let torn = payload_len % EPOCH_ENTRY_BYTES;
         let entries = payload_len / EPOCH_ENTRY_BYTES;
         let mut current = HashMap::new();
+        let mut superseded: HashMap<Uuid, Vec<u64>> = HashMap::new();
         let mut entry = [0_u8; EPOCH_ENTRY_BYTES as usize];
         for index in 0..entries {
             file.read_exact(&mut entry)
@@ -319,6 +323,9 @@ impl ProducerEpochJournal {
                 return Err(BrokerError::EpochJournalCorrupt(format!(
                     "entry {index} does not advance producer {producer_id}"
                 )));
+            }
+            if let Some(previous) = previous {
+                superseded.entry(producer_id).or_default().push(previous);
             }
         }
         if torn > 0 {
@@ -341,6 +348,7 @@ impl ProducerEpochJournal {
             path,
             file,
             current,
+            superseded,
             poisoned: false,
             dropped_torn_bytes,
         })
@@ -405,8 +413,43 @@ impl ProducerEpochJournal {
             self.poisoned = true;
             return Err(io_error(&self.path, source));
         }
-        self.current.insert(producer_id, epoch);
+        if let Some(previous) = self.current.insert(producer_id, epoch) {
+            self.superseded
+                .entry(producer_id)
+                .or_default()
+                .push(previous);
+        }
         Ok(())
+    }
+
+    /// The epochs above `epoch` that this journal names for `producer_id`.
+    pub(crate) fn newer_than(
+        &self,
+        producer_id: Uuid,
+        epoch: u64,
+    ) -> impl Iterator<Item = u64> + '_ {
+        self.superseded
+            .get(&producer_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(self.current(producer_id))
+            .filter(move |named| *named > epoch)
+    }
+
+    /// Record the epoch of a record a leader replicated. A journal that
+    /// already names a newer one keeps it: it never goes back, so what a
+    /// promoted follower admits is unchanged.
+    ///
+    /// An older epoch is not by itself a stale session. A follower that
+    /// refills part of its log, after a cut or when it is behind, meets a
+    /// producer's earlier epochs again, and refusing them would leave it
+    /// behind for good (#727). The caller decides, with its log.
+    pub(crate) fn follow(&mut self, producer_id: Uuid, epoch: u64) -> BrokerResult<()> {
+        match self.accept(producer_id, epoch) {
+            Err(BrokerError::ProducerFenced { .. }) => Ok(()),
+            answer => answer,
+        }
     }
 
     /// Whether an admission this journal gave `producer_id` at `epoch`

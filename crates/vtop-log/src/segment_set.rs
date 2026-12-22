@@ -1082,6 +1082,11 @@ impl SegmentSet {
         self.tail().below_retry_window(record)
     }
 
+    /// [`ActiveSegment::knows_producer`] of the tail.
+    pub fn knows_producer(&self, producer_id: Uuid, producer_epoch: u64) -> bool {
+        self.tail().knows_producer(producer_id, producer_epoch)
+    }
+
     pub fn active_mut(&mut self) -> &mut ActiveSegment {
         self.tail_mut()
     }
