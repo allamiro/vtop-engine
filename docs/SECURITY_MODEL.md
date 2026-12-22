@@ -146,7 +146,7 @@ order is set in VTOP and pinned by tests (§16.2).
   the order, and a rustls bump can change it:
   `crates/vtop-state/tests/pg_tls_group.rs` pins it and reads it off the
   wire. Releases up to v0.12.x used sqlx's `tls-rustls-ring-webpki` stack,
-  rustls on ring, which offered X25519, P-256 and P-384 and no hybrid group.
+  rustls on ring, which offered P-384, X25519 and P-256 and no hybrid group.
 - The server chooses the group, and PostgreSQL, not OpenSSL's default,
   decides which groups its OpenSSL may use:
   - PostgreSQL 15 to 17 pass OpenSSL one elliptic curve, `ssl_ecdh_curve`

@@ -250,7 +250,7 @@ migration job per database; engine replicas should start only after it succeeds.
 - **The client's TLS stack changes in v0.13.0.** From v0.13.0 the engine's
   PostgreSQL client is rustls on aws-lc-rs and offers
   X25519MLKEM768 first ([Post-quantum key exchange](#post-quantum-key-exchange));
-  before, it was rustls on ring and offered X25519, P-256 and P-384. Trust is
+  before, it was rustls on ring and offered P-384, X25519 and P-256. Trust is
   unchanged (`sslmode=verify-full`, `sslrootcert`, and the same bundled public
   roots), and every server that completed a handshake with the old client
   still has a group in common with the new one, so nothing needs changing to

@@ -32,7 +32,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 /// What sqlx offers: rustls's aws-lc-rs default provider as it is, which on
 /// rustls 0.23.49 is the hybrid group, P-384, X25519, P-256. The ring stack
-/// this replaced offered X25519, P-256, P-384 and no hybrid group.
+/// this replaced offered P-384, X25519, P-256 and no hybrid group.
 const OFFERED: [NamedGroup; 4] = [
     NamedGroup::X25519MLKEM768,
     NamedGroup::secp384r1,
