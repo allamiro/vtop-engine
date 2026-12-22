@@ -191,6 +191,7 @@ impl ReplicaPeerHandler for LeaderSegmentTransferHandler {
 
     fn apply_append(
         &self,
+        _peer: Option<Uuid>,
         _request: &vtop_protocol::ReplicaAppendRequest,
     ) -> Result<vtop_protocol::ReplicaAppendResponse, (ErrorCode, String)> {
         Err((
@@ -202,6 +203,7 @@ impl ReplicaPeerHandler for LeaderSegmentTransferHandler {
 
     fn apply_append_batch(
         &self,
+        _peer: Option<Uuid>,
         _requests: &[vtop_protocol::ReplicaAppendRequest],
     ) -> Result<vtop_protocol::ReplicaAppendResponse, (ErrorCode, String)> {
         Err((
@@ -213,6 +215,7 @@ impl ReplicaPeerHandler for LeaderSegmentTransferHandler {
 
     fn observe_hwm(
         &self,
+        _peer: Option<Uuid>,
         _update: &vtop_protocol::CommittedHwmUpdate,
     ) -> Result<(), (ErrorCode, String)> {
         Err((

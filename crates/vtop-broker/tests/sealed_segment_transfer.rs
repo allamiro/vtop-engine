@@ -612,21 +612,24 @@ impl ReplicaPeerHandler for FailingLeader {
     }
     fn apply_append(
         &self,
+        peer: Option<Uuid>,
         request: &vtop_protocol::ReplicaAppendRequest,
     ) -> Result<vtop_protocol::ReplicaAppendResponse, (ErrorCode, String)> {
-        self.inner.apply_append(request)
+        self.inner.apply_append(peer, request)
     }
     fn apply_append_batch(
         &self,
+        peer: Option<Uuid>,
         requests: &[vtop_protocol::ReplicaAppendRequest],
     ) -> Result<vtop_protocol::ReplicaAppendResponse, (ErrorCode, String)> {
-        self.inner.apply_append_batch(requests)
+        self.inner.apply_append_batch(peer, requests)
     }
     fn observe_hwm(
         &self,
+        peer: Option<Uuid>,
         update: &vtop_protocol::CommittedHwmUpdate,
     ) -> Result<(), (ErrorCode, String)> {
-        self.inner.observe_hwm(update)
+        self.inner.observe_hwm(peer, update)
     }
     fn status(
         &self,

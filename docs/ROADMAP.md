@@ -2013,6 +2013,46 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     so a consumer can get `OffsetOutOfRange` when the leadership moves to it.
   - **Going back to v0.12.x does not bring deleted segments back.**
 
+- **A replica takes replicated writes from the lease holder only (#1025,
+  refs #730).** A write on the replica plane was bound to the replica set and
+  to the granted fencing epoch. Every member can read the epoch from metadata,
+  so a member without the lease could write to another replica. A replica that
+  reads the range's lease (every candidate, and a follower with a `lease`
+  block) now also records which node metadata names as the holder, and
+  refuses an append, a high-water mark or a fence from any other node. That
+  includes the epochs it held itself, and an epoch whose holder it has not
+  read yet, which its next poll settles. It
+  answers `Fenced`, writes nothing for that node, logs a warning, and counts
+  it on `vtop_broker_replica_writes_refused_total{reason="not_lease_holder"}`.
+  This closes R8 in the [security model](SECURITY_MODEL.md). It does not cover
+  a follower with no `lease` block, which has no lease to read, or a plaintext
+  replica plane, where a node's identity is what its frame says. A data node
+  also warns at start when its replica certificate does not name it.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Check the replica certificates first.** On every data node whose
+    `replica_transport` is `tls`, the CN of `replica_tls.cert` must be that
+    node's own `node_uuid`. Compare them before the upgrade:
+    `openssl x509 -noout -subject -in <replica_tls.cert>`. Reissue the
+    certificate where they differ. Two setups worked with a wrong one, and
+    stop being acknowledged by each replica as it is upgraded:
+    - a `role: leader` whose certificate names any other UUID, with followers
+      that have a `lease` block;
+    - a candidate whose certificate names another member of `peers`, for
+      example one certificate copied to two nodes, once it leads.
+  - **A lease granted by hand** must name the node that leads, for the same
+    reason.
+  - **What it looks like if one was missed.** Quorum writes fail. The leader
+    logs that the session fence was refused, or that a replica "refused an
+    append", with the reason ("only the lease holder writes to its
+    replicas"); the follower logs the certificate's name and the holder's,
+    and its counter rises. No record is lost: the refused ones were never
+    acknowledged. Reissue the certificate and restart the leader.
+  - **Order.** Any. The refusal uses an error code every release knows, and
+    an older replica judges a write by its epoch, as before.
+  - **Alert.** The counter stays at 0 in a healthy cluster. No rule ships for
+    it.
+
 ---
 
 ## Versioning

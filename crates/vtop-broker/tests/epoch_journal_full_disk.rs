@@ -945,6 +945,67 @@ fn a_disk_with_room_for_an_entry_and_not_for_a_file_refuses_every_fence() {
     }
 }
 
+/// R8 on a replica whose journal owes a write. A node without the lease is
+/// told that it is fenced, not that the disk is full, and causes no work: not
+/// the retry of the owed write, and nothing it would let through. The lease
+/// holder is told of the disk, as before, and does cause that retry.
+#[test]
+fn a_replica_that_owes_a_journal_write_does_no_work_for_a_node_without_the_lease() {
+    const MEMBER: Uuid = Uuid::from_u128(0xA3);
+    for shape in &SHAPES {
+        let context = shape.name;
+        let disk = Disk::holding(&shape.fixture());
+        let meta = MetaFencingEpoch::new(NEW);
+        let node = open_follower(&disk.env(), &meta).expect("the node starts");
+        node.adopt_fencing_epoch(NEW);
+        meta.observe_holder(NEW, LEADER);
+        disk.state().no_new_files = true;
+        assert!(shape.open_session(&node).is_err(), "{context}");
+        assert!(node.epoch_history_write_pending(), "{context}");
+        // Past the limit on retries, so the next request allowed that far
+        // makes one.
+        std::thread::sleep(Duration::from_millis(1_100));
+
+        let next = node.next_offset();
+        let one = append(NEW, next, true);
+        let group = [one.clone(), append(NEW, next + 1, true)];
+        let (refused, operations) = (disk.refused(), disk.sim.op_count());
+        let answers = [
+            node.apply_append_sent_by(Some(MEMBER), &one).err(),
+            node.apply_append_batch_sent_by(Some(MEMBER), &group).err(),
+            node.observe_hwm_sent_by(Some(MEMBER), &mark(NEW, next))
+                .err(),
+            node.fence_sent_by(Some(MEMBER), NEW, &starts(shape.leader))
+                .err(),
+        ];
+        for answer in answers {
+            assert!(
+                matches!(&answer, Some((ErrorCode::Fenced, _))),
+                "{answer:?} ({context})"
+            );
+        }
+        assert_eq!(meta.writes_refused_not_holder(), 4, "{context}");
+        assert_eq!(
+            (disk.refused(), disk.sim.op_count()),
+            (refused, operations),
+            "a node without the lease reached the disk ({context})"
+        );
+
+        let holders = node.apply_append_sent_by(Some(LEADER), &one);
+        assert!(
+            matches!(holders, Err((ErrorCode::Storage, _))),
+            "{holders:?} ({context})"
+        );
+        assert!(
+            disk.refused() > refused,
+            "the retry was due, so the check above could have failed ({context})"
+        );
+        disk.give_space();
+        shape.rejoin(&node, context);
+        shape.assert_rejoined(&disk, &node, context);
+    }
+}
+
 /// The process restarts while the disk is still full, once from an orderly
 /// stop and once with half an entry at the end of the journal. The node
 /// starts, takes nothing, and rejoins when there is room; it neither exits

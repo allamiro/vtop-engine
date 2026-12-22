@@ -153,22 +153,28 @@ impl ReplicaPeerHandler for SlowFollower {
 
     fn apply_append(
         &self,
+        peer: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         self.block();
-        self.inner.apply_append(request)
+        self.inner.apply_append_sent_by(peer, request)
     }
 
     fn apply_append_batch(
         &self,
+        peer: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         self.block();
-        self.inner.apply_append_batch(requests)
+        self.inner.apply_append_batch_sent_by(peer, requests)
     }
 
-    fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
-        self.inner.observe_hwm(update)
+    fn observe_hwm(
+        &self,
+        peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.inner.observe_hwm_sent_by(peer, update)
     }
 
     fn status(&self, range: &RangeIdentity) -> Result<ReplicaStatusResponse, (ErrorCode, String)> {
@@ -177,12 +183,14 @@ impl ReplicaPeerHandler for SlowFollower {
 
     fn fence(
         &self,
+        peer: Option<Uuid>,
         range: &RangeIdentity,
         fencing_epoch: u64,
         leader_epoch_starts: &[EpochStart],
     ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
         ReplicaPeerHandler::fence(
             self.inner.as_ref(),
+            peer,
             range,
             fencing_epoch,
             leader_epoch_starts,
@@ -250,23 +258,29 @@ impl ReplicaPeerHandler for GatedFollower {
 
     fn apply_append(
         &self,
+        peer: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         self.refuse_append()?;
-        self.answer(self.inner.apply_append(request))
+        self.answer(self.inner.apply_append_sent_by(peer, request))
     }
 
     fn apply_append_batch(
         &self,
+        peer: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         self.refuse_append()?;
-        self.answer(self.inner.apply_append_batch(requests))
+        self.answer(self.inner.apply_append_batch_sent_by(peer, requests))
     }
 
-    fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+    fn observe_hwm(
+        &self,
+        peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
         self.refuse()?;
-        self.inner.observe_hwm(update)
+        self.inner.observe_hwm_sent_by(peer, update)
     }
 
     fn status(&self, range: &RangeIdentity) -> Result<ReplicaStatusResponse, (ErrorCode, String)> {
@@ -275,6 +289,7 @@ impl ReplicaPeerHandler for GatedFollower {
 
     fn fence(
         &self,
+        peer: Option<Uuid>,
         range: &RangeIdentity,
         fencing_epoch: u64,
         leader_epoch_starts: &[EpochStart],
@@ -282,6 +297,7 @@ impl ReplicaPeerHandler for GatedFollower {
         self.refuse()?;
         ReplicaPeerHandler::fence(
             self.inner.as_ref(),
+            peer,
             range,
             fencing_epoch,
             leader_epoch_starts,
@@ -2112,6 +2128,10 @@ const CHILD_SCENARIO: &str = "VTOP_TEST_REFUSAL_SCENARIO";
 /// What a leader logs is judged from a process of its own, because every test
 /// of this one shares its stderr.
 fn leaders_lines_about_refused_appends(scenario: &str) -> Vec<String> {
+    lines_with("refused an append", scenario)
+}
+
+fn lines_with(text: &str, scenario: &str) -> Vec<String> {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_process_with_refusals", "--nocapture"])
         .env(CHILD_SCENARIO, scenario)
@@ -2121,7 +2141,7 @@ fn leaders_lines_about_refused_appends(scenario: &str) -> Vec<String> {
     assert!(output.status.success(), "{scenario}: {stderr}");
     stderr
         .lines()
-        .filter(|line| line.contains("refused an append"))
+        .filter(|line| line.contains(text))
         .map(str::to_owned)
         .collect()
 }
@@ -2131,6 +2151,8 @@ fn child_process_with_refusals() {
     match std::env::var(CHILD_SCENARIO).as_deref() {
         Ok("stale producer") => a_leader_admits_a_stale_producer(),
         Ok("takeover") => followers_adopt_an_epoch_late(),
+        Ok("without the lease") => followers_know_another_holder(),
+        Ok("session without the lease") => sessions_open_without_the_lease(),
         _ => {}
     }
 }
@@ -2261,6 +2283,89 @@ fn followers_adopt_an_epoch_late() {
         follower.adopt_fencing_epoch(epoch);
     }
     assert_eq!(produce_at(&h.leader, h.range.clone(), epoch, 1), 1);
+}
+
+/// The node metadata names as the lease holder in the two scenarios below.
+const HOLDER: Uuid = Uuid::from_u128(0xA8);
+
+/// A leader whose open sessions meet followers that learn, at its own epoch,
+/// of another holder: what a certificate that does not name it amounts to.
+fn followers_know_another_holder() {
+    let h = harness();
+    let _ = produce_ok(&h.leader, h.range.clone(), 0);
+    assert!(await_within(Duration::from_secs(5), || {
+        h.followers.iter().all(|f| f.next_offset() == 1)
+    }));
+    h.meta.observe_holder(FENCING_EPOCH, HOLDER);
+    for attempt in 0..3 {
+        let answer = produce_as(&h.leader, &h.range, FENCING_EPOCH, 1, 1);
+        assert!(
+            matches!(answer, Message::Error(_)),
+            "attempt {attempt}: no follower takes it: {answer:?}"
+        );
+    }
+    for follower in &h.followers {
+        assert_eq!(follower.next_offset(), 1, "nothing was written");
+    }
+}
+
+/// The same leader, opening its sessions: the fence that starts one is
+/// refused, so none opens.
+fn sessions_open_without_the_lease() {
+    let h = harness();
+    h.meta.observe_holder(FENCING_EPOCH, HOLDER);
+    let before = h.meta.writes_refused_not_holder();
+    let new_set = NetworkedReplicaSet::start_on_handle_with_memory(
+        h._runtime.handle().clone(),
+        h.follower_configs.clone(),
+        material(
+            &h.leader_cert,
+            &[&h.follower_certs[0], &h.follower_certs[1]],
+        ),
+        FlowControlConfig::default(),
+        None,
+    )
+    .unwrap();
+    assert!(new_set.reconcile_followers_against(
+        Arc::downgrade(&h.leader) as std::sync::Weak<dyn LeaderLineage>
+    ));
+    // Three refusals from two followers: one of them was asked again, so the
+    // leader has read, and logged, that one's first answer.
+    assert!(
+        await_within(Duration::from_secs(10), || {
+            h.meta.writes_refused_not_holder() >= before + 3
+        }),
+        "the sessions' fences are refused"
+    );
+    assert_eq!(new_set.follower_connected(FOLLOWER_1), Some(false));
+}
+
+/// R8: a leader that its followers do not take for the lease holder gets
+/// `Fenced`, which it is silent about in an epoch change. This does not pass,
+/// so its own log says why, and what to check.
+#[test]
+fn a_leader_says_that_a_follower_does_not_take_it_for_the_lease_holder() {
+    let lines = leaders_lines_about_refused_appends("without the lease");
+    assert_eq!(lines.len(), 2, "one line per follower: {lines:?}");
+    for follower in [FOLLOWER_1, FOLLOWER_2] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(&format!("replica {follower}: it refused an append"))),
+            "{follower}: {lines:?}"
+        );
+    }
+    let opening = lines_with("the session fence at epoch", "session without the lease");
+    assert!(!opening.is_empty(), "no line about the refused sessions");
+    for line in lines.iter().chain(&opening) {
+        for part in [
+            format!("{LEADER} may not send a"),
+            format!("metadata names {HOLDER}"),
+            "the CN of its replica certificate is not its node UUID".to_owned(),
+        ] {
+            assert!(line.contains(&part), "{part}: {line}");
+        }
+    }
 }
 
 /// A write that gets no majority because a follower knows a newer epoch of
