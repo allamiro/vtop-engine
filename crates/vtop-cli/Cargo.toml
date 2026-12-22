@@ -82,6 +82,8 @@ aws-sdk-s3 = { workspace = true }
 vtop-state = { workspace = true, features = ["test-support"] }
 # Which S3 server a live test runs against, and what it expects of it (#722).
 vtop-s3-testkit = { workspace = true }
+# ledger_read_memory asks the kernel for the peak memory of a run (#736).
+libc = "0.2.189"
 # ledger_v0_9_0 re-roots the paths in a ledger the released v0.9.0 wrote
 # (#626), with SQL, before this build opens it.
 sqlx = { workspace = true }

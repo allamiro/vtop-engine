@@ -4089,6 +4089,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
+ "libc",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
@@ -4291,6 +4292,7 @@ version = "0.12.5"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures",
  "rustls",
  "serde",
  "serde_json",

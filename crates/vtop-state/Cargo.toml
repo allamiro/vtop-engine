@@ -27,6 +27,8 @@ postgres = ["sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
 vtop-core = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
+# Reading a statement's rows as they arrive (#736).
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

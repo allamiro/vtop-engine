@@ -30,8 +30,9 @@ use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
 };
-use crate::store::StateStore;
+use crate::store::{BatchVisitor, StateStore};
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::{ConnectOptions, Row};
 use std::net::IpAddr;
@@ -640,6 +641,13 @@ impl PgStateStore {
     }
 }
 
+/// Every row, newest first: one statement, so one instant of the ledger.
+const LIST_BATCHES: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches ORDER BY created_at DESC"
+);
+
 #[async_trait]
 impl StateStore for PgStateStore {
     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
@@ -799,15 +807,38 @@ impl StateStore for PgStateStore {
     }
 
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
-        self.query_records(
-            concat!(
-                "SELECT ",
-                batch_columns!(),
-                " FROM batches ORDER BY created_at DESC"
-            ),
-            None,
-        )
+        self.query_records(LIST_BATCHES, None).await
+    }
+
+    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(LIST_BATCHES).fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            visit(row_to_record(row)?)?;
+        }
+        Ok(())
+    }
+
+    async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
+        let mut rows =
+            sqlx::query("SELECT batch_id FROM batches ORDER BY created_at DESC").fetch(&self.pool);
+        let mut ids = Vec::new();
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            ids.push(row.get("batch_id"));
+        }
+        Ok(ids)
+    }
+
+    async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM batches WHERE batch_id = ANY($1)"
+        ))
+        .bind(batch_ids)
+        .fetch_all(&self.pool)
         .await
+        .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
     }
 
     async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {

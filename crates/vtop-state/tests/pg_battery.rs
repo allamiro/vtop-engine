@@ -620,6 +620,33 @@ $fn$ LANGUAGE plpgsql;",
     let restarted = PgStateStore::connect(&runtime_conn).await.unwrap();
     test_battery::verification_class_after_restart(&restarted).await;
 
+    // ---- 2c'. #736: a read of every row is one instant of the ledger, while
+    // another identity prunes, moves and inserts rows.
+    test_battery::seed_an_instant(&store).await;
+    let mut change = || {
+        let url = migrator_conn.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let other = PgStateStore::connect(&url).await.unwrap();
+                other
+                    .execute_raw("DELETE FROM batches WHERE batch_id = 'instant-0'")
+                    .await
+                    .unwrap();
+                other
+                    .execute_raw("UPDATE batches SET state = 'failed' WHERE batch_id = 'instant-1'")
+                    .await
+                    .unwrap();
+                other
+                    .save_batch_state(&test_battery::sample_record("instant-new"))
+                    .await
+                    .unwrap();
+            });
+        })
+        .join()
+        .unwrap();
+    };
+    test_battery::a_read_of_every_row_is_one_instant(&store, &mut change).await;
+
     // ---- 2d. Review of #664: `vtopctl migrate` adding a column while an
     // engine runs. The runtime store's statements are prepared and cached
     // per connection; the migration identity adds a column; the same store

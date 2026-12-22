@@ -46,7 +46,7 @@
 //! pruned without a digest), and whether an object the ledger names still
 //! exists - `--check-storage` asks the store about each one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +56,12 @@ use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType};
 use vtop_state::{BatchRecord, StateStore};
+
+use crate::report::JsonRows;
+
+mod ledger_scan;
+pub use ledger_scan::{audit, orphans};
+use ledger_scan::{hash128, LedgerScan};
 
 /// One source unit: the scope within which committed ranges must tile.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -122,13 +128,6 @@ impl Unit {
                 generation,
             },
             kafka @ Unit::Kafka { .. } => kafka,
-        }
-    }
-
-    fn generation(&self) -> u32 {
-        match self {
-            Unit::File { generation, .. } | Unit::SyslogSpool { generation, .. } => *generation,
-            Unit::Kafka { .. } => 0,
         }
     }
 
@@ -439,76 +438,6 @@ fn observed<'r>(
         .unwrap_or((None, None))
 }
 
-/// What is known of one content generation of a file or spool.
-#[derive(Default)]
-struct Generation {
-    number: u32,
-    /// The highest end read in it.
-    read_to: u64,
-    /// Every fingerprint its rows took, by the length it covers (#578). A
-    /// file under one page fingerprints all of itself, so one file shows
-    /// several lengths as it grows; only fingerprints of the SAME length can
-    /// be compared, so each length is kept. At most one per length up to
-    /// `ContentFingerprint::MAX_LEN`, whatever the number of rows.
-    content: BTreeMap<u64, String>,
-}
-
-/// The content generation of each file and spool (see [`Unit::File`]),
-/// assigned walking rows in creation order.
-#[derive(Default)]
-struct Generations {
-    /// The unit at generation 0 -> its current generation.
-    files: HashMap<Unit, Generation>,
-}
-
-impl Generations {
-    /// `unit` with its generation, for a read ending at `end` that saw the
-    /// file at `observed` bytes with `content` at its start: a file seen
-    /// smaller than this generation has already been read, or starting with
-    /// other bytes than an earlier read of the same length saw, is new
-    /// content. A row without a fingerprint (written before #578) cannot
-    /// show the second, nor a spool row of then the first: it stays in the
-    /// generation it is in.
-    fn place(
-        &mut self,
-        unit: Unit,
-        observed: Option<u64>,
-        content: Option<&ContentFingerprint>,
-        end: u64,
-    ) -> Unit {
-        if matches!(unit, Unit::Kafka { .. }) {
-            return unit;
-        }
-        let known = self.files.entry(unit.clone().at_generation(0)).or_default();
-        let shrank = observed.is_some_and(|size| size > 0 && size < known.read_to);
-        let replaced = content.is_some_and(|content| {
-            known
-                .content
-                .get(&content.len)
-                .is_some_and(|sha256| *sha256 != content.sha256)
-        });
-        if shrank || replaced {
-            known.number += 1;
-            known.read_to = 0;
-            known.content.clear();
-        }
-        known.read_to = known.read_to.max(end);
-        if let Some(content) = content {
-            known.content.insert(content.len, content.sha256.clone());
-        }
-        unit.at_generation(known.number)
-    }
-
-    /// `unit` in the generation its file is in now.
-    fn current(&self, unit: Unit) -> Unit {
-        let generation = self
-            .files
-            .get(&unit.clone().at_generation(0))
-            .map_or(0, |known| known.number);
-        unit.at_generation(generation)
-    }
-}
-
 /// A stretch of a unit no committed range covers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hole {
@@ -569,70 +498,11 @@ impl UnitReport {
 
 /// One row as the audit sees it.
 struct Row {
+    /// Empty for a committed row, which no report names.
     batch_id: String,
     state: BatchState,
     start: u64,
     end: u64,
-}
-
-/// Audit a set of ledger rows. A `batch_id` that appears twice (a digested row
-/// whose deletion did not happen) is counted once, first occurrence wins.
-pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> {
-    let mut seen = std::collections::HashSet::new();
-    let mut records: Vec<BatchRecord> = records
-        .into_iter()
-        .filter(|record| seen.insert(record.batch_id.clone()))
-        .collect();
-    // Creation order: a file's generations are found by walking its rows in
-    // the order they were read. Stable, so rows created together keep the
-    // order they were listed in.
-    records
-        .sort_by_cached_key(|record| chrono::DateTime::parse_from_rfc3339(&record.created_at).ok());
-    let mut generations = Generations::default();
-    let mut units: BTreeMap<Unit, Vec<Row>> = BTreeMap::new();
-    let mut unproven: BTreeMap<Unit, Vec<(u64, u64)>> = BTreeMap::new();
-    for record in &records {
-        for (unit, start, end) in unit_ranges(record) {
-            if end <= start {
-                continue; // an empty read covers nothing
-            }
-            let (size, content) = observed(record, &unit);
-            let unit = generations.place(unit, size, content, end);
-            // A later generation is new content from byte 0, so its start
-            // below its first read is not old history: unproven, as at a
-            // rotation (a copytruncated file resumed at the old offset by a
-            // release before #564, or a same-inode replacement resumed there
-            // by one before #578, looks like this).
-            if unit.generation() > 0 && start > 0 && !units.contains_key(&unit) {
-                unproven.entry(unit.clone()).or_default().push((0, start));
-            }
-            units.entry(unit).or_default().push(Row {
-                batch_id: record.batch_id.clone(),
-                state: record.state,
-                start,
-                end,
-            });
-        }
-        if record.state == BatchState::SourceCommitted {
-            for (unit, start, end) in rotation_unproven(record) {
-                if end > start {
-                    unproven
-                        .entry(generations.current(unit))
-                        .or_default()
-                        .push((start, end));
-                }
-            }
-        }
-    }
-    let all: std::collections::BTreeSet<Unit> =
-        units.keys().chain(unproven.keys()).cloned().collect();
-    all.into_iter()
-        .filter_map(|unit| {
-            let rows = units.remove(&unit).unwrap_or_default();
-            let stretches = unproven.remove(&unit).unwrap_or_default();
-            audit_unit(unit, rows, &stretches)
-        })
-        .collect()
 }
 
 /// Rows merged into disjoint spans, sorted, each with the rows it came from.
@@ -1035,14 +905,11 @@ fn create_dir_durably(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Read every digest in `dir` (none if it does not exist). A file that is not
-/// a complete digest of a known version is an error, not skipped: an audit
-/// that quietly ignored part of its history would report the pruned ranges as
-/// holes, or worse, report clean on a tampered anchor.
-pub fn read_digests(dir: &Path) -> Result<(Vec<BatchRecord>, usize), VtopError> {
+/// The digest files in `dir`, in name order (none if it does not exist).
+fn digest_files(dir: &Path) -> Result<Vec<PathBuf>, VtopError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
     // An entry that cannot be read is an error, not an absence: skipping it
@@ -1059,11 +926,45 @@ pub fn read_digests(dir: &Path) -> Result<(Vec<BatchRecord>, usize), VtopError> 
         })
         .collect();
     paths.sort();
-    let mut rows = Vec::new();
-    for path in &paths {
-        rows.extend(read_digest(path)?);
+    Ok(paths)
+}
+
+/// Prune digests as read at one time.
+struct Digests {
+    /// Every row of every file, in the files' name order.
+    rows: Vec<BatchRecord>,
+    files: Vec<PathBuf>,
+}
+
+impl Digests {
+    fn read(dir: &Path) -> Result<Self, VtopError> {
+        Self::since(dir, &[])
     }
-    Ok((rows, paths.len()))
+
+    /// The digests in `dir` that are not among the files `read`, which are
+    /// sorted.
+    fn since(dir: &Path, read: &[PathBuf]) -> Result<Self, VtopError> {
+        let mut files = digest_files(dir)?;
+        files.retain(|file| read.binary_search(file).is_err());
+        Self::of(files)
+    }
+
+    fn of(files: Vec<PathBuf>) -> Result<Self, VtopError> {
+        let mut rows = Vec::new();
+        for file in &files {
+            rows.extend(read_digest(file)?);
+        }
+        Ok(Self { rows, files })
+    }
+}
+
+/// Read every digest in `dir` (none if it does not exist). A file that is not
+/// a complete digest of a known version is an error, not skipped: an audit
+/// that quietly ignored part of its history would report the pruned ranges as
+/// holes, or worse, report clean on a tampered anchor.
+pub fn read_digests(dir: &Path) -> Result<(Vec<BatchRecord>, usize), VtopError> {
+    let digests = Digests::read(dir)?;
+    Ok((digests.rows, digests.files.len()))
 }
 
 fn read_digest(path: &Path) -> Result<Vec<BatchRecord>, VtopError> {
@@ -1235,116 +1136,78 @@ pub struct OrphanReport {
     pub next_after: Option<String>,
 }
 
-/// Find the objects a FAILED, REPLAY_REQUIRED or SUPERSEDED row recorded that
-/// no row of a live state names. The rows that name an object are
-/// OBJECT_UPLOADED, MANIFEST_UPLOADED, VERIFIED and SOURCE_COMMITTED: a replay
-/// that reused the object is one of them, and so is a batch still on its way
-/// to a commit, so neither is reported (an operator may act on a report). From
-/// the ledger and the digests alone: no store request.
-pub fn orphans(records: &[BatchRecord], options: &OrphanOptions) -> OrphanReport {
-    let named: std::collections::HashSet<&str> = records
-        .iter()
-        .filter(|r| {
-            matches!(
-                r.state,
-                BatchState::ObjectUploaded
-                    | BatchState::ManifestUploaded
-                    | BatchState::Verified
-                    | BatchState::SourceCommitted
-            )
-        })
-        .filter_map(|r| r.object_uri.as_deref())
-        .collect();
-    // By key, so a key two attempts recorded is one object and the page is
-    // stable between runs.
-    let mut found: BTreeMap<&str, (&BatchRecord, OrphanObject)> = BTreeMap::new();
-    for record in records {
-        let (Some(kind), Some(uri)) = (OrphanKind::of(record.state), record.object_uri.as_deref())
-        else {
-            continue;
-        };
-        if uri.is_empty() || named.contains(uri) {
-            continue;
-        }
-        let (_, object) = found.entry(uri).or_insert_with(|| {
-            (
-                record,
-                OrphanObject {
-                    uri: uri.to_owned(),
-                    kind,
-                    size_bytes: None,
-                    batch_ids: Vec::new(),
-                },
-            )
-        });
-        object.kind = object.kind.min(kind);
-        object.size_bytes = object.size_bytes.or_else(|| {
-            record
-                .object_size_bytes
-                .and_then(|size| u64::try_from(size).ok())
-        });
-        if !object.batch_ids.contains(&record.batch_id) {
-            object.batch_ids.push(record.batch_id.clone());
-        }
-    }
-    let mut sources: BTreeMap<(&'static str, &str), OrphanSource> = BTreeMap::new();
-    let mut report = OrphanReport::default();
-    let mut last_listed: Option<String> = None;
-    for (uri, (record, mut object)) in found {
-        object.batch_ids.sort();
-        let source = sources
-            .entry((record.source_type.as_str(), record.source_name.as_str()))
-            .or_insert_with(|| OrphanSource {
-                source_type: record.source_type.clone(),
-                source_name: record.source_name.clone(),
-                count: 0,
-                size_bytes: 0,
-                by_kind: BTreeMap::new(),
-                objects: Vec::new(),
-            });
-        let size = object.size_bytes.unwrap_or(0);
-        source.count += 1;
-        source.size_bytes += size;
-        *source.by_kind.entry(object.kind.as_str()).or_default() += 1;
-        report.count += 1;
-        report.size_bytes += size;
-        if options.after.as_deref().is_some_and(|after| uri <= after) {
-            continue;
-        }
-        if report.listed >= options.limit {
-            // Keys remain after the page: the cursor is the last one listed,
-            // or the one this run was given when it listed none.
-            if report.next_after.is_none() {
-                report.next_after = last_listed.clone().or_else(|| options.after.clone());
-            }
-            continue;
-        }
-        report.listed += 1;
-        last_listed = Some(object.uri.clone());
-        source.objects.push(object);
-    }
-    report.sources = sources.into_values().collect();
-    report
-}
-
 // ---- Storage cross-check ----------------------------------------------------
 
 /// A committed row whose object or manifest the store does not hold as the
-/// ledger recorded it.
-#[derive(Debug, Clone, Serialize)]
+/// ledger recorded it, or, with a `kind`, something about the check that is
+/// not about one row.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct StorageFinding {
+    /// Empty in a finding with a `kind`: it names no batch, so nothing that
+    /// takes batch ids from this report can take one from it.
     pub batch_id: String,
     pub uri: String,
     pub problem: String,
+    /// Absent in a finding about one row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<StorageFindingKind>,
+    /// Batches a finding with a `kind` is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageFindingKind {
+    /// Committed batches that left the ledger during the check and are in no
+    /// digest the audit reads: nothing was asked about them.
+    NotChecked,
+}
+
+impl StorageFinding {
+    /// A finding about one of `batch_id`'s objects.
+    fn of(batch_id: String, uri: String, problem: String) -> Self {
+        Self {
+            batch_id,
+            uri,
+            problem,
+            ..Self::default()
+        }
+    }
+}
+
+/// Where a storage check stopped, because the ledger or the prune digests
+/// could not be read any further.
+#[derive(Debug, Clone, Serialize)]
+pub struct Incomplete {
+    /// Committed batches whose objects were asked about.
+    pub checked: usize,
+    /// Committed batches the check had to cover.
+    pub of: usize,
+    pub error: String,
+}
+
+/// What [`StorageCheck::run`] found, as far as it came.
+#[derive(Debug, Default)]
+pub struct StorageChecked {
+    pub findings: Vec<StorageFinding>,
+    /// `None` when the check covered every committed batch.
+    pub incomplete: Option<Incomplete>,
+}
+
+/// What [`probe`] found, in the two parts a report lists one after the other.
+#[derive(Default)]
+struct Probed {
+    /// Committed rows that name no object or no manifest.
+    unnamed: Vec<StorageFinding>,
+    /// What the store said of the ones that are named.
+    probed: Vec<StorageFinding>,
 }
 
 /// Ask the object store about every committed row's object and manifest:
 /// present, and of the recorded size. A HEAD cannot prove content; for that,
 /// `verify-manifest` downloads and recomputes. Bounded concurrency.
-pub async fn check_storage(
-    backend: &dyn vtop_upload::UploadBackend,
-    records: &[BatchRecord],
-) -> Vec<StorageFinding> {
+async fn probe(backend: &dyn vtop_upload::UploadBackend, records: &[BatchRecord]) -> Probed {
     use futures::StreamExt;
     // A committed row that names no object or no manifest is a finding in
     // itself, not a probe to skip: skipped, it let the check pass without
@@ -1361,38 +1224,38 @@ pub async fn check_storage(
         ] {
             match uri {
                 Some(uri) => probes.push((record.batch_id.clone(), uri.clone(), size)),
-                None => findings.push(StorageFinding {
-                    batch_id: record.batch_id.clone(),
-                    uri: String::new(),
-                    problem: format!("the committed row names no {what}"),
-                }),
+                None => findings.push(StorageFinding::of(
+                    record.batch_id.clone(),
+                    String::new(),
+                    format!("the committed row names no {what}"),
+                )),
             }
         }
     }
     let probed: Vec<StorageFinding> = futures::stream::iter(probes)
         .map(|(batch_id, uri, size)| async move {
             match backend.head_object(&uri).await {
-                Err(error) => Some(StorageFinding {
+                Err(error) => Some(StorageFinding::of(
                     batch_id,
                     uri,
-                    problem: format!("not readable: {error}"),
-                }),
+                    format!("not readable: {error}"),
+                )),
                 Ok(head) => match (size, head.size_bytes) {
                     (Some(want), Some(got)) if u64::try_from(want).ok() != Some(got) => {
-                        Some(StorageFinding {
+                        Some(StorageFinding::of(
                             batch_id,
                             uri,
-                            problem: format!("{got} bytes stored, the ledger recorded {want}"),
-                        })
+                            format!("{got} bytes stored, the ledger recorded {want}"),
+                        ))
                     }
                     // The ledger knows the size and the store did not say:
                     // nothing was compared, so it is not a pass (review of
                     // #573; a command backend whose output did not parse).
-                    (Some(want), None) => Some(StorageFinding {
+                    (Some(want), None) => Some(StorageFinding::of(
                         batch_id,
                         uri,
-                        problem: format!("the store reported no size; the ledger recorded {want}"),
-                    }),
+                        format!("the store reported no size; the ledger recorded {want}"),
+                    )),
                     _ => None,
                 },
             }
@@ -1401,8 +1264,209 @@ pub async fn check_storage(
         .filter_map(|finding| async move { finding })
         .collect()
         .await;
-    findings.extend(probed);
-    findings
+    Probed {
+        unnamed: findings,
+        probed,
+    }
+}
+
+/// Ledger rows [`StorageCheck::run`] is asked to read at a time.
+pub const STORAGE_PAGE: u32 = 500;
+
+/// The check of the object store that follows [`audit_ledger`]: which rows it
+/// has to cover, and the digests the audit read.
+pub struct StorageCheck {
+    digests: Digests,
+    /// [`hash128`] of the batch id of each committed row the ledger had.
+    committed: Vec<u128>,
+}
+
+impl StorageCheck {
+    /// [`probe`] every committed row of the ledger and of the digests, `page`
+    /// ledger rows at a time (#736): the requests to the object store take
+    /// minutes to hours, and no statement is open while they run.
+    ///
+    /// These are the batches the verdict covers and no others: a walk that
+    /// also took in what was committed since would not end beside engines
+    /// that commit as fast as it asks. They are known by their ids, as a set,
+    /// and not as those up to a last id or a time: the id begins with its
+    /// host's clock, and after a clock is set back a new batch sorts among
+    /// the old ones. The ids are listed once, before the first request. Each
+    /// of the set is asked about, or is counted as not checked. Both grow with
+    /// the ledger: the set by 16 bytes a batch, the list by an id.
+    ///
+    /// The pages are not the instant the audit judged. A row that was pruned
+    /// since is in none that is still to come, and not in the digests the
+    /// audit read; but a prune writes its digest before it deletes, so after
+    /// the last page the digest files that are new since the audit are read,
+    /// and those of the batches whose turn did not come are asked about. One
+    /// that is not there either (the prune wrote its digest to another
+    /// directory) was not checked, and that is a finding.
+    ///
+    /// A row that is in the ledger and in a digest is asked about, and
+    /// reported, for each.
+    ///
+    /// A ledger that stops answering ends the check, not the audit: the
+    /// findings so far are returned with [`StorageChecked::incomplete`]. They
+    /// are of objects that are missing now, and an hour of requests stands
+    /// behind them.
+    pub async fn run(
+        self,
+        backend: &dyn vtop_upload::UploadBackend,
+        store: &dyn StateStore,
+        digest_dir: &Path,
+        page: u32,
+    ) -> StorageChecked {
+        let Self { digests, committed } = self;
+        let is_committed = |row: &&BatchRecord| row.state == BatchState::SourceCommitted;
+        let mut unasked: HashSet<u128> = committed.into_iter().collect();
+        let mut stopped: Option<VtopError> = None;
+        let ids = match store.batch_ids_newest_first().await {
+            Ok(mut ids) => {
+                ids.retain(|id| unasked.contains(&hash128(id)));
+                ids.sort_unstable();
+                ids
+            }
+            Err(error) => {
+                stopped = Some(error);
+                Vec::new()
+            }
+        };
+        unasked.extend(
+            digests
+                .rows
+                .iter()
+                .filter(is_committed)
+                .map(|row| hash128(&row.batch_id)),
+        );
+        let of = unasked.len();
+        let mut ask = |rows: &[BatchRecord]| {
+            for row in rows.iter().filter(is_committed) {
+                unasked.remove(&hash128(&row.batch_id));
+            }
+        };
+        // With each finding, when its row was created: the ledger is read by
+        // batch id and its findings are listed newest first, as they were when
+        // the rows came from one list.
+        let mut unnamed: Vec<(String, StorageFinding)> = Vec::new();
+        let mut probed: Vec<(String, StorageFinding)> = Vec::new();
+        for ids in ids.chunks(page.max(1) as usize) {
+            let rows = match store.batches_by_ids(ids).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    stopped = Some(error);
+                    break;
+                }
+            };
+            ask(&rows);
+            let found = probe(backend, &rows).await;
+            let dated = |finding: StorageFinding| {
+                let created = rows
+                    .iter()
+                    .find(|row| row.batch_id == finding.batch_id)
+                    .map_or(String::new(), |row| row.created_at.clone());
+                (created, finding)
+            };
+            unnamed.extend(found.unnamed.into_iter().map(dated));
+            probed.extend(found.probed.into_iter().map(dated));
+        }
+        let newest_first = |mut findings: Vec<(String, StorageFinding)>| -> Vec<StorageFinding> {
+            findings.sort_by(|(a, _), (b, _)| b.cmp(a));
+            findings.into_iter().map(|(_, finding)| finding).collect()
+        };
+        let mut found = Probed {
+            unnamed: newest_first(unnamed),
+            probed: newest_first(probed),
+        };
+        if stopped.is_none() {
+            ask(&digests.rows);
+            let of_digests = probe(backend, &digests.rows).await;
+            found.unnamed.extend(of_digests.unnamed);
+            found.probed.extend(of_digests.probed);
+            match Digests::since(digest_dir, &digests.files) {
+                Ok(mut since) => {
+                    since.rows.retain(|row| {
+                        is_committed(&row) && unasked.remove(&hash128(&row.batch_id))
+                    });
+                    let second = probe(backend, &since.rows).await;
+                    found.unnamed.extend(second.unnamed);
+                    found.probed.extend(second.probed);
+                }
+                Err(error) => stopped = Some(error),
+            }
+        }
+        let incomplete = stopped.map(|error| Incomplete {
+            checked: of - unasked.len(),
+            of,
+            error: error.to_string(),
+        });
+        // After a stop these are batches whose turn did not come, and the
+        // count above says so.
+        if incomplete.is_none() && !unasked.is_empty() {
+            found.unnamed.push(StorageFinding {
+                kind: Some(StorageFindingKind::NotChecked),
+                count: Some(unasked.len()),
+                problem: format!(
+                    "pruned from the ledger while the storage was checked, and in no digest in \
+                     {}: not checked. Give the directory the prune writes to as --digest-dir and \
+                     run the audit again",
+                    digest_dir.display()
+                ),
+                ..StorageFinding::default()
+            });
+        }
+        StorageChecked {
+            findings: found.unnamed.into_iter().chain(found.probed).collect(),
+            incomplete,
+        }
+    }
+}
+
+// ---- The audit ------------------------------------------------------------
+
+/// Audit the ledger and the prune digests in `digest_dir`, reading the ledger
+/// a row at a time (#736). The report's `storage` is `None`; the returned
+/// [`StorageCheck`] finds what goes there.
+///
+/// The ledger is one statement, so one instant, whatever an engine beside the
+/// audit writes meanwhile. The digests are read after it: a prune writes its
+/// digest before it deletes, so a row that left the ledger after that instant
+/// is in the ledger's rows, and one that left before it is in a digest.
+pub async fn audit_ledger(
+    store: &dyn StateStore,
+    digest_dir: &Path,
+    options: &OrphanOptions,
+) -> Result<(AuditReport, StorageCheck), VtopError> {
+    let mut scan = LedgerScan::default();
+    store
+        .for_each_batch(&mut |row| {
+            scan.ledger_row(&row);
+            Ok(())
+        })
+        .await?;
+    judge(scan, digest_dir, options)
+}
+
+/// The second half of [`audit_ledger`]: `scan` holds the whole ledger, and
+/// the statement it was read with is closed.
+fn judge(
+    scan: LedgerScan,
+    digest_dir: &Path,
+    options: &OrphanOptions,
+) -> Result<(AuditReport, StorageCheck), VtopError> {
+    let digests = Digests::read(digest_dir)?;
+    let ledger_rows = scan.ledger_rows();
+    let (units, orphans, committed) = scan.finish(&digests.rows, options);
+    let report = AuditReport {
+        ledger_rows,
+        digest_rows: digests.rows.len(),
+        digest_files: digests.files.len(),
+        units,
+        storage: None,
+        storage_incomplete: None,
+        orphans,
+    };
+    Ok((report, StorageCheck { digests, committed }))
 }
 
 // ---- Output ---------------------------------------------------------------
@@ -1416,6 +1480,10 @@ pub struct AuditReport {
     pub units: Vec<UnitReport>,
     /// `None` when storage was not checked.
     pub storage: Option<Vec<StorageFinding>>,
+    /// The storage check stopped before its end: `storage` holds what it had
+    /// found, and an empty one says nothing about the rest. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_incomplete: Option<Incomplete>,
     /// Objects failed attempts left that no committed row names (#774).
     /// Informational: never part of [`AuditReport::passed`].
     pub orphans: OrphanReport,
@@ -1423,18 +1491,51 @@ pub struct AuditReport {
 
 impl AuditReport {
     pub fn passed(&self) -> bool {
-        !self.units.iter().any(UnitReport::has_findings)
-            && self.storage.as_ref().is_none_or(Vec::is_empty)
+        self.complete() && !self.has_findings()
     }
 
-    pub fn lines(&self) -> Vec<String> {
-        let mut out = vec![format!(
+    /// Whether everything the audit was asked to check was checked.
+    pub fn complete(&self) -> bool {
+        self.storage_incomplete.is_none()
+    }
+
+    /// Whether the metrics file is to say what this audit found. Lost data is
+    /// published however far the storage check came, so that no `passed 1` of
+    /// an earlier audit stands beside it. An audit that found nothing and did
+    /// not get through is not: `passed 0` would report a loss nobody saw, and
+    /// `passed 1` one that nobody ruled out.
+    pub fn settles_the_metrics(&self) -> bool {
+        self.complete() || self.has_findings()
+    }
+
+    fn has_findings(&self) -> bool {
+        self.units.iter().any(UnitReport::has_findings)
+            || self.storage.as_ref().is_some_and(|f| !f.is_empty())
+    }
+
+    /// The report's last line. What was found stays found when the check
+    /// stopped after it.
+    pub fn verdict(&self) -> &'static str {
+        match (self.has_findings(), self.complete()) {
+            (true, _) => "coverage audit FAILED",
+            (false, false) => "coverage audit INCOMPLETE",
+            (false, true) => "coverage audit PASSED",
+        }
+    }
+
+    /// The report as text, a line at a time: one line or more per source
+    /// unit, so the lines are given to `out` rather than collected (#736).
+    pub fn write_lines(
+        &self,
+        out: &mut dyn FnMut(String) -> Result<(), VtopError>,
+    ) -> Result<(), VtopError> {
+        out(format!(
             "audited {} ledger row(s) and {} digested row(s) from {} digest file(s); {} source unit(s)",
             self.ledger_rows,
             self.digest_rows,
             self.digest_files,
             self.units.len()
-        )];
+        ))?;
         let bound = |at: u64| {
             if at == END_OF_FILE {
                 "end of file".to_owned()
@@ -1448,24 +1549,24 @@ impl AuditReport {
                 (None, true) => "FAIL",
                 (None, false) => "ok",
             };
-            out.push(format!(
+            out(format!(
                 "{verdict:4} {}: {} committed range(s) over [{}, {}), {} duplicated",
                 unit.unit,
                 unit.committed,
                 unit.audited_from,
                 bound(unit.committed_through),
                 unit.duplicated
-            ));
+            ))?;
             if let Some(why) = unit.not_judged {
-                out.push(format!("     not judged: {why}"));
+                out(format!("     not judged: {why}"))?;
             }
             for hole in &unit.failed_holes {
-                out.push(format!(
+                out(format!(
                     "     hole [{}, {}): failed and never re-archived ({})",
                     hole.start,
                     hole.end,
                     hole.failed_batches.join(", ")
-                ));
+                ))?;
             }
             for hole in &unit.unexplained_holes {
                 let why = if unit.unit.contiguous() {
@@ -1473,80 +1574,134 @@ impl AuditReport {
                 } else {
                     "no records archived (compaction or transaction markers can leave such gaps)"
                 };
-                out.push(format!("     gap [{}, {}): {why}", hole.start, hole.end));
+                out(format!("     gap [{}, {}): {why}", hole.start, hole.end))?;
             }
             for hole in &unit.unproven {
-                out.push(format!(
+                out(format!(
                     "     unproven [{}, {}): a stretch a window spanning a rotation may have \
                      read; the ledger does not record whether it did (a skip by a release \
                      before #564 looks the same)",
                     hole.start,
                     bound(hole.end)
-                ));
+                ))?;
             }
             for pending in &unit.pending {
-                out.push(format!(
+                out(format!(
                     "     pending [{}, {}): {} is {}",
                     pending.start,
                     pending.end,
                     pending.batch_id,
                     pending.state.as_str()
-                ));
+                ))?;
             }
         }
-        self.orphan_lines(&mut out);
+        self.orphan_lines(out)?;
         match &self.storage {
-            None => out.push("storage: not checked (pass --check-storage)".into()),
-            Some(findings) if findings.is_empty() => {
-                out.push("storage: every committed object and manifest is present".into())
+            None => out("storage: not checked (pass --check-storage)".into())?,
+            Some(findings) if findings.is_empty() && self.complete() => {
+                out("storage: every committed object and manifest is present".into())?
             }
             Some(findings) => {
                 for finding in findings {
-                    out.push(format!(
-                        "FAIL storage {} ({}): {}",
-                        finding.uri, finding.batch_id, finding.problem
-                    ));
+                    out(match finding.count {
+                        Some(count) => {
+                            format!(
+                                "FAIL storage {count} committed batch(es): {}",
+                                finding.problem
+                            )
+                        }
+                        None => format!(
+                            "FAIL storage {} ({}): {}",
+                            finding.uri, finding.batch_id, finding.problem
+                        ),
+                    })?;
                 }
             }
         }
-        out.push(if self.passed() {
-            "coverage audit PASSED".into()
-        } else {
-            "coverage audit FAILED".into()
-        });
-        out
+        if let Some(stop) = &self.storage_incomplete {
+            // All of them, when a digest could not be read after the last page.
+            let rest = if stop.checked < stop.of {
+                ". Nothing is known about the rest; run the audit again"
+            } else {
+                ""
+            };
+            out(format!(
+                "storage: INCOMPLETE: {} of {} committed batch(es) checked, then the check \
+                 stopped: {}{rest}",
+                stop.checked, stop.of, stop.error
+            ))?;
+        }
+        out(self.verdict().into())
     }
 
-    fn orphan_lines(&self, out: &mut Vec<String>) {
+    /// [`Self::write_lines`], collected.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        // Pushing a line does not fail, so nothing here does.
+        let _ = self.write_lines(&mut |line| {
+            lines.push(line);
+            Ok(())
+        });
+        lines
+    }
+
+    /// The report as [`crate::report::pretty`] prints it, given to `out` in
+    /// pieces: the units are serialised one at a time, not as one tree
+    /// (#736).
+    pub fn write_json(
+        mut self,
+        out: &mut dyn FnMut(&str) -> Result<(), VtopError>,
+    ) -> Result<(), VtopError> {
+        const NO_UNITS: &str = "\n  \"units\": []";
+        let units = std::mem::take(&mut self.units);
+        // A line break in a string is escaped and a nested key is indented
+        // further, so this is the report's own key and nothing else.
+        let text = crate::report::pretty(&self)?;
+        let at = text.find(NO_UNITS).ok_or_else(|| {
+            VtopError::Other("the audit report has no `units` to print".to_owned())
+        })?;
+        let (before, rest) = text.split_at(at + NO_UNITS.len() - "[]".len());
+        out(before)?;
+        let mut rows = JsonRows::nested();
+        for unit in units {
+            out(&rows.row(&unit)?)?;
+        }
+        out(rows.end())?;
+        out(&rest["[]".len()..])
+    }
+
+    fn orphan_lines(
+        &self,
+        out: &mut dyn FnMut(String) -> Result<(), VtopError>,
+    ) -> Result<(), VtopError> {
         let orphans = &self.orphans;
         if orphans.count == 0 {
-            out.push("unreferenced objects: none".into());
-            return;
+            return out("unreferenced objects: none".into());
         }
-        out.push(format!(
+        out(format!(
             "unreferenced objects: {} object(s), {} recorded byte(s), uploaded by a failed, \
              replay-required or superseded attempt and named by no committed row. This is \
              storage cost, never loss, and does not change the verdict. Nothing was deleted \
              (under Object Lock an object stays until its retention date). An object whose \
              ledger row a power loss rolled back is in no row and is not listed",
             orphans.count, orphans.size_bytes
-        ));
+        ))?;
         for source in &orphans.sources {
             let kinds: Vec<String> = source
                 .by_kind
                 .iter()
                 .map(|(kind, count)| format!("{kind} {count}"))
                 .collect();
-            out.push(format!(
+            out(format!(
                 "     {} {}: {} object(s), {} byte(s) ({})",
                 source.source_type.as_str(),
                 source.source_name,
                 source.count,
                 source.size_bytes,
                 kinds.join(", ")
-            ));
+            ))?;
             for object in &source.objects {
-                out.push(format!(
+                out(format!(
                     "          {} {} ({}){}",
                     object.kind.as_str(),
                     object.uri,
@@ -1554,16 +1709,16 @@ impl AuditReport {
                     object
                         .size_bytes
                         .map_or(String::new(), |size| format!(", {size} byte(s)"))
-                ));
+                ))?;
             }
         }
-        out.push(match &orphans.next_after {
+        out(match &orphans.next_after {
             Some(after) => format!(
                 "     listed {} of {}; for the next page pass --orphans-after {after}",
                 orphans.listed, orphans.count
             ),
             None => format!("     listed {} of {}", orphans.listed, orphans.count),
-        });
+        })
     }
 
     /// The audit as a Prometheus text-format file, for a node exporter's
@@ -1650,7 +1805,12 @@ impl AuditReport {
                 ));
             }
         }
-        let storage = self.storage.as_ref().map_or(-1, |f| f.len() as i64);
+        // 0 says that every object is there, which a check that stopped
+        // cannot say; what it did find, it counts.
+        let storage = match &self.storage {
+            Some(found) if self.complete() || !found.is_empty() => found.len() as i64,
+            _ => -1,
+        };
         out.push_str(
             "# HELP vtop_coverage_audit_storage_findings Committed objects or manifests missing or \
              of the wrong size (-1: not checked)\n# TYPE vtop_coverage_audit_storage_findings gauge\n",
@@ -1691,6 +1851,11 @@ pub fn write_textfile(path: &Path, text: &str) -> Result<(), VtopError> {
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod scan_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1945,6 +2110,7 @@ mod tests {
             digest_rows: 0,
             digest_files: 0,
             storage: None,
+            storage_incomplete: None,
             orphans: OrphanReport::default(),
         }
         .lines();
@@ -2233,7 +2399,8 @@ mod tests {
         wrong_size.batch_id = "wrong-size".into();
         wrong_size.object_size_bytes = Some(11);
 
-        let findings = check_storage(&backend, &[present, no_uris, missing, wrong_size]).await;
+        let found = probe(&backend, &[present, no_uris, missing, wrong_size]).await;
+        let findings: Vec<_> = found.unnamed.into_iter().chain(found.probed).collect();
         let of = |id: &str| findings.iter().filter(|f| f.batch_id == id).count();
         assert_eq!(of("present"), 0, "{findings:?}");
         assert_eq!(of("no-uris"), 2, "{findings:?}");
@@ -2680,6 +2847,7 @@ mod tests {
                 bytes("c", Committed, 20, 30),
             ]),
             storage: None,
+            storage_incomplete: None,
             orphans: OrphanReport::default(),
         };
         let text = report.prometheus_text(1_700_000_000);
@@ -2896,6 +3064,7 @@ mod tests {
             digest_files: 0,
             units: Vec::new(),
             storage: None,
+            storage_incomplete: None,
             orphans: orphaned,
         };
         assert!(report.passed(), "an orphan is not lost data");
@@ -2926,6 +3095,7 @@ mod tests {
             digest_files: 0,
             units: audit(rows.clone()),
             storage: None,
+            storage_incomplete: None,
             orphans: orphans(
                 &rows,
                 &OrphanOptions {
@@ -2960,6 +3130,7 @@ mod tests {
             digest_files: 0,
             units: Vec::new(),
             storage: None,
+            storage_incomplete: None,
             orphans: kafka_only,
         }
         .prometheus_text(1);

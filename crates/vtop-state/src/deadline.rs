@@ -17,9 +17,10 @@
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
 use crate::models::{BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset};
-use crate::store::StateStore;
+use crate::store::{BatchVisitor, StateStore};
 use async_trait::async_trait;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
@@ -60,12 +61,16 @@ impl DeadlineStore {
     ) -> Result<T, VtopError> {
         match tokio::time::timeout(limit, call).await {
             Ok(result) => result,
-            Err(_) => Err(VtopError::State(format!(
-                "state store {operation} did not complete within {limit:?}: no answer \
-                 (blackholed connection, failover in progress?). The request's outcome is unknown"
-            ))),
+            Err(_) => Err(expired(operation, limit)),
         }
     }
+}
+
+fn expired(operation: &'static str, limit: Duration) -> VtopError {
+    VtopError::State(format!(
+        "state store {operation} did not complete within {limit:?}: no answer \
+         (blackholed connection, failover in progress?). The request's outcome is unknown"
+    ))
 }
 
 #[async_trait]
@@ -169,6 +174,49 @@ impl StateStore for DeadlineStore {
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.within("list_batches", self.scan, self.inner.list_batches())
             .await
+    }
+
+    /// Bounded by progress, not by its whole length: the read fails when no
+    /// row arrived for one scan deadline. The time `visit` takes is between
+    /// two waits for the store, so a slow visitor does not expire it, and a
+    /// ledger that needs longer than one deadline to read is read while its
+    /// rows keep coming.
+    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
+        let visited = AtomicU64::new(0);
+        let mut counted = |row: BatchRecord| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            visit(row)
+        };
+        let mut read = self.inner.for_each_batch(&mut counted);
+        let mut before = 0;
+        loop {
+            if let Ok(result) = tokio::time::timeout(self.scan, &mut read).await {
+                return result;
+            }
+            let now = visited.load(Ordering::Relaxed);
+            if now == before {
+                return Err(expired("for_each_batch", self.scan));
+            }
+            before = now;
+        }
+    }
+
+    async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
+        self.within(
+            "batch_ids_newest_first",
+            self.scan,
+            self.inner.batch_ids_newest_first(),
+        )
+        .await
+    }
+
+    async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "batches_by_ids",
+            self.scan,
+            self.inner.batches_by_ids(batch_ids),
+        )
+        .await
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -303,8 +351,13 @@ mod tests {
     use crate::sqlite_store::SqliteStateStore;
 
     /// A ledger that accepts every request and never answers: the blackholed
-    /// Postgres of a failover.
-    struct Silent;
+    /// Postgres of a failover. A read of every row first yields `rows` rows,
+    /// one each `every`.
+    #[derive(Default)]
+    struct Silent {
+        rows: u32,
+        every: Duration,
+    }
 
     macro_rules! never {
         () => {
@@ -363,6 +416,13 @@ mod tests {
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
+        async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
+            for row in 0..self.rows {
+                tokio::time::sleep(self.every).await;
+                visit(crate::test_battery::sample_record(&format!("row-{row}")))?;
+            }
+            never!()
+        }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
@@ -393,7 +453,7 @@ mod tests {
         }
     }
 
-    fn expired(result: Result<impl std::fmt::Debug, VtopError>, operation: &str) {
+    fn assert_expired(result: Result<impl std::fmt::Debug, VtopError>, operation: &str) {
         match result {
             Err(VtopError::State(message)) => assert!(
                 message.contains(operation) && message.contains("did not complete within"),
@@ -409,57 +469,66 @@ mod tests {
     /// would fail the test by never finishing rather than by being slow.
     #[tokio::test(start_paused = true)]
     async fn a_silent_store_cannot_hang_any_request() {
-        let store = DeadlineStore::new(Box::new(Silent), Duration::from_secs(5));
+        let store = DeadlineStore::new(Box::new(Silent::default()), Duration::from_secs(5));
         let rec = crate::test_battery::sample_record("deadline-1");
-        expired(store.save_batch_state(&rec).await, "save_batch_state");
-        expired(
+        assert_expired(store.save_batch_state(&rec).await, "save_batch_state");
+        assert_expired(
             store
                 .update_batch_state("b", BatchState::Sealed, &BatchPatch::default())
                 .await,
             "update_batch_state",
         );
-        expired(store.get_batch("b").await, "get_batch");
-        expired(store.mark_failed("b", "x").await, "mark_failed");
-        expired(
+        assert_expired(store.get_batch("b").await, "get_batch");
+        assert_expired(store.mark_failed("b", "x").await, "mark_failed");
+        assert_expired(
             store
                 .mark_verified("b", crate::VerificationClass::Strong)
                 .await,
             "mark_verified",
         );
-        expired(
+        assert_expired(
             store.mark_source_committed("b").await,
             "mark_source_committed",
         );
         // The scans.
-        expired(
+        assert_expired(
             store.claim_incomplete_batches("o", "n", "l").await,
             "claim_incomplete_batches",
         );
-        expired(
+        assert_expired(
             store.max_committed_end_bytes(SourceType::File).await,
             "max_committed_end_bytes",
         );
-        expired(
+        assert_expired(
             store.committed_kafka_offsets().await,
             "committed_kafka_offsets",
         );
-        expired(
+        assert_expired(
             store.committed_cursors_by_file(SourceType::File).await,
             "committed_cursors_by_file",
         );
-        expired(store.list_batches().await, "list_batches");
-        expired(
+        assert_expired(store.list_batches().await, "list_batches");
+        assert_expired(
+            store.for_each_batch(&mut |_| Ok(())).await,
+            "for_each_batch",
+        );
+        assert_expired(
+            store.batch_ids_newest_first().await,
+            "batch_ids_newest_first",
+        );
+        assert_expired(store.batches_by_ids(&["b".into()]).await, "batches_by_ids");
+        assert_expired(
             store.list_incomplete_batches().await,
             "list_incomplete_batches",
         );
-        expired(store.list_failed_batches().await, "list_failed_batches");
-        expired(
+        assert_expired(store.list_failed_batches().await, "list_failed_batches");
+        assert_expired(
             store
                 .committed_batches_with_digest(SourceType::File, "/a.log", "aa")
                 .await,
             "committed_batches_with_digest",
         );
-        expired(
+        assert_expired(
             store
                 .prune_committed_history("2000-01-01T00:00:00Z", 1)
                 .await,
@@ -471,13 +540,39 @@ mod tests {
     /// it: a scan that takes longer than a point read must not fail startup.
     #[tokio::test(start_paused = true)]
     async fn a_scan_gets_ten_times_the_single_row_deadline() {
-        let store = DeadlineStore::new(Box::new(Silent), Duration::from_secs(5));
+        let store = DeadlineStore::new(Box::new(Silent::default()), Duration::from_secs(5));
         let started = tokio::time::Instant::now();
         let _ = store.get_batch("b").await;
         assert_eq!(started.elapsed(), Duration::from_secs(5));
         let started = tokio::time::Instant::now();
         let _ = store.list_batches().await;
         assert_eq!(started.elapsed(), Duration::from_secs(50));
+    }
+
+    /// A read of every row (#736) is judged by whether rows keep coming, and
+    /// a connection that dies in the middle of it must not hang it either.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_every_row_expires_when_its_rows_stop_coming() {
+        let point = Duration::from_secs(5);
+        let scan = point * SCAN_FACTOR;
+        let every = Duration::from_secs(40);
+        // Eight scan deadlines of rows, none of them a deadline apart.
+        let store = DeadlineStore::new(Box::new(Silent { rows: 10, every }), point);
+        let started = tokio::time::Instant::now();
+        let mut seen = 0;
+        let result = store
+            .for_each_batch(&mut |_| {
+                seen += 1;
+                Ok(())
+            })
+            .await;
+        assert_expired(result, "for_each_batch");
+        assert_eq!(seen, 10, "a read whose rows keep coming was cut short");
+        let silent = started.elapsed() - every * 10;
+        assert!(
+            silent <= scan * 2,
+            "the read hung {silent:?} after its last row"
+        );
     }
 
     /// The wrapper must be invisible to a store that answers.

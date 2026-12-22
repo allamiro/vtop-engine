@@ -16,6 +16,7 @@ use crate::models::{
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
+use std::collections::HashSet;
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::SourceType;
@@ -167,6 +168,9 @@ pub(crate) fn require_class_only_at_verified(
         _ => Ok(()),
     }
 }
+
+/// What [`StateStore::for_each_batch`] gives each row to.
+pub type BatchVisitor<'a> = dyn FnMut(BatchRecord) -> Result<(), VtopError> + Send + 'a;
 
 /// A durable, replay-safe ledger of batch state transitions.
 ///
@@ -326,6 +330,47 @@ pub trait StateStore: Send + Sync {
 
     /// All batches, newest first.
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
+
+    /// Every row of [`StateStore::list_batches`], in its order and from one
+    /// statement, given to `visit` one at a time (#736). What `visit` sees is
+    /// the ledger at one instant, as the list is, without the whole of it in
+    /// memory: both SQL stores hold a few rows at once.
+    ///
+    /// `visit` is not async on purpose. The statement stays open until the
+    /// last row was visited, and with it the snapshot that keeps SQLite from
+    /// resetting its WAL and PostgreSQL from vacuuming. A caller keeps what it
+    /// needs of each row, and prints it, or asks another store about it, after
+    /// this call has returned.
+    ///
+    /// The first error, the store's or `visit`'s, ends the read and is
+    /// returned. The rows visited before it are a part of the ledger, so
+    /// nothing may be concluded from them.
+    ///
+    /// The default reads the whole list first; a store that can stream
+    /// overrides it, and a store that wraps another forwards it.
+    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
+        for row in self.list_batches().await? {
+            visit(row)?;
+        }
+        Ok(())
+    }
+
+    /// The ids of [`StateStore::list_batches`], in its order. With
+    /// [`StateStore::batches_by_ids`] a caller goes through the ledger a page
+    /// at a time, with no statement open between the pages (#736).
+    async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
+        let rows = self.list_batches().await?;
+        Ok(rows.into_iter().map(|row| row.batch_id).collect())
+    }
+
+    /// The rows with these ids, in no particular order. An id with no row is
+    /// left out: a prune may have deleted it since the caller read the id.
+    async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
+        let wanted: HashSet<&str> = batch_ids.iter().map(String::as_str).collect();
+        let mut rows = self.list_batches().await?;
+        rows.retain(|row| wanted.contains(row.batch_id.as_str()));
+        Ok(rows)
+    }
 
     /// Batches that have entered the store but reached neither terminal state
     /// (`SOURCE_COMMITTED`, `SUPERSEDED`) — the recovery work-list.

@@ -97,6 +97,7 @@ pub async fn run_all(store: &dyn StateStore) {
     committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store).await;
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
+    reads_a_row_or_a_page_at_a_time_give_the_whole_list(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
@@ -625,6 +626,150 @@ pub async fn every_read_path_returns_whole_rows(store: &dyn StateStore) {
         .committed_batches_with_digest(SourceType::Kafka, "app_events", "reads-digest")
         .await
         .unwrap();
+}
+
+/// Every row `for_each_batch` gives, in its order.
+async fn visited(store: &dyn StateStore) -> Vec<BatchRecord> {
+    let mut rows = Vec::new();
+    store
+        .for_each_batch(&mut |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    rows
+}
+
+/// A row's whole content, for comparing two reads of it.
+fn text(row: &BatchRecord) -> String {
+    serde_json::to_string(row).unwrap()
+}
+
+/// #736: the reads that do not hold the whole ledger give what
+/// `list_batches` gives. Rows with an equal `created_at` have no defined
+/// order on PostgreSQL, so the order is compared by that column here; the
+/// SQLite tests hold it to the row.
+async fn reads_a_row_or_a_page_at_a_time_give_the_whole_list(store: &dyn StateStore) {
+    // A failed row, so that not every row looks alike, and ids that a
+    // database collation may order differently from their bytes.
+    for id in ["Page-B", "page-a", "page_C", "page-\u{e9}"] {
+        store.save_batch_state(&sample_record(id)).await.unwrap();
+    }
+    store.mark_failed("page-a", "upload failed").await.unwrap();
+
+    let list = store.list_batches().await.unwrap();
+    let mut whole: Vec<String> = list.iter().map(text).collect();
+    whole.sort();
+    let sorted = |rows: &[BatchRecord]| {
+        let mut rows: Vec<String> = rows.iter().map(text).collect();
+        rows.sort();
+        rows
+    };
+
+    let rows = visited(store).await;
+    assert_eq!(sorted(&rows), whole, "for_each_batch");
+    let created = |rows: &[BatchRecord]| -> Vec<String> {
+        rows.iter().map(|row| row.created_at.clone()).collect()
+    };
+    assert_eq!(created(&rows), created(&list), "for_each_batch: the order");
+
+    // An error of the visitor ends the read and comes back as it is, and the
+    // connection it was reading from can be used again (an in-memory SQLite
+    // ledger has one).
+    for _ in 0..8 {
+        let mut seen = 0;
+        let stopped = store
+            .for_each_batch(&mut |_| {
+                seen += 1;
+                Err(vtop_core::errors::VtopError::Other("test: enough".into()))
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!((seen, stopped.contains("test: enough")), (1, true));
+    }
+
+    let ids = store.batch_ids_newest_first().await.unwrap();
+    let by_id: std::collections::HashMap<&str, &BatchRecord> = list
+        .iter()
+        .map(|row| (row.batch_id.as_str(), row))
+        .collect();
+    let ids_created: Vec<String> = ids
+        .iter()
+        .map(|id| by_id[id.as_str()].created_at.clone())
+        .collect();
+    assert_eq!(ids_created, created(&list), "batch_ids_newest_first");
+    let distinct: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(distinct.len(), list.len(), "an id twice, or one missing");
+
+    assert!(store.batches_by_ids(&[]).await.unwrap().is_empty());
+    let asked = vec![
+        "page-a".to_owned(),
+        "no-such-row".to_owned(),
+        "page-\u{e9}".to_owned(),
+    ];
+    let found = store.batches_by_ids(&asked).await.unwrap();
+    assert_eq!(
+        sorted(&found),
+        sorted(&[by_id["page-a"].clone(), by_id["page-\u{e9}"].clone()]),
+        "batches_by_ids leaves an id with no row out"
+    );
+    assert_eq!(sorted(&store.batches_by_ids(&ids).await.unwrap()), whole);
+}
+
+/// #736: `for_each_batch` gives the ledger of one instant, however the
+/// ledger changes while it is read. `change` runs after the first row, on
+/// another connection, and must have committed when it returns: it deletes
+/// `instant-0`, fails `instant-1` and inserts `instant-new`. Call it on a
+/// store that [`seed_an_instant`] has written to.
+pub async fn a_read_of_every_row_is_one_instant(
+    store: &dyn StateStore,
+    change: &mut (dyn FnMut() + Send),
+) {
+    let before: Vec<String> = store
+        .list_batches()
+        .await
+        .unwrap()
+        .iter()
+        .map(text)
+        .collect();
+    let mut rows = Vec::new();
+    store
+        .for_each_batch(&mut |row| {
+            if rows.is_empty() {
+                change();
+            }
+            rows.push(text(&row));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let after: Vec<String> = store
+        .list_batches()
+        .await
+        .unwrap()
+        .iter()
+        .map(text)
+        .collect();
+    let sorted = |mut rows: Vec<String>| {
+        rows.sort();
+        rows
+    };
+    let (before, after) = (sorted(before), sorted(after));
+    assert_ne!(before, after, "the change did not reach the ledger");
+    assert_eq!(sorted(rows), before, "a read that is not of one instant");
+}
+
+/// The rows [`a_read_of_every_row_is_one_instant`] reads: more than a driver
+/// buffers ahead of its reader.
+pub async fn seed_an_instant(store: &dyn StateStore) {
+    for row in 0..300 {
+        store
+            .save_batch_state(&sample_record(&format!("instant-{row}")))
+            .await
+            .unwrap();
+    }
 }
 
 /// The verified rows [`verification_class_before_restart`] leaves, and the
