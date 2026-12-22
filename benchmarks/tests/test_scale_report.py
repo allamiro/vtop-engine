@@ -7,6 +7,7 @@ tested"; and with no run the page says what is not measured, with no number. The
 committed page to what the committed runs produce (the drift check CI also runs) and check its wiring.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -336,6 +337,58 @@ def test_main_exits_2_on_a_refusal_and_writes_nothing(repo, capsys):
 # ------------------------------------------------------------------ the measured rows
 
 
+def edit_environment(run_dir, edit):
+    path = os.path.join(run_dir, schema.ENVIRONMENT)
+    with open(path) as handle:
+        env = json.load(handle)
+    edit(env)
+    harness.write_json(path, env)
+
+
+@pytest.mark.parametrize(
+    "binary, why",
+    [
+        ({"released": False, "source": "built from commit abc, not a release"}, "built from commit abc"),
+        ({}, "of unstated origin"),
+    ],
+)
+def test_refuses_a_committed_run_of_an_unreleased_build(repo, binary, why):
+    run_dir = write_run(repo)
+    edit_environment(run_dir, lambda env: (env.update(ledger={"kind": "sqlite"}), env["vtopctl"].update(binary)))
+    commit(repo)
+    with pytest.raises(report.Refused, match=why):
+        report.write_page(repo)
+    edit_environment(run_dir, lambda env: env["vtopctl"].update(released=True, source="release archive x"))
+    commit(repo)
+    report.write_page(repo)
+
+
+def test_a_measured_ledger_or_store_is_no_longer_listed_as_not_measured(repo):
+    write_run(repo)
+    other = write_run(repo, run_id="scale-files-b")
+    loopback = {
+        "ledger": {"kind": "postgres", "version": "18.1", "loopback": True},
+        "store": {"kind": "s3", "loopback": True},
+    }
+    edit_environment(other, lambda env: (env.update(loopback), env["vtopctl"].update(released=True)))
+    commit(repo)
+    report.write_page(repo)
+    gap = page(repo).split("## Not measured yet")[1]
+    assert "a PostgreSQL ledger" not in gap and "S3 or other networked store" not in gap
+    # Loopback is not a network, and a server on the engine's own host is not a remote one.
+    assert "a PostgreSQL server on another host, or an S3 or other store reached over a network." in gap
+    assert "(0.5 s with a PostgreSQL ledger)" in page(repo)
+
+
+def test_a_kill_at_the_runs_memory_limit_is_out_of_memory_and_names_the_limit(repo):
+    run_dir = oom_run(repo, peak=int(11.8 * GIB))
+    edit_environment(run_dir, lambda env: env["host"].update(memory_limit_bytes=12 * GIB))
+    commit(repo)
+    report.write_page(repo)
+    assert "ran out of memory" in failures_section(page(repo))
+    assert "under a memory limit of 12.0 GiB (98%)" in failures_section(page(repo))
+
+
 def table_rows(text):
     return [
         line
@@ -356,7 +409,7 @@ def test_every_row_cites_its_committed_csv_and_states_its_range(repo):
         what, measured, conditions, tested, not_tested, source = cells
         assert tested == "100,000 files of 4.0 KiB (390.6 MiB)"
         assert not_tested.startswith("more than 100,000 files or 390.6 MiB")
-        assert report.NOT_VARIED in not_tested
+        assert not_tested.endswith("; a PostgreSQL ledger; an S3 or other networked store")
         assert re.search(
             r"\]\(\.\./\.\./benchmarks/scale/results/scale-files-a/(steps|points)\.csv\), point 2$", source
         ), source

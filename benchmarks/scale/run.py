@@ -8,7 +8,8 @@
     python3 benchmarks/scale/run.py --check benchmarks/scale/results/<run-id>          # is the run complete?
 
 Each point is a fresh work directory: `files` source files of `file_bytes` each (128-byte lines, so a size
-fixes the line count), `files_per_dir` to a directory, a new SQLite ledger and a new `localfs` store. The
+fixes the line count), `files_per_dir` to a directory, a new SQLite ledger and a new `localfs` store, or with
+`--ledger postgres` a new PostgreSQL database and with `--store s3` a new bucket (`backends.py`). The
 harness drives the released or built `vtopctl` (`--vtopctl`, else `VTOPCTL_BIN`, else
 `target/release/vtopctl`; it never builds one) and never imports engine code. For each point it measures,
 each as its own process:
@@ -35,14 +36,15 @@ the plan's later points and exits 1 at the end; the page's "tested up to" is the
 step passed, and a larger failed point is named beside it.
 
 The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
-poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing with the ledger to 10 s at a
-million (`poll_seconds`); each archive row's detail names its interval.
+poll's own query time; the interval is 0.1 s at 10,000 files or fewer (0.5 s with a PostgreSQL ledger), growing
+with the ledger to 10 s at a million (`poll_seconds`); each archive row's detail names its interval.
 
 Refused, exit 2, before any file is written: no executable `vtopctl`, or one whose `--version` fails; an
 unknown profile; a point above 1,000,000 files or 4 GiB a file, or a size that is not a whole number of lines;
 a run directory that already exists (a run is never overwritten); less free space or fewer free inodes than
-the largest point needs (`--dry-run` prints both); and a Python whose SQLite has no JSON functions (the
-completion poll reads the ledger's progress JSON).
+the largest point needs, or with `--keep-work` all of them (`--dry-run` prints both); a PostgreSQL or S3
+server that is not named, or a PostgreSQL server that does not answer; and a Python whose SQLite has no JSON
+functions (the completion poll reads the ledger's progress JSON).
 
 Results: `results/<run-id>/environment.json`, `points.csv`, `steps.csv` (schema in `schema.py`), and
 `logs/` with the tail of a failed step's output. Nothing here commits: a run is committed by hand in a data
@@ -77,6 +79,7 @@ if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
 from compare_common import hostmeta  # noqa: E402
+from scale import backends as be  # noqa: E402
 from scale import schema  # noqa: E402
 
 PROFILES = os.path.join(HERE, "profiles.json")
@@ -178,19 +181,23 @@ def space_needed(files: int, file_bytes: int, files_per_dir: int) -> tuple[int, 
     return needed_bytes, needed_inodes
 
 
+def plan_space(the_plan: dict[str, Any], keep_work: bool = False) -> tuple[int, int]:
+    """(bytes, inodes) the plan needs at most: its largest point, since points run one at a time and each is
+    removed after, or with `keep_work` all of them together."""
+    each = [space_needed(p["files"], p["file_bytes"], the_plan["files_per_dir"]) for p in the_plan["points"]]
+    total = sum if keep_work else max
+    return total(point[0] for point in each), total(point[1] for point in each)
+
+
 def check_space(
     work_root: str,
     the_plan: dict[str, Any],
     disk_usage: Callable[[str], Any] = shutil.disk_usage,
     statvfs: Callable[[str], Any] = os.statvfs,
+    keep_work: bool = False,
 ) -> dict[str, Any]:
-    """Refuse when the largest point does not fit; points run one at a time and each is removed after."""
-    need_bytes = max(
-        space_needed(p["files"], p["file_bytes"], the_plan["files_per_dir"])[0] for p in the_plan["points"]
-    )
-    need_inodes = max(
-        space_needed(p["files"], p["file_bytes"], the_plan["files_per_dir"])[1] for p in the_plan["points"]
-    )
+    """Refuse when the plan does not fit (`plan_space`)."""
+    need_bytes, need_inodes = plan_space(the_plan, keep_work)
     free = disk_usage(work_root).free
     vfs = statvfs(work_root)
     # A filesystem with no inode table (btrfs, some overlays) reports zero inodes in all: not a limit.
@@ -201,9 +208,10 @@ def check_space(
     if free_inodes is not None and free_inodes < need_inodes:
         problems.append(f"{free_inodes:,} inodes free, {need_inodes:,} needed")
     if problems:
+        what = "every point, kept" if keep_work else "the largest point"
         raise Refused(
-            f"{work_root} is too small for the largest point: {'; '.join(problems)}. Name a larger "
-            f"--work-root, or a smaller profile"
+            f"{work_root} is too small for {what}: {'; '.join(problems)}. Name a larger --work-root, or a "
+            f"smaller profile"
         )
     return {"free_bytes": free, "free_inodes": free_inodes, "needed_bytes": need_bytes, "needed_inodes": need_inodes}
 
@@ -267,13 +275,16 @@ def source_glob(src: str) -> str:
     return os.path.join(src, "d*", "f*.log")
 
 
-def engine_config(work: str) -> str:
-    """The engine's config.yaml for a point under `work`. JSON strings are YAML strings, so a path is quoted."""
+def engine_config(work: str, ledger: Any = None, store: Any = None) -> str:
+    """The engine's config.yaml for a point under `work`, on a SQLite ledger and a localfs store unless others
+    are given. JSON strings are YAML strings, so a path is quoted."""
     q = json.dumps
+    ledger = ledger or be.SqliteLedger(os.path.join(work, "state.db"))
+    store = store or be.LocalStore(os.path.join(work, "store"))
     return (
         "engine:\n"
         "  name: scale\n"
-        f"  state_store: {q('sqlite://' + os.path.join(work, 'state.db'))}\n"
+        f"  state_store: {ledger.config()}\n"
         f"  work_dir: {q(os.path.join(work, 'engine'))}\n"
         f"  ledger_digest_dir: {q(os.path.join(work, 'digests'))}\n"
         "batching:\n"
@@ -286,9 +297,7 @@ def engine_config(work: str) -> str:
         "    enabled: true\n"
         f"    paths: [{q(source_glob(os.path.join(work, 'src')))}]\n"
         "upload:\n"
-        "  backend: localfs\n"
-        "  bucket: scale\n"
-        f"  local_path: {q(os.path.join(work, 'store'))}\n"
+        f"{store.config()}"
         "partitioning: {}\n"
     )
 
@@ -355,26 +364,6 @@ def measure(argv: list[str], timeout: float, stdout_path: str, stderr_path: str)
     return Measured(code, wall, rss_bytes(usage.ru_maxrss), usage.ru_utime, usage.ru_stime, timed_out)
 
 
-def covered_files(db: str, file_bytes: int) -> int:
-    """Files the ledger shows committed to their end. 0 while the ledger does not exist or is busy."""
-    if not os.path.exists(db):
-        return 0
-    try:
-        conn = sqlite3.connect(db, timeout=10)
-        try:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM (SELECT source_name FROM batches "
-                "WHERE source_type = 'file' AND state = 'source_committed' GROUP BY source_name "
-                "HAVING MAX(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER)) >= ?)",
-                (file_bytes,),
-            ).fetchone()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return 0
-    return int(row[0])
-
-
 def poll_seconds(files: int) -> float:
     """The completion poll's interval: the poll is a GROUP BY over the whole ledger, so its cost grows with the
     ledger and the interval grows with it, files / 100,000 s, kept between 0.1 s (10,000 files or fewer) and
@@ -386,7 +375,7 @@ def poll_seconds(files: int) -> float:
 def archive(
     binary: str,
     cfg: str,
-    db: str,
+    ledger: Any,
     files: int,
     file_bytes: int,
     timeout: float,
@@ -395,7 +384,7 @@ def archive(
     stderr_path: str,
 ) -> tuple[Measured, str, bool]:
     """`vtopctl run` until every file is committed to its end, then SIGTERM. (measured, detail, ok)."""
-    interval = poll_seconds(files)
+    interval = max(ledger.min_poll_seconds, poll_seconds(files))
     covered = 0
     with open(stdout_path, "wb") as out, open(stderr_path, "wb") as err:
         start = time.monotonic()
@@ -409,7 +398,7 @@ def archive(
             if pid == proc.pid:
                 early = (status, usage)
                 break
-            covered = covered_files(db, file_bytes)
+            covered = ledger.covered(file_bytes)
             now = time.monotonic()
             # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
             # over the ledger) can run past it.
@@ -557,31 +546,6 @@ def judge(step: str, m: Measured, stdout_path: str, files: int, committed_rows: 
     raise ValueError(step)
 
 
-def ledger_counts(db: str) -> tuple[int, int]:
-    conn = sqlite3.connect(db, timeout=30)
-    try:
-        rows = conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
-        committed = conn.execute("SELECT COUNT(*) FROM batches WHERE state = 'source_committed'").fetchone()[0]
-    finally:
-        conn.close()
-    return int(rows), int(committed)
-
-
-def tree_size(root: str) -> tuple[int, int]:
-    count = size = 0
-    for directory, _dirs, names in os.walk(root):
-        for name in names:
-            path = os.path.join(directory, name)
-            if os.path.isfile(path) and not os.path.islink(path):
-                count += 1
-                size += os.path.getsize(path)
-    return count, size
-
-
-def _file_size(path: str) -> int:
-    return os.path.getsize(path) if os.path.exists(path) else 0
-
-
 def keep_tail(src: str, dest: str) -> None:
     try:
         with open(src, "rb") as handle:
@@ -608,16 +572,39 @@ COMMANDS = {
 }
 
 
+def migrate(binary: str, cfg: str) -> None:
+    """Install the schema in a point's new PostgreSQL database: the engine never does it by itself. Not measured."""
+    argv = [binary, "--log-level", LOG_LEVEL, "migrate", "--config", cfg]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300, env=_child_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise be.BackendError(f"vtopctl migrate did not run ({exc})") from exc
+    if proc.returncode != 0:
+        raise be.BackendError(
+            f"vtopctl migrate exited {proc.returncode}: {proc.stderr.strip()[-400:]} (a release's archive is built "
+            "without PostgreSQL; its container image has it)"
+        )
+
+
 def measure_point(
-    index: int, point: dict[str, int], the_plan: dict[str, Any], binary: str, work: str, run_dir: str
+    index: int,
+    point: dict[str, int],
+    the_plan: dict[str, Any],
+    binary: str,
+    work: str,
+    run_dir: str,
+    backends: be.Backends,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     files, file_bytes, per_dir = point["files"], point["file_bytes"], the_plan["files_per_dir"]
     step_timeout = float(the_plan["step_timeout_seconds"])
     os.makedirs(os.path.join(work, "logs"))
+    ledger, store = backends.ledger(work, index), backends.store(work, index)
     cfg = os.path.join(work, "config.yaml")
     with open(cfg, "w", encoding="utf-8") as handle:
-        handle.write(engine_config(work))
-    db = os.path.join(work, "state.db")
+        handle.write(engine_config(work, ledger, store))
+    ledger.prepare()
+    if ledger.kind == "postgres":
+        migrate(binary, cfg)
     started = time.monotonic()
     seed(os.path.join(work, "src"), files, file_bytes, per_dir)
     seed_seconds = time.monotonic() - started
@@ -657,18 +644,19 @@ def measure_point(
             continue
         if step == "archive":
             timeout = float(the_plan["archive_timeout_seconds"])
-            m, detail, ok = archive(binary, cfg, db, files, file_bytes, timeout, step_timeout, out, err)
+            m, detail, ok = archive(binary, cfg, ledger, files, file_bytes, timeout, step_timeout, out, err)
             record(step, "ok" if ok else "failed", detail, m, timeout)
             if not ok:
                 blocked = "skipped: the archive did not complete"
                 continue
-            rows, committed = ledger_counts(db)
-            objects, stored = tree_size(os.path.join(work, "store"))
+            rows, committed = ledger.counts()
+            db_bytes, wal_bytes = ledger.sizes()
+            objects, stored = store.size()
             sizes.update(
                 ledger_rows=rows,
                 committed_rows=committed,
-                state_db_bytes=_file_size(db),
-                state_wal_bytes=_file_size(db + "-wal"),
+                state_db_bytes=db_bytes,
+                state_wal_bytes="" if wal_bytes is None else wal_bytes,
                 store_files=objects,
                 store_bytes=stored,
             )
@@ -713,6 +701,25 @@ def memory_bytes() -> int | None:
         return None
 
 
+def memory_limit(cgroup_file: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup") -> int | None:
+    """The smallest cgroup v2 `memory.max` over this process, or None: a run started under a limit has less than
+    the host's memory, and its engine is killed at the limit."""
+    try:
+        with open(cgroup_file, encoding="ascii") as handle:
+            path = next(text.strip()[3:] for text in handle if text.startswith("0::"))
+    except (OSError, StopIteration, ValueError):
+        return None
+    limits = []
+    parts = [part for part in path.split("/") if part]
+    for depth in range(len(parts) + 1):
+        try:
+            with open(os.path.join(root, *parts[:depth], "memory.max"), encoding="ascii") as handle:
+                limits.append(int(handle.read()))
+        except (OSError, ValueError):  # no such file at the root; "max" is no limit
+            continue
+    return min(limits, default=None)
+
+
 def filesystem(path: str) -> str:
     """The filesystem type `path` is on (Linux, from /proc/self/mounts), else `unknown`."""
     best, kind = "", "unknown"
@@ -742,8 +749,16 @@ def harness_commit() -> str:
 
 
 def environment(
-    run_id: str, the_plan: dict[str, Any], identity: dict[str, str], work_root: str, space: dict[str, Any]
+    run_id: str,
+    the_plan: dict[str, Any],
+    identity: dict[str, Any],
+    work_root: str,
+    space: dict[str, Any],
+    backends: be.Backends,
+    shared_host: str | None = None,
 ) -> dict[str, Any]:
+    ledger, store = backends.describe()
+    limit = memory_limit()
     try:
         import resource
 
@@ -769,12 +784,17 @@ def environment(
             "work_free_bytes": space["free_bytes"],
             "work_free_inodes": space["free_inodes"],
             "open_files_limit": open_files,
+            **({"memory_limit_bytes": limit} if limit else {}),
+            **({"shared": shared_host} if shared_host else {}),
         },
+        "ledger": ledger,
+        "store": store,
         "vtopctl": identity,
-        "engine_config": engine_config("<work>"),
+        "engine_config": engine_config(
+            "<work>", backends.ledger("<work>", "<point>"), backends.store("<work>", "<point>")
+        ),
         "conditions": {
-            "ledger": "SQLite, one file per point, the engine's own settings (WAL)",
-            "store": "localfs on the work filesystem (no network, no S3)",
+            **backends.conditions(),
             "line_bytes": schema.LINE_BYTES,
             "files_per_dir": the_plan["files_per_dir"],
             "log_level": LOG_LEVEL,
@@ -813,24 +833,46 @@ def append_csv(path: str, columns: tuple[str, ...], rows: list[dict[str, Any]]) 
 
 
 def run(
-    the_plan: dict[str, Any], binary: str, results: str, run_id: str, work_root: str, keep_work: bool = False
+    the_plan: dict[str, Any],
+    binary: str,
+    results: str,
+    run_id: str,
+    work_root: str,
+    keep_work: bool = False,
+    backends: be.Backends | None = None,
+    build: dict[str, Any] | None = None,
+    shared_host: str | None = None,
 ) -> int:
+    backends = backends or be.Backends()
     run_dir = os.path.join(results, run_id)
     if os.path.exists(run_dir):
         raise Refused(f"{run_dir} exists; a run is never overwritten. Name another --run-id")
     check_sqlite_json()
-    space = check_space(work_root, the_plan)
-    identity = vtopctl_identity(binary)
+    space = check_space(work_root, the_plan, keep_work=keep_work)
+    identity = {**vtopctl_identity(binary), **(build or {})}
+    try:
+        env = environment(run_id, the_plan, identity, work_root, space, backends, shared_host)
+    except be.BackendError as exc:
+        raise Refused(str(exc)) from exc
     work_base = tempfile.mkdtemp(prefix="vtop-scale-", dir=work_root)
     os.makedirs(run_dir)
-    env = environment(run_id, the_plan, identity, work_root, space)
     write_json(os.path.join(run_dir, schema.ENVIRONMENT), env)
     failed = 0
     try:
         for index, point in enumerate(the_plan["points"]):
             work = os.path.join(work_base, f"point-{index}")
             print(f"[scale] point {index}: {point['files']:,} files x {point['file_bytes']:,} bytes", flush=True)
-            row, steps = measure_point(index, point, the_plan, binary, work, run_dir)
+            try:
+                row, steps = measure_point(index, point, the_plan, binary, work, run_dir, backends)
+            finally:
+                # Also when the point raised: its database would otherwise stay on the caller's server, with the
+                # file that names it already gone.
+                if not keep_work:
+                    try:
+                        backends.ledger(work, index).remove()
+                    except be.BackendError as exc:
+                        print(f"[scale] the point's database was left on the server: {exc}", file=sys.stderr)
+                    shutil.rmtree(work, ignore_errors=True)
             append_csv(os.path.join(run_dir, schema.POINTS), schema.POINT_COLUMNS, [row])
             append_csv(os.path.join(run_dir, schema.STEPS), schema.STEP_COLUMNS, steps)
             for s in steps:
@@ -839,8 +881,6 @@ def run(
                     flush=True,
                 )
             failed += row["outcome"] != "ok"
-            if not keep_work:
-                shutil.rmtree(work, ignore_errors=True)
     finally:
         if not keep_work:
             shutil.rmtree(work_base, ignore_errors=True)
@@ -876,6 +916,19 @@ def main(argv: list[str] | None = None) -> int:
         default=tempfile.gettempdir(),
         help="where each point's files, ledger and store are made (default: the temp dir)",
     )
+    parser.add_argument("--ledger", choices=be.LEDGERS, default="sqlite", help="the ledger (default: sqlite)")
+    parser.add_argument("--store", choices=be.STORES, default="localfs", help="the store (default: localfs)")
+    parser.add_argument("--s3-endpoint", metavar="URL", help="the S3 server, http(s)://host:port, for --store s3")
+    parser.add_argument("--ledger-note", metavar="TEXT", help="which PostgreSQL server, for the run's environment")
+    parser.add_argument("--store-note", metavar="TEXT", help="which S3 server, for the run's environment")
+    built = parser.add_mutually_exclusive_group()
+    built.add_argument("--release", metavar="TEXT", help="the binary is a published release's: which file or image")
+    built.add_argument(
+        "--unreleased", metavar="COMMIT", help="the binary was built from this commit: the sizing page refuses the run"
+    )
+    parser.add_argument(
+        "--shared-host", metavar="TEXT", help="the host is shared (say how): the page then states no throughput"
+    )
     parser.add_argument("--keep-work", action="store_true", help="keep each point's work directory")
     parser.add_argument("--dry-run", action="store_true", help="print the points and the space they need")
     parser.add_argument("--check", metavar="RUN_DIR", help="exit 0 when RUN_DIR is a complete run, else 2")
@@ -891,6 +944,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"{p['files']:>9,} files x {p['file_bytes']:>11,} bytes: up to {need_bytes / 1024**3:.1f} GiB "
                     f"and {need_inodes:,} inodes"
                 )
+            if args.keep_work:
+                need_bytes, need_inodes = plan_space(the_plan, keep_work=True)
+                print(f"every point, kept: up to {need_bytes / 1024**3:.1f} GiB and {need_inodes:,} inodes")
             return 0
         binary = resolve_vtopctl(args.vtopctl)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -899,9 +955,33 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(f"run id {run_id!r}: letters, digits, dot, dash and underscore only")
         if not os.path.isdir(args.work_root):
             raise Refused(f"--work-root {args.work_root} is not a directory")
-        return run(the_plan, binary, args.results, run_id, args.work_root, args.keep_work)
+        notes = {"ledger": args.ledger_note or "", "store": args.store_note or ""}
+        build: dict[str, Any] = {}
+        if args.release:
+            build = {"released": True, "source": args.release}
+        elif args.unreleased:
+            build = {"released": False, "source": f"built from commit {args.unreleased}, not a release"}
+        try:
+            backends = be.Backends(args.ledger, args.store, args.s3_endpoint, notes)
+        except be.BackendError as exc:
+            raise Refused(str(exc)) from exc
+        return run(
+            the_plan,
+            binary,
+            args.results,
+            run_id,
+            args.work_root,
+            args.keep_work,
+            backends,
+            build,
+            args.shared_host,
+        )
     except Refused as exc:
         print(f"scale refused: {exc}", file=sys.stderr)
+        return 2
+    except be.BackendError as exc:
+        # A ledger or store server failed after the first point started: the run directory stays, incomplete.
+        print(f"scale stopped: {exc}", file=sys.stderr)
         return 2
 
 

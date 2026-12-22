@@ -19,6 +19,8 @@ Refuses, exit 2, writing nothing:
 - a committed run whose files on disk differ from HEAD (staged, unstaged or untracked): the page must say
   what HEAD says;
 - a committed run that is not complete or not schema-valid (`schema.load_run`);
+- a committed run whose binary was built from a commit rather than taken from a published release, or whose
+  environment does not say which (runs from before the harness recorded it are the published v0.12.0-rc.4);
 - a row whose cited CSV is not a committed file, should the code that builds rows ever produce one.
 
 A run directory that is not committed is ignored, as every generator here does: the drift check is about HEAD.
@@ -68,8 +70,6 @@ STEP_NOUNS = {
     "audit_coverage_storage": "the coverage audit with storage (`audit-coverage --check-storage`)",
     "scrub": "the scrub (`vtopctl scrub`)",
 }
-# What the harness holds fixed, so no run says anything about it.
-NOT_VARIED = "a PostgreSQL ledger; an S3 or other networked store"
 
 # A step's exit code when a signal 9 ended it (`os.waitstatus_to_exitcode`). The harness sends SIGKILL only at a
 # deadline or when the engine outlives its SIGTERM, and says so in the detail ("timed out", "was killed"); a
@@ -168,10 +168,80 @@ def load_committed(repo: str) -> list[dict[str, Any]]:
             )
         check_unchanged(repo, rel)
         try:
-            runs.append(schema.load_run(os.path.join(repo, rel)))
+            run = schema.load_run(os.path.join(repo, rel))
         except schema.RunRefused as exc:
             raise Refused(f"committed run {rel} cannot be drawn: {exc}") from exc
+        reason = unreleased(run["environment"])
+        if reason:
+            raise Refused(f"committed run {rel} cannot be drawn: {reason}. The page states published releases only")
+        runs.append(run)
     return runs
+
+
+def unreleased(env: dict[str, Any]) -> str | None:
+    """Why the run's binary is not known to be a published release's, or None."""
+    binary = env["vtopctl"]
+    if "ledger" not in env or binary.get("released") is True:  # no `ledger`: from before either was recorded
+        return None
+    return f"its vtopctl is {binary.get('source') or 'of unstated origin (run.py --release or --unreleased)'}"
+
+
+# ------------------------------------------------------------------ the ledger and the store
+
+
+def _where(record: dict[str, Any]) -> str:
+    return " on the same host" if record.get("loopback") else ""
+
+
+def _note(record: dict[str, Any]) -> str:
+    return f" ({record['note']})" if record.get("note") else ""
+
+
+def ledger_text(env: dict[str, Any]) -> str:
+    if schema.ledger_kind(env) == "sqlite":
+        return "SQLite ledger"
+    record = env["ledger"]
+    return f"PostgreSQL {record.get('version', 'of unknown version')} ledger{_where(record)}{_note(record)}"
+
+
+def store_text(env: dict[str, Any]) -> str:
+    if schema.store_kind(env) == "localfs":
+        return f"localfs store on {(env.get('host') or {}).get('work_filesystem', 'unknown')}"
+    return f"S3 store{_where(env['store'])}{_note(env['store'])}"
+
+
+def not_varied(env: dict[str, Any]) -> str:
+    """What this run held fixed, so it says nothing about it."""
+    out = []
+    if schema.ledger_kind(env) == "sqlite":
+        out.append("a PostgreSQL ledger")
+    else:
+        out.append("a SQLite ledger")
+        if env["ledger"].get("loopback"):
+            out.append("a PostgreSQL server on another host")
+    if schema.store_kind(env) == "localfs":
+        out.append("an S3 or other networked store")
+    else:
+        out.append("a localfs store")
+        if env["store"].get("loopback"):
+            out.append("a store reached over a network")
+    return "; ".join(out)
+
+
+def never_varied(envs: list[dict[str, Any]]) -> list[str]:
+    """The ledgers and stores none of these runs measured."""
+    out = []
+    postgres = [env["ledger"] for env in envs if schema.ledger_kind(env) == "postgres"]
+    s3 = [env["store"] for env in envs if schema.store_kind(env) == "s3"]
+    if not postgres:
+        out.append("a PostgreSQL ledger")
+    elif all(record.get("loopback") for record in postgres):
+        out.append("a PostgreSQL server on another host")
+    if not s3:
+        out.append("an S3 or other networked store")
+    elif all(record.get("loopback") for record in s3):
+        out.append("an S3 or other store reached over a network")
+    return out
 
 
 # ------------------------------------------------------------------ formatting
@@ -217,9 +287,23 @@ def killed_from_outside(s: dict[str, Any]) -> bool:
     )
 
 
-def host_memory(env: dict[str, Any]) -> int | None:
-    mem = (env.get("host") or {}).get("memory_bytes")
+def _memory(env: dict[str, Any], key: str) -> int | None:
+    mem = (env.get("host") or {}).get(key)
     return mem if isinstance(mem, int) and mem > 0 else None
+
+
+def host_memory(env: dict[str, Any]) -> int | None:
+    """The memory the engine could have: the host's, or the run's cgroup limit when that is less."""
+    return min(filter(None, (_memory(env, "memory_bytes"), _memory(env, "memory_limit_bytes"))), default=None)
+
+
+def memory_words(env: dict[str, Any]) -> str:
+    mem = host_memory(env)
+    if mem is None:
+        return ""
+    if mem == _memory(env, "memory_bytes"):
+        return f"on a host with {fmt_bytes(mem)} of memory"
+    return f"under a memory limit of {fmt_bytes(mem)}"
 
 
 def out_of_memory(s: dict[str, Any], env: dict[str, Any]) -> bool:
@@ -242,7 +326,7 @@ def kill_figures(s: dict[str, Any], env: dict[str, Any]) -> str:
     if s["peak_rss_bytes"] is not None:
         text += f", at a peak RSS of {fmt_bytes(s['peak_rss_bytes'])}"
         if mem is not None:
-            text += f" on a host with {fmt_bytes(mem)} of memory ({s['peak_rss_bytes'] / mem:.0%})"
+            text += f" {memory_words(env)} ({s['peak_rss_bytes'] / mem:.0%})"
     if s["step"] == "archive":
         m = _ARCHIVE_COMMITTED.search(s["detail"])
         if m:
@@ -290,18 +374,21 @@ def conditions(env: dict[str, Any]) -> str:
         f"{cond.get('files_per_dir', '?'):,} files a directory"
         if isinstance(cond.get("files_per_dir"), int)
         else "files per directory not recorded",
-        "SQLite ledger",
-        f"localfs store on {host.get('work_filesystem', 'unknown')}",
+        ledger_text(env),
+        store_text(env),
         str(env.get("vtopctl", {}).get("version", "vtopctl version not recorded")),
     ]
     machine = [
         f"{host['cpus']} CPUs" if host.get("cpus") else "",
         f"{fmt_bytes(host['memory_bytes'])} RAM" if host.get("memory_bytes") else "",
+        f"the run limited to {fmt_bytes(host['memory_limit_bytes'])}" if host.get("memory_limit_bytes") else "",
         meta.get("instance_type", "") if meta.get("instance_type") not in (None, "", "unknown") else "",
         meta.get("cpu_model", "") if meta.get("cpu_model") not in (None, "", "unknown") else "",
         meta.get("kernel", ""),
     ]
     parts.append(", ".join(m for m in machine if m) or "host not recorded")
+    if host.get("shared"):
+        parts.append(f"shared host ({host['shared']}): wall and CPU times are not throughput figures")
     return "; ".join(parts)
 
 
@@ -324,7 +411,7 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
 
     def beyond(ok_point: dict[str, Any], failures: list[str]) -> str:
         larger = f"more than {ok_point['files']:,} files or {fmt_bytes(ok_point['total_bytes'])}"
-        return "; ".join([larger, *failures, NOT_VARIED])
+        return "; ".join([larger, *failures, not_varied(run["environment"])])
 
     for step, what in STEP_ROWS:
         mine = [s for s in run["steps"] if s["step"] == step]
@@ -345,7 +432,7 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
             f"{fmt_seconds(best['wall_seconds'])} wall, {fmt_bytes(best['peak_rss_bytes'])} peak RSS, "
             f"{fmt_seconds(cpu)} CPU"
         )
-        if step == "archive" and best["wall_seconds"] > 0:
+        if step == "archive" and best["wall_seconds"] > 0 and not run["environment"].get("host", {}).get("shared"):
             measured += (
                 f"; {fmt_rate(point['files'] / best['wall_seconds'])} files/s, "
                 f"{fmt_bytes(point['total_bytes'] / best['wall_seconds'])}/s"
@@ -372,10 +459,22 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
             and (p["files"], p["total_bytes"]) > (best_point["files"], best_point["total_bytes"])
         ]
         per_row = best_point["state_db_bytes"] / best_point["ledger_rows"] if best_point["ledger_rows"] else 0
+        if schema.ledger_kind(run["environment"]) == "sqlite":
+            ledger_row = "Ledger size (SQLite file after the archive)"
+            wal = fmt_bytes(best_point["state_wal_bytes"])
+            ledger_bytes = f"{fmt_bytes(best_point['state_db_bytes'])} and {wal} of WAL"
+        else:
+            ledger_row = "Ledger size (PostgreSQL tables and indexes after the archive, dead rows included)"
+            ledger_bytes = fmt_bytes(best_point["state_db_bytes"])
+        store_row = (
+            "Store footprint (localfs: objects, manifests, checksum sidecars)"
+            if schema.store_kind(run["environment"]) == "localfs"
+            else "Store footprint (S3: objects and manifests as listed, not the server's disk)"
+        )
         rows.append(
             Row(
-                "Ledger size (SQLite file after the archive)",
-                f"{fmt_bytes(best_point['state_db_bytes'])} and {fmt_bytes(best_point['state_wal_bytes'])} of WAL "
+                ledger_row,
+                f"{ledger_bytes} "
                 f"for {best_point['ledger_rows']:,} rows ({best_point['committed_rows']:,} committed), "
                 f"{per_row:,.0f} bytes a row, at {describe_point(best_point)}",
                 cond,
@@ -387,8 +486,9 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
         )
         rows.append(
             Row(
-                "Store footprint (localfs: objects, manifests, checksum sidecars)",
-                f"{fmt_bytes(best_point['store_bytes'])} in {best_point['store_files']:,} files, "
+                store_row,
+                f"{fmt_bytes(best_point['store_bytes'])} in {best_point['store_files']:,} "
+                f"{'files' if schema.store_kind(run['environment']) == 'localfs' else 'objects'}, "
                 f"at {describe_point(best_point)}",
                 cond,
                 describe_point(best_point),
@@ -472,7 +572,7 @@ def failure_warning(runs: list[dict[str, Any]]) -> list[str]:
 
 def scale_gap(runs: list[dict[str, Any]]) -> str:
     """The "not measured yet" entry for file count and data volume, from what the committed runs reached."""
-    reached, gaps, ok_points = [], [], []
+    reached, gaps, ok_points, archived_runs = [], [], [], []
     for run in runs:
         points = {p["point"]: p for p in run["points"]}
         archived = [points[s["point"]] for s in run["steps"] if s["step"] == "archive" and s["outcome"] == "ok"]
@@ -480,6 +580,7 @@ def scale_gap(runs: list[dict[str, Any]]) -> str:
         if best is None:
             continue
         ok_points += archived
+        archived_runs.append(run)
         reached.append(f"{describe_point(best)} in `{run['run_id']}`")
         for s in run["steps"]:
             p = points[s["point"]]
@@ -505,10 +606,12 @@ def scale_gap(runs: list[dict[str, Any]]) -> str:
         text += "; " + "; ".join(gaps)
     most = max(p["total_bytes"] for p in ok_points)
     biggest = max(p["file_bytes"] for p in ok_points)
-    return (
-        f"{text}. Not measured: more than {fmt_bytes(most)} in all, a file larger than {fmt_bytes(biggest)}, "
-        f"{NOT_VARIED.replace('; ', ', or ')}."
-    )
+    unmeasured = [
+        f"more than {fmt_bytes(most)} in all",
+        f"a file larger than {fmt_bytes(biggest)}",
+        *never_varied([run["environment"] for run in archived_runs]),
+    ]
+    return f"{text}. Not measured: {', '.join(unmeasured[:-1])}, or {unmeasured[-1]}."
 
 
 # ------------------------------------------------------------------ the page
@@ -526,6 +629,7 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
         raise Refused(
             "rows with no committed CSV behind them: " + ", ".join(f"{row.what} from {row.source}" for row in uncited)
         )
+    any_postgres = any(schema.ledger_kind(run["environment"]) == "postgres" for run in runs)
     out = [
         HEADER,
         "# Sizing from measurements",
@@ -542,7 +646,9 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
         "",
         "The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval "
         "and the poll's own query time; the interval is "
-        "0.1 s at 10,000 files or fewer, growing with the ledger to 10 s at a million. Each archive step's "
+        "0.1 s at 10,000 files or fewer"
+        + (" (0.5 s with a PostgreSQL ledger)" if any_postgres else "")
+        + ", growing with the ledger to 10 s at a million. Each archive step's "
         "detail names the interval it was polled at.",
         "",
         "## Measured",
@@ -695,7 +801,11 @@ def check_run(run_dir: str) -> int:
             "check-run: the run is complete but no step finished ok at any point, so it draws no row", file=sys.stderr
         )
         return 1
-    print(f"check-run: {len(rows)} row(s) would be drawn once the run is committed")
+    reason = unreleased(run["environment"])
+    if reason:
+        print(f"check-run: {len(rows)} row(s), but the page would refuse this run: {reason}")
+    else:
+        print(f"check-run: {len(rows)} row(s) would be drawn once the run is committed")
     return 0
 
 

@@ -11,6 +11,10 @@ output parsing, failure paths and CSVs be tested without a Rust build. `SCALE_ST
     no-storage    `audit-coverage --check-storage` omits the storage line
     idle-work     `process-once` reports a batch, as if the archive had left work behind
     version-fails `--version` exits 1
+    no-postgres   `migrate` fails, as a release archive's vtopctl does
+
+A PostgreSQL ledger is a SQLite file `<database>.db` in `SCALE_STUB_PG`, which the tests' `psql` stand-in reads
+too (`fake_psql`); an S3 bucket is a directory in `SCALE_STUB_S3`.
 """
 
 import glob
@@ -27,11 +31,17 @@ MODE = os.environ.get("SCALE_STUB_MODE", "ok")
 def config(path):
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
-    return {
-        "db": re.search(r'state_store: "sqlite://([^"]+)"', text).group(1),
-        "glob": re.search(r'paths: \["([^"]+)"\]', text).group(1),
-        "store": re.search(r'local_path: "([^"]+)"', text).group(1),
-    }
+    secret = re.search(r'state_store: \{file: "([^"]+)"\}', text)
+    if secret:
+        with open(secret.group(1), encoding="utf-8") as handle:
+            db = os.path.join(os.environ["SCALE_STUB_PG"], handle.read().strip().rsplit("/", 1)[1] + ".db")
+    else:
+        db = re.search(r'state_store: "sqlite://([^"]+)"', text).group(1)
+    if "backend: s3_native" in text:
+        store = os.path.join(os.environ["SCALE_STUB_S3"], re.search(r'bucket: "([^"]+)"', text).group(1))
+    else:
+        store = re.search(r'local_path: "([^"]+)"', text).group(1)
+    return {"db": db, "glob": re.search(r'paths: \["([^"]+)"\]', text).group(1), "store": store}
 
 
 def ledger(db):
@@ -97,6 +107,12 @@ def main(argv):
         print("TYPE           FORMAT   SOURCE")
         for path in sorted(glob.glob(cfg["glob"])):
             print(f"file jsonl {path}")
+        return 0
+    if command == "migrate":
+        if MODE == "no-postgres":
+            print("Error: this build has no PostgreSQL support", file=sys.stderr)
+            return 1
+        ledger(cfg["db"]).close()
         return 0
     if command == "run":
         return run(cfg)

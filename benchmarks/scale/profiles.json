@@ -33,6 +33,47 @@
         {"files": 16, "file_bytes": 16777216},
         {"files": 16, "file_bytes": 268435456}
       ]
+    },
+    "hosted-files": {
+      "_comment": "The files profile's first three points with limits that fit a GitHub-hosted job (scale-hosted.yml): if every step of every point ran to its limit, the profile would still end inside the job's 6 hours, so a slow run is a failed row and not a lost job. The archive's limit needs 22 files a second at 100,000 files.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 4500,
+      "step_timeout_seconds": 300,
+      "points": [
+        {"files": 1000, "file_bytes": 4096},
+        {"files": 10000, "file_bytes": 4096},
+        {"files": 100000, "file_bytes": 4096}
+      ]
+    },
+    "hosted-300k": {
+      "_comment": "Whether the archive's peak memory levels off as the backlog grows: 100,000 and 300,000 files. The limit needs 36 files a second at 300,000.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 8400,
+      "step_timeout_seconds": 300,
+      "points": [
+        {"files": 100000, "file_bytes": 4096},
+        {"files": 300000, "file_bytes": 4096}
+      ]
+    },
+    "hosted-million": {
+      "_comment": "The 1,000,000-file point alone, one job's worth. The limit needs 58 files a second; v0.12.0-rc.4 did 67 on an m6i.xlarge at 100,000 files, so it may end as a timeout, which still states the peak memory and how many files were committed.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 17400,
+      "step_timeout_seconds": 600,
+      "points": [
+        {"files": 1000000, "file_bytes": 4096}
+      ]
+    },
+    "hosted-volume": {
+      "_comment": "The volume profile with limits that fit a GitHub-hosted job.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 2400,
+      "step_timeout_seconds": 300,
+      "points": [
+        {"files": 16, "file_bytes": 1048576},
+        {"files": 16, "file_bytes": 16777216},
+        {"files": 16, "file_bytes": 268435456}
+      ]
     }
   }
 }
