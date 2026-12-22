@@ -486,6 +486,10 @@ its candidate's) and whose signature was verified is the gate's evidence. A
 soak of a build from source tells the maintainer something about that
 commit; it is not attached.
 
+The verdicts of the soaks run so far are in
+[`benchmarks/soak/results`](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/soak/results).
+v0.12.0-rc.3 is the first release to pass.
+
 Issue #726 closes at that point: its acceptance is a 72 hour run's host,
 config, raw metrics and verdict attached to a release. A run that fails is
 not attached; its tarball is the report of the bug it found.
