@@ -50,8 +50,8 @@ offset 5, its vote misleads in the same way.
 This was found by reading the code (the promotion vote in
 `crates/vtop-node/src/promotion.rs`, and how a data node opens an empty
 directory), and then reproduced in a test that runs the real promotion and
-replication code over simulated disks, on the unfixed code: records that all
-replicas had acknowledged were gone from every replica at the end
+replication code over simulated disks, on the unfixed code: records that a
+majority had acknowledged were gone from every replica at the end
 ([#1078](https://github.com/allamiro/vtop-engine/pull/1078)). It has not been
 seen on real processes or in production, and the steps below have not been run
 on a cluster.
@@ -142,7 +142,10 @@ Do these in order. Stop at the first step that does not hold.
      behind by the number of records printed (written after the seal); that is
      fine, and the replica fetches them from the leader after it starts. 2 means the
      gap could not be measured. A repair that fails partway can be run again into the
-     same directory; a finished one cannot, so use a new directory.
+     same directory; a finished one cannot, so use a new directory. If the host lost
+     power during a repair, use another new, empty directory: a repair cut off in its
+     last write can report that it finished and leave a directory the node refuses to
+     start on. Nothing is lost, because the leader still has the records.
 6. **Point the node's `data_dir` at the new directory and start it.**
 7. **Wait for it to catch up before any other work on the range.** `vtopctl node
    status --config node-client.yaml` shows each replica's committed offset; the
