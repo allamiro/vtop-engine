@@ -21,7 +21,7 @@
 # (scripts/live-chaos/history/reintroduce/run.sh), one bug per job (`all`
 # runs the four side by side). `mode: sweep` (the default) judges the client
 # histories the deterministic tests write on the patched build: the promotion
-# crash sweep and the loopback test of a returning deposed leader. `mode:
+# crash sweep and the loopback tests of a returning deposed leader. `mode:
 # live` runs the live scenarios against it instead, which reach the bugs'
 # shapes only by luck of timing. Each patched build compiles the tests from
 # scratch and runs the full sweeps, so it is evidence for a release, not a

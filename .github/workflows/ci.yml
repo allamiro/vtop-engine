@@ -597,7 +597,7 @@ jobs:
         run: cargo test --workspace --locked
 
       # #728: the promotion crash sweep's runs with no fault, its
-      # reproductions, and the loopback test of a returning deposed leader,
+      # reproductions, and the loopback tests of a returning deposed leader,
       # written as client histories and judged by check_history.py, the
       # checker the live scenarios use. On the fixed code every one must be
       # valid; reintroduce/run.sh --sweep shows the same checker flags each
@@ -615,9 +615,10 @@ jobs:
           cargo test --locked -p vtop-broker --test networked_replication deposed_leader
           histories=("$VTOP_SWEEP_HISTORY_DIR"/*.jsonl)
           # Three shapes with no fault, two reproductions, the second
-          # failover, and the deposed leader's return in two timings.
-          if [[ "${#histories[@]}" -ne 8 || ! -e "${histories[0]}" ]]; then
-            echo "::error::expected 8 client histories, found ${#histories[@]}: ${histories[*]}"
+          # failover, and the deposed leader's return: to its successor
+          # in two timings, and to a later one.
+          if [[ "${#histories[@]}" -ne 9 || ! -e "${histories[0]}" ]]; then
+            echo "::error::expected 9 client histories, found ${#histories[@]}: ${histories[*]}"
             exit 1
           fi
           for history in "${histories[@]}"; do

@@ -598,8 +598,8 @@ change that moves a hunk fails there and not on the day someone runs them.
 
 **Deterministic runs (`run.sh --sweep <bug>`).** The shapes need a replica
 that has not learned a commit mark, a deposed leader returning with records
-past the new leader's, or two failovers around a catch-up. Two tests reach
-them by construction, and with `VTOP_SWEEP_HISTORY_DIR` set each writes its
+past the new leader's, or two failovers around a catch-up. The tests below
+reach them by construction, and with `VTOP_SWEEP_HISTORY_DIR` set each writes its
 runs as client histories in the format `check_history.py` reads:
 
 - The promotion crash sweep (`crates/vtop-node/src/promotion_crash_sweep.rs`).
@@ -609,13 +609,17 @@ runs as client histories in the format `check_history.py` reads:
   sequence. It writes its three runs with no fault, its reproductions and
   second-failover guard, and the first five failing runs of each full sweep
   (`VTOP_SWEEP_HISTORY_FAILING`), never one file per swept run.
-- The loopback test of a returning deposed leader (`deposed_leader_returns`
-  in `crates/vtop-broker/tests/networked_replication.rs`, both of its
-  timings). A leader drives two followers through the real
-  `NetworkedReplicaSet` over local TLS; one follower holds records of the old
-  epoch past the leader's tail, is held off while the leader commits, and
-  comes back. The sweep models the leader's session fence instead of
-  running `NetworkedReplicaSet`, so it cannot show #641; this test can.
+- The loopback tests of a returning deposed leader (in
+  `crates/vtop-broker/tests/networked_replication.rs`). A leader drives two
+  followers through the real `NetworkedReplicaSet` over local TLS; one
+  follower holds records of the old epoch past the leader's tail, is held off
+  while the leader commits, and comes back. `deposed_leader_returns` brings it
+  back to the leader that replaced it, in two timings.
+  `a_deposed_leader_returning_to_a_later_successor_holds_what_was_acknowledged_meanwhile`
+  brings it back after the leader has changed once more, and then serves its
+  log as the next leader would. The sweep models the leader's session fence
+  instead of running `NetworkedReplicaSet`, so it cannot show #641; these
+  tests can.
 
 A history holds acknowledgements and reads only: every acknowledgement to a
 producer in order (a second one at the same offset stays, which is how a
@@ -625,28 +629,49 @@ high-water mark, the final leader's last. A run in which no leader finished
 ends with an `unserved` read. `check_history.py` judges each file, and
 `run.sh` exits 0 when it flags any. The tests' own assertions fail on a
 patched build too; that is not the verdict. On the fixed code, `ci.yml` runs
-the same tests with the variable set and requires all eight histories they
+the same tests with the variable set and requires all nine histories they
 write to be valid.
 
-What the deterministic runs showed, on 2026-11-23 (commit `3fea09d8`, debug
-builds on GitHub-hosted `ubuntu-latest` runners, `chaos-campaign.yml`
-dispatched with `mode: sweep`): **each of the four bugs, re-introduced, was
-flagged by `check_history.py`, by the check its shape predicts.**
+What the deterministic runs showed, on 2026-12-22 (main at `61e6483d` with
+the third loopback test added, debug builds on GitHub-hosted `ubuntu-latest`
+runners, `chaos-campaign.yml` dispatched with `reintroduce: all` and
+`mode: sweep`, run [51168188747](https://github.com/allamiro/vtop-engine/actions/runs/51168188747)):
+**each of the four bugs, re-introduced, was flagged by `check_history.py`, by
+the check its shape predicts.**
 
-| Bug | Run | Histories flagged | Checks | What the histories show |
-|---|---|---|---|---|
-| #611 | [45233547825](https://github.com/allamiro/vtop-engine/actions/runs/45233547825) | 4 of 8 | `lost`, `duplicate`, `order` | With no fault, R truncates acknowledged 5..10 at C's fence and C is established at 5: offsets 5 and 6 are acknowledged again for C's records, and 7..9 lie past the final mark of 7. The sweep stops at its no-fault run, so only the no-fault runs and the guards wrote histories |
-| #641 | [45233564440](https://github.com/allamiro/vtop-engine/actions/runs/45233564440) | 2 of 8 | `rewritten` | In both loopback timings the returning replica serves its old-epoch records at 5..7 under the leader's mark, where follower 2 and the leader serve the leader's. The six sweep histories are valid, as expected: the sweep does not run the code this patch changes |
-| #261 | [45233552814](https://github.com/allamiro/vtop-engine/actions/runs/45233552814) | 14 of 18 | `rewritten` | A replica keeps its old-epoch record at 5 under the new leader's mark (in some sweep runs after acknowledging the leader's record there while holding its own); in the no-fault outvoted run, in the #641 reproduction, in five failing runs of each acknowledged shape, and in both loopback timings |
-| #640 | [45233557973](https://github.com/allamiro/vtop-engine/actions/runs/45233557973) | 10 of 18 | `unavailable` | The first five failing runs of each acknowledged shape (R killed after steps 28 to 41): no leader is established again within 12 elections, with acknowledged records. The no-fault runs and the named reproduction, `reproduction_two_caught_up_replicas_cannot_prove_a_quorum_after_the_leader_is_lost`, stay valid with this patch: that guard no longer reaches the shape, and the full sweep does |
+| Bug | Histories flagged | Checks | What the histories show |
+|---|---|---|---|
+| #611 | 4 of 9 | `lost`, `duplicate`, `order` | With no fault, R truncates acknowledged 5..10 at C's fence and C is established at 5: offsets 5 and 6 are acknowledged again for C's records, and 7..9 lie past the final mark of 7. The sweep stops at its no-fault run, so only the no-fault runs and the guards wrote histories |
+| #641 | 1 of 9 | `lost`, `rewritten` | The replica that returns to a later successor keeps its own old-epoch records at 5 and 6 under the mark, where records of the first successor were acknowledged. Its ack makes the next quorum, and served as the next leader's log it has lost both. The six sweep histories are valid, as expected: the sweep does not run the code this patch changes. The other two loopback histories are valid too, see below |
+| #261 | 12 of 19 | `rewritten`, `lost` | A replica keeps its old-epoch record at 5 under the new leader's mark (in some sweep runs after acknowledging the leader's record there while holding its own); in the #641 reproduction, in five failing runs of each of two shapes, and in the return to a later successor, which also loses 5 and 6 |
+| #640 | 10 of 19 | `unavailable` | The first five failing runs of each acknowledged shape (R killed after steps 28 to 41): no leader is established again within 12 elections, with acknowledged records. The no-fault runs and the named reproduction, `reproduction_two_caught_up_replicas_cannot_prove_a_quorum_after_the_leader_is_lost`, stay valid with this patch: that guard no longer reaches the shape, and the full sweep does |
+
+The first such runs, on 2026-11-23 (commit `3fea09d8`), had eight histories
+and flagged #641 in both timings of the return to the leader's own successor,
+and #261 in 14 of 18. Neither timing shows #641 any more, because two later
+fixes cover it there: a conflicting append replaces the follower's tail
+(#937), and a record not acknowledged as this leader's own stays queued and
+caps the mark (#957). Measured in 30 runs each: with #641 put back both
+timings are flagged at `888602d3`, before #957, and on main with either of the
+two fixes taken out, and neither is on main as it is
+([run](https://github.com/allamiro/vtop-engine/actions/runs/51158096462),
+[controls without #641](https://github.com/allamiro/vtop-engine/actions/runs/51164749838),
+all valid). A leader that never held the missing records cannot send them
+again, so only the session fence protects the return to a later successor:
+that history is flagged in 30 of 30 runs with #641 put back and in none
+without it. #261 no longer shows in the same two timings, nor in the no-fault
+outvoted run; which change covers it there was not examined.
 
 What this does not show. These are not live processes. The sweep runs the
 real replica code on simulated disks with the network as in-process calls,
 and models the leader's write path, its session fence, the promotion probe
 and metadata (its header lists exactly which). The loopback test runs real
 sockets and TLS, in one process, with the returning replica held off by a
-gate rather than killed. Neither covers a pause, a partition or clock skew,
-and the patched runs were one dispatch per bug, not a campaign.
+gate rather than killed. The return to a later successor does not run the
+last election: it asserts that the replica holds the newest epoch, which the
+election's rule compares first, and then serves its log. Neither covers a
+pause, a partition or clock skew, and the patched runs were one dispatch per
+bug, not a campaign.
 
 **Live runs (`run.sh <bug> [runs]`).** The live mode builds `vtop-node` and
 `vtopctl` from the patched copy, runs the scenarios that can reach the bug's
