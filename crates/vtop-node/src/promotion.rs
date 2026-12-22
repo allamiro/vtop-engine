@@ -84,6 +84,17 @@
 //! divergence and truncate down to the candidate first. See the comment above
 //! the vote restriction in [`establish`].
 //!
+//! **Closed (#727): a replica that lost its disk does not vote for a leader
+//! that lacks what it forgot.** A replica that starts again on an empty disk
+//! answers 0, and 0 is a prefix of every history, so its answer agreed with
+//! every candidate. With the last leader down, it and a replica that lagged
+//! were a majority: the lagging one led, and the records the empty one had
+//! acknowledged were written over everywhere. Now an answer of 0 does not
+//! count once the range is known to have acknowledged records: see
+//! [`EmptyReplicas`], for the one exception too. What remains is a replica
+//! that lost its disk and holds SOME records again: one that is being
+//! refilled, or was restored from an old copy, votes with what it holds.
+//!
 //! **Closed (#641): a replica absent from the election is fenced when it
 //! returns.** An election fences only the replicas it reaches, so a deposed
 //! leader that was down came back holding records it wrote under its old
@@ -164,7 +175,8 @@
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::{compare_lineages, EpochStart, Lineage};
-use vtop_meta::AnswerLineage;
+use vtop_meta::transport::AdminRangeReplicaSetView;
+use vtop_meta::{AnswerLineage, QuorumAnswer};
 
 /// What one replica reported, or that it did not answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +243,9 @@ pub fn epoch_a_majority_would_accept(
 /// offset of 0 is a prefix of every history, so it is Agreed whatever either
 /// vector says. That is the normal shape of a fresh range, where a lease-led
 /// broker has adopted no epoch yet and so sends an empty vector (live-chaos
-/// scenarios 09 and 11-13 caught a first draft that refused it).
+/// scenarios 09 and 11-13 caught a first draft that refused it). Whether an
+/// empty replica may also COUNT is another question: once the range has
+/// acknowledged records, [`set_aside_empty`] withdraws this verdict (#727).
 ///
 /// The mirror rule holds for the candidate's own tail (#611):
 /// `candidate_tail` is where the candidate's log ENDS, every record it holds
@@ -269,6 +283,297 @@ pub fn fenced_lineage(
         }
         Lineage::Agreed | Lineage::DivergesAt(_) => AnswerLineage::Agreed,
     }
+}
+
+/// What an operator can do when a promotion is refused because a replica
+/// holds nothing (#727), safest first.
+pub const EMPTY_REPLICA_REMEDY: &str =
+    "First bring back a replica that holds records, the last leader if you can. If the replica \
+     set was just changed and that leader still runs with the old one, restart it with the new \
+     one: it cannot lead before that. Once one leads, it fills the empty replica again; if it \
+     does not, rebuild that replica from the leader with `vtopctl node repair --seal-tail`. If \
+     no other replica can come back, the last resort is `vtopctl node promote-unproven`, which \
+     loses every record the replica it names does not hold (docs/operate/lost-replica-disk.md)";
+
+/// The same in a range of two replicas, where nobody else can come back. Every
+/// record a pair acknowledged is on both, so the one that kept its disk usually
+/// has them all.
+pub const EMPTY_PAIR_REMEDY: &str =
+    "The range has two replicas, so no other can take the empty one's place. If this node was \
+     the range's last leader, or the range has always been these two, this node holds every \
+     acknowledged record, and `vtopctl node promote-unproven` naming it loses none, while both \
+     replicas run. If neither is certain, do not run it before you have read \
+     docs/operate/lost-replica-disk.md, \"A pair with one empty replica\"";
+
+/// Whether the range is known to have acknowledged records: an earlier
+/// promotion published a boundary above 0, or the candidate has seen a
+/// quorum mark above 0 (#727). `false` means only that nothing says so.
+pub fn records_are_known(published_floor: Option<u64>, candidate_mark: Option<u64>) -> bool {
+    published_floor.max(candidate_mark) > Some(0)
+}
+
+/// Whether a replica that holds nothing counts toward a promotion (#727).
+///
+/// It may be new, or it may have lost its disk, and with it records it had
+/// acknowledged. It cannot tell which. Counting one that lost its disk lets
+/// two replicas that both lack a record elect one of them, so once the range
+/// is known to have acknowledged records, an empty replica does not count.
+///
+/// That would also stop a set that can do without it. In a set of an even
+/// size `n`, a majority is `n/2 + 1`. Let X be the only empty replica that
+/// answered. Counting it is safe if `n/2` replicas at or below the candidate's
+/// log, the candidate among them, hold records and are known to share a member
+/// with every group that acknowledged a record. That member still holds the
+/// record, so the candidate holds it too. This is known in two cases.
+///
+/// - [`OneCounted`](Self::OneCounted): the range has been led under the set
+///   with the leader's whole log on a majority of it. Every record is then on
+///   `n/2 + 1` members, so on `n/2` of the `n - 1` besides X. The election
+///   counts `n/2` of the same `n - 1`, and `n/2 + n/2 > n - 1`.
+/// - [`OneCountedBeside`](Self::OneCountedBeside): the last change added a
+///   member, and `n/2` of the replicas that answered the last promotion before
+///   it vote for the candidate and hold records. They are members of the set
+///   before, which had `n - 1`. A record acknowledged under that set was on a
+///   majority of it, `n/2`, and `n/2 + n/2 > n - 1`. A record acknowledged
+///   under the new set was on `n/2 + 1`, and `n/2 + n/2 + 1 > n`. Which member
+///   was added does not matter. An old one that did not answer may be the empty
+///   one, or may be up and hold little: neither is among the `n/2`.
+///
+/// In the first case it is the vote restriction in [`establish`] that keeps
+/// the `n/2` at or below the candidate: X's vote never refuses.
+///
+/// None of this holds in a set of an odd size, where the majority of a record
+/// may be X and `(n - 1)/2` others, and the election may count the other half.
+/// Nor is it known in which set a promotion was made that has an odd set after
+/// it: a majority of 2 is 2, and so is one of 3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmptyReplicas {
+    /// Nothing says the range has acknowledged a record: a new range, where
+    /// every replica is empty.
+    Counted,
+    NotCounted,
+    /// The only empty replica that answered counts.
+    OneCounted,
+    /// It counts if it is not one of `listed`, and if `needed` of those answer
+    /// at or below the candidate, itself included, and hold records.
+    OneCountedBeside {
+        /// Who answered the last promotion before the set changed.
+        listed: Vec<Uuid>,
+        needed: usize,
+    },
+}
+
+impl EmptyReplicas {
+    /// The rule for the range's recorded set. A set that is not recorded, or
+    /// whose history was not read, gives no exception.
+    pub fn rule(
+        records_known: bool,
+        set: Option<&AdminRangeReplicaSetView>,
+        history: Option<&SetHistory>,
+    ) -> Self {
+        if !records_known {
+            return Self::Counted;
+        }
+        let (Some(set), Some(history)) = (set, history) else {
+            return Self::NotCounted;
+        };
+        if set.members.len() % 2 != 0 || history.generation != set.generation {
+            return Self::NotCounted;
+        }
+        match &history.answered_before {
+            _ if history.established => Self::OneCounted,
+            Some(answered) => Self::OneCountedBeside {
+                listed: answered.clone(),
+                needed: set.members.len() / 2,
+            },
+            None => Self::NotCounted,
+        }
+    }
+
+    /// Whether an empty `node` counts in any election at all.
+    fn may_count(&self, node: Uuid) -> bool {
+        match self {
+            Self::Counted | Self::OneCounted => true,
+            Self::NotCounted => false,
+            Self::OneCountedBeside { listed, .. } => !listed.contains(&node),
+        }
+    }
+
+    /// Which of the empty replicas do not count for `candidate`.
+    ///
+    /// Never the candidate's own answer: an empty candidate cannot win a range
+    /// that has records, and its answer lets the refusal name a replica that
+    /// holds more.
+    pub fn left_out(&self, candidate: Uuid, answers: &[HeldBy]) -> Vec<Uuid> {
+        if *self == Self::Counted {
+            return Vec::new();
+        }
+        let empty = answers.iter().filter(|answer| answer.offset == 0);
+        let is_the_only_one = empty.clone().count() == 1;
+        let own = answers
+            .iter()
+            .find(|answer| answer.node == candidate)
+            .map(|answer| answer.offset);
+        let enough_beside_it = match self {
+            Self::OneCountedBeside { listed, needed } => {
+                let vouching = answers.iter().filter(|answer| {
+                    answer.is_provable
+                        && answer.offset > 0
+                        && Some(answer.offset) <= own
+                        && listed.contains(&answer.node)
+                });
+                vouching.count() >= *needed
+            }
+            _ => true,
+        };
+        empty
+            .map(|answer| answer.node)
+            .filter(|node| *node != candidate)
+            .filter(|node| !(is_the_only_one && enough_beside_it && self.may_count(*node)))
+            .collect()
+    }
+}
+
+/// What a replica answered, for [`EmptyReplicas::left_out`].
+#[derive(Clone, Copy, Debug)]
+pub struct HeldBy {
+    pub node: Uuid,
+    pub offset: u64,
+    /// Whether the candidate can prove the replica's lineage. The offset of
+    /// one it cannot prove says nothing about the candidate's log.
+    pub is_provable: bool,
+}
+
+/// Make the answers of the empty replicas that `rule` leaves out Unknown, and
+/// name them (#727). They are then recorded and not counted, like any answer
+/// that proves nothing, and an operator's attestation counts them (#636).
+pub fn set_aside_empty(
+    probes: &mut [ReplicaProbe],
+    candidate: Uuid,
+    rule: &EmptyReplicas,
+) -> Vec<Uuid> {
+    let answers: Vec<HeldBy> = probes
+        .iter()
+        .filter_map(|probe| {
+            Some(HeldBy {
+                node: probe.node_id,
+                offset: probe.local_committed_offset?,
+                is_provable: probe.lineage.is_provable(),
+            })
+        })
+        .collect();
+    let left_out = rule.left_out(candidate, &answers);
+    for probe in probes.iter_mut() {
+        if left_out.contains(&probe.node_id) {
+            probe.lineage = AnswerLineage::Unknown;
+        }
+    }
+    left_out
+}
+
+/// What the range's transition chain says about its recorded replica set, for
+/// [`EmptyReplicas::rule`] (#727).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetHistory {
+    /// The set's generation this was read for.
+    generation: u64,
+    /// Whether the range has been led under the set with the leader's whole
+    /// log on a majority of it: what metadata asks before it lets the set
+    /// change again (`MetaStateMachine::established_under`).
+    established: bool,
+    /// Who answered the last promotion before the set was recorded, if that
+    /// promotion shows that the change ADDED a member. All of them are members
+    /// of the set before. Others of that set may be missing: one was down, say,
+    /// or its disk was full.
+    answered_before: Option<Vec<Uuid>>,
+}
+
+impl SetHistory {
+    pub fn new(set: &AdminRangeReplicaSetView) -> Self {
+        Self {
+            generation: set.generation,
+            established: false,
+            answered_before: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Take one established promotion of the chain into account. They come in
+    /// the order of their epochs.
+    pub fn note(
+        &mut self,
+        set: &AdminRangeReplicaSetView,
+        epoch: u64,
+        holder: Uuid,
+        quorum: &[QuorumAnswer],
+        required: u32,
+    ) {
+        if epoch > set.recorded_at_epoch {
+            self.established |= led_with_its_log_on_a_majority(&set.members, holder, quorum);
+        } else {
+            self.answered_before = answered_before_an_addition(set, holder, quorum, required);
+        }
+    }
+}
+
+fn led_with_its_log_on_a_majority(members: &[Uuid], holder: Uuid, quorum: &[QuorumAnswer]) -> bool {
+    if quorum.is_empty() {
+        return members == [holder];
+    }
+    let offset_of = |node: Uuid| {
+        quorum
+            .iter()
+            .find(|answer| answer.node_uuid == node && answer.counts())
+            .map(|answer| answer.offset)
+    };
+    let Some(own) = offset_of(holder).filter(|_| members.contains(&holder)) else {
+        return false;
+    };
+    let holding = members
+        .iter()
+        .filter(|member| offset_of(**member).is_some_and(|offset| offset >= own))
+        .count();
+    holding >= majority(members.len())
+}
+
+/// Who answered this promotion, the last one before `set` was recorded, if it
+/// was made under `set` less one member.
+///
+/// Metadata changes a set one member at a time and only after a promotion
+/// under it, so from the second generation on this promotion was made under
+/// the set before. The first may differ from what the nodes were configured
+/// with in any way.
+///
+/// A node reads the range's lease first and its set after that. If the set is
+/// recorded in between, a node that already runs with the new one is promoted
+/// under it at an epoch that is not above `recorded_at_epoch`. `required` tells
+/// that promotion apart, but only for an even `set`: a majority of 4 is not one
+/// of 3, while a majority of 3 is one of 2. [`EmptyReplicas::rule`] asks for an
+/// even set.
+fn answered_before_an_addition(
+    set: &AdminRangeReplicaSetView,
+    holder: Uuid,
+    quorum: &[QuorumAnswer],
+    required: u32,
+) -> Option<Vec<Uuid>> {
+    let smaller = set
+        .members
+        .len()
+        .checked_sub(1)
+        .filter(|_| set.generation > 1)?;
+    if quorum.is_empty() {
+        // A standalone promotion: the set was the holder alone.
+        return (smaller == 1 && set.members.contains(&holder)).then(|| vec![holder]);
+    }
+    let is_smaller_set = required as usize == majority(smaller)
+        && set.members.contains(&holder)
+        && quorum
+            .iter()
+            .all(|answer| set.members.contains(&answer.node_uuid));
+    is_smaller_set.then(|| quorum.iter().map(|answer| answer.node_uuid).collect())
 }
 
 /// The outcome of asking a replica set where it stands.
@@ -669,6 +974,509 @@ mod tests {
             local_committed_offset: Some(offset),
             lineage,
             holds: None,
+        }
+    }
+
+    /// The candidate's verdict with the empty answers judged by `rule`.
+    fn verdict(
+        probes: &[ReplicaProbe],
+        factor: usize,
+        candidate: u128,
+        floor: Option<u64>,
+        rule: &EmptyReplicas,
+    ) -> Promotion {
+        let mut probes = probes.to_vec();
+        let candidate = Uuid::from_u128(candidate);
+        set_aside_empty(&mut probes, candidate, rule);
+        establish(&probes, factor, candidate, floor)
+    }
+
+    fn leads(promotion: &Promotion) -> bool {
+        matches!(promotion, Promotion::Established { .. })
+    }
+
+    fn nodes(ids: &[u128]) -> Vec<Uuid> {
+        ids.iter().copied().map(Uuid::from_u128).collect()
+    }
+
+    /// #727, the loss itself: A (1) and B (2) acknowledged up to 100, C (3) is
+    /// at 50, A is down and B's disk is new. C and B were a majority.
+    #[test]
+    fn a_replica_that_holds_nothing_does_not_complete_a_majority_of_a_range_with_records() {
+        let a_is_down = [probe(1, None), probe(2, Some(0)), probe(3, Some(50))];
+        let refused = Promotion::LineageUnproven {
+            answered: 1,
+            required: 2,
+            unproven: 1,
+        };
+        for (floor, mark) in [(Some(10), None), (None, Some(50)), (Some(0), Some(1))] {
+            let rule = EmptyReplicas::rule(records_are_known(floor, mark), None, None);
+            assert_eq!(verdict(&a_is_down, 3, 3, floor, &rule), refused);
+        }
+        // Nothing says there are records: what a new range looks like, and what
+        // this rule cannot tell from one.
+        for (floor, mark) in [(None, None), (Some(0), Some(0))] {
+            let rule = EmptyReplicas::rule(records_are_known(floor, mark), None, None);
+            assert_eq!(rule, EmptyReplicas::Counted);
+            assert!(leads(&verdict(&a_is_down, 3, 3, floor, &rule)));
+            let new = [probe(1, Some(0)), probe(2, Some(0)), probe(3, None)];
+            assert!(leads(&verdict(&new, 3, 1, floor, &rule)));
+        }
+
+        let rule = EmptyReplicas::NotCounted;
+        // A replica that holds less than the candidate, but something, counts.
+        let behind = [probe(1, None), probe(2, Some(20)), probe(3, Some(50))];
+        assert!(leads(&verdict(&behind, 3, 3, Some(10), &rule)));
+        // A returns: it leads, and C does not.
+        let a_is_back = [probe(1, Some(100)), probe(2, Some(0)), probe(3, Some(50))];
+        assert!(leads(&verdict(&a_is_back, 3, 1, Some(10), &rule)));
+        assert!(!leads(&verdict(&a_is_back, 3, 3, Some(10), &rule)));
+        // B, empty, leads neither of them, and is told who holds more.
+        assert_eq!(
+            verdict(&a_is_down, 3, 2, Some(10), &rule),
+            Promotion::BelowPublished {
+                committed_offset: 0,
+                published_floor: 10,
+                most_complete: (Uuid::from_u128(3), 50),
+            }
+        );
+        // The operator's override counts B again (#636).
+        let mut probes = a_is_down.to_vec();
+        let c = Uuid::from_u128(3);
+        assert_eq!(set_aside_empty(&mut probes, c, &rule), nodes(&[2]));
+        assert!(leads(&establish_under_attestation(&probes, 3, c, Some(10))));
+    }
+
+    /// The argument on [`EmptyReplicas`], for every set of 2 to 5 replicas that
+    /// hold 0, 1 or 2 records. A record was acknowledged by a majority, and any
+    /// replica that is empty now may have been one of them. Whoever answers and
+    /// whoever asks, a candidate that lacks the record is not promoted.
+    ///
+    /// The same search finds the loss where the rule is not the right one: with
+    /// empty replicas counted, with the exception for even sets applied to odd
+    /// ones, without the vote restriction, and with the exception given without
+    /// asking who answered before the last change.
+    #[test]
+    fn no_candidate_leads_without_a_record_that_a_majority_may_have_acknowledged() {
+        /// Elections won, those won without an acknowledged record, and those
+        /// only the vote restriction kept from being that, when the first
+        /// `voters` of `size` replicas acknowledged it.
+        fn search(size: usize, voters: usize, rule: &EmptyReplicas) -> (usize, usize, usize) {
+            let (mut won, mut lost, mut stopped) = (0, 0, 0);
+            for combination in 0..3_usize.pow(size as u32) {
+                let held: Vec<u64> = (0..size)
+                    .map(|node| (combination / 3_usize.pow(node as u32) % 3) as u64)
+                    .collect();
+                for record in 1..=2 {
+                    let may_have_held = held[..voters]
+                        .iter()
+                        .filter(|held| **held >= record || **held == 0)
+                        .count();
+                    if may_have_held < majority(voters) {
+                        continue;
+                    }
+                    for answering in 0..1_usize << size {
+                        let probes: Vec<ReplicaProbe> = (0..size)
+                            .map(|node| {
+                                let answers = answering >> node & 1 == 1;
+                                probe(node as u128, answers.then_some(held[node]))
+                            })
+                            .collect();
+                        for (candidate, holds) in held.iter().enumerate() {
+                            // The lowest floor there can be: the higher it is,
+                            // the more it refuses.
+                            for floor in [None, Some(1)] {
+                                let lacks = usize::from(*holds < record);
+                                match verdict(&probes, size, candidate as u128, floor, rule) {
+                                    Promotion::Established { .. } => {
+                                        won += 1;
+                                        lost += lacks;
+                                    }
+                                    Promotion::CandidateBehindVoters { .. } => stopped += lacks,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (won, lost, stopped)
+        }
+        for size in 2..=5 {
+            let (won, lost, _) = search(size, size, &EmptyReplicas::NotCounted);
+            assert!(won > 0 && lost == 0, "{size}: {lost} of {won}");
+            let (_, lost, _) = search(size, size, &EmptyReplicas::Counted);
+            assert!(lost > 0, "{size}: the search finds the loss it is for");
+
+            let (won, lost, stopped) = search(size, size, &EmptyReplicas::OneCounted);
+            assert_eq!(lost == 0, size % 2 == 0, "{size}: {lost} of {won}");
+            assert!(
+                stopped > 0,
+                "{size}: nothing is left to the vote restriction"
+            );
+        }
+        // The last member was added, and may have been a member before, with
+        // records of that time. The record was acknowledged under the old set,
+        // or under the new one. Any majority of the old set may be all that
+        // answered the last promotion before the change.
+        for size in [2, 4] {
+            let old = size - 1;
+            for listed in 1..1_usize << old {
+                let listed: Vec<(u128, u64)> = (0..old as u128)
+                    .filter(|node| listed >> node & 1 == 1)
+                    .map(|node| (node, 2))
+                    .collect();
+                if listed.len() < majority(old) {
+                    continue;
+                }
+                let members: Vec<u128> = (0..size as u128).collect();
+                let chain = [(4, listed[0].0, answers(&listed), majority(old) as u32)];
+                let rule = rule_after(&set(2, &members, 5), &chain);
+                for voters in [old, size] {
+                    let (won, lost, _) = search(size, voters, &rule);
+                    let case = format!("{size}, listed {listed:?}, of {voters}");
+                    assert!(won > 0 && lost == 0, "{case}: {lost} of {won}");
+                }
+            }
+            let (_, lost, _) = search(size, old, &EmptyReplicas::OneCounted);
+            assert!(lost > 0, "{size}: the list is not needed");
+        }
+    }
+
+    /// What makes the exception for even sets safe is the vote restriction.
+    /// A (1) is down, B (2) is empty and counts, C (3) holds 100 and D (4) 50.
+    /// The boundary three answers prove is 0, and the published floor is 10, so
+    /// D would lead without 50 to 99 if C's refusal did not stop it.
+    #[test]
+    fn in_an_even_set_only_the_most_complete_replica_leads_beside_an_empty_one() {
+        let probes = [
+            probe(1, None),
+            probe(2, Some(0)),
+            probe(3, Some(100)),
+            probe(4, Some(50)),
+        ];
+        let rule = EmptyReplicas::OneCounted;
+        assert!(leads(&verdict(&probes, 4, 3, Some(10), &rule)));
+        assert_eq!(
+            verdict(&probes, 4, 4, Some(10), &rule),
+            Promotion::CandidateBehindVoters {
+                candidate_offset: 50,
+                votes: 2,
+                required: 3,
+                most_complete: (Uuid::from_u128(3), 100),
+            }
+        );
+    }
+
+    fn set(generation: u64, members: &[u128], recorded_at_epoch: u64) -> AdminRangeReplicaSetView {
+        AdminRangeReplicaSetView {
+            generation,
+            members: nodes(members),
+            recorded_at_epoch,
+        }
+    }
+
+    fn answers(offsets: &[(u128, u64)]) -> Vec<QuorumAnswer> {
+        offsets
+            .iter()
+            .map(|(node, offset)| QuorumAnswer {
+                node_uuid: Uuid::from_u128(*node),
+                offset: *offset,
+                lineage: Some(AnswerLineage::Agreed),
+            })
+            .collect()
+    }
+
+    /// The rule after `chain`, each an epoch, the holder, who answered and what
+    /// the promotion required.
+    fn rule_after(
+        set: &AdminRangeReplicaSetView,
+        chain: &[(u64, u128, Vec<QuorumAnswer>, u32)],
+    ) -> EmptyReplicas {
+        let mut history = SetHistory::new(set);
+        for (epoch, holder, quorum, required) in chain {
+            history.note(set, *epoch, Uuid::from_u128(*holder), quorum, *required);
+        }
+        EmptyReplicas::rule(true, Some(set), Some(&history))
+    }
+
+    /// Which replica the exception is for, as the transition chain tells it.
+    /// Every set here was recorded at epoch 5.
+    #[test]
+    fn the_exception_needs_an_even_set_that_was_led_or_was_made_by_adding_a_member() {
+        let one = EmptyReplicas::OneCounted;
+        let beside = |listed: &[u128], needed| EmptyReplicas::OneCountedBeside {
+            listed: nodes(listed),
+            needed,
+        };
+        let none = EmptyReplicas::NotCounted;
+        let of_three = |at: &[(u128, u64)]| (4, 1, answers(at), 2);
+        let all = [(1, 9), (2, 9), (3, 9)];
+
+        let alone = (4, 1, Vec::new(), 0);
+        let cases = [
+            (
+                "added to one",
+                set(2, &[1, 2], 5),
+                vec![alone.clone()],
+                beside(&[1], 1),
+            ),
+            (
+                "added to three",
+                set(4, &[1, 2, 3, 4], 5),
+                vec![of_three(&all)],
+                beside(&[1, 2, 3], 2),
+            ),
+            // Replica 3 may be the empty one, and may have held records. The
+            // elections below show that it helps nobody then.
+            (
+                "one did not answer",
+                set(4, &[1, 2, 3, 4], 5),
+                vec![of_three(&all[..2])],
+                beside(&[1, 2], 2),
+            ),
+            (
+                "added to two",
+                set(3, &[1, 2, 3], 5),
+                vec![(4, 1, answers(&all[..2]), 2)],
+                none.clone(),
+            ),
+            (
+                "removed from three",
+                set(4, &[1, 2], 5),
+                vec![of_three(&all[..2])],
+                none.clone(),
+            ),
+            (
+                "removed, and it had answered",
+                set(4, &[1, 2], 5),
+                vec![of_three(&all)],
+                none.clone(),
+            ),
+            // Of a first recording, the chain does not say what was before.
+            (
+                "recorded first",
+                set(1, &[1, 2], 5),
+                vec![alone.clone()],
+                none.clone(),
+            ),
+            (
+                "another node alone",
+                set(2, &[1, 2], 5),
+                vec![(4, 3, Vec::new(), 0)],
+                none.clone(),
+            ),
+            ("no promotion", set(2, &[1, 2], 5), Vec::new(), none.clone()),
+            (
+                "the last one before the change decides",
+                set(4, &[1, 2, 3, 4], 5),
+                vec![(3, 1, answers(&all[..2]), 2), of_three(&all)],
+                beside(&[1, 2, 3], 2),
+            ),
+            (
+                "led since",
+                set(1, &[1, 2], 5),
+                vec![(6, 1, answers(&all[..2]), 2)],
+                one.clone(),
+            ),
+            (
+                "led since, and once more with one of them empty",
+                set(4, &[1, 2], 5),
+                vec![
+                    (6, 1, answers(&all[..2]), 2),
+                    (7, 1, answers(&[(1, 9), (2, 0)]), 2),
+                ],
+                one.clone(),
+            ),
+            (
+                "led since, without its whole log on a majority",
+                set(4, &[1, 2], 5),
+                vec![(6, 1, answers(&[(1, 9), (2, 8)]), 2)],
+                none.clone(),
+            ),
+            (
+                "led since, by a node outside it",
+                set(4, &[1, 2], 5),
+                vec![(6, 3, answers(&all), 2)],
+                none.clone(),
+            ),
+            (
+                "an odd set, led",
+                set(1, &[1, 2, 3], 5),
+                vec![(6, 1, answers(&all), 2)],
+                none.clone(),
+            ),
+        ];
+        for (case, set, chain, expected) in &cases {
+            assert_eq!(&rule_after(set, chain), expected, "{case}");
+        }
+
+        // The set was recorded between a node's read of the lease and its read
+        // of the set: it was promoted under the new set, at the old epoch.
+        let raced = (5, 1, answers(&all), 3);
+        let four = set(4, &[1, 2, 3, 4], 5);
+        assert_eq!(rule_after(&four, &[of_three(&all), raced]), none);
+        // Below the level that records verdicts, answers that did not count
+        // are left out of the record (#577). Those it names are old members all
+        // the same.
+        let mut legacy = answers(&all[..2]);
+        for answer in &mut legacy {
+            answer.lineage = None;
+        }
+        assert_eq!(rule_after(&four, &[(4, 1, legacy, 2)]), beside(&[1, 2], 2));
+        // What was read for another generation says nothing.
+        let mut led = SetHistory::new(&set(1, &[1, 2], 5));
+        led.note(
+            &set(1, &[1, 2], 5),
+            6,
+            Uuid::from_u128(1),
+            &answers(&all[..2]),
+            2,
+        );
+        assert_eq!(
+            EmptyReplicas::rule(true, Some(&set(3, &[1, 2], 5)), Some(&led)),
+            none
+        );
+        assert_eq!(EmptyReplicas::rule(true, Some(&four), None), none);
+        assert_eq!(
+            EmptyReplicas::rule(false, Some(&four), None),
+            EmptyReplicas::Counted
+        );
+    }
+
+    /// The elections that follow a change of the set, or a lost disk in one
+    /// that does not change. Offsets by replica, 1 first; `None` is down.
+    #[test]
+    fn a_set_that_grows_elects_at_once_and_one_that_lost_a_disk_loses_no_record() {
+        let before = |quorum: &[(u128, u64)], required| vec![(4, 1, answers(quorum), required)];
+        let since = |quorum: &[(u128, u64)], required| vec![(6, 1, answers(quorum), required)];
+        let old = [(1, 100), (2, 100), (3, 100)];
+        let some = Some(100);
+        let empty = Some(0);
+        for (case, set, chain, offsets, leaders) in [
+            // 1 and 3 answered, then 2 came back, and 1 and 2 acknowledged up
+            // to 100. 4 was added and got 5 records. 2 lost its disk, 1 is down.
+            (
+                "3 to 4, and an old one lost its disk",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&[(1, 50), (3, 50)], 2),
+                vec![None, empty, Some(50), Some(5)],
+                vec![],
+            ),
+            // Grown by an empty replica.
+            (
+                "1 to 2",
+                set(2, &[1, 2], 5),
+                before(&[], 0),
+                vec![some, empty],
+                vec![1],
+            ),
+            (
+                "2 to 3",
+                set(3, &[1, 2, 3], 5),
+                before(&old[..2], 2),
+                vec![some, some, empty],
+                vec![1, 2],
+            ),
+            (
+                "3 to 4",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&old, 2),
+                vec![some, some, some, empty],
+                vec![1, 2, 3],
+            ),
+            (
+                "3 to 4, one down",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&old, 2),
+                vec![None, some, some, empty],
+                vec![2, 3],
+            ),
+            // Replica 3 did not answer the last promotion before the change:
+            // it was down, or its disk was full. It still is.
+            (
+                "3 to 4, one down since before",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&old[..2], 2),
+                vec![some, some, None, empty],
+                vec![1, 2],
+            ),
+            // Now it is back and 1 is down. That 2 and 3 hold everything is not
+            // known, so they wait for 1.
+            (
+                "3 to 4, one back and another down",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&old[..2], 2),
+                vec![None, some, some, empty],
+                vec![],
+            ),
+            // The first case with 1 up: it holds everything, and 3 and 4 vote for it.
+            (
+                "3 to 4, an old one lost its disk and the leader is up",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&[(1, 50), (3, 50)], 2),
+                vec![some, empty, Some(50), Some(5)],
+                vec![1],
+            ),
+            // The two up may both lack what 1 and 2 acknowledged.
+            (
+                "2 to 3, one down",
+                set(3, &[1, 2, 3], 5),
+                before(&old[..2], 2),
+                vec![None, some, empty],
+                vec![],
+            ),
+            // 1 has a record that 2 never received. Only 1 has a majority.
+            (
+                "2 to 3, the old leader ahead",
+                set(3, &[1, 2, 3], 5),
+                before(&old[..2], 2),
+                vec![Some(101), some, empty],
+                vec![1],
+            ),
+            // One disk lost in a set that has been led.
+            (
+                "of 2",
+                set(1, &[1, 2], 5),
+                since(&old[..2], 2),
+                vec![some, empty],
+                vec![1],
+            ),
+            (
+                "of 4",
+                set(1, &[1, 2, 3, 4], 5),
+                since(&old, 3),
+                vec![None, empty, some, Some(50)],
+                vec![3],
+            ),
+            // 50 to 99 were acknowledged by 1 and 2. 1 is down, 2 lost its
+            // disk, 3 is behind, and 4 was added and holds 5 records.
+            (
+                "of the old 3 in 4",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&old[..2], 2),
+                vec![None, empty, Some(50), Some(5)],
+                vec![],
+            ),
+            // 50 to 99 were acknowledged by 2 and 3. 3 was removed, 2 lost its
+            // disk, 1 is behind.
+            (
+                "3 to 2",
+                set(4, &[1, 2], 5),
+                before(&old[..2], 2),
+                vec![Some(50), empty],
+                vec![],
+            ),
+        ] {
+            let rule = rule_after(&set, &chain);
+            let probes: Vec<_> = (1..)
+                .zip(&offsets)
+                .map(|(node, held)| probe(node, *held))
+                .collect();
+            let led: Vec<u128> = (1..=offsets.len() as u128)
+                .filter(|node| leads(&verdict(&probes, offsets.len(), *node, Some(10), &rule)))
+                .collect();
+            assert_eq!(led, leaders, "{case}");
         }
     }
 

@@ -25,9 +25,10 @@ still hold them. The cluster has no other record of what a replica acknowledged.
 A disk that is lost, replaced, or restored from an older copy breaks the
 assumption. The node starts, holds fewer records than it acknowledged, and says
 so honestly (an empty replica answers 0), but the election still counts that
-answer as a valid vote. **Losing a replica's disk is not covered by the promise
-until a fix that is planned and not yet released.** This is a limit of every
-release up to and including v0.12.1.
+answer as a valid vote. **In every release up to and including v0.12.1, losing a
+replica's disk is not covered by the promise.** Releases after v0.12.1 cover one
+case of it, [a replica that comes back empty](#a-replica-that-comes-back-empty-after-v0121).
+The rest is still a limit, and the steps on this page apply to every release.
 
 ### What can happen
 
@@ -481,6 +482,115 @@ it starts.** When it returns it discards the records the new leader's log
 supersedes, and its copy may be the only one. The node logs it as `discarded N
 record(s) from offset X that the epoch E fence kept in dispute`.
 
+## A replica that comes back empty, after v0.12.1
+
+A replica that holds no record at all does not count in an election once the
+range is known to have acknowledged records. In the example above, C is refused
+and nobody leads until A returns: records 50 to 99 are kept, and the range is
+unavailable meanwhile.
+
+**What you see.** The data node that is refused logs `refusing promotion: the
+range has acknowledged records, and the replicas in without_records hold none`,
+and while it waits, `the range has no leader and this replica is not campaigning
+for it` with the same `without_records`, the UUIDs of the empty replicas.
+`vtop_broker_promotion_refusals_total{reason="lineage_unproven"}` keeps rising
+and `vtop_broker_campaign_withheld` is 1.
+
+**What to do**, in this order:
+
+1. Bring back a replica that holds records, the last leader if you can. The
+   range has a leader again within a few lease lifetimes; nothing else is
+   needed.
+2. The leader then sends the empty replica its records again. If that replica's
+   committed offset does not move, rebuild it from the leader (step 5 above).
+3. Only if no other replica can come back: `vtopctl node promote-unproven`
+   ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures))
+   makes one replica you name lead. Every acknowledged record it does not hold
+   is lost.
+
+### A pair with one empty replica
+
+In a range of two replicas nobody else can come back. If the pair is recorded in
+metadata (`vtopctl meta set-replica-set`) and has been [led
+since](#led-with-the-whole-log), the replica that kept its disk leads again by
+itself. If it is not, the range waits, where v0.12.1 elected that replica.
+
+A pair acknowledges a record only when both replicas have it on disk. So the
+replica that kept its disk holds every acknowledged record, and `vtopctl node
+promote-unproven` naming it loses none of them, if **one** of these is true:
+
+- it was the range's last leader (the last promotion `vtopctl meta transitions`
+  lists as established);
+- the range has always been these two replicas.
+
+If neither is, the other replica may have held records this one never received.
+That happens when a range of one or three replicas was changed to a pair, and this
+replica had not caught up before the other lost its disk. Restore the lost disk
+or a backup if you can, before you accept the loss. The same holds if the replica
+you name was itself restored from an older copy.
+
+Both replicas must run, the empty one too: the override counts its answer, it does
+not do without it. It needs metadata feature level 8. Afterwards wait until the
+empty replica has caught up, record the pair with `set-replica-set`, and restart
+the leader once so that the range has been led under it: the next lost disk then
+needs no override.
+
+#### Led with the whole log
+
+The range has been led under a set once there was a promotion after the set was
+recorded, in which a majority of the set held every record the new
+leader held. One promotion under load may not be enough: if the follower was one
+record behind at that moment, it does not count. Wait until the follower has
+caught up and restart the leader, so that the next promotion shows it. `vtopctl
+meta set-replica-set` asks for the same before it accepts the next change.
+
+### What is still not covered
+
+- A replica that holds some records again: one that is being refilled, a
+  repaired copy that stopped short of the leader's last record, or a restored
+  backup or snapshot. It counts with the records it has.
+- A range that nothing says has records. The candidate knows of them from the
+  boundary an earlier promotion recorded in metadata, or from a committed offset
+  a leader sent it. A range that has had only its first leader, whose remaining
+  replicas saw no committed offset, looks like a new range.
+- A range whose recorded set was reduced to the empty replica itself. It has
+  nobody to ask, so it leads with nothing. Do not remove the replica that holds
+  the records, even while it is down.
+- An election in which the candidate still runs v0.12.1 or older. The candidate
+  applies the rule, so it applies on each data node as soon as that node is
+  upgraded.
+
+### What it costs
+
+A replica that is empty because it never received a record is
+treated the same, since it cannot tell. So with three replicas, one down and one
+empty, the third does not lead, even if it was the last leader. In a set of two
+or four replicas that is [recorded in metadata](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+and has been [led since](#led-with-the-whole-log), one empty replica does count,
+because the election then still finds every acknowledged record. If the set is not
+recorded, it does not.
+
+A range that has just grown can wait too, because the new replica is empty:
+
+- from two replicas to three, if the old leader holds a record its follower had
+  not received, or is down;
+- from three to four, if fewer than two of the replicas that answered the last
+  promotion before the change (`vtopctl meta transitions` lists them) are up and
+  hold no more than the candidate. A replica can be missing there because it was
+  down or because its disk was full.
+
+In both cases [restart the old leader with the new
+set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). It holds every
+acknowledged record, but it leads only if these are up as well:
+
+- from two replicas to three: its follower from before the change. The new
+  replica does not count.
+- from three to four: one other replica that answered the last promotion before
+  the change, and any third one. That may be the new replica.
+
+If they are not, the range waits until they are back, and nothing is lost
+meanwhile.
+
 ## What not to do
 
 - Do not start a replica on an empty directory, a new disk, or a restored copy.
@@ -495,7 +605,7 @@ record(s) from offset X that the epoch E fence kept in dispute`.
 
 ## What is planned
 
-A fix is planned so that a replica with new or empty storage is not counted in
-an election until it has caught up. It is not released yet, and no release before it
-changes the guarantee on this page. Until then, the steps above are the
-protection.
+A fix is planned so that a replica with new, empty or older storage is not
+counted in an election until it has caught up with everything it may have
+acknowledged. Until then, the steps above are the protection for the cases that
+are [still not covered](#a-replica-that-comes-back-empty-after-v0121).
