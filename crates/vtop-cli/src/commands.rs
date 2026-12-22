@@ -44,7 +44,7 @@ pub enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Process a single cycle for one source type.
+    /// Read every source of one type once, archive what is new, and exit.
     ProcessOnce {
         #[arg(long, value_enum)]
         source: SourceKind,
@@ -626,6 +626,61 @@ async fn print_batches(store: &dyn vtop_state::StateStore, json: bool) -> Result
     out.flush()
 }
 
+/// What `process-once` prints on stdout and on stderr: its batches, then the
+/// `notes` on what it did not archive.
+///
+/// With `--json` stdout is one JSON document, the array of batches, and the
+/// notes go to stderr. When the run `failed`, stdout stays empty, as it always
+/// was then, so that no reader takes a part for the whole: the batches that
+/// settled before the error are listed on stderr as text.
+fn process_once_output(
+    source: &SourceKind,
+    outcomes: &[crate::engine::BatchOutcome],
+    notes: &[String],
+    json: bool,
+    failed: bool,
+) -> Result<(String, String), VtopError> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    // Writing to a String does not fail.
+    for o in outcomes {
+        let _ = writeln!(
+            text,
+            "{}  state={}  committed={}  records={}",
+            o.batch_id, o.final_state, o.committed, o.record_count
+        );
+        if let Some(m) = &o.metrics {
+            let _ = writeln!(text, "    metrics: {}", m.summary());
+        }
+    }
+    let notes: String = notes.iter().map(|note| format!("{note}\n")).collect();
+    if json && failed {
+        return Ok((String::new(), text + &notes));
+    }
+    if json {
+        let v: Vec<_> = outcomes
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "batch_id": o.batch_id,
+                    "final_state": o.final_state.as_str(),
+                    "committed": o.committed,
+                    "record_count": o.record_count,
+                    "object_uri": o.object_uri,
+                    "metrics": o.metrics,
+                })
+            })
+            .collect();
+        return Ok((format!("{}\n", serde_json::to_string_pretty(&v)?), notes));
+    }
+    if text.is_empty() && notes.is_empty() && !failed {
+        // A drain repeats the command until it prints this line, so it is
+        // printed only when every file was read and had nothing.
+        text = format!("no records available for source type {source:?}\n");
+    }
+    Ok((text + &notes, String::new()))
+}
+
 async fn run_command(cli: &Cli) -> Result<(), VtopError> {
     match &cli.command {
         Command::Run { config } => {
@@ -691,52 +746,64 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let mut engine = Engine::new_exclusive(cfg, streams).await?;
-            engine.recover().await?;
-            let outcomes = engine.process_once((*source).into()).await?;
-            // A run takes in a bounded number of files (#736), so against a
-            // larger backlog it archives part of it: say so, on stderr under
-            // --json so stdout stays one JSON document.
+            let source_type = SourceType::from(*source);
+            let recovered = engine.recover().await?;
+            let (outcomes, error) = match engine.process_once(source_type.clone()).await {
+                Ok(outcomes) => (outcomes, None),
+                Err(e) => (engine.take_settled_before_error(), Some(e)),
+            };
+            // What this run knows it did not archive: files it could not go on
+            // to, sources it could not read, ranges that failed earlier and
+            // that a source refused to give again or gave only in part, and
+            // batches that failed. Said after the batches, where it is not
+            // scrolled away by them, and as one event for whoever reads the
+            // log.
             let left = engine.files_left_for_next_run();
+            let not_read = engine.sources_not_read();
+            let refused = recovered
+                .not_handed_back
+                .iter()
+                .filter(|of| **of == source_type)
+                .count();
+            let unfinished = engine.ranges_unfinished(&source_type);
+            let uncommitted = outcomes.iter().filter(|o| !o.committed).count();
+            let mut notes = Vec::new();
             if left > 0 {
-                let line = format!(
-                    "{left} file(s) with new data were left for the next run: run process-once \
-                     again until it prints \"no records available\", or use `run`"
+                notes.push(crate::engine::files_left_note(left));
+            }
+            if not_read > 0 {
+                let unnamed = engine.sources_not_named();
+                notes.push(crate::engine::sources_not_read_note(not_read, unnamed));
+            }
+            if refused > 0 {
+                notes.push(crate::engine::ranges_not_handed_back_note(refused));
+            }
+            if unfinished > 0 {
+                notes.push(crate::engine::ranges_unfinished_note(unfinished));
+            }
+            if uncommitted > 0 {
+                notes.push(crate::engine::batches_not_committed_note(uncommitted));
+            }
+            if !notes.is_empty() {
+                tracing::warn!(
+                    source_type = %source_type,
+                    files_left = left,
+                    sources_not_read = not_read,
+                    ranges_not_handed_back = refused,
+                    ranges_unfinished = unfinished,
+                    batches_not_committed = uncommitted,
+                    "process-once did not archive everything it knows of"
                 );
-                if cli.json {
-                    eprintln!("{line}");
-                } else {
-                    println!("{line}");
-                }
             }
-            if cli.json {
-                let v: Vec<_> = outcomes
-                    .iter()
-                    .map(|o| {
-                        serde_json::json!({
-                            "batch_id": o.batch_id,
-                            "final_state": o.final_state.as_str(),
-                            "committed": o.committed,
-                            "record_count": o.record_count,
-                            "object_uri": o.object_uri,
-                            "metrics": o.metrics,
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else if outcomes.is_empty() && left == 0 {
-                println!("no records available for source type {:?}", source);
-            } else {
-                for o in outcomes {
-                    println!(
-                        "{}  state={}  committed={}  records={}",
-                        o.batch_id, o.final_state, o.committed, o.record_count
-                    );
-                    if let Some(m) = &o.metrics {
-                        println!("    metrics: {}", m.summary());
-                    }
-                }
+            let (stdout, stderr) =
+                process_once_output(source, &outcomes, &notes, cli.json, error.is_some())?;
+            // One write each: a run can settle thousands of batches.
+            print!("{stdout}");
+            eprint!("{stderr}");
+            match error {
+                Some(e) => Err(e),
+                None => Ok(()),
             }
-            Ok(())
         }
         Command::Replay { batch_id, config } => {
             let (cfg, streams) = load(config)?;
@@ -1709,6 +1776,45 @@ fn describe_recovery(state: BatchState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The notes come after the batches, and a run that failed says what it
+    /// archived without looking like a whole result: under `--json` stdout is
+    /// then empty.
+    #[test]
+    fn process_once_prints_its_notes_last_and_no_json_for_a_run_that_failed() {
+        let batch = crate::engine::BatchOutcome {
+            batch_id: "b1".into(),
+            final_state: vtop_core::state_machine::BatchState::SourceCommitted,
+            committed: true,
+            record_count: 3,
+            object_uri: None,
+            metrics: None,
+        };
+        let batches = std::slice::from_ref(&batch);
+        let notes = ["2 thing(s) left".to_owned()];
+        let output = |outcomes, notes, json, failed| {
+            process_once_output(&SourceKind::File, outcomes, notes, json, failed).unwrap()
+        };
+        let line = "b1  state=source_committed  committed=true  records=3\n";
+        let text = format!("{line}2 thing(s) left\n");
+        for failed in [false, true] {
+            let (stdout, stderr) = output(batches, &notes, false, failed);
+            assert_eq!((stdout, stderr), (text.clone(), String::new()));
+        }
+        let (stdout, stderr) = output(batches, &notes, true, false);
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed[0]["batch_id"], "b1");
+        assert_eq!(stderr, "2 thing(s) left\n");
+        let (stdout, stderr) = output(batches, &notes, true, true);
+        assert_eq!((stdout, stderr), (String::new(), text));
+
+        // The line that ends a drain: nothing found, nothing to say, no error.
+        let drained = "no records available for source type File\n";
+        assert_eq!(output(&[], &[], false, false).0, drained);
+        assert_eq!(output(&[], &[], false, true).0, "");
+        assert_eq!(output(&[], &notes, false, false).0, "2 thing(s) left\n");
+        assert_eq!(output(&[], &[], true, false).0, "[]\n");
+    }
 
     // `prune-ledger --limit 0` must fail at argument parsing: the store would
     // execute LIMIT 0 and report a "successful" zero-row prune, so a scheduled

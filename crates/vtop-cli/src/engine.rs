@@ -20,7 +20,7 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
-use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, PassLimit};
+use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
 use vtop_adapters::{FileSource, SyslogSpoolSource};
@@ -75,6 +75,19 @@ const LEASE_TTL_SECS: i64 = 600;
 /// now, with no config key; the pass also stops at the in-flight byte budget
 /// (review of #1046, S4).
 const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
+
+/// The sources a pass of [`Engine::process_once`] did not finish with.
+#[derive(Default)]
+struct LeftBehind {
+    /// Files with new data that the pass left for its bound (#736).
+    deferred: Vec<DiscoveredSource>,
+    /// Sources the pass read, but not on past a range it rebuilt or from
+    /// where a renamed file was archived to: that second read failed on the
+    /// budget the first had left, or the pass had no room for it.
+    unfinished: Vec<DiscoveredSource>,
+    /// The batches that settled in a pass that then ended in an error.
+    settled: Vec<BatchOutcome>,
+}
 
 /// Outcome of processing a single batch.
 #[derive(Debug, Clone)]
@@ -3476,6 +3489,21 @@ pub struct Engine {
     /// How many files with new data the last file pass left for a later one
     /// (#736), for `process-once` to report.
     files_left: usize,
+    /// How many sources the last pass could not read, or every pass of the
+    /// last [`Engine::process_once`], for `process-once` to report: such a
+    /// source may hold data nothing archived (#736).
+    sources_not_read: usize,
+    /// What the same passes found of files that had changed before their
+    /// turn (#736). The lost ones are among the sources not read.
+    lost_while_left: LostWhileLeft,
+    /// The batches a [`Engine::process_once`] settled that ended in an error.
+    settled_before_error: Vec<BatchOutcome>,
+    /// Set for each pass of [`Engine::process_once`], to be filled with the
+    /// sources the pass did not finish with (#736). `None` in `run`, whose
+    /// next pass lists every source again.
+    left: Option<LeftBehind>,
+    /// The sources the next pass reads, in place of all that are found.
+    only: Option<Vec<DiscoveredSource>>,
     /// Exclusive work-dir lock held for the engine's lifetime (#66).
     /// Held only by [`Engine::new_exclusive`] instances; empty for read-only
     /// construction (#66).
@@ -3966,6 +3994,11 @@ impl Engine {
             file_sources_per_pass: MAX_FILE_SOURCES_PER_PASS,
             shutting_down: false,
             files_left: 0,
+            sources_not_read: 0,
+            lost_while_left: LostWhileLeft::default(),
+            settled_before_error: Vec::new(),
+            left: None,
+            only: None,
             _instance_locks: Vec::new(),
         })
     }
@@ -4150,37 +4183,172 @@ impl Engine {
         Ok(all)
     }
 
-    /// Process one cycle for the given source type, flushing every buffer that
+    /// Read every source of the given type once and flush every buffer that
     /// has records. This is the single-shot entry point used by the
     /// `process-once` CLI command and the integration tests: whatever is read
     /// (plus anything already buffered) is sealed and pushed through the
     /// pipeline immediately.
     ///
-    /// A file pass takes in at most [`MAX_FILE_SOURCES_PER_PASS`] files with
-    /// new data (#736), so against a larger backlog one call archives part
-    /// of it: [`Self::files_left_for_next_run`] says how many it left, and it
-    /// is logged.
+    /// It makes another pass for three reasons, over those sources alone:
+    ///
+    /// - One read pass takes in a bounded number of files with new data
+    ///   ([`MAX_FILE_SOURCES_PER_PASS`], #736). The first pass looks at every
+    ///   file, and each later one reads the files the one before left for its
+    ///   bound, once the batches of that one have settled. So each file is
+    ///   tried once, as when one pass read them all.
+    /// - A range an earlier attempt failed on is rebuilt as it was cut (#626)
+    ///   and is not sealed short of its end. One read may not reach that end:
+    ///   the limits were lowered since, or `run` had filled it from several
+    ///   reads. It is read on until it does. A `process-once` that stopped
+    ///   after one read dropped what it had, and so did every one after it.
+    /// - A read that goes on into a file, past a rebuilt range or from where a
+    ///   renamed file was archived to, has only what the first read left of
+    ///   its budget. When that is not enough the file is read once more, with
+    ///   a whole one, and that read says whether it can be read.
+    ///
+    /// Each pass therefore has fewer files than the one before, takes a
+    /// rebuilt range further than any pass did, or reads a file on for the
+    /// only time, so it ends however fast data is added.
+    ///
+    /// A batch that fails is reported and does not end it. A fresh
+    /// `process-once` starts at the head of the list, so ending there would
+    /// keep a file that fails every time in the way of every file after it.
+    ///
+    /// A pass that returns an error does not end it either; the first error
+    /// is returned once every file has been tried, and the batches that
+    /// settled are kept ([`Self::take_settled_before_error`]).
     pub async fn process_once(
         &mut self,
         source_type: SourceType,
     ) -> Result<Vec<BatchOutcome>, VtopError> {
-        let outcomes = self.run_source(source_type.clone(), true).await?;
-        if source_type == SourceType::File && self.files_left > 0 {
+        let mut outcomes = Vec::new();
+        let mut first_err: Option<VtopError> = None;
+        let mut not_read = 0;
+        let mut lost = LostWhileLeft::default();
+        let mut given = usize::MAX;
+        // How far each rebuilt range has been read, by its buffer's name.
+        let mut rebuilt: HashMap<String, i128> = HashMap::new();
+        // The sources read on once more.
+        let mut read_on = std::collections::HashSet::new();
+        self.files_left = 0;
+        self.sources_not_read = 0;
+        loop {
+            self.left = Some(LeftBehind::default());
+            let result = self.run_source(source_type.clone(), true).await;
+            not_read += self.sources_not_read;
+            lost.unnamed += self.lost_while_left.unnamed;
+            lost.lost += self.lost_while_left.lost;
+            lost.moved += self.lost_while_left.moved;
+            let mut left = self.left.take().unwrap_or_default();
+            outcomes.append(&mut left.settled);
+            let mut next = left.deferred;
+            // A pass always takes in at least one file, so the files left get
+            // fewer; if they ever do not, another pass would not help.
+            let fewer = !next.is_empty() && next.len() < given;
+            let mut further = false;
+            for source in left.unfinished {
+                if read_on.insert(source.source_name.clone()) {
+                    next.push(source);
+                    further = true;
+                }
+            }
+            for ((_, name), buf) in self
+                .pending
+                .iter()
+                .filter(|((st, _), buf)| st == &source_type && buf.rebuilding())
+            {
+                let end = buf.end_position().unwrap_or(i128::MIN);
+                if rebuilt.get(name).is_some_and(|seen| end <= *seen) {
+                    continue;
+                }
+                rebuilt.insert(name.clone(), end);
+                further = true;
+                if !next.iter().any(|s| s.source_name == buf.source.source_name) {
+                    next.push(buf.source.clone());
+                }
+            }
+            let go_on = fewer || further;
+            match result {
+                Ok(mut settled) => outcomes.append(&mut settled),
+                Err(e) => {
+                    if go_on || first_err.is_some() {
+                        tracing::error!(error = %e, source_type = %source_type, "process cycle error");
+                    }
+                    first_err.get_or_insert(e);
+                }
+            }
+            if !go_on {
+                break;
+            }
+            given = next.len();
             tracing::info!(
-                files_left = self.files_left,
-                "process-once left {} file(s) with new data for the next run: a pass takes in \
-                 at most {MAX_FILE_SOURCES_PER_PASS} (#736). Run it again until it reports no \
-                 records available, or use `run`",
-                self.files_left
+                sources_left = given,
+                "process-once: {given} source(s) with new data are still to be read; going on \
+                 with the next pass"
             );
+            self.only = Some(next);
+        }
+        self.sources_not_read = not_read;
+        // Renamed before its turn to a name the run did not have in its list:
+        // the next run finds it there.
+        self.files_left += lost.moved;
+        self.lost_while_left = lost;
+        // A batch whose source commit failed in one pass is tried again after
+        // the next (#624), so it may be committed by now.
+        for outcome in outcomes
+            .iter_mut()
+            .filter(|o| o.final_state == BatchState::Verified)
+        {
+            if let Ok(Some(row)) = self.store.get_batch(&outcome.batch_id).await {
+                outcome.committed = row.state == BatchState::SourceCommitted;
+                outcome.final_state = row.state;
+            }
+        }
+        if let Some(e) = first_err {
+            self.settled_before_error = outcomes;
+            return Err(e);
         }
         Ok(outcomes)
     }
 
+    /// The batches that the last [`Self::process_once`] settled, when it
+    /// ended in an error: what it archived stays archived, and the caller
+    /// says so with the error.
+    pub fn take_settled_before_error(&mut self) -> Vec<BatchOutcome> {
+        std::mem::take(&mut self.settled_before_error)
+    }
+
+    /// How many of the [`Self::sources_not_read`] the log names at DEBUG
+    /// only.
+    pub fn sources_not_named(&self) -> usize {
+        self.lost_while_left.unnamed
+    }
+
+    /// How many ranges of `source_type` that an earlier attempt failed on
+    /// have been read again only in part (#626). They are not archived, and
+    /// a process that ends now drops what it read of them.
+    pub fn ranges_unfinished(&self, source_type: &SourceType) -> usize {
+        self.pending
+            .iter()
+            .filter(|((st, _), buf)| st == source_type && buf.rebuilding())
+            .count()
+    }
+
     /// How many files with new data the last file pass left for a later one
-    /// (#736): non-zero after `process-once` means the backlog is not drained.
+    /// (#736). [`Self::process_once`] goes on until none is left, so after it
+    /// this is non-zero only if it could not, or if files were renamed before
+    /// their turn to names that were not in its list.
     pub fn files_left_for_next_run(&self) -> usize {
         self.files_left
+    }
+
+    /// How many sources the last pass could not read, or every pass of the
+    /// last [`Self::process_once`], which tries each source once. Each is
+    /// logged at WARN with the reason. Non-zero means that finding no records
+    /// says nothing about them: "could not find out" is not "there is
+    /// nothing".
+    pub fn sources_not_read(&self) -> usize {
+        self.sources_not_read
     }
 
     /// Run one read+accumulate(+flush) cycle for a source type. When
@@ -4197,6 +4365,8 @@ impl Engine {
                 "no enabled adapter for source type {source_type}"
             )));
         };
+        self.sources_not_read = 0;
+        self.lost_while_left = LostWhileLeft::default();
         // Rows left uncommitted by EARLIER passes are re-checked after this
         // one (#624): after, so a held-back range is settled by the pass whose
         // re-read committed past it; only earlier ones, so a commit that has
@@ -4488,7 +4658,17 @@ impl Engine {
             return self.settle_inflight(adapter, source_type).await;
         }
         let discovery_started = Instant::now();
-        let sources = adapter.discover_sources().await?;
+        // A later pass of `process-once` goes on with the list its first one
+        // made, so a file gone from its path since is a read that fails and
+        // is reported, as when one pass read every file.
+        let only = self.only.take();
+        // Whether `sources` is every live source, or a part of them.
+        #[cfg(feature = "kafka")]
+        let listed_all = only.is_none();
+        let sources = match only {
+            Some(left) => left,
+            None => adapter.discover_sources().await?,
+        };
         let discovery_ms = discovery_started.elapsed().as_millis() as u64;
         // How long ONE PASS may wait for data. Whether that is paid once or
         // once per source is the adapter's business, not this loop's: the
@@ -4503,9 +4683,9 @@ impl Engine {
         // retention-loss bookmarks for topics that no longer exist, so a broker
         // that churns through short-lived topics does not grow either map
         // without limit. `sources` is the full live set this cycle, which is
-        // exactly what pruning needs.
+        // exactly what pruning needs, unless this pass was given a part.
         #[cfg(feature = "kafka")]
-        if *source_type == SourceType::Kafka {
+        if *source_type == SourceType::Kafka && listed_all {
             if let Some(k) = adapter
                 .as_any_mut()
                 .downcast_mut::<vtop_adapters::KafkaSource>()
@@ -4761,6 +4941,7 @@ impl Engine {
                 }
             }
         }
+        self.sources_not_read = failed_sources;
         // A range handed back to a file rotated away that its re-read then had
         // to refuse (the rotated file was truncated, or no longer starts with
         // the bytes it was held for) is missing from the archive just as a
@@ -4773,7 +4954,16 @@ impl Engine {
             for path in files.take_refused_rereads() {
                 self.count_refused_replay_of(source_type, &path);
             }
+            // Their paths were read, but not the files an earlier pass had
+            // found there.
+            self.lost_while_left = files.take_lost_while_left();
+            self.sources_not_read += self.lost_while_left.lost;
             self.files_left = files.files_left_last_pass();
+            if let Some(left) = self.left.as_mut() {
+                let deferred = files.deferred_last_pass().iter();
+                left.deferred
+                    .extend(deferred.filter_map(|&i| sources.get(i).cloned()));
+            }
             let taken = files.take_admitted();
             if files.left_files_unread() {
                 // What a bounded pass costs over a large tree, which every
@@ -4792,6 +4982,20 @@ impl Engine {
                 );
                 admitted = Some(taken);
             }
+        }
+        let unfinished = {
+            let any = adapter.as_any_mut();
+            if let Some(files) = any.downcast_mut::<FileSource>() {
+                files.take_unfinished()
+            } else if let Some(spools) = any.downcast_mut::<SyslogSpoolSource>() {
+                spools.take_unfinished()
+            } else {
+                Default::default()
+            }
+        };
+        if let Some(left) = self.left.as_mut() {
+            let of = |s: &&DiscoveredSource| unfinished.contains(&s.source_name);
+            left.unfinished.extend(sources.iter().filter(of).cloned());
         }
         self.settle_refused_cuts(adapter, source_type, overshot);
         self.release_too_large(source_type, too_big);
@@ -5490,6 +5694,9 @@ impl Engine {
         // source can stop there (#626).
         self.bound_windows(adapter, handed_back);
         if let Some(e) = first_err {
+            if let Some(left) = self.left.as_mut() {
+                left.settled = outcomes;
+            }
             return Err(e);
         }
         Ok(outcomes)
@@ -6343,6 +6550,7 @@ impl Engine {
                         "recovery could not hand an incomplete range back to its source; it will not be re-read"
                     );
                     summary.still_pending += 1;
+                    summary.not_handed_back.push(source_type.clone());
                 }
             }
         }
@@ -8156,6 +8364,69 @@ fn archived_end(row: &vtop_state::CommittedCursor) -> ArchivedEnd {
     }
 }
 
+/// What `process-once` says when it could not go on to the files its passes
+/// left (#736).
+///
+/// It does not quote the line that ends a drain: a script that repeats the
+/// command until its output holds that line would stop here.
+pub(crate) fn files_left_note(left: usize) -> String {
+    format!(
+        "{left} file(s) with new data were left for the next run: they were renamed before their \
+         turn, or the last pass took in none of them. Run process-once again until a run finds \
+         nothing to archive, or use `run`"
+    )
+}
+
+/// What `process-once` says when a range that failed earlier could not be read
+/// to its end. Like [`files_left_note`], it does not quote the line that ends
+/// a drain.
+pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
+    format!(
+        "{ranges} range(s) that failed earlier were read again only in part and are not archived. \
+         The next run reads them again from their start. If it stops there too, see the WARN \
+         for that source in the log: if a record is longer than `max_bytes`, set the limit back \
+         to what it was when the range failed"
+    )
+}
+
+/// What `process-once` says when sources could not be read. Like
+/// [`files_left_note`], it does not quote the line that ends a drain.
+///
+/// `unnamed` of them are in the log at DEBUG only.
+pub(crate) fn sources_not_read_note(failed: usize, unnamed: usize) -> String {
+    let mut note = format!(
+        "{failed} source(s) could not be read and may hold data that is not archived. The log \
+         says which and why: look for \"skipping this cycle\" at WARN. Fix the cause and run \
+         process-once again"
+    );
+    if unnamed > 0 {
+        note.push_str(&format!(
+            ". {unnamed} of them changed before their turn and are named at DEBUG only, as \
+             \"changed before its turn\""
+        ));
+    }
+    note
+}
+
+/// What `process-once` says when batches it made were not committed. Like
+/// [`files_left_note`], it does not quote the line that ends a drain.
+pub(crate) fn batches_not_committed_note(batches: usize) -> String {
+    format!(
+        "{batches} batch(es) were not committed (committed=false). The log says why. The next \
+         run reads their ranges again if the source still has them"
+    )
+}
+
+/// What `process-once` says when recovery could not hand back ranges that
+/// failed earlier. Like [`files_left_note`], it does not quote the line that
+/// ends a drain.
+pub(crate) fn ranges_not_handed_back_note(ranges: usize) -> String {
+    format!(
+        "{ranges} range(s) that failed earlier could not be read again from their source and are \
+         not archived. The log says which and why: look for \"will not be re-read\" at ERROR"
+    )
+}
+
 /// The tenant a source's per-source metrics are charged to: the stream
 /// override when the source name matches a configured stream, the engine
 /// default otherwise — the same resolution the pipeline applies to batches.
@@ -8243,6 +8514,11 @@ pub struct RecoverySummary {
     /// Handed-back ranges whose source had already committed past them,
     /// retired as SUPERSEDED instead of rewound (#567).
     pub superseded: usize,
+    /// The source type of each range that failed earlier and whose source
+    /// refused to give it again, so this process will not archive it. Each is
+    /// logged at ERROR and is in `still_pending` too, with ranges that only
+    /// wait.
+    pub not_handed_back: Vec<SourceType>,
 }
 
 #[cfg(test)]
@@ -9873,13 +10149,13 @@ mod tests {
         );
     }
 
-    /// Review of #1046: `process-once` builds a fresh engine, whose recovery
+    /// Review of #1046: a restart builds a fresh engine, whose recovery
     /// seeds each archived file's cursor without an mtime, so the file is
     /// read once to check it is the same file. Those reads counted against
     /// the bound, and the resume point does not outlive the process, so each
-    /// run spent the bound on the files the last ones archived. A read of a
-    /// file whose length is where its cursor reads can return nothing and is
-    /// no longer counted: each run archives a full bound of new files.
+    /// first pass spent the bound on the files the last ones archived. A read
+    /// of a file whose length is where its cursor reads can return nothing and
+    /// is no longer counted: each first pass archives a full bound of new files.
     #[tokio::test]
     async fn fresh_engines_on_one_ledger_each_archive_a_full_bound_of_new_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -9901,7 +10177,7 @@ mod tests {
                 .unwrap();
             engine.file_sources_per_pass = 4;
             engine.recover().await.unwrap();
-            engine.process_once(SourceType::File).await.unwrap();
+            engine.run_source(SourceType::File, true).await.unwrap();
             let committed: std::collections::BTreeSet<String> = engine
                 .store
                 .list_batches()
@@ -9914,7 +10190,7 @@ mod tests {
             assert_eq!(
                 committed.len(),
                 4 * run,
-                "run {run} of process-once with a bound of 4 over 12 files: committed \
+                "the first pass of engine {run} with a bound of 4 over 12 files: committed \
                  {committed:?}"
             );
         }
@@ -10204,9 +10480,7 @@ mod tests {
         restarted.backend = store.clone();
         restarted.file_sources_per_pass = 4;
         restarted.recover().await.unwrap();
-        for _ in 0..20 {
-            let _ = restarted.run_source(SourceType::File, true).await;
-        }
+        restarted.process_once(SourceType::File).await.unwrap();
         let mut ranges: std::collections::BTreeMap<String, Vec<(i128, i128)>> = Default::default();
         for row in restarted.store.list_batches().await.unwrap() {
             if row.state == BatchState::SourceCommitted {
@@ -10233,6 +10507,346 @@ mod tests {
             );
         }
         assert!(ranges.is_empty(), "rows for unknown sources: {ranges:?}");
+    }
+
+    /// `count` files under `dir`/src, a pass's bound of 4, and a store the
+    /// test controls. Every file is one line; `f00` is 11 bytes, the only one
+    /// of that length, so the store can tell its object by `b0-11`.
+    async fn backlog_engine(
+        dir: &std::path::Path,
+        count: usize,
+        adjust: impl FnOnce(&mut VtopConfig),
+    ) -> (Engine, Arc<GatedObjects>, std::path::PathBuf) {
+        let src = dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..count {
+            let text = if n == 0 {
+                format!("{}\n", "x".repeat(10))
+            } else {
+                format!("line {n:02}\n")
+            };
+            std::fs::write(src.join(format!("f{n:02}.log")), text).unwrap();
+        }
+        let mut cfg = file_config(
+            dir.join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        adjust(&mut cfg);
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let store = GatedObjects::new();
+        engine.backend = store.clone();
+        engine.file_sources_per_pass = 4;
+        (engine, store, src)
+    }
+
+    /// The file names, without their directory, of the batches that
+    /// committed, in name order: one entry per batch.
+    async fn committed_names(engine: &Engine) -> Vec<String> {
+        let mut names: Vec<String> = engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.state == BatchState::SourceCommitted)
+            .map(|row| row.source_name.rsplit('/').next().unwrap().to_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn names(of: std::ops::Range<usize>) -> Vec<String> {
+        of.map(|n| format!("f{n:02}.log")).collect()
+    }
+
+    /// Run `process_once` with every object held at the store, do `between`
+    /// once the first pass has read its bound of files and nothing else, and
+    /// let the store go on.
+    async fn once_with_a_change_after_the_first_read(
+        engine: &mut Engine,
+        store: &GatedObjects,
+        between: impl FnOnce(),
+    ) -> Vec<BatchOutcome> {
+        let (gate, ledger) = (store.gate(""), engine.store.clone());
+        let change = async {
+            while ledger.list_batches().await.unwrap().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            between();
+            gate.add_permits(1_000);
+        };
+        let run = async { tokio::join!(engine.process_once(SourceType::File), change).0 };
+        tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("process_once did not end")
+            .unwrap()
+    }
+
+    /// One `process_once` takes in a backlog of several passes, as it did when
+    /// one pass read every file: 11 files are 3 passes with a bound of 4. A
+    /// file it cannot read is counted once, whatever the number of passes.
+    #[tokio::test]
+    async fn one_process_once_takes_in_a_backlog_of_several_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, src) =
+            backlog_engine(dir.path(), 11, |cfg| cfg.batching.max_bytes = 100).await;
+        std::fs::write(src.join("a.log"), format!("{}\n", "x".repeat(200))).unwrap();
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(committed_names(&engine).await, names(0..11));
+        assert_eq!(outcomes.iter().filter(|o| o.committed).count(), 11);
+        assert_eq!(
+            (engine.files_left_for_next_run(), engine.sources_not_read()),
+            (0, 1),
+            "(left, not read)"
+        );
+        assert!(engine
+            .process_once(SourceType::File)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// A batch that fails is reported as failed and does not end the run: a
+    /// fresh `process-once` starts at the head of the list, so a file that
+    /// fails every time would otherwise keep every file after its pass from
+    /// being archived, on every run.
+    #[tokio::test]
+    async fn a_batch_that_fails_does_not_keep_the_files_of_later_passes_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, store, _src) = backlog_engine(dir.path(), 11, |_| {}).await;
+        store.refuse_once("b0-11");
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        let failed: Vec<_> = outcomes.iter().filter(|o| !o.committed).collect();
+        assert_eq!((outcomes.len(), failed.len()), (11, 1), "{outcomes:?}");
+        assert_eq!(failed[0].final_state, BatchState::Failed);
+        assert_eq!(committed_names(&engine).await, names(1..11));
+
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(outcomes.len(), 1, "the failed file is read again");
+        assert_eq!(committed_names(&engine).await, names(0..11));
+    }
+
+    /// With the store down every file is tried once and no more, and nothing
+    /// that holds records outlives its pass: a failed batch keeps its outcome
+    /// and what is needed to rebuild it, not its bytes.
+    #[tokio::test]
+    async fn with_the_store_down_every_file_is_tried_once_and_no_records_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, store, _src) = backlog_engine(dir.path(), 11, |_| {}).await;
+        for _ in 0..100 {
+            store.refuse_once("");
+        }
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(outcomes.len(), 11, "{outcomes:?}");
+        assert!(outcomes
+            .iter()
+            .all(|o| !o.committed && o.final_state == BatchState::Failed));
+        assert_eq!(
+            store.refused.lock().unwrap().len(),
+            89,
+            "one put for each file"
+        );
+        assert_eq!(engine.inflight_bytes(&SourceType::File), 0);
+        assert!(engine.pending.values().all(PendingBuffer::is_empty));
+        assert_eq!(committed_names(&engine).await, names(0..0));
+    }
+
+    /// The files change while the first pass is at the store. One the pass
+    /// left that is gone from its path when its turn comes is a source that
+    /// could not be read, as a file gone between the listing and its read
+    /// always was. One replaced, or cut and written again, is read as it is
+    /// now, and the log names the path: what it held before may be under a
+    /// name no pattern matches, and nothing else would tell. What came after
+    /// the start (a file grown past its read, new files) waits for the next
+    /// run, so writers cannot keep this one going.
+    #[tokio::test]
+    async fn a_run_reads_the_files_its_first_pass_left_as_they_are_then_and_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, store, src) = backlog_engine(dir.path(), 11, |_| {}).await;
+        let (logs, _guard) = CapturedLogs::start();
+        let outcomes = once_with_a_change_after_the_first_read(&mut engine, &store, || {
+            std::fs::remove_file(src.join("f08.log")).unwrap();
+            std::fs::rename(src.join("f09.log"), src.join("moved.log")).unwrap();
+            std::fs::write(src.join("f10.log"), "a\nb\n").unwrap();
+            // As log rotation does it, to a name the pattern does not match.
+            std::fs::rename(src.join("f07.log"), src.join("f07.log.1")).unwrap();
+            std::fs::write(src.join("f07.log"), "a new file\n").unwrap();
+            // And to one it does match: the next run reads it there.
+            std::fs::rename(src.join("f06.log"), src.join("rotated.log")).unwrap();
+            std::fs::write(src.join("f06.log"), "a new file\n").unwrap();
+            let mut grown = std::fs::OpenOptions::new()
+                .append(true)
+                .open(src.join("f00.log"))
+                .unwrap();
+            writeln!(grown, "more").unwrap();
+            for n in 0..9 {
+                std::fs::write(src.join(format!("n{n}.log")), "new\n").unwrap();
+            }
+        })
+        .await;
+        let mut expected = names(0..8);
+        expected.push("f10.log".into());
+        assert_eq!(committed_names(&engine).await, expected);
+        assert_eq!(
+            (engine.files_left_for_next_run(), engine.sources_not_read()),
+            (1, 4),
+            "(left, not read): rotated.log; the deleted, the renamed, the replaced and the cut \
+             file"
+        );
+        let named = |name: &str| {
+            let path = src.join(name).to_string_lossy().into_owned();
+            logs.lines()
+                .iter()
+                .filter(|line| {
+                    line.contains("WARN")
+                        && line.contains("skipping this cycle")
+                        && line.contains(&path)
+                })
+                .count()
+        };
+        for (name, times) in [
+            ("f07.log", 1),
+            ("f08.log", 1),
+            ("f09.log", 1),
+            ("f10.log", 1),
+            ("f06.log", 0),
+        ] {
+            assert_eq!(named(name), times, "{name}: {:?}", logs.lines());
+        }
+        let records: usize = outcomes.iter().map(|o| o.record_count).sum();
+        assert_eq!(records, 8 + 2, "f10.log as it was when it was read");
+
+        engine.process_once(SourceType::File).await.unwrap();
+        expected.extend(["f00.log", "moved.log", "rotated.log"].map(String::from));
+        expected.extend((0..9).map(|n| format!("n{n}.log")));
+        expected.sort_unstable();
+        assert_eq!(committed_names(&engine).await, expected);
+        assert_eq!(
+            (engine.files_left_for_next_run(), engine.sources_not_read()),
+            (0, 0)
+        );
+    }
+
+    /// A pass that ends in an error does not take with it what it archived,
+    /// nor what the passes after it did: the command prints that before the
+    /// error. Here one batch fails and its range cannot be handed back.
+    #[tokio::test]
+    async fn a_run_that_ends_in_an_error_still_says_what_it_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, store, _src) = backlog_engine(dir.path(), 11, |_| {}).await;
+        let inner = engine.adapters.remove(&SourceType::File).unwrap();
+        engine.adapters.insert(
+            SourceType::File,
+            Box::new(FailingCommits {
+                inner,
+                failures: 0,
+                no_rewinds: true,
+            }),
+        );
+        store.refuse_once("b0-11");
+        let err = engine.process_once(SourceType::File).await.unwrap_err();
+        assert!(err.to_string().contains("rewind refused"), "{err}");
+        let settled = engine.take_settled_before_error();
+        let committed = settled.iter().filter(|o| o.committed).count();
+        assert_eq!((settled.len(), committed), (11, 10), "{settled:?}");
+        assert_eq!(committed_names(&engine).await, names(1..11));
+        assert!(engine.take_settled_before_error().is_empty(), "once");
+    }
+
+    /// With `delete_after_commit`, a file archived by the first pass and
+    /// written again before the last: the write is not deleted with it, and
+    /// the next run archives it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_written_again_after_its_pass_is_not_deleted_with_what_it_held() {
+        for quiet in [0, 3_600] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut engine, store, src) = backlog_engine(dir.path(), 11, |cfg| {
+                let file = cfg.sources.file.as_mut().unwrap();
+                file.delete_after_commit = true;
+                file.delete_quiet_seconds = quiet;
+            })
+            .await;
+            // The last file of the last pass, held until the first pass is
+            // committed and its files are written again.
+            std::fs::write(src.join("f10.log"), format!("{}\n", "z".repeat(20))).unwrap();
+            let (gate, ledger) = (store.gate("b0-21"), engine.store.clone());
+            let late = src.join("f00.log");
+            let write = async {
+                while ledger.list_batches().await.unwrap().len() < 11 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&late)
+                    .unwrap();
+                writeln!(file, "late").unwrap();
+                gate.add_permits(1_000);
+            };
+            let run = async { tokio::join!(engine.process_once(SourceType::File), write).0 };
+            let first = tokio::time::timeout(Duration::from_secs(60), run)
+                .await
+                .expect("process_once did not end")
+                .unwrap();
+            assert_eq!(first.len(), 11, "quiet {quiet}");
+            let kept = std::fs::read_to_string(&late).unwrap();
+            assert!(kept.ends_with("late\n"), "quiet {quiet}: {kept:?}");
+
+            let second = engine.process_once(SourceType::File).await.unwrap();
+            let read: Vec<_> = second
+                .iter()
+                .map(|o| (o.record_count, o.committed))
+                .collect();
+            assert_eq!(read, [(1, true)], "quiet {quiet}: the late line, once");
+        }
+    }
+
+    /// A batch whose source commit fails is tried again after the next pass
+    /// (#624). When that commits it, the run reports it as committed.
+    #[tokio::test]
+    async fn a_commit_that_lands_after_a_later_pass_is_reported_as_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, _src) = backlog_engine(dir.path(), 11, |_| {}).await;
+        let inner = engine.adapters.remove(&SourceType::File).unwrap();
+        engine.adapters.insert(
+            SourceType::File,
+            Box::new(FailingCommits {
+                inner,
+                failures: 1,
+                no_rewinds: false,
+            }),
+        );
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(committed_names(&engine).await, names(0..11));
+        assert_eq!(outcomes.len(), 11);
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| o.committed && o.final_state == BatchState::SourceCommitted),
+            "{outcomes:?}"
+        );
+    }
+
+    /// Should a pass take in none of the files it was given, the run ends and
+    /// says how many are left: another pass would not do better.
+    #[tokio::test]
+    async fn a_run_whose_passes_take_nothing_in_ends_and_says_what_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, _src) = backlog_engine(dir.path(), 11, |_| {}).await;
+        // The one state in which a pass has no room for even one file.
+        engine.shutting_down = true;
+        let run = engine.process_once(SourceType::File);
+        let outcomes = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("process_once did not end")
+            .unwrap();
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(engine.files_left_for_next_run(), 11);
     }
 
     /// Review of #895: batch tasks answer between cycles, so a throttle can
@@ -12755,6 +13369,200 @@ mod tests {
         );
     }
 
+    /// An adapter whose whole read pass fails, as a Kafka consumer's does when
+    /// it cannot assign.
+    struct FailsItsPass(Box<dyn SourceAdapter>);
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for FailsItsPass {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            self.0.discover_sources().await
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            source: &DiscoveredSource,
+            max_records: usize,
+            max_bytes: usize,
+            max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            self.0
+                .read_batch_candidates(source, max_records, max_bytes, max_wait)
+                .await
+        }
+        async fn read_all_batch_candidates(
+            &mut self,
+            _sources: &[DiscoveredSource],
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<vtop_adapters::base::AdapterReadReport, VtopError> {
+            Err(VtopError::Source("the pass cannot start".into()))
+        }
+        async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            self.0.commit_progress(marker).await
+        }
+        async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            self.0.replay_from_marker(marker).await
+        }
+        fn source_type(&self) -> SourceType {
+            self.0.source_type()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self.0.as_any_mut()
+        }
+    }
+
+    /// The sources a run could not read are counted for `process-once`,
+    /// whether one source's read failed or a whole pass did, and the count
+    /// is the last run's: one that reads every source clears it.
+    #[tokio::test]
+    async fn the_sources_a_pass_could_not_read_are_counted_and_cleared_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..3 {
+            std::fs::write(src.join(format!("f{n}.log")), format!("line {n}\n")).unwrap();
+        }
+        // One record longer than max_bytes: refused on every pass.
+        let long = src.join("long.log");
+        std::fs::write(&long, format!("{}\n", "x".repeat(200))).unwrap();
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![src.join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        cfg.batching.max_bytes = 100;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        assert_eq!(engine.sources_not_read(), 0, "before any pass");
+        let first = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!((first.len(), engine.sources_not_read()), (3, 1));
+        let second = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!((second.len(), engine.sources_not_read()), (0, 1));
+
+        std::fs::remove_file(&long).unwrap();
+        engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(engine.sources_not_read(), 0, "every source read");
+
+        let real = engine.adapters.remove(&SourceType::File).unwrap();
+        engine
+            .adapters
+            .insert(SourceType::File, Box::new(FailsItsPass(real)));
+        engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(
+            engine.sources_not_read(),
+            3,
+            "a pass that failed as a whole read none of the 3 sources"
+        );
+    }
+
+    /// A pass reads on into a file after the end of a range it rebuilds
+    /// (#626), or from where a renamed file was archived to (#748). When that
+    /// read failed it was only logged at DEBUG: the source's first read had
+    /// succeeded, so the pass counted the source as read, and `process-once`
+    /// could say that nothing was left.
+    #[tokio::test]
+    async fn a_failed_read_on_into_a_file_counts_as_a_source_not_read() {
+        for case in ["file, after a rebuilt range", "spool, after one", "renamed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            let input = src.join("a.log");
+            std::fs::write(&input, "short\n").unwrap();
+            let paths = vec![src.join("*.log").to_string_lossy().into_owned()];
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                "sqlite::memory:",
+                paths.clone(),
+                "mock",
+            );
+            cfg.batching.max_bytes = 100;
+            let mut of = SourceType::File;
+            if case.starts_with("spool") {
+                of = SourceType::SyslogSpool;
+                cfg.sources.file = None;
+                cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+                    enabled: true,
+                    paths,
+                });
+            }
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let store = GatedObjects::new();
+            engine.backend = store.clone();
+            let renamed = case == "renamed";
+            if !renamed {
+                store.refuse_once("");
+            }
+            let first = engine.process_once(of.clone()).await.unwrap();
+            assert_eq!(first[0].committed, renamed, "{case}: {first:?}");
+
+            // One record longer than `max_bytes`: refused on every read.
+            append_line(&input, &"x".repeat(200));
+            if renamed {
+                std::fs::rename(&input, src.join("b.log")).unwrap();
+            }
+            engine.process_once(of.clone()).await.unwrap();
+            assert_eq!(engine.sources_not_read(), 1, "{case}");
+            assert!(
+                engine.process_once(of).await.unwrap().is_empty(),
+                "{case}: what came before it is archived"
+            );
+        }
+    }
+
+    /// A read on past a rebuilt range has only the bytes the range left of
+    /// the budget. A line that does not fit them, but fits a whole read, is
+    /// not a file that cannot be read: it is archived by the same run.
+    #[tokio::test]
+    async fn a_line_too_long_for_what_a_rebuilt_range_left_is_archived_by_the_same_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("a.log");
+        std::fs::write(&input, "short\n").unwrap();
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            vec![input.to_string_lossy().into_owned()],
+            "mock",
+        );
+        cfg.batching.max_bytes = 100;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let store = GatedObjects::new();
+        engine.backend = store.clone();
+        store.refuse_once("");
+        engine.process_once(SourceType::File).await.unwrap();
+        append_line(&input, &"x".repeat(97));
+        let outcomes = engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(engine.sources_not_read(), 0);
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(outcomes.iter().all(|o| o.committed), "{outcomes:?}");
+    }
+
+    /// A script that drains a backlog repeats `process-once` until its output
+    /// holds "no records available". The lines that say the backlog is NOT
+    /// drained must not hold it, or the script stops at the first run.
+    #[test]
+    fn the_lines_that_say_a_backlog_is_not_drained_do_not_hold_the_line_that_says_it_is() {
+        for note in [
+            files_left_note(7),
+            sources_not_read_note(7, 0),
+            sources_not_read_note(7, 3),
+            ranges_not_handed_back_note(7),
+            ranges_unfinished_note(7),
+            batches_not_committed_note(7),
+        ] {
+            assert!(note.starts_with("7 "), "{note}");
+            assert!(!note.contains("no records available"), "{note}");
+        }
+        assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
+        assert!(sources_not_read_note(7, 3).contains("3 of them"));
+    }
+
     /// Delegates to the real adapter but never rewinds: the running engine as
     /// it would behave under recovery's rule, which withholds the rewind when
     /// the decision could not be recorded.
@@ -12859,7 +13667,11 @@ mod tests {
             let inner = engine.adapters.remove(&SourceType::File).unwrap();
             engine.adapters.insert(
                 SourceType::File,
-                Box::new(FailingCommits { inner, failures }),
+                Box::new(FailingCommits {
+                    inner,
+                    failures,
+                    no_rewinds: false,
+                }),
             );
         };
 
@@ -13017,10 +13829,12 @@ mod tests {
     }
 
     /// Delegates to the real adapter, but its next `failures` source commits
-    /// fail (a Kafka coordinator that is unavailable, say).
+    /// fail (a Kafka coordinator that is unavailable, say), and with
+    /// `no_rewinds` it takes no failed range back.
     struct FailingCommits {
         inner: Box<dyn SourceAdapter>,
         failures: usize,
+        no_rewinds: bool,
     }
 
     #[async_trait::async_trait]
@@ -13039,6 +13853,17 @@ mod tests {
                 .read_batch_candidates(source, max_records, max_bytes, max_wait)
                 .await
         }
+        async fn read_all_batch_candidates(
+            &mut self,
+            sources: &[DiscoveredSource],
+            max_records: usize,
+            max_bytes: usize,
+            max_wait: Duration,
+        ) -> Result<vtop_adapters::base::AdapterReadReport, VtopError> {
+            self.inner
+                .read_all_batch_candidates(sources, max_records, max_bytes, max_wait)
+                .await
+        }
         async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
             if self.failures > 0 {
                 self.failures -= 1;
@@ -13047,6 +13872,9 @@ mod tests {
             self.inner.commit_progress(marker).await
         }
         async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if self.no_rewinds {
+                return Err(VtopError::Source("rewind refused".into()));
+            }
             self.inner.replay_from_marker(marker).await
         }
         fn read_position(&self, marker: &ProgressMarker) -> Option<i128> {
@@ -13087,7 +13915,11 @@ mod tests {
         let inner = engine.adapters.remove(&SourceType::File).unwrap();
         engine.adapters.insert(
             SourceType::File,
-            Box::new(FailingCommits { inner, failures: 1 }),
+            Box::new(FailingCommits {
+                inner,
+                failures: 1,
+                no_rewinds: false,
+            }),
         );
 
         let first = engine.run_source(SourceType::File, true).await.unwrap();
