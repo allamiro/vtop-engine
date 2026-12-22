@@ -2839,6 +2839,10 @@ impl FollowerDriver {
     ) -> Result<u64, SessionOutcome> {
         let request_id = *next_request_id;
         *next_request_id = next_request_id.wrapping_add(1);
+        let key = appends
+            .first()
+            .map(|append| refusal_key(&append.range, self.channel.node_id))
+            .unwrap_or_default();
         let message = if appends.len() == 1 {
             Message::ReplicaAppendRequest(appends.into_iter().next().expect("one append"))
         } else {
@@ -2865,7 +2869,7 @@ impl FollowerDriver {
             }) => Ok(local_committed_offset),
             Message::Error(ErrorResponse { code, message, .. }) => {
                 warn_rate_limited(
-                    "replica-catch-up",
+                    &key,
                     &format!(
                         "replica {} at {}: it refused a catch-up append from this leader's \
                          log ({code:?}: {message}); the session is retried (#881)",
@@ -3019,6 +3023,22 @@ enum ResponseOutcome {
     Resync,
 }
 
+/// The rate-limit key of a follower's refused appends: one per range and
+/// follower, so that a process with several such ranges names each of them.
+fn refusal_key(range: &RangeIdentity, follower: Uuid) -> String {
+    format!(
+        "replica-refusal:{}/{}:{follower}",
+        range.topic, range.range_id
+    )
+}
+
+/// Whether a `Fenced` answer is about the producer of the records and not
+/// about the leader's own epoch. The protocol has one code for both, so the
+/// follower's text decides; a text this does not know only costs the log line.
+fn names_a_producer(refusal: &str) -> bool {
+    refusal.starts_with("producer ")
+}
+
 fn handle_response(
     frame: WireFrame,
     inflight: &mut HashMap<u64, Inflight>,
@@ -3077,10 +3097,26 @@ fn handle_response(
         // every follower doing it at once the leader cannot assemble a quorum
         // at all: the producer stalls at zero acks rather than briefly lagging.
         // Treat it as a plain miss and let the next batch decide.
+        //
+        // A follower also answers `Fenced` when it holds a newer epoch of the
+        // record's producer. That does not pass, and nothing else says why
+        // the write got no acknowledgement (#727).
         Message::Error(ErrorResponse {
             code: ErrorCode::Fenced,
+            message,
             ..
         }) => {
+            let range = entry.requests.first().map(|request| &request.range);
+            if let (true, Some(range)) = (names_a_producer(&message), range) {
+                warn_rate_limited(
+                    &refusal_key(range, channel.node_id),
+                    &format!(
+                        "replica {}: it refused an append of range {}/{}, so the write is not \
+                         acknowledged there ({message}) (#727)",
+                        channel.node_id, range.topic, range.range_id
+                    ),
+                );
+            }
             drop(entry.response_tx);
             ResponseOutcome::Continue
         }
@@ -4406,6 +4442,18 @@ mod tests {
             6,
             "a later mark waits for the follower's ack of the records under it"
         );
+    }
+
+    /// A v2 log's own refusal of a stale producer; `networked_replication.rs`
+    /// has the one a v1 follower makes, and an epoch change.
+    #[test]
+    fn a_v2_logs_refusal_of_a_stale_producer_is_recognised() {
+        let refusal = vtop_log::LogError::ProducerFenced {
+            producer_id: Uuid::from_u128(7),
+            latest_epoch: 2,
+            actual_epoch: 1,
+        };
+        assert!(names_a_producer(&refusal.to_string()));
     }
 
     #[test]

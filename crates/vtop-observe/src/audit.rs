@@ -176,11 +176,21 @@ impl Action {
                 "require_receipts",
             ],
             Action::ClusterInit => &["members"],
+            // From feature level 10 (#706) the leader commits who asked for
+            // a membership change before it starts it: the intent's applied
+            // records carry `command` and the three attribution parameters,
+            // and the endpoint's record names the intent's log index
+            // (`intent_log_index`) beside the membership entry's.
             Action::ClusterMembership => &[
                 "operation",
                 "node_id",
                 "voters",
                 "retain_removed_as_learners",
+                "command",
+                "requested_by",
+                "requested_from",
+                "vouched_by",
+                "intent_log_index",
             ],
             // The three attribution parameters (#706) come from a committed
             // entry that named its actor, on the applied record of

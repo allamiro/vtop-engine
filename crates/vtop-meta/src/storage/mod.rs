@@ -203,6 +203,11 @@ pub(crate) const NEWER_FORMAT_WHATS: &[&str] = &[
     // change-membership today. A later release may add one (a removal, say);
     // a server that predates it must say "newer", not "corrupt".
     "cluster change operation",
+    // The operation a membership intent records (#706, subject 2 of kind
+    // 40, level 10): add-learner and change-membership today. A later level
+    // may record another (a removal, say); a reader that predates it must
+    // say "newer", not "corrupt".
+    "membership operation",
 ];
 
 /// The `UnknownTag` `what`s this review does not classify as newer, each

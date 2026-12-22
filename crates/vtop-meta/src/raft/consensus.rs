@@ -14,7 +14,9 @@ use crate::raft::observation::{MetaStateSize, RaftObservation, RaftServerState};
 use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use crate::state::MetaValue;
-use crate::transport::admin::{AdminHandler, ClusterChangeDone, ProposalCaller};
+use crate::transport::admin::{
+    AdminHandler, ClusterChangeDone, ClusterChangeFailed, ProposalCaller,
+};
 use crate::transport::wire::{
     AdminClusterChange, AdminMembershipResponse, AdminProposeResponse, AdminStatusResponse,
     TransportError, TransportResult, WireLogId,
@@ -127,6 +129,13 @@ pub trait MemberVersionProbe: Send + Sync {
 /// it as unreachable. Members are asked at once, so a raise waits at most
 /// this long however many there are.
 pub const MEMBER_VERSION_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the leader keeps trying to confirm that it is current before it
+/// refuses a membership change, and the pause between two tries. One try is
+/// one round of heartbeats with the heartbeat interval as its deadline (60 ms
+/// by default), which a healthy but busy cluster misses now and then.
+const MEMBERSHIP_FENCE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+const MEMBERSHIP_FENCE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The redirect a non-leader answers a WRITE with.
 ///
@@ -257,10 +266,7 @@ impl OpenraftConsensus {
         command: MetadataCommand,
         caller: &ProposalCaller,
     ) -> ConsensusResult<MetadataCommand> {
-        use crate::command::{
-            Attribution, CommandActor, ATTRIBUTED_COMMANDS_FEATURE_LEVEL, MAX_ACTOR_NAME_BYTES,
-        };
-        use crate::transport::authz::AdminIdentity;
+        use crate::command::ATTRIBUTED_COMMANDS_FEATURE_LEVEL;
         if !crate::audit::is_attributed_when_audited(&caller.identity, &command) {
             return Ok(command);
         }
@@ -300,9 +306,25 @@ impl OpenraftConsensus {
             }
             return Ok(command);
         }
+        Ok(MetadataCommand::Attributed {
+            attribution: self.attribution_of(caller, metrics.id)?,
+            subject: Box::new(command),
+        })
+    }
+
+    /// What the leader `vouched_by` records about `caller` (#706): the
+    /// verified identity, the address the connection came from, itself, and
+    /// its own clock. A certificate name the record cannot hold is refused,
+    /// not truncated: a record that names someone else is worse than none,
+    /// and nothing is run unrecorded.
+    fn attribution_of(
+        &self,
+        caller: &ProposalCaller,
+        vouched_by: u64,
+    ) -> ConsensusResult<crate::command::Attribution> {
+        use crate::command::{Attribution, CommandActor, MAX_ACTOR_NAME_BYTES};
+        use crate::transport::authz::AdminIdentity;
         let actor = match &caller.identity {
-            // Refused, not truncated: a record that names someone else is
-            // worse than none, and the command is not run unrecorded.
             AdminIdentity::Named(name) if name.is_empty() || name.len() > MAX_ACTOR_NAME_BYTES => {
                 return Err(ConsensusError::Refused(format!(
                     "refused: the certificate's common name is {} bytes and the replicated \
@@ -317,15 +339,172 @@ impl OpenraftConsensus {
             AdminIdentity::MetaNode(id) => CommandActor::MetaNode(*id),
             AdminIdentity::Anonymous => CommandActor::Anonymous,
         };
-        Ok(MetadataCommand::Attributed {
-            attribution: Attribution {
-                actor,
-                peer: caller.peer,
-                vouched_by: metrics.id,
-                recorded_at_ms: self.leader_now_ms(),
-            },
-            subject: Box::new(command),
+        Ok(Attribution {
+            actor,
+            peer: caller.peer,
+            vouched_by,
+            recorded_at_ms: self.leader_now_ms(),
         })
+    }
+
+    /// The read fence a membership change starts behind, tried again until
+    /// [`MEMBERSHIP_FENCE_PATIENCE`] is over: a missed heartbeat round is no
+    /// reason to refuse an operator, and nothing has been written yet.
+    async fn membership_fence(&self) -> ConsensusResult<()> {
+        let deadline = tokio::time::Instant::now() + MEMBERSHIP_FENCE_PATIENCE;
+        loop {
+            let error = match tokio::time::timeout_at(deadline, Consensus::read_index(self)).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error @ ConsensusError::NotLeader { .. })) => return Err(error),
+                Ok(Err(error)) => error,
+                Err(_) => ConsensusError::Message(
+                    "what was committed before it is still being applied".to_owned(),
+                ),
+            };
+            if tokio::time::Instant::now() + MEMBERSHIP_FENCE_RETRY >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(MEMBERSHIP_FENCE_RETRY).await;
+        }
+    }
+
+    /// Before a learner is added or the voters changed, commit who asked
+    /// (#706, feature level 10): an attributed membership intent with the
+    /// client's request id (a fresh one for the older frames), and only once
+    /// it is committed may the change start. Returns the log index the
+    /// intent is recorded at (for a retry, the first attempt's); `None`
+    /// below the level, where the actor stays in the endpoint's
+    /// record only, and for a façade without applied state.
+    ///
+    /// Only a leader records it, as only a leader wraps a command: a
+    /// follower at the level sends the client to the leader. Below the level
+    /// nothing is written, so a voter that predates subject 2 is never sent
+    /// one (the raise to 10 waits for every member, #758).
+    ///
+    /// Two entries, not one: openraft commits a membership change as an
+    /// entry of its own, which carries no actor. If the intent cannot be
+    /// committed the change is not started and the membership is unchanged.
+    /// If the intent commits and the change then fails (or this leader loses
+    /// office in between), the tail holds an intent with no membership entry
+    /// after it: who asked is still true, and the endpoint's record and the
+    /// absence of the entry say the change did not happen.
+    ///
+    /// A retry (the same request id, actor and change, with no later intent)
+    /// starts the change again under the intent already recorded, and any
+    /// other use of a used id is refused, before anything is proposed when
+    /// this leader can see it and by the state machine when it cannot
+    /// ([`MetaStateMachine::membership_intent_retry`]).
+    ///
+    /// The level and the recorded intents are read behind a read fence: a
+    /// leader that has not yet applied what was committed before its term
+    /// could still read 9 after the raise to 10, and would run a change that
+    /// names nobody. Without a quorum there is no fence and the change is
+    /// refused; it could not have committed either (review of #1014).
+    ///
+    /// [`MetaStateMachine::membership_intent_retry`]: crate::state::MetaStateMachine::membership_intent_retry
+    async fn record_membership_intent(
+        &self,
+        change: crate::command::MembershipChange,
+        request_id: Option<Uuid>,
+        caller: &ProposalCaller,
+    ) -> TransportResult<Option<u64>> {
+        use crate::command::{CommandEnvelope, MEMBERSHIP_INTENT_FEATURE_LEVEL};
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let operation = change.operation_name();
+        match self.membership_fence().await {
+            Ok(()) => {}
+            Err(error @ ConsensusError::NotLeader { .. }) => return Err(to_transport_error(error)),
+            Err(error) => {
+                return Err(TransportError::Refused(format!(
+                    "{operation} was not started: this leader could not confirm within {}s that \
+                     it has applied everything committed before it ({error}). Membership is \
+                     unchanged. Retry once a majority of the metadata voters is reachable",
+                    MEMBERSHIP_FENCE_PATIENCE.as_secs()
+                )))
+            }
+        }
+        let enabled = store.with_storage(|storage| storage.state().feature_level());
+        if enabled < MEMBERSHIP_INTENT_FEATURE_LEVEL {
+            return Ok(None);
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(to_transport_error(ConsensusError::NotLeader {
+                leader: metrics.current_leader.map(MetaNodeId),
+            }));
+        }
+        let attribution = self
+            .attribution_of(caller, metrics.id)
+            .map_err(to_transport_error)?;
+        // A used request id is judged here first, so a refused one writes no
+        // entry and no applied record on any replica, and a retry writes no
+        // second intent. Apply judges again: a use that is in flight now is
+        // not visible here.
+        if let Some(id) = request_id {
+            let used = store.with_storage(|storage| {
+                storage
+                    .state()
+                    .membership_intent_retry(id, &attribution.actor, &change)
+            });
+            match used {
+                None => {}
+                Some(Ok(recorded)) => return Ok(Some(recorded)),
+                Some(Err(why)) => {
+                    return Err(TransportError::Refused(format!(
+                        "{operation} was not started: {why}. Membership is unchanged"
+                    )))
+                }
+            }
+        }
+        let intent = MetadataCommand::Attributed {
+            attribution,
+            subject: Box::new(MetadataCommand::MembershipIntent {
+                env: CommandEnvelope {
+                    request_id: request_id.unwrap_or_else(Uuid::new_v4),
+                    issued_at_ms: self.leader_now_ms(),
+                },
+                change,
+            }),
+        };
+        let the_request = request_id
+            .map(|id| format!("; request {id} is in the endpoint's audit record"))
+            .unwrap_or_default();
+        match Consensus::propose(self, intent).await {
+            Ok(receipt) => match receipt.response {
+                MetadataResponse::Rejected(error) => Err(TransportError::Refused(format!(
+                    "{operation} was not started: the state machine rejected its audit entry \
+                     at log index {} ({error}). Membership is unchanged{the_request}",
+                    receipt.log_id.index
+                ))),
+                // The state machine answers an intent with the index it is
+                // recorded at. For a retry that raced its first attempt here
+                // that is the FIRST intent's index, not this entry's, which
+                // records nothing: the endpoint must name the recorded one,
+                // or its record joins no replica's (review of #1014).
+                MetadataResponse::Ack {
+                    generation: recorded,
+                } => Ok(Some(recorded)),
+                other => Err(TransportError::Refused(format!(
+                    "{operation} was not started: its audit entry at log index {} was \
+                     answered with {other:?}, not with the index it was recorded at. \
+                     Membership is unchanged{the_request}",
+                    receipt.log_id.index
+                ))),
+            },
+            // The client asks the leader, which records the intent there.
+            Err(error @ ConsensusError::NotLeader { .. }) => Err(to_transport_error(error)),
+            // The request itself is at fault, so retrying it changes nothing.
+            Err(ConsensusError::Refused(why)) => Err(TransportError::Refused(format!(
+                "{operation} was not started: {why}. Membership is unchanged{the_request}"
+            ))),
+            Err(error) => Err(TransportError::Refused(format!(
+                "{operation} was not started: its audit entry was not confirmed committed \
+                 ({error}). Membership is unchanged. Retry once a leader is reachable\
+                 {the_request}"
+            ))),
+        }
     }
 
     /// Ask the metadata members through `probe` before a raise to a level
@@ -1425,6 +1604,17 @@ impl Consensus for OpenraftConsensus {
                 });
             }
         }
+        // The last check before the log, whatever built the command: one the
+        // log cannot encode is a refused request. Past this point the same
+        // encode error is a failed append, which stops this node's Raft
+        // engine and leaves the cluster to elect another leader (review of
+        // #1014).
+        if let Err(error) = crate::storage::log::check_command_fits(&command) {
+            return Err(ConsensusError::Refused(format!(
+                "the request cannot be written to the metadata log ({error}); nothing was \
+                 proposed"
+            )));
+        }
         let response = self
             .raft
             .client_write(command)
@@ -1677,6 +1867,56 @@ impl AdminHandler for OpenraftConsensus {
             .response)
     }
 
+    async fn cluster_change_as(
+        &self,
+        change: AdminClusterChange,
+        request_id: Option<Uuid>,
+        caller: &ProposalCaller,
+    ) -> Result<ClusterChangeDone, ClusterChangeFailed> {
+        use crate::command::MembershipChange;
+        if let AdminClusterChange::AddLearner(request) = &change {
+            self.refuse_learner_past_the_bound(request.node_id)?;
+        }
+        // Who asked is committed before the change starts (#706, level 10).
+        // A bootstrap has none: it runs before any level exists.
+        let intent = match &change {
+            AdminClusterChange::Init(_) => None,
+            AdminClusterChange::AddLearner(request) => Some(MembershipChange::AddLearner {
+                node_id: request.node_id,
+            }),
+            // The voters as Raft will apply them, a sorted set: recorded in
+            // the client's order, a retry that orders them differently would
+            // read as a different change (review of #1014).
+            AdminClusterChange::ChangeMembership(request) => {
+                let voters: std::collections::BTreeSet<u64> =
+                    request.voters.iter().copied().collect();
+                Some(MembershipChange::ChangeMembership {
+                    voters: voters.into_iter().collect(),
+                    retain_removed_as_learners: request.retain_removed_as_learners,
+                })
+            }
+        };
+        let intent_log_index = match intent {
+            Some(intent) => {
+                self.record_membership_intent(intent, request_id, caller)
+                    .await?
+            }
+            None => None,
+        };
+        match AdminHandler::cluster_change(self, change).await {
+            Ok(mut done) => {
+                done.intent_log_index = intent_log_index;
+                Ok(done)
+            }
+            // The intent stays in the log: the endpoint's record of the
+            // failure names it, or nothing joins the two (review of #1014).
+            Err(error) => Err(ClusterChangeFailed {
+                error,
+                intent_log_index,
+            }),
+        }
+    }
+
     async fn cluster_change(
         &self,
         change: AdminClusterChange,
@@ -1692,6 +1932,7 @@ impl AdminHandler for OpenraftConsensus {
                 Ok(ClusterChangeDone {
                     response,
                     log_id: Some(audit_log_id(openraft::LogId::default())),
+                    intent_log_index: None,
                 })
             }
             AdminClusterChange::AddLearner(request) => {
@@ -1714,9 +1955,55 @@ fn audit_log_id(log_id: openraft::LogId<NodeId>) -> WireLogId {
     }
 }
 
+/// The most metadata members (voters and learners) `add-learner` grows the
+/// group to. A membership entry holds [`MAX_MEMBERSHIP_NODES`]; one more is an
+/// encode error inside the append, which stops the leader's Raft engine
+/// (review of #1014). Half of it, because requests that arrive together are
+/// each judged on the membership before any of them commits.
+///
+/// [`MAX_MEMBERSHIP_NODES`]: crate::storage::log::MAX_MEMBERSHIP_NODES
+const MAX_METADATA_MEMBERS: usize = crate::storage::log::MAX_MEMBERSHIP_NODES / 2;
+
+/// Why learner `node_id` is not added to a group of `members`, if it is not.
+/// A node that is already a member adds nothing, so it is never refused.
+fn learner_past_the_bound(
+    node_id: NodeId,
+    members: &std::collections::BTreeSet<NodeId>,
+) -> Option<String> {
+    (members.len() >= MAX_METADATA_MEMBERS && !members.contains(&node_id)).then(|| {
+        format!(
+            "add_learner was not started: the metadata group has {} members and {} is the \
+             most it takes. Membership is unchanged. Make room before adding node {node_id}: \
+             vtopctl meta change-membership drops a voter its list leaves out, and a learner \
+             only once it has been made a voter",
+            members.len(),
+            MAX_METADATA_MEMBERS
+        )
+    })
+}
+
 impl OpenraftConsensus {
+    /// Refuse a learner the membership entry may have no room for. Only the
+    /// leader judges: a follower redirects the request.
+    fn refuse_learner_past_the_bound(&self, node_id: NodeId) -> TransportResult<()> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Ok(());
+        }
+        let membership = metrics.membership_config.membership();
+        let members = membership
+            .voter_ids()
+            .chain(membership.learner_ids())
+            .collect();
+        match learner_past_the_bound(node_id, &members) {
+            Some(why) => Err(TransportError::Refused(why)),
+            None => Ok(()),
+        }
+    }
+
     /// Add a learner, and say which membership entry did it (#706).
     async fn add_learner_logged(&self, node_id: u64) -> TransportResult<ClusterChangeDone> {
+        self.refuse_learner_past_the_bound(node_id)?;
         // A membership change is a WRITE and redirects like any other. This
         // flattened to a protocol error until now, so `vtopctl meta add-learner`
         // against a follower failed outright while `propose` against the same
@@ -1730,6 +2017,7 @@ impl OpenraftConsensus {
         Ok(ClusterChangeDone {
             response: self.current_membership()?,
             log_id: Some(audit_log_id(written.log_id)),
+            intent_log_index: None,
         })
     }
 
@@ -1752,6 +2040,7 @@ impl OpenraftConsensus {
         Ok(ClusterChangeDone {
             response: self.current_membership()?,
             log_id: Some(audit_log_id(written.log_id)),
+            intent_log_index: None,
         })
     }
 }
@@ -1805,6 +2094,36 @@ const MEMBERSHIP_PUBLISH_MS: u64 = 2_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #1014: a membership entry that does not encode stops the
+    /// leader's Raft engine, so `add-learner` stops well below what the entry
+    /// holds, and re-adding a member is never refused for room.
+    #[test]
+    fn a_learner_past_the_member_bound_is_refused_and_a_known_one_is_not() {
+        let members = |count: u64| (1..=count).collect::<std::collections::BTreeSet<NodeId>>();
+        let bound = MAX_METADATA_MEMBERS as u64;
+        assert_eq!(learner_past_the_bound(9_999, &members(3)), None);
+        assert_eq!(learner_past_the_bound(9_999, &members(bound - 1)), None);
+        let why = learner_past_the_bound(9_999, &members(bound)).expect("refused at the bound");
+        assert!(why.contains("Membership is unchanged"), "{why}");
+        assert!(why.contains("node 9999"), "{why}");
+        assert_eq!(learner_past_the_bound(1, &members(bound)), None);
+
+        let entry = |learners: usize| crate::storage::log::MetaMembership {
+            voters: vec![MetaNodeId(1)],
+            learners: (0..learners as u64)
+                .map(|id| (MetaNodeId(id + 2), String::new()))
+                .collect(),
+            joint_outgoing: None,
+        };
+        assert!(entry(MAX_METADATA_MEMBERS).encode().is_ok());
+        assert!(
+            entry(crate::storage::log::MAX_MEMBERSHIP_NODES + 1)
+                .encode()
+                .is_err(),
+            "the entry has a bound this one must stay under"
+        );
+    }
 
     fn forward_to(node: u64) -> openraft::error::ForwardToLeader<NodeId, openraft::EmptyNode> {
         openraft::error::ForwardToLeader {

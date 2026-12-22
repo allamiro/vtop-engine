@@ -42,6 +42,14 @@
 //! the audit-tail read ([`tail_subject`] names what each entry is recorded
 //! under).
 //!
+//! A bootstrap or membership change is no command, so below feature level 10
+//! its actor is in the endpoint's record only. From level 10 the leader
+//! commits who asked for an add-learner or a change of voters first, as an
+//! attributed membership intent with the client's request id, and only then
+//! starts the change: the intent's applied records name the actor on every
+//! replica, and the tail keeps it ([`tail_intent`]). A bootstrap stays edge
+//! and applied only: it runs before any level exists.
+//!
 //! # Why a hook
 //!
 //! This crate is the deterministic state machine and keeps its dependency
@@ -359,6 +367,7 @@ pub fn command_name(command: &MetadataCommand) -> &'static str {
         MetadataCommand::AttestUnprovenPromotion { .. } => "AttestUnprovenPromotion",
         MetadataCommand::ReportNodeVersion { .. } => "ReportNodeVersion",
         MetadataCommand::Attributed { .. } => "Attributed",
+        MetadataCommand::MembershipIntent { .. } => "MembershipIntent",
     }
 }
 
@@ -386,6 +395,42 @@ pub fn command_audit(command: &MetadataCommand) -> Option<CommandAudit> {
         // record of a command is the same with or without its actor in the
         // log.
         MetadataCommand::Attributed { subject, .. } => command_audit(subject),
+        // Who asked for a membership change (#706, level 10): recorded under
+        // the action and parameters the endpoint's record of the request
+        // carries, so `audit list --action cluster.membership` finds the
+        // applied records of the intent beside the edge record.
+        MetadataCommand::MembershipIntent { change, .. } => {
+            let mut params = vec![("operation", change.operation_name().to_owned())];
+            match change {
+                crate::command::MembershipChange::AddLearner { node_id } => {
+                    params.push(("node_id", node_id.to_string()));
+                }
+                crate::command::MembershipChange::ChangeMembership {
+                    voters,
+                    retain_removed_as_learners,
+                } => {
+                    params.push((
+                        "voters",
+                        voters
+                            .iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ));
+                    params.push((
+                        "retain_removed_as_learners",
+                        retain_removed_as_learners.to_string(),
+                    ));
+                }
+            }
+            Some(CommandAudit {
+                action: AuditAction::ClusterMembership,
+                command: name,
+                target_kind: "cluster",
+                target_id: None,
+                params,
+            })
+        }
         // ---- Audited: what an operator asks the cluster to become ----
         MetadataCommand::SetFeatureLevel { feature_level, .. } => Some(CommandAudit {
             action: AuditAction::ClusterEnableFeatures,
@@ -731,6 +776,16 @@ pub fn tail_subject(kind: u16) -> Option<(AuditAction, &'static str)> {
     Some((action, name))
 }
 
+/// What an exported tail entry of a membership intent (#706, level 10) of
+/// `operation` is recorded under: the action and command name
+/// [`command_audit`] gives the intent, and the operation's name, so the
+/// export, the intent's applied records and the endpoint's record of the
+/// request agree. `None` for an operation this build does not know.
+pub fn tail_intent(operation: u8) -> Option<(AuditAction, &'static str, &'static str)> {
+    let name = crate::command::membership_operation_name(operation)?;
+    Some((AuditAction::ClusterMembership, "MembershipIntent", name))
+}
+
 /// The parameters an applied record carries when its entry was attributed
 /// (#706): who asked, from where, and which node checked the certificate.
 ///
@@ -921,5 +976,39 @@ mod attribution_param_tests {
         assert!(audited > 10, "only {audited} audited commands were checked");
         assert_eq!(tail_subject(0), None);
         assert_eq!(tail_subject(u16::MAX), None);
+    }
+
+    /// #706: an exported tail entry of a membership intent is recorded as
+    /// the intent's own records are: the same action, command name and
+    /// operation.
+    #[test]
+    fn a_tail_entry_of_an_intent_is_recorded_as_the_intent_is() {
+        use crate::command::{CommandEnvelope, MembershipChange};
+        for change in [
+            MembershipChange::AddLearner { node_id: 4 },
+            MembershipChange::ChangeMembership {
+                voters: vec![1, 2, 3],
+                retain_removed_as_learners: false,
+            },
+        ] {
+            let intent = MetadataCommand::MembershipIntent {
+                env: CommandEnvelope {
+                    request_id: Uuid::from_u128(1),
+                    issued_at_ms: 0,
+                },
+                change: change.clone(),
+            };
+            let audit = command_audit(&intent).expect("an intent is audited");
+            assert_eq!(
+                tail_intent(change.operation()),
+                Some((audit.action, audit.command, change.operation_name()))
+            );
+            assert_eq!(
+                audit.params[0],
+                ("operation", change.operation_name().to_owned())
+            );
+        }
+        assert_eq!(tail_intent(0), None);
+        assert_eq!(tail_intent(3), None);
     }
 }
