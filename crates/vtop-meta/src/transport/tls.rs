@@ -16,7 +16,7 @@
 
 use super::wire::{TransportError, TransportResult};
 use crate::keys::MetaNodeId;
-use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -76,43 +76,15 @@ fn load_private_key(path: &Path) -> TransportResult<PrivateKeyDer<'static>> {
 }
 
 /// The crypto provider every first-party TLS endpoint in the cluster planes
-/// is built with: rustls's aws-lc-rs provider with the key-exchange order
-/// below. vtop-observe keeps its own copy (`tls::crypto_provider`) because it
-/// does not depend on this crate; the two must stay the same.
+/// is built with: rustls's aws-lc-rs provider with the hybrid post-quantum
+/// group X25519MLKEM768 offered first. Defined once in `vtop-tls`, which
+/// vtop-observe re-exports too, so the two can no longer drift apart.
 ///
 /// The provider is passed to each config explicitly and never installed as
 /// the process default: more than one rustls backend can be compiled in
 /// (ring comes with the opt-in Postgres client), and a process default would
 /// change what third-party callers get as well.
-pub fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        kx_groups: kx_groups(),
-        ..rustls::crypto::aws_lc_rs::default_provider()
-    })
-}
-
-/// Key-exchange groups, most preferred first. The order is set here rather
-/// than taken from rustls because rustls's own default moves with crate
-/// features and versions: on 0.23.46 the hybrid group is first only when
-/// some crate in the build turns on `prefer-post-quantum` (the AWS SDK does,
-/// so `vtop-node` built on its own would have offered it last), and 0.23.48
-/// moves P-384 ahead of X25519. The hybrid group goes first; X25519 second,
-/// which also makes rustls send an X25519 share beside the hybrid one, so a
-/// peer without X25519MLKEM768 (a release on ring) completes the handshake
-/// on X25519 without a HelloRetryRequest.
-///
-/// P-384 is not offered. Since 0.23.49 a rustls server no longer takes the
-/// client's first common group: it ranks P-384 above X25519 and P-256
-/// whatever either side's order. With P-384 in this list, a v0.11.2 peer
-/// (ring: X25519, P-256, P-384, one X25519 share) calling a server built
-/// here would be sent a HelloRetryRequest and settle on P-384. Without it,
-/// the groups such a peer shares with us rank equally and its first one,
-/// X25519, is taken from the ClientHello. P-256 stays as the group every
-/// TLS 1.3 peer must implement (RFC 8446 section 9.1).
-fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
-    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
-    vec![X25519MLKEM768, X25519, SECP256R1]
-}
+pub use vtop_tls::crypto_provider;
 
 /// Build a TLS 1.3 mTLS server acceptor.
 pub fn build_server_acceptor(material: TlsMaterial) -> TransportResult<TlsAcceptor> {
@@ -249,7 +221,7 @@ mod tests {
 
     /// The provider the docs describe: the three TLS 1.3 suites, and the
     /// hybrid post-quantum group offered first with X25519 right behind it,
-    /// then P-256 and no P-384 (see `kx_groups`). A rustls bump that changes
+    /// then P-256 and no P-384 (see `vtop_tls::kx_groups`). A rustls bump that changes
     /// its defaults must not change what the cluster planes offer without
     /// this test being edited.
     #[test]

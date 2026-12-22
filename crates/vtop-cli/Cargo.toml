@@ -42,6 +42,8 @@ vtop-protocol = { workspace = true }
 vtop-adapters = { workspace = true, default-features = false }
 vtop-upload = { workspace = true }
 vtop-state = { workspace = true }
+# The vtop_tls_* counters, registered into the engine registry.
+vtop-tls = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
