@@ -49,9 +49,10 @@ checks that the server reports its major, then runs:
   while the schema is migrated and the store opened with
   `sslmode=verify-full` (`crates/vtop-state/tests/pg_tls_live.rs`). The leg
   fails unless the server chooses the group in the table under
-  [Post-quantum key exchange](#post-quantum-key-exchange); on PostgreSQL 18
+  [Post-quantum key exchange](#post-quantum-key-exchange), with a
+  HelloRetryRequest where the table names one; on PostgreSQL 18
   it runs once with the default `ssl_groups` and once with the hybrid group
-  first.
+  first, and then changes `ssl_groups` while a store is open.
 
 The minor in the table is the one each pinned image held when the pins were
 last refreshed; other minors of the same major are not run. The end dates
@@ -193,20 +194,23 @@ reference keeps credentials out of config serialization and command arguments.
 ## Post-quantum key exchange
 
 The engine's PostgreSQL client (sqlx, on rustls with aws-lc-rs) offers the
-hybrid post-quantum group X25519MLKEM768 first, then P-384, X25519 and P-256,
-with key shares for X25519MLKEM768 and P-384
-([security model](SECURITY_MODEL.md#tls-for-postgresql-state-stores)).
+hybrid post-quantum group X25519MLKEM768 first, then P-384, X25519 and P-256
+([security model](SECURITY_MODEL.md#tls-for-postgresql-state-stores)). An
+engine's first connection sends key shares for X25519MLKEM768 and P-384;
+after that it remembers the group the server chose and sends a share for
+that one alone.
 Releases up to v0.12.x offered no hybrid group. The server chooses, and
 PostgreSQL itself, not OpenSSL's default, sets the groups its OpenSSL may
 use:
 
-| Server | Group with the server's default settings | Can it negotiate X25519MLKEM768? |
+| Server | Group on a first connection, with the server's default settings | Can it negotiate X25519MLKEM768? |
 |---|---|---|
 | PostgreSQL 15, 16, 17 | P-256, after a HelloRetryRequest: `ssl_ecdh_curve` (default `prime256v1`) is the whole list | No. `ssl_ecdh_curve` names one elliptic curve. |
 | PostgreSQL 18 | X25519, after a HelloRetryRequest: `ssl_groups` defaults to `X25519:prime256v1` | Yes, when the server's OpenSSL is 3.5 or newer and `ssl_groups` names it |
 
 To have a PostgreSQL 18 server negotiate the hybrid group, put it first in
-`ssl_groups` and keep the classical groups after it, then reload:
+`ssl_groups`, keep the classical groups after it, reload, and then **restart
+the engines**:
 
 ```sql
 ALTER SYSTEM SET ssl_groups = 'X25519MLKEM768:X25519:prime256v1';
@@ -215,7 +219,22 @@ SELECT pg_reload_conf();
 
 Check the server log after the reload: an OpenSSL older than 3.5 does not
 know the group, and PostgreSQL then reports "could not set group names
-specified in ssl_groups". Do not set the hybrid group alone: a client
+specified in ssl_groups".
+
+The reload alone does not move an engine that is already running. Its open
+connections keep their keys, and its new ones still send only the X25519
+share the server chose before. Groups joined by `:` form one tuple, and within
+a tuple OpenSSL takes a group it already has a share for, so those
+connections complete on X25519 until the engine restarts.
+
+With `/` after the hybrid group (`X25519MLKEM768/X25519:prime256v1`) the
+group is a tuple of its own, and the server asks a running engine's new
+connections for it with a HelloRetryRequest. Connections already open still
+keep their keys until they are replaced, so restart the engines in this case
+too if every connection must be on the hybrid group. CI tests both forms
+against PostgreSQL 18 with OpenSSL 3.5.
+
+Do not set the hybrid group alone: a client
 without it, a VTOP engine or `vtopctl` up to v0.12.x among them, then fails
 the handshake.
 
@@ -223,7 +242,8 @@ The engine does not record which group a connection negotiated, because sqlx
 exposes no TLS state, and it does not refuse a classical handshake. To check a
 server from outside, connect with an OpenSSL 3.5 or newer client
 (`openssl s_client -starttls postgres -connect <host>:5432 -groups X25519MLKEM768`)
-and read the group it reports. Managed services (Amazon RDS, Cloud SQL and
+and read the group it reports. That shows what the server can negotiate with a
+new client, not what a running engine's connections use. Managed services (Amazon RDS, Cloud SQL and
 others) are not verified: whether they expose `ssl_groups`, and which
 OpenSSL they run, is theirs to say.
 

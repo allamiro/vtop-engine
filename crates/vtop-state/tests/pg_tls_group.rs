@@ -42,7 +42,9 @@ const OFFERED: [NamedGroup; 4] = [
 /// rustls's default key-share selector (`PostQuantumAndClassical`) shares
 /// the first post-quantum group and the first classical one. In sqlx's list
 /// that classical one is P-384, so there is no X25519 share: a server that
-/// wants X25519 or P-256 asks for it with a HelloRetryRequest.
+/// wants X25519 or P-256 asks for it with a HelloRetryRequest. This holds for
+/// a pool's first connection to a server. After it, rustls shares only the
+/// group that server chose (`tests/pg_tls_live.rs` shows both).
 const KEY_SHARES: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1];
 
 /// One connect through the sniffer, as each of the three saw it.
@@ -246,6 +248,32 @@ async fn verify_full_refuses_a_certificate_for_another_name_or_from_another_ca()
             "{case}: the connect must fail on the certificate, not on something else: {message}"
         );
     }
+}
+
+/// `sslmode=verify-ca` waives the name, not the chain: a certificate from a CA
+/// the URL does not name ends the handshake.
+#[tokio::test]
+async fn verify_ca_refuses_a_certificate_from_another_ca() {
+    let server_pki = TestPki::new(&[HOST]);
+    let other_ca = TestPki::new(&[HOST]);
+    let attempt = connect_through(
+        ServerOptions::hybrid(),
+        &server_pki,
+        &other_ca,
+        "127.0.0.1",
+        "verify-ca",
+    )
+    .await;
+    assert!(
+        attempt.recorded.outcome.is_err(),
+        "the handshake completed: {:?}",
+        attempt.recorded.outcome
+    );
+    let message = attempt.connect.expect_err("the connect cannot succeed");
+    assert!(
+        message.contains("certificate"),
+        "the connect must fail on the certificate, not on something else: {message}"
+    );
 }
 
 /// `sslmode=verify-ca` checks the chain but not the name, and the engine

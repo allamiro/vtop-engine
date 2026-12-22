@@ -266,7 +266,7 @@ jobs:
           VTOP_TEST_POSTGRES_TLS_EXPECT: ${{ fromJSON(matrix.pg) >= 18 && 'x25519' || 'secp256r1' }}
         run: |
           set -o pipefail
-          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture 2>&1 | tee tls-default.log
+          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture a_real_server 2>&1 | tee tls-default.log
           grep -q 'test result: ok. 1 passed' tls-default.log
           if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-default.log; then echo "::error::the live TLS test skipped"; exit 1; fi
       # PostgreSQL 18 with the hybrid group first in ssl_groups, as
@@ -294,9 +294,24 @@ jobs:
             docker logs --tail 20 "$SERVICE"
             exit 1
           fi
-          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture 2>&1 | tee tls-hybrid.log
+          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture a_real_server 2>&1 | tee tls-hybrid.log
           grep -q 'test result: ok. 1 passed' tls-hybrid.log
           if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-hybrid.log; then echo "::error::the live TLS test skipped"; exit 1; fi
+      # Which connections a change of ssl_groups reaches: the test opens a
+      # store on the default groups, changes them, and looks at the open pool's
+      # next connection and at a new pool's first, once with the hybrid group
+      # before a `:` and once before a `/`. docs/POSTGRES_DEPLOYMENT.md tells
+      # operators what it shows.
+      - name: PostgreSQL client TLS when ssl_groups changes under an open store
+        if: fromJSON(matrix.pg) >= 18
+        env:
+          VTOP_TEST_POSTGRES_TLS_UPSTREAM: 127.0.0.1:5432
+          VTOP_TEST_POSTGRES_TLS_CA: ${{ runner.temp }}/pg-tls/ca.pem
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture a_change_of_ssl_groups 2>&1 | tee tls-reload.log
+          grep -q 'test result: ok. 1 passed' tls-reload.log
+          if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-reload.log; then echo "::error::the ssl_groups test skipped"; exit 1; fi
 
   # The ledger's backup and restore, drilled (#734): scripts/restore-drill.sh
   # starts a server from the leg's pinned image, runs an engine against it,

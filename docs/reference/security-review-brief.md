@@ -77,8 +77,10 @@ own. The transports differ by listener:
    [§16.2](../SECURITY_MODEL.md#162-delegated-primitives-an-external-library-chooses-and-implements)).
    A cluster plane left at `tls` is TLS 1.3 only and mutual, and offers
    X25519MLKEM768 first; a plane set to `plaintext` has neither, and the
-   rules for choosing it are in scope. The PostgreSQL client is the exception: it uses
-   rustls with ring. Check certificate and hostname validation on every client and server,
+   rules for choosing it are in scope. The PostgreSQL client (sqlx) also
+   uses rustls with aws-lc-rs, but builds its own configuration: VTOP
+   picks the provider through a sqlx feature and cannot set the groups there
+   ([§2](../SECURITY_MODEL.md#tls-for-postgresql-state-stores)). Check certificate and hostname validation on every client and server,
    the refusal of the other transport on each plane (no downgrade), the
    loopback rule for plaintext, and the private-key permission checks. No
    FIPS claim is made, so FIPS validation is not a finding.
