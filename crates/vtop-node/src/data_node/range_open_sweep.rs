@@ -269,6 +269,11 @@ fn assert_starts_and_serves(
         None => started,
         Some(AfterARoll::HeaderCutLate) => return left,
         Some(AfterARoll::NoTail) => {
+            let refusal = started.err().unwrap_or_default();
+            assert!(
+                refusal.contains("`vtopctl node repair --seal-tail`"),
+                "the operator is not told what to do ({context}): {refusal}"
+            );
             SegmentSet::adopt_in(env, DIR, Uuid::from_u128(0xEB))
                 .unwrap_or_else(|error| panic!("the range takes no new tail ({context}): {error}"));
             start(env, format)

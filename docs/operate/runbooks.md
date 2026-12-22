@@ -446,20 +446,21 @@ leader, which shows the replica without a session.
 
 **What to do.** Free space on the replica's data directory, or fix the storage
 fault. Then stop the data node (`repair` refuses a live range) and rebuild its
-range from a replica whose history is intact:
+range from the range's leader, which must have an intact history:
 
 ```bash
 vtopctl node repair --config node-client.yaml \
-  --from <node uuid of the leader or another intact replica> \
+  --from <node uuid of the range's leader> \
   --into <a new, empty directory on the replica's host> \
   --fencing-epoch <the range's current epoch> --seal-tail
 ```
 
 `node-client.yaml` is the node client config of
 [`vtopctl node status`](../NODE_OBSERVABILITY.md#vtopctl-node-status). `--from`
-is a registered node UUID, not a path (`vtopctl meta replica-set --config
-<meta client yaml> --topic-uuid ... --range-uuid ...` lists the range's
-replicas, and `vtopctl node status` shows how far each has got).
+is a registered node UUID, not a path, and only the leader serves a repair;
+any other replica refuses it. (`vtopctl meta replica-set --config <meta client
+yaml> --topic-uuid ... --range-uuid ...` lists the range's replicas, and
+`vtopctl node status` shows how far each has got.)
 `--fencing-epoch` is the epoch metadata granted the range's current leader:
 `vtopctl meta transitions --config <meta client yaml> --topic-uuid ...
 --range-uuid ...` lists the range's epochs (the example under "What it can

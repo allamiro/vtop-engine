@@ -1247,13 +1247,18 @@ async fn repair(
         if let Some(entry) = adopted {
             return Err(format!(
                 "{} was repaired already — it holds an adopted range with an active segment at \
-                 {}, so this repair finished and running it again would re-seed a live range. If \
-                 a gap was reported, another repair over this directory cannot close it: those \
-                 records are in the source's active segment, which never transfers. Start the \
-                 replica against this directory and let it catch up. If it is refused for a \
-                 base-offset mismatch then the gap was too large to catch up, and the remedy is \
-                 a fresh repair into an EMPTY directory with --seal-tail, which seals the \
-                 leader's tail so the transferred prefix reaches its position (#306).",
+                 {}, and running repair again would re-seed a range that may be live. If the \
+                 node refuses to start on this directory because of a quarantined artifact, that \
+                 repair was cut short while it wrote this segment: nothing is lost on the \
+                 source, so repair again into another new, empty directory. If a gap was \
+                 reported, another repair over this directory cannot close it: those \
+                 records are in the source's active segment, which never transfers. If that \
+                 repair ran with --seal-tail, start the replica against this directory and let \
+                 it catch up; if it is then refused for a base-offset mismatch, the gap was too \
+                 large to catch up. In that case, and whenever that repair ran without \
+                 --seal-tail, run a fresh repair into an EMPTY directory with --seal-tail, \
+                 which seals the leader's tail so the copy reaches its position (#306). A copy \
+                 made without it may miss records this replica acknowledged.",
                 into.display(),
                 entry.path().display()
             ));
@@ -1556,11 +1561,8 @@ async fn repair(
             } else {
                 eprintln!("warning: {message}");
                 eprintln!(
-                    "The directory is repaired and servable. Do NOT repair it again — that would \
-                     re-download an intact prefix. Read {from}'s offset with `vtopctl node \
-                     status` and compare it against {next_offset}, or start the replica: if the \
-                     gap is too large it is refused for a base-offset mismatch rather than \
-                     serving records it does not have."
+                    "{}",
+                    after_an_unmeasured_repair(&from.to_string(), next_offset, seal_tail)
                 );
             }
             return Ok(2);
@@ -1611,32 +1613,65 @@ async fn repair(
         println!("  tail begins at offset: {next_offset}");
         println!("  source is at offset  : {source_tip}");
         println!("  remaining gap        : {gap} record(s)");
-        if gap == 0 {
-            println!("start the replica against this directory to resume replication");
-        } else {
-            println!(
-                "\nThe {gap} record(s) between this prefix and {from}'s current position are in \
-                 its ACTIVE segment, which does not transfer — a tail is still being appended to, \
-                 so its bytes can be superseded by a truncation mid-copy. They must be replayed \
-                 from the leader's retransmission buffer when the replica starts, and that buffer \
-                 is bounded (8 MiB by default). If the gap exceeds it the replica will be refused \
-                 for a base-offset mismatch and this repair will not have been enough.{}",
-                if seal_tail {
-                    "\nThe tail WAS sealed for this repair, so these records arrived after the \
-                     seal. Starting the replica lets it replay them from the leader; if the gap \
-                     exceeds the retransmission buffer, run a FRESH repair into an empty \
-                     directory with --seal-tail — this directory is adopted now, and a second \
-                     repair over it is refused."
-                } else {
-                    "\nRe-running with --seal-tail into an empty directory would seal the tail \
-                     first, so the transferred prefix reaches the leader's position (#306)."
-                }
-            );
-        }
+        println!("{}", after_a_repair(&from.to_string(), gap, seal_tail));
     }
     // NON-ZERO when a gap remains. A script must not read "the transfer
     // succeeded" as "the replica is back", and a human should have to look.
     Ok(i32::from(gap > 0))
+}
+
+/// What an operator should do with a copy that ends `gap` records before the
+/// leader. Only a copy made with `--seal-tail` is known to hold everything
+/// this replica acknowledged before it was rebuilt. Started from a shorter one
+/// it counts in elections as if it had never held the rest (#727), so nothing
+/// here may tell the operator to start the node on it.
+fn after_a_repair(from: &str, gap: u64, seal_tail: bool) -> String {
+    match (gap, seal_tail) {
+        (0, true) => "start the replica against this directory to resume replication".to_string(),
+        (0, false) => format!(
+            "The copy reaches the offset {from} reported just now. The tail was not sealed, so \
+             that is not guaranteed: without --seal-tail a copy may miss records this replica \
+             acknowledged. To rebuild a replica that has lost data, run a fresh repair with \
+             --seal-tail into an empty directory."
+        ),
+        (gap, true) => format!(
+            "\nThe {gap} record(s) between this prefix and {from}'s current position are in its \
+             ACTIVE segment, which does not transfer — a tail is still being appended to, so its \
+             bytes can be superseded by a truncation mid-copy. The tail WAS sealed for this \
+             repair, so these records arrived after the seal. Starting the replica lets it \
+             replay them from the leader's retransmission buffer, which is bounded (8 MiB by \
+             default). If the gap exceeds it the replica is refused for a base-offset mismatch: \
+             run a FRESH repair into an empty directory with --seal-tail — this directory is \
+             adopted now, and a second repair over it is refused."
+        ),
+        (gap, false) => format!(
+            "\nwarning: this copy ends {gap} record(s) before {from}'s current position, and may \
+             miss records this replica acknowledged. They are in the leader's ACTIVE segment, \
+             which does not transfer. Do not put a replica back into service from this copy: it \
+             would count in elections as if it had never held them. Run a fresh repair with \
+             --seal-tail into an empty directory; it seals the tail first, so the copy reaches \
+             the leader's position (#306)."
+        ),
+    }
+}
+
+/// The same advice when the leader's offset could not be read afterwards, so
+/// that how much the copy lacks is unknown.
+fn after_an_unmeasured_repair(from: &str, next_offset: u64, seal_tail: bool) -> String {
+    if seal_tail {
+        format!(
+            "The directory is repaired and servable. Do NOT repair it again — that would \
+             re-download an intact prefix. Read {from}'s offset with `vtopctl node status` and \
+             compare it against {next_offset}, or start the replica: if the gap is too large it \
+             is refused for a base-offset mismatch rather than serving records it does not have."
+        )
+    } else {
+        format!(
+            "The copy is intact and ends at offset {next_offset}, but the tail was not sealed, so \
+             it may miss records this replica acknowledged. Do not put a replica back into \
+             service from it: run a fresh repair with --seal-tail into an empty directory."
+        )
+    }
 }
 
 fn common_config_hint() -> &'static str {
@@ -1668,6 +1703,39 @@ fn empty_history_warning(from: &str, transferred_end: Option<u64>) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #727: a replica started from a copy that stops short of what it once
+    /// acknowledged can help elect a leader that lacks those records. Only
+    /// `--seal-tail` makes the copy reach them, so without it the command
+    /// must not send the operator on to starting the node.
+    #[test]
+    fn a_repair_without_seal_tail_warns_and_does_not_say_to_start_the_node() {
+        for advice in [
+            after_a_repair("leader", 0, false),
+            after_a_repair("leader", 7, false),
+            after_an_unmeasured_repair("leader", 40, false),
+        ] {
+            assert!(
+                advice.contains("may miss records this replica acknowledged"),
+                "{advice}"
+            );
+            assert!(
+                advice.contains("a fresh repair with --seal-tail into an empty directory"),
+                "{advice}"
+            );
+            assert!(!advice.to_lowercase().contains("start"), "{advice}");
+        }
+        for advice in [
+            after_a_repair("leader", 0, true),
+            after_a_repair("leader", 7, true),
+            after_an_unmeasured_repair("leader", 40, true),
+        ] {
+            assert!(
+                advice.to_lowercase().contains("start") && !advice.contains("may miss"),
+                "{advice}"
+            );
+        }
+    }
 
     /// #240 (review): a node listed twice is refused, so a set is one entry
     /// per replica before anything is asked of it.

@@ -545,8 +545,8 @@ impl FirstSegment {
         if let Some(evidence) = opened_range_file(env, data_dir)? {
             return Ok(Some(format!(
                 "{segment} has no commit boundary, but {} shows that this range was opened \
-                 before, so records may be missing and nothing was changed. Rebuild this replica \
-                 from the range's leader with `vtopctl node repair`",
+                 before, so records may be missing and nothing was changed. \
+                 {REBUILD_FROM_THE_LEADER}",
                 evidence.display()
             )));
         }
@@ -597,6 +597,43 @@ impl FirstSegment {
     }
 }
 
+/// What to do about a replica that lost records it may have acknowledged. The
+/// source must be the leader and the tail must be sealed: only then does the
+/// rebuilt log reach at least as far as anything this replica acknowledged.
+const REBUILD_FROM_THE_LEADER: &str =
+    "The node does not start, because a replica that has forgotten records can help elect a leader \
+     that lacks them. Do not start it on an empty directory either. While the range has a leader, \
+     rebuild this replica from it into a new, empty directory with `vtopctl node repair \
+     --seal-tail`; see \"A data node refuses to start because records are missing\" in \
+     docs/PRODUCTION_HA.md";
+
+/// Refuse a log that ends below the mark this replica recorded (#727).
+///
+/// `committed-floor` is never ahead of the log it describes. A value is written
+/// only after it was clamped to what this replica had synced, and
+/// `truncate_to`, the one way records leave the end of the log, stops at the
+/// same mark, on a follower and on a leader. Recovery keeps everything up to
+/// the commit boundary. So a shorter log has lost records that a quorum
+/// acknowledged, whatever the reason.
+fn refuse_a_log_below_its_floor(
+    env: &Env,
+    data_dir: &Path,
+    set: &SegmentSet,
+) -> Result<(), String> {
+    let path = data_dir.join("committed-floor");
+    let floor = vtop_broker::committed_floor::CommittedFloorFile::open_in(env, &path).floor();
+    let end = set.next_offset();
+    if floor <= end {
+        return Ok(());
+    }
+    Err(format!(
+        "the log in {} ends at offset {end}, but {} shows that this replica held acknowledged \
+         records up to offset {floor}, so records are missing. {REBUILD_FROM_THE_LEADER}",
+        data_dir.display(),
+        path.display()
+    ))
+}
+
 /// Open the range `data_dir` holds, or create its first segment when it holds
 /// none. True when the range was created.
 pub(crate) fn open_segments(
@@ -608,10 +645,29 @@ pub(crate) fn open_segments(
     let left_unfinished = first_segment.finish_creation(env, data_dir, range)?;
     let opened = SegmentSet::open_in(env, data_dir).map_err(|error| match &left_unfinished {
         Some(reason) => format!("{error}. {reason}"),
+        // The directory does not say which of the two happened.
+        None if matches!(error, vtop_log::LogError::TailSealedWithoutSuccessor { .. }) => format!(
+            "{error}. A crash while the range was changing segments leaves this, and then nothing \
+             is missing. Deleting the newest segment's files leaves it too, and then their records \
+             are gone. {REBUILD_FROM_THE_LEADER}"
+        ),
         None => error.to_string(),
     })?;
     if let Some(set) = opened {
+        refuse_a_log_below_its_floor(env, data_dir, &set)?;
         return Ok((set, false));
+    }
+    // The first segment is durable before any of these files is created, and
+    // nothing removes a range's last segment, so finding one of them alone
+    // means that segments were lost. An empty range in their place would be
+    // counted in elections as a replica that never held a record.
+    if let Some(evidence) = opened_range_file(env, data_dir)? {
+        return Err(format!(
+            "{} holds no segment files, but {} shows that this range was opened here before, so \
+             records are missing. {REBUILD_FROM_THE_LEADER}",
+            data_dir.display(),
+            evidence.display()
+        ));
     }
     let set = first_segment
         .create(env, data_dir)
