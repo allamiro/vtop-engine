@@ -1574,7 +1574,12 @@ Short procedures now; expand into a full ops runbook before go-live.
   2. Change ONE member at a time, in this order. Register the new node (D)
      in metadata if it is not yet (`vtopctl meta register-node`): a set
      naming an unregistered node is refused. Start D configured with the new
-     set, and restart the FOLLOWERS with it; the leader keeps the old config
+     set. D starts EMPTY, and a running empty replica counts in an election at
+     once, so keep the leader up and do not record the new set (which clears
+     the lease and holds an election) until D's committed offset equals the
+     leader's (`vtopctl node status`); see
+     [A replica's disk was lost](operate/lost-replica-disk.md). Restart the
+     FOLLOWERS with the new set; the leader keeps the old config
      and keeps leading, because it still matches the record. Then record the
      new set with the generation `replica-set` reported (`--members A,B,C,D
      --expected-generation 1`): the lease is cleared, the old-config leader
@@ -1716,6 +1721,14 @@ Short procedures now; expand into a full ops runbook before go-live.
   too (v0.10.0); one whose boundaries or bytes differ still writes a second
   object (no loss), and manifests stay per attempt. This narrows the gap against protocol
   §15.1 without closing it (ARCHITECTURE.md §13 item 3).
+- **A replica's lost disk is not covered (cluster plane).** The guarantee for
+  acknowledged records assumes each replica comes back with the storage it
+  had synced. A replica started on a new, empty or restored disk, or a new
+  member of a replica set, counts in an election at its own (low) offset and
+  can let a shorter replica win, hiding acknowledged records. Found by reading
+  the code; a reproducing test is running in #1078. Every release to v0.12.1
+  is affected; the steps that avoid it are in
+  [A replica's disk was lost](operate/lost-replica-disk.md). A fix is planned.
 - **Engine loop is single-process** — no horizontal scale until Kafka
   consumer-group fleet mode lands (Phase 5).
 - **File/syslog HA is not solved without leases** — single-owner only.
