@@ -628,6 +628,47 @@ def harness_functions(*names):
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
+class MetadataDirectories(unittest.TestCase):
+    """The metadata nodes' data directories are sampled, not judged (#727)."""
+
+    def test_the_harness_samples_every_metadata_directory(self):
+        script = HARNESS.read_text()
+        heredoc = re.search(r'cat > "\$RUN_DIR/nodes\.json" <<EOF\n(.*?)\nEOF\n', script, re.S)
+        self.assertIsNotNone(heredoc)
+        layout = json.loads(re.sub(r"\$\((\w+) (\d+)\)", r"\1-\2", heredoc[1]))
+        self.assertEqual(set(layout), set(NODES))
+        # The directory each metadata node is configured with.
+        lib = (HARNESS.parent.parent / "lib.sh").read_text()
+        self.assertIn('echo "data_dir: $WORKDIR/meta-$id"', lib)
+        for n in (1, 2, 3):
+            self.assertEqual(layout[f"meta-{n}"]["data_dir"], f"$WORKDIR/meta-{n}")
+
+    def test_a_sample_records_a_metadata_directory_even_while_the_node_is_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "origin").write_text("0")
+            data = tmp / "meta-1"
+            data.mkdir()
+            (data / "chunk").write_bytes(b"x" * 65536)
+            layout = {
+                "meta-1": {"kind": "meta", "metrics": "127.0.0.1:1", "data_dir": str(data)},
+                "meta-2": {"kind": "meta", "metrics": "127.0.0.1:1", "data_dir": str(tmp / "none")},
+            }
+            row = cs.sample_once(tmp, tmp, layout)
+            self.assertGreaterEqual(row["nodes"]["meta-1"]["data_dir_bytes"], 65536)
+            self.assertIsNone(row["nodes"]["meta-2"]["data_dir_bytes"])
+            written = json.loads((tmp / "samples.jsonl").read_text())
+            self.assertEqual(written["nodes"], row["nodes"])
+
+    def test_a_metadata_directory_is_not_judged(self):
+        profile = cs.load("7d")
+        run = healthy_run(profile)
+        for n, sample in enumerate(run["samples"]):
+            for name in ("meta-1", "meta-2", "meta-3"):
+                sample["nodes"][name]["data_dir_bytes"] = 1_000_000 * (n + 1)
+        self.assertEqual(failed(verdict(profile, run)), set())
+
+
 class HarnessArguments(unittest.TestCase):
     """cluster-soak.sh's options, read before anything is downloaded or created."""
 
