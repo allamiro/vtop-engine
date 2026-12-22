@@ -13,6 +13,7 @@
 //! there is a safety check, read back from the broker's answers, its log
 //! offsets and the followers' logs.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -24,6 +25,7 @@ use vtop_broker::replication::{
     ClusterCommittedOffset, InProcessFollower, InProcessReplicaSet, ReplicaQuorumResult, ReplicaSet,
 };
 use vtop_broker::{FlushReason, LocalBroker, MetaFencingEpoch, ProducerEpochJournal};
+use vtop_log::sim::{FaultPlan, SimStorage};
 use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor, SegmentSet,
 };
@@ -524,13 +526,15 @@ fn replicated_leader(
     config: GroupCommitConfig,
     wrap: impl FnOnce(Arc<InProcessReplicaSet>, MetaFencingEpoch) -> Arc<dyn ReplicaSet>,
 ) -> (Arc<LocalBroker>, ClusterCommittedOffset, Vec<TempDir>) {
-    replicated_leader_on(config, SegmentConfig::default(), wrap)
+    replicated_leader_on(config, SegmentConfig::default(), None, wrap)
 }
 
-/// [`replicated_leader`] whose own segment has `segment` limits.
+/// [`replicated_leader`] whose own segment has `segment` limits, and whose
+/// producer epoch journal is `epochs`, if given.
 fn replicated_leader_on(
     config: GroupCommitConfig,
     segment: SegmentConfig,
+    epochs: Option<ProducerEpochJournal>,
     wrap: impl FnOnce(Arc<InProcessReplicaSet>, MetaFencingEpoch) -> Arc<dyn ReplicaSet>,
 ) -> (Arc<LocalBroker>, ClusterCommittedOffset, Vec<TempDir>) {
     let range = range_identity();
@@ -538,7 +542,8 @@ fn replicated_leader_on(
     let cluster_committed = ClusterCommittedOffset::new(0);
     let leader_dir = tempfile::tempdir().unwrap();
     let leader_segment = open_segment_with(&leader_dir, 0xD1, &range, segment);
-    let leader_epochs = ProducerEpochJournal::open(leader_dir.path().join("epochs")).unwrap();
+    let leader_epochs = epochs
+        .unwrap_or_else(|| ProducerEpochJournal::open(leader_dir.path().join("epochs")).unwrap());
     let (mut dirs, followers) = build_followers(&range, &meta);
     let replicas = wrap(Arc::new(InProcessReplicaSet::new(followers)), meta.clone());
     let leader = Arc::new(
@@ -641,13 +646,21 @@ fn one_members_sequence_conflict_does_not_fail_the_others() {
 /// each member re-run alone. Returns the answers, in order, and the
 /// cluster's committed offset.
 fn split_group(members: &[(u128, u64)]) -> (Vec<WireFrame>, u64) {
+    split_group_on(members, None)
+}
+
+/// [`split_group`] on a leader whose producer epoch journal is `epochs`.
+fn split_group_on(
+    members: &[(u128, u64)],
+    epochs: Option<ProducerEpochJournal>,
+) -> (Vec<WireFrame>, u64) {
     let segment = SegmentConfig {
         max_record_bytes: 1024,
         max_group_bytes: 1024 + 128,
         ..SegmentConfig::default()
     };
     let (leader, cluster_committed, _dirs) =
-        replicated_leader_on(sealing_at(members.len()), segment, |inner, _| {
+        replicated_leader_on(sealing_at(members.len()), segment, epochs, |inner, _| {
             inner as Arc<dyn ReplicaSet>
         });
     let coordinator = leader.group_commit().unwrap();
@@ -749,6 +762,33 @@ fn a_split_group_still_fences_an_older_epoch_queued_behind_a_newer() {
         other => panic!("the epoch-1 request must be fenced behind epoch 2: {other:?}"),
     }
     assert_eq!(committed, 2, "only the two admitted records are committed");
+}
+
+/// #727: the disk refuses the new epoch of another producer in the same
+/// group. That is that member's refusal only: the first pass's admissions of
+/// B5's two requests still stand when the group is split, and the epoch-1
+/// request is not fenced by the epoch-2 one behind it.
+#[test]
+fn a_split_group_keeps_its_admissions_when_the_disk_refuses_another_members_epoch() {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new("/journal"));
+    let epochs = ProducerEpochJournal::open_in(&sim.env(0x0727), "/journal/epochs").unwrap();
+    // An accept asks for the length, writes and fsyncs: fail the third one's
+    // write and everything after it.
+    sim.set_fault(FaultPlan::FailOpsFrom {
+        op: sim.op_count() + 3 + 3 + 1,
+        kind: std::io::ErrorKind::StorageFull,
+    });
+    let (answers, committed) = split_group_on(&[(0xB5, 1), (0xB5, 2), (0xB6, 1)], Some(epochs));
+    match &answers[2].message {
+        Message::Error(ErrorResponse { code, .. }) => {
+            assert_eq!(*code, ErrorCode::Storage, "{:?}", answers[2])
+        }
+        other => panic!("an epoch that is not on disk was admitted: {other:?}"),
+    }
+    expect_acked(&answers[0], 1);
+    expect_acked(&answers[1], 2);
+    assert_eq!(committed, 2, "both of B5's records are committed");
 }
 
 /// A replica set that loses the lease in the middle of the round: the

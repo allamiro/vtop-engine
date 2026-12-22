@@ -130,6 +130,7 @@
 //! Pure over its inputs: encoding, recovery, and lookup are byte-deterministic
 //! and depend on nothing but the file. Only the surrounding I/O is not.
 
+use crate::kept_dispute::KeptDisputeFile;
 use crate::{BrokerError, BrokerResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -813,24 +814,54 @@ impl Owed {
     }
 }
 
-/// One attached journal, as the other handles of its file see it.
+/// One open journal, as the other handles of its file see it.
 ///
 /// A role change reopens the journal in the same process, and a call still
 /// running can keep the previous object alive. Two things follow (#727):
 /// the new handle must know whether the old one left the file whole, or it
 /// has to write it anew; and the old one must never write again, or a retry
 /// it still owed would rename an older history over the current one. A write
-/// holds `superseded` to its end, and the new handle reads the file again
-/// once it has set it, so a write that was under way is seen, not lost.
+/// holds `superseded` to its end, and the next open sets it before it reads
+/// anything, so it sees a write that was under way, and nothing it reads or
+/// writes itself, the kept dispute included, meets a later write of the old
+/// one.
+#[derive(Default)]
 struct JournalHandle {
-    /// The journal owes a write; shared with [`EpochHistoryHealth`].
-    behind: Arc<AtomicBool>,
-    /// A later handle attached this file.
+    /// The file was opened again since.
     superseded: Mutex<bool>,
+    /// The disk is known to have the journal, and it owes no write.
+    journal_whole: AtomicBool,
+    /// The disk is known to have the kept dispute beside it.
+    dispute_whole: AtomicBool,
 }
 
-/// The newest attached handle of each journal on the real filesystem.
-static ATTACHED: Mutex<std::collections::BTreeMap<PathBuf, Arc<JournalHandle>>> =
+/// What the previous handle of this process left whole on disk. Nothing, if
+/// there was none.
+#[derive(Clone, Copy, Default)]
+struct LeftWhole {
+    journal: bool,
+    dispute: bool,
+}
+
+impl JournalHandle {
+    /// Stop this handle from writing, after a write that is under way.
+    /// Returns what it left whole.
+    fn supersede(&self) -> LeftWhole {
+        let mut superseded = self
+            .superseded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *superseded = true;
+        LeftWhole {
+            journal: self.journal_whole.load(Ordering::SeqCst),
+            dispute: self.dispute_whole.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// The newest open handle of each journal on the real filesystem, where a
+/// path names one file for the process.
+static OPEN_JOURNALS: Mutex<std::collections::BTreeMap<PathBuf, Arc<JournalHandle>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// Durable `(epoch → start offset)` vector for one range replica.
@@ -852,25 +883,35 @@ pub struct FencingEpochJournal {
     lineage_unsettled: bool,
     /// What a refused write left to do, while a replica holds the journal.
     owed: Option<Owed>,
-    /// Set while a replica holds the journal.
+    /// Whether a write is owed, for the [`EpochHistoryHealth`] of the replica
+    /// that holds the journal.
+    behind: Option<Arc<AtomicBool>>,
+    /// Only for a file on the real filesystem.
     handle: Option<Arc<JournalHandle>>,
-    /// An earlier handle could still write between this one's open and its
-    /// attachment: read the file again first.
-    reread: bool,
-    /// This handle created the file and made it durable.
-    created: bool,
-    /// On the real filesystem, where a path names one file for the process.
-    tracked: bool,
+    /// The disk is known to have the file: this handle created it or wrote it
+    /// anew, or an earlier one of this process left it whole.
+    confirmed: bool,
     /// The header says [`VERSION_DISPUTE_PENDING`] (#635).
     dispute_gate: bool,
     /// The kept-dispute record beside this journal (#635).
-    kept_dispute: crate::kept_dispute::KeptDisputeFile,
+    kept_dispute: KeptDisputeFile,
 }
 
 impl FencingEpochJournal {
+    /// Open the journal at `path` for a replica of this process. A replica
+    /// that still holds it cannot write it any more: to look at the file
+    /// beside a live replica, use [`Self::open_in`].
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
-        let mut journal = Self::open_in(&Env::real(), path)?;
-        journal.tracked = true;
+        // The last one opened may write, whichever is attached first.
+        let handle = Arc::new(JournalHandle::default());
+        let previous = OPEN_JOURNALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.as_ref().to_path_buf(), Arc::clone(&handle));
+        let left = previous.map_or_else(LeftWhole::default, |previous| previous.supersede());
+        let mut journal = Self::open_over(&Env::real(), path, left)?;
+        journal.handle = Some(handle);
+        journal.refresh();
         Ok(journal)
     }
 
@@ -881,6 +922,10 @@ impl FencingEpochJournal {
     /// opens with what the file is known to hold and the write is owed, so a
     /// replica that attaches it takes nothing until it is done.
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> BrokerResult<Self> {
+        Self::open_over(env, path, LeftWhole::default())
+    }
+
+    fn open_over(env: &Env, path: impl AsRef<Path>, left: LeftWhole) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = env
             .storage
@@ -942,9 +987,10 @@ impl FencingEpochJournal {
             // Two sidecars, each with its own name and magic: the leader
             // lineage (#640) and the kept dispute (#635).
             let lineage = read_lineage(env, &lineage_path(&path));
-            let kept_dispute = crate::kept_dispute::KeptDisputeFile::open_in(
+            let kept_dispute = KeptDisputeFile::open_in(
                 env,
                 crate::kept_dispute::sidecar_path(&path),
+                left.dispute,
             )?;
             return Ok(Self {
                 env: env.clone(),
@@ -955,10 +1001,9 @@ impl FencingEpochJournal {
                 unsettled: created.is_err(),
                 lineage_unsettled: false,
                 owed: None,
+                behind: None,
                 handle: None,
-                reread: false,
-                created: created.is_ok(),
-                tracked: false,
+                confirmed: created.is_ok(),
                 dispute_gate: false,
                 kept_dispute,
             });
@@ -1055,10 +1100,8 @@ impl FencingEpochJournal {
         file.seek(SeekFrom::End(0))
             .map_err(|source| Self::io(&path, source))?;
         let lineage = read_lineage(env, &lineage_path(&path));
-        let kept_dispute = crate::kept_dispute::KeptDisputeFile::open_in(
-            env,
-            crate::kept_dispute::sidecar_path(&path),
-        )?;
+        let kept_dispute =
+            KeptDisputeFile::open_in(env, crate::kept_dispute::sidecar_path(&path), left.dispute)?;
         let mut journal = Self {
             env: env.clone(),
             path,
@@ -1068,10 +1111,9 @@ impl FencingEpochJournal {
             unsettled,
             lineage_unsettled: false,
             owed: None,
+            behind: None,
             handle: None,
-            reread: false,
-            created: false,
-            tracked: false,
+            confirmed: left.journal,
             dispute_gate,
             kept_dispute,
         };
@@ -1102,43 +1144,31 @@ impl FencingEpochJournal {
     /// and a directory fsync, once per process start and range. A role change
     /// finds the file whole and pays nothing.
     fn attach(&mut self, behind: Arc<AtomicBool>) {
-        let handle = Arc::new(JournalHandle {
-            behind,
-            superseded: Mutex::new(false),
-        });
-        let previous = self
-            .tracked
-            .then(|| {
-                ATTACHED
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(self.path.clone(), Arc::clone(&handle))
-            })
-            .flatten();
-        let left_whole = previous.is_some_and(|previous| {
-            *previous
-                .superseded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = true;
-            self.reread = true;
-            !previous.behind.load(Ordering::SeqCst)
-        });
-        if !self.created && !left_whole {
+        self.behind = Some(behind);
+        if !self.confirmed {
             self.unsettled = true;
         }
-        self.handle = Some(handle);
         self.refresh();
     }
 
     fn is_behind(&self) -> bool {
-        self.unsettled || self.lineage_unsettled || self.reread || self.owed.is_some()
+        self.unsettled || self.lineage_unsettled || self.owed.is_some()
     }
 
-    /// Publish whether a write is owed. Called after every change to what
-    /// says so.
+    /// Publish whether a write is owed, and what the next handle finds whole.
+    /// Called after every change to what says so.
     fn refresh(&self) {
+        let is_behind = self.is_behind();
+        if let Some(behind) = &self.behind {
+            behind.store(is_behind, Ordering::SeqCst);
+        }
         if let Some(handle) = &self.handle {
-            handle.behind.store(self.is_behind(), Ordering::SeqCst);
+            handle
+                .journal_whole
+                .store(self.confirmed && !is_behind, Ordering::SeqCst);
+            handle
+                .dispute_whole
+                .store(self.kept_dispute.is_whole(), Ordering::SeqCst);
         }
     }
 
@@ -1167,22 +1197,6 @@ impl FencingEpochJournal {
             )));
         }
         Ok(Some(superseded))
-    }
-
-    /// Take the file as it is now, after an earlier handle's last write.
-    fn read_again(&mut self) -> BrokerResult<()> {
-        // A change of the kept dispute that failed here is still readable, and
-        // the open would take it as done and lower the gate over it.
-        self.kept_dispute.confirm()?;
-        let now = Self::open_in(&self.env, &self.path)?;
-        self.file = now.file;
-        self.entries = now.entries;
-        self.lineage = now.lineage;
-        self.kept_dispute = now.kept_dispute;
-        self.dispute_gate = now.dispute_gate;
-        self.unsettled |= now.unsettled;
-        self.reread = false;
-        Ok(())
     }
 
     /// The file may no longer say what memory does.
@@ -1218,9 +1232,6 @@ impl FencingEpochJournal {
             return Ok(());
         }
         self.writable()?;
-        if self.reread {
-            self.read_again()?;
-        }
         if let Some(owed) = self.owed.filter(|owed| owed.tail != log.tail) {
             return Err(Self::corrupt(format!(
                 "a write was refused with the log at {} and the log is at {} now; the records \
@@ -1949,6 +1960,7 @@ impl FencingEpochJournal {
                 self.file = file;
                 self.entries = target.to_vec();
                 self.unsettled = false;
+                self.confirmed = true;
                 self.refresh();
                 Ok(())
             }
@@ -2059,18 +2071,29 @@ impl FencingEpochJournal {
         &mut self,
         record: crate::kept_dispute::KeptDisputeRecord,
     ) -> BrokerResult<()> {
-        self.writable()?;
         self.set_dispute_gate(true)?;
-        self.kept_dispute.record(record)
+        self.change_kept_dispute(|file| file.record(record))
     }
 
     /// Durably record that no dispute is pending (#635). The record goes
     /// first and the gate comes down last, so the gate is up whenever a
     /// record may be on disk. A no-op when neither is.
     pub fn clear_kept_dispute(&mut self) -> BrokerResult<()> {
-        self.writable()?;
-        self.kept_dispute.clear()?;
+        self.change_kept_dispute(KeptDisputeFile::clear)?;
         self.set_dispute_gate(false)
+    }
+
+    /// Change the kept dispute's file, as one write: the next open waits for
+    /// it, reads what it left, and hears whether the disk has it.
+    fn change_kept_dispute(
+        &mut self,
+        change: impl FnOnce(&mut KeptDisputeFile) -> BrokerResult<()>,
+    ) -> BrokerResult<()> {
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
+        let changed = change(&mut self.kept_dispute);
+        self.refresh();
+        changed
     }
 
     /// Whether the header is at the dispute-pending version (#635).
@@ -2916,11 +2939,12 @@ mod tests {
     }
 
     /// #727 review. Clearing a dispute writes its file and fails at the fsync:
-    /// the disk may still hold the dispute, though the file reads as cleared.
-    /// A handle that then reads the journal again keeps the dispute and its
-    /// gate until a clear reaches the disk.
+    /// it reads as cleared, and the disk may still hold it. The handle keeps
+    /// the dispute and the gate until a clear reaches the disk, and so does a
+    /// restart: were the gate lowered over a clear that was only read back, a
+    /// power loss would bring the dispute back with the gate down.
     #[test]
-    fn a_dispute_whose_clear_failed_outlives_reading_the_journal_again() {
+    fn a_clear_whose_fsync_failed_reaches_the_disk_before_the_gate_comes_down() {
         use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
         const PATH: &str = "/node/fencing-epochs";
         let sidecar = crate::kept_dispute::sidecar_path(Path::new(PATH));
@@ -2942,52 +2966,138 @@ mod tests {
         };
         let clean = SimStorage::new();
         clean.restore(&base);
-        let mut j = open_sim(&clean.env(1));
-        let opened = clean.op_count();
-        j.clear_kept_dispute().unwrap();
+        open_sim(&clean.env(1)).clear_kept_dispute().unwrap();
         let fsync = clean
             .trace()
-            .iter()
-            .find(|entry| {
-                entry.index >= opened
-                    && entry.kind == TraceKind::HandleSyncData
-                    && entry.path == sidecar
-            })
+            .into_iter()
+            .rfind(|entry| entry.kind == TraceKind::HandleSyncData && entry.path == sidecar)
             .expect("a clear fsyncs its file")
             .index;
+        let failed = || {
+            let sim = SimStorage::new();
+            sim.restore(&base);
+            let mut j = open_sim(&sim.env(1));
+            j.handle = Some(Arc::default());
+            sim.set_fault(FaultPlan::FailOp {
+                op: fsync,
+                kind: std::io::ErrorKind::Other,
+            });
+            j.clear_kept_dispute().unwrap_err();
+            sim.set_fault(FaultPlan::None);
+            (sim, j)
+        };
+        let left_whole = |j: &FencingEpochJournal| {
+            let handle = j.handle.as_ref().expect("set above");
+            handle.dispute_whole.load(Ordering::SeqCst)
+        };
 
-        let sim = SimStorage::new();
-        sim.restore(&base);
-        let mut j = open_sim(&sim.env(1));
-        let shift = sim.op_count() - opened;
-        sim.set_fault(FaultPlan::FailOp {
-            op: fsync + shift,
-            kind: std::io::ErrorKind::Other,
-        });
-        j.clear_kept_dispute().unwrap_err();
-        sim.set_fault(FaultPlan::None);
-
-        j.reread = true;
-        j.catch_up(LogView {
-            tail: 10,
-            base: 0,
-            take_waiting_unless: None,
-        })
-        .unwrap();
+        let (same_handle, mut j) = failed();
         assert_eq!(j.kept_dispute(), Some(record), "it was never cleared");
         assert!(j.dispute_gate());
-        drop(j);
-        sim.crash();
-        sim.reboot();
-
-        let mut j = open_sim(&sim.env(1));
-        assert_eq!(j.kept_dispute(), Some(record));
-        assert!(j.dispute_gate(), "an older release must not open this");
+        assert!(!left_whole(&j), "the next handle must not trust the file");
         j.clear_kept_dispute().unwrap();
+        assert!(left_whole(&j));
+
+        let (restarted, j) = failed();
         drop(j);
-        sim.crash();
-        sim.reboot();
-        assert_eq!(open_sim(&sim.env(1)).kept_dispute(), None);
+        let j = open_sim(&restarted.env(1));
+        assert_eq!(j.kept_dispute(), None, "it reads back as cleared");
+        assert!(!j.dispute_gate(), "and the open lowers the gate");
+
+        for (context, sim) in [("same handle", same_handle), ("restarted", restarted)] {
+            sim.crash();
+            sim.reboot();
+            let j = open_sim(&sim.env(1));
+            assert_eq!(
+                (j.kept_dispute(), j.dispute_gate()),
+                (None, false),
+                "{context}: the dispute came back"
+            );
+        }
+    }
+
+    /// #727 review. Whichever is attached first, the journal opened last is
+    /// the one that writes. It hears what the one before left whole, so a role
+    /// change writes neither file again without need.
+    #[test]
+    fn the_journal_opened_last_is_the_one_that_writes() {
+        for first_attached_first in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let mut first = journal(&dir);
+            let mut last = journal(&dir);
+            if first_attached_first {
+                first.attach(Arc::default());
+                last.attach(Arc::default());
+            } else {
+                last.attach(Arc::default());
+                first.attach(Arc::default());
+            }
+            assert!(matches!(
+                first.record(18, 0),
+                Err(BrokerError::EpochHistoryBehind(_))
+            ));
+            last.record(18, 0).unwrap();
+            let record = crate::kept_dispute::KeptDisputeRecord {
+                fence_epoch: 19,
+                from: 5,
+                suffix_epoch: 18,
+                caller_tail: 5,
+            };
+            last.record_kept_dispute(record).unwrap();
+
+            let next = journal(&dir);
+            assert!(next.confirmed && next.kept_dispute.is_whole());
+            let handle = next.handle.as_ref().expect("a real file");
+            handle.dispute_whole.store(false, Ordering::SeqCst);
+            let mut after = journal(&dir);
+            assert!(after.confirmed && !after.kept_dispute.is_whole());
+            after.record_kept_dispute(record).unwrap();
+            assert!(after.kept_dispute.is_whole(), "the same record is written");
+        }
+    }
+
+    /// #727 review. A role change opens the journal while the previous handle
+    /// could still record a dispute. Whatever that one wrote, the new handle
+    /// must see, and what it could write later must not meet the new one's: a
+    /// clear of the older dispute would land on the newer one's frame.
+    #[test]
+    fn a_dispute_the_previous_handle_records_is_never_cleared_unseen() {
+        let older = crate::kept_dispute::KeptDisputeRecord {
+            fence_epoch: 19,
+            from: 5,
+            suffix_epoch: 18,
+            caller_tail: 5,
+        };
+        let newer = crate::kept_dispute::KeptDisputeRecord {
+            fence_epoch: 20,
+            from: 7,
+            ..older
+        };
+        // What the new handle finds: an older dispute, or a torn file.
+        for torn in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut previous = journal(&dir);
+            previous.attach(Arc::default());
+            previous.record(18, 0).unwrap();
+            if torn {
+                let file = crate::kept_dispute::sidecar_path(&previous.path);
+                std::fs::write(file, b"torn").unwrap();
+            } else {
+                previous.record_kept_dispute(older).unwrap();
+            }
+
+            let mut next = journal(&dir);
+            let late = previous.record_kept_dispute(newer);
+            next.attach(Arc::default());
+            // The replica judges the dispute it read stale, and clears it.
+            next.clear_kept_dispute().unwrap();
+            drop(next);
+            assert!(
+                late.is_err() || journal(&dir).kept_dispute() == Some(newer),
+                "torn: {torn}: a dispute that was announced is gone"
+            );
+            assert!(matches!(late, Err(BrokerError::EpochHistoryBehind(_))));
+        }
     }
 
     /// #611, case by case. The replica holds epoch-18 records to 10 and
@@ -4121,20 +4231,19 @@ mod tests {
         assert!(!behind.load(Ordering::SeqCst), "it created the file whole");
         first.record(1, 0).unwrap();
 
-        // Opened, not attached yet: the previous handle still writes.
+        // From the next open on, only the new handle writes.
         let mut second = journal(&dir);
-        first.record(2, 0).unwrap();
-        let behind = Arc::new(AtomicBool::new(false));
-        second.attach(Arc::clone(&behind));
-        assert!(behind.load(Ordering::SeqCst), "it has to read the file");
-        assert!(!second.unsettled, "the file was left whole");
         assert!(matches!(
-            first.record(3, 0),
+            first.record(2, 0),
             Err(BrokerError::EpochHistoryBehind(_))
         ));
-        second.catch_up(log).unwrap();
-        assert!(!behind.load(Ordering::SeqCst));
-        assert_eq!(second.entries(), starts(&[(1, 0), (2, 0)]).as_slice());
+        let behind = Arc::new(AtomicBool::new(false));
+        second.attach(Arc::clone(&behind));
+        assert!(
+            !behind.load(Ordering::SeqCst),
+            "the file was left whole, so a role change writes nothing"
+        );
+        assert_eq!(second.entries(), starts(&[(1, 0)]).as_slice());
         second.record(4, 0).unwrap();
 
         // Left owing the adoption of epoch 9, as a role change on a full disk
@@ -4152,7 +4261,7 @@ mod tests {
             second.catch_up(log),
             Err(BrokerError::EpochHistoryBehind(_))
         ));
-        let whole = starts(&[(1, 0), (2, 0), (4, 0), (5, 0)]);
+        let whole = starts(&[(1, 0), (4, 0), (5, 0)]);
         assert_eq!(third.entries(), whole.as_slice());
         assert_eq!(journal(&dir).entries(), whole.as_slice());
     }

@@ -51,6 +51,11 @@
 //! This is the committed-floor file's layout, with a sequence number because
 //! a dispute, unlike a floor, is not monotonic.
 //!
+//! A frame can read back although its fsync failed and the disk does not have
+//! it (#727). So the first change after a process starts writes the frame it
+//! found again, in its own slot, before anything else: a fence that finds its
+//! dispute already recorded is answered only once the disk has it.
+//!
 //! A frame that fails its checksum, or is cut short, is a torn write and is
 //! ignored. A frame from a newer release (valid magic, higher version) or a
 //! file longer than two frames is refused, so a format this build cannot
@@ -134,13 +139,19 @@ pub(crate) struct KeptDisputeFile {
     /// The file may not say `current`: a write failed part-way, or open
     /// found torn bytes and no valid frame. The next change writes either way.
     dirty: bool,
+    /// The newest frame was read back, and an earlier process may have died
+    /// after its fsync failed: it may be only in the page cache (#727). The
+    /// next change writes it again first.
+    unconfirmed: bool,
     /// The directory entry is synced once per handle, on its first write,
     /// for a file this handle may have created.
     parent_synced: bool,
 }
 
 impl KeptDisputeFile {
-    pub(crate) fn open_in(env: &Env, path: PathBuf) -> BrokerResult<Self> {
+    /// `left_whole`: an earlier handle of this process left the file whole
+    /// ([`Self::is_whole`]), so what it says is on disk.
+    pub(crate) fn open_in(env: &Env, path: PathBuf, left_whole: bool) -> BrokerResult<Self> {
         let mut this = Self {
             env: env.clone(),
             path,
@@ -148,6 +159,7 @@ impl KeptDisputeFile {
             current: None,
             newest: None,
             dirty: false,
+            unconfirmed: false,
             parent_synced: false,
         };
         let exists = env
@@ -196,7 +208,13 @@ impl KeptDisputeFile {
             );
             this.dirty = true;
         }
+        this.unconfirmed = !left_whole && this.newest.is_some();
         Ok(this)
+    }
+
+    /// Whether the disk is known to have what this handle holds.
+    pub(crate) fn is_whole(&self) -> bool {
+        !self.dirty && !self.unconfirmed
     }
 
     pub(crate) fn current(&self) -> Option<KeptDisputeRecord> {
@@ -205,6 +223,7 @@ impl KeptDisputeFile {
 
     /// Make `record` the durable dispute. A no-op when it already is.
     pub(crate) fn record(&mut self, record: KeptDisputeRecord) -> BrokerResult<()> {
+        self.confirm()?;
         if self.current == Some(record) && !self.dirty {
             return Ok(());
         }
@@ -213,19 +232,24 @@ impl KeptDisputeFile {
 
     /// Durably record that no dispute is pending. A no-op when none is.
     pub(crate) fn clear(&mut self) -> BrokerResult<()> {
+        self.confirm()?;
         if self.current.is_none() && !self.dirty {
             return Ok(());
         }
         self.change(None)
     }
 
-    /// Make what this handle holds durable if a write of it failed. Read back
-    /// instead, the failed write would look done. A no-op otherwise.
-    pub(crate) fn confirm(&mut self) -> BrokerResult<()> {
-        if !self.dirty {
+    /// Write a frame that was only read back again, in its own slot. The
+    /// bytes are the same, so a crash part-way changes nothing the disk has,
+    /// and the other slot, which may be the one frame that reached it, is not
+    /// touched before this one has.
+    fn confirm(&mut self) -> BrokerResult<()> {
+        let Some((slot, sequence)) = self.newest.filter(|_| self.unconfirmed) else {
             return Ok(());
-        }
-        self.change(self.current)
+        };
+        self.write_slot(slot, &encode(sequence, self.current))?;
+        self.unconfirmed = false;
+        Ok(())
     }
 
     fn change(&mut self, record: Option<KeptDisputeRecord>) -> BrokerResult<()> {
@@ -235,19 +259,22 @@ impl KeptDisputeFile {
         };
         // Until the write below is durable the file may say either state.
         self.dirty = true;
-        let frame = encode(sequence, record);
-        self.write(|file| {
-            file.seek(SeekFrom::Start((slot * FRAME_BYTES) as u64))
-                .and_then(|_| file.write_all(&frame))
-                // Pinned to two frames: a fresh file extends with zeros (an
-                // invalid frame the reader ignores), and nothing a previous
-                // life left past the format survives.
-                .and_then(|()| file.set_len(FILE_BYTES as u64))
-        })?;
+        self.write_slot(slot, &encode(sequence, record))?;
         self.newest = Some((slot, sequence));
         self.current = record;
         self.dirty = false;
         Ok(())
+    }
+
+    fn write_slot(&mut self, slot: usize, frame: &[u8; FRAME_BYTES]) -> BrokerResult<()> {
+        self.write(|file| {
+            file.seek(SeekFrom::Start((slot * FRAME_BYTES) as u64))
+                .and_then(|_| file.write_all(frame))
+                // Pinned to two frames: a fresh file extends with zeros (an
+                // invalid frame the reader ignores), and nothing a previous
+                // life left past the format survives.
+                .and_then(|()| file.set_len(FILE_BYTES as u64))
+        })
     }
 
     fn write(
@@ -382,7 +409,8 @@ mod tests {
     };
 
     fn open(dir: &TempDir) -> BrokerResult<KeptDisputeFile> {
-        KeptDisputeFile::open_in(&Env::real(), dir.path().join("fencing-epochs.kept-dispute"))
+        let path = dir.path().join("fencing-epochs.kept-dispute");
+        KeptDisputeFile::open_in(&Env::real(), path, false)
     }
 
     /// #643 review (cubic P1). Replacing an announced record, or clearing
@@ -400,7 +428,7 @@ mod tests {
             suffix_epoch: 18,
             caller_tail: 7,
         };
-        let open_sim = |env: &Env| KeptDisputeFile::open_in(env, PathBuf::from(PATH));
+        let open_sim = |env: &Env| KeptDisputeFile::open_in(env, PathBuf::from(PATH), false);
         // Disk holding RECORD, durably: the announced state.
         let base = {
             let sim = SimStorage::new();
@@ -453,6 +481,118 @@ mod tests {
                 if acked {
                     assert_eq!(read, after, "{name} {plan:?}: an acked change was lost");
                 }
+            }
+        }
+    }
+
+    /// #727 review. A fence replaced RECORD, its fsync failed, and the process
+    /// ended. The new record reads back although the disk may not have it.
+    /// The same fence sent again, or a settlement, is done only once the disk
+    /// says so, and a crash on the way never forgets RECORD, which was
+    /// announced.
+    #[test]
+    fn a_record_that_was_only_read_back_is_written_again_before_it_counts() {
+        use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
+        const PATH: &str = "/node/fencing-epochs.kept-dispute";
+        const NEWER: KeptDisputeRecord = KeptDisputeRecord {
+            fence_epoch: 20,
+            from: 7,
+            suffix_epoch: 18,
+            caller_tail: 7,
+        };
+        let open_sim =
+            |env: &Env| KeptDisputeFile::open_in(env, PathBuf::from(PATH), false).unwrap();
+        let base = {
+            let sim = SimStorage::new();
+            sim.create_dir_all(Path::new("/node"));
+            open_sim(&sim.env(1)).record(RECORD).unwrap();
+            sim.snapshot()
+        };
+        let fsync = {
+            let sim = SimStorage::new();
+            sim.restore(&base);
+            open_sim(&sim.env(1)).record(NEWER).unwrap();
+            sim.trace()
+                .into_iter()
+                .rfind(|entry| entry.kind == TraceKind::HandleSyncData)
+                .expect("a record is fsynced")
+                .index
+        };
+        // A process that finds NEWER in the page cache only.
+        let restarted = || {
+            let sim = SimStorage::new();
+            sim.restore(&base);
+            let env = sim.env(1);
+            let mut file = open_sim(&env);
+            sim.set_fault(FaultPlan::FailOp {
+                op: fsync,
+                kind: std::io::ErrorKind::Other,
+            });
+            file.record(NEWER).unwrap_err();
+            sim.set_fault(FaultPlan::None);
+            let file = open_sim(&env);
+            assert_eq!(file.current(), Some(NEWER), "it reads back");
+            (sim, env, file)
+        };
+        type Change = fn(&mut KeptDisputeFile) -> BrokerResult<()>;
+        let changes: [(&str, Change, Option<KeptDisputeRecord>); 2] = [
+            ("the same fence", |file| file.record(NEWER), Some(NEWER)),
+            ("a settlement", |file| file.clear(), None),
+        ];
+        for (name, change, after) in changes {
+            let (clean, _env, mut file) = restarted();
+            let from = clean.op_count();
+            change(&mut file).unwrap();
+            // The other slot holds RECORD, the one frame the disk is sure to
+            // have. It is not written before NEWER is confirmed.
+            let confirmed = clean
+                .trace()
+                .into_iter()
+                .find(|entry| entry.index >= from && entry.kind == TraceKind::HandleSyncData)
+                .expect("the change fsyncs")
+                .index;
+            let (sim, env, mut file) = restarted();
+            sim.set_fault(FaultPlan::FailOp {
+                op: confirmed,
+                kind: std::io::ErrorKind::Other,
+            });
+            change(&mut file).unwrap_err();
+            let mut first_slot = [0_u8; FRAME_BYTES];
+            env.storage
+                .open(Path::new(PATH), OpenMode::ReadWrite)
+                .and_then(|mut file| file.read_exact(&mut first_slot))
+                .unwrap();
+            assert_eq!(first_slot, encode(1, Some(RECORD)), "{name}");
+
+            let mut plans = vec![FaultPlan::None];
+            for entry in clean.trace().split_off(from as usize) {
+                plans.push(FaultPlan::CrashBefore(entry.index));
+                if entry.kind == TraceKind::HandleWrite {
+                    plans.extend((0..=entry.len as usize).map(|byte_cut| {
+                        FaultPlan::CrashDuringWrite {
+                            op: entry.index,
+                            byte_cut,
+                        }
+                    }));
+                }
+            }
+            for plan in plans {
+                let (sim, env, mut file) = restarted();
+                sim.set_fault(plan);
+                let done = change(&mut file).is_ok();
+                if !sim.has_crashed() {
+                    sim.crash();
+                }
+                sim.reboot();
+                sim.set_fault(FaultPlan::None);
+                let read = open_sim(&env).current();
+                if done {
+                    assert_eq!(read, after, "{name}, {plan:?}: done, and lost");
+                }
+                assert!(
+                    [Some(RECORD), Some(NEWER), after].contains(&read),
+                    "{name}, {plan:?}: read back {read:?}"
+                );
             }
         }
     }
