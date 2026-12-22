@@ -1125,12 +1125,14 @@ impl InProcessFollower {
         next_offset: u64,
     ) -> Option<KeptDispute> {
         let Some(record) = journal.kept_dispute() else {
-            // Lowers a gate a crash left raised between clearing the record
-            // and lowering it; a no-op otherwise.
+            // Writes the clear again if this process only read it back
+            // (#727), and lowers a gate a crash left raised between clearing
+            // the record and lowering it; a no-op otherwise.
             if let Err(problem) = journal.clear_kept_dispute() {
                 eprintln!(
-                    "replica {}: could not lower the fencing-epoch journal's dispute gate; \
-                     older binaries stay refused until it is (#635): {problem}",
+                    "replica {}: could not write to disk that no dispute is pending, or lower \
+                     the fencing-epoch journal's dispute gate, which keeps older binaries out. \
+                     The next fence or settlement tries again (#635): {problem}",
                     self.node_id
                 );
             }
@@ -1181,13 +1183,15 @@ impl InProcessFollower {
             }
             return None;
         }
-        // Re-recording raises a gate an older layout left down; a no-op
-        // otherwise. A failure leaves the record on disk, which is what
-        // matters for the next open.
+        // Re-recording raises a gate an older layout left down, and writes a
+        // record this process only read back again (#727); a no-op otherwise.
+        // The dispute is held whether or not that succeeds, and the same
+        // fence sent again is not answered before it has.
         if let Err(problem) = journal.record_kept_dispute(record) {
             eprintln!(
-                "replica {}: could not raise the fencing-epoch journal's dispute gate (#635): \
-                 {problem}",
+                "replica {}: could not write the restored dispute to disk again, or raise the \
+                 fencing-epoch journal's dispute gate. The dispute is held, and the next fence \
+                 tries again (#635): {problem}",
                 self.node_id
             );
         }
