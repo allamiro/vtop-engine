@@ -1560,7 +1560,16 @@ Short procedures now; expand into a full ops runbook before go-live.
       steps end a shorter gap sooner.
     - If the replicas' answers promised a majority and the campaign did not get
       it, as with a replica that keeps crashing at start, the next such answers
-      must last for one lease lifetime first, doubling each time.
+      must last for one lease lifetime first, doubling each time. A replica that
+      went away and came back as it was is believed on the same terms.
+    - If metadata grants the lease and then cannot be read, or does not record
+      the promotion, the first three campaigns are followed by no wait. After
+      that it waits one lease lifetime, doubling to an hour. So after a long
+      fault of that kind the range can stay without a leader for up to as long
+      again, and at most an hour.
+    - Restarting the waiting node ends any of these waits: it campaigns as soon
+      as the lease is free. That costs one epoch, so do it once the cause is
+      gone, not in a loop.
     - A refusal that names a better replica (`leader_behind`, for one) first
       stands aside for two lease lifetimes, in which it looks at nothing.
     - It logs "this replica is not campaigning" with the reason and

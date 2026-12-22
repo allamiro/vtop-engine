@@ -937,6 +937,9 @@ const REFUSED_HOLD_LEASES: u32 = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Outlook {
     replicas: Vec<ReplicaPeek>,
+    /// Whether the replicas that answered with a lineage this node can prove,
+    /// itself among them, are a majority it may count.
+    majority: bool,
     /// Whether this node counts the set metadata recorded for the range (#553).
     counts_recorded_set: bool,
     /// The live attestation, when it names this node (#636).
@@ -971,10 +974,15 @@ struct Known {
 /// - After an answer that promised a promotion and did not keep it, as from a
 ///   replica that keeps crashing at start: the answers must hold for one lease
 ///   lifetime, and twice as long each time, before they are believed again.
+/// - After a verification that metadata cut short, which says nothing about the
+///   replicas: no wait for the first three in a row, then one lease lifetime,
+///   and doubling to [`BLIND_CAMPAIGN_CAP`].
 ///
-/// News that could let this node promote ([`CampaignBackoff::learn`]) starts it
-/// all again. A change that cannot help does not, nor does one seen before, so
-/// a replica that keeps coming and going ends one wait, not one each time.
+/// News that could let this node promote ([`CampaignBackoff::learn`]) starts
+/// the blind waits again. A change that cannot help does not, nor does one seen
+/// before. A majority seen before is a promise like any other: a replica that
+/// comes back as it was ends the wait once it has lasted, and one that keeps
+/// coming and going does not.
 #[derive(Debug, Default)]
 struct CampaignBackoff {
     /// Consecutive refusals with no news between them.
@@ -983,8 +991,12 @@ struct CampaignBackoff {
     blind: u32,
     /// Promotions the replicas' answers promised and the campaign did not get.
     broken_promises: u32,
-    /// What the campaign being made was made on.
-    campaign: Option<Ground>,
+    /// Verifications in a row that metadata cut short.
+    unrecorded: u32,
+    /// Whether the campaign being made is a blind one, and whether answers
+    /// promised it a promotion. One can be both.
+    is_blind: bool,
+    is_promised: bool,
     /// The epoch last counted; a held epoch is refused on every round.
     counted: Option<u64>,
     /// The first poll since then that could have campaigned.
@@ -995,27 +1007,34 @@ struct CampaignBackoff {
     known: Option<Known>,
 }
 
-/// What a campaign that counts against the next one was made on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ground {
-    Blind,
-    Promise,
-}
-
 impl CampaignBackoff {
+    /// Count the epoch the last campaign won, unless it has been.
+    fn is_counted(&mut self, fencing_epoch: u64) -> bool {
+        if self.counted == Some(fencing_epoch) {
+            return true;
+        }
+        self.counted = Some(fencing_epoch);
+        self.waiting_since = None;
+        self.promising_since = None;
+        false
+    }
+
+    /// The replicas' answers, or the recorded set, refused `fencing_epoch`.
     fn refused(&mut self, fencing_epoch: u64) {
-        if self.counted != Some(fencing_epoch) {
-            self.counted = Some(fencing_epoch);
+        if !self.is_counted(fencing_epoch) {
             self.refused = self.refused.saturating_add(1);
-            match self.campaign.take() {
-                Some(Ground::Blind) => self.blind = self.blind.saturating_add(1),
-                Some(Ground::Promise) => {
-                    self.broken_promises = self.broken_promises.saturating_add(1);
-                }
-                None => {}
-            }
-            self.waiting_since = None;
-            self.promising_since = None;
+            self.blind = self.blind.saturating_add(u32::from(self.is_blind));
+            self.broken_promises = self
+                .broken_promises
+                .saturating_add(u32::from(self.is_promised));
+            self.unrecorded = 0;
+        }
+    }
+
+    /// Metadata could not be read or written while `fencing_epoch` was verified.
+    fn cut_short(&mut self, fencing_epoch: u64) {
+        if !self.is_counted(fencing_epoch) {
+            self.unrecorded = self.unrecorded.saturating_add(1);
         }
     }
 
@@ -1045,7 +1064,7 @@ impl CampaignBackoff {
 
     /// What is left at `now` before this node may campaign on `prospect`;
     /// `None` when it may, which it is then taken to do. Waits run from the
-    /// first call after a refusal.
+    /// first call after the last campaign.
     fn hold(
         &mut self,
         prospect: Prospect,
@@ -1054,26 +1073,60 @@ impl CampaignBackoff {
         now: tokio::time::Instant,
     ) -> Option<Duration> {
         let foreseen = prospect != Prospect::Unknown;
-        let wait = self.wait(foreseen, climbing, lease);
+        let wait = match prospect {
+            Prospect::CutShort => match self.unrecorded {
+                0..=3 => Duration::ZERO,
+                failed => Self::doubled(lease, failed - 4),
+            },
+            _ => self.wait(foreseen, climbing, lease),
+        };
         let since = *self.waiting_since.get_or_insert(now);
-        let mut left = wait.saturating_sub(now.saturating_duration_since(since));
-        let mut ground = (wait >= BLIND_CAMPAIGN_FIRST && !climbing).then_some(Ground::Blind);
-        if prospect == Prospect::Promising {
-            let since = *self.promising_since.get_or_insert(now);
-            let steady = match self.broken_promises {
-                0 => Duration::ZERO,
-                broken => Self::doubled(lease, broken - 1),
-            };
-            left = left.min(steady.saturating_sub(now.saturating_duration_since(since)));
-            ground = Some(Ground::Promise);
-        } else {
+        let waited_out = wait.saturating_sub(now.saturating_duration_since(since));
+        let mut left = waited_out;
+        match prospect {
+            Prospect::Promising => {
+                let since = *self.promising_since.get_or_insert(now);
+                let steady = match self.broken_promises {
+                    0 => Duration::ZERO,
+                    broken => Self::doubled(lease, broken - 1),
+                };
+                left = left.min(steady.saturating_sub(now.saturating_duration_since(since)));
+            }
+            Prospect::Refusal(_) | Prospect::CutShort => self.promising_since = None,
+            // A look decides that: see `look_ends_the_wait`.
+            Prospect::Unknown => {}
+        }
+        if !left.is_zero() {
+            return Some(left);
+        }
+        self.is_promised = prospect == Prospect::Promising;
+        self.is_blind = wait >= BLIND_CAMPAIGN_FIRST
+            && waited_out.is_zero()
+            && !climbing
+            && prospect != Prospect::CutShort;
+        None
+    }
+
+    /// Whether what a node saw, that could not ask, lets it campaign before its
+    /// wait has run out: news at once, and a majority it knows already on the
+    /// terms of any promise.
+    fn look_ends_the_wait(
+        &mut self,
+        outlook: &Outlook,
+        counted: Option<&[Uuid]>,
+        climbing: bool,
+        lease: Duration,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if self.learn(outlook, counted) {
+            return true;
+        }
+        if !outlook.majority {
             self.promising_since = None;
+            return false;
         }
-        if left.is_zero() {
-            self.campaign = ground;
-            return None;
-        }
-        Some(left)
+        self.hold(Prospect::Promising, climbing, lease, now)
+            .is_none()
     }
 
     /// Take `outlook` into account: whether it holds news that could let this
@@ -1108,7 +1161,8 @@ impl CampaignBackoff {
         if news {
             self.refused = 0;
             self.blind = 0;
-            self.campaign = None;
+            self.is_blind = false;
+            self.is_promised = true;
             self.waiting_since = None;
         }
         news
@@ -1951,8 +2005,11 @@ struct Promoter {
     /// written: that says nothing about the replicas, and is no reason to
     /// back off (#727).
     refused_on_verdict: Option<u64>,
-    /// Its reason; `None` for a replica set that is not the recorded one,
-    /// which is not counted.
+    /// The epoch of the last verification, if it was that instead: metadata
+    /// could not be read or written.
+    cut_short: Option<u64>,
+    /// The reason for `refused_on_verdict`; `None` for a replica set that is
+    /// not the recorded one, which is not counted.
     last_refusal: Option<vtop_meta::PromotionRefusal>,
     /// The epoch the replicas last asked would need, when newer epochs they
     /// hold are what refuses this node: see
@@ -1975,6 +2032,9 @@ enum Prospect {
     Promising,
     /// Only a campaign can tell.
     Unknown,
+    /// The last verification ended because metadata could not be read or
+    /// written, so there is nothing to ask the replicas.
+    CutShort,
 }
 
 impl Promoter {
@@ -2081,9 +2141,19 @@ impl Promoter {
             }
             None => Vec::new(),
         };
+        let counts_recorded_set = self.replica_set_mismatch().is_none();
+        let provable = |peek: &ReplicaPeek| peek.answer.is_some_and(|answer| answer.provable);
+        let majority = self.probe.as_ref().is_some_and(|probe| {
+            replicas.iter().filter(|peek| provable(peek)).count()
+                >= crate::promotion::majority(probe.replication_factor())
+                && replicas
+                    .iter()
+                    .any(|peek| peek.node_uuid == self.node_uuid && provable(peek))
+        });
         Outlook {
             replicas,
-            counts_recorded_set: self.replica_set_mismatch().is_none(),
+            majority: majority && counts_recorded_set,
+            counts_recorded_set,
             attestation: self.attestation_here().await,
         }
     }
@@ -2283,6 +2353,7 @@ impl Promoter {
         }
         self.refused_epoch = None;
         self.refused_on_verdict = None;
+        self.cut_short = None;
         self.epoch_to_reach = None;
         self.counted = None;
         // A report sent for THIS epoch whose answer never came may have been
@@ -2329,6 +2400,7 @@ impl Promoter {
                             "the earlier promotion report is still unanswered; holding the epoch"
                         );
                         self.unanswered = Some(pending);
+                        self.cut_short = Some(fencing_epoch);
                         self.quorum_miss = true;
                         self.suspended(fencing_epoch);
                         return false;
@@ -2398,6 +2470,7 @@ impl Promoter {
                                  not be read from metadata, so the boundary cannot be held to \
                                  it (#449)"
                             );
+                            self.cut_short = Some(fencing_epoch);
                             self.quorum_miss = true;
                             self.suspended(fencing_epoch);
                             return false;
@@ -2838,6 +2911,7 @@ impl Promoter {
                      not be written first, and a boundary metadata does not hold cannot floor \
                      the next promotion (#449)"
                 );
+                self.cut_short = Some(fencing_epoch);
                 self.quorum_miss = true;
                 self.suspended(fencing_epoch);
                 return false;
@@ -3729,6 +3803,7 @@ impl LeaseAgent {
                 own_history_unproven: false,
                 refused_epoch: None,
                 refused_on_verdict: None,
+                cut_short: None,
                 last_refusal: None,
                 epoch_to_reach: None,
                 counted: None,
@@ -4393,14 +4468,20 @@ impl LeaseAgent {
                     // a new set is a reason to campaign again.
                     self.promoter.recorded_replica_set = self.read_recorded_replica_set().await?;
                 }
-                let prospect = self.promoter.prospect(lapsed_epoch).await;
+                let prospect = if let Some(cut_short) = self.promoter.cut_short {
+                    self.campaign_backoff.cut_short(cut_short);
+                    Prospect::CutShort
+                } else {
+                    self.promoter.prospect(lapsed_epoch).await
+                };
                 let ahead = self
                     .promoter
                     .epoch_to_reach
                     .map_or(0, |held| held.saturating_sub(view.fencing_epoch));
+                let climbing = (1..=EPOCH_CLIMB_LIMIT).contains(&ahead);
                 let hold = self.campaign_backoff.hold(
                     prospect,
-                    (1..=EPOCH_CLIMB_LIMIT).contains(&ahead),
+                    climbing,
                     self.config.lease_duration,
                     tokio::time::Instant::now(),
                 );
@@ -4408,7 +4489,7 @@ impl LeaseAgent {
                     // What the replicas said when asked is all a look would
                     // tell, unless this node could not ask them.
                     let look = prospect == Prospect::Unknown;
-                    if !(look && self.news_ends_the_wait(left).await) {
+                    if !(look && self.look_ends_the_wait(left, climbing).await) {
                         self.withhold_campaign(view.fencing_epoch, prospect, left);
                         return Ok(self.config.poll_interval);
                     }
@@ -4498,17 +4579,22 @@ impl LeaseAgent {
         }
     }
 
-    /// Whether something that could let this node promote has changed, `left`
-    /// before it would campaign anyway.
-    async fn news_ends_the_wait(&mut self, left: Duration) -> bool {
+    /// Look at the replicas, `left` before this node would campaign anyway: see
+    /// [`CampaignBackoff::look_ends_the_wait`].
+    async fn look_ends_the_wait(&mut self, left: Duration, climbing: bool) -> bool {
         let known = self
             .campaign_backoff
             .known
             .as_ref()
             .map(|known| &known.replicas);
         let outlook = self.promoter.outlook(known, left).await;
-        self.campaign_backoff
-            .learn(&outlook, self.promoter.counted.as_deref())
+        self.campaign_backoff.look_ends_the_wait(
+            &outlook,
+            self.promoter.counted.as_deref(),
+            climbing,
+            self.config.lease_duration,
+            tokio::time::Instant::now(),
+        )
     }
 
     /// A rival that has held one epoch for longer than a refused holder can
@@ -4524,6 +4610,7 @@ impl LeaseAgent {
                     self.campaign_backoff = CampaignBackoff::default();
                     self.promoter.refused_epoch = None;
                     self.promoter.refused_on_verdict = None;
+                    self.promoter.cut_short = None;
                 }
             }
             _ => self.rival_term = Some((fencing_epoch, now)),
@@ -4541,19 +4628,57 @@ impl LeaseAgent {
         let reason = match prospect {
             Prospect::Refusal(reason) => Some(reason),
             Prospect::Promising | Prospect::Unknown => self.promoter.last_refusal,
+            Prospect::CutShort => None,
         };
         if let Some(reason) = reason {
             self.promoter.refusals.record(reason);
         }
-        if warn_due(&format!("lease-campaign-withheld-{}", self.range_uuid)) {
+        // What was seen this round, by asking or by looking.
+        let promising = self.campaign_backoff.promising_since.is_some();
+        let next_campaign_in_seconds = left.as_secs();
+        if !warn_due(&format!("lease-campaign-withheld-{}", self.range_uuid)) {
+            // Said within the last half minute.
+        } else if prospect == Prospect::CutShort {
             tracing::warn!(
                 range = %self.range_uuid,
                 node = %self.node_uuid,
                 recorded_epoch,
-                reason = reason.map_or("replica_set_mismatch", |reason| reason.as_str()),
+                reason = "metadata_unavailable",
+                consecutive_failures = self.campaign_backoff.unrecorded,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: metadata \
+                 granted it the lease several times in a row and then could not be read, or did \
+                 not record the promotion, and every such attempt uses up the replicas' epoch \
+                 history (#727). It campaigns again in next_campaign_in_seconds. Once metadata \
+                 answers, restarting this node makes it campaign at once"
+            );
+        } else if promising {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                broken_promises = self.campaign_backoff.broken_promises,
+                next_campaign_at_the_latest_in_seconds = next_campaign_in_seconds,
+                "the range has no leader. Enough replicas answer for this one to lead, but its \
+                 last campaign on such answers failed, so it waits to see that they last: a \
+                 replica that keeps crashing would otherwise cost an epoch each time (#727). \
+                 Check the replicas for one that keeps restarting"
+            );
+        } else {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = match reason {
+                    Some(reason) => reason.as_str(),
+                    None if self.promoter.replica_set_mismatch().is_some() => {
+                        "replica_set_mismatch"
+                    }
+                    None => "not_known",
+                },
                 own_history_unproven = self.promoter.own_history_unproven,
                 consecutive_refusals = self.campaign_backoff.refused,
-                next_campaign_in_seconds = left.as_secs(),
+                next_campaign_in_seconds,
                 "the range has no leader and this replica is not campaigning for it: its last \
                  promotion was refused and nothing that could change the answer has changed, so \
                  it would most likely win another epoch it must refuse to serve, and every epoch \
@@ -4703,6 +4828,7 @@ impl LeaseAgent {
                          configured set is the one the quorum is counted over (#553)"
                     );
                     self.promoter.suspended(fencing_epoch);
+                    self.promoter.cut_short = Some(fencing_epoch);
                     self.state = LeaseState::NotHeld;
                     self.held_until_ms = None;
                     return Promoted::QuorumMissed;
@@ -5925,6 +6051,7 @@ mod tests {
             own_history_unproven: false,
             refused_epoch: None,
             refused_on_verdict: None,
+            cut_short: None,
             last_refusal: None,
             epoch_to_reach: None,
             counted: None,
@@ -8820,8 +8947,11 @@ mod tests {
         assert_eq!(candidate.prospect(Some(9)).await, Prospect::Unknown);
     }
 
+    /// What there is to see of a range of three.
     fn outlook(answers: &[(u128, Option<(bool, u64)>)]) -> Outlook {
+        let provable = |answer: &&(u128, Option<(bool, u64)>)| matches!(answer.1, Some((true, _)));
         Outlook {
+            majority: answers.iter().filter(provable).count() >= 2,
             replicas: answers
                 .iter()
                 .map(|(node, answer)| ReplicaPeek {
@@ -8844,7 +8974,8 @@ mod tests {
         now: tokio::time::Instant,
         lease: Duration,
     ) -> bool {
-        backoff.hold(Prospect::Unknown, false, lease, now).is_none() || backoff.learn(outlook, None)
+        backoff.hold(Prospect::Unknown, false, lease, now).is_none()
+            || backoff.look_ends_the_wait(outlook, None, false, lease, now)
     }
 
     /// The first `count` waits, in seconds, of a node that sees the same thing
@@ -8894,8 +9025,9 @@ mod tests {
         // Answers that promise a promotion are believed at once, and once they
         // have not kept it, only when they last.
         assert_eq!(
-            waits(5, Prospect::Promising, false, lease),
-            vec![0, 6, 12, 24, 48]
+            waits(13, Prospect::Promising, false, lease),
+            vec![0, 6, 12, 24, 48, 96, 192, 300, 600, 1200, 2400, 3600, 3600],
+            "and never more often than a blind campaign comes"
         );
         let mut backoff = CampaignBackoff::default();
         let mut now = tokio::time::Instant::now();
@@ -8908,6 +9040,68 @@ mod tests {
                 assert_ne!(backoff.hold(prospect, false, lease, now), None);
             }
         }
+    }
+
+    /// #727: a node that cannot ask sees a replica it knows come back as it was.
+    /// Once the two have been a majority for one lease lifetime without a gap
+    /// it campaigns, however long its blind wait has become.
+    #[test]
+    fn a_known_replica_that_stays_ends_the_wait_after_a_lease_lifetime() {
+        let lease = Duration::from_secs(6);
+        let back = outlook(&[(1, Some((true, 9))), (2, None), (3, Some((true, 9)))]);
+        let gone = outlook(&[(1, Some((true, 9))), (2, None), (3, None)]);
+        let mut now = tokio::time::Instant::now();
+        let mut backoff = CampaignBackoff::default();
+        backoff.refused(1);
+        assert!(!backoff.look_ends_the_wait(&gone, None, false, lease, now));
+        assert!(
+            backoff.look_ends_the_wait(&back, None, false, lease, now),
+            "news"
+        );
+        for epoch in 2..=14 {
+            backoff.refused(epoch);
+            while !campaigns(&mut backoff, &gone, now, lease) {
+                now += lease;
+            }
+        }
+        backoff.refused(15);
+        assert_eq!(backoff.wait(false, false, lease), BLIND_CAMPAIGN_CAP);
+        for (seen, ends) in [
+            (&back, false),
+            (&gone, false),
+            (&back, false),
+            (&back, false),
+            (&back, true),
+        ] {
+            assert_eq!(campaigns(&mut backoff, seen, now, lease), ends);
+            now += lease / 2;
+        }
+    }
+
+    /// #727: a verification that metadata cut short says nothing about the
+    /// replicas, so a short fault delays nobody. One that lasts is paced too.
+    #[test]
+    fn verifications_that_metadata_keeps_cutting_short_are_paced_after_the_third() {
+        let lease = Duration::from_secs(6);
+        let mut backoff = CampaignBackoff::default();
+        let mut now = tokio::time::Instant::now();
+        let mut waits = Vec::new();
+        for epoch in 1..=15 {
+            backoff.cut_short(epoch);
+            backoff.cut_short(epoch);
+            let from = now;
+            while backoff
+                .hold(Prospect::CutShort, false, lease, now)
+                .is_some()
+            {
+                now += Duration::from_secs(1);
+            }
+            waits.push((now - from).as_secs());
+        }
+        assert_eq!(
+            waits,
+            vec![0, 0, 0, 6, 12, 24, 48, 96, 192, 384, 768, 1536, 3072, 3600, 3600]
+        );
     }
 
     /// #727: the first look a node takes can already find the replica it was
@@ -8931,11 +9125,13 @@ mod tests {
         let lease = Duration::from_secs(6);
         let off_the_recorded_set = Outlook {
             counts_recorded_set: false,
+            majority: false,
             ..outlook(&[(1, Some((true, 9))), (2, None), (3, Some((false, 9)))])
         };
         let now = tokio::time::Instant::now();
         let changed = |answers: &[(u128, Option<(bool, u64)>)]| Outlook {
             counts_recorded_set: false,
+            majority: false,
             ..outlook(answers)
         };
         for (case, seen, helps) in [
@@ -9012,11 +9208,13 @@ mod tests {
     }
 
     /// The third replica of a range nobody can lead.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug)]
     enum Third {
         Down,
         /// Answers reads on every other poll, and never counts for a promotion.
         Flaps,
+        /// The same, for ten minutes at a time.
+        ComesAndGoes,
         /// Answers the fence too on every other poll, and is gone when the
         /// campaign that promised is verified.
         CrashLoops,
@@ -9034,13 +9232,17 @@ mod tests {
         let mut now = started;
         let (mut epoch, mut holder, mut answers) = (0_u64, waiting - 1, false);
         while now - started < week {
-            answers = third != Third::Down && !answers;
+            answers = match third {
+                Third::Down => false,
+                Third::Flaps | Third::CrashLoops => !answers,
+                Third::ComesAndGoes => (now - started).as_secs() % 1_200 < 600,
+            };
             for turn in 1..=waiting {
                 let node = (holder + turn) % waiting;
                 let backoff = &mut candidates[node];
                 // The holder of the lapsed epoch asks at it; another looks.
                 let campaigns = if node == holder && epoch > 0 {
-                    let prospect = if answers && third == Third::CrashLoops {
+                    let prospect = if answers && matches!(third, Third::CrashLoops) {
                         Prospect::Promising
                     } else {
                         Prospect::Refusal(vtop_meta::PromotionRefusal::QuorumUnavailable)
@@ -9085,7 +9287,7 @@ mod tests {
                 (most * 9 / 10..=most).contains(&still),
                 "{waiting} waiting: {still} epochs in a week, where {most} is the most"
             );
-            for third in [Third::Flaps, Third::CrashLoops] {
+            for third in [Third::Flaps, Third::ComesAndGoes, Third::CrashLoops] {
                 let epochs = epochs_in_a_week_without_a_leader(waiting, third);
                 println!("{waiting} waiting: {still} epochs in a week, {epochs} if it {third:?}");
                 // At most one more climb for each candidate.
