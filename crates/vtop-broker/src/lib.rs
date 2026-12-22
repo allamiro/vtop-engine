@@ -52,13 +52,13 @@ pub use crate::server_metrics::{
     LatencySnapshot, RequestKind, RequestOutcome, ServerMetrics, LATENCY_BUCKETS_MICROS,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
@@ -199,28 +199,125 @@ pub type BrokerResult<T> = Result<T, BrokerError>;
 /// Which epoch each producer holds, appended and fsynced by
 /// [`ProducerEpochJournal::accept`] before any record of a new epoch is
 /// acknowledged.
+///
+/// A write the disk refuses does not switch the journal off (#727). The epoch
+/// it carried is refused, retryably, and tried again with the next one. A
+/// write that failed is cut out, and the next entry goes in its place. When
+/// the cut fails too, or an fsync did, the whole journal is written to a new
+/// file, from the epochs that were acknowledged, and renamed into place:
+/// neither a partly written entry nor bytes that a failed fsync left only in
+/// the page cache are ever built on. For the same reason the first open of a
+/// process writes the journal anew: the process before may have died after
+/// such a failure.
 pub struct ProducerEpochJournal {
+    env: Env,
     path: PathBuf,
     file: Box<dyn StorageFile>,
+    /// The epochs whose entries the disk acknowledged.
     current: HashMap<Uuid, u64>,
     /// The epochs each producer held before its current one, oldest first.
     /// Only producers that had more than one are here.
     superseded: HashMap<Uuid, Vec<u64>>,
-    poisoned: bool,
+    /// The disk is known to have the file, and it ends with the last
+    /// acknowledged entry. Otherwise the next write is the whole journal, to
+    /// a new file.
+    whole: bool,
+    /// The file's last entry, while the file is as an earlier process left
+    /// it: the only one whose write can have failed. It fences older epochs,
+    /// and is admitted itself only once the journal is written anew.
+    unconfirmed: Option<(Uuid, u64)>,
+    /// The disk refused the last write.
+    refused: Option<RefusedWrite>,
+    /// Only for files on the real filesystem, where a path names one file.
+    handle: Option<Arc<EpochJournalHandle>>,
     /// Bytes of an unfinished last write this open cut off: a partial entry,
     /// or a partial header. Zero when the journal was whole.
     dropped_torn_bytes: u64,
 }
 
+/// A producer epoch write the disk refused, while it is waited out.
+struct RefusedWrite {
+    since: Instant,
+    last_try: Option<Instant>,
+    last_said: Instant,
+    kind: std::io::ErrorKind,
+    cause: String,
+}
+
+impl RefusedWrite {
+    fn new(now: Instant, source: &std::io::Error) -> Self {
+        Self {
+            since: now,
+            last_try: None,
+            last_said: now,
+            kind: source.kind(),
+            cause: source.to_string(),
+        }
+    }
+
+    /// Whether it is time to say again that epochs are refused.
+    fn reminder_due(&mut self, now: Instant) -> bool {
+        let due = now.saturating_duration_since(self.last_said) >= EPOCH_JOURNAL_REMINDER;
+        if due {
+            self.last_said = now;
+        }
+        due
+    }
+}
+
+/// How often a producer epoch journal the disk refuses is written again,
+/// after the first retry.
+const EPOCH_JOURNAL_RETRY: Duration = Duration::from_secs(1);
+
+/// How often the log says again that new producer epochs are refused, while
+/// producers ask for them.
+const EPOCH_JOURNAL_REMINDER: Duration = Duration::from_secs(300);
+
+/// One open producer epoch journal, as the next open of its file sees it.
+///
+/// A role change opens the journal again while a call may still hold the
+/// previous one. A retry through that one would rename an older journal over
+/// the newer, so it must not write once the file is taken over. The new one
+/// has to know whether the file was left whole, or it writes it anew.
+struct EpochJournalHandle {
+    /// Held for the length of a write.
+    taken_over: Mutex<bool>,
+    whole: AtomicBool,
+}
+
+/// The newest open producer epoch journal of each file.
+static OPEN_EPOCH_JOURNALS: Mutex<BTreeMap<PathBuf, Arc<EpochJournalHandle>>> =
+    Mutex::new(BTreeMap::new());
+
 impl ProducerEpochJournal {
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
-        Self::open_in(&Env::real(), path)
+        let handle = Arc::new(EpochJournalHandle {
+            taken_over: Mutex::new(false),
+            whole: AtomicBool::new(false),
+        });
+        let previous = OPEN_EPOCH_JOURNALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.as_ref().to_path_buf(), Arc::clone(&handle));
+        let left_whole = previous.is_some_and(|previous| {
+            // Waits for a write under way, so the open below reads it.
+            let mut taken_over = previous
+                .taken_over
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *taken_over = true;
+            previous.whole.load(Ordering::SeqCst)
+        });
+        let mut journal = Self::open_over(&Env::real(), path, left_whole)?;
+        journal.handle = Some(handle);
+        journal.set_whole(journal.whole);
+        Ok(journal)
     }
 
     /// Open the journal, cutting off an unfinished last write (#727).
     ///
     /// [`Self::accept`] admits an epoch only once its whole entry is written
-    /// AND fsynced, and a write or fsync that fails poisons the writer, so
+    /// AND fsynced, and one that fails is cut out or the file replaced, so
     /// nothing is ever appended after a fragment. A trailing fragment shorter
     /// than one entry is therefore what is left of an `accept` that returned
     /// an error: no producer was told that epoch was admitted, and no record
@@ -245,7 +342,21 @@ impl ProducerEpochJournal {
     /// same as damage, so it is refused rather than guessed at. A whole
     /// entry is validated before anything is cut, so a journal that is
     /// refused is left as found.
+    ///
+    /// The journal is then written anew, to a new file, unless this open
+    /// created it: what reads back may be in the page cache only, or behind a
+    /// rename that no directory fsync confirmed. That is one write of the
+    /// whole journal (64 MiB at most, 56 bytes an entry), two fsyncs and a
+    /// rename, once per process start and range; [`Self::open`] skips it at a
+    /// role change. If the disk refuses it, the journal opens all the same
+    /// and the write is owed.
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> BrokerResult<Self> {
+        Self::open_over(env, path, false)
+    }
+
+    /// [`Self::open_in`]. `left_whole`: an earlier handle of this process left
+    /// the file whole.
+    fn open_over(env: &Env, path: impl AsRef<Path>, left_whole: bool) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = env
             .storage
@@ -274,7 +385,8 @@ impl ProducerEpochJournal {
             dropped_torn_bytes = len;
             len = 0;
         }
-        if len == 0 {
+        let created = len == 0;
+        if created {
             file.seek(SeekFrom::Start(0))
                 .and_then(|_| file.write_all(&epoch_journal_header()))
                 .and_then(|()| file.sync_data())
@@ -305,9 +417,15 @@ impl ProducerEpochJournal {
         let mut current = HashMap::new();
         let mut superseded: HashMap<Uuid, Vec<u64>> = HashMap::new();
         let mut entry = [0_u8; EPOCH_ENTRY_BYTES as usize];
+        let whole = created || (left_whole && torn == 0);
+        let mut found = header.to_vec();
+        let mut last = None;
         for index in 0..entries {
             file.read_exact(&mut entry)
                 .map_err(|source| io_error(&path, source))?;
+            if !whole {
+                found.extend_from_slice(&entry);
+            }
             let producer_id = Uuid::from_slice(&entry[..16]).map_err(|error| {
                 BrokerError::EpochJournalCorrupt(format!("entry {index} UUID: {error}"))
             })?;
@@ -327,6 +445,7 @@ impl ProducerEpochJournal {
             if let Some(previous) = previous {
                 superseded.entry(producer_id).or_default().push(previous);
             }
+            last = Some((producer_id, epoch));
         }
         if torn > 0 {
             // Cut from the FILE, not only skipped in memory: the next accept
@@ -344,14 +463,43 @@ impl ProducerEpochJournal {
         }
         file.seek(SeekFrom::End(0))
             .map_err(|source| io_error(&path, source))?;
-        Ok(Self {
+        let mut journal = Self {
+            env: env.clone(),
             path,
             file,
             current,
             superseded,
-            poisoned: false,
+            whole,
+            unconfirmed: last.filter(|_| !whole),
+            refused: None,
+            handle: None,
             dropped_torn_bytes,
-        })
+        };
+        if !whole {
+            match journal.replace_file(&found) {
+                Ok(()) => {}
+                Err(BrokerError::Io { source, .. }) => {
+                    eprintln!(
+                        "warning: producer epoch journal {} could not be written anew at the \
+                         start ({source}). The node starts. Until the write succeeds it refuses \
+                         new producers and new epochs, and the producer whose epoch the journal \
+                         took last. It tries again with the next of them, about once a second. \
+                         If the disk is full, free space, then wait: no restart is needed (#727)",
+                        journal.path.display()
+                    );
+                    journal.refused = Some(RefusedWrite::new(Instant::now(), &source));
+                }
+                Err(problem) => return Err(problem),
+            }
+        }
+        Ok(journal)
+    }
+
+    fn set_whole(&mut self, whole: bool) {
+        self.whole = whole;
+        if let Some(handle) = &self.handle {
+            handle.whole.store(whole, Ordering::SeqCst);
+        }
     }
 
     /// Bytes of an unfinished last write this open cut off (#727); zero when
@@ -373,13 +521,11 @@ impl ProducerEpochJournal {
     }
 
     /// Fence older sessions before any record for a newer epoch can be acked.
+    ///
+    /// An epoch the journal holds needs no write, so it is admitted, and an
+    /// older one fenced, whatever the disk does. A new one is an error until
+    /// it is on disk.
     pub fn accept(&mut self, producer_id: Uuid, epoch: u64) -> BrokerResult<()> {
-        if self.poisoned {
-            return Err(BrokerError::EpochJournalCorrupt(
-                "journal writer is poisoned after an uncertain append; reopen and validate it"
-                    .to_owned(),
-            ));
-        }
         match self.current(producer_id) {
             Some(current) if epoch < current => {
                 return Err(BrokerError::ProducerFenced {
@@ -388,37 +534,246 @@ impl ProducerEpochJournal {
                     actual: epoch,
                 });
             }
-            Some(current) if epoch == current => return Ok(()),
+            Some(current) if epoch == current => {
+                if self.unconfirmed != Some((producer_id, epoch)) {
+                    return Ok(());
+                }
+                return self.write(None);
+            }
             _ => {}
         }
-        let next_len = self
+        self.write(Some((producer_id, epoch)))
+    }
+
+    /// Put `new` on disk, or only confirm what the file holds.
+    fn write(&mut self, new: Option<(Uuid, u64)>) -> BrokerResult<()> {
+        let handle = self.handle.clone();
+        let _ours = Self::not_taken_over(handle.as_deref(), &self.path)?;
+        self.pace_retries()?;
+        // An epoch in doubt is confirmed in a write of its own, before a new
+        // one is taken. Written together, a rename that no directory fsync
+        // confirmed would read back with the new one last, and the next
+        // process would doubt that one only.
+        let confirmed = match self.unconfirmed {
+            Some(_) => self.write_anew(None),
+            None => Ok(()),
+        };
+        let written = confirmed.and_then(|()| match new {
+            Some((producer_id, epoch)) if self.whole => self.append(producer_id, epoch),
+            Some(_) => self.write_anew(new),
+            None => Ok(()),
+        });
+        if let Err(BrokerError::Io { source, .. }) = &written {
+            self.note_refusal(source);
+        }
+        written?;
+        if let Some((producer_id, epoch)) = new {
+            self.hold(producer_id, epoch);
+        }
+        if let Some(refused) = self.refused.take() {
+            eprintln!(
+                "producer epoch journal {} is written again, {} s after the disk first refused \
+                 it; new producer epochs are taken again, with nothing to do (#727)",
+                self.path.display(),
+                refused.since.elapsed().as_secs()
+            );
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, producer_id: Uuid, epoch: u64) -> BrokerResult<()> {
+        let len = self
             .file
             .len()
-            .map_err(|source| io_error(&self.path, source))?
-            .saturating_add(EPOCH_ENTRY_BYTES);
-        if next_len > MAX_EPOCH_JOURNAL_BYTES {
-            return Err(BrokerError::InvalidConfig(
-                "producer epoch journal reached its explicit size ceiling".to_owned(),
-            ));
+            .map_err(|source| io_error(&self.path, source))?;
+        if len.saturating_add(EPOCH_ENTRY_BYTES) > MAX_EPOCH_JOURNAL_BYTES {
+            return Err(Self::at_its_ceiling());
         }
-        let mut encoded = Vec::with_capacity(EPOCH_ENTRY_BYTES as usize);
-        encoded.extend_from_slice(producer_id.as_bytes());
-        encoded.extend_from_slice(&epoch.to_be_bytes());
-        encoded.extend_from_slice(epoch_checksum(producer_id, epoch).as_bytes());
-        if let Err(source) = self
+        let written = self.file.write_all(&epoch_entry(producer_id, epoch));
+        let write_refused = written.is_err();
+        let Err(source) = written.and_then(|()| self.file.sync_data()) else {
+            return Ok(());
+        };
+        // Cut the entry, or the part of it that was written, out again, so
+        // that a restart does not read back an epoch nobody was told is held.
+        // A cut needs no space. The next entry then goes in its place, but
+        // not after a failed fsync: the kernel may have dropped what it did
+        // not write, and a later fsync would not say so.
+        let cut = self
             .file
-            .write_all(&encoded)
+            .set_len(len)
             .and_then(|()| self.file.sync_data())
-        {
-            self.poisoned = true;
-            return Err(io_error(&self.path, source));
+            .and_then(|()| self.file.seek(SeekFrom::Start(len)));
+        if !write_refused || cut.is_err() {
+            self.set_whole(false);
         }
+        Err(io_error(&self.path, source))
+    }
+
+    /// Take an epoch whose entry is on disk as the producer's current one.
+    fn hold(&mut self, producer_id: Uuid, epoch: u64) {
         if let Some(previous) = self.current.insert(producer_id, epoch) {
             self.superseded
                 .entry(producer_id)
                 .or_default()
                 .push(previous);
         }
+    }
+
+    fn at_its_ceiling() -> BrokerError {
+        BrokerError::InvalidConfig(
+            "producer epoch journal reached its explicit size ceiling".to_owned(),
+        )
+    }
+
+    /// Refuse to write a file a later open took over. Until the guard is
+    /// dropped no later open does.
+    fn not_taken_over<'a>(
+        handle: Option<&'a EpochJournalHandle>,
+        path: &Path,
+    ) -> BrokerResult<Option<MutexGuard<'a, bool>>> {
+        let Some(handle) = handle else {
+            return Ok(None);
+        };
+        let taken_over = handle
+            .taken_over
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *taken_over {
+            return Err(io_error(
+                path,
+                std::io::Error::other(
+                    "the producer epoch journal was opened again since, after a role change; \
+                     this copy no longer writes it",
+                ),
+            ));
+        }
+        Ok(Some(taken_over))
+    }
+
+    /// While the disk refuses, let one write a second through.
+    fn pace_retries(&mut self) -> BrokerResult<()> {
+        let Some(refused) = self.refused.as_mut() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if refused
+            .last_try
+            .is_none_or(|at| now.saturating_duration_since(at) >= EPOCH_JOURNAL_RETRY)
+        {
+            refused.last_try = Some(now);
+            return Ok(());
+        }
+        Err(io_error(
+            &self.path,
+            std::io::Error::new(
+                refused.kind,
+                format!(
+                    "the disk refused the last producer epoch ({}); the write is tried again \
+                     about once a second",
+                    refused.cause
+                ),
+            ),
+        ))
+    }
+
+    fn note_refusal(&mut self, source: &std::io::Error) {
+        let now = Instant::now();
+        let waited = match self.refused.as_mut() {
+            None => {
+                self.refused = Some(RefusedWrite::new(now, source));
+                None
+            }
+            Some(refused) => {
+                refused.kind = source.kind();
+                refused.cause = source.to_string();
+                if !refused.reminder_due(now) {
+                    return;
+                }
+                Some(now.saturating_duration_since(refused.since).as_secs())
+            }
+        };
+        eprintln!(
+            "warning: producer epoch journal {} could not be written ({source}). Producers \
+             whose epoch it holds go on; a new producer or a new epoch is refused, and the write \
+             is tried again with the next one, about once a second. If the disk is full, free \
+             space, then wait: no restart is needed (#727){}",
+            self.path.display(),
+            waited.map_or_else(String::new, |waited| format!(
+                ". The disk has refused it for {waited} s"
+            ))
+        );
+    }
+
+    /// Write every epoch that was acknowledged, and `new`, to a new file in
+    /// the journal's place. A crash at any point leaves the old file or the
+    /// new one, and the new one differs only by an epoch that was asked for.
+    ///
+    /// The one epoch the disk may not have before this write, `new` or the
+    /// unconfirmed one, is the last entry: that is the one the next open
+    /// doubts.
+    fn write_anew(&mut self, new: Option<(Uuid, u64)>) -> BrokerResult<()> {
+        // Every epoch, not only each producer's newest: a follower asks its
+        // log about the older ones too (`newer_than`). The order between
+        // producers says nothing; each producer's own epochs stay in order.
+        let producers: BTreeMap<_, _> = self.current.iter().collect();
+        let mut entries = Vec::new();
+        for (producer, newest) in producers {
+            let older = self.superseded.get(producer).into_iter().flatten();
+            entries.extend(older.chain([newest]).map(|epoch| (*producer, *epoch)));
+        }
+        if let Some(doubted) = self.unconfirmed {
+            // Its producer's newest epoch, so that one's order stays.
+            entries.retain(|entry| *entry != doubted);
+            entries.push(doubted);
+        }
+        entries.extend(new);
+        let len = EPOCH_HEADER_BYTES + entries.len() as u64 * EPOCH_ENTRY_BYTES;
+        if len > MAX_EPOCH_JOURNAL_BYTES {
+            return Err(Self::at_its_ceiling());
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        bytes.extend_from_slice(&epoch_journal_header());
+        for (producer, epoch) in entries {
+            bytes.extend_from_slice(&epoch_entry(producer, epoch));
+        }
+        self.replace_file(&bytes)
+    }
+
+    /// `bytes` to `<journal>.rewrite`, fsynced, renamed over the journal, and
+    /// the directory fsynced.
+    fn replace_file(&mut self, bytes: &[u8]) -> BrokerResult<()> {
+        let mut name = self
+            .path
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+            .unwrap_or_default();
+        name.push(".rewrite");
+        let scratch = self.path.with_file_name(name);
+        let storage = self.env.storage.as_ref();
+        storage
+            .open(&scratch, OpenMode::CreateAppend)
+            .and_then(|mut file| {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(bytes)?;
+                file.sync_data()
+            })
+            .and_then(|()| storage.rename(&scratch, &self.path))
+            .map_err(|source| {
+                // What it took is space the log needs.
+                let _ = storage.remove_file(&scratch);
+                io_error(&self.path, source)
+            })?;
+        sync_parent(storage, &self.path)?;
+        let mut file = storage
+            .open(&self.path, OpenMode::CreateAppend)
+            .map_err(|source| io_error(&self.path, source))?;
+        file.seek(SeekFrom::End(0))
+            .map_err(|source| io_error(&self.path, source))?;
+        self.file = file;
+        self.unconfirmed = None;
+        self.set_whole(true);
         Ok(())
     }
 
@@ -453,15 +808,17 @@ impl ProducerEpochJournal {
     }
 
     /// Whether an admission this journal gave `producer_id` at `epoch`
-    /// earlier in the same flush still stands: the journal is writable and
-    /// still at `left_at`, the epoch the flush's first pass left it at, which
-    /// `epoch` does not exceed. Then nothing outside that pass has moved the
+    /// earlier in the same flush still stands: the journal is still at
+    /// `left_at`, the epoch the flush's first pass left it at, which `epoch`
+    /// does not exceed. Then nothing outside that pass has moved the
     /// producer on since, and the only newer epoch it can have recorded is a
     /// later member of the same group, which comes after this one in queue
-    /// order exactly as it would sent alone (#752, D6). Anything else is
+    /// order exactly as it would sent alone (#752, D6). A write the disk
+    /// refused meanwhile, of another producer's epoch, changes none of that:
+    /// the journal holds only epochs that were acknowledged. Anything else is
     /// judged afresh by [`Self::accept`], so no fence is ever skipped.
     fn still_admits(&self, producer_id: Uuid, epoch: u64, left_at: u64) -> bool {
-        !self.poisoned && epoch <= left_at && self.current(producer_id) == Some(left_at)
+        epoch <= left_at && self.current(producer_id) == Some(left_at)
     }
 }
 
@@ -514,6 +871,15 @@ fn torn_header_warning(path: &Path, found: u64) -> String {
          lost. Nothing to do, unless the disk is still full: then free space (#727)",
         path.display(),
     )
+}
+
+/// One entry: the producer, its epoch and their checksum.
+fn epoch_entry(producer_id: Uuid, epoch: u64) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(EPOCH_ENTRY_BYTES as usize);
+    entry.extend_from_slice(producer_id.as_bytes());
+    entry.extend_from_slice(&epoch.to_be_bytes());
+    entry.extend_from_slice(epoch_checksum(producer_id, epoch).as_bytes());
+    entry
 }
 
 fn epoch_checksum(producer_id: Uuid, epoch: u64) -> blake3::Hash {
@@ -4789,8 +5155,9 @@ mod tests {
 
     /// A split group keeps an earlier pass's admission only while the
     /// journal stands where that pass left it (review of #780): once
-    /// anything moves the producer further, or the writer is poisoned, the
-    /// member is judged afresh, so no fence is skipped.
+    /// anything moves the producer further, the member is judged afresh, so no
+    /// fence is skipped. A refused write of another producer's epoch moves
+    /// nobody (#727).
     #[test]
     fn an_earlier_admission_stands_only_while_the_journal_has_not_moved() {
         let dir = tempfile::tempdir().unwrap();
@@ -4816,11 +5183,82 @@ mod tests {
             !journal.still_admits(producer, 1, 2),
             "the journal moved past where the pass left it"
         );
-        journal.poisoned = true;
+        journal.refused = Some(refused_write());
         assert!(
-            !journal.still_admits(producer, 3, 3),
-            "a poisoned writer admits nothing"
+            journal.still_admits(producer, 2, 3),
+            "the disk refused somebody else, and this producer is where it was"
         );
+    }
+
+    fn refused_write() -> RefusedWrite {
+        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "no space left");
+        RefusedWrite::new(Instant::now(), &full)
+    }
+
+    /// While the disk refuses, the log says so again every few minutes, not
+    /// with every producer that asks (#727).
+    #[test]
+    fn a_disk_that_stays_full_is_reported_again_now_and_then() {
+        let mut refused = refused_write();
+        let start = refused.since;
+        let said: Vec<u64> = (0..1_000)
+            .filter(|second| refused.reminder_due(start + Duration::from_secs(*second)))
+            .collect();
+        assert_eq!(said, [300, 600, 900]);
+    }
+
+    /// A journal written again keeps the epochs a producer held before its
+    /// current one: a follower asks its log about each of them, and a journal
+    /// cut down to the newest would let a stale session's record in (#727).
+    #[test]
+    fn a_journal_written_again_keeps_every_older_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs");
+        let (first, second) = (Uuid::from_u128(31), Uuid::from_u128(32));
+        let mut journal = ProducerEpochJournal::open(&path).unwrap();
+        for epoch in [1, 400, 9_000] {
+            journal.accept(first, epoch).unwrap();
+        }
+        journal.accept(second, 5).unwrap();
+        journal.refused = Some(refused_write());
+        journal.set_whole(false);
+        journal.accept(second, 700).unwrap();
+        assert!(journal.whole && journal.refused.is_none());
+        journal.accept(first, 10_000).unwrap();
+
+        let reopened = ProducerEpochJournal::open(&path).unwrap();
+        for held in [&journal, &reopened] {
+            let older: Vec<_> = held.newer_than(first, 0).collect();
+            assert_eq!(older, [1, 400, 9_000, 10_000]);
+            let older: Vec<_> = held.newer_than(second, 0).collect();
+            assert_eq!(older, [5, 700]);
+        }
+    }
+
+    /// A role change opens the journal again while a call may still hold the
+    /// previous one (#727): its late retry must not put an older journal in
+    /// the newer one's place.
+    #[test]
+    fn a_retry_through_a_journal_opened_again_since_does_not_replace_the_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs");
+        let (first, second) = (Uuid::from_u128(21), Uuid::from_u128(22));
+        let mut before = ProducerEpochJournal::open(&path).unwrap();
+        before.accept(first, 1).unwrap();
+        before.refused = Some(refused_write());
+        before.set_whole(false);
+
+        let mut after = ProducerEpochJournal::open(&path).unwrap();
+        after.accept(first, 2).unwrap();
+        assert!(matches!(
+            before.accept(second, 1),
+            Err(BrokerError::Io { .. })
+        ));
+        after.accept(second, 5).unwrap();
+        drop(after);
+        let reopened = ProducerEpochJournal::open(&path).unwrap();
+        assert_eq!(reopened.current(first), Some(2));
+        assert_eq!(reopened.current(second), Some(5));
     }
 
     /// The real-file form of #727: four bytes of an unfinished entry after a
@@ -5081,7 +5519,7 @@ mod tests {
     }
 
     /// A crash in the middle of `accept`'s write, at every byte it can be
-    /// cut at, under the storage simulator: the writer poisons itself and
+    /// cut at, under the storage simulator: the writer appends nothing more and
     /// reports the failure (so nothing was admitted), and after the reboot
     /// the journal reopens holding exactly the epochs accepted before, and
     /// admits the interrupted epoch afresh.
@@ -5123,7 +5561,7 @@ mod tests {
                 "the fault at byte {byte_cut} did not fire"
             );
             assert!(
-                journal.poisoned,
+                journal.refused.is_some(),
                 "a failed accept left the writer able to append after its fragment"
             );
             drop(journal);
