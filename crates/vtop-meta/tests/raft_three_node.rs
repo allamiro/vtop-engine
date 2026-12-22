@@ -1446,6 +1446,36 @@ async fn single_node_client_write_commits() {
     assert!(resp.log_id.index >= 1);
 }
 
+/// #727: the size of the applied state, as the metrics endpoint reads it.
+/// Every node answers for its own copy, and a façade without applied state
+/// answers nothing rather than zero.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_node_reports_how_many_records_its_applied_state_holds() {
+    use vtop_meta::{MetaStateSize, OpenraftConsensus};
+
+    let seed = SEED ^ 0x727;
+    let mut cluster = Cluster::boot(seed).await;
+    let raft = cluster.leader().raft.clone();
+    assert_eq!(OpenraftConsensus::new(raft.clone()).state_size(), None);
+    let consensus = OpenraftConsensus::new(raft).with_store(cluster.leader().store.clone());
+    let before = consensus.state_size().expect("nothing holds the store");
+
+    let env = cluster.envelope();
+    let resp = cluster
+        .write(register_cmd(env, Uuid::from_u128(0x727)))
+        .await;
+    assert!(matches!(resp, MetadataResponse::Ack { .. }), "{resp:?}");
+
+    assert_eq!(
+        consensus.state_size(),
+        Some(MetaStateSize {
+            records: before.records + 1,
+            newest_snapshot_bytes: None,
+        }),
+        "one node registered is one record; no snapshot was written"
+    );
+}
+
 /// #743: a raise above the leader's own level never reaches the log. Applied
 /// there it would stop this leader's Raft engine, and every voter on its
 /// release with it, so the leader refuses it, names both levels, and leaves

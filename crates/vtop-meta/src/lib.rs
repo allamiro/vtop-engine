@@ -66,8 +66,8 @@ pub use placement::{
 pub use raft::{
     start_meta_node, CommitReceipt, Consensus, ConsensusError, ConsensusResult, MemberVersionProbe,
     MetaNode, MetaNodeTimers, MetaRaftLogStore, MetaRaftStateMachine, MetaRaftStore,
-    MetaRaftTypeConfig, OpenraftConsensus, PeerDirectory, PeerEndpoint, RaftObservation,
-    RaftPeerHandler, RaftServerState, ReadFence, TlsRaftNetworkFactory,
+    MetaRaftTypeConfig, MetaStateSize, OpenraftConsensus, PeerDirectory, PeerEndpoint,
+    RaftObservation, RaftPeerHandler, RaftServerState, ReadFence, TlsRaftNetworkFactory,
 };
 pub use state::{
     AttributedOutcome, AuditEntryRecord, AuditSubject, ClusterConfigRecord, ConsumerGroupRecord,

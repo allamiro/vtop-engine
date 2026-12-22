@@ -276,6 +276,9 @@ pub(crate) async fn serve_on(
     observability.register(Box::new(crate::observe::MetaGroupCursorCollector::new(
         Arc::clone(&node.consensus) as Arc<dyn crate::observe::GroupCursorSource>,
     )?))?;
+    observability.register(Box::new(crate::observe::MetaStateCollector::new(
+        Arc::clone(&node.consensus) as Arc<dyn crate::observe::MetaStateSizeSource>,
+    )?))?;
 
     // Readiness for a metadata node is "both listeners are bound", NOT "the
     // cluster has a leader". A fresh cluster has no leader until the admin

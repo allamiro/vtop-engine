@@ -42,6 +42,8 @@ pub struct SnapshotMeta {
     pub membership_log_id: Option<MembershipLogId>,
     pub snapshot_id: String,
     pub path: PathBuf,
+    /// Size of the published file.
+    pub bytes: u64,
 }
 
 fn snapshot_file_name(last_index: u64, last_term: u64) -> String {
@@ -247,6 +249,7 @@ pub(crate) fn decode_snapshot_file(
             membership_log_id,
             snapshot_id,
             path: path.to_path_buf(),
+            bytes: bytes.len() as u64,
         },
         payload,
     ))
@@ -394,6 +397,7 @@ impl MetaSnapshots {
             membership_log_id: decoded.membership_log_id,
             snapshot_id: snapshot_id.to_owned(),
             path: path.clone(),
+            bytes: bytes.len() as u64,
         };
         self.published.retain(|existing| existing.path != path);
         self.published.push(meta.clone());

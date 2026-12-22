@@ -219,7 +219,24 @@ fn reopen_discards_stale_tail_left_by_interrupted_snapshot_install() {
 
     // Crash window: snapshot + applied frontier durable, discard never ran.
     let mut snaps = MetaSnapshots::open_in(&env, "/follower", cluster()).unwrap();
-    snaps.install(&snap_bytes).unwrap();
+    // The size the metrics endpoint reports (#727) is the file's, whichever
+    // way the snapshot got there: written, installed, or found at open.
+    let file_bytes = snap_bytes.len() as u64;
+    assert_eq!(snap_meta.bytes, file_bytes, "written");
+    assert_eq!(
+        snaps.install(&snap_bytes).unwrap().bytes,
+        file_bytes,
+        "installed"
+    );
+    assert_eq!(
+        MetaSnapshots::open_in(&env, "/follower", cluster())
+            .unwrap()
+            .newest()
+            .unwrap()
+            .bytes,
+        file_bytes,
+        "found at open"
+    );
     let mut interrupted = MetaStorage::open_in(&env, "/follower", cluster()).unwrap();
     assert_eq!(interrupted.last_applied(), 10);
     assert_eq!(interrupted.log().last_index(), Some(3));
