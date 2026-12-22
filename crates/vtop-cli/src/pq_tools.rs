@@ -153,7 +153,10 @@ fn read_manifest(file: &Path) -> std::io::Result<Vec<u8>> {
     let limit = MAX_MANIFEST_BYTES as u64 + 1;
     let mut bytes = Vec::new();
     if file.as_os_str() == "-" {
-        std::io::stdin().lock().take(limit).read_to_end(&mut bytes)?;
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_end(&mut bytes)?;
     } else {
         std::fs::File::open(file)?
             .take(limit)

@@ -630,10 +630,7 @@ fn pem_block(pem: &str, label: &str) -> Result<Vec<u8>, String> {
                 format!("it is not a PEM file of one {label} block")
             }
         })?;
-    let text: Vec<u8> = body
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let text: Vec<u8> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     STANDARD
         .decode(text)
         .map_err(|_| format!("its {label} block is not base64"))

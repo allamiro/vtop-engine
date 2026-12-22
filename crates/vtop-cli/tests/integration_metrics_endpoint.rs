@@ -1036,9 +1036,7 @@ fn a_hostile_signature_key_id_never_becomes_a_label() {
         "{text}"
     );
     assert!(
-        text.contains(
-            r#"vtop_manifest_pq_signatures_total{key_id="other",result="unknown_key"}"#
-        ),
+        text.contains(r#"vtop_manifest_pq_signatures_total{key_id="other",result="unknown_key"}"#),
         "{text}"
     );
     assert!(

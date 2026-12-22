@@ -197,7 +197,10 @@ fn verify_signature_has_an_exit_status_for_every_kind_of_answer() {
     assert_eq!(vtopctl(&["verify-signature", "--help"]).code, 0);
     // The flags `verify-manifest` gained left its description alone.
     let help = vtopctl(&["verify-manifest", "--help"]).out;
-    assert!(help.starts_with("Verify a manifest object in storage"), "{help}");
+    assert!(
+        help.starts_with("Verify a manifest object in storage"),
+        "{help}"
+    );
     // Every other command keeps clap's.
     assert_eq!(vtopctl(&["verify-manifest", "--no-such"]).code, 2);
 }
@@ -352,7 +355,11 @@ fn verify_manifest_uses_the_configured_keys() {
     ];
     let ran = vtopctl(&args);
     assert_eq!(ran.code, 0, "{}{}", ran.out, ran.err);
-    assert!(ran.out.contains("pq-signature    : VERIFIED"), "{}", ran.out);
+    assert!(
+        ran.out.contains("pq-signature    : VERIFIED"),
+        "{}",
+        ran.out
+    );
 
     std::fs::remove_file(&key).unwrap();
     let ran = vtopctl(&args);

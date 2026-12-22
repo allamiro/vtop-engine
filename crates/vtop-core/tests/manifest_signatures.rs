@@ -63,8 +63,7 @@ fn reseal(mut doc: Value) -> Value {
     let auth = v080_canonical(&doc);
     doc["manifest"]["sha256"] = json!(sha256_bytes(&auth));
     if doc["manifest"].get("mac").is_some() {
-        doc["manifest"]["mac"] =
-            json!(blake3::keyed_hash(&MAC_KEY, &auth).to_hex().to_string());
+        doc["manifest"]["mac"] = json!(blake3::keyed_hash(&MAC_KEY, &auth).to_hex().to_string());
     }
     doc
 }
@@ -166,9 +165,7 @@ fn an_unknown_algorithm_is_unsupported() {
         );
         assert_eq!(
             outcome.to_string(),
-            format!(
-                "PRESENT, NOT VERIFIED (algorithm \"{shown}\" is newer than this build)"
-            )
+            format!("PRESENT, NOT VERIFIED (algorithm \"{shown}\" is newer than this build)")
         );
         assert!(parsed.verify_self_hash().is_ok());
         assert!(mac_ok(&doc));
