@@ -452,6 +452,10 @@ impl OpenraftConsensus {
             },
             // The client asks the leader, which records the intent there.
             Err(error @ ConsensusError::NotLeader { .. }) => Err(to_transport_error(error)),
+            // The request itself is at fault, so retrying it changes nothing.
+            Err(ConsensusError::Refused(why)) => Err(TransportError::Refused(format!(
+                "{operation} was not started: {why}. Membership is unchanged{the_request}"
+            ))),
             Err(error) => Err(TransportError::Refused(format!(
                 "{operation} was not started: its audit entry was not confirmed committed \
                  ({error}). Membership is unchanged. Retry once a leader is reachable\
@@ -1516,6 +1520,17 @@ impl Consensus for OpenraftConsensus {
                 });
             }
         }
+        // The last check before the log, whatever built the command: one the
+        // log cannot encode is a refused request. Past this point the same
+        // encode error is a failed append, which stops this node's Raft
+        // engine and leaves the cluster to elect another leader (review of
+        // #1014).
+        if let Err(error) = crate::storage::log::check_command_fits(&command) {
+            return Err(ConsensusError::Refused(format!(
+                "the request cannot be written to the metadata log ({error}); nothing was \
+                 proposed"
+            )));
+        }
         let response = self
             .raft
             .client_write(command)
@@ -1775,6 +1790,9 @@ impl AdminHandler for OpenraftConsensus {
         caller: &ProposalCaller,
     ) -> TransportResult<ClusterChangeDone> {
         use crate::command::MembershipChange;
+        if let AdminClusterChange::AddLearner(request) = &change {
+            self.refuse_learner_past_the_bound(request.node_id)?;
+        }
         // Who asked is committed before the change starts (#706, level 10).
         // A bootstrap has none: it runs before any level exists.
         let intent = match &change {
@@ -1839,9 +1857,55 @@ fn audit_log_id(log_id: openraft::LogId<NodeId>) -> WireLogId {
     }
 }
 
+/// The most metadata members (voters and learners) `add-learner` grows the
+/// group to. A membership entry holds [`MAX_MEMBERSHIP_NODES`]; one more is an
+/// encode error inside the append, which stops the leader's Raft engine
+/// (review of #1014). Half of it, because requests that arrive together are
+/// each judged on the membership before any of them commits.
+///
+/// [`MAX_MEMBERSHIP_NODES`]: crate::storage::log::MAX_MEMBERSHIP_NODES
+const MAX_METADATA_MEMBERS: usize = crate::storage::log::MAX_MEMBERSHIP_NODES / 2;
+
+/// Why learner `node_id` is not added to a group of `members`, if it is not.
+/// A node that is already a member adds nothing, so it is never refused.
+fn learner_past_the_bound(
+    node_id: NodeId,
+    members: &std::collections::BTreeSet<NodeId>,
+) -> Option<String> {
+    (members.len() >= MAX_METADATA_MEMBERS && !members.contains(&node_id)).then(|| {
+        format!(
+            "add_learner was not started: the metadata group has {} members and {} is the \
+             most it takes. Membership is unchanged. Make room before adding node {node_id}: \
+             vtopctl meta change-membership drops a voter its list leaves out, and a learner \
+             only once it has been made a voter",
+            members.len(),
+            MAX_METADATA_MEMBERS
+        )
+    })
+}
+
 impl OpenraftConsensus {
+    /// Refuse a learner the membership entry may have no room for. Only the
+    /// leader judges: a follower redirects the request.
+    fn refuse_learner_past_the_bound(&self, node_id: NodeId) -> TransportResult<()> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Ok(());
+        }
+        let membership = metrics.membership_config.membership();
+        let members = membership
+            .voter_ids()
+            .chain(membership.learner_ids())
+            .collect();
+        match learner_past_the_bound(node_id, &members) {
+            Some(why) => Err(TransportError::Refused(why)),
+            None => Ok(()),
+        }
+    }
+
     /// Add a learner, and say which membership entry did it (#706).
     async fn add_learner_logged(&self, node_id: u64) -> TransportResult<ClusterChangeDone> {
+        self.refuse_learner_past_the_bound(node_id)?;
         // A membership change is a WRITE and redirects like any other. This
         // flattened to a protocol error until now, so `vtopctl meta add-learner`
         // against a follower failed outright while `propose` against the same
@@ -1932,6 +1996,36 @@ const MEMBERSHIP_PUBLISH_MS: u64 = 2_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #1014: a membership entry that does not encode stops the
+    /// leader's Raft engine, so `add-learner` stops well below what the entry
+    /// holds, and re-adding a member is never refused for room.
+    #[test]
+    fn a_learner_past_the_member_bound_is_refused_and_a_known_one_is_not() {
+        let members = |count: u64| (1..=count).collect::<std::collections::BTreeSet<NodeId>>();
+        let bound = MAX_METADATA_MEMBERS as u64;
+        assert_eq!(learner_past_the_bound(9_999, &members(3)), None);
+        assert_eq!(learner_past_the_bound(9_999, &members(bound - 1)), None);
+        let why = learner_past_the_bound(9_999, &members(bound)).expect("refused at the bound");
+        assert!(why.contains("Membership is unchanged"), "{why}");
+        assert!(why.contains("node 9999"), "{why}");
+        assert_eq!(learner_past_the_bound(1, &members(bound)), None);
+
+        let entry = |learners: usize| crate::storage::log::MetaMembership {
+            voters: vec![MetaNodeId(1)],
+            learners: (0..learners as u64)
+                .map(|id| (MetaNodeId(id + 2), String::new()))
+                .collect(),
+            joint_outgoing: None,
+        };
+        assert!(entry(MAX_METADATA_MEMBERS).encode().is_ok());
+        assert!(
+            entry(crate::storage::log::MAX_MEMBERSHIP_NODES + 1)
+                .encode()
+                .is_err(),
+            "the entry has a bound this one must stay under"
+        );
+    }
 
     fn forward_to(node: u64) -> openraft::error::ForwardToLeader<NodeId, openraft::EmptyNode> {
         openraft::error::ForwardToLeader {

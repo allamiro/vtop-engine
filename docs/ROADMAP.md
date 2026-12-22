@@ -1927,6 +1927,10 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **What an older `vtopctl` does.** `vtopctl meta audit-tail` from v0.12.x
     names an intent entry on stderr as a newer release's and leaves it out;
     upgrade `vtopctl` to export it.
+  - **A bound on members.** `vtopctl meta add-learner` refuses a new member
+    once the metadata group has 512 voters and learners, at every level. The
+    membership entry holds 1,024, and one past it stopped the leader's Raft
+    engine instead of being refused.
   - No config key, schema marker or wire frame changes.
 
 ---

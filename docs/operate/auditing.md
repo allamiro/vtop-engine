@@ -179,7 +179,12 @@ it is committed starts the change:
   is reachable`. If the intent commits and the change then fails, the tail
   holds an intent with no membership entry after it: who asked is still true,
   and the endpoint's record and the absent entry say the change did not
-  happen. A retry with the same request id records the intent once.
+  happen. A retry with the same request id records the intent once, and the
+  endpoint's record names that first intent. The same request id with a
+  different change is refused, and nothing is started.
+* A request the log cannot hold, such as an empty list of voters, is refused
+  before anything is proposed: `change_membership was not started: the
+  request cannot be written to the metadata log (...)`.
 * A bootstrap (`vtopctl meta init`) records no intent at any level: it runs
   before any level exists. Its actor stays in the client's and endpoint's
   records.

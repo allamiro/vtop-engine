@@ -42,7 +42,7 @@ const ENTRY_KIND_BLANK: u8 = 3;
 /// Commands are small; membership lists are bounded. Half a mebibyte leaves
 /// generous headroom while keeping a hostile frame length harmless.
 const MAX_ENTRY_PAYLOAD_BYTES: usize = 512 * 1024;
-const MAX_MEMBERSHIP_NODES: usize = 1024;
+pub(crate) const MAX_MEMBERSHIP_NODES: usize = 1024;
 const MAX_LEARNER_ADDR_BYTES: usize = 256;
 
 /// Chunk rotation threshold in production.
@@ -216,21 +216,34 @@ pub struct MetaLogEntry {
     pub payload: MetaLogPayload,
 }
 
+fn bounded_payload(payload: Vec<u8>) -> Result<Vec<u8>, CodecError> {
+    if payload.len() > MAX_ENTRY_PAYLOAD_BYTES {
+        return Err(CodecError::BoundExceeded {
+            what: "log entry payload",
+            actual: payload.len(),
+            maximum: MAX_ENTRY_PAYLOAD_BYTES,
+        });
+    }
+    Ok(payload)
+}
+
+/// Whether [`MetaLogEntry::encode_frame`] can write `command`.
+///
+/// Asked before a command is proposed: an encode error inside the append is
+/// reported to Raft as a failed disk write, which stops the leader's engine
+/// over a request it should have refused (review of #1014).
+pub(crate) fn check_command_fits(command: &MetadataCommand) -> Result<(), CodecError> {
+    bounded_payload(command.encode()?).map(drop)
+}
+
 impl MetaLogEntry {
     /// Encode the durable frame for this entry, checksum included.
     pub fn encode_frame(&self) -> Result<Vec<u8>, CodecError> {
-        let payload = match &self.payload {
+        let payload = bounded_payload(match &self.payload {
             MetaLogPayload::Normal(command) => command.encode()?,
             MetaLogPayload::Membership(membership) => membership.encode()?,
             MetaLogPayload::Blank => Vec::new(),
-        };
-        if payload.len() > MAX_ENTRY_PAYLOAD_BYTES {
-            return Err(CodecError::BoundExceeded {
-                what: "log entry payload",
-                actual: payload.len(),
-                maximum: MAX_ENTRY_PAYLOAD_BYTES,
-            });
-        }
+        })?;
         let frame_len = (FRAME_FIXED_BODY_BYTES + payload.len()) as u32;
         let mut out = Vec::with_capacity(FRAME_PREFIX_BYTES + frame_len as usize);
         out.extend_from_slice(ENTRY_MAGIC);
