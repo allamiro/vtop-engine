@@ -1383,6 +1383,29 @@ pub async fn serve(
         None => None,
     };
 
+    // Whether the configured replica set is the recorded one, in every role
+    // (#727).
+    let _replica_set_task = match config.lease.as_ref() {
+        Some(lease) => {
+            let agreement = Arc::<crate::replica_set_watch::ReplicaSetAgreement>::default();
+            observability.register(Box::new(crate::observe::ReplicaSetCollector::new(
+                Arc::clone(&agreement),
+                &range,
+            )?))?;
+            let watch = crate::replica_set_watch::ReplicaSetWatch {
+                admin: lease_admin_client(lease)?,
+                node_uuid: config.node_uuid,
+                topic_uuid: lease.topic_uuid,
+                range_uuid: range.range_id,
+                configured: crate::replica_set_watch::ConfiguredSet::of(&config),
+                agreement,
+                request_timeout: Duration::from_millis(lease.lease_duration_ms),
+            };
+            Some(Aborting(tokio::spawn(watch.run(shutdown.clone()))))
+        }
+        None => None,
+    };
+
     if config.replica_transport.is_tls() {
         if let Some(problem) = config
             .replica_tls
@@ -4642,6 +4665,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
 mod lease_holder_tests;
 #[cfg(test)]
 mod range_open_sweep;
+#[cfg(test)]
+mod replica_set_tests;
 
 #[cfg(test)]
 mod tests {

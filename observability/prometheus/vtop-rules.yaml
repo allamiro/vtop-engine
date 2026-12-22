@@ -55,6 +55,8 @@
 #   epoch_churn_window           1h       VtopFencingEpochChurn
 #   epoch_churn_epochs           30       VtopFencingEpochChurn (more than this many new epochs in it...)
 #   epoch_churn_hold             5m       VtopFencingEpochChurn (...held this long)
+#   replica_set_hold             1h       VtopReplicaSetMismatch (a change of the set fits in it; the node's WARN waits as long)
+#   replica_set_filling_window   5m       VtopReplicaSetMismatch (lag falling over it: a new member being filled)
 #   meta_records_window          6h       VtopMetaStateGrowing
 #   meta_records_growth          1000     VtopMetaStateGrowing (more than this many new records in it...)
 #   meta_records_recent          100/1h   VtopMetaStateGrowing (...and still growing: this many in the last hour)
@@ -592,6 +594,40 @@ groups:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) went through more than 30 fencing epochs in an hour"
           description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
+
+      # A replica configured with another replica set than the one metadata
+      # recorded refuses to lead (#553). While another replica leads, nothing
+      # else shows that: it follows, votes and holds the records, and the range
+      # turns out to have no one to take over when the leader goes. A node with
+      # the fixed role `follower` knows only itself, and reports a recorded set
+      # that leaves it out.
+      #
+      # A change of the set makes nodes differ for a while, because their
+      # configurations and the record cannot change at once: the followers from
+      # their restart to the record, the old leader from the record to its
+      # restart, which waits until the new member has caught up. The hour is
+      # for the steps. Filling a new member can take longer than any hold, so
+      # while the leader has a follower that is not connected yet and whose lag
+      # falls, the hour does not run (the follower series carry no topic or
+      # range; the join on vtop_broker_lease_active finds the range). A rolling
+      # restart changes neither the record nor a configuration.
+      - alert: VtopReplicaSetMismatch
+        expr: |
+          vtop_broker_replica_set_mismatch == 1
+          unless on (job, namespace, topic, range) (
+            vtop_broker_lease_active == 1
+            and on (job, namespace, instance) (
+              vtop_broker_follower_connected == 0
+              and delta(vtop_broker_follower_lag_records[5m]) < 0
+            )
+          )
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) is configured with another replica set than the recorded one"
+          description: "This node's configured replica set has differed for an hour from the one metadata records for the range, so it cannot lead the range, and the range has fewer replicas that can take over than it seems. The node's WARN line \"configured replica set has differed\" lists the members that are only in one of the two. If the set is being changed: record it now if it is not recorded yet, and restart the old leader only after the new member has caught up. If not, compare the node's configuration with vtopctl meta replica-set, give it the recorded set and restart it on the disk it has. A node that was removed from the set is stopped. Do not record a set only to make this go away: writes are counted over it."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicasetmismatch"
 
       # The metadata state growing without an end in sight. Every metadata node
       # holds all of it in memory and in each snapshot. The soak's healthy

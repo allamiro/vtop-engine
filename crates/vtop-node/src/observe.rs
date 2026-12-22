@@ -2459,6 +2459,56 @@ impl Collector for ReplicaWriteRefusalCollector {
 }
 
 // ---------------------------------------------------------------------------
+// Replica set: configured against recorded
+// ---------------------------------------------------------------------------
+
+/// Whether this node's configured replica set differs from the one metadata
+/// recorded for the range (#727): such a node cannot lead it, and while
+/// another one does nothing else says so. No series until metadata has
+/// answered once, and none on a node without a lease, whose set nothing
+/// records. After that the last answer stands while metadata does not answer
+/// this node, and can be out of date: the record can change meanwhile.
+pub struct ReplicaSetCollector {
+    agreement: Arc<crate::replica_set_watch::ReplicaSetAgreement>,
+    range_labels: [String; 2],
+    mismatch: IntGaugeVec,
+}
+
+impl ReplicaSetCollector {
+    pub fn new(
+        agreement: Arc<crate::replica_set_watch::ReplicaSetAgreement>,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            agreement,
+            range_labels: [range.topic.clone(), range.range_id.to_string()],
+            mismatch: gauge_vec(
+                "broker_replica_set_mismatch",
+                "1 while this node's configured replica set is not the one metadata recorded for \
+                 the range, so this node cannot lead it; 0 also while none is recorded",
+                &["topic", "range"],
+            )?,
+        })
+    }
+}
+
+impl Collector for ReplicaSetCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.mismatch.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        if let Some(differs) = self.agreement.differs() {
+            let [topic, range] = &self.range_labels;
+            self.mismatch
+                .with_label_values(&[topic.as_str(), range.as_str()])
+                .set(i64::from(differs));
+        }
+        self.mismatch.collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Promotion
 // ---------------------------------------------------------------------------
 

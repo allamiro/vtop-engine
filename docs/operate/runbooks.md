@@ -846,6 +846,61 @@ rolling restart that waits for each takeover stays quiet.
 **When it clears by itself.** As soon as a replica leads and may serve. It also
 clears when the last replica goes down.
 
+## VtopReplicaSetMismatch
+
+**What it means.** For an hour the replica set in this node's configuration
+(itself plus its `followers`, or `peers` on a candidate) has not been the one
+metadata records for the range. `vtop_broker_replica_set_mismatch` is 1 on it.
+A node with `role: follower` is not told the others, so it reports only a
+recorded set that leaves it out.
+
+**Why it matters.** Such a node cannot lead the range. While another replica
+leads nothing is wrong: it follows and holds the records. When that leader
+goes, there is one replica fewer to take over, and none if every other node
+differs too. Then [VtopRangeWithoutLeader](#vtoprangewithoutleader) pages.
+
+**What the node already did.** It keeps following, and refuses to be promoted,
+because a majority of another set proves nothing about the recorded one. No
+acknowledged record is at risk.
+
+**What to check.** The node's log: the line "configured replica set is not the
+one metadata records" (INFO, when it began) or "has differed from the one
+metadata records" (WARN, once an hour) lists the members `only_recorded` and
+`only_configured`. Then the record itself, with the node UUIDs and the
+generation:
+
+```bash
+vtopctl meta replica-set --config meta-admin.yaml --topic-uuid T --range-uuid R
+```
+
+**What to do.**
+
+| What you find | What to do |
+|---|---|
+| A change of the set was begun and not finished | Finish it, in the order of [change a range's replica set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). If the set is recorded and the new member has caught up, the old leader is the one left to restart |
+| The set is right in metadata and wrong in the node's configuration | Give the node the recorded set and restart it on the disk it has |
+| The node was removed from the set | Stop it |
+| The configuration is what you want and it was never recorded | Make it a change of the set, one member at a time, as on that page |
+
+Do not record a set only to end the alert. Writes are counted over the recorded
+set, and recording one clears the lease, so the range elects a leader again.
+
+**What it does not report.** Which followers are connected: that is
+[VtopFollowerDisconnected](#vtopfollowerdisconnected). Nor a range whose set was
+never recorded, nor a node without a `lease` block: there is nothing to compare
+with. Nor a change of the record that this node could not read. While metadata
+does not answer the node, the gauge keeps the last answer, 0 or 1. If metadata is
+down for everyone the record cannot change, but if only this node is cut off it
+can, and the gauge is then out of date. After 5 minutes the node's log says that
+the recorded set "could not be read" (WARN, then once an hour). Let the node
+reach metadata again before you act on its gauge, and read the record itself
+with the command above.
+
+**When it is safe to ignore.** While the set is being changed. The hour does
+not run while the leader is filling a new member, so a long fill alone does not
+fire it. A member rebuilt with `vtopctl node repair` during the change is not
+seen as being filled, so that can.
+
 ## VtopPromotionsRefused
 
 **What it means.** The replicas that try to lead this range have refused to
