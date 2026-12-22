@@ -289,7 +289,15 @@ These replace steps 1, 5 and 6 above.
    certificate. The volume can be mounted by it because the replica's pod is
    gone. Save this as `lost-disk-repair.yaml` and fill in the values from
    `helm get values <release> -a` (`data.range.*`, `data.nodeUuids`,
-   `tls.dataSecretName`, `ports.replica`, `clusterDomain`, `image.*`):
+   `tls.dataSecretName`, `ports.replica`, `clusterDomain`). For the image, copy
+   the one the replicas run, because `image.tag` is empty in the values when
+   the chart's default is used and the chart then resolves it to its app
+   version:
+
+   ```bash
+   kubectl -n <ns> get pod <sts>-<L> -o jsonpath='{.spec.containers[0].image}'
+   ```
+
 
    ```yaml
    apiVersion: v1
@@ -331,7 +339,7 @@ These replace steps 1, 5 and 6 above.
        seccompProfile: { type: RuntimeDefault }
      containers:
        - name: repair
-         image: <image.repository>:<image.tag>
+         image: <the image printed above>
          command: ["sleep", "infinity"]
          securityContext:        # the chart's containerSecurityContext
            allowPrivilegeEscalation: false
@@ -400,19 +408,24 @@ These replace steps 1, 5 and 6 above.
    The exit codes and the flags are those of step 5 above. A repair needs a
    directory with nothing in it, and a volume root is never empty on a file
    system that makes `lost+found`, so it goes into `rebuild`. If the pod, the
-   node or the host lost power during the repair, use `rebuild-2` and leave
-   `rebuild` where it is.
+   node or the host lost power during the repair, run it again into `rebuild-2`
+   (then `rebuild-3`), and use the directory whose repair finished, called
+   `<done>` below, in the next step. Never use an interrupted one.
 5. **Move the result into the root of the volume.** The node reads the root;
    this is the swap that `data_dir` would have done:
 
    ```bash
    kubectl -n <ns> exec lost-disk-repair -- sh -ec '
      cd /var/lib/vtop/data
-     find rebuild -mindepth 1 -maxdepth 1 -exec mv {} . \;
-     rmdir rebuild
+     find <done> -mindepth 1 -maxdepth 1 -exec mv {} . \;
+     rmdir <done>
+     for d in rebuild*; do if [ -d "$d" ]; then mv "$d" "old/interrupted-$d"; fi; done
      sync
      ls -lnA'
    ```
+
+   The `for` line moves any interrupted attempt into `old`, out of the way, and
+   does nothing if there is none.
 
    - **A repaired directory can be moved.** Nothing in it records its own path:
      the node and the log build every path from `data_dir`, and the repair
@@ -424,7 +437,7 @@ These replace steps 1, 5 and 6 above.
    - It is not one atomic step. If it is cut off, run the same `find` again to
      move what is left. This is safe because the pod is still held, so the node
      cannot start on a half-moved volume. Do not release the hold until `ls -A`
-     shows the repaired files and no `rebuild`.
+     shows the repaired files and no `rebuild*` directory.
    - The files `.vtop-repair-owned` and `.vtop-repair-lock` come along. They are
      the same files a repaired directory holds when `data_dir` points at it
      directly.
