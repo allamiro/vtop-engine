@@ -40,6 +40,8 @@
 #   state_write_slow_share       0.05     VtopStateStoreWritesSlow (more than 5% of batches over it...)
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
+#   raft_stopped_window          10m      VtopMetaRaftStopped (one scrape in this window is enough)
+#   meta_voter_missing_hold      10m      VtopMetaVoterMissing (a rolling restart of the group fits in it)
 #
 # Severity: `page` wakes someone (data is missing, at risk, or not being
 # archived); `ticket` is for working hours (degraded, or a setting to fix).
@@ -298,12 +300,65 @@ groups:
           description: "Over 15 minutes, more than 5% of the committed batches spent more than a second in their ledger writes, for 15 minutes on end. Every batch waits for its writes before the next stage, so archiving slows and the source falls behind. Check the state store: the disk under the SQLite ledger, or the PostgreSQL server's load, locks and network."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstatestorewritesslow"
 
-      # A data node's replica whose epoch history broke (#881): a write to its
-      # epoch journal failed, a full disk above all, so it answers every fence
-      # with no history and no leader gives it a session. The range runs a
-      # replica short until an operator repairs it; it never heals itself.
-      # Set once, when the write fails, and stays set until the replica is
-      # repaired, so a minute rides out nothing but a scrape race.
+      # A metadata voter whose Raft core stopped (#727): any failed write to
+      # its log or state, a full disk above all. The node exits on it at once
+      # (co-located, once its data role has drained), so 0 is there for one
+      # scrape at most, and min_over_time keeps that one sample alive for ten
+      # minutes, past the end of the process. A node of v0.12.1 or older stays
+      # up at 0 and answers nobody, and this fires until it is stopped. A node
+      # that exits between two scrapes leaves no 0 behind: that is for the
+      # next rule, and a restart loop for an alert on restarts.
+      - alert: VtopMetaRaftStopped
+        expr: |
+          min_over_time(vtop_meta_raft_running[10m]) == 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Metadata node {{ $labels.instance }} stopped: its Raft core ended on an error"
+          description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped"
+
+      # A metadata group that runs with fewer voters than it has (#727). A node
+      # whose Raft core stops ends its process, so nothing it exports says so;
+      # what the others export does: the committed membership against the voters
+      # a scrape finds running. Learners are left out on both sides: one that is
+      # catching up must not stand in for a voter that is gone, and a node that
+      # waits for `init` or was removed from the group reports itself as one.
+      # Ten minutes, because a rolling restart looks the same: the next voter
+      # stops as the last one comes back. Three limits. A node in a restart
+      # loop that a scrape now and then finds up starts the ten minutes again.
+      # With every voter gone there is no series and no alert, which is `up` to
+      # report. And the group is told by `job` and `namespace` (the label the
+      # Prometheus Operator adds): scrape all voters of a group under one job,
+      # and two groups under two.
+      - alert: VtopMetaVoterMissing
+        expr: |
+          max by (job, namespace) (
+            vtop_meta_raft_voters
+            unless on (job, namespace, instance) vtop_meta_raft_state{state="learner"} == 1
+          )
+          -
+          sum by (job, namespace) (
+            vtop_meta_raft_running
+            unless on (job, namespace, instance) vtop_meta_raft_state{state="learner"} == 1
+          )
+          > 0
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "The metadata group of job {{ $labels.job }} runs {{ $value }} voter(s) short"
+          description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing"
+
+      # A data node's replica whose epoch history broke (#881): its epoch
+      # journal refused an entry, or an earlier run (or release) marked it, so
+      # it answers every fence with no history and no leader gives it a
+      # session. The range runs a replica short until an operator repairs it;
+      # it never heals itself, and free space does not help. A write that only
+      # waits for the disk is VtopEpochHistoryWritePending, below. Set once and
+      # stays set until the replica is repaired, so a minute rides out nothing
+      # but a scrape race.
       - alert: VtopEpochHistoryBroken
         expr: |
           max by (job, instance, topic, range) (vtop_broker_epoch_history_broken) == 1
@@ -312,5 +367,20 @@ groups:
           severity: page
         annotations:
           summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) lost its epoch history"
-          description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+          description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+
+      # The disk refuses a write to a replica's epoch journal (#727). The
+      # replica takes nothing until the write succeeds and retries it by
+      # itself, so this clears without anyone touching the replica once its
+      # disk has room. Five minutes: a passing refusal is over in seconds.
+      - alert: VtopEpochHistoryWritePending
+        expr: |
+          max by (job, instance, topic, range) (vtop_broker_epoch_history_write_pending) == 1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) waits for its disk to take an epoch-history write"
+          description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"

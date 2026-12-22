@@ -132,7 +132,7 @@ each add the same delta and leave the export permanently above its source.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `vtop_meta_raft_running` | gauge | 0 once a fatal error stopped the Raft core, even though the process still answers `/healthz`. |
+| `vtop_meta_raft_running` | gauge | 0 once a fatal error stopped the Raft core (a failed write to its data directory, a full disk above all). The node then ends its process with an error that names the cause (#727), so a scrape sees 0 for a moment at most: on a co-located node, while its data role drains. On v0.12.1 and older the process stays up at 0 and still answers `/healthz`. `VtopMetaRaftStopped` pages on it. |
 | `vtop_meta_raft_term` | gauge | Current Raft term. |
 | `vtop_meta_raft_state{state}` | gauge | One-hot across `learner\|follower\|candidate\|leader\|shutdown`, so `sum by (state)` counts leaders across a cluster directly. |
 | `vtop_meta_raft_leader_id` | gauge | Believed leader; `-1` when none is known. |
@@ -170,7 +170,8 @@ not keep publishing the follower lag it saw at the instant of the failover.
 | `vtop_broker_follower_lag_records{follower}` | gauge | Records each follower trails the leader by. |
 | `vtop_broker_follower_connected{follower}` | gauge | 1 while a live replication stream exists. |
 | `vtop_broker_campaign_withheld{topic,range}` | gauge | 1 while the range's lease is free and this node is not campaigning for it, because its last attempt to lead was refused or failed (#727). The log line "this replica is not campaigning" gives the reason and the time to its next attempt. It asks the replicas again on every poll meanwhile, and attempts at once when their answers let it lead; with nothing to go on it attempts after 5 minutes, and then ever more rarely, at least once an hour. Unlike `vtop_broker_promotion_refusals_total`, it also covers a node whose replica set is not the recorded one. |
-| `vtop_broker_epoch_history_broken{topic,range}` | gauge | 1 once a write to this replica's epoch journal failed (a full disk, say): it then answers every fence with no history and gets no replication session until `vtopctl node repair`. Exported by leaders, followers and candidates; the `VtopEpochHistoryBroken` alert pages on it (#881). |
+| `vtop_broker_epoch_history_broken{topic,range}` | gauge | 1 while this replica's epoch history is broken and may have a hole: it then answers every fence with no history and gets no replication session until `vtopctl node repair`. Exported by leaders, followers and candidates; the `VtopEpochHistoryBroken` alert pages on it (#881). |
+| `vtop_broker_epoch_history_write_pending{topic,range}` | gauge | 1 while the disk refuses a write to this replica's epoch history (a full disk, say): the replica takes no record, gives no vote and cannot lead until the write succeeds, and retries it about once a second. It needs space, not a repair. Same roles; the `VtopEpochHistoryWritePending` alert pages after 5 minutes (#727). |
 | `vtop_broker_follower_online{topic,range}` | gauge | Follower's own view of whether it accepts appends. |
 | `vtop_broker_retention_retained_bytes{topic,range}` | gauge | Content bytes the range holds after the latest retention pass (#561). The producer sidecars beside them are not counted: see [what a range takes on disk](NATIVE_BROKER_ARCHITECTURE.md#what-a-range-takes-on-disk). Absent while retention is disabled or before the first pass. Every role exports it under the same name. |
 | `vtop_broker_retention_bound_bytes{topic,range}` | gauge | The range's retention bound. |

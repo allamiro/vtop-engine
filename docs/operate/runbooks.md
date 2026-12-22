@@ -419,30 +419,150 @@ still keeps up with its sources (no `VtopSourceLagGrowing`, no
 `VtopNoCommits`): raise the second, or the 5%, in the rule to what that store
 does.
 
+## VtopMetaRaftStopped
+
+**What it means.** A metadata node hit an error its Raft core cannot continue
+from, almost always a write to its data directory that failed because the disk
+is full. The metadata group runs with one voter fewer. While the other voters
+have a quorum, ranges keep their leaders. Without one, no lease can be renewed
+and the ranges stop taking writes as their leases run out.
+
+**What the node already did.** It ended its process, so that data nodes and
+`vtopctl` get a refused connection and move on to the other voters. A
+co-located node (`vtop-node node`) stops its data role as well: it hands its
+range back first if it can reach a metadata leader, and otherwise the lease
+runs out. The entry it could not write was not acknowledged.
+
+**On a co-located node a full metadata volume now stops the data replica too**,
+even when the replica's own volume has room, and the node ends again after each
+restart until there is room. A range with a `lease` moves to another replica. A
+co-located range without one has nowhere to move, and is down until the node
+stays up; v0.12.1 kept serving it.
+
+**A node of v0.12.1 or older does not end by itself.** It stays up, `/healthz`
+stays green, and it answers every read with an error. A data node that was
+asking it keeps asking it and cannot renew its lease, so a range can stop even
+though the other voters are healthy. **Stop that node now.** Its core cannot
+vote or serve any more, so stopping it costs nothing, and the data nodes move on
+to the other voters at once. Start it again when its disk has room. If the node
+is co-located, stopping it stops its data replica as well.
+
+**What to check.** The last line of the node's log names the cause and the
+directory:
+
+```text
+metadata node 1 stops: its Raft core ended on an error it cannot continue from (...)
+```
+
+Then the free space on that directory, and `vtopctl meta status` against
+another voter: is there a leader, and how many voters answer?
+
+**What to do.**
+
+- **The disk is full.** Free space, or grow the volume. Delete nothing inside
+  the metadata directory: its files are the node's votes and log. On a
+  co-located node, delete nothing inside the data directory either. The
+  supervisor starts the node again; without one, start it by hand. It needs no
+  repair, it catches up from the leader.
+- **It restarts again and again.** The cause is still there: a node whose disk
+  is still full starts, fails at its next write and ends. This alert may not
+  see that, since the process can be gone before it is scraped, and
+  [VtopMetaVoterMissing](#vtopmetavotermissing) starts its 10 minutes again
+  each time a scrape finds the node up. Alert on the
+  process as well: `up == 0`, the restart counter of the pod, or the unit's
+  failed state. Read the last line of each run, and free space first. A unit
+  that systemd has given up on needs `systemctl reset-failed` and a start.
+- **The disk failed, or the log names damaged data.** Do not start the node
+  empty under the same node id. An empty voter has forgotten the votes and
+  entries it acknowledged, and can help elect a leader that lacks committed
+  ones. Replace the voter: start a node with a new id, add it with
+  `vtopctl meta add-learner`, wait until its `last_applied` has caught up in
+  `vtopctl meta status`, then name the new set with
+  `vtopctl meta change-membership --voters ...`, without the old node.
+  Live-chaos scenario 03 does exactly this.
+- **The failed disk held a co-located node's data replica too.** Do not start
+  the node on a new, empty data directory, under the old id or a new one: the
+  empty replica counts in the elections of its range, and acknowledged records
+  can be lost. Rebuild the replica first, from the range's live leader, with
+  `vtopctl node repair --seal-tail`:
+  [A replica's disk was lost](lost-replica-disk.md) has the steps. Until then
+  the metadata voter can be replaced by a node that runs only that role.
+- **Two of three voters are down.** Bring back one that still has its data
+  first. The group has no leader until a majority is up.
+
+**When it is safe to ignore.** Never while the node is meant to be a voter.
+
+**When it clears by itself.** Within 10 minutes of the last scrape that saw the
+stopped core. It then says nothing about whether the node came back: check that
+its `vtop_meta_raft_running` is 1.
+
+## VtopMetaVoterMissing
+
+**What it means.** For 10 minutes fewer metadata voters were running than the
+group's membership has. While a majority is up, nothing stops. The next failure
+can take the majority: then no lease can be renewed, and every range stops
+taking writes as its lease runs out.
+
+**What the node already did.** Most likely it ended its process because its Raft
+core stopped, a full disk above all, and nothing started it again or it ends
+after each start. [VtopMetaRaftStopped](#vtopmetaraftstopped) says what that is;
+it fires as well only if a scrape met the node on its way out.
+
+**What to check.** Which of the group's nodes is not among the scrape targets
+that are up, and the last line of its log. `vtopctl meta status` against
+another voter shows whether there is a leader. If every voter is up, compare
+the scrape configuration with the group: all its voters must be scraped under
+one `job`, and two groups under two. A node that was removed from the group
+while it was unreachable can still report the old, larger membership: stop it.
+
+**What to do.** Start the node on the same data directory, after you removed the
+cause: [VtopMetaRaftStopped](#vtopmetaraftstopped) has the steps for a full disk,
+a restart loop and a failed disk. If the node is not to come back, take it out
+of the group with `vtopctl meta change-membership --voters ...`, or the group
+stays one failure closer to losing its majority.
+
+**When it is safe to ignore.** During planned work that keeps one voter down for
+longer than 10 minutes.
+
+**What it does not see.** A node in a restart loop that a scrape now and then
+finds up, and a group with no voter left to scrape. Alert on restarts and on
+`up` for those.
+
 ## VtopEpochHistoryBroken
 
-**What it means.** A write to a data node replica's epoch journal failed,
-usually because its data directory filled up. The journal records which
-fencing epoch wrote each stretch of the replica's log; with a write missing,
-that record may have a hole, and a replica reconciled against a history with
-a hole could be told to keep or discard the wrong records.
+**What it means.** A data node replica's epoch history may have a hole. The
+epoch journal records which fencing epoch wrote each stretch of the replica's
+log, and a replica reconciled against a history with a hole could be told to
+keep or discard the wrong records. It has one of these causes:
+
+- **The replica was marked broken by v0.12.1 or an earlier release.** Those
+  releases marked a replica when any write to its journal failed, usually on a
+  full disk. This release only waits for such a write
+  ([VtopEpochHistoryWritePending](#vtopepochhistorywritepending)), but it
+  cannot tell what a replica marked earlier missed, so the mark stays.
+- **The journal refused an entry**: the range has changed leader more often
+  than a journal holds (4,096 times), or the entry contradicts the ones before
+  it.
+- **The log moved while a write was waiting.** Nothing appends then, so
+  this means files were changed by hand or by another process.
 
 **What the node already did.** It marked the history broken and logged one
-ERROR line naming the replica, the range and the write that failed. From then
-on it answers every fence and promotion probe with no history, so no leader
-gives it a replication session and no promotion counts its offset. The range
-runs with one replica fewer than configured. Nothing is lost by this, but the
-next failure of another replica can leave the range without a quorum.
+ERROR line naming the replica, the range and the cause. From then on it
+answers every fence and promotion probe with no history, so no leader gives it
+a replication session and no promotion counts its offset. The range runs with
+one replica fewer than configured. Nothing is lost by this, but the next
+failure of another replica can leave the range without a quorum.
 The mark is kept on disk beside the journal, as `fencing-epochs.broken` in
 the replica's data directory, so neither freeing space nor a restart clears
 it: a restarted node logs the ERROR again ("marked broken in an earlier run")
-and keeps refusing. If the disk was too full to take the mark either, the node
-says so in a warning, retries on every fence and append, and writes it as soon
-as space is back. Do not restart it before that warning stops.
+and keeps refusing. If the disk was too full to take the mark, the node says
+so in a warning, takes no record, and writes the mark as soon as space is back.
+Do not restart it before that warning stops.
 
-**What to check.** The ERROR line on that node (`its epoch history could not
-be written`), its free disk space, and `vtop_broker_follower_connected` on the
-leader, which shows the replica without a session.
+**What to check.** The ERROR line on that node (`its epoch history is broken`,
+or `was marked broken in an earlier run`), its free disk space, and
+`vtop_broker_follower_connected` on the leader, which shows the replica without
+a session.
 
 **What to do.** Free space on the replica's data directory, or fix the storage
 fault. Then stop the data node (`repair` refuses a live range) and rebuild its
@@ -475,5 +595,50 @@ catches up. Keep the old directory until it has, then remove it. Do not delete
 beside it may have the hole the mark is there to refuse.
 
 **When it is safe to ignore.** Never while the range is meant to run at its
-full replication factor. Why the node does not repair itself once space is
-back is in [the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
+full replication factor. Why the node does not repair itself is in
+[the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
+
+## VtopEpochHistoryWritePending
+
+**What it means.** The disk under a data node replica has refused a write to
+its epoch journal for five minutes, usually because the data directory is full.
+The history has no hole: the replica takes no record until the write succeeds,
+so there is nothing the journal fails to describe.
+
+**What the node already did.** It logged one WARN line naming the replica, the
+range, the write and the error (`its epoch history could not be written`), and
+repeats it now and then while it lasts. Until the write succeeds the replica
+refuses appends and fences with a retryable error, gives no vote and cannot
+become leader; if it leads, it refuses produce requests, and it refuses to be
+the source of a `vtopctl node repair`. It retries the write about once a
+second by itself, also on a leader that nobody writes to. Only a follower
+without metadata leases (a static range) waits for the next record or fence, so
+on an idle range its gauge can stay at 1 after there is room; nothing is at
+risk meanwhile. A restart is harmless and does not help: the node starts on a
+full disk and waits the same way.
+
+**What to check.** Free space on the replica's data directory, and the error in
+the WARN line. `No space left on device` is the usual one; an I/O error means a
+failing disk. `VtopFollowerDisconnected` and `VtopRangeShortOfReplicas`, where
+your rules have them, can fire for the same replica.
+
+**What to do.** Free space, then wait. Within seconds the node logs that its
+epoch history is written and the gauge returns to 0; the replica then gets a
+session and catches up from the leader. Do not run `vtopctl node repair`,
+delete files of the range or move its directory: nothing is damaged. If the
+error is not about space, fix or replace the disk; a replica on a new disk is
+rebuilt with `vtopctl node repair`, as under
+[VtopEpochHistoryBroken](#vtopepochhistorybroken).
+
+To repair another replica of the range while its leader waits, free the
+leader's disk first. Until then the repair stops with `this leader waits for
+its own disk` and copies nothing. Run the same command again once the leader
+logs that its epoch history is written.
+
+With two of three replicas waiting at once the range has no leader and takes no
+writes until one of them has space. That is deliberate: a waiting replica
+cannot say which leader wrote its records, so it must not decide what was
+acknowledged. The action is the same, free space, then wait.
+
+**When it is safe to ignore.** When it clears by itself and the disk has room
+again. While it is 1, the range has no margin for another failure.
