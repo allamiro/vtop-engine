@@ -68,7 +68,7 @@ The other evidence stays where it was:
 
 | Where | What it records |
 |---|---|
-| **The state ledger** | Every batch's state, source range, object and manifest URIs and checksums, with `owner` (the engine's `engine.name`) and `created_at` / `updated_at` timestamps. |
+| **The state ledger** | Every batch's state, source range, object and manifest URIs and checksums, with `owner` (the engine's `engine.name`) and `created_at` / `updated_at` timestamps. `created_at` gives the order the rows were created in: after the host's clock was set back it runs ahead of the clock until the clock has passed the newest row ([Troubleshooting](troubleshooting.md#the-hosts-clock-was-set-back)). |
 | **The metadata Raft log** (cluster plane) | Every cluster command and promotion. The admin endpoint authorizes each command by the caller's verified mTLS identity, and `meta.adminAuthorization` can restrict cluster-scoped commands to named certificate CNs. |
 | **Manifests** | What was archived: each object's source range and checksum, pinned by version under `upload.require_object_versioning`, and MAC'd when `manifest_mac_key_env` or `manifest.mac` is set; with a keyring, each `0.4` manifest names its key, and the startup line names the active key id. |
 

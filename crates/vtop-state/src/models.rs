@@ -349,6 +349,15 @@ pub struct CommittedCursor {
     /// a stored value this build could not have written, and every spool row.
     /// Read out of the stored JSON, like the fields above: no migration.
     pub prefix_digest: Option<vtop_core::types::PrefixDigest>,
+    /// The end that was passed over (#714): the ledger keeps two orders of its
+    /// rows, the one of `created_at` and the one they were written in, and
+    /// here they name different rows as the newest, because the host's clock
+    /// was set back under an engine that stamped rows with it. The cursor is
+    /// then the one that can only archive lines twice, never skip them: the
+    /// lower end of rows of one content, and of two contents the row written
+    /// last. `None` where the orders agree, and always on a store that keeps
+    /// no order of writing (PostgreSQL).
+    pub passed_over: Option<u64>,
 }
 
 /// Where the ledger says a Kafka partition resumes, for one consumer group and
@@ -402,6 +411,10 @@ pub struct CommittedKafkaOffset {
     /// same id (a topic recreated while the adapter still held the old id)
     /// must not resume at the older one's end.
     pub newest_end: Option<i64>,
+    /// As [`CommittedCursor::passed_over`]: the higher last offset one of the
+    /// ledger's two orders of its rows names, where they disagree and
+    /// `end_offset` or `newest_end` is the lower one's.
+    pub passed_over: Option<i64>,
 }
 
 /// A `content_fingerprint` read out of a stored marker as JSON text. Anything

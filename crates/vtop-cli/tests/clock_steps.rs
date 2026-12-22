@@ -1,0 +1,1545 @@
+//! What a restart reads after the host's clock was stepped back while the
+//! engine ran (an NTP step, a real-time clock reset, a restored VM) (#714).
+//!
+//! The ledger row a source resumes from is the one CREATED last, by
+//! `created_at`. A row stamped with the bare wall clock after a step back
+//! sorts below the rows written before it, so an older row looks newest and
+//! the restart takes its end. After a `copytruncate` (the same inode, new
+//! content) that is the old content's end: once the file has grown past it,
+//! what lies between was never read.
+//!
+//! Invariant (safety): after a restart every line of the file is in the
+//! archive, whatever the clock did. A line archived twice is allowed only
+//! where the file cannot be told from the one before it.
+//!
+//! Every case runs the engine, its file or spool adapter and its ledger. Only
+//! the clock is a stand-in ([`Engine::set_seal_clock`]). The same cases run on
+//! PostgreSQL when `VTOP_TEST_POSTGRES` names a role that may create databases
+//! on a throwaway server (`--features postgres`); they drop and create the
+//! `vtop_clock_*` databases.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
+use vtop_cli::testkit::file_config;
+use vtop_cli::Engine;
+use vtop_core::config::{StreamsConfig, SyslogSpoolConfig, VtopConfig};
+use vtop_core::errors::VtopError;
+use vtop_core::types::{CompressionType, ProgressMarker, SourceType, TelemetryFormat};
+use vtop_state::{CommittedKafkaOffset, SqliteStateStore};
+
+const HOUR: i64 = 3600;
+/// Every line, newline included.
+const LINE: usize = 64;
+/// Lines in the first 4 KiB, the most a content fingerprint covers.
+const PAGE: usize = 4096 / LINE;
+/// The first content: archived through line 1,024 before the clock steps.
+const OLD: usize = 1024;
+/// The second: archived through line 256, then grown to 1,200.
+const NEW: usize = 256;
+const GROWN: usize = 1200;
+
+/// The host's clock: the real one, moved by a number of seconds.
+#[derive(Clone, Default)]
+struct HostClock(Arc<AtomicI64>);
+
+impl HostClock {
+    fn step(&self, seconds: i64) {
+        self.0.fetch_add(seconds, Ordering::SeqCst);
+    }
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::seconds(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// The ledger a case runs on.
+#[derive(Clone)]
+enum Ledger {
+    Sqlite(PathBuf),
+    #[cfg(feature = "postgres")]
+    Postgres(String),
+}
+
+impl Ledger {
+    /// Run SQL on the ledger as someone who can write it. The text is leaked
+    /// because `execute_raw` takes literals; a test process is short.
+    async fn sql(&self, sql: String) {
+        let sql: &'static str = Box::leak(sql.into_boxed_str());
+        match self {
+            Ledger::Sqlite(path) => {
+                SqliteStateStore::connect(&format!("sqlite://{}", path.display()))
+                    .await
+                    .unwrap()
+                    .execute_raw(sql)
+                    .await
+                    .unwrap()
+            }
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(url) => vtop_state::PgStateStore::connect(url)
+                .await
+                .unwrap()
+                .execute_raw(sql)
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// Run SQL that changes committed rows, which the engine's own role may
+    /// not: PostgreSQL refuses it by a trigger.
+    async fn rewrite(&self, sql: String) {
+        match self {
+            Ledger::Sqlite(_) => self.sql(sql).await,
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(_) => {
+                self.sql(format!(
+                    "ALTER TABLE batches DISABLE TRIGGER USER; {sql}; \
+                     ALTER TABLE batches ENABLE TRIGGER USER"
+                ))
+                .await
+            }
+        }
+    }
+
+    /// The rows by id, in the order they were written.
+    async fn written(&self) -> Vec<String> {
+        let rows: Vec<(String,)> = match self {
+            Ledger::Sqlite(path) => {
+                let url = format!("sqlite://{}", path.display());
+                sqlx::query_as("SELECT batch_id FROM batches ORDER BY rowid")
+                    .fetch_all(&sqlx::SqlitePool::connect(&url).await.unwrap())
+                    .await
+                    .unwrap()
+            }
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(url) => {
+                sqlx::query_as("SELECT batch_id FROM batches ORDER BY age(xmin) DESC")
+                    .fetch_all(&sqlx::PgPool::connect(url).await.unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+        rows.into_iter().map(|(id,)| id).collect()
+    }
+
+    /// The row written last, stamped as releases to v0.12.6 did on a clock set
+    /// back: below every other.
+    async fn as_v0_12_6_stamped_it(&self) {
+        let last = self.written().await.pop().unwrap();
+        self.rewrite(format!(
+            "UPDATE batches SET created_at = '2020-01-01T00:00:00.000000000+00:00' \
+             WHERE batch_id = '{last}'"
+        ))
+        .await;
+    }
+
+    /// Run an UPDATE of committed rows without changing what tells the order
+    /// they were written in: on PostgreSQL that is the transaction that wrote
+    /// each last, so each row gets one of its own, oldest first.
+    async fn each_row_in_turn(&self, update: &str) {
+        for id in self.written().await {
+            self.rewrite(format!("{update} WHERE batch_id = '{id}'"))
+                .await;
+        }
+    }
+
+    /// Set the inode number in the markers of one row.
+    async fn set_inode(&self, batch_id: &str, inode: u64) {
+        let set = |column: &str| match self {
+            Ledger::Sqlite(_) => format!("{column} = json_set({column}, '$.inode', {inode})"),
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(_) => {
+                format!("{column} = jsonb_set({column}::jsonb, '{{inode}}', '{inode}')::text")
+            }
+        };
+        self.rewrite(format!(
+            "UPDATE batches SET {}, {} WHERE batch_id = '{batch_id}'",
+            set("progress_start_json"),
+            set("progress_end_json")
+        ))
+        .await;
+    }
+
+    /// What the troubleshooting page's query says of this ledger.
+    async fn clock_query(&self) -> Vec<(String, String, i64, i64)> {
+        let query = |first_line| -> &'static str {
+            Box::leak(on_the_page("sql", first_line).into_boxed_str())
+        };
+        match self {
+            Ledger::Sqlite(path) => {
+                let url = format!("sqlite://{}", path.display());
+                sqlx::query_as(query("-- SQLite"))
+                    .fetch_all(&sqlx::SqlitePool::connect(&url).await.unwrap())
+                    .await
+                    .unwrap()
+            }
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(url) => sqlx::query_as(query("-- PostgreSQL"))
+                .fetch_all(&sqlx::PgPool::connect(url).await.unwrap())
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// Make every row one an old release wrote, without `fields`.
+    async fn forget(&self, fields: &[&str]) {
+        for column in ["progress_start_json", "progress_end_json"] {
+            let value = match self {
+                Ledger::Sqlite(_) => {
+                    let paths: Vec<String> = fields.iter().map(|f| format!("'$.{f}'")).collect();
+                    format!("json_remove({column}, {})", paths.join(", "))
+                }
+                #[cfg(feature = "postgres")]
+                Ledger::Postgres(_) => {
+                    let minus: String = fields.iter().map(|f| format!(" - '{f}'")).collect();
+                    format!("({column}::jsonb{minus})::text")
+                }
+            };
+            self.each_row_in_turn(&format!("UPDATE batches SET {column} = {value}"))
+                .await;
+        }
+    }
+}
+
+/// The block of the troubleshooting page that starts with `first_line`.
+fn on_the_page(language: &str, first_line: &str) -> String {
+    let page = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operate/troubleshooting.md"),
+    )
+    .unwrap();
+    let fence = format!("```{language}\n");
+    let from = page
+        .find(&format!("{fence}{first_line}\n"))
+        .unwrap_or_else(|| panic!("the page has no block that starts with {first_line}"));
+    let block = &page[from + fence.len()..];
+    block[..block.find("```").unwrap()].to_owned()
+}
+
+/// What the ledger's markers know of a file's content, by release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rows {
+    /// As this release writes them.
+    Current,
+    /// As v0.6.0 and earlier wrote them: the inode and the length only.
+    NoFingerprints,
+}
+
+/// Which pages of the second content repeat the first content's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Same {
+    /// The first 4 KiB.
+    first_page: bool,
+    /// The 4 KiB that end where the first content ended.
+    page_at_old_end: bool,
+}
+
+const NOTHING_SAME: Same = Same {
+    first_page: false,
+    page_at_old_end: false,
+};
+
+/// Line `i` of the first (`new` false) or second content, newline included.
+fn line(new: bool, i: usize, same: Same) -> String {
+    let text = if i < PAGE && same.first_page {
+        format!("page shared at the start, line {i:06}")
+    } else if (OLD - PAGE..OLD).contains(&i) && same.page_at_old_end {
+        format!("page shared at the old end, line {i:06}")
+    } else {
+        format!(
+            "{} content, line {i:06}",
+            if new { "second" } else { "first" }
+        )
+    };
+    format!("{text:<width$}\n", width = LINE - 1)
+}
+
+fn lines(new: bool, range: std::ops::Range<usize>, same: Same) -> String {
+    range.map(|i| line(new, i, same)).collect()
+}
+
+/// What became of the second content's own lines after the restart.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Each archived exactly once.
+    Once,
+    /// None missing; this many archived more than once.
+    Twice(usize),
+    /// This many never archived, the first and last of them by number.
+    Skipped {
+        count: usize,
+        first: usize,
+        last: usize,
+    },
+}
+
+struct Lab {
+    dir: tempfile::TempDir,
+    ledger: Ledger,
+    clock: HostClock,
+    input: PathBuf,
+    kind: SourceType,
+}
+
+impl Lab {
+    async fn new(ledger: LedgerKind, kind: SourceType, name: &str) -> Option<Self> {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = match ledger {
+            LedgerKind::Sqlite => Ledger::Sqlite(dir.path().join("state.db")),
+            LedgerKind::Postgres => postgres_ledger(name).await?,
+        };
+        let input = dir.path().join("app.log");
+        Some(Self {
+            dir,
+            ledger,
+            clock: HostClock::default(),
+            input,
+            kind,
+        })
+    }
+
+    fn config(&self, delete: Option<u64>) -> VtopConfig {
+        // The pattern also matches the file an operator recovers lines into.
+        let paths = vec![format!("{}*", self.input.display())];
+        let mut cfg = file_config(
+            self.dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            paths.clone(),
+            "localfs",
+        );
+        match &self.ledger {
+            Ledger::Sqlite(path) => {
+                cfg.engine.state_store = format!("sqlite://{}", path.display()).into();
+            }
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(url) => {
+                // The engine takes a PostgreSQL URL only from a secret
+                // reference, and the environment is shared by every test.
+                let file = self.dir.path().join("state-store-url");
+                std::fs::write(&file, url).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+                cfg.engine.state_store = vtop_core::config::StateStoreConfig::File(
+                    vtop_core::config::StateStoreFileRef {
+                        file: file.to_string_lossy().into_owned(),
+                    },
+                );
+            }
+        }
+        cfg.upload.local_path = Some(self.store().to_string_lossy().into_owned());
+        cfg.compression.kind = CompressionType::None;
+        if self.kind == SourceType::SyslogSpool {
+            cfg.sources.file = None;
+            cfg.sources.syslog_spool = Some(SyslogSpoolConfig {
+                enabled: true,
+                paths,
+            });
+        } else if let (Some(quiet), Some(file)) = (delete, cfg.sources.file.as_mut()) {
+            file.delete_after_commit = true;
+            file.delete_quiet_seconds = quiet;
+            // Off Linux there is no open-file check to pass.
+            file.delete_without_open_check = !cfg!(target_os = "linux");
+        }
+        cfg
+    }
+
+    fn store(&self) -> PathBuf {
+        self.dir.path().join("store")
+    }
+
+    /// Start an engine on this ledger and recover, as `run` does.
+    async fn start(&self, delete: Option<u64>) -> Engine {
+        let mut engine = Engine::new(self.config(delete), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let clock = self.clock.clone();
+        engine.set_seal_clock(move || clock.now());
+        engine.recover().await.unwrap();
+        engine
+    }
+
+    async fn pass(&self, engine: &mut Engine) {
+        for outcome in engine.process_once(self.kind.clone()).await.unwrap() {
+            assert!(
+                outcome.committed || outcome.record_count == 0,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Replace the content in place, as `copytruncate` does.
+    fn truncate_and_write(&self, content: &str) {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&self.input)
+            .unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    fn append(&self, content: &str) {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.input)
+            .unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    /// How often each line is in the archive's objects.
+    fn archived(&self) -> BTreeMap<String, usize> {
+        fn walk(dir: &Path, out: &mut BTreeMap<String, usize>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if !path.to_string_lossy().ends_with(".json") {
+                    for l in std::fs::read_to_string(&path).unwrap().lines() {
+                        *out.entry(format!("{l}\n")).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.store(), &mut out);
+        out
+    }
+
+    /// The `created_at` of every manifest in the archive.
+    fn manifests(&self, dir: &Path, out: &mut Vec<chrono::DateTime<chrono::Utc>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                self.manifests(&path, out);
+            } else if path.to_string_lossy().ends_with(".manifest.json") {
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                out.push(manifest["created_at"].as_str().unwrap().parse().unwrap());
+            }
+        }
+    }
+
+    /// The second content's own lines (not the shared pages, which the first
+    /// content has as well), all [`GROWN`] of them.
+    fn outcome(&self, same: Same) -> Outcome {
+        let archived = self.archived();
+        let own: Vec<(usize, usize)> = (0..GROWN)
+            .map(|i| (i, line(true, i, same)))
+            .filter(|(_, l)| l.starts_with("second"))
+            .map(|(i, l)| (i, archived.get(&l).copied().unwrap_or(0)))
+            .collect();
+        let missing: Vec<usize> = own
+            .iter()
+            .filter(|(_, n)| *n == 0)
+            .map(|(i, _)| *i)
+            .collect();
+        if let (Some(first), Some(last)) = (missing.first(), missing.last()) {
+            return Outcome::Skipped {
+                count: missing.len(),
+                first: *first,
+                last: *last,
+            };
+        }
+        match own.iter().filter(|(_, n)| *n > 1).count() {
+            0 => Outcome::Once,
+            n => Outcome::Twice(n),
+        }
+    }
+
+    /// The common course: the first content is archived whole, the file is
+    /// truncated in place, the clock steps, the start of the second content is
+    /// archived, the engine stops, and the file grows past the old end.
+    async fn copytruncate_and_step(&self, same: Same, step: i64, delete: Option<u64>) {
+        std::fs::write(&self.input, lines(false, 0..OLD, same)).unwrap();
+        let mut engine = self.start(delete).await;
+        self.pass(&mut engine).await;
+        self.truncate_and_write(&lines(true, 0..NEW, same));
+        self.clock.step(step);
+        self.pass(&mut engine).await;
+        drop(engine);
+        self.append(&lines(true, NEW..GROWN, same));
+    }
+
+    async fn rows(&self) -> Vec<vtop_state::BatchRecord> {
+        self.start(None).await.store.list_batches().await.unwrap()
+    }
+
+    /// The fingerprints gone from every row, as v0.6.0 and earlier wrote them.
+    async fn without_fingerprints(&self) {
+        self.ledger
+            .forget(&[
+                "content_fingerprint",
+                "tail_fingerprint",
+                "prefix_digest",
+                "ctime",
+            ])
+            .await;
+    }
+
+    /// The restart of an earlier release, which resumes at the old content's
+    /// end: this one does so with the row written last out of the way.
+    async fn restart_as_an_earlier_release(&self) {
+        self.ledger.as_v0_12_6_stamped_it().await;
+        let last = self.ledger.written().await.pop().unwrap();
+        let hidden =
+            |state: &str| format!("UPDATE batches SET state = '{state}' WHERE batch_id = '{last}'");
+        self.ledger.rewrite(hidden("superseded")).await;
+        self.clock.step(HOUR);
+        self.restart_and_read(None).await;
+        // Back, and the row of the restart written after it.
+        self.ledger.rewrite(hidden("source_committed")).await;
+        self.ledger
+            .rewrite(
+                "UPDATE batches SET tenant = tenant \
+                 WHERE created_at = (SELECT MAX(created_at) FROM batches)"
+                    .to_owned(),
+            )
+            .await;
+    }
+
+    /// Run the troubleshooting page's commands for a stretch, as they stand.
+    /// Whether they made a copy for the engine to archive.
+    fn copy_as_the_page_says(&self, from: i64, to: i64) -> bool {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(on_the_page("bash", "rm -f recovered.part"))
+            .current_dir(self.dir.path())
+            .env("FROM_BYTE", from.to_string())
+            .env("TO_BYTE", to.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(!self.dir.path().join("recovered.part").exists(), "{out:?}");
+        let copied = self.dir.path().join("app.log.recovered").exists();
+        let said = String::from_utf8_lossy(&out.stdout).contains("nothing copied");
+        assert_ne!(copied, said, "{out:?}");
+        copied
+    }
+
+    async fn restart_and_read(&self, delete: Option<u64>) {
+        let mut engine = self.start(delete).await;
+        self.pass(&mut engine).await;
+        self.pass(&mut engine).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LedgerKind {
+    Sqlite,
+    Postgres,
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_ledger(name: &str) -> Option<Ledger> {
+    let Ok(admin) = std::env::var("VTOP_TEST_POSTGRES") else {
+        eprintln!("VTOP_TEST_POSTGRES not set; skipping {name} on PostgreSQL");
+        return None;
+    };
+    // One at a time: CREATE DATABASE copies template1, which must be idle.
+    static CREATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = CREATE.lock().await;
+    vtop_state::migrate_state_store(&admin).await.unwrap();
+    let on = Ledger::Postgres(admin.clone());
+    on.sql(format!("DROP DATABASE IF EXISTS vtop_clock_{name}"))
+        .await;
+    on.sql(format!("CREATE DATABASE vtop_clock_{name}")).await;
+    let (base, _) = admin.rsplit_once('/').unwrap();
+    let url = format!("{base}/vtop_clock_{name}");
+    vtop_state::migrate_state_store(&url).await.unwrap();
+    Some(Ledger::Postgres(url))
+}
+
+#[cfg(not(feature = "postgres"))]
+async fn postgres_ledger(name: &str) -> Option<Ledger> {
+    eprintln!("built without the postgres feature; skipping {name} on PostgreSQL");
+    None
+}
+
+/// Each case on both ledgers, as tests of their own.
+macro_rules! on_each_ledger {
+    ($($name:ident),+ $(,)?) => {
+        mod sqlite {
+            $(#[tokio::test] async fn $name() { super::$name(super::LedgerKind::Sqlite).await })+
+        }
+        mod postgres {
+            $(#[tokio::test] async fn $name() { super::$name(super::LedgerKind::Postgres).await })+
+        }
+    };
+}
+
+on_each_ledger!(
+    control_no_step_loses_and_repeats_nothing,
+    appended_file,
+    file_with_nothing_the_same,
+    file_with_the_same_first_page,
+    file_with_the_same_page_at_the_old_end,
+    file_with_both_pages_the_same,
+    file_rows_without_fingerprints,
+    spool_with_nothing_the_same,
+    spool_with_the_same_first_page,
+    spool_rows_without_fingerprints,
+    a_file_with_unarchived_lines_is_not_deleted,
+    pruning_keeps_the_row_written_last,
+    kafka_log_truncated_by_an_unclean_election,
+    kafka_rows_without_a_topic_id,
+    clock_set_back_while_the_engine_was_stopped,
+    clock_set_forward_and_then_right,
+    a_step_shorter_than_the_time_between_two_rows,
+    clock_right_again_and_nothing_archived_since,
+    clock_right_again_and_the_file_archived_since,
+    the_clock_behind_the_ledger_is_said_once,
+    rows_an_earlier_release_misordered,
+    rows_an_earlier_release_misordered_and_pruned,
+    kafka_rows_an_earlier_release_misordered,
+    an_inode_number_used_again,
+    what_an_earlier_restart_skipped_is_found,
+    a_stretch_that_ends_inside_a_line,
+    rows_put_back_in_another_order,
+    the_newest_row_is_read,
+);
+
+/// Run the common course and say what became of the second content.
+async fn copytruncated(
+    ledger: LedgerKind,
+    name: &str,
+    kind: SourceType,
+    rows: Rows,
+    same: Same,
+    step: i64,
+) -> Option<Outcome> {
+    let lab = Lab::new(ledger, kind, name).await?;
+    lab.copytruncate_and_step(same, step, None).await;
+    if rows == Rows::NoFingerprints {
+        lab.without_fingerprints().await;
+    }
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(same);
+    eprintln!("OUTCOME {ledger:?} {name} step={step}: {outcome:?}");
+    Some(outcome)
+}
+
+macro_rules! copytruncate_case {
+    ($name:ident, $kind:expr, $rows:expr, $first:expr, $end:expr) => {
+        async fn $name(ledger: LedgerKind) {
+            let same = Same {
+                first_page: $first,
+                page_at_old_end: $end,
+            };
+            let name = stringify!($name);
+            if let Some(outcome) = copytruncated(ledger, name, $kind, $rows, same, -HOUR).await {
+                assert_eq!(outcome, Outcome::Once);
+            }
+        }
+    };
+}
+
+copytruncate_case!(
+    file_with_nothing_the_same,
+    SourceType::File,
+    Rows::Current,
+    false,
+    false
+);
+copytruncate_case!(
+    file_with_the_same_first_page,
+    SourceType::File,
+    Rows::Current,
+    true,
+    false
+);
+copytruncate_case!(
+    file_with_the_same_page_at_the_old_end,
+    SourceType::File,
+    Rows::Current,
+    false,
+    true
+);
+copytruncate_case!(
+    file_with_both_pages_the_same,
+    SourceType::File,
+    Rows::Current,
+    true,
+    true
+);
+copytruncate_case!(
+    file_rows_without_fingerprints,
+    SourceType::File,
+    Rows::NoFingerprints,
+    false,
+    false
+);
+copytruncate_case!(
+    spool_with_nothing_the_same,
+    SourceType::SyslogSpool,
+    Rows::Current,
+    false,
+    false
+);
+copytruncate_case!(
+    spool_with_the_same_first_page,
+    SourceType::SyslogSpool,
+    Rows::Current,
+    true,
+    false
+);
+copytruncate_case!(
+    spool_rows_without_fingerprints,
+    SourceType::SyslogSpool,
+    Rows::NoFingerprints,
+    false,
+    false
+);
+
+/// The same courses with a clock that does not step: the step is the cause.
+async fn control_no_step_loses_and_repeats_nothing(ledger: LedgerKind) {
+    let both = Same {
+        first_page: true,
+        page_at_old_end: true,
+    };
+    for (name, kind, rows, same) in [
+        ("control_file", SourceType::File, Rows::Current, both),
+        (
+            "control_file_old",
+            SourceType::File,
+            Rows::NoFingerprints,
+            NOTHING_SAME,
+        ),
+        (
+            "control_spool",
+            SourceType::SyslogSpool,
+            Rows::Current,
+            both,
+        ),
+    ] {
+        if let Some(outcome) = copytruncated(ledger, name, kind, rows, same, 0).await {
+            assert_eq!(outcome, Outcome::Once, "{name}");
+        }
+    }
+}
+
+/// An ordinary file, only ever appended to: the step costs a second copy of
+/// what was archived after it.
+async fn appended_file(ledger: LedgerKind) {
+    let Some(lab) = Lab::new(ledger, SourceType::File, "appended_file").await else {
+        return;
+    };
+    std::fs::write(&lab.input, lines(true, 0..NEW, NOTHING_SAME)).unwrap();
+    let mut engine = lab.start(None).await;
+    lab.pass(&mut engine).await;
+    lab.clock.step(-HOUR);
+    lab.append(&lines(true, NEW..OLD, NOTHING_SAME));
+    lab.pass(&mut engine).await;
+    drop(engine);
+    lab.append(&lines(true, OLD..GROWN, NOTHING_SAME));
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(NOTHING_SAME);
+    eprintln!("OUTCOME {ledger:?} appended_file: {outcome:?}");
+    assert_eq!(outcome, Outcome::Once);
+}
+
+/// `delete_after_commit` removes a file only once all of it is archived. A
+/// restart at the old content's end archives the rest of the file and then
+/// deletes it, with the lines between in no object.
+async fn a_file_with_unarchived_lines_is_not_deleted(ledger: LedgerKind) {
+    let name = "delete_after_commit";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    // The quiet period of the first engine never ends, so nothing is deleted
+    // before the restart.
+    lab.copytruncate_and_step(NOTHING_SAME, -HOUR, Some(86_400))
+        .await;
+    lab.without_fingerprints().await;
+    lab.restart_and_read(Some(0)).await;
+    let (outcome, deleted) = (lab.outcome(NOTHING_SAME), !lab.input.exists());
+    eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}, source file deleted: {deleted}");
+    assert!(
+        deleted,
+        "the file is archived whole and its quiet period is over"
+    );
+    assert_eq!(outcome, Outcome::Once, "the source file was deleted");
+}
+
+/// History pruning keeps the row the restart resumes from. Ranked by a clock
+/// that stepped, it deletes the row written last instead, and with it the
+/// only record of where the second content was read to.
+async fn pruning_keeps_the_row_written_last(ledger: LedgerKind) {
+    let name = "prune";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    let same = Same {
+        first_page: true,
+        page_at_old_end: true,
+    };
+    lab.copytruncate_and_step(same, -HOUR, None).await;
+    let engine = lab.start(None).await;
+    let last = (NEW * LINE) as u64;
+    let ends = |rows: Vec<vtop_state::BatchRecord>| -> Vec<u64> {
+        rows.iter()
+            .map(|r| match &r.progress_end {
+                ProgressMarker::File { end_byte, .. } => *end_byte,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let before = ends(engine.store.list_batches().await.unwrap());
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    engine
+        .store
+        .prune_committed_history(&later, 100)
+        .await
+        .unwrap();
+    let after = ends(engine.store.list_batches().await.unwrap());
+    drop(engine);
+    eprintln!("OUTCOME {ledger:?} {name}: rows by end byte {before:?}, after the prune {after:?}");
+    assert!(
+        after.contains(&last),
+        "the prune deleted the row written last, which ends at {last}: {before:?} -> {after:?}"
+    );
+    // The clock is right again, and it does not help.
+    lab.clock.step(HOUR);
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(same);
+    eprintln!("OUTCOME {ledger:?} {name}, restarted with the right clock: {outcome:?}");
+    assert_eq!(outcome, Outcome::Once);
+}
+
+/// A Kafka source without a broker: it hands out the ranges it is given.
+/// What the cases ask is where the ledger the engine wrote says to resume,
+/// which the real adapter takes as it is (`KafkaSource::seed_committed_from_ledger`).
+struct Ranges(VecDeque<ReadResult>);
+
+fn kafka_range(topic_id: Option<&str>, start: i64, end: i64) -> ReadResult {
+    let marker = |start_offset, end_offset| ProgressMarker::Kafka {
+        topic: "events".into(),
+        partition: 0,
+        start_offset,
+        end_offset,
+        consumer_group: "vtop".into(),
+        topic_id: topic_id.map(str::to_owned),
+    };
+    ReadResult {
+        records: (start..=end).map(|i| format!("{i}").into_bytes()).collect(),
+        progress_start: marker(start, start),
+        progress_end: marker(start, end),
+        first_timestamp: None,
+        last_timestamp: None,
+        verbatim: false,
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for Ranges {
+    async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+        Ok(vec![DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: "events".into(),
+            format: TelemetryFormat::Raw,
+        }])
+    }
+    async fn read_batch_candidates(
+        &mut self,
+        _: &DiscoveredSource,
+        _: usize,
+        _: usize,
+        _: Duration,
+    ) -> Result<Vec<ReadResult>, VtopError> {
+        Ok(self.0.pop_front().into_iter().collect())
+    }
+    async fn commit_progress(&mut self, _: &ProgressMarker) -> Result<(), VtopError> {
+        Ok(())
+    }
+    async fn replay_from_marker(&mut self, _: &ProgressMarker) -> Result<(), VtopError> {
+        Ok(())
+    }
+    fn source_type(&self) -> SourceType {
+        SourceType::Kafka
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Archive `first`, step the clock back, archive `second`, prune, restart:
+/// what the ledger says of where the partition resumes, before and after the
+/// prune.
+async fn kafka_resume(
+    ledger: LedgerKind,
+    name: &str,
+    first: ReadResult,
+    second: ReadResult,
+) -> Option<[Vec<CommittedKafkaOffset>; 2]> {
+    let lab = Lab::new(ledger, SourceType::Kafka, name).await?;
+    std::fs::write(&lab.input, "").unwrap();
+    let mut engine = lab.start(None).await;
+    engine
+        .adapters
+        .insert(SourceType::Kafka, Box::new(Ranges([first, second].into())));
+    lab.pass(&mut engine).await;
+    lab.clock.step(-HOUR);
+    lab.pass(&mut engine).await;
+    let before = engine.store.committed_kafka_offsets().await.unwrap();
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    engine
+        .store
+        .prune_committed_history(&later, 100)
+        .await
+        .unwrap();
+    let after = engine.store.committed_kafka_offsets().await.unwrap();
+    eprintln!("OUTCOME {ledger:?} {name}: resumes from {before:?}, after a prune {after:?}");
+    Some([before, after])
+}
+
+/// An unclean leader election cut the log back from 100 to 50 and its new
+/// records 50 to 80 were archived: the topic keeps its id, and the partition
+/// resumes after 80. From 100, 81 to 99 of the new log would be skipped.
+async fn kafka_log_truncated_by_an_unclean_election(ledger: LedgerKind) {
+    let (first, second) = (
+        kafka_range(Some("id-1"), 0, 100),
+        kafka_range(Some("id-1"), 50, 80),
+    );
+    if let Some(answers) = kafka_resume(ledger, "kafka_unclean", first, second).await {
+        for (when, answer) in ["before the prune", "after it"].iter().zip(answers) {
+            assert_eq!(answer.len(), 1, "{when}: {answer:?}");
+            assert_eq!(answer[0].end_offset, 80, "{when}: {answer:?}");
+        }
+    }
+}
+
+/// A topic deleted and created again, its rows without the topic id (v0.7.0
+/// and earlier, or a broker that has none): the new log resumes after 30.
+async fn kafka_rows_without_a_topic_id(ledger: LedgerKind) {
+    let (first, second) = (kafka_range(None, 0, 100), kafka_range(None, 0, 30));
+    if let Some(answers) = kafka_resume(ledger, "kafka_no_id", first, second).await {
+        for (when, answer) in ["before the prune", "after it"].iter().zip(answers) {
+            assert_eq!(answer.len(), 1, "{when}: {answer:?}");
+            assert_eq!(answer[0].end_offset, 30, "{when}: {answer:?}");
+            assert_eq!(answer[0].newest_end, Some(30), "{when}: {answer:?}");
+        }
+    }
+}
+
+const BOTH_SAME: Same = Same {
+    first_page: true,
+    page_at_old_end: true,
+};
+
+/// The step falls between two runs of the engine: only the rows' order counts,
+/// not what the engine was doing.
+async fn clock_set_back_while_the_engine_was_stopped(ledger: LedgerKind) {
+    let name = "while_stopped";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    std::fs::write(&lab.input, lines(false, 0..OLD, BOTH_SAME)).unwrap();
+    let mut engine = lab.start(None).await;
+    lab.pass(&mut engine).await;
+    drop(engine);
+    lab.clock.step(-HOUR);
+    lab.truncate_and_write(&lines(true, 0..NEW, BOTH_SAME));
+    let mut engine = lab.start(None).await;
+    lab.pass(&mut engine).await;
+    drop(engine);
+    lab.append(&lines(true, NEW..GROWN, BOTH_SAME));
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(BOTH_SAME);
+    eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}");
+    assert_eq!(outcome, Outcome::Once);
+}
+
+/// The likely course: the clock runs an hour ahead, and is then set right. The
+/// rows of that hour are stamped in the future.
+async fn clock_set_forward_and_then_right(ledger: LedgerKind) {
+    let name = "forward_and_right";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    lab.clock.step(HOUR);
+    lab.copytruncate_and_step(BOTH_SAME, -HOUR, None).await;
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(BOTH_SAME);
+    eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}");
+    assert_eq!(outcome, Outcome::Once);
+}
+
+/// A step of an hour, two hours after the last row: the next row is still the
+/// later one. Holds with or without the stamps held up.
+async fn a_step_shorter_than_the_time_between_two_rows(ledger: LedgerKind) {
+    let name = "short_step";
+    if let Some(outcome) = copytruncated(
+        ledger,
+        name,
+        SourceType::File,
+        Rows::Current,
+        BOTH_SAME,
+        2 * HOUR - HOUR,
+    )
+    .await
+    {
+        assert_eq!(outcome, Outcome::Once);
+    }
+}
+
+/// The clock is set right, or has caught up, before the restart: that alone
+/// changes no row.
+async fn clock_right_again_and_nothing_archived_since(ledger: LedgerKind) {
+    right_again(ledger, "right_again", false).await;
+}
+
+/// It takes a row created after all the others.
+async fn clock_right_again_and_the_file_archived_since(ledger: LedgerKind) {
+    right_again(ledger, "right_again_archived", true).await;
+}
+
+async fn right_again(ledger: LedgerKind, name: &str, archived_since: bool) {
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    let last = if archived_since { NEW + 1 } else { NEW };
+    std::fs::write(&lab.input, lines(false, 0..OLD, BOTH_SAME)).unwrap();
+    let mut engine = lab.start(None).await;
+    lab.pass(&mut engine).await;
+    lab.truncate_and_write(&lines(true, 0..NEW, BOTH_SAME));
+    lab.clock.step(-HOUR);
+    lab.pass(&mut engine).await;
+    lab.clock.step(HOUR);
+    lab.append(&lines(true, NEW..last, BOTH_SAME));
+    lab.pass(&mut engine).await;
+    drop(engine);
+    lab.append(&lines(true, last..GROWN, BOTH_SAME));
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(BOTH_SAME);
+    eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}");
+    assert_eq!(outcome, Outcome::Once);
+}
+
+/// The operator's log, as JSON lines.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+
+impl Logs {
+    /// Capture this thread's events until the guard drops.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(logs.clone())
+            .finish();
+        // Kept for the life of the process, so a callsite another test reaches
+        // first, with no subscriber, is not cached as never wanted (#791).
+        static ALWAYS_A_SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        ALWAYS_A_SECOND
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The fields of every event named `event` since the last call.
+    fn take(&self, event: &str) -> Vec<serde_json::Value> {
+        let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["fields"].take())
+            .filter(|fields| fields["event"] == event)
+            .collect()
+    }
+}
+
+/// One WARN for a step, however many batches are archived behind it, one at a
+/// start behind the ledger, and a word when the clock has passed it.
+async fn the_clock_behind_the_ledger_is_said_once(ledger: LedgerKind) {
+    let Some(lab) = Lab::new(ledger, SourceType::File, "said_once").await else {
+        return;
+    };
+    let (logs, _guard) = Logs::capture();
+    std::fs::write(&lab.input, lines(true, 0..1, NOTHING_SAME)).unwrap();
+    let mut engine = lab.start(None).await;
+    lab.pass(&mut engine).await;
+    assert_eq!(logs.take("clock_behind_ledger").len(), 0);
+
+    lab.clock.step(-HOUR);
+    for i in 1..6 {
+        lab.append(&lines(true, i..i + 1, NOTHING_SAME));
+        lab.pass(&mut engine).await;
+    }
+    let said = logs.take("clock_behind_ledger");
+    assert_eq!(said.len(), 1, "{said:?}");
+    let behind = said[0]["behind_secs"].as_i64().unwrap();
+    assert!((HOUR - 60..=HOUR).contains(&behind), "{said:?}");
+    let text = |said: &[serde_json::Value]| {
+        let message = said[0]["message"].as_str().unwrap();
+        // PostgreSQL keeps no order that shows the rows an earlier release
+        // misordered, and the start that says this resumes from them next.
+        let sent_to_the_query = message
+            .contains("If a release before v0.12.7 wrote to this ledger")
+            && message.contains("stop the engine and run the query on the troubleshooting page");
+        assert_eq!(
+            sent_to_the_query,
+            matches!(ledger, LedgerKind::Postgres),
+            "{message}"
+        );
+        assert!(
+            message.contains("resumes where it should from rows that v0.12.7 or later wrote"),
+            "{message}"
+        );
+    };
+    text(&said);
+    drop(engine);
+
+    // A start behind the ledger says it before it archives anything.
+    let mut engine = lab.start(None).await;
+    let said = logs.take("clock_behind_ledger");
+    assert_eq!(said.len(), 1, "{said:?}");
+    text(&said);
+    lab.clock.step(HOUR);
+    lab.append(&lines(true, 6..7, NOTHING_SAME));
+    lab.pass(&mut engine).await;
+    assert_eq!(logs.take("clock_past_ledger").len(), 1);
+
+    // The manifests keep the clock's time: five of an hour ago.
+    let an_hour_ago = chrono::Utc::now() - chrono::Duration::minutes(30);
+    let mut manifests = Vec::new();
+    lab.manifests(&lab.store(), &mut manifests);
+    let behind = manifests.iter().filter(|at| **at < an_hour_ago).count();
+    assert_eq!((manifests.len(), behind), (7, 5), "{manifests:?}");
+
+    // The rows sort in the order they were archived.
+    let mut rows = engine.store.list_batches().await.unwrap();
+    rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let starts: Vec<u64> = rows
+        .iter()
+        .map(|r| match &r.progress_start {
+            ProgressMarker::File { start_byte, .. } => *start_byte / LINE as u64,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(starts, (0..7).collect::<Vec<u64>>());
+}
+
+/// A ledger an engine of v0.7.0 to v0.12.6 wrote across a step back, opened by
+/// this one: every case of the common course that loses lines there.
+async fn rows_an_earlier_release_misordered(ledger: LedgerKind) {
+    for (name, kind, rows, same, delete) in [
+        (
+            "old_both",
+            SourceType::File,
+            Rows::Current,
+            BOTH_SAME,
+            false,
+        ),
+        (
+            "old_no_prints",
+            SourceType::File,
+            Rows::NoFingerprints,
+            NOTHING_SAME,
+            false,
+        ),
+        (
+            "old_delete",
+            SourceType::File,
+            Rows::NoFingerprints,
+            NOTHING_SAME,
+            true,
+        ),
+        (
+            "old_spool",
+            SourceType::SyslogSpool,
+            Rows::Current,
+            BOTH_SAME,
+            false,
+        ),
+        (
+            "old_spool_no_prints",
+            SourceType::SyslogSpool,
+            Rows::NoFingerprints,
+            NOTHING_SAME,
+            false,
+        ),
+    ] {
+        let Some(lab) = Lab::new(ledger, kind, name).await else {
+            return;
+        };
+        lab.copytruncate_and_step(same, -HOUR, delete.then_some(86_400))
+            .await;
+        if rows == Rows::NoFingerprints {
+            lab.without_fingerprints().await;
+        }
+        lab.ledger.as_v0_12_6_stamped_it().await;
+        let source = lab.input.to_string_lossy().into_owned();
+        let (from, to) = ((NEW * LINE) as i64, (OLD * LINE) as i64);
+        assert_eq!(
+            lab.ledger.clock_query().await,
+            [("next restart".to_owned(), source, from, to)],
+            "{name}"
+        );
+        match ledger {
+            // A rebuilt file keeps the order the rows were written in.
+            LedgerKind::Sqlite => lab.ledger.sql("VACUUM".to_owned()).await,
+            // No second order: what the page tells the operator to do first.
+            LedgerKind::Postgres => assert!(lab.copy_as_the_page_says(from, to), "{name}"),
+        }
+        let (logs, guard) = Logs::capture();
+        lab.restart_and_read(delete.then_some(0)).await;
+        drop(guard);
+        let said = logs.take("ledger_order_disagrees").len();
+        let outcome = lab.outcome(same);
+        eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}, {said} WARN");
+        assert!(
+            !matches!(outcome, Outcome::Skipped { .. }),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(!lab.input.exists(), delete, "{name}");
+        if let LedgerKind::Sqlite = ledger {
+            assert_eq!(said, 1, "{name}");
+            // The commit after the restart is the newest in both orders.
+            let archived = lab.archived();
+            let (logs, guard) = Logs::capture();
+            lab.restart_and_read(None).await;
+            drop(guard);
+            assert_eq!(logs.take("ledger_order_disagrees").len(), 0, "{name}");
+            assert_eq!(lab.archived(), archived, "{name}: read a third time");
+        }
+    }
+}
+
+/// The same ledger, pruned before the restart: neither newest row is deleted,
+/// so the start still sees both. On PostgreSQL there is one order, and the
+/// prune keeps its newest row.
+async fn rows_an_earlier_release_misordered_and_pruned(ledger: LedgerKind) {
+    let name = "old_pruned";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    lab.copytruncate_and_step(BOTH_SAME, -HOUR, None).await;
+    lab.ledger.as_v0_12_6_stamped_it().await;
+    let engine = lab.start(None).await;
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let deleted = engine
+        .store
+        .prune_committed_history(&later, 100)
+        .await
+        .unwrap();
+    drop(engine);
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(BOTH_SAME);
+    eprintln!("OUTCOME {ledger:?} {name}: {deleted} rows pruned, {outcome:?}");
+    if let LedgerKind::Sqlite = ledger {
+        assert_eq!(deleted, 0);
+        assert!(!matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    }
+}
+
+/// Kafka ledgers of an earlier release: SQLite resumes at the lower of the two
+/// ends, before and after a prune, also where the overlap that shows the
+/// truncation is gone.
+async fn kafka_rows_an_earlier_release_misordered(ledger: LedgerKind) {
+    let known = Some("id-1");
+    for (name, ranges, low) in [
+        (
+            "old_kafka_unclean",
+            vec![kafka_range(known, 0, 100), kafka_range(known, 50, 80)],
+            80,
+        ),
+        (
+            "old_kafka_no_id",
+            vec![kafka_range(None, 0, 100), kafka_range(None, 0, 30)],
+            30,
+        ),
+        (
+            "old_kafka_no_overlap",
+            vec![kafka_range(known, 51, 100), kafka_range(known, 10, 30)],
+            30,
+        ),
+    ] {
+        let Some(lab) = Lab::new(ledger, SourceType::Kafka, name).await else {
+            return;
+        };
+        std::fs::write(&lab.input, "").unwrap();
+        let mut engine = lab.start(None).await;
+        engine
+            .adapters
+            .insert(SourceType::Kafka, Box::new(Ranges(ranges.into())));
+        lab.pass(&mut engine).await;
+        lab.clock.step(-HOUR);
+        lab.pass(&mut engine).await;
+        lab.ledger.as_v0_12_6_stamped_it().await;
+        assert_eq!(lab.ledger.clock_query().await.len(), 1, "{name}");
+        let before = engine.store.committed_kafka_offsets().await.unwrap();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        engine
+            .store
+            .prune_committed_history(&later, 100)
+            .await
+            .unwrap();
+        let after = engine.store.committed_kafka_offsets().await.unwrap();
+        eprintln!("OUTCOME {ledger:?} {name}: resumes from {before:?}, after a prune {after:?}");
+        if let LedgerKind::Sqlite = ledger {
+            for answer in [before, after] {
+                assert_eq!(answer.len(), 1, "{name}: {answer:?}");
+                assert_eq!(answer[0].end_offset, low, "{name}: {answer:?}");
+                assert_eq!(answer[0].newest_end, Some(low), "{name}: {answer:?}");
+                assert_eq!(answer[0].passed_over, Some(100), "{name}: {answer:?}");
+            }
+            // The next batch, and the starts after it, up to where the new log
+            // has passed the old one's end.
+            drop(engine);
+            let topic_id = if name == "old_kafka_no_id" {
+                None
+            } else {
+                known
+            };
+            for (from, to) in [(low + 1, low + 10), (low + 11, 120)] {
+                let mut engine = lab.start(None).await;
+                let next = Ranges([kafka_range(topic_id, from, to)].into());
+                engine.adapters.insert(SourceType::Kafka, Box::new(next));
+                lab.pass(&mut engine).await;
+                for when in ["before a prune", "after it"] {
+                    let answer = engine.store.committed_kafka_offsets().await.unwrap();
+                    assert_eq!(answer.len(), 1, "{name}, {when}: {answer:?}");
+                    let said = (answer[0].end_offset, answer[0].newest_end);
+                    assert_eq!(said, (to, Some(to)), "{name}, {when}: {answer:?}");
+                    assert_eq!(answer[0].passed_over, None, "{name}, {when}");
+                    engine
+                        .store
+                        .prune_committed_history(&later, 100)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// Rotated by renaming under an earlier release: file A is archived, the clock
+/// steps back, file B is archived further than A ended, and the file now at the
+/// path has A's inode number and first page, and nothing of it is archived. Its
+/// lines before A's end must be read: neither end is a place to resume it at.
+async fn an_inode_number_used_again(ledger: LedgerKind) {
+    let same = Same {
+        first_page: true,
+        page_at_old_end: false,
+    };
+    for (name, kind) in [
+        ("inode_file", SourceType::File),
+        ("inode_spool", SourceType::SyslogSpool),
+    ] {
+        let Some(lab) = Lab::new(ledger, kind.clone(), name).await else {
+            return;
+        };
+        let replace = |content: String| {
+            let new = lab.dir.path().join("new");
+            std::fs::write(&new, content).unwrap();
+            std::fs::rename(&new, &lab.input).unwrap();
+        };
+        replace(lines(false, 0..OLD, same));
+        let mut engine = lab.start(None).await;
+        lab.pass(&mut engine).await;
+        lab.clock.step(-HOUR);
+        replace(lines(false, 0..GROWN, same));
+        lab.pass(&mut engine).await;
+        drop(engine);
+        replace(lines(true, 0..GROWN, same));
+
+        // The number is used again: a file system does that when it likes, so
+        // the ledger is given the numbers.
+        let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&lab.input).unwrap());
+        let ids = lab.ledger.written().await;
+        assert_eq!(ids.len(), 2, "{name}");
+        lab.ledger.set_inode(&ids[0], inode).await;
+        lab.ledger.set_inode(&ids[1], inode + 1).await;
+        if kind == SourceType::File {
+            // As v0.7.0 wrote them. The page below a row's end, which later
+            // releases record, catches this file.
+            lab.ledger
+                .forget(&["tail_fingerprint", "prefix_digest", "ctime"])
+                .await;
+        }
+        lab.ledger.as_v0_12_6_stamped_it().await;
+        let source = lab.input.to_string_lossy().into_owned();
+        let to = OLD * LINE;
+        assert_eq!(
+            lab.ledger.clock_query().await,
+            [(
+                format!("next restart if its inode is {inode}"),
+                source.clone(),
+                0,
+                to as i64
+            )],
+            "{name}"
+        );
+
+        let (logs, guard) = Logs::capture();
+        lab.restart_and_read(None).await;
+        drop(guard);
+        let said = logs.take("ledger_order_disagrees").len();
+        let outcome = lab.outcome(same);
+        eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}, {said} WARN");
+        if let LedgerKind::Sqlite = ledger {
+            assert_eq!((outcome, said), (Outcome::Once, 1), "{name}");
+            continue;
+        }
+        // PostgreSQL has no second order: the query finds it after the fact
+        // as well, and the file made of the stretch is archived.
+        assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+        assert_eq!(
+            lab.ledger.clock_query().await,
+            [("skipped".to_owned(), source, 0, to as i64)],
+            "{name}"
+        );
+        assert!(lab.copy_as_the_page_says(0, to as i64), "{name}");
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.outcome(same), Outcome::Once, "{name}");
+    }
+}
+
+/// A restart of an earlier release has already skipped lines: no start can
+/// tell, since the row it wrote is the newest in every order. The query on the
+/// troubleshooting page finds the stretch, and the file made of it is archived.
+async fn what_an_earlier_restart_skipped_is_found(ledger: LedgerKind) {
+    let name = "already_skipped";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    lab.copytruncate_and_step(BOTH_SAME, -HOUR, None).await;
+    let (from, to) = ((NEW * LINE) as i64, (OLD * LINE) as i64);
+    lab.restart_as_an_earlier_release().await;
+    let outcome = lab.outcome(BOTH_SAME);
+    eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}");
+    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+
+    // The coverage audit puts the rows in the order they were created too.
+    let audit = vtop_cli::coverage::audit(lab.rows().await);
+    let findings = audit.iter().filter(|unit| unit.has_findings()).count();
+    let found = lab.ledger.clock_query().await;
+    eprintln!(
+        "OUTCOME {ledger:?} {name}: the query says {found:?}, the audit {findings} finding(s)"
+    );
+    assert_eq!(
+        findings, 0,
+        "the audit finds it: say so on the troubleshooting page"
+    );
+    let source = lab.input.to_string_lossy().into_owned();
+    assert_eq!(found, [("skipped".to_owned(), source, from, to)]);
+    assert!(lab.copy_as_the_page_says(from, to));
+    lab.restart_and_read(None).await;
+    assert_eq!(lab.outcome(BOTH_SAME), Outcome::Once);
+}
+
+/// Lines of uneven length, so the old content ends inside a line of the new
+/// one. The page's commands copy nothing until the file holds that whole line,
+/// and then all of it: a copy that stops at `to_byte` ends in half a line,
+/// which the engine does not archive.
+async fn a_stretch_that_ends_inside_a_line(ledger: LedgerKind) {
+    let name = "inside_a_line";
+    let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+        return;
+    };
+    let text = |content: &str, lines: std::ops::Range<usize>| -> String {
+        lines
+            .map(|i| {
+                format!(
+                    "{content} content, line {i:06} {}\n",
+                    "x".repeat(i * 7 % 41)
+                )
+            })
+            .collect()
+    };
+    let old = text("first", 0..OLD);
+    let start = text("second", 0..NEW);
+    let whole = text("second", 0..GROWN);
+    let (from, to) = (start.len(), old.len());
+    let cut = whole[..to].rfind('\n').unwrap() + 1;
+    let cut_line = whole[cut..].split_inclusive('\n').next().unwrap();
+    assert!(from < cut && cut < to && to < cut + cut_line.len() - 1);
+
+    std::fs::write(&lab.input, &old).unwrap();
+    let mut engine = lab.start(None).await;
+    lab.pass(&mut engine).await;
+    lab.truncate_and_write(&start);
+    lab.clock.step(-HOUR);
+    lab.pass(&mut engine).await;
+    drop(engine);
+    lab.without_fingerprints().await;
+
+    // The file has not reached `to_byte`, and then not the end of its line.
+    lab.append(&whole[from..to - 1]);
+    assert!(!lab.copy_as_the_page_says(from as i64, to as i64));
+    lab.append(&whole[to - 1..to]);
+    assert!(!lab.copy_as_the_page_says(from as i64, to as i64));
+    lab.append(&whole[to..]);
+
+    lab.restart_as_an_earlier_release().await;
+    let archived = lab.archived();
+    assert_eq!(archived.get(cut_line), None, "{cut_line}");
+    let rest = &cut_line[to - cut..];
+    assert_eq!(archived.get(rest), Some(&1), "archived on its own: {rest}");
+    let source = lab.input.to_string_lossy().into_owned();
+    assert_eq!(
+        lab.ledger.clock_query().await,
+        [("skipped".to_owned(), source, from as i64, to as i64)]
+    );
+
+    assert!(lab.copy_as_the_page_says(from as i64, to as i64));
+    lab.restart_and_read(None).await;
+    let archived = lab.archived();
+    let wrong: Vec<(&str, usize)> = whole
+        .split_inclusive('\n')
+        .map(|line| (line, archived.get(line).copied().unwrap_or(0)))
+        .filter(|(_, times)| *times != 1)
+        .collect();
+    eprintln!("OUTCOME {ledger:?} {name}: lines not archived once: {wrong:?}");
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+async fn the_newest_row_is_read(ledger: LedgerKind) {
+    if let Some(lab) = Lab::new(ledger, SourceType::File, "newest_row").await {
+        let engine = lab.start(None).await;
+        vtop_state::test_battery::newest_created_at_is_the_latest_of_all_rows(
+            engine.store.as_ref(),
+        )
+        .await;
+    }
+}
+
+/// The order of writing is no more trusted than the other one: a SQLite ledger
+/// rebuilt by hand, whose rows went back in another order, resumes at the lower
+/// end too. No step here.
+async fn rows_put_back_in_another_order(ledger: LedgerKind) {
+    let name = "put_back";
+    if let LedgerKind::Postgres = ledger {
+        return;
+    }
+    let lab = Lab::new(ledger, SourceType::File, name).await.unwrap();
+    lab.copytruncate_and_step(BOTH_SAME, 0, None).await;
+    lab.ledger
+        .rewrite("UPDATE batches SET rowid = 1000 - rowid".to_owned())
+        .await;
+    lab.restart_and_read(None).await;
+    let outcome = lab.outcome(BOTH_SAME);
+    eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}");
+    assert_eq!(outcome, Outcome::Once);
+}

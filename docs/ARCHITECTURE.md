@@ -261,7 +261,11 @@ is a real and silent condition.
   current id (the broker's UUID for it, which the progress marker records and
   a recreated topic does not keep), whatever the group's committed offset
   says; for batches recorded with no id, the last offset of the newest one,
-  newest by `(created_at, batch_id)`. A partition whose committed batches are
+  newest by `(created_at, batch_id)`. An engine never creates a row below the
+  newest one in its ledger, so a host clock that is set back does not change
+  which row is newest (#714); a SQLite ledger an earlier release wrote across
+  such a step resumes at the lower of the row created last and the row written
+  last. A partition whose committed batches are
   all of another id is a recreated topic and is not resumed from them. The
   ledger decides, not the group's offset, because the offset commit carries
   no group generation, so Kafka accepts it from an

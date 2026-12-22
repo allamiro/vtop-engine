@@ -22,6 +22,26 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.6 to v0.12.7
+
+If the host's clock may ever have been set back while an engine of v0.7.0 to
+v0.12.6 used the ledger (an NTP step, a restored VM, a reset hardware clock):
+
+1. **Run the query in
+   [Troubleshooting](troubleshooting.md#the-hosts-clock-was-set-back) before the
+   first start of the new release**, with the engine stopped. It finds lines an
+   earlier restart skipped, which the upgrade does not archive, and rows that
+   would make the next restart skip lines. **On PostgreSQL this is a required
+   step**: the new release still resumes at such a row there, and
+   `vtopctl prune-ledger` can delete the row that shows it. Do not wait for a
+   message: a start warns only while the clock is still behind the ledger, and a
+   clock that has caught up leaves the rows as they are. On SQLite the
+   new release resumes safely and says so with one WARN for each source.
+2. **Do not go back to v0.12.6 or earlier while the clock is behind the ledger** (the
+   engine says so at each start). An older release stamps rows with the clock
+   alone, so every source is open to the fault again until the clock has passed
+   the newest row; after a clock that was years ahead, that is years.
+
 ## Upgrading from v0.12.4 to v0.12.5
 
 A patch release with one fix for the archive engine (PR #1107). Replace the
