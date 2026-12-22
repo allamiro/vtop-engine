@@ -1,0 +1,19 @@
+point,files,file_bytes,step,outcome,wall_seconds,peak_rss_bytes,user_cpu_seconds,sys_cpu_seconds,exit_code,timeout_seconds,detail
+0,16,1048576,discover,ok,0.014,31428608,0.002,0.005,0,300,16 of 16 sources discovered
+0,16,1048576,archive,ok,1.629,56029184,0.214,0.053,0,2400,"all 16 files committed to their end (poll every 0.5 s); stopped 0.0 s after SIGTERM, exit 0"
+0,16,1048576,idle_pass,ok,0.019,31428608,0.003,0.008,0,300,nothing new to archive
+0,16,1048576,audit_coverage,ok,0.013,31428608,0.003,0.003,0,300,"16 ledger rows, 16 of 16 source units"
+0,16,1048576,audit_coverage_storage,ok,0.015,31428608,0.003,0.005,0,300,"16 ledger rows, 16 of 16 source units; every object and manifest present"
+0,16,1048576,scrub,ok,0.015,31428608,0.005,0.005,0,300,scrubbed 16 of 16 committed batches
+1,16,16777216,discover,ok,0.014,31428608,0.003,0.003,0,300,16 of 16 sources discovered
+1,16,16777216,archive,ok,3.300,76337152,3.342,0.539,0,2400,"all 16 files committed to their end (poll every 0.5 s); stopped 0.0 s after SIGTERM, exit 0"
+1,16,16777216,idle_pass,ok,0.021,31428608,0.005,0.006,0,300,nothing new to archive
+1,16,16777216,audit_coverage,ok,0.017,31428608,0.001,0.007,0,300,"224 ledger rows, 16 of 16 source units"
+1,16,16777216,audit_coverage_storage,ok,0.019,31428608,0.005,0.009,0,300,"224 ledger rows, 16 of 16 source units; every object and manifest present"
+1,16,16777216,scrub,ok,0.039,31428608,0.025,0.015,0,300,scrubbed 224 of 224 committed batches
+2,16,268435456,discover,ok,0.015,31428608,0.006,0.001,0,300,16 of 16 sources discovered
+2,16,268435456,archive,ok,33.296,124112896,62.516,8.054,0,2400,"all 16 files committed to their end (poll every 0.5 s); stopped 0.0 s after SIGTERM, exit 0"
+2,16,268435456,idle_pass,ok,0.072,31428608,0.004,0.007,0,300,nothing new to archive
+2,16,268435456,audit_coverage,ok,0.072,37244928,0.023,0.023,0,300,"3360 ledger rows, 16 of 16 source units"
+2,16,268435456,audit_coverage_storage,ok,0.103,37089280,0.060,0.053,0,300,"3360 ledger rows, 16 of 16 source units; every object and manifest present"
+2,16,268435456,scrub,ok,0.377,40894464,0.347,0.178,0,300,scrubbed 3360 of 3360 committed batches

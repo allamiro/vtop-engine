@@ -1,0 +1,73 @@
+{
+  "complete": true,
+  "conditions": {
+    "archive_timeout_seconds": 2400,
+    "child_env_removed": "RUST_LOG and every VTOP_* and OTEL_* variable",
+    "files_per_dir": 1000,
+    "ledger": "SQLite, one file per point, the engine's own settings (WAL)",
+    "line_bytes": 128,
+    "log_level": "warn",
+    "peak_rss": "wait4 ru_maxrss: the process's own peak resident set, as the kernel counted it",
+    "step_timeout_seconds": 300,
+    "store": "S3 through the engine's own client (s3_native), one new bucket per point; the server's memory, CPU and disk are not in any figure; store size is what the bucket lists",
+    "wall": "the harness's monotonic clock from process start to exit (the archive: to the poll that saw every file committed)"
+  },
+  "deviations": [
+    "batching.max_batch_age_seconds is 1 (default larger), so a small file is committed within a second rather than waiting for the default age; the archive's wall time is the engine's work, not its batching window",
+    "--log-level warn: info logs one line per batch, which at a million files is its own load"
+  ],
+  "engine_config": "engine:\n  name: scale\n  state_store: \"sqlite://<work>/state.db\"\n  work_dir: \"<work>/engine\"\n  ledger_digest_dir: \"<work>/digests\"\nbatching:\n  max_batch_age_seconds: 1\n  idle_poll_interval_ms: 200\ncompression: {type: gzip, level: 1}\nchecksum: {algorithm: sha256}\nsources:\n  file:\n    enabled: true\n    paths: [\"<work>/src/d*/f*.log\"]\nupload:\n  backend: s3_native\n  bucket: \"vtop-scale-4908fdd9-p<point>\"\n  endpoint_url: \"http://127.0.0.1:9000\"\n  region: \"us-east-1\"\n  force_path_style: true\n  verify_tls: false\n  create_bucket: true\npartitioning: {}\n",
+  "finished_utc": "2026-12-22T18:39:18+00:00",
+  "harness_commit": "47aa55974b97d92c863fa852cd78159b38856f1c",
+  "host": {
+    "cpus": 4,
+    "host_metadata": {
+      "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+      "instance_type": "m8id.xlarge",
+      "kernel": "Linux 7.0.0-1018-aws"
+    },
+    "memory_bytes": 16464277504,
+    "memory_limit_bytes": 12884901888,
+    "open_files_limit": 1048576,
+    "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "shared": "a GitHub-hosted runner, neighbours unknown",
+    "sqlite": "3.45.1",
+    "work_filesystem": "ext4",
+    "work_free_bytes": 90506739712,
+    "work_free_inodes": 18309488
+  },
+  "ledger": {
+    "kind": "sqlite"
+  },
+  "points": [
+    {
+      "file_bytes": 1048576,
+      "files": 16
+    },
+    {
+      "file_bytes": 16777216,
+      "files": 16
+    },
+    {
+      "file_bytes": 268435456,
+      "files": 16
+    }
+  ],
+  "profile": "hosted-volume",
+  "run_id": "scale-hosted-volume-v0.12.5-sqlite-s3-35",
+  "schema_version": 1,
+  "started_utc": "2026-12-22T18:38:20+00:00",
+  "store": {
+    "kind": "s3",
+    "loopback": true,
+    "note": "MinIO RELEASE.2025-09-07T16-13-09Z, built from source, one container limited to 1 GiB"
+  },
+  "vtopctl": {
+    "name": "vtopctl",
+    "released": true,
+    "sha256": "1fadc611c3cee9fc2a225240ec44396e4da9523d8a2455611376fd5a7709e9ff",
+    "source": "release archive vtop-engine-0.12.5-x86_64-unknown-linux-gnu.tar.gz",
+    "version": "vtopctl 0.12.5"
+  }
+}

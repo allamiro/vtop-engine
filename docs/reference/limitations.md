@@ -98,4 +98,4 @@ Which components are production, preview or experimental is in the
 ## Not implemented yet
 
 - [ ] optional public-key manifest signatures
-- [ ] a million-file run that finishes: the one committed run (#1047, v0.12.0-rc.4) ran out of memory at 1,000,000 files; it finished at 100,000 ([Sizing](../operate/sizing.md))
+- [ ] a million files archived to their end: the one committed run that tried (#1047, v0.12.0-rc.4) ran out of memory; the committed runs finish at 100,000 files, on a SQLite and on a PostgreSQL ledger, with a local and with an S3 store ([Sizing](../operate/sizing.md))

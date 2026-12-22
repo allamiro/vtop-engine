@@ -311,8 +311,8 @@ def test_refuses_an_ok_step_that_did_not_exit_0(repo, code):
     with open(path, encoding="utf-8") as handle:
         lines = handle.read().split("\n")
     cells = lines[1].split(",")
-    assert cells[3] == "discover" and cells[9] == "0"
-    cells[9] = code
+    assert cells[3] == "discover" and cells[10] == "0"
+    cells[10] = code
     lines[1] = ",".join(cells)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
@@ -597,6 +597,40 @@ def edit_step(run_dir, point, step, **fields):
     hit[0].update({key: str(value) for key, value in fields.items()})
     os.remove(path)
     harness.append_csv(path, schema.STEP_COLUMNS, rows)
+
+
+def test_a_peak_not_clearly_above_the_harness_is_given_as_at_most(repo):
+    run_dir = write_run(repo)
+    edit_step(run_dir, 0, "discover", peak_rss_bytes=30 * 1024**2, floor_rss_bytes=30 * 1024**2)
+    edit_step(run_dir, 0, "scrub", peak_rss_bytes=35 * 1024**2, floor_rss_bytes=30 * 1024**2)
+    edit_step(run_dir, 0, "idle_pass", peak_rss_bytes=444 * 1024**2, floor_rss_bytes=420 * 1024**2)
+    commit(repo)
+    text = open(report.write_page(str(repo)), encoding="utf-8").read()
+    assert "| at most 30.0 MiB |" in text and "| 35.0 MiB |" in text and "| at most 444.0 MiB |" in text
+
+
+@pytest.mark.parametrize("store, scrub", [("localfs", "at most 70.0 MiB"), ("s3", "70.0 MiB")])
+def test_a_run_from_before_the_floor_was_recorded_is_drawn_with_the_harness_as_its_floor(repo, store, scrub):
+    """The harness listed a localfs store after each archive, so `discover` at 100,000 files came before that."""
+    import csv
+
+    run_dir = write_run(repo, points=((1000, 4096), (100_000, 4096)))
+    edit_step(run_dir, 0, "discover", peak_rss_bytes=30 * 1024**2)
+    edit_step(run_dir, 1, "discover", peak_rss_bytes=60 * 1024**2)
+    edit_step(run_dir, 1, "scrub", peak_rss_bytes=70 * 1024**2)
+    path = os.path.join(run_dir, schema.STEPS)
+    with open(path, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    os.remove(path)
+    older = [{key: value for key, value in row.items() if key != "floor_rss_bytes"} for row in rows]
+    harness.append_csv(path, schema.OLDER_STEP_COLUMNS, older)
+    env_path = os.path.join(run_dir, schema.ENVIRONMENT)
+    with open(env_path, encoding="utf-8") as handle:
+        env = json.load(handle)
+    harness.write_json(env_path, {**env, "store": {"kind": store}})
+    commit(repo)
+    text = open(report.write_page(str(repo)), encoding="utf-8").read()
+    assert "| at most 30.0 MiB |" in text and "| 60.0 MiB |" in text and f"| {scrub} |" in text
 
 
 def failures_section(text):

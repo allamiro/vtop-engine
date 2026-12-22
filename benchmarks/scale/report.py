@@ -271,6 +271,10 @@ def fmt_bytes(n: float) -> str:
     return f"{int(n)} B"
 
 
+def fmt_peak(step: dict[str, Any], env: dict[str, Any]) -> str:
+    return ("" if schema.own_peak(step, env) else "at most ") + fmt_bytes(step["peak_rss_bytes"])
+
+
 def fmt_seconds(s: float) -> str:
     if s < 10:
         return f"{s:.2f} s"
@@ -449,7 +453,7 @@ def rows_for(run: dict[str, Any]) -> list[Row]:
         ]
         cpu = (best["user_cpu_seconds"] or 0.0) + (best["sys_cpu_seconds"] or 0.0)
         measured = (
-            f"{fmt_seconds(best['wall_seconds'])} wall, {fmt_bytes(best['peak_rss_bytes'])} peak RSS, "
+            f"{fmt_seconds(best['wall_seconds'])} wall, {fmt_peak(best, run['environment'])} peak RSS, "
             f"{fmt_seconds(cpu)} CPU"
         )
         if step == "archive" and best["wall_seconds"] > 0 and not run["environment"].get("host", {}).get("shared"):
@@ -671,6 +675,10 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
         + ", growing with the ledger to 10 s at a million. Each archive step's "
         "detail names the interval it was polled at.",
         "",
+        "The kernel counts a command's peak RSS from no less than the peak of the process that started it: a few "
+        "MiB in a run that records it, about 30 MiB and more in an older one, where the harness started the command "
+        'itself. A figure that is not clearly above that is given as "at most".',
+        "",
         "## Measured",
         "",
     ]
@@ -754,7 +762,7 @@ def render(runs: list[dict[str, Any]], committed: set[str]) -> str:
                             s["step"],
                             s["outcome"],
                             fmt_seconds(s["wall_seconds"]) if s["wall_seconds"] is not None else "-",
-                            fmt_bytes(s["peak_rss_bytes"]) if s["peak_rss_bytes"] is not None else "-",
+                            fmt_peak(s, run["environment"]) if s["peak_rss_bytes"] is not None else "-",
                             fmt_seconds(cpu) if cpu is not None else "-",
                             s["detail"],
                         )

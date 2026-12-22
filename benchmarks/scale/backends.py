@@ -224,13 +224,18 @@ def describe_postgres(url: str) -> dict[str, Any]:
 
 
 def tree_size(root: str) -> tuple[int, int]:
+    # Not os.walk, which lists a directory before it goes on: to 300,000 files that grew the harness by 100 MB. Nor a
+    # list of the directories still to read, six for each source file: 65 MB. Only the directories from the root
+    # down to this one are open.
     count = size = 0
-    for directory, _dirs, names in os.walk(root):
-        for name in names:
-            path = os.path.join(directory, name)
-            if os.path.isfile(path) and not os.path.islink(path):
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                files, stored = tree_size(entry.path)
+                count, size = count + files, size + stored
+            elif entry.is_file(follow_symlinks=False):
                 count += 1
-                size += os.path.getsize(path)
+                size += entry.stat(follow_symlinks=False).st_size
     return count, size
 
 

@@ -68,12 +68,23 @@ STEP_COLUMNS = (
     "outcome",
     "wall_seconds",
     "peak_rss_bytes",
+    "floor_rss_bytes",
     "user_cpu_seconds",
     "sys_cpu_seconds",
     "exit_code",
     "timeout_seconds",
     "detail",
 )
+# A run from before `floor_rss_bytes` was recorded.
+OLDER_STEP_COLUMNS = tuple(name for name in STEP_COLUMNS if name != "floor_rss_bytes")
+
+# floor_rss_bytes is the least a step's peak_rss_bytes can read: the peak of the process that forked it (spawn.py).
+# In an older run that was the harness, at 27 to 34 MB. With a localfs store it grew at the end of each archive, when
+# it listed the store: to 65 MB at 100,000 files (SQLite; PostgreSQL 62) and 135 MB at 300,000 (PostgreSQL). Runs
+# https://github.com/allamiro/vtop-engine/actions/runs/51165160754 and 51149321190; S3, no such growth: 51149093974.
+# With these two and own_peak()'s tenth, a figure at any of those is given as "at most".
+OLDER_FLOOR_BYTES = 32 * 1024**2
+OLDER_FLOOR_BYTES_A_LOCALFS_FILE = 400
 
 _POINT_INTS = ("point", "files", "file_bytes", "total_bytes", "files_per_dir")
 _POINT_FLOATS = ("seed_seconds",)
@@ -88,7 +99,7 @@ _POINT_OPTIONAL_INTS = (
 )
 _STEP_FLOATS = ("timeout_seconds",)
 _STEP_OPTIONAL_FLOATS = ("wall_seconds", "user_cpu_seconds", "sys_cpu_seconds")
-_STEP_OPTIONAL_INTS = ("peak_rss_bytes", "exit_code")
+_STEP_OPTIONAL_INTS = ("peak_rss_bytes", "floor_rss_bytes", "exit_code")
 
 ENVIRONMENT_KEYS = (
     "schema_version",
@@ -121,6 +132,23 @@ def ledger_kind(env: dict[str, Any]) -> str:
 
 def store_kind(env: dict[str, Any]) -> str:
     return (env.get("store") or {}).get("kind", "localfs")
+
+
+def floor_rss(step: dict[str, Any], env: dict[str, Any]) -> int:
+    """The least the step's peak RSS could read, as recorded, or as assumed for an older run."""
+    if step["floor_rss_bytes"]:
+        return step["floor_rss_bytes"]
+    if store_kind(env) != "localfs":
+        return OLDER_FLOOR_BYTES
+    # The points whose store the harness had listed by then: this one's after its archive.
+    listed = step["point"] + (STEPS_ORDER.index(step["step"]) > STEPS_ORDER.index("archive"))
+    files = max((point["files"] for point in env["points"][:listed]), default=0)
+    return OLDER_FLOOR_BYTES + OLDER_FLOOR_BYTES_A_LOCALFS_FILE * files
+
+
+def own_peak(step: dict[str, Any], env: dict[str, Any]) -> bool:
+    """Whether the step's peak RSS is clearly the command's own: over the floor by a tenth."""
+    return step["peak_rss_bytes"] > 1.1 * floor_rss(step, env)
 
 
 class RunRefused(Exception):
@@ -186,7 +214,9 @@ def _parse(
     return out
 
 
-def _read_csv(path: str, columns: tuple[str, ...], problems: list[str]) -> list[dict[str, str]]:
+def _read_csv(
+    path: str, columns: tuple[str, ...], problems: list[str], older: tuple[str, ...] = ()
+) -> list[dict[str, str]]:
     name = os.path.basename(path)
     try:
         with open(path, newline="", encoding="utf-8") as handle:
@@ -194,7 +224,7 @@ def _read_csv(path: str, columns: tuple[str, ...], problems: list[str]) -> list[
             # rather than a field that silently swallows the rest of the file.
             reader = csv.DictReader(handle, strict=True)
             header = tuple(reader.fieldnames or ())
-            if header != columns:
+            if header not in (columns, older or columns):
                 problems.append(f"{name}: the header is {list(header)}, not this schema's {list(columns)}")
                 return []
             rows = list(reader)
@@ -255,7 +285,7 @@ def load_run(run_dir: str) -> dict[str, Any]:
             problems,
             _STEP_FLOATS,
         )
-        for i, row in enumerate(_read_csv(os.path.join(run_dir, STEPS), STEP_COLUMNS, problems))
+        for i, row in enumerate(_read_csv(os.path.join(run_dir, STEPS), STEP_COLUMNS, problems, OLDER_STEP_COLUMNS))
     ]
     if problems:
         raise RunRefused(f"{run_dir}: " + "; ".join(problems))
