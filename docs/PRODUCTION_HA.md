@@ -1863,7 +1863,7 @@ Short procedures now; expand into a full ops runbook before go-live.
   member of a replica set, counts in an election at its own (low) offset and
   can let a shorter replica win, hiding acknowledged records. Found by reading
   the code and reproduced in a simulated-disk test on the unfixed code
-  (#1078), not seen on real processes. Every release to v0.12.1
+  (#1078), not seen on real processes. Every release to v0.12.2
   is affected; the steps that avoid it are in
   [A replica's disk was lost](operate/lost-replica-disk.md). A fix is planned.
 - **Engine loop is single-process** — no horizontal scale until Kafka

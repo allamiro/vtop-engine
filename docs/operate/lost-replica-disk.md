@@ -3,7 +3,7 @@
 This page is for the cluster plane: a range replicated over three data nodes
 (a leader and two followers). It says what the cluster promises about
 acknowledged records, what that promise assumes about each node's disk, and what to
-do on v0.12.1 when a disk is lost, replaced or comes back empty.
+do on v0.12.1 and v0.12.2 when a disk is lost, replaced or comes back empty.
 
 It does not apply to the archive engine, to a single-replica range, or to a
 metadata node (a lost metadata voter is replaced through
@@ -27,7 +27,10 @@ assumption. The node starts, holds fewer records than it acknowledged, and says
 so honestly (an empty replica answers 0), but the election still counts that
 answer as a valid vote. **Losing a replica's disk is not covered by the promise
 until a fix that is planned and not yet released.** This is a limit of every
-release up to and including v0.12.1.
+release up to and including v0.12.2. v0.12.2 stops one way in: a node whose
+segment files were deleted, while its small files stayed, refuses to start
+([#1078](https://github.com/allamiro/vtop-engine/pull/1078)). A replica started on a
+new, empty directory is not refused.
 
 ### What can happen
 
@@ -111,7 +114,7 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
    before the leader is back.
 4. **If two of the three replicas lost their disks, or the old leader's disk is
    lost too, stop here.** The surviving replica may be missing acknowledged
-   records and nothing in v0.12.1 can tell. Keep every directory as it is and
+   records and nothing in v0.12.1 or v0.12.2 can tell. Keep every directory as it is and
    follow [disaster recovery](disaster-recovery.md). `vtopctl node
    promote-unproven` is the last resort and loses whatever the replica it names
    does not hold ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
@@ -496,6 +499,6 @@ record(s) from offset X that the epoch E fence kept in dispute`.
 ## What is planned
 
 A fix is planned so that a replica with new or empty storage is not counted in
-an election until it has caught up. It is not released yet, and no release before it
-changes the guarantee on this page. Until then, the steps above are the
+an election until it has caught up. It is not released yet, and no release up to
+v0.12.2 changes the guarantee on this page. Until then, the steps above are the
 protection.
