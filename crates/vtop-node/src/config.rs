@@ -1818,14 +1818,15 @@ pub fn refuse_group_commit_misuse(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionConfig {
-    /// Total bytes of encoded record frames (sealed content plus the active
-    /// tail) the range may hold. Whole sealed segments are deleted
-    /// oldest-first once the bound is exceeded — and only segments wholly
-    /// below the acknowledged (cluster-committed) floor are ever eligible,
-    /// so unacknowledged data is never reclaimed whatever this says.
+    /// Total bytes the range may hold: encoded record frames (sealed content
+    /// plus the active tail) and the producer sidecar of each segment. Whole
+    /// sealed segments are deleted oldest-first once the bound is exceeded —
+    /// and only segments wholly below the acknowledged (cluster-committed)
+    /// floor are ever eligible, so unacknowledged data is never reclaimed
+    /// whatever this says.
     ///
-    /// The disk needs more than this. Each retained segment also has a
-    /// producer sidecar, which is not counted: about 3 MiB per busy producer
+    /// A sidecar takes about 3 MiB per busy producer, so small segments keep
+    /// less history. Counting them never takes the records below half of this
     /// (#727; "What a range takes on disk" in the broker architecture page).
     ///
     /// MUST be greater than zero; startup refuses zero rather than guessing

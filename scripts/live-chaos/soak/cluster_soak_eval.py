@@ -46,7 +46,7 @@ import soak_eval  # noqa: E402
 import soak_profile  # noqa: E402
 from soak_eval import Criterion, InputError, _coverage, _duration, _fit, _fmt, read_jsonl, sha256_of  # noqa: E402
 
-EVALUATOR_VERSION = 5
+EVALUATOR_VERSION = 6
 
 
 def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
@@ -376,9 +376,9 @@ def check_trends(profile: dict, samples: list[dict]) -> list[Criterion]:
     return out
 
 
-def check_ceilings(profile: dict, samples: list[dict]) -> list[Criterion]:
+def check_ceilings(profile: dict, samples: list[dict], soaked: dict | None = None) -> list[Criterion]:
     criteria = profile["criteria"]
-    ceiling = cluster_soak.data_dir_ceiling(profile)
+    ceiling = cluster_soak.data_dir_ceiling(profile, cluster_soak.counts_sidecars(soaked, samples))
     out = []
     for series, limit, kind, title in (
         ("data_dir_bytes", ceiling, "data", "every data directory stayed under its ceiling"),
@@ -488,6 +488,7 @@ def evaluate(
     finals: dict,
     history: dict | None,
     aborted: dict | None = None,
+    soaked: dict | None = None,
 ) -> dict:
     samples = sorted(samples, key=lambda s: s["elapsed_s"])
     events = sorted(events, key=lambda e: e["elapsed_s"])
@@ -505,7 +506,7 @@ def evaluate(
         check_range_leaders(samples, leaders),
         check_meta_leaders(samples),
         *check_trends(profile, samples),
-        *check_ceilings(profile, samples),
+        *check_ceilings(profile, samples, soaked),
         check_data_dir_levels(profile, samples),
         check_segments(finals),
     ]
@@ -547,6 +548,11 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
             saved = _json(abort_file, None) or {}
         except InputError:
             saved = {}
+    # What was soaked (cluster_soak.py binaries): a release's tag and archive
+    # digest, or a build. The verdict names it, and the data directory's
+    # ceiling depends on it.
+    soaked = run_dir / "binaries.json"
+    record = _json(soaked, None)
     verdict = evaluate(
         profile,
         samples,
@@ -555,14 +561,12 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
         _json(paths["finals.json"], {}),
         _json(paths["history-check.json"], None),
         abort_record(events, saved),
+        record,
     )
     verdict["inputs"] = {name: sha256_of(path) for name, path in paths.items()}
     if abort_file.is_file():
         verdict["inputs"]["aborted.json"] = sha256_of(abort_file)
-    # What was soaked (cluster_soak.py binaries): a release's tag and archive
-    # digest, or a build. Not a criterion; the verdict names what it is about.
-    soaked = run_dir / "binaries.json"
-    verdict["soaked"] = _json(soaked, None)
+    verdict["soaked"] = record
     if soaked.exists():
         verdict["inputs"]["binaries.json"] = sha256_of(soaked)
     return verdict
@@ -577,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         profile = cluster_soak.load(args.profile, judging=True)
         verdict = evaluate_run_dir(profile, args.run_dir)
-    except (cluster_soak.ProfileError, InputError) as error:
+    except (cluster_soak.ProfileError, cluster_soak.ReleaseError, InputError) as error:
         print(f"cluster_soak_eval: {error}", file=sys.stderr)
         if (args.run_dir / "aborted.json").exists():
             print("SOAK ABORTED EARLY (see aborted.json); its records could not be judged")

@@ -145,6 +145,9 @@ CRITERIA_KEYS = (
 PRODUCER_WINDOW_RECORDS = 65_536
 PRODUCER_WINDOW_RECORD_BYTES = 48
 
+# The first release whose retention bound includes the producer sidecars (#727).
+SIDECARS_COUNTED_SINCE = (0, 13, 0)
+
 # Room over the calculated size for what it leaves out: each segment's index,
 # chunk index and manifest, an old epoch's 52 bytes, the node's journals, and
 # the filesystem's block rounding.
@@ -163,15 +166,43 @@ def retained_segments(profile: dict) -> int:
     return math.ceil(profile["retention_bytes"] / profile["max_segment_bytes"]) + 1
 
 
-def data_dir_ceiling(profile: dict) -> int:
-    """The most a data directory may hold: the retention bound in records and a
-    producer sidecar for every retained segment, plus DATA_DIR_MARGIN.
+def counts_sidecars(soaked: dict | None, samples: list[dict]) -> bool:
+    """Whether retention counts the producer sidecars in what was soaked.
+
+    A release (binaries.json) says so by its tag. A build can be of any commit,
+    older ones included, so it is judged by what its nodes reported: retention
+    has exported the sidecars' size since the change that counts them. With no
+    word on retention at all, the lower ceiling applies."""
+    release = (soaked or {}).get("release")
+    if release:
+        match = RELEASE_TAG.match(release["tag"])
+        if not match:
+            raise ReleaseError(f"{release['tag']!r} is not a release tag (vX.Y.Z or vX.Y.Z-rc.N)")
+        return tuple(int(part) for part in match[1].split("-")[0].split(".")) >= SIDECARS_COUNTED_SINCE
+    reported = {name for s in samples for node in s["nodes"].values() for name in node.get("metrics") or {}}
+    return RETAINED_SIDECARS in reported or RETAINED_RECORDS not in reported
+
+
+def data_dir_ceiling(profile: dict, sidecars_counted: bool = True) -> int:
+    """The most a data directory may hold, plus DATA_DIR_MARGIN.
 
     Calculated, not a profile key: a number written down went stale when the
     sidecars were not in it, and one raised to fit a run hides the next leak.
-    The bound counts records only, up to and including v0.12."""
-    sidecars = retained_segments(profile) * producer_window_bytes(profile, profile["duration_s"])
-    return math.ceil((profile["retention_bytes"] + sidecars) * (1 + DATA_DIR_MARGIN))
+
+    Up to v0.12 the retention bound counts records only, and every retained
+    segment has a sidecar beside it. Since v0.13.0 the bound includes the
+    sidecars, except that they never take the records below half of it: a range
+    whose sidecars need more keeps half the bound and up to one segment in
+    records. A pass follows every append, so a roll adds one sidecar before the
+    next pass."""
+    bound, segment = profile["retention_bytes"], profile["max_segment_bytes"]
+    sidecar = producer_window_bytes(profile, profile["duration_s"])
+    if sidecars_counted:
+        held_at_half = bound / 2 + segment + (math.ceil(bound / 2 / segment) + 2) * sidecar
+        most = max(bound, held_at_half) + sidecar
+    else:
+        most = bound + retained_segments(profile) * sidecar
+    return math.ceil(most * (1 + DATA_DIR_MARGIN))
 
 
 def _positive_int(profile: dict, key: str) -> int:
@@ -261,7 +292,7 @@ def validate(profile: dict, judging: bool = False) -> dict:
     # comparable processes memory and open files are compared across.
     if "trend_min_lifetimes" in criteria:
         soak_profile._positive_int(criteria, "trend_min_lifetimes", minimum=2)
-    ceiling = data_dir_ceiling(profile)
+    ceiling = max(data_dir_ceiling(profile, counted) for counted in (False, True))
     if profile["data_tmpfs_mib"] * 2**20 <= ceiling:
         raise ProfileError(
             f"data_tmpfs_mib must be over {ceiling / 2**20:.0f} MiB, what a data directory may hold: "
@@ -348,6 +379,10 @@ def record_event(run_dir: Path, kind: str, fields: dict) -> dict:
 
 METRIC_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)")
 
+# What retention kept on a data node after its latest pass.
+RETAINED_RECORDS = "vtop_broker_retention_retained_bytes"
+RETAINED_SIDECARS = "vtop_broker_retention_producer_state_bytes"
+
 # What the sampler keeps from each node's /metrics, by node kind. Summed over
 # labels; a gauge a node does not export in its current role is left out.
 META_METRICS = ("vtop_meta_raft_term", "vtop_meta_raft_leader_id", "vtop_meta_raft_last_applied_index")
@@ -358,7 +393,8 @@ DATA_METRICS = (
     "vtop_broker_log_start_offset",
     "vtop_broker_local_committed_offset",
     "vtop_broker_cluster_committed_offset",
-    "vtop_broker_retention_retained_bytes",
+    RETAINED_RECORDS,
+    RETAINED_SIDECARS,
 )
 
 

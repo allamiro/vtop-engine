@@ -90,8 +90,10 @@ groups:
       # committed_floor: the oldest segment holds records a follower has not
       # acknowledged or the quorum mark has not passed, so disk grows past the bound
       # until replication catches up. active_segment: the bound is smaller than one
-      # segment. Either way the range is over its bound and the pass is quiet about
-      # it; 15 minutes rides out a follower restart.
+      # segment. producer_state: the records fit the bound and the producer sidecars
+      # beside them do not; raise it or use larger segments. Whichever it is, the range is over
+      # its bound and the pass is quiet about it; 15 minutes rides out a follower
+      # restart.
       - uid: vtop-retention-blocked
         title: Range retention blocked
         condition: C
@@ -143,7 +145,8 @@ groups:
             Range {{ $labels.range }} of {{ $labels.topic }} is above its retention bound and the
             pass cannot reclaim it ({{ $labels.reason }}). committed_floor: a follower or the
             quorum mark is behind - check vtop_broker_follower_lag_records. active_segment: the
-            bound is smaller than one segment.
+            bound is smaller than one segment. producer_state: the records fit the bound and
+            the producer sidecars beside them do not - raise it or use larger segments.
           runbook_url: "https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#retention-blocked"
 
       # A retention pass that fails outright is retried after the next append. The
