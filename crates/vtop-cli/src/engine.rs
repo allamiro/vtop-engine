@@ -3074,7 +3074,7 @@ impl PendingBuffer {
 
     /// Whether an accumulated buffer has tripped a sealing threshold
     /// (`max_records`, `max_bytes`, or `max_batch_age_seconds`).
-    fn should_seal(&self, now: chrono::DateTime<Utc>) -> Option<SealReason> {
+    fn should_seal(&self, now: Instant) -> Option<SealReason> {
         self.batcher.should_seal(now)
     }
 
@@ -4830,7 +4830,9 @@ impl Engine {
         }
 
         // ---- Decide which buffers to flush -----------------------------
-        let now = Utc::now();
+        // A batch's age is time that passed, not a difference of two clock
+        // readings: see `AdaptiveBatcher::should_seal`.
+        let now = Instant::now();
         // A file pass that left files unread for its bound (#736) seals what
         // it took in instead of waiting out `max_batch_age_seconds`: the files
         // it left wait for the room these buffers hold, so a backlog would
@@ -8870,6 +8872,51 @@ mod tests {
             flushed[0].committed,
             "flushed batch must commit after verify"
         );
+    }
+
+    /// A batch is sealed by the time that passed since its first record, not
+    /// by the host's clock (#714): a clock set back an hour under a source that
+    /// has gone quiet does not keep its last records waiting for an hour, and
+    /// one set forward does not cut a batch short.
+    ///
+    /// The clock set here is the engine's own (`set_seal_clock`), so this fails
+    /// if the decision reads that one. It cannot move `Utc::now()`: that the
+    /// age is no difference of two of those is held by the types,
+    /// `AdaptiveBatcher::should_seal` takes an `Instant` and nothing else.
+    #[tokio::test]
+    async fn a_batch_is_sealed_at_its_age_whatever_the_hosts_clock_does() {
+        for (max_age, step_hours, sealed) in [(1, -1, true), (3_600, 2, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.log");
+            std::fs::write(&input, "the last line for now\n").unwrap();
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                "sqlite::memory:",
+                vec![input.to_string_lossy().into_owned()],
+                "mock",
+            );
+            cfg.batching.max_batch_age_seconds = max_age;
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let first = engine.run_source(SourceType::File, false).await.unwrap();
+            assert!(first.is_empty(), "sealed at once: {first:?}");
+            engine.set_seal_clock(move || Utc::now() + chrono::Duration::hours(step_hours));
+
+            let started = Instant::now();
+            let mut committed = 0;
+            while committed == 0 && started.elapsed() < Duration::from_secs(4) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let outcomes = engine.run_source(SourceType::File, false).await.unwrap();
+                committed += outcomes.iter().filter(|o| o.committed).count();
+            }
+            assert_eq!(
+                committed > 0,
+                sealed,
+                "max_batch_age_seconds {max_age}, clock moved by {step_hours} h, after {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     /// The sample count of `vtop_stage_duration_seconds` for one tenant and
