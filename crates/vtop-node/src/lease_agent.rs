@@ -2746,7 +2746,7 @@ impl Promoter {
                         // it — fenced replicas at or below the candidate's
                         // own offset — so a checker can recompute it from
                         // the quorum rather than trust it.
-                        let agentfset = answered
+                        let candidate_offset = answered
                             .get(&self.node_uuid)
                             .copied()
                             .unwrap_or(committed_offset);
@@ -2793,7 +2793,7 @@ impl Promoter {
                             quorum: quorum.into_values().collect(),
                             votes: answered
                                 .values()
-                                .filter(|offset| **offset <= agentfset)
+                                .filter(|offset| **offset <= candidate_offset)
                                 .count() as u32,
                             required: crate::promotion::majority(probe.replication_factor()) as u32,
                             attestation: attestation.clone(),
@@ -2957,7 +2957,7 @@ impl Promoter {
                         return false;
                     }
                     crate::promotion::Promotion::CandidateBehindVoters {
-                        agentfset,
+                        candidate_offset,
                         votes,
                         required,
                         most_complete,
@@ -2965,7 +2965,7 @@ impl Promoter {
                         tracing::warn!(
                             range = %self.range_uuid,
                             fencing_epoch,
-                            agentfset,
+                            candidate_offset,
                             votes,
                             required,
                             most_complete_node = %most_complete.0,
@@ -8339,7 +8339,7 @@ mod tests {
         assert_eq!(
             promotion,
             crate::promotion::Promotion::CandidateBehindVoters {
-                agentfset: 5,
+                candidate_offset: 5,
                 votes: 1,
                 required: 2,
                 most_complete: (Uuid::from_u128(2), 8),
@@ -8501,7 +8501,7 @@ mod tests {
         assert_eq!(
             promotion,
             crate::promotion::Promotion::CandidateBehindVoters {
-                agentfset: 5,
+                candidate_offset: 5,
                 votes: 1,
                 required: 2,
                 most_complete: (Uuid::from_u128(2), 10),
