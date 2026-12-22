@@ -195,8 +195,11 @@ jobs:
             # closure is tested on every major by the nightly run of
             # postgres-matrix.yml. That file is not listed: a change to it
             # runs all four majors through its own pull_request trigger.
+            # vtop-tls is here for its test kit, which the PostgreSQL TLS tests
+            # are built on; only these legs build those tests.
             postgres:
               - 'crates/vtop-state/**'
+              - 'crates/vtop-tls/**'
               - 'crates/vtop-core/**'
               - 'crates/vtop-surface/**'
               - 'crates/vtop-cli/Cargo.toml'

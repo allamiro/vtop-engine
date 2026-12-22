@@ -10,9 +10,10 @@
 //! - Identity is CN-only in this slice (no SAN URI / SPIFFE). Operators must
 //!   issue peer certs with `CN=<meta-node-id>`.
 //! - The crypto provider is named explicitly ([`crypto_provider`], aws-lc-rs)
-//!   because workspace feature unification can compile in more than one
-//!   rustls backend (ring comes with the opt-in Postgres client), and rustls
-//!   then cannot choose one implicitly.
+//!   rather than left to rustls's process default: workspace feature
+//!   unification decides which backends are compiled in (ring was, with the
+//!   Postgres client, until it moved to aws-lc-rs), and with two rustls
+//!   cannot choose one implicitly.
 
 use super::wire::{TransportError, TransportResult};
 use crate::keys::MetaNodeId;
@@ -81,9 +82,9 @@ fn load_private_key(path: &Path) -> TransportResult<PrivateKeyDer<'static>> {
 /// vtop-observe re-exports too, so the two can no longer drift apart.
 ///
 /// The provider is passed to each config explicitly and never installed as
-/// the process default: more than one rustls backend can be compiled in
-/// (ring comes with the opt-in Postgres client), and a process default would
-/// change what third-party callers get as well.
+/// the process default: a process default would change what third-party
+/// callers get as well, and feature unification decides how many rustls
+/// backends are compiled in.
 pub use vtop_tls::crypto_provider;
 
 /// Build a TLS 1.3 mTLS server acceptor.

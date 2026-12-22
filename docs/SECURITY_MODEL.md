@@ -85,7 +85,7 @@ classical handshake today.
 |---|---|---|---|
 | Kafka source | librdkafka with the OpenSSL it is built with (3.6.3, vendored) | OpenSSL's default: X25519MLKEM768, then X25519 (a key share for each), then P-256, X448, P-384, P-521, ffdhe2048, ffdhe3072. VTOP sets no curve list. | No |
 | S3 upload | AWS SDK default client: rustls with aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 | No |
-| PostgreSQL state store | sqlx with rustls on ring | P-384, X25519, P-256 (ring has no ML-KEM); never the hybrid group | No |
+| PostgreSQL state store | sqlx with rustls on aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 (on a pool's first connection, a key share for X25519MLKEM768 and for P-384). The server chooses; PostgreSQL 15 to 17 never choose the hybrid group ([TLS for PostgreSQL](#tls-for-postgresql-state-stores)) | No |
 | Cluster planes (admin, Raft peer, replica, native) | rustls with aws-lc-rs, TLS 1.3 only | X25519MLKEM768, X25519, P-256 (§16.2) | No |
 | OTLP export | rustls with aws-lc-rs (the `/metrics` TLS listener uses the same provider) | X25519MLKEM768, X25519, P-256 ([OpenTelemetry export](#opentelemetry-export-683)) | No |
 
@@ -137,12 +137,44 @@ order is set in VTOP and pinned by tests (§16.2).
 - PostgreSQL over a Unix socket or loopback address **MAY** use plaintext for local development and CI.
 - Every non-loopback PostgreSQL connection **MUST** use `sslmode=verify-full`, which verifies both the issuing CA and the database hostname.
 - A private database CA **MUST** be supplied with `sslrootcert` when it is not in the bundled public trust roots. `sslmode=require` and `verify-ca` are rejected for remote databases because they do not provide the required hostname verification.
-- Key exchange. The PostgreSQL client is sqlx with its `tls-rustls-ring-webpki`
-  stack (`crates/vtop-state/Cargo.toml`), which builds rustls on ring's
-  default provider. ring has no ML-KEM, so the client offers only P-384,
-  X25519 and P-256 (the ring order in rustls 0.23.48 and 0.23.49) and never negotiates a
-  post-quantum group, whatever the server supports. sqlx accepts no rustls configuration from its caller, so
-  VTOP cannot change the offer without changing sqlx's TLS feature.
+- Key exchange. The PostgreSQL client is sqlx with its `tls-rustls-aws-lc-rs`
+  stack (`crates/vtop-state/Cargo.toml`), which builds rustls on
+  `aws_lc_rs::default_provider()` with the same bundled public roots
+  (webpki-roots) as before. In rustls 0.23.49 that offers X25519MLKEM768,
+  P-384, X25519 and P-256. rustls's default key-share selector shares the
+  first post-quantum and the first classical group, here X25519MLKEM768 and
+  P-384, so a server that wants X25519 or P-256 sends a HelloRetryRequest.
+  That is a connection pool's first connection to a server. rustls then
+  remembers the group the server chose and shares only that one, for as long
+  as the pool lives; the groups it offers stay the same.
+  sqlx accepts no rustls configuration from its caller, so VTOP cannot set
+  the order, and a rustls bump can change it:
+  `crates/vtop-state/tests/pg_tls_group.rs` pins it and reads it off the
+  wire. Releases up to v0.12.x used sqlx's `tls-rustls-ring-webpki` stack,
+  rustls on ring, which offered P-384, X25519 and P-256 and no hybrid group.
+- The server chooses the group, and PostgreSQL, not OpenSSL's default,
+  decides which groups its OpenSSL may use:
+  - PostgreSQL 15 to 17 pass OpenSSL one elliptic curve, `ssl_ecdh_curve`
+    (default `prime256v1`), as the whole list (`SSL_CTX_set_tmp_ecdh` in
+    `src/backend/libpq/be-secure-openssl.c`). They answer the client's
+    X25519MLKEM768 and P-384 shares with a HelloRetryRequest for P-256 and
+    complete on P-256, and cannot negotiate the hybrid group whatever their
+    OpenSSL.
+  - PostgreSQL 18 passes `ssl_groups` (default `X25519:prime256v1`) to
+    `SSL_CTX_set1_groups_list`, so by default it asks for an X25519 share
+    with a HelloRetryRequest and completes on X25519. It
+    negotiates X25519MLKEM768 only when its OpenSSL is 3.5 or newer and
+    `ssl_groups` names the group
+    ([PostgreSQL deployment](POSTGRES_DEPLOYMENT.md#post-quantum-key-exchange)).
+  The `postgres backend (battery)` legs of `postgres-matrix.yml` check each
+  of these against the real server through a sniffer, the HelloRetryRequest
+  as well as the group (`crates/vtop-state/tests/pg_tls_live.rs`). The
+  PostgreSQL 18 leg also changes `ssl_groups` under an open pool: with the
+  hybrid group before a `:`, that pool stays on X25519 and only a new one
+  gets the hybrid group.
+- sqlx exposes no TLS state for a connection, so the engine does not record
+  which group the server chose (no `vtop_tls_handshakes_total{peer="postgres"}`),
+  and nothing refuses a classical handshake.
 
 ### OpenTelemetry export (#683)
 
@@ -1014,21 +1046,24 @@ flagged and collected below the tables.
 | Kafka source transport | librdkafka (vendored C, cmake) + **OpenSSL 3.6.3 built from source and compiled in** (`ssl-vendored`, `openssl-src` 300.6.1, since #677; `OPENSSL_NO_VENDOR=1` links the system OpenSSL instead); SASL PLAIN, SCRAM and OAUTHBEARER built into librdkafka, **system Cyrus SASL** only for GSSAPI with the opt-in `kafka-gssapi` feature; key exchange is OpenSSL's default list, X25519MLKEM768 first with an X25519 share beside it, because VTOP sets no `ssl.curves.list` (§2); the negotiated group is not recorded | broker TLS + SASL auth; plaintext unless configured (SHOULD-level, §2); missing password env is a hard startup error, never a silent downgrade | security function |
 | S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; key exchange is rustls's aws-lc-rs default (0.23.48 and 0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is first by default, set by the SDK and rustls rather than VTOP, and the negotiated group is not recorded (the SDK exposes no TLS state, §2); SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
 | OpenTelemetry export (off until configured, #683) | opentelemetry-otlp (traces) and opentelemetry-proto (metrics), HTTP/protobuf over the hyper 1 + hyper-rustls client already in the tree; rustls 0.23 with **aws-lc-rs pinned** at its one construction site (`crates/vtop-observe/src/otel/http.rs`, provider from `crates/vtop-observe/src/tls.rs`, which the `/metrics` TLS endpoint uses too), X25519MLKEM768 offered first, system roots | collector TLS for `https://` endpoints (verification not disableable); authentication only as the operator's `OTEL_EXPORTER_OTLP_HEADERS` | security function |
-| Postgres state store (`--features postgres`) | sqlx with `tls-rustls-ring-webpki` (the one place the workspace picks the stack), so rustls on **ring**, whose key exchange is P-384, X25519 and P-256 only: no ML-KEM, never a post-quantum group (§2); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
+| Postgres state store (`--features postgres`) | sqlx with `tls-rustls-aws-lc-rs` (the one place the workspace picks the stack), so rustls on **aws-lc-rs** with sqlx's own `aws_lc_rs::default_provider()` and webpki-roots; key exchange is rustls's aws-lc-rs default (0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is offered first, but the server chooses: PostgreSQL 15 to 17 complete on P-256, 18 on X25519 unless `ssl_groups` names the hybrid group and its OpenSSL is 3.5 or newer; the negotiated group is not recorded (sqlx exposes no TLS state, §2); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
 | Release supply chain | cosign keyless (Sigstore), SPDX SBOM, provenance, SHA256SUMS | image + artifact authenticity; SHA256SUMS alone is integrity only, and the release notes say so | security function |
 | Test-only material | `rcgen` (dev-deps), ECDSA P-256 + SHA-256 cert minting in `gen-certs.sh` / `k8s-smoke.sh`, PEM key loading (`TlsMaterial::from_pem_files`) as the production ingestion boundary | throwaway harness PKI; production operators bring their own PEM | security function (test scope) |
 
 Every first-party rustls endpoint (cluster planes, `/metrics`, OTLP) and the
-AWS SDK's S3 client use one provider, **aws-lc-rs**. First-party code still
-names it explicitly at every construction site, through
+AWS SDK's S3 client use one provider, **aws-lc-rs**, and so do the
+Postgres client and `rcgen` in tests: **ring** is not compiled in. First-party
+code still names the provider explicitly at every construction site, through
 `vtop_tls::crypto_provider` (`crates/vtop-tls/src/lib.rs`, which
 `vtop_meta::transport::tls` and `crates/vtop-observe/src/tls.rs`
-re-export), and never installs a process default:
-**ring** is still compiled in with the opt-in Postgres client (sqlx's
-`tls-rustls-ring-webpki` above, which also turns on rustls's ring backend)
-and with `rcgen` in tests, and with two rustls backends present a rustls
-call that leaves the provider implicit fails at run time instead of
-choosing. The key-exchange order is set in that one
+re-export), and never installs a process default. With one backend, a
+rustls call that leaves the provider implicit gets rustls's aws-lc-rs
+default, which rustls installs as the process default on first use; sqlx's
+`sslmode=verify-ca` verifier is such a call. While ring was also compiled in
+(up to v0.12.x, through sqlx's `tls-rustls-ring-webpki` and `rcgen`'s
+default features), that call panicked instead of choosing. A dependency
+that turns rustls's `ring` feature back on would bring the panic back;
+`Cargo.toml` says so beside the rustls pin. The key-exchange order is set in that one
 helper rather than taken from rustls, whose default order changes with
 crate features and versions, and a test pins it. This TLS is **not** a
 FIPS-validated module: the default aws-lc-rs build is not aws-lc's FIPS
@@ -1149,6 +1184,7 @@ the rows in §17.7 that say "every plane" apply to all four.
 | A22 | A release archive or image is replaced after build, or is not the output of the release workflow | `.github/workflows/release.yml::cosign sign` signs the image and `cosign sign-blob` the archives keyless, the build provenance action attests both, and `.github/workflows/release.yml::SHA256SUMS` lists the archives | `.github/workflows/release.yml::gh attestation verify` runs on the image and every archive before the release is published; `docs/RELEASE_VERIFICATION.md::cosign` is the procedure a consumer runs | The in-workflow check proves the workflow's own attestation, not that a consumer's download matches it: that check is the consumer's. A dispatch dry-run publishes and attests nothing. |
 | A23 | A workflow action is swapped behind a mutable tag | Every action from another repository is pinned to a full lowercase commit SHA with a non-empty trailing comment (by convention its version; the check requires only that the comment is there), for example `.github/workflows/ci.yml::actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`; a local action (`uses: ./path`) is pinned by the checkout and a `docker://` action by digest. `scripts/check-action-pins.py::check_file` finds every `uses` key by parsing the YAML, reads the comment from the line the parsed value sits on, and refuses a tag, a branch, a short SHA, a docker image by tag, a SHA with no comment and a form it cannot read the comment from; `scripts/check-action-pins.py::check` reads every workflow, every composite action under .github/actions and every local action a workflow names, and refuses a local reference to nothing | `scripts/tests/test_check_action_pins.py::test_a_tag_a_branch_or_a_short_sha_is_refused`, `scripts/tests/test_check_action_pins.py::test_a_new_workflow_with_a_tag_fails_the_check`, `scripts/tests/test_check_action_pins.py::test_a_flow_mapping_or_a_quoted_key_is_read_not_skipped`, `scripts/tests/test_check_action_pins.py::test_a_comment_is_read_from_the_value_s_own_line_not_borrowed`, `scripts/tests/test_check_action_pins.py::test_a_local_reference_to_nothing_is_refused`, `scripts/tests/test_check_action_pins.py::test_a_local_action_is_read_wherever_it_lives`, `.github/workflows/ci.yml::every workflow action is pinned to a commit SHA` (the `claims` job, on every pull request) | A pin is only as good as the commit reviewed when it was pinned; a bump is a reviewed pull request. Actions that a pinned action calls in turn are pinned by their author, not here. |
 | A24 | A compromised container runs as root, with a writable root filesystem and all capabilities | `docker/Dockerfile::USER vtop`; the chart sets `helm/vtop/values.yaml::readOnlyRootFilesystem`, `runAsNonRoot` and drops all capabilities | `scripts/check-chart-security.py::check_pod` over every rendered shape in `.github/workflows/ci.yml::Every rendered pod runs non-root, read-only, with every capability dropped`, which also shows a writable override is refused; its rules in `scripts/tests/test_check_chart_security.py::test_a_writable_root_filesystem_is_refused`, `scripts/tests/test_check_chart_security.py::test_runasnonroot_removed_from_the_pod_is_refused`, `scripts/tests/test_check_chart_security.py::test_capabilities_kept_or_added_are_refused`, `scripts/tests/test_check_chart_security.py::test_a_new_container_without_a_security_context_is_refused`; the image's user in `.github/workflows/ci.yml::The image runs as a non-root user` | A chart edit fails CI; an operator's own values override can still turn the settings off at install. Pod Security Standards `restricted` enforces non-root, no privilege escalation and dropping `ALL`, but permits adding `NET_BIND_SERVICE` and does not require a read-only root filesystem; those two need an admission policy of the cluster's own. |
+| A25 | An adversary records state-store traffic now, to decrypt it once a quantum computer can break its classical key exchange | The PostgreSQL client offers the hybrid group X25519MLKEM768 first, with a key share for it on a pool's first connection: sqlx's aws-lc-rs stack, chosen by `crates/vtop-state/Cargo.toml::tls-rustls-aws-lc-rs` | `crates/vtop-state/tests/pg_tls_group.rs::rustls_aws_lc_rs_default_groups_are_what_sqlx_offers`, `crates/vtop-state/tests/pg_tls_group.rs::the_client_offers_the_hybrid_group_first_and_takes_it_from_a_server_that_has_it`, and against each real PostgreSQL major in the `postgres backend (battery)` legs, `crates/vtop-state/tests/pg_tls_live.rs::a_real_server_negotiates_the_expected_group_with_the_hybrid_group_offered_first` | The server chooses. PostgreSQL 15 to 17 cannot choose the hybrid group; PostgreSQL 18 does only with OpenSSL 3.5 or newer and `ssl_groups` naming it (§2), and an engine connected before that change can stay classical until it restarts. Otherwise the connection is classical, the engine cannot tell (sqlx exposes no TLS state), and nothing refuses it. |
 
 ### 17.2 Audit trail
 
