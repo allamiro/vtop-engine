@@ -13,6 +13,10 @@
 //! an error, never silently repaired. A tear always leaves a strict byte
 //! prefix of real frames, so nothing outside that policy can be crash
 //! fallout.
+//!
+//! What an open log holds is on the disk (#727): the open syncs the tail
+//! chunk and the directory, and an append that fails cuts its entries back
+//! out.
 
 use super::{corrupt, io_error, MetaStoreError, MetaStoreResult};
 use crate::command::MetadataCommand;
@@ -492,7 +496,31 @@ impl MetaLog {
             let is_last = ordinal + 1 == total;
             log.recover_chunk(&path, name_first_index, &mut expected_index, is_last)?;
         }
+        log.make_durable()?;
         Ok(log)
+    }
+
+    /// Put on the disk what this open found, before anyone counts it (#727).
+    ///
+    /// A process killed between a write and its fsync leaves entries that
+    /// read back from the page cache and are not on the disk. This voter
+    /// would report them as held, and lose them in a power loss. Only the
+    /// tail chunk can hold any: an append syncs a chunk before it starts the
+    /// next. The directory is synced for the same reason: a chunk's name, or
+    /// the rename of a file `write_atomic` published beside it, may not be on
+    /// the disk yet either.
+    ///
+    /// Two fsyncs per start, of at most one chunk, and nothing to write after
+    /// an orderly stop.
+    fn make_durable(&self) -> MetaStoreResult<()> {
+        if let Some(tail) = self.chunks.last() {
+            self.env
+                .storage
+                .open(&tail.path, OpenMode::ReadWrite)
+                .and_then(|mut file| file.sync_data())
+                .map_err(|source| io_error(&tail.path, source))?;
+        }
+        self.sync_dir()
     }
 
     fn recover_chunk(
@@ -781,6 +809,19 @@ impl MetaLog {
         })();
         if let Err(source) = result {
             self.poisoned = true;
+            // Take the refused entries back out (#727). After a failed fsync
+            // they read back without being on the disk, and a later fsync can
+            // succeed without writing them, so the next open could not tell.
+            // Best effort: nobody was told they are held, and an open that
+            // finds them still syncs what it can.
+            let _ = self
+                .env
+                .storage
+                .open(&path, OpenMode::ReadWrite)
+                .and_then(|mut file| {
+                    file.set_len(offset)?;
+                    file.sync_data()
+                });
             return Err(io_error(&path, source));
         }
         Ok(())
