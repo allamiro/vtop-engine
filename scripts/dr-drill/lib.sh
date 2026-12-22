@@ -291,6 +291,10 @@ dr_write_lab_env() {
     echo "# The lab's environment for the drill $DR_DRILL. Source it: . $f"
     printf 'export AWS_ACCESS_KEY_ID=%q AWS_SECRET_ACCESS_KEY=%q AWS_REGION=%q\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$AWS_REGION"
     [[ -z "${VTOP_STATE_STORE:-}" ]] || printf 'export VTOP_STATE_STORE=%q\n' "$VTOP_STATE_STORE"
+    # The names the page's commands use (its table of conventions).
+    [[ -z "${DR_PG:-}" ]] || printf 'export ADMIN_URL=%q\n' "postgres://vtop:vtop@127.0.0.1:${DR_PORT[pg-$DR_PG]}/postgres?sslmode=disable"
+    [[ -z "${DR_PG:-}" ]] || printf 'export LEDGER_OWNER=%q\n' "$DR_PG_ROLE"
+    [[ -z "${DR_KAFKA_BOOTSTRAP:-}" ]] || printf 'export BROKERS=%q\n' "$DR_KAFKA_BOOTSTRAP"
     for kv in ${DR_HANDOVER_ENV[@]+"${DR_HANDOVER_ENV[@]}"}; do printf 'export %s=%q\n' "${kv%%=*}" "${kv#*=}"; done
   } > "$f"
   chmod 0600 "$f"
@@ -300,9 +304,14 @@ dr_write_lab_env() {
 dr_lab_endpoints() {
   local label
   for label in $(printf '%s\n' "${!DR_CONT[@]}" | sort); do
+    # What the disaster destroyed is not an endpoint: it is named as gone.
+    if [[ "$(docker inspect -f '{{.State.Running}}' "${DR_CONT[$label]}" 2> /dev/null || true)" != true ]]; then
+      echo "  $label: lost in the disaster (it was on 127.0.0.1:${DR_PORT[$label]}; nothing answers there)"
+      continue
+    fi
     case "$label" in
-      minio-*) echo "  object store ${label#minio-}: http://127.0.0.1:${DR_PORT[$label]}  user $DR_S3_USER, password $DR_S3_PASSWORD (its client: docker exec -e HOME=/tmp ${DR_CONT[$label]} mc ...; its container is ${DR_CONT[$label]})" ;;
-      pg-*) echo "  ledger server ${label#pg-}: postgres://vtop:vtop@127.0.0.1:${DR_PORT[$label]}/<database> (psql: docker exec -it ${DR_CONT[$label]} psql -U vtop -d <database>)" ;;
+      minio-*) echo "  object store ${label#minio-}: http://127.0.0.1:${DR_PORT[$label]}  user $DR_S3_USER, password $DR_S3_PASSWORD (its client: docker exec -e HOME=/tmp ${DR_CONT[$label]} mc ls --recursive local/<bucket>, the server is the alias local; its container is ${DR_CONT[$label]})" ;;
+      pg-*) echo "  ledger server ${label#pg-}: postgres://vtop:vtop@127.0.0.1:${DR_PORT[$label]}/<database> as the admin role, and the role $DR_PG_ROLE (password vtop) for the engine (psql, and the pg_dump and pg_restore of its version: docker exec -i ${DR_CONT[$label]} <tool> -U vtop -d <database>)" ;;
       kafka-*) echo "  Kafka ${label#kafka-}: bootstrap 127.0.0.1:${DR_PORT[$label]} (tools: docker exec -i ${DR_CONT[$label]} /opt/kafka/bin/<tool>.sh --bootstrap-server 127.0.0.1:${DR_PORT[$label]})" ;;
       *) echo "  $label: ${DR_CONT[$label]} on 127.0.0.1:${DR_PORT[$label]}" ;;
     esac
@@ -340,7 +349,7 @@ dr_handover() {
     echo "The lab:"
     echo "  vtopctl: $DR_BIN"
     echo "  workdir: $DR_WORKDIR (logs in logs/, configs in it)"
-    echo "  environment: . $DR_WORKDIR/lab.env  (the store's credentials and the ledger's connection string)"
+    echo "  environment: . $DR_WORKDIR/lab.env  (the store's credentials and, where the lab has them, the page's VTOP_STATE_STORE, ADMIN_URL, LEDGER_OWNER, BROKERS, GROUP and TOPIC)"
     dr_lab_endpoints
     if [[ -n "$DR_ENGINE_PID" ]]; then
       echo "  an engine is running, pid $DR_ENGINE_PID, log $(dr_engine_log); a step that stops it stops it"
@@ -621,6 +630,12 @@ dr_count_committed() {
 }
 
 # ---- PostgreSQL ---------------------------------------------------------------
+# Two roles, as on a server an operator is given: the admin role, `vtop` (a
+# superuser, ADMIN_URL), and the role the engine connects as, which owns its
+# database and nothing else. Since PostgreSQL 15 a database left to the admin
+# role refuses the engine's role its tables, so a step that forgets the owner
+# fails here as it would there.
+DR_PG_ROLE=vtop_engine
 # dr_pg_start <label> [extra docker args]: a ledger server. Sets DR_PG (the
 # label in use) and the VTOP_STATE_STORE the engine and vtopctl read.
 dr_pg_start() {
@@ -640,13 +655,16 @@ dr_pg_ready() {
 dr_pg_use() { # <label>
   DR_PG="${1#pg-}"
   wait_until 120 "PostgreSQL $DR_PG to take connections" dr_pg_ready
+  dr_pg_admin "CREATE ROLE $DR_PG_ROLE LOGIN PASSWORD 'vtop'"
   DR_DB=vtop
   dr_pg_db vtop
 }
+# dr_pg_create <name>: a database that belongs to the engine's role.
+dr_pg_create() { dr_pg_admin "CREATE DATABASE $1 OWNER $DR_PG_ROLE"; }
 # dr_pg_db <name>: the database the engine and dr_sql use from now on.
 dr_pg_db() {
   DR_DB="$1"
-  VTOP_STATE_STORE="postgres://vtop:vtop@127.0.0.1:${DR_PORT[pg-$DR_PG]}/$1?sslmode=disable"
+  VTOP_STATE_STORE="postgres://$DR_PG_ROLE:vtop@127.0.0.1:${DR_PORT[pg-$DR_PG]}/$1?sslmode=disable"
   export VTOP_STATE_STORE
 }
 # dr_pg_admin <sql>: a statement against the server's maintenance database.

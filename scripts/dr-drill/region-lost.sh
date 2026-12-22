@@ -130,11 +130,13 @@ lab() {
     --replicate "delete,delete-marker,existing-objects" > "$DR_LOGS/$L_LEG-replicate-add.log" 2>&1 \
     || fail "could not set up bucket replication; see $DR_LOGS/$L_LEG-replicate-add.log"
   dr_pg_start primary
-  dr_pg_admin "CREATE DATABASE $L_DBP"
+  dr_pg_create "$L_DBP"
   dr_pg_db "$L_DBP"
   dr_config "$L_CFG_P" source=kafka bootstrap="$DR_KAFKA_BOOTSTRAP" topic="$L_TOPIC" group="$L_GROUP" \
     endpoint="$(dr_s3_endpoint primary)" bucket="$BUCKET" prefix="$L_PREFIX" work="$DR_WORKDIR/$L_LEG-work-primary" digests="$L_DIGESTS" batch="$BATCH" versioning=true
   dr_ctl "$L_LEG-migrate" migrate --config "$L_CFG_P"
+  # shellcheck disable=SC2034  # read by lib.sh: the page's names, for lab.env
+  DR_HANDOVER_ENV=("GROUP=$L_GROUP" "TOPIC=$L_TOPIC")
   dr_kafka_topic "$L_TOPIC"
   dr_kafka_produce "$L_TOPIC" 0 "$FIRST" "$REC" first
 
@@ -188,10 +190,14 @@ lab() {
   log "at the disaster: the dead ledger held $DEAD_ROWS committed batch(es) ($DEAD_RECORDS records), the backup $BACKUP_ROWS ($BACKUP_RECORDS); the DR bucket held $IN_DR of the $((FIRST + LAST)) archived records"
 
   # The DR region's ledger server is the lab's infrastructure: an empty server,
-  # which is where the page's step 2 starts (its own steps begin at `createdb`).
+  # which the page's steps 2 and 3 point the engine at and restore into.
   # A run's clock starts before it, so the server's start is counted as it always was.
   T0=$(now_us)
   dr_pg_start dr
+  # lab.env is written from here: it names the database the person restores
+  # into, not the server's empty default one, where `vtopctl migrate` would
+  # succeed on nothing.
+  dr_pg_db "$L_DBD"
 }
 
 handover_text() {
@@ -200,9 +206,9 @@ handover_text() {
   echo "  $L_TOPIC (consumer group $L_GROUP), survives and has received $((FIRST + LAST + DURING)) records, $DURING of them since the disaster."
   echo "  The DR region has a replica of the bucket $BUCKET (prefix $L_PREFIX) and an empty ledger server."
   echo "  The ledger's latest backup: $L_BK/ledger.dump, with the digest directory in $L_BK/digests."
-  echo "  The primary's engine configuration is $L_CFG_P. Step 3 is yours: write the DR configuration to $L_CFG_D"
+  echo "  The primary's engine configuration is $L_CFG_P. Step 2 is yours: write the DR configuration to $L_CFG_D"
   echo "  (the same, with the DR store's endpoint and a work directory of your own) and use the digest directory $L_DIGESTS."
-  echo "  Restore into a database named $L_DBD, so that the configuration and --check find it."
+  echo "  Restore into a database named $L_DBD, the one VTOP_STATE_STORE in lab.env names, so that --check finds it."
   if [[ "$L_LEG" == lagging ]]; then
     echo "  This leg: the DR replica was behind when the region died, so the step 4 check is expected to fail."
   else
@@ -213,16 +219,16 @@ handover_text() {
 recover() {
   ctx "$1"
   local restored_rows cursor
-  log "recovery: the backup restored in the DR region"
-  dr_pg_admin "CREATE DATABASE $L_DBD"
-  docker exec -i "${DR_CONT[pg-dr]}" pg_restore -U vtop -d "$L_DBD" --exit-on-error < "$L_BK/ledger.dump" \
+  log "recovery: the DR configuration, and the backup restored in the DR region"
+  dr_config "$L_CFG_D" source=kafka bootstrap="$DR_KAFKA_BOOTSTRAP" topic="$L_TOPIC" group="$L_GROUP" \
+    endpoint="$(dr_s3_endpoint dr)" bucket="$BUCKET" prefix="$L_PREFIX" work="$L_WORK_DR" digests="$L_DIGESTS" batch="$BATCH" versioning=true
+  dr_pg_create "$L_DBD"
+  docker exec -i "${DR_CONT[pg-dr]}" pg_restore -U "$DR_PG_ROLE" -d "$L_DBD" --exit-on-error < "$L_BK/ledger.dump" \
     > "$DR_LOGS/$L_LEG-pg-restore.log" 2>&1 || fail "pg_restore failed; see $DR_LOGS/$L_LEG-pg-restore.log"
   dr_pg_db "$L_DBD"
   rm -rf "${L_DIGESTS:?}"
   mkdir -p "$L_DIGESTS"
   cp -a "$L_BK/digests/." "$L_DIGESTS/"
-  dr_config "$L_CFG_D" source=kafka bootstrap="$DR_KAFKA_BOOTSTRAP" topic="$L_TOPIC" group="$L_GROUP" \
-    endpoint="$(dr_s3_endpoint dr)" bucket="$BUCKET" prefix="$L_PREFIX" work="$L_WORK_DR" digests="$L_DIGESTS" batch="$BATCH" versioning=true
   dr_ctl "$L_LEG-migrate-dr" migrate --config "$L_CFG_D"
   restored_rows="$(committed_rows)"
   cursor="$(dr_sql_num "$CURSOR_SQL")"
@@ -267,10 +273,10 @@ repair_universal() {
   local t1
   t1=$(now_us)
   dr_pg_admin "ALTER DATABASE $L_DBD RENAME TO ${L_DBD}_kept"
-  dr_pg_admin "CREATE DATABASE $L_DBD"
-  dr_ctl "$L_LEG-migrate-repair" migrate --config "$L_CFG_D"
-  rm -rf "${L_DIGESTS:?}" "${L_WORK_DR:?}"
+  dr_pg_create "$L_DBD"
+  mv "$L_DIGESTS" "$L_DIGESTS-restored"
   mkdir -p "$L_DIGESTS"
+  dr_ctl "$L_LEG-migrate-repair" migrate --config "$L_CFG_D"
   dr_kafka_tool kafka-consumer-groups.sh --group "$L_GROUP" --topic "$L_TOPIC" --reset-offsets --to-earliest --execute \
     > "$DR_LOGS/$L_LEG-reset-earliest.log" 2>&1 || fail "could not reset the consumer group; see $DR_LOGS/$L_LEG-reset-earliest.log"
   dr_engine_start "$L_CFG_D"
@@ -298,7 +304,7 @@ finish_checks() {
 
 check() {
   ctx "$1"
-  [[ -f "$L_CFG_D" ]] || fail "the DR configuration $L_CFG_D does not exist: step 3 writes it"
+  [[ -f "$L_CFG_D" ]] || fail "the DR configuration $L_CFG_D does not exist: step 2 writes it"
   dr_pg_db "$L_DBD"
   finish_checks "$L_LEG" "$L_CFG_D" "$L_DIGESTS" dr "$L_PREFIX" "$TOTAL"
   crit_eq "$L_LEG: no record is archived twice (found objects were reused)" "$DR_DUPLICATES" 0

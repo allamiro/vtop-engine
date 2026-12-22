@@ -37,7 +37,7 @@ DOCKER_SHIM = """#!/usr/bin/env bash
 # Records the call and succeeds; `inspect -f` answers as a running container.
 echo "$*" >> "$DOCKER_LOG"
 case "$1 $2" in
-  "inspect -f") echo true ;;
+  "inspect -f") if [[ -n "${DOCKER_DOWN:-}" && "$*" == *"$DOCKER_DOWN"* ]]; then echo false; else echo true; fi ;;
 esac
 exit 0
 """
@@ -58,6 +58,10 @@ lab() {
   dr_run "store-$1" 9000 --memory=1g -- img
   DR_CONT["minio-$1"]="${DR_CONT["store-$1"]}"
   DR_PORT["minio-$1"]=9000
+  DR_CONT[pg-ledger]="${DR_CONT["store-$1"]}"
+  DR_PORT[pg-ledger]=5432
+  DR_PG=ledger
+  DR_KAFKA_BOOTSTRAP=127.0.0.1:9092
   LOST=7
   echo broken > "$DR_WORKDIR/state-$1"
   [[ -z "${MINI_LAB_FAIL:-}" ]] || crit bad "the lab is wrong"
@@ -193,6 +197,22 @@ class Lifecycle(unittest.TestCase):
                              capture_output=True, text=True)
         self.assertEqual(out.stdout, "hunter 2")
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.work, "lab.env")).st_mode), 0o600)
+
+    def test_the_labs_environment_has_the_names_the_page_uses(self):
+        self.run_drill("--handover")
+        with open(os.path.join(self.work, "lab.env")) as f:
+            text = f.read()
+        self.assertIn("export BROKERS=127.0.0.1:9092", text)
+        self.assertRegex(text, r"export ADMIN_URL=postgres://vtop:vtop@127\.0\.0\.1:5432/postgres")
+        self.assertIn("export LEDGER_OWNER=vtop_engine", text)
+
+    def test_a_service_the_disaster_destroyed_is_not_offered_as_an_endpoint(self):
+        up = self.run_drill("--handover").stdout
+        self.assertIn("object store one: http://127.0.0.1:9000", up)
+        self.assertEqual(self.run_drill("--teardown").returncode, 0)
+        down = self.run_drill("--handover", DOCKER_DOWN="store-one").stdout
+        self.assertNotIn("http://127.0.0.1:9000", down)
+        self.assertIn("minio-one: lost in the disaster", down)
 
     def test_a_lab_that_is_not_in_the_expected_state_is_not_handed_over(self):
         out = self.run_drill("--handover", MINI_LAB_FAIL="1")

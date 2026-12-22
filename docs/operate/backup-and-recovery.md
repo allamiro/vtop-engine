@@ -242,13 +242,29 @@ mkdir -p /backup/digests
 cp -a /var/lib/vtop/ledger-digests/. /backup/digests/           # after the dump
 
 # Restore, with every engine stopped, into an empty database.
-createdb vtop
-pg_restore --exit-on-error --dbname=vtop /backup/ledger.dump
+psql "$ADMIN_URL" -c "CREATE DATABASE vtop OWNER $LEDGER_OWNER"
+pg_restore --exit-on-error --dbname="$VTOP_STATE_STORE" /backup/ledger.dump
 mkdir -p /var/lib/vtop/ledger-digests
 cp -a /backup/digests/. /var/lib/vtop/ledger-digests/
 vtopctl migrate --config /etc/vtop/config.yaml                  # always, before any engine starts
+vtopctl status --config /etc/vtop/config.yaml                   # the backup's batches, not 0
 vtopctl run --config /etc/vtop/config.yaml
 ```
+
+`ADMIN_URL` is a PostgreSQL URL for the server's maintenance database
+(`postgres://<admin role>:<password>@<host>:<port>/postgres`), as a role that
+may create databases, and `VTOP_STATE_STORE` names the database being created
+(`vtop` here) on the same server. `LEDGER_OWNER` is the role in
+`VTOP_STATE_STORE`: since PostgreSQL 15 only a database's owner may create
+tables in its `public` schema, so in a database left to the admin role
+`pg_restore` stops with `permission denied for schema public`. An admin role
+that is not a superuser must be a member of `LEDGER_OWNER` to give it the
+database. With two identities, see **Roles** below.
+
+`pg_dump` and `pg_restore` must be of the server's major version or a newer
+one: an older `pg_dump` refuses the server, and an older `pg_restore` cannot
+read the dump. If `status` prints `total batches: 0`, `VTOP_STATE_STORE` names
+another, empty database, which `vtopctl migrate` sets up without complaint.
 
 **Roles.** A dump holds the database, not the cluster's roles. If your
 deployment runs the two identities of
@@ -258,11 +274,11 @@ server you restore into, if it is not the one you dumped from, needs both
 roles **before** `pg_restore` (create them from your deployment's own script,
 or keep `pg_dumpall --roles-only` beside the dump): the dump names the owner
 and the grants, and `--exit-on-error` stops at the first role that does not
-exist. After the restore and `vtopctl migrate`, check the runtime role's grants
-against
+exist. The migration owner does the restore: `LEDGER_OWNER` is that role, and
+`VTOP_STATE_STORE` is its URL, not the runtime role's, for both `pg_restore`
+and `vtopctl migrate`. After them, check the runtime role's grants against
 [the deployment sequence](../POSTGRES_DEPLOYMENT.md#deployment-sequence), and
-run `vtopctl migrate` with `VTOP_STATE_STORE` set to the migration owner's URL,
-not the runtime role's.
+set `VTOP_STATE_STORE` to the runtime role's URL before the engine starts.
 
 A dump that carries the schema as well as the rows restores into an empty
 database without disabling the commit rule's trigger: `pg_restore` loads the

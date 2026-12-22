@@ -3419,8 +3419,11 @@ pub struct Engine {
     /// the top of each cycle by [`Engine::run`]; it keeps a failing store from
     /// being retried at read speed.
     cycle_had_failure: bool,
-    /// Consecutive loop iterations that saw a failure. Drives the retry
-    /// backoff in [`Engine::run`] and returns to zero on the first clean one.
+    /// Set by a cycle in which a batch was committed. Reset at the top of
+    /// each cycle by [`Engine::run`].
+    cycle_had_commit: bool,
+    /// Consecutive failures seen by the loop. Drives the retry backoff in
+    /// [`Engine::run`]; see [`next_failure_streak`] for what ends it.
     failure_streak: u32,
     /// Last committed-history prune attempt (#128); pruning is idle-cycle
     /// only and rate-limited, so a busy pipeline never pays for it.
@@ -3947,6 +3950,7 @@ impl Engine {
             pending: HashMap::new(),
             cycle_had_data: false,
             cycle_had_failure: false,
+            cycle_had_commit: false,
             failure_streak: 0,
             last_ledger_prune: None,
             last_multipart_sweep: None,
@@ -5378,7 +5382,9 @@ impl Engine {
                         Ok(outcome) => {
                             // The source commit failed: the row stays
                             // VERIFIED, and a later pass retries it (#624).
-                            if !outcome.committed {
+                            if outcome.committed {
+                                self.cycle_had_commit = true;
+                            } else {
                                 self.unsettled
                                     .push(Unsettled::commit_failed(&batch_id, source_type));
                             }
@@ -5481,6 +5487,14 @@ impl Engine {
             return Err(e);
         }
         Ok(outcomes)
+    }
+
+    /// Whether any range is still on its way to the archive: handed back and
+    /// not sealed again yet, buffered, or in flight.
+    fn has_outstanding(&self) -> bool {
+        !self.recorded.is_empty()
+            || self.pending.values().any(|buf| !buf.is_empty())
+            || self.inflight.values().any(|queue| !queue.is_empty())
     }
 
     /// Drop the buffered windows of `rewound`'s unit that start at or above
@@ -7051,6 +7065,7 @@ impl Engine {
             // Accumulate across cycles; only threshold-tripped buffers flush.
             self.cycle_had_data = false;
             self.cycle_had_failure = false;
+            self.cycle_had_commit = false;
             for st in &types {
                 // A stop already pending ends the run before this pass, not
                 // after the whole cycle; see the doc comment for why that is
@@ -7062,11 +7077,12 @@ impl Engine {
                     tracing::error!(error = %e, source_type = %st, "process cycle error");
                 }
             }
-            self.failure_streak = if self.cycle_had_failure {
-                self.failure_streak.saturating_add(1)
-            } else {
-                0
-            };
+            self.failure_streak = next_failure_streak(
+                self.failure_streak,
+                self.cycle_had_failure,
+                self.cycle_had_commit,
+                self.has_outstanding(),
+            );
             // Abandoned multipart sessions are reclaimed while the engine
             // runs, busy or idle (#668): a failed upload keeps its session
             // for the replay, and one no replay resumes must not wait for a
@@ -8018,6 +8034,39 @@ pub(crate) fn start_position(marker: &ProgressMarker) -> i128 {
 /// The longest the loop waits before reading again after cycles in which a
 /// batch failed.
 const FAILURE_BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// The failure streak after one cycle of the run loop.
+///
+/// A batch is sent in one cycle and its outcome is seen in a later one (#892),
+/// so a cycle with no failure is not by itself a clean one: while the store is
+/// down, the cycles that read the failed range again and send it have none yet.
+/// Ending the streak there kept it at one, and an outage was retried at the
+/// idle interval for as long as it lasted, each try leaving a ledger row and,
+/// when it was the verification that failed, an object.
+///
+/// - A commit ends the streak, because the store takes batches. When the same
+///   cycle also saw a failure, a new streak starts at one. The wait stops the
+///   whole loop, so a stream that keeps failing must not make the ones that
+///   commit beside it wait longer each round.
+/// - A failure and no commit adds one.
+/// - Neither leaves the streak as it is, for as long as anything is
+///   `outstanding`: handed back and not read again, buffered, or in flight.
+///   With nothing outstanding there is nothing left to retry (the rewind was
+///   refused, say), and a later failure is a new one.
+///
+/// A range handed back to a source that then went away (a deleted topic or
+/// file) stays outstanding, so its streak is kept until the next commit. All
+/// that costs is one longer wait, at most [`FAILURE_BACKOFF_CAP`], if another
+/// failure comes before any batch commits.
+fn next_failure_streak(streak: u32, failed: bool, committed: bool, outstanding: bool) -> u32 {
+    match (failed, committed) {
+        (true, true) => 1,
+        (true, false) => streak.saturating_add(1),
+        (false, true) => 0,
+        (false, false) if !outstanding => 0,
+        (false, false) => streak,
+    }
+}
 
 /// How long to wait after the `streak`-th consecutive cycle that failed a
 /// batch: the idle interval, doubling each time and capped, less up to a
@@ -9429,6 +9478,8 @@ mod tests {
         /// checksum the store sent with it (the `verification-failed` DR
         /// drill, readback leg).
         bad_reads: std::sync::Mutex<Vec<(String, usize)>>,
+        /// How long a read-back that fails takes to answer.
+        bad_read_delay: std::sync::Mutex<Duration>,
     }
 
     impl GatedObjects {
@@ -9439,6 +9490,7 @@ mod tests {
                 manifest_gates: std::sync::Mutex::new(Vec::new()),
                 refused: std::sync::Mutex::new(Vec::new()),
                 bad_reads: std::sync::Mutex::new(Vec::new()),
+                bad_read_delay: std::sync::Mutex::new(Duration::ZERO),
             })
         }
 
@@ -9598,6 +9650,8 @@ mod tests {
             expected: Option<ObjectChecksum<'_>>,
         ) -> Result<vtop_upload::VerificationResult, VtopError> {
             if self.read_fails(uri) {
+                let delay = *self.bad_read_delay.lock().unwrap();
+                tokio::time::sleep(delay).await;
                 return Ok(vtop_upload::VerificationResult::failed(
                     "stored content failed the checksum the store sent with it while it was \
                      read back: io error: streaming error (test)",
@@ -14434,6 +14488,278 @@ mod tests {
         );
         assert_eq!(batches[0].state, BatchState::SourceCommitted);
         assert_eq!(batches[0].record_count, Some(1));
+    }
+
+    #[test]
+    fn the_failure_streak_ends_with_a_commit_and_outlives_a_retry_under_way() {
+        // (streak, failed, committed, outstanding) -> next
+        for (streak, failed, committed, outstanding, want) in [
+            (0, true, false, true, 1),
+            (3, true, false, true, 4),
+            (3, true, false, false, 4),
+            (u32::MAX, true, false, true, u32::MAX),
+            (3, true, true, true, 1), // one stream fails, another commits
+            (0, true, true, true, 1),
+            (3, false, true, true, 0),
+            (3, false, true, false, 0),
+            (3, false, false, true, 3),  // being read or sent again
+            (3, false, false, false, 0), // nothing left to retry
+        ] {
+            assert_eq!(
+                next_failure_streak(streak, failed, committed, outstanding),
+                want,
+                "streak {streak}, failed {failed}, committed {committed}, outstanding \
+                 {outstanding}"
+            );
+        }
+    }
+
+    /// Wraps the file adapter to shape what follows a hand-back.
+    struct ShapedReplay {
+        inner: Box<dyn SourceAdapter>,
+        /// Read one record at a time, so a window takes several passes.
+        one_record: bool,
+        /// Read passes after each rewind that come back empty, as a Kafka
+        /// pass does while the fetch restarts after a seek.
+        empty_after_rewind: usize,
+        empty_left: usize,
+        /// A file that gains a line with each rewind.
+        grows: Option<std::path::PathBuf>,
+        /// Rewinds to grant before refusing every later one.
+        grants: usize,
+        refused: bool,
+        /// Passes begun since the first refusal.
+        passes_since_refusal: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ShapedReplay {
+        /// Put a wrapper that changes nothing around `engine`'s file adapter,
+        /// after `shape` has set what it should change.
+        fn install(engine: &mut Engine, shape: impl FnOnce(&mut Self)) {
+            let mut shaped = Self {
+                inner: engine.adapters.remove(&SourceType::File).unwrap(),
+                one_record: false,
+                empty_after_rewind: 0,
+                empty_left: 0,
+                grows: None,
+                grants: usize::MAX,
+                refused: false,
+                passes_since_refusal: Arc::default(),
+            };
+            shape(&mut shaped);
+            engine.adapters.insert(SourceType::File, Box::new(shaped));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for ShapedReplay {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            if self.refused {
+                self.passes_since_refusal.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.discover_sources().await
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            source: &DiscoveredSource,
+            max_records: usize,
+            max_bytes: usize,
+            max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            if self.empty_left > 0 {
+                self.empty_left -= 1;
+                return Ok(Vec::new());
+            }
+            let max_records = if self.one_record { 1 } else { max_records };
+            self.inner
+                .read_batch_candidates(source, max_records, max_bytes, max_wait)
+                .await
+        }
+        async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            self.inner.commit_progress(marker).await
+        }
+        async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if self.grants == 0 {
+                self.refused = true;
+                return Err(VtopError::Source("test: rewind refused".to_owned()));
+            }
+            self.grants -= 1;
+            self.empty_left = self.empty_after_rewind;
+            if let Some(path) = &self.grows {
+                let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                file.write_all(b"one more\n").unwrap();
+            }
+            self.inner.replay_from_marker(marker).await
+        }
+        fn committed_through(&self, marker: &ProgressMarker) -> Option<i128> {
+            self.inner.committed_through(marker)
+        }
+        fn source_type(&self) -> SourceType {
+            self.inner.source_type()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self.inner.as_any_mut()
+        }
+    }
+
+    /// An engine over `files` (name, content) whose store fails the read-back
+    /// of every object with `failing` in its key, `times` times.
+    async fn engine_on_a_failing_store(
+        dir: &std::path::Path,
+        files: &[(&str, &str)],
+        max_records: usize,
+        (failing, times): (&str, usize),
+    ) -> (Engine, Arc<GatedObjects>) {
+        let mut paths = Vec::new();
+        for (name, content) in files {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let mut cfg = file_config(
+            dir.join("work").to_str().unwrap(),
+            &format!("sqlite://{}", dir.join("state.db").display()),
+            paths,
+            "mock",
+        );
+        cfg.batching.max_records = max_records;
+        cfg.batching.idle_poll_interval_ms = 20;
+        let backend = GatedObjects::new();
+        backend.fail_reads(failing, times);
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = backend.clone();
+        (engine, backend)
+    }
+
+    /// The run loop until `done` says so of the ledger's rows, then a stop.
+    async fn run_loop_until(engine: &mut Engine, done: impl Fn(&[BatchRecord]) -> bool) {
+        let store = Arc::clone(&engine.store);
+        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
+        let driver = async {
+            while !done(&store.list_batches().await.unwrap()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.send("test-stop").unwrap();
+        };
+        // The final flush of a store that still fails is an error.
+        let (_, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(engine.run_until(ChannelShutdown(requests)), driver)
+        })
+        .await
+        .expect("the engine keeps retrying");
+    }
+
+    /// The backoff grows while a store keeps failing its verification, though
+    /// the failure of a batch is seen in a later cycle than the one that sent
+    /// it (#892), and starts over once a batch commits. Before, the cycle in
+    /// between reset it: the disaster-recovery drills counted about 140
+    /// attempts in a 20-second fault, 0.3 s apart to the end.
+    #[tokio::test]
+    async fn the_backoff_grows_while_the_store_fails_and_starts_over_after_a_commit() {
+        let files = [("in.log", "line 1\n")];
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _) =
+            engine_on_a_failing_store(dir.path(), &files, 1, ("", usize::MAX)).await;
+        // The fifth attempt has begun, so four have failed.
+        run_loop_until(&mut engine, |rows| rows.len() >= 5).await;
+        assert!(
+            engine.failure_streak >= 4,
+            "four attempts in a row failed and the streak is {}: a cycle that only sent the \
+             batch again ended it, so the backoff never grows",
+            engine.failure_streak
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _) = engine_on_a_failing_store(dir.path(), &files, 1, ("", 3)).await;
+        run_loop_until(&mut engine, |rows| {
+            rows.iter().any(|r| r.state == BatchState::SourceCommitted)
+        })
+        .await;
+        assert_eq!(engine.failure_streak, 0, "a commit ends the streak");
+    }
+
+    /// Reading a failed range again can take several passes, and the first
+    /// can come back empty (a Kafka fetch restarting after the seek). None of
+    /// them is a recovery, though nothing is in flight during them.
+    #[tokio::test]
+    async fn the_backoff_grows_though_the_reread_takes_more_than_one_pass() {
+        let mut reset = Vec::new();
+        for (case, one_record, empty_after_rewind) in [
+            ("the window is read over two passes", true, 0),
+            ("the pass after the rewind is empty", false, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let files = [("in.log", "line 1\nline 2\n")];
+            let (mut engine, _) =
+                engine_on_a_failing_store(dir.path(), &files, 2, ("", usize::MAX)).await;
+            ShapedReplay::install(&mut engine, |shaped| {
+                shaped.one_record = one_record;
+                shaped.empty_after_rewind = empty_after_rewind;
+            });
+            run_loop_until(&mut engine, |rows| rows.len() >= 5).await;
+            if engine.failure_streak < 4 {
+                reset.push((case, engine.failure_streak));
+            }
+        }
+        assert!(
+            reset.is_empty(),
+            "four attempts in a row failed, and a pass of the re-read ended the streak: {reset:?}"
+        );
+    }
+
+    /// The wait after a failure stops the whole loop. A stream that keeps
+    /// failing must not space out the rounds of one that commits beside it:
+    /// the healthy file here has one new line a round, and commits it in the
+    /// cycle that sees the other file fail again.
+    #[tokio::test]
+    async fn a_failing_stream_does_not_slow_a_healthy_one_down_to_the_backoff_cap() {
+        const ROUNDS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let files = [("failing.log", "line 1\n"), ("healthy.log", "line 1\n")];
+        let (mut engine, backend) =
+            engine_on_a_failing_store(dir.path(), &files, 1, ("failing.log", usize::MAX)).await;
+        // The healthy batch, sealed behind the failing one, has verified by
+        // the time that one's failure lets it commit.
+        *backend.bad_read_delay.lock().unwrap() = Duration::from_millis(50);
+        ShapedReplay::install(&mut engine, |shaped| {
+            shaped.grows = Some(dir.path().join("healthy.log"));
+        });
+        run_loop_until(&mut engine, |rows| {
+            let committed = |r: &&BatchRecord| r.state == BatchState::SourceCommitted;
+            rows.iter().filter(committed).count() >= ROUNDS
+        })
+        .await;
+        // One, or a little more where a slow machine let a round's failure
+        // and its commit fall into different cycles.
+        assert!(
+            engine.failure_streak <= 3,
+            "the healthy stream committed in each of {ROUNDS} rounds and the streak is {}: the \
+             wait doubles every round, up to a minute",
+            engine.failure_streak
+        );
+    }
+
+    /// An outage can end without a commit: here the rewind is refused, so the
+    /// failed range is never read again. With nothing left to retry the
+    /// streak ends, and the next failure, whenever it comes, waits as a first
+    /// one does.
+    #[tokio::test]
+    async fn a_streak_ends_when_nothing_is_left_to_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [("in.log", "line 1\n")];
+        let (mut engine, _) =
+            engine_on_a_failing_store(dir.path(), &files, 1, ("", usize::MAX)).await;
+        let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        ShapedReplay::install(&mut engine, |shaped| {
+            shaped.grants = 3;
+            shaped.passes_since_refusal = Arc::clone(&passes);
+        });
+        // The second pass after the refusal follows a complete one that had
+        // nothing to read.
+        run_loop_until(&mut engine, |_| passes.load(Ordering::SeqCst) >= 2).await;
+        assert_eq!(engine.failure_streak, 0, "nothing is left to retry");
     }
 
     /// An idle engine is asleep in the backoff between cycles; a stop must
