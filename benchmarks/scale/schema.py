@@ -110,6 +110,7 @@ ENVIRONMENT_KEYS = (
 #   vtopctl.released, .source  whether the binary is a published release's, and which file, image or commit
 #   host.shared                how the host is shared with others: no throughput is stated for such a run
 #   host.memory_limit_bytes    the cgroup limit the run was under
+#   conditions.low_open_files  the run was measured on purpose under a limit on open files the engine can reach
 LEDGER_KINDS = ("sqlite", "postgres")
 STORE_KINDS = ("localfs", "s3")
 

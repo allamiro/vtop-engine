@@ -419,6 +419,120 @@ def test_a_check_that_misses_a_file_fails_its_step(tmp_path, vtopctl, monkeypatc
     assert all(s["outcome"] != "skipped" and s["wall_seconds"] is not None for s in by_step.values())
 
 
+def test_a_step_that_left_a_file_unread_fails_though_it_exits_0(tmp_path, vtopctl, monkeypatch):
+    # Past the limit on open files the engine logs the files it could not open and goes on: every file is committed
+    # in the end, and an idle pass that read a part of them still prints `no records available`.
+    monkeypatch.setenv("SCALE_STUB_MODE", "unread")
+    code, run_dir = run_it(tmp_path, vtopctl, tiny_plan(points=((3, 256),)))
+    assert code == 1
+    loaded = schema.load_run(run_dir)
+    by_step = {s["step"]: s for s in loaded["steps"]}
+    assert {name for name, s in by_step.items() if s["outcome"] != "ok"} == {"archive", "idle_pass"}
+    assert by_step["idle_pass"]["detail"].startswith("nothing new to archive; 1 line(s) of its stderr report a failed")
+    assert "Too many open files" in by_step["archive"]["detail"]
+    # The archive did commit every file, so what follows has something to measure and the sizes are known.
+    assert loaded["points"][0]["ledger_rows"] == 3
+    with open(os.path.join(run_dir, "logs", "point-0-idle_pass.stderr"), encoding="utf-8") as handle:
+        assert "source read failed" in handle.read()
+
+
+def test_the_engine_still_says_what_the_harness_looks_for():
+    # Reworded in the engine, the line would no longer be found, and every step would pass again.
+    with open(os.path.join(harness.REPO, "crates", "vtop-cli", "src", "engine.rs"), encoding="utf-8") as handle:
+        assert f'"{harness._READ_FAILED[0].decode()}; skipping this cycle"' in handle.read()
+
+
+def test_a_long_stderr_keeps_its_start_and_its_end(tmp_path):
+    src, dest = tmp_path / "in", tmp_path / "logs" / "out"
+    kept = harness.STDERR_KEPT_BYTES
+    src.write_bytes(b"a" * kept + b"b" * 10 + b"c" * kept)
+    harness.keep_stderr(str(src), str(dest))
+    assert dest.read_bytes() == b"a" * kept + b"\n--- 10 bytes left out by the harness ---\n" + b"c" * kept
+    src.write_bytes(b"a" * 2 * kept)
+    harness.keep_stderr(str(src), str(dest))
+    assert dest.read_bytes() == b"a" * 2 * kept
+    # An empty one leaves no file: nothing was said.
+    src.write_bytes(b"")
+    harness.keep_stderr(str(src), str(tmp_path / "none"))
+    assert not (tmp_path / "none").exists()
+
+
+class FakeLimits:
+    RLIMIT_NOFILE, RLIM_INFINITY = 7, -1
+
+    def __init__(self, hard, ceiling=None):
+        self.hard, self.ceiling, self.soft = hard, ceiling, 1024
+
+    def getrlimit(self, _):
+        return self.soft, self.hard
+
+    def setrlimit(self, _, pair):
+        if self.ceiling is not None and pair[0] > self.ceiling:
+            raise ValueError("over the system's ceiling")
+        self.soft, hard = pair
+        assert hard == self.hard, "the hard limit is left as it is"
+
+
+@pytest.mark.parametrize(
+    "files, hard, ceiling, wanted, set_to",
+    [
+        (1_000_000, 1_048_576, None, None, 1_048_576),
+        (100_000, 524_288, None, None, 524_288),  # as near as the hard limit allows
+        (100_000, -1, None, None, 1_048_576),
+        (5_000, -1, 10_240, None, 6_024),  # macOS: unlimited, and yet refused
+        (100_000, 1_048_576, None, 1_024, 1_024),  # a low limit on purpose
+        (100_000, 65_536, None, None, None),  # above the soft limit's default and still below the file count
+        (100_000, 1_048_576, None, 2_000_000, None),
+        (100_000, -1, 10_240, None, None),
+    ],
+)
+def test_the_limit_on_open_files_is_above_the_file_count_or_the_run_is_refused(files, hard, ceiling, wanted, set_to):
+    limits = FakeLimits(hard, ceiling)
+    the_plan = tiny_plan(points=((10, 256), (files, 256)))
+    if set_to is None:
+        with pytest.raises(harness.Refused, match="limit on open files cannot be set to"):
+            harness.set_open_files(the_plan, wanted, limits)
+        assert limits.soft == 1024
+    else:
+        assert harness.set_open_files(the_plan, wanted, limits) == limits.soft == set_to
+
+
+@pytest.mark.parametrize("wanted", [-1, 0, 63])
+def test_a_limit_the_engine_cannot_start_under_is_refused(wanted):
+    # -1 is also setrlimit's "unlimited".
+    limits = FakeLimits(-1)
+    with pytest.raises(harness.Refused, match=f"--open-files {wanted}: at least 64"):
+        harness.set_open_files(tiny_plan(), wanted, limits)
+    assert limits.soft == 1024
+
+
+def test_the_measured_process_runs_under_the_recorded_limit(tmp_path):
+    # Read by the child itself, not by the harness that set it.
+    shim = tmp_path / "vtopctl"
+    shim.write_text(f'#!/bin/sh\nulimit -n >> "{tmp_path}/seen"\nexec "{sys.executable}" "{STUB}" "$@"\n')
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    results, work = tmp_path / "results", tmp_path / "work"
+    work.mkdir()
+    code = harness.run(tiny_plan(points=((3, 256),)), str(shim), str(results), "scale-x", str(work), open_files=2_000)
+    assert code == 0
+    assert set((tmp_path / "seen").read_text().split()) == {"2000"}
+    env = schema.load_run(str(results / "scale-x"))["environment"]
+    assert env["host"]["open_files_limit"] == 2_000 and "low_open_files" not in env["conditions"]
+    assert report.unread(env) is None
+
+
+def test_a_low_limit_on_purpose_is_marked_and_the_page_would_refuse_it(tmp_path, vtopctl):
+    # 1,000 is above the 3 files, and yet within what the engine needs beside them.
+    results, work = tmp_path / "results", tmp_path / "work"
+    work.mkdir()
+    code = harness.run(tiny_plan(points=((3, 256),)), vtopctl, str(results), "scale-x", str(work), open_files=1_000)
+    assert code == 0
+    env = schema.load_run(str(results / "scale-x"))["environment"]
+    said = "measured on purpose under 1000 open files, fewer than the 1027 the largest point may need"
+    assert env["conditions"]["low_open_files"].startswith(said)
+    assert report.unread(env).startswith(f"it was {said}")
+
+
 def stalled_archive(tmp_path, vtopctl, timeout, files=4):
     work = tmp_path / "work"
     harness.seed(str(work / "src"), files, 256, 2)

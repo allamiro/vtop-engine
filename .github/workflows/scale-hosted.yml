@@ -40,6 +40,12 @@ name: scale (hosted runner)
 #           the results with it. The scope needs OOMPolicy=continue: under
 #           systemd's default the kill of the engine also stops the harness,
 #           before it has written the point.
+#   files   the engine may hold a descriptor for every file of a pass, and past
+#           the limit it goes on without the files it could not open. The
+#           runner's soft limit is 1,024. prlimit sets 1,048,576 on
+#           systemd-run: a scope runs its command as a child of the caller,
+#           so it takes no LimitNOFILE= of its own and inherits this one. The
+#           harness records the limit and fails a step that left a file unread.
 #   disk    the points' files are kept, so a profile needs room for all of
 #           them. `run.py --dry-run --keep-work` states the most that can be:
 #           6.8 GiB and 1.4 million inodes for hosted-files, 20.1 GiB and 4.8
@@ -74,6 +80,10 @@ on:
         type: choice
         options: [localfs, s3]
         default: localfs
+      open_files:
+        description: "Leave empty. Or: a soft limit on open files to measure under on purpose. Low: never for the sizing page"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -107,8 +117,10 @@ jobs:
         env:
           RELEASE: ${{ inputs.release }}
           COMMIT: ${{ inputs.commit }}
+          OPEN_FILES: ${{ inputs.open_files }}
         run: |
           set -euo pipefail
+          [[ "$OPEN_FILES" =~ ^[0-9]*$ ]] || { echo "::error::open_files must be a number"; exit 1; }
           if [[ -n "$RELEASE" && -n "$COMMIT" ]] || [[ -z "$RELEASE$COMMIT" ]]; then
             echo "::error::give a release or a commit, and not both"
             exit 1
@@ -205,7 +217,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      RUN_ID: scale-${{ inputs.profile }}-${{ needs.binary.outputs.label }}-${{ inputs.ledger }}-${{ inputs.store }}-${{ github.run_number }}
+      RUN_ID: scale-${{ inputs.profile }}-${{ needs.binary.outputs.label }}-${{ inputs.ledger }}-${{ inputs.store }}${{ inputs.open_files != '' && format('-nofile{0}', inputs.open_files) || '' }}-${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -262,6 +274,7 @@ jobs:
           LEDGER: ${{ inputs.ledger }}
           STORE: ${{ inputs.store }}
           COMMIT: ${{ inputs.commit }}
+          OPEN_FILES: ${{ inputs.open_files }}
           SOURCE: ${{ needs.binary.outputs.source }}
           # LAB-ONLY credentials of the two servers above, on loopback.
           SCALE_POSTGRES_URL: postgres://vtop:vtop@127.0.0.1:5432/vtop
@@ -278,6 +291,9 @@ jobs:
           else
             args+=(--release "$SOURCE")
           fi
+          if [[ -n "$OPEN_FILES" ]]; then
+            args+=(--open-files "$OPEN_FILES")
+          fi
           if [[ "$LEDGER" == postgres ]]; then
             args+=(--ledger-note "the $POSTGRES_IMAGE container, its default settings")
           fi
@@ -286,6 +302,7 @@ jobs:
               --store-note "MinIO $(docker compose config --format json | jq -r '.services.minio.image | split(":")[1]'), built from source, one container limited to 1 GiB")
           fi
           sudo --preserve-env=SCALE_POSTGRES_URL,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY \
+            prlimit --nofile=1048576:1048576 \
             systemd-run --scope --quiet --collect --uid="$(id -u)" --gid="$(id -g)" \
             --property=MemoryMax=12G --property=MemorySwapMax=0 --property=OOMPolicy=continue \
             /usr/bin/python3 -u benchmarks/scale/run.py "${args[@]}"
