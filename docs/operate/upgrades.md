@@ -80,20 +80,22 @@ it, the first item below.
    an older epoch after a newer one, and it stays that way. From v0.12.2, a
    follower that has to refill across that point refuses the record and stays
    behind. The log of the follower itself says nothing. The range's leader
-   prints, at most once every 10 seconds: `warning: replica <node id> at
-   <address>: it refused a catch-up append from this leader's log (Fenced:
-   producer <id> epoch <n> is fenced: this replica's log already holds records
-   of its epoch <m>, so the leader took a stale session's record); the session
-   is retried (#881)`. The line can be missing while the leader still has the
-   record in its memory buffer. The sign that is always there is on the
-   leader's metrics: `vtop_broker_follower_durable_offset` for that follower
-   stands still while the range takes writes, and
-   `vtop_broker_follower_lag_records` grows. It does not recover by itself.
-   Stop that follower and rebuild it into a new, empty directory with
-   `vtopctl node repair --seal-tail` from the range's leader; the repair
-   copies the sealed segments as they are and does not repeat the check.
-   Records in the log are not changed or lost by this. It was found by reading
-   the code and has not been seen in operation. v2 ranges are not affected.
+   prints this, at most once every 10 seconds:
+
+    ```text
+    warning: replica <node id> at <address>: it refused a catch-up append from this leader's log (Fenced: producer <id> epoch <n> is fenced: this replica's log already holds records of its epoch <m>, so the leader took a stale session's record); the session is retried (#881)
+    ```
+
+    The line can be missing while the leader still has the record in its
+    memory buffer. The sign that is always there is on the leader's metrics:
+    `vtop_broker_follower_durable_offset` for that follower stands still while
+    the range takes writes, and `vtop_broker_follower_lag_records` grows. It
+    does not recover by itself. Stop that follower and rebuild it into a new,
+    empty directory with `vtopctl node repair --seal-tail` from the range's
+    leader; the repair copies the sealed segments as they are and does not
+    repeat the check. Records in the log are not changed or lost by this. It
+    was found by reading the code and has not been seen in operation. v2
+    ranges are not affected.
 
 **What does not repair itself.** A replica already marked broken (its epoch
 history was marked by a failed write) still needs `vtopctl node repair`
