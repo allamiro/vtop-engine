@@ -2173,6 +2173,24 @@ impl MetaStateMachine {
     pub fn apply(&mut self, apply_index: u64, command: &MetadataCommand) -> MetadataResponse {
         let request_id = command.envelope().request_id;
         if let Some(original) = self.dedup_responses.get(&request_id) {
+            // A membership change runs outside the state machine, so a
+            // repeated intent is not harmless the way a repeated command is:
+            // the leader starts the change on this answer. It is answered as
+            // a retry only when it is one, and rejected otherwise (review of
+            // #1014). A rejection is not remembered: the id keeps its answer.
+            if let MetadataCommand::Attributed {
+                attribution,
+                subject,
+            } = command
+            {
+                if let MetadataCommand::MembershipIntent { change, .. } = &**subject {
+                    if let Some(Err(why)) =
+                        self.membership_intent_retry(request_id, &attribution.actor, change)
+                    {
+                        return MetadataResponse::Rejected(MetadataError::invalid_transition(why));
+                    }
+                }
+            }
             return original.clone();
         }
         let response = match command {
@@ -2207,37 +2225,64 @@ impl MetaStateMachine {
         response
     }
 
-    /// Whether the membership intent this replica's tail holds at
-    /// `apply_index` is `request_id`'s and asked for `change` (#706, level
-    /// 10). `None` when the tail holds no intent there: never recorded, or
-    /// evicted past [`AUDIT_TAIL_ENTRIES`].
+    /// Whether `actor` asking for `change` under `request_id` repeats the
+    /// membership intent recorded under that id (#706, level 10). `None` when
+    /// the id is unused as far as this state knows; the index the intent is
+    /// recorded at when this is a retry of it; otherwise why it is not one.
     ///
-    /// Why it exists: the dedup table answers a reused request id with the
-    /// first intent's response whatever the change, and the change itself
-    /// runs outside the state machine. A leader that took that answer as
-    /// "recorded" would start a change no intent names. The digest is over
-    /// the whole intent, envelope included, so it is rebuilt here with the
-    /// recorded envelope (the retry stamped its own `issued_at_ms`).
-    pub fn recorded_membership_intent_matches(
+    /// The dedup table is keyed by request id alone, and the change itself
+    /// runs outside the state machine: a leader that took any answer for a
+    /// used id as "recorded" would run a change the tail attributes to
+    /// someone else, or to nobody. So a retry has the recorded actor and the
+    /// recorded change, and no intent was recorded after it: re-running an
+    /// older change would leave the newest intent naming voters that are no
+    /// longer the ones in force (review of #1014).
+    ///
+    /// A function of the replicated state, so apply judges by it, and the
+    /// leader judges by it first to refuse before anything is proposed. The
+    /// refusal names no other actor. It must fit an error's bounded detail.
+    pub fn membership_intent_retry(
         &self,
-        apply_index: u64,
         request_id: Uuid,
+        actor: &crate::command::CommandActor,
         change: &crate::command::MembershipChange,
-    ) -> Option<bool> {
-        let entry = match self
-            .records
-            .get(&MetaKey::AuditEntry { apply_index }.encode())
-        {
-            Some(MetaValue::AuditEntry(entry))
-                if matches!(entry.subject, AuditSubject::MembershipIntent { .. }) =>
-            {
-                entry
-            }
-            _ => return None,
+    ) -> Option<Result<u64, String>> {
+        let answered = self.dedup_responses.get(&request_id)?;
+        let recorded = match answered {
+            MetadataResponse::Ack { generation } => self
+                .records
+                .get(
+                    &MetaKey::AuditEntry {
+                        apply_index: *generation,
+                    }
+                    .encode(),
+                )
+                .and_then(|value| match value {
+                    MetaValue::AuditEntry(entry)
+                        if entry.request_id == request_id
+                            && matches!(entry.subject, AuditSubject::MembershipIntent { .. }) =>
+                    {
+                        Some((*generation, entry))
+                    }
+                    _ => None,
+                }),
+            _ => None,
         };
-        if entry.request_id != request_id {
-            return Some(false);
+        let Some((index, entry)) = recorded else {
+            return Some(Err(format!(
+                "request {request_id} was already used, and the audit tail holds no membership \
+                 change under it: it was another command, or its entry has left the tail. Send a \
+                 new request id"
+            )));
+        };
+        if entry.attribution.actor != *actor {
+            return Some(Err(format!(
+                "request {request_id} already recorded another caller's membership change at log \
+                 index {index}. Send a new request id"
+            )));
         }
+        // The digest is over the whole intent, envelope included, so it is
+        // rebuilt with the recorded envelope (a retry stamps its own time).
         let asked = MetadataCommand::MembershipIntent {
             env: crate::command::CommandEnvelope {
                 request_id,
@@ -2245,11 +2290,44 @@ impl MetaStateMachine {
             },
             change: change.clone(),
         };
-        Some(
-            attributed_subject(&asked).is_some_and(|(what, digest)| {
-                what == entry.subject && digest == entry.subject_digest
-            }),
-        )
+        if attributed_subject(&asked) != Some((entry.subject, entry.subject_digest)) {
+            return Some(Err(format!(
+                "request {request_id} already recorded a different membership change at log index \
+                 {index}. Send a new request id"
+            )));
+        }
+        if self
+            .audit_tail_after(index)
+            .any(|(_, later)| matches!(later.subject, AuditSubject::MembershipIntent { .. }))
+        {
+            return Some(Err(format!(
+                "request {request_id} was recorded at log index {index}, and another membership \
+                 change was asked for after it. Send a new request id"
+            )));
+        }
+        Some(Ok(index))
+    }
+
+    /// What the entry holding `command` at `index` was answered, for its
+    /// applied record written again from the log: the dedup table's answer,
+    /// or `None` when that is not known to be this entry's.
+    ///
+    /// A membership intent's own answer is its own index. Any other answer
+    /// is the first use of the request id, and whether this entry was a
+    /// retry or a refused reuse depended on the state it was applied to,
+    /// which has moved on: a refusal must never be written again as a
+    /// success (review of #1014).
+    pub fn replayed_response(
+        &self,
+        index: u64,
+        command: &MetadataCommand,
+    ) -> Option<&MetadataResponse> {
+        let answer = self.applied_response(command.envelope().request_id)?;
+        let intent = matches!(command.subject(), MetadataCommand::MembershipIntent { .. });
+        if intent && *answer != (MetadataResponse::Ack { generation: index }) {
+            return None;
+        }
+        Some(answer)
     }
 
     /// The tail of attributed commands, oldest first (#706): at most
@@ -12541,10 +12619,10 @@ mod attributed_tail_tests {
         );
         assert_ne!(second.subject_digest, entry.subject_digest);
 
-        // A retry of the same request, whoever sends it, is answered from
-        // the dedup table and records nothing.
-        let retried = machine.apply(4, &by("ops-mallory", add));
-        assert_eq!(retried, MetadataResponse::Ack { generation: 2 });
+        // A retry of the same request by the same actor is answered from the
+        // dedup table and records nothing.
+        let retried = machine.apply(4, &by("ops-bob", change));
+        assert_eq!(retried, MetadataResponse::Ack { generation: 3 });
         assert_eq!(machine.audit_tail().count(), 2);
 
         // The tail travels in a snapshot, intents included.
@@ -12561,6 +12639,102 @@ mod attributed_tail_tests {
             MetadataResponse::Rejected(MetadataError::InvalidTransition(_))
         ));
         assert_eq!(bare.audit_tail().count(), 0);
+    }
+
+    /// Review of #1014: a used request id answers a membership intent as
+    /// recorded only when the same actor repeats the same change and no
+    /// later intent replaced it. Anything else is rejected, records nothing
+    /// and leaves the id's answer as it was, and the judgement a leader makes
+    /// before it proposes is the one apply makes.
+    #[test]
+    fn a_reused_request_id_is_a_retry_only_for_its_own_actor_and_change() {
+        use crate::command::MembershipChange;
+        let voters = |voters: Vec<u64>| MembershipChange::ChangeMembership {
+            voters,
+            retain_removed_as_learners: false,
+        };
+        let refused = |machine: &mut MetaStateMachine,
+                       index: u64,
+                       actor: &str,
+                       request: u128,
+                       change: MembershipChange,
+                       because: &str| {
+            let before = machine.clone();
+            let judged = machine
+                .membership_intent_retry(
+                    Uuid::from_u128(request),
+                    &CommandActor::Named(actor.to_owned()),
+                    &change,
+                )
+                .expect("the id is used")
+                .expect_err("not a retry");
+            assert!(judged.contains(because), "{judged}");
+            assert!(judged.ends_with("Send a new request id"), "{judged}");
+            match machine.apply(index, &by(actor, intent(request, change))) {
+                MetadataResponse::Rejected(MetadataError::InvalidTransition(why)) => {
+                    assert_eq!(why, judged, "cut short, or judged differently");
+                }
+                other => panic!("{actor} reused request {request}: {other:?}"),
+            }
+            assert_eq!(*machine, before, "a refusal changed the state");
+        };
+
+        let mut machine = MetaStateMachine::new();
+        let first = voters(vec![1, 2, 3]);
+        let alice = CommandActor::Named("ops-alice".to_owned());
+        let id = Uuid::from_u128(2);
+        assert_eq!(machine.membership_intent_retry(id, &alice, &first), None);
+        machine.apply(1, &by("ops-alice", intent(2, first.clone())));
+        assert_eq!(
+            machine.membership_intent_retry(id, &alice, &first),
+            Some(Ok(1))
+        );
+        // The retry stamps its own time: still the same request.
+        let mut later = intent(2, first.clone());
+        if let MetadataCommand::MembershipIntent { env, .. } = &mut later {
+            env.issued_at_ms += 5_000;
+        }
+        assert_eq!(
+            machine.apply(2, &by("ops-alice", later)),
+            MetadataResponse::Ack { generation: 1 }
+        );
+
+        let another = "another caller's membership change";
+        refused(&mut machine, 3, "ops-bob", 2, first.clone(), another);
+        let different = "a different membership change";
+        refused(
+            &mut machine,
+            4,
+            "ops-alice",
+            2,
+            voters(vec![1, 2]),
+            different,
+        );
+
+        // Another command's id is no intent's.
+        machine.apply(5, &by("ops-alice", register(7, 10)));
+        let none = "holds no membership change under it";
+        refused(&mut machine, 6, "ops-alice", 7, first.clone(), none);
+
+        // A command in between replaces nothing; an intent does.
+        assert_eq!(
+            machine.membership_intent_retry(id, &alice, &first),
+            Some(Ok(1))
+        );
+        machine.apply(7, &by("ops-bob", intent(3, voters(vec![1, 2, 4]))));
+        let after = "asked for after it";
+        refused(&mut machine, 8, "ops-alice", 2, first.clone(), after);
+
+        // Evicted from the tail, the recorded intent can no longer be
+        // compared, while the dedup table still knows the id.
+        let mut machine = MetaStateMachine::new();
+        machine.apply(1, &by("ops-alice", intent(2, first.clone())));
+        for n in 0..AUDIT_TAIL_ENTRIES as u64 {
+            let at = n + 2;
+            machine.apply(at, &by("ops-alice", register(1_000 + u128::from(n), 10)));
+        }
+        let end = AUDIT_TAIL_ENTRIES as u64 + 2;
+        refused(&mut machine, end, "ops-alice", 2, first, none);
     }
 
     /// #706: a tail record of an intent round trips, and an operation this

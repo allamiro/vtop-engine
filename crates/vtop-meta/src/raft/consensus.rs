@@ -14,7 +14,9 @@ use crate::raft::observation::{RaftObservation, RaftServerState};
 use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use crate::state::MetaValue;
-use crate::transport::admin::{AdminHandler, ClusterChangeDone, ProposalCaller};
+use crate::transport::admin::{
+    AdminHandler, ClusterChangeDone, ClusterChangeFailed, ProposalCaller,
+};
 use crate::transport::wire::{
     AdminClusterChange, AdminMembershipResponse, AdminProposeResponse, AdminStatusResponse,
     TransportError, TransportResult, WireLogId,
@@ -357,10 +359,21 @@ impl OpenraftConsensus {
     /// If the intent commits and the change then fails (or this leader loses
     /// office in between), the tail holds an intent with no membership entry
     /// after it: who asked is still true, and the endpoint's record and the
-    /// absence of the entry say the change did not happen. A retry with the
-    /// same request id records the intent once (the dedup table) and starts
-    /// the change again; the same request id with a different change is
-    /// refused, and nothing is started.
+    /// absence of the entry say the change did not happen.
+    ///
+    /// A retry (the same request id, actor and change, with no later intent)
+    /// starts the change again under the intent already recorded, and any
+    /// other use of a used id is refused, before anything is proposed when
+    /// this leader can see it and by the state machine when it cannot
+    /// ([`MetaStateMachine::membership_intent_retry`]).
+    ///
+    /// The level and the recorded intents are read behind a read fence: a
+    /// leader that has not yet applied what was committed before its term
+    /// could still read 9 after the raise to 10, and would run a change that
+    /// names nobody. Without a quorum there is no fence and the change is
+    /// refused; it could not have committed either (review of #1014).
+    ///
+    /// [`MetaStateMachine::membership_intent_retry`]: crate::state::MetaStateMachine::membership_intent_retry
     async fn record_membership_intent(
         &self,
         change: crate::command::MembershipChange,
@@ -371,6 +384,18 @@ impl OpenraftConsensus {
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
         };
+        let operation = change.operation_name();
+        match Consensus::read_index(self).await {
+            Ok(_) => {}
+            Err(error @ ConsensusError::NotLeader { .. }) => return Err(to_transport_error(error)),
+            Err(error) => {
+                return Err(TransportError::Refused(format!(
+                    "{operation} was not started: this leader could not confirm that it has \
+                     applied everything committed before it ({error}). Membership is unchanged. \
+                     Retry once a majority of the metadata voters is reachable"
+                )))
+            }
+        }
         let enabled = store.with_storage(|storage| storage.state().feature_level());
         if enabled < MEMBERSHIP_INTENT_FEATURE_LEVEL {
             return Ok(None);
@@ -381,16 +406,34 @@ impl OpenraftConsensus {
                 leader: metrics.current_leader.map(MetaNodeId),
             }));
         }
-        let operation = change.operation_name();
-        let asked = change.clone();
-        let request_id_sent = request_id.unwrap_or_else(Uuid::new_v4);
+        let attribution = self
+            .attribution_of(caller, metrics.id)
+            .map_err(to_transport_error)?;
+        // A used request id is judged here first, so a refused one writes no
+        // entry and no applied record on any replica, and a retry writes no
+        // second intent. Apply judges again: a use that is in flight now is
+        // not visible here.
+        if let Some(id) = request_id {
+            let used = store.with_storage(|storage| {
+                storage
+                    .state()
+                    .membership_intent_retry(id, &attribution.actor, &change)
+            });
+            match used {
+                None => {}
+                Some(Ok(recorded)) => return Ok(Some(recorded)),
+                Some(Err(why)) => {
+                    return Err(TransportError::Refused(format!(
+                        "{operation} was not started: {why}. Membership is unchanged"
+                    )))
+                }
+            }
+        }
         let intent = MetadataCommand::Attributed {
-            attribution: self
-                .attribution_of(caller, metrics.id)
-                .map_err(to_transport_error)?,
+            attribution,
             subject: Box::new(MetadataCommand::MembershipIntent {
                 env: CommandEnvelope {
-                    request_id: request_id_sent,
+                    request_id: request_id.unwrap_or_else(Uuid::new_v4),
                     issued_at_ms: self.leader_now_ms(),
                 },
                 change,
@@ -407,42 +450,13 @@ impl OpenraftConsensus {
                     receipt.log_id.index
                 ))),
                 // The state machine answers an intent with the index it is
-                // recorded at. A retry under the same request id is answered
-                // from the dedup table with the FIRST intent's index, and
-                // its own entry records nothing (review of #1014): the index
-                // the endpoint names must be the recorded one, or it joins
-                // no replica's record.
+                // recorded at. For a retry that raced its first attempt here
+                // that is the FIRST intent's index, not this entry's, which
+                // records nothing: the endpoint must name the recorded one,
+                // or its record joins no replica's (review of #1014).
                 MetadataResponse::Ack {
                     generation: recorded,
-                } if recorded == receipt.log_id.index => Ok(Some(recorded)),
-                MetadataResponse::Ack {
-                    generation: recorded,
-                } => {
-                    // A dedup hit. The table is keyed by request id alone, so
-                    // the recorded intent may name another change; the change
-                    // runs outside the state machine, so starting this one
-                    // would leave it with no intent (review of #1014).
-                    let request_id = request_id_sent;
-                    let matches = store.with_storage(|storage| {
-                        storage
-                            .state()
-                            .recorded_membership_intent_matches(recorded, request_id, &asked)
-                    });
-                    match matches {
-                        Some(true) => Ok(Some(recorded)),
-                        Some(false) => Err(TransportError::Refused(format!(
-                            "{operation} was not started: request {request_id} already \
-                             recorded a different membership change at log index {recorded}. \
-                             Membership is unchanged. Send a new change with a new request id"
-                        ))),
-                        None => Err(TransportError::Refused(format!(
-                            "{operation} was not started: request {request_id} was already \
-                             used at log index {recorded}, and that entry has left the audit \
-                             tail, so this change cannot be shown to be the one it recorded. \
-                             Membership is unchanged. Retry with a new request id"
-                        ))),
-                    }
-                }
+                } => Ok(Some(recorded)),
                 other => Err(TransportError::Refused(format!(
                     "{operation} was not started: its audit entry at log index {} was \
                      answered with {other:?}, not with the index it was recorded at. \
@@ -1788,7 +1802,7 @@ impl AdminHandler for OpenraftConsensus {
         change: AdminClusterChange,
         request_id: Option<Uuid>,
         caller: &ProposalCaller,
-    ) -> TransportResult<ClusterChangeDone> {
+    ) -> Result<ClusterChangeDone, ClusterChangeFailed> {
         use crate::command::MembershipChange;
         if let AdminClusterChange::AddLearner(request) = &change {
             self.refuse_learner_past_the_bound(request.node_id)?;
@@ -1800,9 +1814,14 @@ impl AdminHandler for OpenraftConsensus {
             AdminClusterChange::AddLearner(request) => Some(MembershipChange::AddLearner {
                 node_id: request.node_id,
             }),
+            // The voters as Raft will apply them, a sorted set: recorded in
+            // the client's order, a retry that orders them differently would
+            // read as a different change (review of #1014).
             AdminClusterChange::ChangeMembership(request) => {
+                let voters: std::collections::BTreeSet<u64> =
+                    request.voters.iter().copied().collect();
                 Some(MembershipChange::ChangeMembership {
-                    voters: request.voters.clone(),
+                    voters: voters.into_iter().collect(),
                     retain_removed_as_learners: request.retain_removed_as_learners,
                 })
             }
@@ -1814,9 +1833,18 @@ impl AdminHandler for OpenraftConsensus {
             }
             None => None,
         };
-        let mut done = AdminHandler::cluster_change(self, change).await?;
-        done.intent_log_index = intent_log_index;
-        Ok(done)
+        match AdminHandler::cluster_change(self, change).await {
+            Ok(mut done) => {
+                done.intent_log_index = intent_log_index;
+                Ok(done)
+            }
+            // The intent stays in the log: the endpoint's record of the
+            // failure names it, or nothing joins the two (review of #1014).
+            Err(error) => Err(ClusterChangeFailed {
+                error,
+                intent_log_index,
+            }),
+        }
     }
 
     async fn cluster_change(
