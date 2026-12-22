@@ -187,7 +187,9 @@ jobs:
             # vtop-state; vtop-cli only calls it), a restore and the engine's
             # recovery on PostgreSQL. vtop-cli has no code behind its
             # `postgres` feature (it only turns on vtop-state's), so its
-            # Cargo.toml and the two test files are what it adds here. Not
+            # Cargo.toml, the test files, the ledger rows' creation time
+            # (#714) and the page whose PostgreSQL query a test runs are what
+            # it adds here. Not
             # vtop-cli's whole closure: that put the legs, each building
             # vtopctl, on nearly every Rust PR. A change elsewhere in the
             # closure is tested on every major by the nightly run of
@@ -198,7 +200,10 @@ jobs:
               - 'crates/vtop-core/**'
               - 'crates/vtop-surface/**'
               - 'crates/vtop-cli/Cargo.toml'
+              - 'crates/vtop-cli/src/row_stamps.rs'
+              - 'crates/vtop-cli/tests/clock_steps.rs'
               - 'crates/vtop-cli/tests/postgres_migrate_restore.rs'
+              - 'docs/operate/troubleshooting.md'
               - 'tests/integration_state_recovery.rs'
               - 'Cargo.toml'
               - 'Cargo.lock'

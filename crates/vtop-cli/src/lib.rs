@@ -20,6 +20,7 @@ pub mod otel;
 mod rebuild;
 mod receipts;
 pub mod report;
+pub mod row_stamps;
 pub mod scrub;
 pub mod segment_tools;
 mod spans;

@@ -134,6 +134,23 @@ pub(crate) fn canonical_created_at(s: &str) -> String {
         .unwrap_or_else(|_| s.to_owned())
 }
 
+/// [`StateStore::newest_created_at`] from the text a store answered.
+pub(crate) fn parse_newest_created_at(
+    newest: Option<String>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+    let Some(newest) = newest else {
+        return Ok(None);
+    };
+    match chrono::DateTime::parse_from_rfc3339(&newest) {
+        Ok(at) => Ok(Some(at.with_timezone(&chrono::Utc))),
+        Err(e) => Err(VtopError::State(format!(
+            "the latest created_at in the ledger is {newest:?}, which is not a time ({e}); no \
+             release writes such a value, so the row was changed by hand. Correct it to the time \
+             the row was created and start again"
+        ))),
+    }
+}
+
 /// Refuse an insert in any state but BATCHING, before any SQL runs (#625).
 /// Every later write goes through the state machine; the insert is the one
 /// that does not, so a row born VERIFIED could be committed without ever
@@ -295,6 +312,17 @@ pub trait StateStore: Send + Sync {
     /// before and after any prune.
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError>;
 
+    /// The latest `created_at` of any row, in any state; `None` for a ledger
+    /// with no row (#714). An engine reads it once, before it writes its
+    /// first row, and stamps no row at or below it: the restart cursors and
+    /// history pruning rank rows by `created_at`, so a row stamped below an
+    /// older one, by a clock that was set back, would not count as newer.
+    ///
+    /// A stored value that is not a time (no release writes one) is an error,
+    /// not "no row": the engine would stamp rows below others without saying
+    /// so.
+    async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError>;
+
     /// The newest committed batch of EACH FILE (inode) that has lived at each
     /// path, computed in the store like [`StateStore::committed_cursors`]:
     /// newest by `(created_at, batch_id)`, the order the windows were read and
@@ -402,7 +430,9 @@ pub trait StateStore: Send + Sync {
     /// newest row's end), every committed row of it, since the overlap that
     /// marks a truncation is read from those rows - so [`StateStore::committed_cursors`] and
     /// [`StateStore::committed_kafka_offsets`] return identical answers
-    /// before and after any prune. [`StateStore::max_committed_end_bytes`]
+    /// before and after any prune. A store that also keeps the order its rows
+    /// were written in (SQLite) retains the row that is newest in that order
+    /// as well, where the two differ (#714). [`StateStore::max_committed_end_bytes`]
     /// is not prune-invariant: the highest end byte can belong to an older
     /// generation of the file, which is exactly the row a restart must not
     /// resume from.
@@ -591,6 +621,11 @@ mod tests {
         }
         async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
             self.0.committed_kafka_offsets().await
+        }
+        async fn newest_created_at(
+            &self,
+        ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+            self.0.newest_created_at().await
         }
         async fn committed_cursors_by_file(
             &self,

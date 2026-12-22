@@ -278,6 +278,8 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
         prefix_digest: prefix
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
+        // No order but `created_at` is kept here (#714).
+        passed_over: None,
     })
 }
 
@@ -1053,9 +1055,21 @@ impl StateStore for PgStateStore {
                     topic_id,
                     end_offset: end?,
                     newest_end,
+                    passed_over: None,
                 })
             })
             .collect())
+    }
+
+    async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+        // Text order is time order (`canonical_created_at`); compared as
+        // bytes, whatever the database's collation.
+        let newest: Option<String> =
+            sqlx::query_scalar("SELECT MAX(created_at COLLATE \"C\") FROM batches")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+        crate::store::parse_newest_created_at(newest)
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {

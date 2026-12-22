@@ -322,6 +322,15 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_time ON audit_events(time);
 /// (quadratic in the history). Every connection creates the index, so it
 /// exists.
 ///
+/// "Newer" is newer in BOTH orders the file keeps, the one of `created_at`
+/// and the one the rows were written in (`rowid`), and a row of a known topic
+/// id needs such a row too (#714). An engine stamped by a clock that was set
+/// back wrote rows below older ones, and the row the restart must read is then
+/// the newest in one order only: neither order's newest row is ever deleted,
+/// so the readers still see that the two disagree. Where they agree, as they
+/// do for every row of an engine that stamps no row below another, this
+/// deletes what it always did. The `+` keeps the probe on its index.
+///
 /// A SUPERSEDED row (?4, #567) is deletable on age alone: it is never the
 /// row a restart cursor is read from, so nothing has to survive it.
 macro_rules! prune_predicate_sql {
@@ -385,6 +394,21 @@ macro_rules! prune_predicate_sql {
                       AND json_extract(w.progress_end_json, '$.topic_id') \
                         = json_extract(b.progress_end_json, '$.topic_id') \
                     ORDER BY w.created_at DESC, w.batch_id DESC LIMIT 1) \
+              AND EXISTS ( \
+                SELECT 1 FROM batches n INDEXED BY idx_batches_kafka_id_newest \
+                WHERE n.state = ?1 \
+                  AND n.source_type = 'kafka' \
+                  AND json_extract(n.progress_end_json, '$.topic') \
+                      = json_extract(b.progress_end_json, '$.topic') \
+                  AND json_extract(n.progress_end_json, '$.partition') \
+                      = json_extract(b.progress_end_json, '$.partition') \
+                  AND json_extract(n.progress_end_json, '$.consumer_group') \
+                      = json_extract(b.progress_end_json, '$.consumer_group') \
+                  AND json_extract(n.progress_end_json, '$.topic_id') \
+                      = json_extract(b.progress_end_json, '$.topic_id') \
+                  AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
+                  AND +n.rowid > b.rowid \
+              ) \
               WHEN b.source_type = 'kafka' THEN EXISTS ( \
                 SELECT 1 FROM batches n \
                 WHERE n.state = ?1 \
@@ -397,6 +421,7 @@ macro_rules! prune_predicate_sql {
                       = json_extract(b.progress_end_json, '$.consumer_group') \
                   AND json_extract(n.progress_end_json, '$.topic_id') IS NULL \
                   AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
+                  AND +n.rowid > b.rowid \
               ) \
               ELSE EXISTS ( \
                 SELECT 1 FROM batches n \
@@ -409,6 +434,7 @@ macro_rules! prune_predicate_sql {
                   AND json_extract(n.progress_end_json, '$.consumer_group') \
                       IS json_extract(b.progress_end_json, '$.consumer_group') \
                   AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
+                  AND +n.rowid > b.rowid \
               ) END))"
     };
 }
@@ -496,7 +522,123 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
         prefix_digest: prefix
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
+        passed_over: None,
     })
+}
+
+/// One cursor per path, or per file where the query tells files apart
+/// (`by_file`), each path's together, the one a restart resumes from first.
+/// From the rows a cursor query answered, by path and newest `created_at`
+/// first: of each path or file its newest row by `(created_at, batch_id)`, and
+/// the one written last (`rowid`) where that is another.
+///
+/// The two are one row unless an engine stamped its rows with a clock that was
+/// set back (#714): the row written last is then the true cursor, and by
+/// `created_at` it is not the newest ([`cursor_of_two`]). The path's next
+/// commit is the newest in both orders and ends the disagreement.
+///
+/// A row that cannot be read as a cursor leaves its path or file with none, so
+/// the file is read from the start.
+fn cursors_of(rows: &[sqlx::sqlite::SqliteRow], by_file: bool) -> Vec<CommittedCursor> {
+    use std::collections::hash_map::Entry;
+    struct Newest {
+        path: Option<String>,
+        cursor: Option<CommittedCursor>,
+        written: i64,
+    }
+    let mut found: Vec<Newest> = Vec::new();
+    // A path's rows are together, but not a file's.
+    let mut at = std::collections::HashMap::new();
+    for row in rows {
+        let (path, cursor): (Option<String>, _) = (row.get("path"), committed_cursor_of(row));
+        let inode: Option<String> = if by_file { row.get("inode") } else { None };
+        let written = row.get("written");
+        match at.entry((path.clone(), inode)) {
+            Entry::Vacant(first) => {
+                first.insert(found.len());
+                found.push(Newest {
+                    path,
+                    cursor,
+                    written,
+                });
+            }
+            Entry::Occupied(first) => {
+                let newest = &mut found[*first.get()];
+                newest.cursor = newest
+                    .cursor
+                    .take()
+                    .zip(cursor)
+                    .map(|(a, b)| cursor_of_two(a, b));
+                newest.written = written;
+            }
+        }
+    }
+    let mut cursors = Vec::new();
+    for files in found.chunk_by_mut(|a, b| a.path == b.path) {
+        // The file of the row written last is the path's newest, also where
+        // `created_at` names another file's row.
+        let last = (0..files.len()).max_by_key(|i| files[*i].written);
+        if let Some(last) = last.filter(|last| *last > 0) {
+            let by_time = files[0].cursor.as_ref().map(|c| c.end_byte);
+            files[..=last].rotate_right(1);
+            if let Some(cursor) = &mut files[0].cursor {
+                cursor.passed_over = by_time;
+            }
+        }
+        cursors.extend(files.iter_mut().filter_map(|f| f.cursor.take()));
+    }
+    cursors
+}
+
+/// The cursor from the two rows that are each the newest in one order.
+///
+/// Rows of one content (the same inode and first page): the LOWER end. SQLite
+/// does not promise that a rebuilt file keeps its rowids, so neither order is
+/// trusted alone; the true end is one of the two, and what is read again from
+/// the lower one is archived twice, never skipped.
+///
+/// Rows of two contents: the row written last, whatever it ends at. The other
+/// one's end belongs to content that is gone, and where the file now at the
+/// path looks like it (its inode number used again, the same first page) that
+/// end, higher or lower, would skip what was never read. A file that is not
+/// the one of the row written last is read from its start.
+fn cursor_of_two(by_time: CommittedCursor, by_writing: CommittedCursor) -> CommittedCursor {
+    let one_content = by_time.inode == by_writing.inode
+        && by_time.content_fingerprint == by_writing.content_fingerprint;
+    let (cursor, other) = if one_content && by_time.end_byte < by_writing.end_byte {
+        (by_time, by_writing)
+    } else {
+        (by_writing, by_time)
+    };
+    CommittedCursor {
+        passed_over: Some(other.end_byte),
+        ..cursor
+    }
+}
+
+/// Where one (topic, partition, consumer group, topic id) resumes, from what
+/// the ledger's two orders of its rows say (#714; as [`cursors_of`]).
+struct KafkaEnds {
+    /// The id is known and its log was never cut short: the highest end is
+    /// the answer, whatever the order of its rows.
+    ordered: bool,
+    highest: i64,
+    /// The end of the newest row by `(created_at, batch_id)`, and of the one
+    /// written last.
+    by_time: i64,
+    by_writing: i64,
+}
+
+impl KafkaEnds {
+    /// The last archived offset, and the higher one passed over for it.
+    fn resume(&self) -> (i64, Option<i64>) {
+        if self.ordered {
+            return (self.highest, None);
+        }
+        let end = self.by_time.min(self.by_writing);
+        let other = self.by_time.max(self.by_writing);
+        (end, (other > end).then_some(other))
+    }
 }
 
 impl SqliteStateStore {
@@ -718,7 +860,8 @@ impl SqliteStateStore {
     }
 }
 
-/// The resume answers of `committed_kafka_offsets`; see the method.
+/// The resume answers of `committed_kafka_offsets`; see the method, and
+/// [`KafkaEnds`] for what is made of the ends of each.
 const COMMITTED_KAFKA_OFFSETS_SQL: &str =
     "WITH committed AS ( \
                  SELECT json_extract(progress_end_json, '$.topic') AS topic, \
@@ -730,7 +873,7 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                             CAST(json_extract(progress_end_json, '$.start_offset') AS INTEGER)) \
                             AS start_offset, \
                         CAST(json_extract(progress_end_json, '$.end_offset') AS INTEGER) AS end_offset, \
-                        created_at, batch_id \
+                        created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), ordered AS ( \
                  SELECT topic, part, grp, tid, start_offset, \
@@ -739,9 +882,19 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                             ORDER BY start_offset, end_offset, batch_id \
                             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_max \
                  FROM committed WHERE tid IS NOT NULL \
+             ), set_back AS ( \
+                 SELECT topic, part, grp, tid, created_at, end_offset, \
+                        MAX(created_at) OVER earlier AS prior_created, \
+                        MAX(end_offset) OVER earlier AS prior_end \
+                 FROM committed WHERE tid IS NOT NULL \
+                 WINDOW earlier AS ( \
+                     PARTITION BY topic, part, grp, tid ORDER BY written \
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) \
              ), broken AS ( \
-                 SELECT DISTINCT topic, part, grp, tid FROM ordered \
-                 WHERE prior_max >= start_offset \
+                 SELECT topic, part, grp, tid FROM ordered WHERE prior_max >= start_offset \
+                 UNION \
+                 SELECT topic, part, grp, tid FROM set_back \
+                 WHERE created_at < prior_created AND end_offset < prior_end \
              ), ranked AS ( \
                  SELECT topic, part, grp, tid, end_offset, \
                         ROW_NUMBER() OVER ( \
@@ -751,6 +904,12 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                         FIRST_VALUE(end_offset) OVER ( \
                             PARTITION BY topic, part, grp, tid \
                             ORDER BY created_at DESC, batch_id DESC) AS id_newest_end, \
+                        FIRST_VALUE(end_offset) OVER ( \
+                            PARTITION BY topic, part, grp, tid \
+                            ORDER BY written DESC) AS id_last_end, \
+                        FIRST_VALUE(end_offset) OVER ( \
+                            PARTITION BY topic, part, grp \
+                            ORDER BY written DESC) AS last_end, \
                         FIRST_VALUE(tid) OVER ( \
                             PARTITION BY topic, part, grp \
                             ORDER BY created_at DESC, batch_id DESC) AS newest_tid, \
@@ -759,14 +918,20 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                             ORDER BY created_at DESC, batch_id DESC) AS newest_end \
                  FROM committed \
              ) \
-             SELECT r.topic, r.part, r.grp, r.tid, \
-                    CASE WHEN b.tid IS NOT NULL THEN r.id_newest_end ELSE r.end_offset END \
-                        AS end_offset, \
-                    CASE WHEN r.tid IS r.newest_tid THEN r.newest_end END AS newest_end \
+             SELECT r.topic, r.part, r.grp, r.tid, r.end_offset, \
+                    r.tid IS NOT NULL AND b.tid IS NULL AS ordered, \
+                    r.id_newest_end, r.id_last_end, \
+                    CASE WHEN r.tid IS r.newest_tid THEN MIN(r.newest_end, r.last_end) END \
+                        AS newest_end \
              FROM ranked r \
              LEFT JOIN broken b ON b.topic = r.topic AND b.part = r.part AND b.grp = r.grp \
                                AND b.tid = r.tid \
              WHERE r.rn = 1";
+
+/// See [`StateStore::newest_created_at`]. Text order is time order
+/// (`canonical_created_at`). Read once per start: a pass over an index that
+/// holds the column, not over the rows.
+const NEWEST_CREATED_AT_SQL: &str = "SELECT MAX(created_at) FROM batches";
 
 #[async_trait]
 impl StateStore for SqliteStateStore {
@@ -941,9 +1106,17 @@ impl StateStore for SqliteStateStore {
         // which was quadratic in the retained history. Pruning keeps what this
         // reads (`prune_predicate_sql`).
         //
+        // An id is broken too when a row was written after one that ends
+        // higher and is stamped below a row written before it (#714): the
+        // clock was set back, and the log may have started again lower down
+        // with the overlap that shows it gone, pruned by an earlier release
+        // that ranked the rows by `created_at` alone. No engine that stamps
+        // each row above the last writes such a row.
+        //
         // `newest_end` is the newest-created row's own end, on the answer of
         // the id that holds that row, for an adapter that cannot learn the
-        // current id.
+        // current id. The lower of it and the end of the row written last,
+        // as every "newest" here (`KafkaEnds`, #714).
         let rows = sqlx::query(COMMITTED_KAFKA_OFFSETS_SQL)
             .bind(BatchState::SourceCommitted.as_str())
             .bind(SourceType::Kafka.as_str())
@@ -957,18 +1130,36 @@ impl StateStore for SqliteStateStore {
                 let partition: Option<i64> = r.get("part");
                 let group: Option<String> = r.get("grp");
                 let topic_id: Option<String> = r.get("tid");
-                let end: Option<i64> = r.get("end_offset");
+                let highest: Option<i64> = r.get("end_offset");
+                let by_time: Option<i64> = r.get("id_newest_end");
+                let by_writing: Option<i64> = r.get("id_last_end");
                 let newest_end: Option<i64> = r.get("newest_end");
+                let (end_offset, passed_over) = KafkaEnds {
+                    ordered: r.get("ordered"),
+                    highest: highest?,
+                    by_time: by_time?,
+                    by_writing: by_writing?,
+                }
+                .resume();
                 Some(CommittedKafkaOffset {
                     topic: topic?,
                     partition: i32::try_from(partition?).ok()?,
                     consumer_group: group?,
                     topic_id,
-                    end_offset: end?,
+                    end_offset,
                     newest_end,
+                    passed_over,
                 })
             })
             .collect())
+    }
+
+    async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+        let newest: Option<String> = sqlx::query_scalar(NEWEST_CREATED_AT_SQL)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        crate::store::parse_newest_created_at(newest)
     }
 
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -1105,6 +1296,10 @@ impl StateStore for SqliteStateStore {
         // ends below it. A newer window ending LOWER on the same inode is a
         // `copytruncate`, and the maximum would hand the new content the old
         // content's offset, skipping what was written between (review of #564).
+        //
+        // Two rows are read where the order of `created_at` and the order the
+        // rows were written in name different ones as the newest (#714); see
+        // `cursors_of`.
         let rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT json_extract(progress_end_json, '$.path') AS path, \
@@ -1116,21 +1311,24 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
-                        created_at, batch_id \
+                        created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, ROW_NUMBER() OVER ( \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                        written, MAX(written) OVER (PARTITION BY path) AS last_written, \
+                        ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest WHERE rn = 1",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written \
+             FROM latest WHERE rn = 1 OR written = last_written ORDER BY path, rn",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows.iter().filter_map(committed_cursor_of).collect())
+        Ok(cursors_of(&rows, false))
     }
 
     async fn committed_cursors_by_file(
@@ -1151,23 +1349,25 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
-                        created_at, batch_id \
+                        created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
                  SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                        written, MAX(written) OVER (PARTITION BY path, inode) AS last_written, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest \
-             WHERE rn = 1 ORDER BY path, created_at DESC, batch_id DESC",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written \
+             FROM latest WHERE rn = 1 OR written = last_written \
+             ORDER BY path, created_at DESC, batch_id DESC",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows.iter().filter_map(committed_cursor_of).collect())
+        Ok(cursors_of(&rows, true))
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -2742,6 +2942,155 @@ mod tests {
         assert!(
             id_newest.iter().any(|l| l.contains("created_at>?")),
             "the rows-of-no-id probe no longer seeks by creation time:\n{plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_answers_the_newest_created_at_of_all_rows() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::newest_created_at_is_the_latest_of_all_rows(&store).await;
+    }
+
+    /// Committed file rows of one path, in the order given: (inode, first
+    /// page, end byte, hour created).
+    async fn file_rows(rows: &[(u64, &str, u64, u32)]) -> SqliteStateStore {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        for (i, (inode, page, end_byte, hour)) in rows.iter().enumerate() {
+            let mut rec = test_battery::sample_record(&format!("row-{i}"));
+            rec.source_type = SourceType::File;
+            rec.progress_end = ProgressMarker::File {
+                path: "/two.log".into(),
+                inode: Some(*inode),
+                start_byte: 0,
+                end_byte: *end_byte,
+                file_size: *end_byte,
+                mtime: String::new(),
+                content_fingerprint: Some(vtop_core::types::ContentFingerprint {
+                    len: 4096,
+                    sha256: page.repeat(64),
+                }),
+                tail_fingerprint: None,
+                ctime: None,
+                prefix_digest: None,
+            };
+            rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
+            store.save_batch_state(&rec).await.unwrap();
+        }
+        sqlx::query("UPDATE batches SET state = 'source_committed'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+    }
+
+    /// The two orders of a path's rows (#714), by path and by file: where they
+    /// disagree about one content its lower end is taken, and where they name
+    /// two contents the row written last, whichever ends higher. A path's
+    /// newest file is the one of the row written last.
+    #[tokio::test]
+    async fn a_cursor_is_never_the_end_of_content_that_is_gone() {
+        type Answer = Vec<(u64, u64, Option<u64>)>;
+        type Case<'a> = (&'a str, &'a [(u64, &'a str, u64, u32)], Answer, Answer);
+        let cases: [Case<'_>; 7] = [
+            (
+                "in order",
+                &[(11, "a", 900, 1), (11, "a", 30, 2)],
+                vec![(11, 30, None)],
+                vec![(11, 30, None)],
+            ),
+            (
+                "one content, cut short",
+                &[(11, "a", 900, 2), (11, "a", 30, 1)],
+                vec![(11, 30, Some(900))],
+                vec![(11, 30, Some(900))],
+            ),
+            (
+                "one content, appended to",
+                &[(11, "a", 30, 2), (11, "a", 900, 1)],
+                vec![(11, 30, Some(900))],
+                vec![(11, 30, Some(900))],
+            ),
+            (
+                "one file, other content",
+                &[(11, "a", 30, 2), (11, "b", 900, 1)],
+                vec![(11, 900, Some(30))],
+                vec![(11, 900, Some(30))],
+            ),
+            (
+                "another file, longer",
+                &[(11, "a", 30, 2), (22, "a", 900, 1)],
+                vec![(22, 900, Some(30))],
+                vec![(22, 900, Some(30)), (11, 30, None)],
+            ),
+            (
+                "another file, shorter",
+                &[(11, "a", 900, 2), (22, "a", 30, 1)],
+                vec![(22, 30, Some(900))],
+                vec![(22, 30, Some(900)), (11, 900, None)],
+            ),
+            (
+                "a file replaced since",
+                &[(11, "a", 900, 2), (11, "a", 30, 1), (22, "a", 60, 3)],
+                vec![(22, 60, None)],
+                vec![(22, 60, None), (11, 30, Some(900))],
+            ),
+        ];
+        for (name, rows, by_path, by_file) in cases {
+            let store = file_rows(rows).await;
+            let said = |cursors: Vec<CommittedCursor>| -> Answer {
+                cursors
+                    .iter()
+                    .map(|c| (c.inode.unwrap(), c.end_byte, c.passed_over))
+                    .collect()
+            };
+            let answer = store.committed_cursors(SourceType::File).await.unwrap();
+            assert_eq!(said(answer), by_path, "{name}, by path");
+            let answer = store
+                .committed_cursors_by_file(SourceType::File)
+                .await
+                .unwrap();
+            assert_eq!(said(answer), by_file, "{name}, by file");
+        }
+    }
+
+    /// Where a partition resumes for every way its rows can disagree (#714):
+    /// at the highest end while the id's log was never cut short, and at the
+    /// lower of the two newest ends once it was.
+    #[test]
+    fn a_partition_resumes_at_the_lower_end_where_its_rows_disagree() {
+        for (ordered, by_time, by_writing, want) in [
+            (true, 80, 60, (100, None)),
+            (false, 30, 30, (30, None)),
+            (false, 90, 30, (30, Some(90))),
+            (false, 30, 90, (30, Some(90))),
+        ] {
+            let ends = KafkaEnds {
+                ordered,
+                highest: 100,
+                by_time,
+                by_writing,
+            };
+            assert_eq!(ends.resume(), want, "{ordered} {by_time} {by_writing}");
+        }
+    }
+
+    /// The newest `created_at` is read from an index: every start asks for it,
+    /// and the rows of a large ledger are many times the size of it (#714).
+    #[tokio::test]
+    async fn the_newest_created_at_is_read_from_an_index() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {NEWEST_CREATED_AT_SQL}"
+        )))
+        .fetch_all(&store.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter().any(|l| l.contains("COVERING INDEX")),
+            "the newest created_at is read from the rows themselves: {plan:?}"
         );
     }
 

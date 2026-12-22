@@ -206,6 +206,10 @@ pub struct Pipeline<'a> {
     /// setting stays as it is (#626). Owned by [`Engine`] and shared like
     /// `versioned_buckets`.
     pub key_notices: Arc<KeyNotices>,
+    /// The `created_at` of the ledger rows this process writes (#714), owned
+    /// by [`Engine`] and shared, so every row is stamped above the one before
+    /// it, whichever source it is of.
+    pub row_stamps: Arc<crate::row_stamps::RowStamps>,
     /// Buckets whose Object Lock configuration passed the preflight (#684),
     /// owned by [`Engine`] and shared like `versioned_buckets`: a literal
     /// bucket is checked at startup, a templated one at its first upload.
@@ -926,6 +930,23 @@ impl<'a> Pipeline<'a> {
         }
     }
 
+    /// Write a window's first ledger row, created after every row the ledger
+    /// holds: at `queued_at`, or just above the newest where the clock was set
+    /// back below it (#714, [`crate::row_stamps`]). The one place a row is
+    /// inserted.
+    async fn write_first_row(
+        &self,
+        record: &mut BatchRecord,
+        queued_at: chrono::DateTime<Utc>,
+    ) -> Result<(), VtopError> {
+        record.created_at = self
+            .row_stamps
+            .next(self.store, queued_at, &self.key_notices)
+            .await?
+            .to_rfc3339();
+        self.store.save_batch_state(record).await
+    }
+
     /// Write a sealed window's ledger row (BATCHING) at the moment it is
     /// handed to the pipeline, in the order the windows were sealed, before
     /// its task can compete for an upload slot. Tasks start in any order: a
@@ -953,7 +974,7 @@ impl<'a> Pipeline<'a> {
         let tenant = self.window_tenant(stream);
         let format = self.window_format(source, read, stream);
         let batch_id = vtop_core::batch::build_batch_id(&source.source_name, &window_marker(read));
-        let record = self.batching_record(
+        let mut record = self.batching_record(
             source,
             read,
             &tenant,
@@ -962,7 +983,7 @@ impl<'a> Pipeline<'a> {
             sealed_at,
             &queued_at.to_rfc3339(),
         );
-        self.store.save_batch_state(&record).await?;
+        self.write_first_row(&mut record, queued_at).await?;
         Ok(Some(QueuedRow { format, batch_id }))
     }
 
@@ -1009,7 +1030,8 @@ impl<'a> Pipeline<'a> {
     /// is decided.
     ///
     /// `queued_at` is when the window was handed to the pipeline, in the order
-    /// the windows were sealed. It is the ledger row's `created_at`, which a
+    /// the windows were sealed. It is the ledger row's `created_at` (unless
+    /// the clock is behind the ledger, #714), which a
     /// restart's cursor lookups sort by: taken here, after the batch has
     /// waited for an upload slot, two windows of one unit could be stamped in
     /// the reverse of their seal order (review of #895).
@@ -1109,7 +1131,7 @@ impl<'a> Pipeline<'a> {
         // ---- DISCOVERED -> BATCHING (persisted) -------------------------
         // Built while `read` is whole; written below unless the window's
         // row was written when it was queued (`record_queued`).
-        let unwritten_row = (!already_recorded).then(|| {
+        let mut unwritten_row = (!already_recorded).then(|| {
             self.batching_record(source, &read, &tenant, &format, &batch_id, sealed_at, &now)
         });
         let mut batch = TelemetryBatch {
@@ -1134,9 +1156,9 @@ impl<'a> Pipeline<'a> {
         // writes per batch): it was the unmeasured gap between staged time and
         // total_ms (#87), and an unmeasured stage is where regressions hide.
         let mut state_write = Duration::ZERO;
-        if let Some(record) = &unwritten_row {
+        if let Some(record) = &mut unwritten_row {
             let t_write = Instant::now();
-            self.store.save_batch_state(record).await?;
+            self.write_first_row(record, queued_at).await?;
             state_write += t_write.elapsed();
         }
         tracing::info!(batch_id, source = %source.source_name, "batch_started");
@@ -3087,7 +3109,7 @@ impl PendingBuffer {
 
     /// Whether an accumulated buffer has tripped a sealing threshold
     /// (`max_records`, `max_bytes`, or `max_batch_age_seconds`).
-    fn should_seal(&self, now: chrono::DateTime<Utc>) -> Option<SealReason> {
+    fn should_seal(&self, now: Instant) -> Option<SealReason> {
         self.batcher.should_seal(now)
     }
 
@@ -3415,6 +3437,8 @@ pub struct Engine {
     /// Process-wide object-key notice limiter (#626); see
     /// [`Pipeline::key_notices`].
     key_notices: Arc<KeyNotices>,
+    /// [`Pipeline::row_stamps`].
+    row_stamps: Arc<crate::row_stamps::RowStamps>,
     /// Process-wide Object Lock preflight cache (#684); see
     /// [`Pipeline::locked_buckets`].
     locked_buckets: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
@@ -3599,6 +3623,7 @@ struct OwnedPipeline {
     attempts: Arc<AtomicU64>,
     provisioned_buckets: ProvisionedBuckets,
     key_notices: Arc<KeyNotices>,
+    row_stamps: Arc<crate::row_stamps::RowStamps>,
     locked_buckets: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     lock_fallbacks: Arc<LockFallbacks>,
     active_multipart: ActiveMultipart,
@@ -3617,10 +3642,84 @@ impl OwnedPipeline {
             attempts: Arc::clone(&self.attempts),
             provisioned_buckets: Arc::clone(&self.provisioned_buckets),
             key_notices: Arc::clone(&self.key_notices),
+            row_stamps: Arc::clone(&self.row_stamps),
             locked_buckets: Arc::clone(&self.locked_buckets),
             lock_fallbacks: Arc::clone(&self.lock_fallbacks),
             active_multipart: Arc::clone(&self.active_multipart),
         }
+    }
+}
+
+/// A source whose newest ledger row is another one by `created_at` than by the
+/// order the rows were written in (#714): an engine of an earlier release
+/// stamped them with a clock that was set back.
+#[derive(Debug, PartialEq, Eq)]
+struct Disagreement {
+    source: String,
+    /// Where it resumes, and the other row's end: bytes, or for Kafka the last
+    /// offset archived.
+    resumes_at: i128,
+    passed_over: i128,
+}
+
+impl Disagreement {
+    fn of_file(cursor: &vtop_state::CommittedCursor) -> Option<Self> {
+        let passed_over = cursor.passed_over?;
+        // A file that is gone is not read, whatever its rows say; it would be
+        // named at every start for as long as its rows are kept.
+        if !std::path::Path::new(&cursor.path).exists() {
+            return None;
+        }
+        Some(Self {
+            source: cursor.path.clone(),
+            resumes_at: cursor.end_byte.into(),
+            passed_over: passed_over.into(),
+        })
+    }
+
+    #[cfg_attr(not(feature = "kafka"), allow(dead_code))]
+    fn of_partition(offset: &vtop_state::CommittedKafkaOffset) -> Option<Self> {
+        Some(Self {
+            source: format!("{}/{}", offset.topic, offset.partition),
+            resumes_at: offset.end_offset.into(),
+            passed_over: offset.passed_over?.into(),
+        })
+    }
+}
+
+/// How many sources [`warn_of_disagreements`] names one by one.
+const DISAGREEMENTS_NAMED: usize = 10;
+
+/// One WARN per source, for the first [`DISAGREEMENTS_NAMED`], and one for the
+/// rest together: a clock set back under many sources must not fill the log
+/// at every start.
+fn warn_of_disagreements(disagreements: &[Disagreement]) {
+    for d in disagreements.iter().take(DISAGREEMENTS_NAMED) {
+        tracing::warn!(
+            event = "ledger_order_disagrees",
+            source = %d.source,
+            resumes_at = %d.resumes_at,
+            passed_over = %d.passed_over,
+            "the ledger holds two newest rows for {}, one by the time they were created and one by \
+             the order they were written in. This host's clock was set back while an earlier \
+             release archived it. The engine resumes at {}, not at {}, or at the start of a file \
+             that is not the one archived last: lines may be archived a second time and none is \
+             skipped. It ends with the next batch committed for it. An earlier restart may have \
+             resumed at the wrong one and skipped lines: the troubleshooting page has a query \
+             that shows it, under 'The host's clock was set back'",
+            d.source,
+            d.resumes_at,
+            d.passed_over,
+        );
+    }
+    let rest = disagreements.len().saturating_sub(DISAGREEMENTS_NAMED);
+    if rest > 0 {
+        tracing::warn!(
+            event = "ledger_order_disagrees",
+            sources = rest,
+            "the same holds for {rest} more sources: lines may be archived a second time and none is \
+             skipped"
+        );
     }
 }
 
@@ -3973,6 +4072,7 @@ impl Engine {
             width,
             provisioned_buckets: Arc::default(),
             key_notices: Arc::default(),
+            row_stamps: Arc::new(crate::row_stamps::RowStamps::new(state_store.is_postgres())),
             locked_buckets: Arc::default(),
             lock_fallbacks: Arc::default(),
             active_multipart: Arc::default(),
@@ -4003,8 +4103,10 @@ impl Engine {
         })
     }
 
-    /// Read drained windows' seal instants from `clock` instead of the wall
-    /// clock. For tests: a replay in a later hour is otherwise an hour's wait.
+    /// Read drained windows' seal instants, and the time their ledger rows are
+    /// created at, from `clock` instead of the wall clock. For tests: a
+    /// replay in a later hour is otherwise an hour's wait, and a clock that is
+    /// set back needs a host of its own.
     #[doc(hidden)]
     pub fn set_seal_clock(
         &mut self,
@@ -4073,6 +4175,7 @@ impl Engine {
             attempts: Arc::clone(&self.attempts),
             provisioned_buckets: Arc::clone(&self.provisioned_buckets),
             key_notices: Arc::clone(&self.key_notices),
+            row_stamps: Arc::clone(&self.row_stamps),
             locked_buckets: Arc::clone(&self.locked_buckets),
             lock_fallbacks: Arc::clone(&self.lock_fallbacks),
             active_multipart: Arc::clone(&self.active_multipart),
@@ -4091,6 +4194,7 @@ impl Engine {
             attempts: Arc::clone(&self.attempts),
             provisioned_buckets: Arc::clone(&self.provisioned_buckets),
             key_notices: Arc::clone(&self.key_notices),
+            row_stamps: Arc::clone(&self.row_stamps),
             locked_buckets: Arc::clone(&self.locked_buckets),
             lock_fallbacks: Arc::clone(&self.lock_fallbacks),
             active_multipart: Arc::clone(&self.active_multipart),
@@ -5034,7 +5138,9 @@ impl Engine {
         }
 
         // ---- Decide which buffers to flush -----------------------------
-        let now = Utc::now();
+        // A batch's age is time that passed, not a difference of two clock
+        // readings: see `AdaptiveBatcher::should_seal`.
+        let now = Instant::now();
         // A file pass that left files unread for its bound (#736) seals what
         // it took in instead of waiting out `max_batch_age_seconds`: the files
         // it left wait for the room these buffers hold, so a backlog would
@@ -5145,7 +5251,7 @@ impl Engine {
             for (source, read, stream, sealed_at, rebuild) in work {
                 // Stamped here, in seal order: a task that starts after a
                 // later window's must not file its row after it.
-                let queued_at = Utc::now();
+                let queued_at = (self.seal_clock)();
                 let window = Box::new(RecordedWindow {
                     start: read.progress_start.clone(),
                     end: read.progress_end.clone(),
@@ -6111,6 +6217,11 @@ impl Engine {
     pub async fn recover(&mut self) -> Result<RecoverySummary, VtopError> {
         // One trace per scan (#683), a child span per row it decides on.
         let recovery_span = spans::recovery();
+        // A clock behind the ledger is said at the start, not when the first
+        // batch is archived (#714).
+        self.row_stamps
+            .check(self.store.as_ref(), (self.seal_clock)(), &self.key_notices)
+            .await?;
         // Seed file/syslog/Kafka committed positions from the ledger.
         self.seed_committed_offsets().await?;
 
@@ -7008,12 +7119,16 @@ impl Engine {
             .store
             .committed_cursors(SourceType::SyslogSpool)
             .await?;
+        // Where the ledger's two orders of its rows name different ends
+        // (#714), for one word about all of them.
+        let mut disagreements: Vec<Disagreement> = Vec::new();
         if let Some(a) = self.adapters.get_mut(&SourceType::File) {
             if let Some(fs) = a.as_any_mut().downcast_mut::<FileSource>() {
                 // The store answers each path's files together, newest first.
                 for files in file_rows.chunk_by(|a, b| a.path == b.path) {
                     let archived: Vec<ArchivedEnd> = files.iter().map(archived_end).collect();
                     let c = &files[FileSource::seed_choice(&files[0].path, &archived)];
+                    disagreements.extend(Disagreement::of_file(c));
                     fs.seed_committed_from(
                         &c.path,
                         c.end_byte,
@@ -7063,6 +7178,7 @@ impl Engine {
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
             if let Some(ss) = a.as_any_mut().downcast_mut::<SyslogSpoolSource>() {
                 for c in spool_cursors {
+                    disagreements.extend(Disagreement::of_file(&c));
                     ss.seed_committed_from(
                         &c.path,
                         c.end_byte,
@@ -7087,6 +7203,7 @@ impl Engine {
             .and_then(|a| a.as_any_mut().downcast_mut::<KafkaSource>())
         {
             let committed = self.store.committed_kafka_offsets().await?;
+            disagreements.extend(committed.iter().filter_map(Disagreement::of_partition));
             k.seed_committed_from_ledger(committed.iter().map(|c| {
                 vtop_adapters::kafka_source::LedgerResume {
                     topic: c.topic.as_str(),
@@ -7098,6 +7215,7 @@ impl Engine {
                 }
             }));
         }
+        warn_of_disagreements(&disagreements);
         Ok(())
     }
 
@@ -9066,14 +9184,23 @@ mod tests {
             queued("2026-03-04T05:00:00.000000000Z"),
             queued("2026-03-04T05:00:00.000000100Z"),
         );
-        // The later window's task runs first.
+        let mut queue = Vec::new();
         for (read, at) in [
-            (window(4, 8, b"two"), second_at),
             (window(0, 4, b"one"), first_at),
+            (window(4, 8, b"two"), second_at),
         ] {
+            let row = engine
+                .pipeline()
+                .record_queued(&source, &read, None, at, at)
+                .await
+                .unwrap();
+            queue.push((read, at, row));
+        }
+        // The later window's task runs first.
+        for (read, at, row) in queue.into_iter().rev() {
             engine
                 .pipeline()
-                .process_until_verified(&source, read, None, at, at, None, None)
+                .process_until_verified(&source, read, None, at, at, None, row)
                 .await
                 .unwrap();
         }
@@ -9146,6 +9273,51 @@ mod tests {
             flushed[0].committed,
             "flushed batch must commit after verify"
         );
+    }
+
+    /// A batch is sealed by the time that passed since its first record, not
+    /// by the host's clock (#714): a clock set back an hour under a source that
+    /// has gone quiet does not keep its last records waiting for an hour, and
+    /// one set forward does not cut a batch short.
+    ///
+    /// The clock set here is the engine's own (`set_seal_clock`), so this fails
+    /// if the decision reads that one. It cannot move `Utc::now()`: that the
+    /// age is no difference of two of those is held by the types,
+    /// `AdaptiveBatcher::should_seal` takes an `Instant` and nothing else.
+    #[tokio::test]
+    async fn a_batch_is_sealed_at_its_age_whatever_the_hosts_clock_does() {
+        for (max_age, step_hours, sealed) in [(1, -1, true), (3_600, 2, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.log");
+            std::fs::write(&input, "the last line for now\n").unwrap();
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                "sqlite::memory:",
+                vec![input.to_string_lossy().into_owned()],
+                "mock",
+            );
+            cfg.batching.max_batch_age_seconds = max_age;
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let first = engine.run_source(SourceType::File, false).await.unwrap();
+            assert!(first.is_empty(), "sealed at once: {first:?}");
+            engine.set_seal_clock(move || Utc::now() + chrono::Duration::hours(step_hours));
+
+            let started = Instant::now();
+            let mut committed = 0;
+            while committed == 0 && started.elapsed() < Duration::from_secs(4) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let outcomes = engine.run_source(SourceType::File, false).await.unwrap();
+                committed += outcomes.iter().filter(|o| o.committed).count();
+            }
+            assert_eq!(
+                committed > 0,
+                sealed,
+                "max_batch_age_seconds {max_age}, clock moved by {step_hours} h, after {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     /// The sample count of `vtop_stage_duration_seconds` for one tenant and
@@ -12635,6 +12807,11 @@ mod tests {
             &self,
         ) -> Result<Vec<vtop_state::CommittedKafkaOffset>, VtopError> {
             self.inner.committed_kafka_offsets().await
+        }
+        async fn newest_created_at(
+            &self,
+        ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+            self.inner.newest_created_at().await
         }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.inner.list_batches().await
