@@ -1420,9 +1420,9 @@ async fn repair(
         .await
         .map_err(|error| {
             format!(
-                "the source no longer serves epoch {fencing_epoch} ({error}); the fetched \
-                 history cannot be trusted to describe the transferred bytes — repair again \
-                 once the source is stable"
+                "the source refused to confirm that it still serves epoch {fencing_epoch}: \
+                 {error}. Without that, the fetched history cannot be trusted to describe the \
+                 transferred bytes; repair again once the source is stable"
             )
         })?;
     // The proof listing's contents beyond the proof itself are deliberately

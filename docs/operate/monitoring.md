@@ -87,7 +87,8 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopBucketVersioningPaused](runbooks.md#vtopbucketversioningpaused) | page | `vtop_bucket_versioning_paused` above zero for 5 minutes: with `upload.require_object_versioning` set, a bucket stopped keeping object versions and the engine stopped writing to it |
 | [VtopMultipartSessionsPiling](runbooks.md#vtopmultipartsessionspiling) | ticket | A session kept 30 to 36 hours ago (past the 24 h abandon window and the 6 h sweep interval), and none resumed or swept for 36 hours |
 | [VtopStateStoreWritesSlow](runbooks.md#vtopstatestorewritesslow) | ticket | More than 5% of the batches committed in 15 minutes spent over a second in their ledger writes (`vtop_stage_duration_seconds{stage="state_write"}`), held for 15 minutes |
-| [VtopEpochHistoryBroken](runbooks.md#vtopepochhistorybroken) | page | A data node replica's epoch history is broken (`vtop_broker_epoch_history_broken` is 1) for a minute: a journal write failed, so it gets no replication session until it is repaired |
+| [VtopEpochHistoryBroken](runbooks.md#vtopepochhistorybroken) | page | A data node replica's epoch history is broken (`vtop_broker_epoch_history_broken` is 1) for a minute: it may have a hole, so the replica gets no replication session until it is repaired |
+| [VtopEpochHistoryWritePending](runbooks.md#vtopepochhistorywritepending) | page | The disk has refused a write to a data node replica's epoch history (`vtop_broker_epoch_history_write_pending` is 1) for 5 minutes, usually because it is full: free space, then wait; the replica rejoins by itself |
 
 The thresholds are defaults, listed at the top of the file. The rules route
 nowhere by themselves: point Prometheus at your Alertmanager and route on the
