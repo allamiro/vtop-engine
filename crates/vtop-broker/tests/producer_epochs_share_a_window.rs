@@ -579,17 +579,38 @@ fn a_crash_between_the_cut_and_the_append_still_converges() {
     drop(node);
     let expected = log_bytes(&sim);
 
-    let mut faults: Vec<_> = (first..last).map(FaultPlan::CrashBefore).collect();
-    faults.extend(
-        trace
-            .iter()
-            .filter(|entry| entry.index >= first && entry.kind == TraceKind::HandleWrite)
-            .map(|entry| FaultPlan::CrashDuringWrite {
+    // Finding the cut reads the log record by record. A read leaves the disk
+    // as it was, so a crash before one is the crash before the next operation
+    // that is no read, or before the last operation of all.
+    let changes_nothing = |kind: TraceKind| {
+        matches!(
+            kind,
+            TraceKind::HandleRead
+                | TraceKind::HandleSeek
+                | TraceKind::HandleLen
+                | TraceKind::ReadFile
+                | TraceKind::Exists
+                | TraceKind::ReadDir
+        )
+    };
+    let mut faults = Vec::new();
+    for entry in trace.iter().filter(|e| (first..last).contains(&e.index)) {
+        if !changes_nothing(entry.kind) || entry.index + 1 == last {
+            faults.push(FaultPlan::CrashBefore(entry.index));
+        }
+        if entry.kind == TraceKind::HandleWrite {
+            faults.push(FaultPlan::CrashDuringWrite {
                 op: entry.index,
                 byte_cut: entry.len as usize / 2,
-            }),
-    );
-    assert!(faults.len() > 3, "the cut and the append touch the disk");
+            });
+        }
+    }
+    for kind in [TraceKind::HandleSetLen, TraceKind::HandleWrite] {
+        let covered = trace.iter().any(|entry| {
+            entry.kind == kind && faults.contains(&FaultPlan::CrashBefore(entry.index))
+        });
+        assert!(covered, "no crash before a {kind:?}");
+    }
     for fault in faults {
         let when = format!("{fault:?} of {first}..{last}, seed {SEED:#x}");
         let sim = disk_with_a_forgotten_epoch();
