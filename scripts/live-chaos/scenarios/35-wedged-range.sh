@@ -16,14 +16,15 @@
 #   2. for CHAOS_WEDGE_SECONDS (120) after the leader dies, nobody leads and
 #      the range's epoch moves by at most 4 (before the fix, one for every two
 #      lease lifetimes: about 20 in that time);
-#   3. meanwhile the healthy replica's history stays whole, its refused
-#      promotions keep being counted (or an alert on them would clear), and no
-#      metadata snapshot reaches 1 MiB;
+#   3. meanwhile the healthy replica's history stays whole and its refused
+#      promotions keep being counted (or an alert on them would clear);
 #   4. the killed node returns, and within 30 s the range has a leader that
 #      takes a quorum produce, with every acknowledged record still there.
 #
 # The metadata nodes' resident memory is logged, not judged: two minutes say
-# nothing about a trend. The same sequence over 300 lease lifetimes, on
+# nothing about a trend. The size of a metadata snapshot is not checked at
+# all: none is taken before 5,000 log entries, more than this run commits, and
+# the 20 epochs of the old loop would not show in one. The same sequence over 300 lease lifetimes, on
 # virtual time, is crates/vtop-node/src/wedged_range.rs.
 
 # Short leases, so that the wait covers many lease lifetimes.
@@ -41,7 +42,6 @@ RECOVERY_SECONDS="${CHAOS_WEDGE_RECOVERY_SECONDS:-30}"
 RECORDS="${CHAOS_WEDGE_RECORDS:-200}"
 BATCH=50
 MOST_EPOCHS=4
-SNAPSHOT_LIMIT_BYTES=1048576
 require_integer_in_range CHAOS_WEDGE_SECONDS "$WEDGE_SECONDS" 30 604800
 require_integer_in_range CHAOS_WEDGE_RECOVERY_SECONDS "$RECOVERY_SECONDS" 1 3600
 require_integer_in_range CHAOS_WEDGE_RECORDS "$RECORDS" 1 1000000
@@ -182,17 +182,9 @@ REFUSED="$(refusals_of "$HEALTHY")"
 at the end), so an alert on a range without a leader would clear"
 await_metric_equals "$(metrics_of "$HEALTHY")" vtop_broker_epoch_history_broken 0 \
   "the healthy replica's history must survive a range nobody can lead"
-LARGEST=0
-for snapshot in "$WORKDIR"/meta-[123]/*.vmsnap "$WORKDIR"/meta-[123]/*/*.vmsnap; do
-  [[ -f "$snapshot" ]] || continue
-  bytes="$(wc -c < "$snapshot")"
-  [[ "$bytes" -gt "$LARGEST" ]] && LARGEST="$bytes"
-done
-[[ "$LARGEST" -lt "$SNAPSHOT_LIMIT_BYTES" ]] \
-  || fail "a metadata snapshot reached $LARGEST bytes"
 log "after ${WEDGE_SECONDS} s with nobody able to lead: epoch $KILLED_AT -> $NEWEST, \
-$REFUSED refusals counted by candidate $HEALTHY, largest metadata snapshot $LARGEST bytes \
-(0: none taken yet), metadata RSS in KiB [$RSS_BEFORE] -> [$(meta_rss_kib)]"
+$REFUSED refusals counted by candidate $HEALTHY; metadata snapshot size not checked; \
+metadata RSS in KiB [$RSS_BEFORE] -> [$(meta_rss_kib)]"
 
 # --- the lost node returns ----------------------------------------------------
 RETURNED=$SECONDS
