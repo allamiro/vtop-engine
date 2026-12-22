@@ -110,8 +110,11 @@ right: neither can yet show which leader wrote its records.
 
 ## What still marks a history broken
 
-A replica is marked **broken**, and only `vtopctl node repair` brings it back,
-when no free space could make its history whole:
+A replica is marked **broken** when no free space could make its history whole.
+Only `vtopctl node repair --seal-tail` brings it back: it rebuilds the range
+directory, history included, from the range's leader. Only the leader serves a
+repair; a follower refuses it, even when its own history is intact. The mark is
+set when:
 
 - the journal refuses the entry itself: it holds its 4,096 entries, or the
   entry contradicts an earlier one;
