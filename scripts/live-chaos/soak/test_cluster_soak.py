@@ -64,7 +64,7 @@ def healthy_run(profile):
                 "metrics": {},
             }
             if kind == "meta":
-                entry["metrics"] = {"vtop_meta_raft_term": 3.0}
+                entry["metrics"] = {"vtop_meta_raft_term": 3.0, "vtop_meta_raft_last_applied_index": 10.0 + t}
                 if name == "meta-1":
                     entry["metrics"]["raft_leader"] = True
             else:
@@ -72,6 +72,8 @@ def healthy_run(profile):
                 entry["metrics"] = {
                     "vtop_broker_candidate_leading": 1.0 if name == "data-1" else 0.0,
                     "vtop_broker_held_fencing_epoch": 1.0,
+                    "vtop_broker_local_committed_offset": float(int(t) * profile["rate_records_per_s"]),
+                    "vtop_broker_cluster_committed_offset": float(int(t) * profile["rate_records_per_s"]),
                 }
             nodes[name] = entry
         samples.append({"elapsed_s": t, "acked": int(t) * profile["rate_records_per_s"], "nodes": nodes})
@@ -1093,6 +1095,93 @@ class EarlyAbort(unittest.TestCase):
             profile[key] = 899  # the longest hold, 300 s, and the 600 s to recover
             with self.assertRaisesRegex(cs.ProfileError, key):
                 cs.validate(profile)
+
+
+def stick(run, node, since, until=float("inf")):
+    """`node` runs on but takes nothing more from `since`: a replica the leader
+    gives no session, as v0.12.1 did after a full disk (#727)."""
+    held = None
+    for sample in run["samples"]:
+        metrics = sample["nodes"][node].get("metrics")
+        if metrics and since <= sample["elapsed_s"] < until:
+            for name in ("vtop_broker_local_committed_offset", "vtop_broker_cluster_committed_offset"):
+                if name in metrics:
+                    held = metrics[name] if held is None else held
+                    metrics[name] = held
+
+
+class ReplicaOut(unittest.TestCase):
+    """A replica that runs but is out of the set. Every nightly smoke examined
+    for #727 passed with one, from the full disk to the end."""
+
+    def setUp(self):
+        self.profile = cs.load("smoke")
+        self.run_ = healthy_run(self.profile)
+        disk = next(f for f in cs.build_plan(self.profile) if f.kind == "disk_full")
+        self.start, self.end = disk.at_s, disk.at_s + disk.hold_s
+
+    def decide(self, now, profile=None):
+        events = [e for e in sorted(self.run_["events"], key=lambda e: e["elapsed_s"]) if e["elapsed_s"] <= now]
+        samples = [s for s in self.run_["samples"] if s["elapsed_s"] <= now]
+        return cs.abort_decision(events, samples, now, profile or self.profile)
+
+    def criterion(self):
+        found = {c["id"]: c for c in verdict(self.profile, self.run_)["criteria"]}
+        return found["replicas_return"]
+
+    def test_a_replica_that_never_comes_back_fails_the_run_and_only_that_criterion(self):
+        stick(self.run_, "data-3", self.start + 5)
+        self.assertEqual(failed(verdict(self.profile, self.run_)), {"replicas_return"})
+        self.assertIn(f"data-3 out from {self.end:.0f} s to the end: it is up but stands at", self.criterion()["detail"])
+
+    def test_it_stops_the_run_at_the_limit_counted_from_the_end_of_its_fault(self):
+        # Later faults, each with its own end, do not start the count anew.
+        stick(self.run_, "data-3", self.start + 5)
+        limit = self.end + self.profile["node_down_abort_s"]
+        self.assertIsNone(self.decide(limit - 1))
+        found = self.decide(limit)
+        self.assertEqual((found["rule"], found["node"], found["since_s"]), ("replica_out", "data-3", self.end))
+        self.assertIn("data-3 has been out of the replica set since", found["reason"])
+
+    def test_a_replica_back_in_time_passes_and_one_back_late_fails(self):
+        stick(self.run_, "data-3", self.start + 5, self.end + self.profile["recovery_timeout_s"])
+        self.assertTrue(self.criterion()["passed"], self.criterion())
+        stick(self.run_, "data-2", self.start + 5, self.end + self.profile["recovery_timeout_s"] + 10)
+        self.assertFalse(self.criterion()["passed"])
+        self.assertIn("data-2 out for", self.criterion()["detail"])
+
+    def test_a_replica_that_stops_answering_or_drops_out_with_no_fault_counts_too(self):
+        for sample in self.run_["samples"]:
+            if sample["elapsed_s"] >= 200:
+                sample["nodes"]["meta-2"].pop("metrics", None)
+        self.assertIn("meta-2 out from", self.criterion()["detail"])
+        self.assertIn("it is up but does not answer", self.criterion()["detail"])
+
+    def test_a_metadata_node_that_stops_applying_is_out(self):
+        for sample in self.run_["samples"]:
+            if sample["elapsed_s"] >= 200:
+                sample["nodes"]["meta-2"]["metrics"]["vtop_meta_raft_last_applied_index"] = 210.0
+        self.assertIn("meta-2 out from", self.criterion()["detail"])
+
+    def test_a_run_sampled_before_the_applied_index_was_recorded_can_be_judged(self):
+        for sample in self.run_["samples"]:
+            for node in sample["nodes"].values():
+                node.get("metrics", {}).pop("vtop_meta_raft_last_applied_index", None)
+        self.assertTrue(self.criterion()["passed"])
+
+    def test_a_fault_still_running_never_stops_the_run(self):
+        self.run_["events"] = [e for e in self.run_["events"] if e["elapsed_s"] <= self.start]
+        stick(self.run_, "data-3", self.start + 5)
+        self.assertIsNone(self.decide(self.profile["duration_s"]))
+
+    def test_a_node_met_while_the_run_was_stopping_it_is_not_out(self):
+        last = self.run_["samples"][-1]
+        last["nodes"]["data-2"] = {"kind": "data", "lifetime": 1, "up": False}
+        self.assertTrue(self.criterion()["passed"], self.criterion())
+
+    def test_no_samples_prove_nothing(self):
+        self.run_["samples"] = []
+        self.assertFalse(self.criterion()["passed"])
 
 
 class AbortCheckCommand(unittest.TestCase):

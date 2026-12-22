@@ -13,7 +13,8 @@ right in Python than in shell, and that the evaluator must agree with:
   event         append one event to events.jsonl
   sampler       sample every node until the run's stop file appears
   abort-check   decide whether the run can still pass; when it cannot (a node
-                stays down or keeps exiting, recovery after recovery fails,
+                stays down, stays out of the replica set or keeps exiting,
+                recovery after recovery fails,
                 nothing is acknowledged any more, or the sampler has stopped),
                 write aborted.json and say so
   leaders       every leadership a data node logged, as leaders.jsonl
@@ -349,7 +350,7 @@ METRIC_LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)")
 
 # What the sampler keeps from each node's /metrics, by node kind. Summed over
 # labels; a gauge a node does not export in its current role is left out.
-META_METRICS = ("vtop_meta_raft_term", "vtop_meta_raft_leader_id")
+META_METRICS = ("vtop_meta_raft_term", "vtop_meta_raft_leader_id", "vtop_meta_raft_last_applied_index")
 DATA_METRICS = (
     "vtop_broker_candidate_leading",
     "vtop_broker_held_fencing_epoch",
@@ -516,6 +517,65 @@ SAMPLER_STOPPED_GAPS = 2
 SAMPLES_TAIL_BYTES = 8 << 20
 
 
+# What says how far a node has got, and how far its peers have.
+PROGRESS_METRICS = {
+    "data": ("vtop_broker_local_committed_offset", "vtop_broker_cluster_committed_offset"),
+    "meta": ("vtop_meta_raft_last_applied_index", "vtop_meta_raft_last_applied_index"),
+}
+
+
+def out_stretches(events: list[dict], samples: list[dict]) -> list[dict]:
+    """Every stretch in which a node was out of its replica set, in order.
+
+    A node is in when it is up, answers, and holds what the cluster had
+    committed (for a metadata node: applied) one sample earlier; a replica that
+    runs but gets no replication session stops at an offset and is out. Each
+    stretch has its `node`, `from_s`, the first sample that found it out,
+    `to_s`, the first that found it back (None while it is out), `counted_s`,
+    from when that counts, `seen_s`, the last sample of it, and `why`. A
+    stretch that began while a fault ran counts from that fault's end, and not
+    at all while the fault still runs; a later fault does not start it anew."""
+    faults: list[list] = []
+    for event in events:
+        if event.get("kind") == "fault_start":
+            if faults and faults[-1][1] is None:
+                faults[-1][1] = event["elapsed_s"]  # its end went unrecorded
+            faults.append([event["elapsed_s"], None])
+        elif event.get("kind") == "fault_end" and faults and faults[-1][1] is None:
+            faults[-1][1] = event["elapsed_s"]
+    stretches: list[dict] = []
+    current: dict[str, dict] = {}
+    furthest = {"data": 0.0, "meta": 0.0}
+    for sample in samples:
+        at, before = sample["elapsed_s"], dict(furthest)
+        for node, entry in (sample.get("nodes") or {}).items():
+            metrics, kind = entry.get("metrics") or {}, entry.get("kind")
+            own, peers = PROGRESS_METRICS.get(kind, (None, None))
+            furthest[kind] = max(furthest.get(kind, 0.0), metrics.get(peers, 0.0))
+            has, needed = metrics.get(own), before.get(kind, 0.0)
+            if not entry.get("up"):
+                why = "it is down"
+            elif not metrics:
+                why = "it is up but does not answer"
+            elif has is None:
+                # A metadata node sampled before its index was recorded.
+                why = None if kind == "meta" else "it is up but does not say what it holds"
+            elif has < needed:
+                why = f"it is up but stands at {has:.0f} where the others had {needed:.0f}"
+            else:
+                why = None
+            if why is None:
+                if node in current:
+                    current.pop(node)["to_s"] = at
+                continue
+            if node not in current:
+                during = next((end for start, end in reversed(faults) if start <= at and (end is None or at < end)), at)
+                current[node] = {"node": node, "from_s": at, "to_s": None, "counted_s": during}
+                stretches.append(current[node])
+            current[node].update(seen_s=at, why=why)
+    return stretches
+
+
 def abort_decision(events: list[dict], samples: list[dict], now_s: float, profile: dict) -> dict | None:
     """Why the run should stop now, or None while it may go on.
 
@@ -587,6 +647,13 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
                 "reason": f"{node} exited {len(recent)} times on its own since {recent[0]:.0f} s "
                 f"(the limit is {RESTART_LOOP_EXITS} within {window} s)",
             }
+    # The same limit for a node that runs and is out of its replica set: the
+    # others keep acknowledging, so nothing above notices it.
+    for stretch in out_stretches(events, samples) if sampled else ():
+        node, since = stretch["node"], stretch["counted_s"]
+        if stretch["to_s"] is None and since is not None and stretch["seen_s"] - since >= window:
+            what = f"{node} has been out of the replica set since {since:.0f} s: {stretch['why']}"
+            return _abort("replica_out", node, since, what, stretch["seen_s"] - since, window)
     if len(failed) >= profile["failed_recoveries_abort"]:
         return {
             "rule": "failed_recoveries",

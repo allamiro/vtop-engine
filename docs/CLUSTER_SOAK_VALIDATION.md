@@ -83,6 +83,7 @@ these holds:
 | Rule | `7d` | `smoke` | Profile key |
 |---|---|---|---|
 | A node is down, and no running fault is holding it down | 30 min | 5 min | `node_down_abort_s` |
+| A node is up but out of the replica set | 30 min | 5 min | `node_down_abort_s` |
 | A node exits on its own three times | within 30 min | within 5 min | `node_down_abort_s` |
 | Recoveries fail one after another | 3 in a row | 2 in a row | `failed_recoveries_abort` |
 | The producer has nothing acknowledged | 1 h | 5 min | `no_ack_abort_s` |
@@ -90,12 +91,15 @@ these holds:
 
 A node a fault stopped counts from the end of that fault, and only if it did
 not come back. A node counts as down only while the samples find it down too,
-so a start that went unrecorded cannot end a healthy run. One whose exit
-went unrecorded counts from the first sample that found it down. The last rule is a
-fault of the harness, not of the cluster, and its reason says so: without
-samples nothing more can be judged. A profile whose time limits are shorter than its longest fault
-hold and `recovery_timeout_s` together is refused, because it would abort a run
-that is still in time.
+so a start that went unrecorded cannot end a healthy run. One whose exit went
+unrecorded counts from the first sample that found it down. A node is out of
+the replica set while it does not answer, or holds less than the cluster had
+committed one sample earlier (a metadata node: less than the others had
+applied). That catches a replica that runs but gets no replication session. The
+last rule is a fault of the harness, not of the cluster, and its reason says
+so: without samples nothing more can be judged. A profile whose time limits are
+shorter than its longest fault hold and `recovery_timeout_s` together is
+refused, because it would abort a run that is still in time.
 
 The driver then prints `=== SOAK ABORTED EARLY: <reason> ===`, writes
 `aborted.json` (the rule, the node, since when, and when it stopped), starts no
@@ -120,31 +124,28 @@ that hangs while starting holds the driver for up to five minutes.
 processes: a smoke run in which a data node is killed and never starts again.
 It runs nightly, after the smoke.
 
-### What does not stop or fail a run
+### What does not stop a run
 
-- **A replica that is up but out of the replica set.** The leader gives a
-  replica whose epoch history is marked broken no session, and it stays out
-  until an operator repairs it with `vtopctl node repair`. Up to v0.12.1 a full
-  disk was enough for that; a later release waits for space and comes back by
-  itself ([how](EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)). Such a
-  process is up and answers, the other two replicas keep acknowledging, and no
-  criterion below looks at whether a replica caught up again. So the smoke does
-  not fail on it: the nightly smokes of v0.12.1's code examined for #727 each
-  passed with one replica left out from the `disk_full` fault to the end of the
-  run. A passing verdict does
-  not say that all three replicas were in the set. The soak does not repair
-  such a replica. `scripts/live-chaos/soak/repair-drill.sh RUN_DIR` shows that
-  the repair works, on a cluster of its own: a replica whose history is marked
-  broken gets no session, is rebuilt from the live leader with the runbook's
-  command ([VtopEpochHistoryBroken](operate/runbooks.md#vtopepochhistorybroken))
-  while the range serves, is caught up, and then takes the range over with every
-  acknowledged record. The copy itself has to reach every record acknowledged
-  before the command, and to carry the leader's epoch history, because the
-  leader would send a replica that copied less whatever is missing. It runs
-  nightly, after the dead-node drill.
-- **A node that exits now and then.** Three exits spread wider than the limit
-  above do not stop the run. Each is an unplanned exit, so the verdict fails at
-  the end.
+A node that exits now and then. Three exits spread wider than the limit above
+do not stop the run. Each is an unplanned exit, so the verdict fails at the end.
+
+### A replica that needs a repair
+
+A replica whose disk is full waits for space and comes back by itself
+([how](EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)). One whose epoch history is
+marked broken gets no session from the leader until an operator repairs it. The
+soak makes no exception for that and does not repair the replica: a cluster that
+needs an operator after a fault fails the run.
+
+`scripts/live-chaos/soak/repair-drill.sh RUN_DIR` shows that the repair works,
+on a cluster of its own: a replica whose history is marked broken gets no
+session, is rebuilt from the live leader with the runbook's command
+([VtopEpochHistoryBroken](operate/runbooks.md#vtopepochhistorybroken)) while the
+range serves, is caught up, and then takes the range over with every
+acknowledged record. The copy itself has to reach every record acknowledged
+before the command, and to carry the leader's epoch history, because the leader
+would send a replica that copied less whatever is missing. It runs nightly,
+after the dead-node drill.
 
 ## Pass or fail
 
@@ -158,6 +159,7 @@ It runs nightly, after the smoke.
 | Every planned fault landed and the cluster recovered | all 167, each landed, each recovered |
 | Recovery is within the timeout | the slowest at most 600 s |
 | No unplanned exit | no node exited unless a fault stopped it |
+| Every replica came back into the set | within the recovery timeout (600 s; the smoke 120 s) of the end of each fault, and in it at the end |
 | **No acknowledged record was lost** | `check_history.py` finds the history valid: every acknowledged record seen at its offset (below the last read's log start, by the reads before it), none twice, none reordered, nothing visible that nobody wrote, nothing an earlier read saw rewritten later, the high watermark never back |
 | The producer kept acknowledging | at least half the offered records acknowledged |
 | The range was read throughout | reads at least half as often as scheduled, no gap over an hour, and the final read |

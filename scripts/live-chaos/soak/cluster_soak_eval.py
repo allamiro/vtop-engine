@@ -46,7 +46,7 @@ import soak_eval  # noqa: E402
 import soak_profile  # noqa: E402
 from soak_eval import Criterion, InputError, _coverage, _duration, _fit, _fmt, read_jsonl, sha256_of  # noqa: E402
 
-EVALUATOR_VERSION = 4
+EVALUATOR_VERSION = 5
 
 
 def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
@@ -89,7 +89,7 @@ def check_ran_to_completion(aborted: dict | None) -> Criterion:
         "the driver did not have to stop the run early",
         aborted is None,
         abort_text(aborted) if aborted else "not aborted",
-        "no abort: no node down or restarting past the profile's limits, no run of failed recoveries, "
+        "no abort: no node down, out of its replica set or restarting past the profile's limits, no run of failed recoveries, "
         "and the producer acknowledged",
     )
 
@@ -141,6 +141,36 @@ def check_unplanned_exits(events: list[dict]) -> Criterion:
         f"{len(bad)} unplanned exit(s)",
         "0",
         "; ".join(f"{e.get('node')} at {e['elapsed_s']:.0f} s" for e in bad[:5]),
+    )
+
+
+def check_replicas_return(profile: dict, samples: list[dict], events: list[dict]) -> Criterion:
+    """Every node back in its replica set within the recovery timeout after
+    each fault, and in it when the run ended. Recovery itself asks for less:
+    the processes up and the producer acknowledging, which two replicas of
+    three are enough for."""
+    limit = profile["recovery_timeout_s"]
+    last = samples[-1]["elapsed_s"] if samples else 0.0
+    late, slowest = [], 0.0
+    for stretch in cluster_soak.out_stretches(events, samples):
+        node, since, back = stretch["node"], stretch["counted_s"], stretch["to_s"]
+        since = stretch["from_s"] if since is None else since
+        lasted = max((last if back is None else back) - since, 0.0)
+        slowest = max(slowest, lasted)
+        if back is None and stretch["from_s"] < last:
+            # The very last sample alone may have met a node being stopped.
+            late.append(f"{node} out from {since:.0f} s to the end: {stretch['why']}")
+        elif lasted > limit:
+            late.append(f"{node} out for {lasted:.0f} s from {since:.0f} s")
+    return Criterion(
+        "replicas_return",
+        "every replica came back into the set after each fault, and was in it at the end",
+        bool(samples) and not late,
+        f"{len(late)} time(s) a node was out too long or at the end; the longest out {slowest:.0f} s after its fault"
+        if samples
+        else "no samples",
+        f"back within {limit} s of the fault's end, and in the set at the last samples",
+        "; ".join(late[:5]),
     )
 
 
@@ -467,6 +497,7 @@ def evaluate(
         check_samples(profile, samples),
         *_cluster_titles(soak_eval.check_faults(profile, events)),
         check_unplanned_exits(events),
+        check_replicas_return(profile, samples, events),
         check_history(history),
         check_progress(profile, events, history),
         check_reads(profile, events),
