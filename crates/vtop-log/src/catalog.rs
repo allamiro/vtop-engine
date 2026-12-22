@@ -440,6 +440,9 @@ fn interrupted_atomic_write(name: &str) -> bool {
         // roll is reported as a corrupt range rather than an incomplete
         // write.
         ".producers",
+        // An empty segment's header, rewritten whole: a reconfigured empty
+        // tail, or the repair of a segment whose creation was interrupted.
+        ".active",
     ]
     .iter()
     .any(|suffix| target.ends_with(suffix))
@@ -496,22 +499,34 @@ fn classify_artifact(path: &Path) -> Option<ArtifactClassification> {
     })
 }
 
+/// A range's first segment without its commit boundary, and nothing beside it
+/// that the creation or its repair did not write.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnfinishedFirstSegment {
+    /// A scratch file of the boundary is there. It is created only once the
+    /// header is on disk, so an interruption leaves it beside a WHOLE header.
+    pub(crate) boundary_scratch: bool,
+}
+
 /// Whether the directory's segment artifacts are only what creating a range's
 /// first segment writes before its commit boundary exists: the primary file at
-/// `active_path`, and scratch files of that boundary.
+/// `active_path`, and scratch files of that boundary or, from an interrupted
+/// repair, of the primary itself.
 ///
 /// Any other artifact, a boundary above all, is history this cannot explain.
 /// Judged by name alone, so it costs a healthy range one directory listing.
-pub(crate) fn holds_only_an_unfinished_first_segment(
+pub(crate) fn unfinished_first_segment(
     env: &Env,
     directory: &Path,
     active_path: &Path,
-) -> VtopLogResult<bool> {
+) -> VtopLogResult<Option<UnfinishedFirstSegment>> {
     let Some(stem) = active_path.file_stem().and_then(OsStr::to_str) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let boundary_scratch = format!(".{stem}.commit.");
+    let boundary_prefix = format!(".{stem}.commit.");
+    let primary_prefix = format!(".{stem}.active.");
     let mut found = false;
+    let mut boundary_scratch = false;
     for entry in env
         .storage
         .read_dir(directory)
@@ -527,16 +542,15 @@ pub(crate) fn holds_only_an_unfinished_first_segment(
             ArtifactKind::Active if entry.is_regular_file && entry.path == active_path => {
                 found = true;
             }
-            ArtifactKind::Temporary
-                if entry
-                    .path
-                    .file_name()
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|name| name.starts_with(&boundary_scratch)) => {}
-            _ => return Ok(false),
+            ArtifactKind::Temporary => match entry.path.file_name().and_then(OsStr::to_str) {
+                Some(name) if name.starts_with(&boundary_prefix) => boundary_scratch = true,
+                Some(name) if name.starts_with(&primary_prefix) => {}
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
         }
     }
-    Ok(found)
+    Ok(found.then_some(UnfinishedFirstSegment { boundary_scratch }))
 }
 
 struct Candidate {

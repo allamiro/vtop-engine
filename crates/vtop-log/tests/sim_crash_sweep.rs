@@ -1258,9 +1258,9 @@ fn start_range(env: &Env, format: RangeFormat) -> VtopLogResult<SegmentSet> {
     }
 }
 
-/// How the first start of a range was interrupted.
+/// How a start of a range was interrupted.
 #[derive(Clone, Copy, Debug)]
-enum FirstStartFault {
+enum StartFault {
     /// Power lost before the operation: nothing unsynced survives.
     PowerLossBefore(u64),
     /// Power lost inside a write, which reaches the disk cut at a byte.
@@ -1292,29 +1292,35 @@ fn first_start(env: &Env, format: RangeFormat) -> u64 {
         .count() as u64
 }
 
-fn interrupted_first_start(format: RangeFormat, fault: FirstStartFault) -> (SimStorage, Env, u64) {
-    let sim = SimStorage::new();
-    sim.create_dir_all(Path::new(ROOT));
-    let env = sim.env(SEED);
+/// Run `start` under `fault`, leaving the disk as the next start finds it.
+fn interrupt<T>(sim: &SimStorage, fault: StartFault, start: impl FnOnce() -> T) -> T {
     sim.set_fault(match fault {
-        FirstStartFault::PowerLossBefore(op) => FaultPlan::CrashBefore(op),
-        FirstStartFault::PowerLossDuringWrite { op, byte_cut } => {
+        StartFault::PowerLossBefore(op) => FaultPlan::CrashBefore(op),
+        StartFault::PowerLossDuringWrite { op, byte_cut } => {
             FaultPlan::CrashDuringWrite { op, byte_cut }
         }
         // Every operation from here on fails, so the process gets nothing
         // more done, cleanup included, and nothing it wrote is dropped.
-        FirstStartFault::KilledBefore(op) => FaultPlan::FailOpsFrom {
+        StartFault::KilledBefore(op) => FaultPlan::FailOpsFrom {
             op,
             kind: std::io::ErrorKind::Other,
         },
     });
-    let acked = first_start(&env, format);
-    if matches!(fault, FirstStartFault::KilledBefore(_)) {
+    let outcome = start();
+    if matches!(fault, StartFault::KilledBefore(_)) {
         sim.set_fault(FaultPlan::None);
     } else {
-        assert!(sim.has_crashed(), "{format:?} {fault:?} did not trigger");
+        assert!(sim.has_crashed(), "{fault:?} did not trigger");
         sim.reboot();
     }
+    outcome
+}
+
+fn interrupted_first_start(format: RangeFormat, fault: StartFault) -> (SimStorage, Env, u64) {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(ROOT));
+    let env = sim.env(SEED);
+    let acked = interrupt(&sim, fault, || first_start(&env, format));
     (sim, env, acked)
 }
 
@@ -1357,26 +1363,16 @@ fn assert_next_start_opens(
     );
 }
 
-/// Every point at which the first start of a range can be interrupted, with
-/// the byte cuts of its writes chosen by `cuts`.
-fn first_start_faults(
-    format: RangeFormat,
-    cuts: impl Fn(usize) -> Vec<usize>,
-) -> Vec<FirstStartFault> {
-    let sim = SimStorage::new();
-    sim.create_dir_all(Path::new(ROOT));
-    assert_eq!(
-        first_start(&sim.env(SEED), format),
-        FIRST_START_RECORDS,
-        "the clean run must finish"
-    );
+/// Every point at which the storage operations in `trace` can be interrupted,
+/// with the byte cuts of the writes chosen by `cuts`.
+fn faults_in(trace: &[TraceEntry], cuts: impl Fn(usize) -> Vec<usize>) -> Vec<StartFault> {
     let mut faults = Vec::new();
-    for entry in sim.trace() {
-        faults.push(FirstStartFault::PowerLossBefore(entry.index));
-        faults.push(FirstStartFault::KilledBefore(entry.index));
+    for entry in trace {
+        faults.push(StartFault::PowerLossBefore(entry.index));
+        faults.push(StartFault::KilledBefore(entry.index));
         if entry.kind == TraceKind::HandleWrite {
             faults.extend(cuts(entry.len as usize).into_iter().map(|byte_cut| {
-                FirstStartFault::PowerLossDuringWrite {
+                StartFault::PowerLossDuringWrite {
                     op: entry.index,
                     byte_cut,
                 }
@@ -1384,6 +1380,18 @@ fn first_start_faults(
         }
     }
     faults
+}
+
+/// Every point at which the first start of a range can be interrupted.
+fn first_start_faults(format: RangeFormat, cuts: impl Fn(usize) -> Vec<usize>) -> Vec<StartFault> {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(ROOT));
+    assert_eq!(
+        first_start(&sim.env(SEED), format),
+        FIRST_START_RECORDS,
+        "the clean run must finish"
+    );
+    faults_in(&sim.trace(), cuts)
 }
 
 /// Safety: no acknowledged record is lost. Liveness: a range whose first
@@ -1400,28 +1408,48 @@ fn sim_a_range_reopens_after_its_first_start_is_interrupted_anywhere() {
     }
 }
 
-/// The same, with power lost before every operation of the start that follows
-/// the interrupted one: what repairs a half-made first segment must itself
-/// survive being cut short.
+/// The same, with the start that follows the interrupted one interrupted too,
+/// in all the same ways: what repairs a half-made first segment must itself
+/// survive being cut short. Last, power is lost right after a repair that
+/// finished: what it published must rest on what is on the disk.
 #[test]
 fn sim_a_range_reopens_after_the_repair_of_its_first_segment_is_interrupted_too() {
+    let cuts = |len: usize| vec![0, 1, len / 2, len - 1, len];
     for format in [RangeFormat::V1, RangeFormat::V2] {
-        let faults = first_start_faults(format, |len| vec![0, 1, len / 2, len - 1, len]);
-        for fault in faults {
-            for step in 0_u64.. {
-                let (sim, env, acked) = interrupted_first_start(format, fault);
-                sim.set_fault(FaultPlan::CrashBefore(sim.op_count() + step));
-                let restarted = start_range(&env, format).map(drop);
-                if !sim.has_crashed() {
-                    restarted.unwrap_or_else(|error| {
-                        panic!("the range must reopen ({format:?} {fault:?}): {error}")
-                    });
-                    break;
-                }
-                sim.reboot();
-                let context =
-                    format!("{format:?} {fault:?}, then power loss at step {step} seed={SEED:#x}");
-                assert_next_start_opens(&sim, &env, format, acked, &context);
+        for first in first_start_faults(format, cuts) {
+            let context = format!("{format:?} {first:?} seed={SEED:#x}");
+            let (sim, env, acked) = interrupted_first_start(format, first);
+            let restart_begins = sim.op_count();
+            start_range(&env, format)
+                .map(drop)
+                .unwrap_or_else(|error| panic!("the range must reopen ({context}): {error}"));
+            let restart: Vec<_> = sim
+                .trace()
+                .into_iter()
+                .filter(|entry| entry.index >= restart_begins)
+                .collect();
+            sim.crash();
+            sim.reboot();
+            assert_next_start_opens(
+                &sim,
+                &env,
+                format,
+                acked,
+                &format!("{context}, then power loss after the repair"),
+            );
+
+            for second in faults_in(&restart, cuts) {
+                let (sim, env, acked) = interrupted_first_start(format, first);
+                // Whether this start got as far as opening does not matter;
+                // the next one has to.
+                let _ = interrupt(&sim, second, || start_range(&env, format).map(drop));
+                assert_next_start_opens(
+                    &sim,
+                    &env,
+                    format,
+                    acked,
+                    &format!("{context}, then {second:?}"),
+                );
             }
         }
     }

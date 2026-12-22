@@ -1,3 +1,4 @@
+use crate::catalog::UnfinishedFirstSegment;
 use crate::codec::{
     encode_header, encode_record, read_frame, read_header, record_content_hash, AnyHeader,
     FrameRead, SegmentHeader, HEADER_MAGIC, INDEX_MAGIC,
@@ -2938,27 +2939,36 @@ pub(crate) fn rebuild_empty_successor_commit(
     } else if !expected_frontier.is_empty() {
         return Ok(false);
     }
-    publish_empty_boundary(env, active_path, header.segment_id(), header.base_offset())?;
+    // `bytes` is the whole file, checked above to be this valid header and
+    // nothing after it.
+    finish_empty_segment(
+        env,
+        active_path,
+        &bytes,
+        header.segment_id(),
+        header.base_offset(),
+    )?;
     Ok(true)
 }
 
-/// Publish the commit boundary of a segment that holds a header and nothing
-/// else, as the last step of the creation that never got there.
+/// Give a segment that holds its header and nothing else the commit boundary
+/// its interrupted creation never published.
 ///
-/// The file is synced FIRST. A killed process leaves its writes in the page
-/// cache, so a header can read back whole without being on disk; a boundary
-/// made durable ahead of it would, after a power loss, vouch for a segment
-/// with no header, which nothing may repair.
-fn publish_empty_boundary(
+/// The header is written AGAIN, to a new file renamed into place with the
+/// directory synced, before the boundary exists. That it reads back whole
+/// proves little: a killed process leaves its writes in the page cache, and
+/// after a failed sync the kernel may keep the pages, call them clean, and let
+/// a second sync succeed without writing them. A boundary made durable ahead
+/// of the header would, after a power loss, vouch for a segment with none,
+/// which nothing may repair.
+fn finish_empty_segment(
     env: &Env,
     active_path: &Path,
+    encoded_header: &[u8],
     segment_id: Uuid,
     base_offset: u64,
 ) -> VtopLogResult<()> {
-    env.storage
-        .open(active_path, OpenMode::ReadWrite)
-        .and_then(|mut file| file.sync_data())
-        .map_err(|source| io_error(active_path, source))?;
+    write_atomic(env, active_path, encoded_header)?;
     write_commit_boundary_atomic(
         env,
         &SegmentPaths::from_active(active_path)?.commit,
@@ -2977,6 +2987,10 @@ pub enum UnfinishedCreation {
     /// The directory does not hold exactly an unfinished first segment.
     /// Nothing was changed.
     NotFound,
+    /// It does, but not one this creation could have left: the bytes are not
+    /// the start of the header it writes, or the header is short beside a
+    /// scratch file that only follows a whole one. Nothing was changed.
+    Unexplained,
     /// The header was cut short: the file is removed and the segment can be
     /// created again.
     Discarded { header_bytes: u64 },
@@ -3027,10 +3041,14 @@ impl FirstSegmentHeader {
 /// is a byte-for-byte prefix of the header this very creation writes ends
 /// before any record could begin. One byte that differs, or one byte more,
 /// and the file is something else, damaged or foreign, and stays as found.
+///
+/// Assumes, as every open of a range does, that no other process is using the
+/// directory. Nothing locks it.
 pub(crate) fn finish_first_segment(
     env: &Env,
     active_path: &Path,
     header: &FirstSegmentHeader,
+    layout: UnfinishedFirstSegment,
 ) -> VtopLogResult<UnfinishedCreation> {
     let expected = header.encoded.as_slice();
     let mut found = Vec::new();
@@ -3044,11 +3062,20 @@ pub(crate) fn finish_first_segment(
         .map_err(|source| io_error(active_path, source))?;
     drop(file);
     if !expected.starts_with(&found) {
-        return Ok(UnfinishedCreation::NotFound);
+        return Ok(UnfinishedCreation::Unexplained);
     }
     if found.len() == expected.len() {
-        publish_empty_boundary(env, active_path, header.segment_id, header.base_offset)?;
+        finish_empty_segment(
+            env,
+            active_path,
+            expected,
+            header.segment_id,
+            header.base_offset,
+        )?;
         return Ok(UnfinishedCreation::Completed);
+    }
+    if layout.boundary_scratch {
+        return Ok(UnfinishedCreation::Unexplained);
     }
     env.storage
         .remove_file(active_path)

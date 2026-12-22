@@ -20,7 +20,7 @@ use crate::observe::{
     ServerCollector,
 };
 use crate::tls;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -445,6 +445,20 @@ const OPENED_RANGE_FILES: [&str; 4] = [
     "fencing-epochs.broken",
 ];
 
+/// The first of [`OPENED_RANGE_FILES`] that `data_dir` holds.
+fn opened_range_file(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    for name in OPENED_RANGE_FILES {
+        let path = data_dir.join(name);
+        if path
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// The first segment this configuration creates for a range that has none.
 enum FirstSegment {
     V1(SegmentDescriptor, SegmentConfig),
@@ -508,15 +522,32 @@ impl FirstSegment {
     /// Not attempted beside a file that only an opened range writes: the range
     /// was served from here once, so a missing commit boundary is a loss to
     /// report, not a creation to finish.
-    fn finish_creation(&self, env: &Env, data_dir: &Path) -> Result<(), String> {
-        for name in OPENED_RANGE_FILES {
-            let path = data_dir.join(name);
-            if path
-                .try_exists()
-                .map_err(|error| format!("{}: {error}", path.display()))?
-            {
-                return Ok(());
-            }
+    ///
+    /// Returns why such a segment was left as found, for the refusal that
+    /// opening the range then ends in.
+    fn finish_creation(
+        &self,
+        env: &Env,
+        data_dir: &Path,
+        range: &RangeIdentity,
+    ) -> Result<Option<String>, String> {
+        let base_offset = match self {
+            Self::V1(descriptor, _) => descriptor.base_offset,
+            Self::V2(descriptor, _) => descriptor.base_offset,
+        };
+        let Some(segment) = SegmentSet::unfinished_first_segment_in(env, data_dir, base_offset)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let segment = segment.display();
+        if let Some(evidence) = opened_range_file(data_dir)? {
+            return Ok(Some(format!(
+                "{segment} has no commit boundary, but {} shows that this range was opened \
+                 before, so records may be missing and nothing was changed. Rebuild this replica \
+                 from the range's leader with `vtopctl node repair`",
+                evidence.display()
+            )));
         }
         let found = match self {
             Self::V1(descriptor, config) => {
@@ -527,20 +558,30 @@ impl FirstSegment {
             }
         }
         .map_err(|error| error.to_string())?;
+        let range = range_target(range);
         match found {
             vtop_log::UnfinishedCreation::NotFound => {}
+            vtop_log::UnfinishedCreation::Unexplained => {
+                return Ok(Some(format!(
+                    "{segment} has no commit boundary and is not what an interrupted first start \
+                     with this configuration leaves, so nothing was changed. If that first start \
+                     used other settings (segment_id, segment_format, node_uuid, fencing_epoch or \
+                     a max_* segment limit), restore them and start again to let it finish"
+                )));
+            }
             vtop_log::UnfinishedCreation::Discarded { header_bytes } => println!(
-                "first_segment_unfinished action=recreate header_bytes={header_bytes} \
+                "first_segment_unfinished action=recreate range={range} segment={segment} \
+                 header_bytes={header_bytes} \
                  note=\"an earlier start stopped while writing the header of the range's first \
                  segment; no record was ever stored in it, so it is created again\""
             ),
             vtop_log::UnfinishedCreation::Completed => println!(
-                "first_segment_unfinished action=complete \
+                "first_segment_unfinished action=complete range={range} segment={segment} \
                  note=\"an earlier start stopped before publishing the commit boundary of the \
                  range's first segment; no record was ever stored in it, so it opens empty\""
             ),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn create(self, env: &Env, data_dir: &Path) -> vtop_log::VtopLogResult<SegmentSet> {
@@ -564,8 +605,12 @@ fn open_range(
 ) -> Result<(SegmentSet, Option<RecoveryReport>), String> {
     let env = Env::real();
     let first_segment = FirstSegment::new(segment_id, range, roll, creation);
-    first_segment.finish_creation(&env, data_dir)?;
-    if let Some(set) = SegmentSet::open_in(&env, data_dir).map_err(|error| error.to_string())? {
+    let left_unfinished = first_segment.finish_creation(&env, data_dir, range)?;
+    let opened = SegmentSet::open_in(&env, data_dir).map_err(|error| match &left_unfinished {
+        Some(reason) => format!("{error}. {reason}"),
+        None => error.to_string(),
+    })?;
+    if let Some(set) = opened {
         // The tail is the only segment recovery had judgement calls to make
         // about; sealed segments either validate or quarantine.
         let report = set.active().recovery_report().clone();
@@ -4698,36 +4743,84 @@ mod tests {
 
     /// A file only an opened range writes says records may have been here, so
     /// a first segment without its commit boundary is then a loss, refused and
-    /// left as found, not a creation to finish.
+    /// left as found, not a creation to finish. The refusal names the file.
     #[test]
     fn an_unfinished_first_segment_in_a_range_that_was_served_stays_refused() {
-        let start = |directory: &Path| {
-            open_range(
-                directory,
-                Uuid::from_u128(0xD8),
-                &test_range(),
-                test_roll(),
-                test_creation(),
-            )
-        };
-        let whole = tempfile::tempdir().unwrap();
-        drop(start(whole.path()).unwrap());
-        let name = "range-00000000000000000000.active";
-        let header = std::fs::read(whole.path().join(name)).unwrap();
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let start = |directory: &Path| {
+                open_range(
+                    directory,
+                    Uuid::from_u128(0xD8),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            let whole = tempfile::tempdir().unwrap();
+            drop(start(whole.path()).unwrap());
+            let name = "range-00000000000000000000.active";
+            let header = std::fs::read(whole.path().join(name)).unwrap();
 
-        for sidecar in OPENED_RANGE_FILES {
-            for cut in [0, header.len() / 2, header.len()] {
-                let dir = tempfile::tempdir().unwrap();
-                let segment = dir.path().join(name);
-                std::fs::write(&segment, &header[..cut]).unwrap();
-                std::fs::write(dir.path().join(sidecar), b"").unwrap();
-                let Err(problem) = start(dir.path()) else {
-                    panic!("opened a header cut at byte {cut} beside {sidecar}");
-                };
-                assert!(problem.contains(name), "{problem}");
-                assert_eq!(std::fs::read(&segment).unwrap(), &header[..cut]);
-                assert!(!segment.with_extension("commit").exists());
+            for sidecar in OPENED_RANGE_FILES {
+                for cut in [0, header.len() / 2, header.len()] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let segment = dir.path().join(name);
+                    let evidence = dir.path().join(sidecar);
+                    std::fs::write(&segment, &header[..cut]).unwrap();
+                    std::fs::write(&evidence, b"").unwrap();
+                    let Err(problem) = start(dir.path()) else {
+                        panic!("opened a header cut at byte {cut} beside {sidecar}");
+                    };
+                    let reason = format!(
+                        "{} has no commit boundary, but {} shows",
+                        segment.display(),
+                        evidence.display()
+                    );
+                    assert!(problem.contains(&reason), "{problem}");
+                    assert_eq!(std::fs::read(&segment).unwrap(), &header[..cut]);
+                    assert!(!segment.with_extension("commit").exists());
+                }
             }
+        }
+    }
+
+    /// The settings a first start used are in the header it wrote. Under other
+    /// settings its remains cannot be recognised, so the node stays down, says
+    /// which settings to look at, and starts once they are back.
+    #[test]
+    fn a_first_start_interrupted_under_other_settings_says_to_restore_them() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let start = |directory: &Path, roll: SegmentRoll| {
+                open_range(
+                    directory,
+                    Uuid::from_u128(0xD9),
+                    &test_range(),
+                    roll,
+                    creation_in(format),
+                )
+            };
+            let whole = tempfile::tempdir().unwrap();
+            drop(start(whole.path(), test_roll()).unwrap());
+            let name = "range-00000000000000000000.active";
+            let header = std::fs::read(whole.path().join(name)).unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(name), &header).unwrap();
+            let mut edited = test_roll();
+            edited.max_records += 1;
+            let Err(problem) = start(dir.path(), edited) else {
+                panic!("a header this configuration does not write was taken for its own");
+            };
+            assert!(
+                problem.contains("restore them and start again"),
+                "{problem}"
+            );
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), header);
+
+            let (set, _) = start(dir.path(), test_roll()).unwrap();
+            assert_eq!(set.next_offset(), 0);
         }
     }
 

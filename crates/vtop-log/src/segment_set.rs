@@ -29,7 +29,7 @@
 //! a boundary, and the two halves could then be transferred, truncated, or
 //! retained independently.
 
-use crate::catalog::holds_only_an_unfinished_first_segment;
+use crate::catalog::unfinished_first_segment;
 use crate::env::Env;
 use crate::producer_snapshot::ProducerSnapshot;
 use crate::retention_intent::{RetainedSegment, RetentionIntent, RETENTION_INTENT_FILE};
@@ -534,11 +534,15 @@ fn finish_creation(
     header: impl FnOnce() -> VtopLogResult<FirstSegmentHeader>,
 ) -> VtopLogResult<UnfinishedCreation> {
     refuse_if_condemned(env, directory)?;
-    let active_path = directory.join(format!("{}.active", segment_stem(base_offset)));
-    if !holds_only_an_unfinished_first_segment(env, directory, &active_path)? {
-        return Ok(UnfinishedCreation::NotFound);
+    let active_path = first_segment_path(directory, base_offset);
+    match unfinished_first_segment(env, directory, &active_path)? {
+        Some(layout) => finish_first_segment(env, &active_path, &header()?, layout),
+        None => Ok(UnfinishedCreation::NotFound),
     }
-    finish_first_segment(env, &active_path, &header()?)
+}
+
+fn first_segment_path(directory: &Path, base_offset: u64) -> PathBuf {
+    directory.join(format!("{}.active", segment_stem(base_offset)))
 }
 
 impl SegmentSet {
@@ -789,6 +793,19 @@ impl SegmentSet {
         // reopened one are the same thing by the time either is returned.
         set.validate_contiguous()?;
         Ok(set)
+    }
+
+    /// The range's first segment, if all the directory holds is that segment
+    /// without its commit boundary: what an interrupted creation leaves, or
+    /// what is left after losing the rest. Changes nothing.
+    pub fn unfinished_first_segment_in(
+        env: &Env,
+        directory: impl AsRef<Path>,
+        base_offset: u64,
+    ) -> VtopLogResult<Option<PathBuf>> {
+        let directory = directory.as_ref();
+        let active_path = first_segment_path(directory, base_offset);
+        Ok(unfinished_first_segment(env, directory, &active_path)?.map(|_| active_path))
     }
 
     /// Finish creating a range's first segment where an earlier attempt was
