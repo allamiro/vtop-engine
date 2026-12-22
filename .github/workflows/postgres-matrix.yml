@@ -166,7 +166,7 @@ jobs:
               ;;
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -179,6 +179,16 @@ jobs:
       # vtop-state depends only on vtop-core (no librdkafka), so no system deps.
       - name: Run the Postgres StateStore battery
         run: cargo test -p vtop-state --features postgres,test-support --test pg_battery
+      # No database involved: which connections may be plaintext, judged by the
+      # address sqlx dials. The unit tests in pg_store.rs need the postgres
+      # feature too, so no other job runs them; the count is checked because a
+      # renamed module must not pass as zero tests run.
+      - name: PostgreSQL TLS policy
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres --lib pg_store:: 2>&1 | tee pg-store-unit.log
+          if grep -q 'test result: ok. 0 passed' pg-store-unit.log; then echo "::error::no pg_store unit test ran"; exit 1; fi
+          cargo test -p vtop-state --features postgres --test pg_tls_policy
       # No database involved: a socket that accepts and never answers must fail
       # the connect within its bound instead of hanging startup (#556).
       - name: Postgres connect is bounded
@@ -201,6 +211,117 @@ jobs:
             --test integration_state_recovery -- --exact \
             on_postgres_a_recovered_commit_is_counted_by_its_stored_class 2>&1 | tee recovery.log
           grep -q 'test result: ok. 1 passed' recovery.log
+      # What the client's TLS offers and what a server makes of it. sqlx
+      # exposes no TLS state, so these read the handshake off the wire. First
+      # with no database: rustls servers on loopback with the hybrid group,
+      # with PostgreSQL 18's default groups and with P-256 alone (15 to 17).
+      - name: PostgreSQL client TLS against loopback servers
+        run: cargo test -p vtop-state --features postgres --test pg_tls_group
+      # Then this leg's server, with TLS turned on last so the steps above
+      # ran as before. The certificate is for db.vtop.test, which the test
+      # reaches through `hostaddr`, so `sslmode=verify-full` checks it. The
+      # server's OpenSSL is printed because whether it can do the hybrid
+      # group at all depends on it (3.5 or newer).
+      - name: Turn TLS on in the service
+        env:
+          SERVICE: ${{ job.services.postgres.id }}
+          TLS_DIR: ${{ runner.temp }}/pg-tls
+        run: |
+          set -euo pipefail
+          mkdir -p "$TLS_DIR"
+          cd "$TLS_DIR"
+          printf '%s\n' '[req]' 'distinguished_name = dn' 'x509_extensions = ca' 'prompt = no' \
+            '[dn]' 'CN = postgres-matrix test CA' \
+            '[ca]' 'basicConstraints = critical,CA:TRUE' 'keyUsage = critical,keyCertSign,cRLSign' \
+            'subjectKeyIdentifier = hash' > ca.cnf
+          openssl req -x509 -new -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -nodes -days 2 -keyout ca.key -out ca.pem
+          printf '%s\n' 'subjectAltName = DNS:db.vtop.test' 'basicConstraints = critical,CA:FALSE' \
+            'keyUsage = critical,digitalSignature' 'extendedKeyUsage = serverAuth' \
+            'authorityKeyIdentifier = keyid' > server.ext
+          openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -subj /CN=db.vtop.test -keyout server.key -out server.csr
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile server.ext -out server.crt
+          docker exec -u root "$SERVICE" mkdir -p /etc/vtop-tls
+          docker cp server.crt "$SERVICE:/etc/vtop-tls/server.crt"
+          docker cp server.key "$SERVICE:/etc/vtop-tls/server.key"
+          docker exec -u root "$SERVICE" sh -c \
+            'chown -R postgres:postgres /etc/vtop-tls && chmod 600 /etc/vtop-tls/server.key'
+          sql() { docker exec "$SERVICE" psql --no-psqlrc -v ON_ERROR_STOP=1 -tA -d "$VTOP_TEST_POSTGRES" -c "$1"; }
+          sql "ALTER SYSTEM SET ssl_cert_file = '/etc/vtop-tls/server.crt'"
+          sql "ALTER SYSTEM SET ssl_key_file = '/etc/vtop-tls/server.key'"
+          sql "ALTER SYSTEM SET ssl = on"
+          sql "SELECT pg_reload_conf()" > /dev/null
+          for _ in $(seq 1 20); do
+            [ "$(sql 'SHOW ssl')" = on ] && break
+            sleep 0.5
+          done
+          if [ "$(sql 'SHOW ssl')" != on ]; then
+            echo "::error::TLS did not come on in the PostgreSQL service after a reload; its log follows"
+            docker logs --tail 50 "$SERVICE"
+            exit 1
+          fi
+          echo "the server's OpenSSL:"
+          docker exec "$SERVICE" sh -c "dpkg-query -W -f='\${Package} \${Version}\n' 'libssl*'" || true
+      # PostgreSQL 15 to 17 give OpenSSL one curve, ssl_ecdh_curve
+      # (prime256v1 by default), so they answer the client's hybrid and
+      # P-384 shares with a HelloRetryRequest for P-256. PostgreSQL 18's
+      # default ssl_groups is X25519:prime256v1, so it asks for X25519. The
+      # test fails if it skips.
+      - name: PostgreSQL client TLS against this server, default groups
+        env:
+          VTOP_TEST_POSTGRES_TLS_UPSTREAM: 127.0.0.1:5432
+          VTOP_TEST_POSTGRES_TLS_CA: ${{ runner.temp }}/pg-tls/ca.pem
+          VTOP_TEST_POSTGRES_TLS_EXPECT: ${{ fromJSON(matrix.pg) >= 18 && 'x25519' || 'secp256r1' }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture a_real_server 2>&1 | tee tls-default.log
+          grep -q 'test result: ok. 1 passed' tls-default.log
+          if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-default.log; then echo "::error::the live TLS test skipped"; exit 1; fi
+      # PostgreSQL 18 with the hybrid group first in ssl_groups, as
+      # docs/POSTGRES_DEPLOYMENT.md tells an operator to set it. It needs
+      # OpenSSL 3.5 or newer in the server; with an older one the reload
+      # keeps the previous groups and the test reports X25519.
+      - name: PostgreSQL client TLS against this server, hybrid group in ssl_groups
+        if: fromJSON(matrix.pg) >= 18
+        env:
+          SERVICE: ${{ job.services.postgres.id }}
+          VTOP_TEST_POSTGRES_TLS_UPSTREAM: 127.0.0.1:5432
+          VTOP_TEST_POSTGRES_TLS_CA: ${{ runner.temp }}/pg-tls/ca.pem
+          VTOP_TEST_POSTGRES_TLS_EXPECT: x25519mlkem768
+        run: |
+          set -euo pipefail
+          sql() { docker exec "$SERVICE" psql --no-psqlrc -v ON_ERROR_STOP=1 -tA -d "$VTOP_TEST_POSTGRES" -c "$1"; }
+          sql "ALTER SYSTEM SET ssl_groups = 'X25519MLKEM768:X25519:prime256v1'"
+          sql "SELECT pg_reload_conf()" > /dev/null
+          sleep 1
+          echo "ssl_groups: $(sql 'SHOW ssl_groups')"
+          # SHOW reports the new value even when OpenSSL refused it and the
+          # server kept its previous TLS context; only the log says so.
+          if grep -q 'could not set group names' <<<"$(docker logs "$SERVICE" 2>&1)"; then
+            echo "::error::the server's OpenSSL refused ssl_groups; its log follows"
+            docker logs --tail 20 "$SERVICE"
+            exit 1
+          fi
+          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture a_real_server 2>&1 | tee tls-hybrid.log
+          grep -q 'test result: ok. 1 passed' tls-hybrid.log
+          if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-hybrid.log; then echo "::error::the live TLS test skipped"; exit 1; fi
+      # Which connections a change of ssl_groups reaches: the test opens a
+      # store on the default groups, changes them, and looks at the open pool's
+      # next connection and at a new pool's first, once with the hybrid group
+      # before a `:` and once before a `/`. docs/POSTGRES_DEPLOYMENT.md tells
+      # operators what it shows.
+      - name: PostgreSQL client TLS when ssl_groups changes under an open store
+        if: fromJSON(matrix.pg) >= 18
+        env:
+          VTOP_TEST_POSTGRES_TLS_UPSTREAM: 127.0.0.1:5432
+          VTOP_TEST_POSTGRES_TLS_CA: ${{ runner.temp }}/pg-tls/ca.pem
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture a_change_of_ssl_groups 2>&1 | tee tls-reload.log
+          grep -q 'test result: ok. 1 passed' tls-reload.log
+          if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-reload.log; then echo "::error::the ssl_groups test skipped"; exit 1; fi
 
   # The ledger's backup and restore, drilled (#734): scripts/restore-drill.sh
   # starts a server from the leg's pinned image, runs an engine against it,
@@ -228,7 +349,7 @@ jobs:
         include: ${{ fromJSON(needs.majors.outputs.include) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
