@@ -2054,8 +2054,8 @@ fn reproduction_a_returning_deposed_leader_keeps_its_unacknowledged_suffix_under
     );
 }
 
-/// #727, the seven-day soak's wedge, on the real replicas. C's disk fills as
-/// it adopts L's epoch, which breaks its epoch history for good. L dies. R can
+/// #727, the seven-day soak's wedge, on the real replicas. C has lost its epoch
+/// history for good, as to a full disk in the soak. L dies. R can
 /// prove its own lineage but not C's, so it is refused, and the lease agent
 /// has it ask again at the epoch it was refused at, for days, instead of
 /// taking a new one each time.
@@ -2069,20 +2069,18 @@ fn reproduction_a_returning_deposed_leader_keeps_its_unacknowledged_suffix_under
 #[test]
 fn asking_again_at_a_refused_epoch_spends_no_history_and_the_range_recovers() {
     let (mut cluster, _) = open_cluster(Shape::AckedLeaderStaysDown, &setup_disks());
-    let full = FaultPlan::FailOpsFrom {
-        op: cluster.nodes[C].disk.op_count(),
-        kind: std::io::ErrorKind::StorageFull,
-    };
-    cluster.nodes[C].disk.set_fault(full);
+    cluster.kill(C);
+    cluster.nodes[C].disk.reboot();
+    crate::wedged_range::break_the_epoch_history(&cluster.nodes[C].env);
+    cluster.restart(C);
     let led = cluster.elect(L, OLD_EPOCH + 1);
     assert!(
         matches!(led, Some(Promotion::Established { .. })),
         "L leads with R's answer: {led:?}"
     );
-    cluster.nodes[C].disk.set_fault(FaultPlan::None);
     assert!(
         cluster.up(C).expect("C is up").epoch_starts().is_empty(),
-        "precondition: the full disk broke C's history"
+        "precondition: C's history is broken"
     );
 
     cluster.kill(L);

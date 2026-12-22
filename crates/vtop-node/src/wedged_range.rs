@@ -1,16 +1,17 @@
 //! The seven-day soak's wedge (#727), start to finish, in one process.
 //!
-//! One replica of three is lost, another has lost its epoch history to a full
-//! disk, and the third is healthy. Nobody can lead: the healthy one can prove
-//! its own records, but neither the lost replica's nor the broken one's. In
-//! the soak the two that were up took the lease in turn for 6.5 days, 87,000
-//! epochs, until the healthy replica's own history ran out of entries too.
+//! One replica of three is lost, another has lost its epoch history (to a full
+//! disk, in the soak), and the third is healthy. Nobody can lead: the healthy
+//! one can prove its own records, but neither the lost replica's nor the broken
+//! one's. In the soak the two that were up took the lease in turn for 6.5 days,
+//! 87,000 epochs, until the healthy replica's own history ran out of entries
+//! too.
 //!
 //! What is real: the lease agents and their loop, the metadata state machine,
 //! and the three replicas with their logs and epoch journals, on simulated
-//! disks (`vtop_log::sim`), one of which fills up. What is not: no Raft and no
-//! sockets, so a command is applied the moment it is proposed, and a fence is
-//! a call. The same sequence on real processes is live-chaos scenario 35.
+//! disks (`vtop_log::sim`). What is not: no Raft and no sockets, so a command
+//! is applied the moment it is proposed, and a fence is a call. The same
+//! sequence on real processes is live-chaos scenario 35.
 //!
 //! Time is tokio's paused clock, which the agents' wall time follows
 //! (`lease_agent::virtual_clock`), so 300 lease lifetimes take seconds.
@@ -27,6 +28,7 @@ use crate::lease_agent::{
     BLIND_CAMPAIGN_FIRST,
 };
 use crate::promotion::{fenced_lineage, ReplicaProbe};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,7 +37,8 @@ use uuid::Uuid;
 use vtop_broker::fencing_epochs::FencingEpochJournal;
 use vtop_broker::replication::{held_epoch_in, ClusterCommittedOffset, InProcessFollower};
 use vtop_broker::{MetaFencingEpoch, ProducerEpochJournal};
-use vtop_log::sim::{FaultPlan, SimStorage};
+use vtop_log::env::{Env, OpenMode};
+use vtop_log::sim::SimStorage;
 use vtop_log::{KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor, SegmentSet};
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::transport::{
@@ -60,7 +63,7 @@ const RECORDS: u64 = 5;
 const LOST: usize = 0;
 /// The replica that can still prove its records.
 const HEALTHY: usize = 1;
-/// The replica whose disk fills.
+/// The replica that has lost its epoch history.
 const BROKEN: usize = 2;
 
 const CONFIG: LeaseAgentConfig = LeaseAgentConfig {
@@ -672,8 +675,23 @@ fn append(epoch: u64, leader: usize, offset: u64) -> ReplicaAppendRequest {
     }
 }
 
-/// The soak's wedge: a cluster whose leader is lost after one follower's disk
-/// filled, and the promotion that was its last.
+/// Leave the mark of a broken epoch history on a replica's disk, durably, as
+/// scenario 35 does: it is in force from the next time the replica opens, and
+/// only a repair takes it away.
+pub(crate) fn break_the_epoch_history(env: &Env) {
+    let mark = format!("{DATA_DIR}/fencing-epochs.broken");
+    let mut file = env
+        .storage
+        .open(std::path::Path::new(&mark), OpenMode::CreateNew)
+        .expect("the mark is new");
+    file.write_all(b"planted by a test")
+        .and_then(|()| file.sync_data())
+        .and_then(|()| env.storage.sync_dir(std::path::Path::new(DATA_DIR)))
+        .expect("the mark is durable");
+}
+
+/// The soak's wedge: a cluster whose leader is lost after one follower lost
+/// its epoch history, and the promotion that was the leader's last.
 async fn wedged(config: LeaseAgentConfig) -> (Cluster, Led) {
     let mut cluster = Cluster::paced(config);
     // The one to be lost takes the lease first; it is promoted once another
@@ -696,19 +714,18 @@ async fn wedged(config: LeaseAgentConfig) -> (Cluster, Led) {
         }
     }
 
-    // One disk fills, then the leader is lost.
-    cluster.disks[BROKEN].set_fault(FaultPlan::FailOpsFrom {
-        op: cluster.disks[BROKEN].op_count(),
-        kind: std::io::ErrorKind::StorageFull,
-    });
+    // One follower loses its history, then the leader is lost.
+    cluster.kill(BROKEN).await;
+    break_the_epoch_history(&cluster.disks[BROKEN].env(SEED));
+    cluster.start(BROKEN);
     cluster.kill(LOST).await;
     tokio::time::sleep(4 * config.lease_duration).await;
+    let broken = cluster.replica(BROKEN);
     assert!(
-        cluster.replica(BROKEN).epoch_history_broken(),
-        "precondition: the next epoch could not be journaled"
+        broken.epoch_history_broken() && broken.epoch_starts().is_empty(),
+        "precondition: a history that cannot be compared"
     );
-    // The disk has room again; the history does not come back with it.
-    cluster.disks[BROKEN].set_fault(FaultPlan::None);
+    assert_eq!(broken.next_offset(), RECORDS, "precondition: with records");
     (cluster, first)
 }
 
