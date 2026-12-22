@@ -9,7 +9,8 @@
 #                       that the README and the pages claim no more than the
 #                       component status table says (and that its open
 #                       criteria name only open issues), and that every piece
-#                       of evidence the 1.0 release gate names exists.
+#                       of evidence the 1.0 release gate names exists. Every
+#                       yaml block must read as one YAML document.
 #   push to main        the same build, then deploy to GitHub Pages.
 #   workflow_dispatch   rebuild and redeploy main by hand.
 #
@@ -43,6 +44,8 @@ on:
       - "scripts/tests/test_check_component_status.py"
       - "scripts/check-release-gate.py"
       - "scripts/tests/test_check_release_gate.py"
+      - "scripts/check-docs-yaml.py"
+      - "scripts/tests/test_check_docs_yaml.py"
       # check-release-gate.py resolves tests with the threat map's reader.
       - "scripts/check-threat-map.py"
       - "CITATION.cff"
@@ -75,6 +78,8 @@ on:
       - "scripts/tests/test_check_component_status.py"
       - "scripts/check-release-gate.py"
       - "scripts/tests/test_check_release_gate.py"
+      - "scripts/check-docs-yaml.py"
+      - "scripts/tests/test_check_docs_yaml.py"
       # check-release-gate.py resolves tests with the threat map's reader.
       - "scripts/check-threat-map.py"
       - "CITATION.cff"
@@ -120,6 +125,13 @@ jobs:
 
       - name: Install pinned, hash-checked dependencies
         run: python -m pip install --require-hashes -r docs/requirements.txt
+
+      # The Rust corpus test reads the same blocks against the config types, but
+      # a change to the documentation alone does not run it.
+      - name: Every yaml block in the docs reads as one document
+        run: |
+          python -m unittest discover -s scripts/tests -p 'test_check_docs_yaml.py' -v
+          python scripts/check-docs-yaml.py
 
       - name: Every config.yaml key has a reference row
         run: python scripts/check-config-reference.py
