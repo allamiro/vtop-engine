@@ -14,12 +14,17 @@
 #   1. the broken history is on /metrics, and a mark planted while the node is
 #      down is still in force when it is back;
 #   2. for CHAOS_WEDGE_SECONDS (120) after the leader dies, nobody leads and
-#      the range's epoch moves by at most 4 (before the fix, one for every two
-#      lease lifetimes: about 20 in that time);
-#   3. meanwhile the healthy replica's history stays whole and its refused
-#      promotions keep being counted (or an alert on them would clear);
-#   4. the killed node returns, and within 30 s the range has a leader that
-#      takes a quorum produce, with every acknowledged record still there.
+#      the range's epoch moves by at most 4, and 2 more for every 5 minutes,
+#      the longest a candidate waits (before the fix, one for every two lease
+#      lifetimes: about 20 in 120 s);
+#   3. meanwhile the healthy replica's history stays whole, its refused
+#      promotions keep being counted (or an alert on them would clear), and it
+#      says that it is waiting;
+#   4. the killed node returns as a plain follower, which never campaigns, so
+#      only the waiting candidate can take the range: within 30 s it leads and
+#      takes a quorum produce, with every acknowledged record still there. A
+#      returning candidate campaigns the moment it starts, and would win
+#      without anything having waited.
 #
 # The metadata nodes' resident memory is logged, not judged: two minutes say
 # nothing about a trend. The size of a metadata snapshot is not checked at
@@ -42,9 +47,13 @@ RECOVERY_SECONDS="${CHAOS_WEDGE_RECOVERY_SECONDS:-30}"
 RECORDS="${CHAOS_WEDGE_RECORDS:-200}"
 BATCH=50
 MOST_EPOCHS=4
+# lease_agent.rs, CAMPAIGN_BACKOFF_CAP.
+LONGEST_WAIT_SECONDS=300
 require_integer_in_range CHAOS_WEDGE_SECONDS "$WEDGE_SECONDS" 30 604800
 require_integer_in_range CHAOS_WEDGE_RECOVERY_SECONDS "$RECOVERY_SECONDS" 1 3600
 require_integer_in_range CHAOS_WEDGE_RECORDS "$RECORDS" 1 1000000
+
+MOST_EPOCHS=$((MOST_EPOCHS + 2 * (WEDGE_SECONDS / LONGEST_WAIT_SECONDS)))
 
 require_binaries
 init_workdir
@@ -182,19 +191,25 @@ REFUSED="$(refusals_of "$HEALTHY")"
 at the end), so an alert on a range without a leader would clear"
 await_metric_equals "$(metrics_of "$HEALTHY")" vtop_broker_epoch_history_broken 0 \
   "the healthy replica's history must survive a range nobody can lead"
+await_metric_equals "$(metrics_of "$HEALTHY")" vtop_broker_campaign_withheld 1 \
+  "candidate $HEALTHY must say that it is not campaigning for a free lease"
 log "after ${WEDGE_SECONDS} s with nobody able to lead: epoch $KILLED_AT -> $NEWEST, \
 $REFUSED refusals counted by candidate $HEALTHY; metadata snapshot size not checked; \
 metadata RSS in KiB [$RSS_BEFORE] -> [$(meta_rss_kib)]"
 
 # --- the lost node returns ----------------------------------------------------
 RETURNED=$SECONDS
-PIDS[LOST]=$(start_candidate "$LOST" "$LEADER_ID")
-until LEADER="$(leading_candidate "$LOST" "$HEALTHY")"; do
+PIDS[LOST]=$(start_follower "$((LOST - 1))" "$WORKDIR/data-candidate-$LOST" "" "$LEADER_ID")
+until LEADER="$(leading_candidate "$HEALTHY")"; do
   [[ $((SECONDS - RETURNED)) -lt $RECOVERY_SECONDS ]] \
-    || fail "the range has no leader ${RECOVERY_SECONDS} s after candidate $LOST returned"
+    || fail "candidate $HEALTHY, which was waiting, does not lead ${RECOVERY_SECONDS} s after \
+node $LOST returned as a follower"
   sleep 0.2
 done
-log "candidate $LEADER leads $((SECONDS - RETURNED)) s after candidate $LOST was started again"
+log "candidate $LEADER, which was waiting, leads $((SECONDS - RETURNED)) s after node $LOST was \
+started again as a follower"
+await_metric_equals "$(metrics_of "$LEADER")" vtop_broker_campaign_withheld 0 \
+  "candidate $LEADER leads, so it must not say that it is waiting"
 
 produce_deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS))
 while :; do

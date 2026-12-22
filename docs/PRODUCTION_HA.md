@@ -1534,17 +1534,29 @@ Short procedures now; expand into a full ops runbook before go-live.
     last-resort override below ("Promote a range whose lineage cannot be
     proven").
   - **A replica that was refused does not take the lease again until
-    something changes (#727).** Every lease it takes and cannot serve adds an
-    epoch to the live replicas' histories, which hold 4,096 and are marked
-    broken by the next one. So it asks the replicas again on every
-    `lease.poll_interval_ms`, at the epoch it was refused at, and campaigns on
-    the first poll that finds a majority it can prove. If another replica has
-    taken an epoch since, it cannot ask that way: it waits instead, one lease
-    lifetime after the second refusal and doubling to 5 minutes, and stops
-    waiting on the first poll that finds a replica answering that did not, a
-    history it can now prove, or another recorded replica set or attestation.
-    It logs "this replica is not campaigning" with the reason, and keeps
-    counting on `vtop_broker_promotion_refusals_total`, so an alert stays up.
+    something changes, or 5 minutes have passed (#727).** Every lease it takes
+    and cannot serve adds an epoch to the live replicas' histories, which hold
+    4,096 and are marked broken by the next one. So it asks the replicas again
+    on every `lease.poll_interval_ms`, at the epoch it was refused at, and
+    campaigns on the first poll that finds a majority it can prove. If another
+    replica has taken an epoch since, it cannot ask that way: it waits
+    instead, one lease lifetime after the second refusal and doubling to 5
+    minutes, and stops waiting on the first poll that finds a replica whose
+    lineage it can prove and that it had not counted before, an epoch history
+    of its own, a recorded replica set that is its own, or an attestation
+    naming it. After 5 minutes of either it campaigns once anyway: a replica
+    that holds a newer epoch than metadata, for one, accepts only a new one.
+    Three things to know:
+    - A refusal that names a better replica (`leader_behind`, for one) first
+      stands aside for two lease lifetimes, in which it looks at nothing.
+    - A range that nobody can lead still adds up to 12 epochs an hour for each
+      replica that is waiting. Two of them fill the 4,096 in about a week, so
+      treat a range without a leader as urgent.
+    - It logs "this replica is not campaigning" with the reason and
+      `next_campaign_in_seconds`, sets `vtop_broker_campaign_withheld` to 1, and
+      keeps counting on `vtop_broker_promotion_refusals_total`, so an alert
+      stays up. A replica set that is not the recorded one is refused without
+      a count there; the gauge shows it.
   - **A replica whose only dispute with the candidate is below its retained
     base is not counted.** The replica itself finds the retained records in
     agreement (#408), but the candidate cannot see its base, so the answer

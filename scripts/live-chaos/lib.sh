@@ -601,7 +601,10 @@ emit_lease_yaml() {
   fi
 }
 
-# emit_follower_config <n: 1|2> [data_dir] [fencing_epoch] [watch-meta-id]
+# emit_follower_config <n: 0|1|2|3> [data_dir] [fencing_epoch] [watch-meta-id]
+#
+# 0 is the node that leads the static scenarios, for one that brings it back as
+# a follower (35); 3 is the spare.
 #
 # `fencing_epoch` is the epoch this follower starts at. With a WATCH-META-ID it
 # also gets a `lease` block and learns granted epochs from metadata on its own
@@ -625,6 +628,7 @@ emit_follower_config() {
   fi
   local uuid cert
   case "$n" in
+    0) uuid="$LEADER_UUID"; cert="data-1" ;;
     1) uuid="$FOLLOWER1_UUID"; cert="data-2" ;;
     2) uuid="$FOLLOWER2_UUID"; cert="data-3" ;;
     3) uuid="$SPARE_UUID"; cert="data-4" ;;
