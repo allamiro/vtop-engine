@@ -55,6 +55,22 @@ pub use network::{
 pub use transfer::{LeaderSegmentTransferHandler, SegmentTransferClient, TransferredPrefix};
 pub use version::{ClusterFeatureLevel, PeerVersion, ReplicaVersionPolicy};
 
+/// How a refused fence names the newer epoch the replica holds. The refusal
+/// crosses the wire as text, and has read this way in every release that has
+/// the message, so [`held_epoch_in`] understands older replicas too.
+const HELD_EPOCH: &str = "this replica's held epoch";
+
+/// The epoch a replica said it holds when it refused a fence for being below
+/// it; `None` for any other refusal (#727). It is advice, for pacing: nothing
+/// is fenced, counted or truncated on the strength of it.
+pub fn held_epoch_in(refusal: &str) -> Option<u64> {
+    let held = refusal.split_once(HELD_EPOCH)?.1.trim_start();
+    let end = held
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(held.len());
+    held[..end].parse().ok()
+}
+
 /// Shared quorum-committed high-water mark for a range.
 ///
 /// Advanced only after a majority of replicas (including the leader) report
@@ -1780,10 +1796,7 @@ impl InProcessFollower {
         if held != epoch {
             return Err((
                 ErrorCode::Fenced,
-                format!(
-                    "local fence at epoch {epoch} was overtaken by this replica's held \
-                     epoch {held}"
-                ),
+                format!("local fence at epoch {epoch} was overtaken by {HELD_EPOCH} {held}"),
             ));
         }
         // No vote, and so no leadership, while the journal owes a write
@@ -1851,7 +1864,7 @@ impl InProcessFollower {
         if epoch < held {
             return Err((
                 ErrorCode::Fenced,
-                format!("fence request at epoch {epoch} is below this replica's held epoch {held}"),
+                format!("fence request at epoch {epoch} is below {HELD_EPOCH} {held}"),
             ));
         }
         let granted = meta.fencing_epoch;

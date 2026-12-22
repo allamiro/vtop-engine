@@ -461,7 +461,10 @@ source still held them.
 ## A disk is full
 
 One of the three disks the engine depends on is full: its work directory, the
-disk its ledger is on, or the store's own disk.
+disk its ledger is on, or the store's own disk. For the disk of a cluster data
+node, see the
+[operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures):
+never delete its segment files to make room.
 
 **What the engine does by itself.** The batches that need the full disk fail
 and are read again, and the engine keeps running. The log says which disk:

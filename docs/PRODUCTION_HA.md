@@ -1513,9 +1513,11 @@ Short procedures now; expand into a full ops runbook before go-live.
   this candidate could prove" only when the proven answers fall short of
   that majority - for example when the reachable replicas include ones with
   records but no epoch history (a log that predates its journal, a journal
-  restarted empty). Repair those replicas from a replica that HAS epoch
-  history (`vtopctl node repair` installs the source's history), rather than
-  lowering anything. Three costs to plan for (#612):
+  restarted empty). Repair those replicas rather than lowering anything:
+  `vtopctl node repair --seal-tail` copies the history of the range's leader,
+  which must have one. Only a leader serves a repair, so first bring back
+  enough replicas with a history for one to lead. Three costs to plan for
+  (#612):
   - **A range that holds records but where no replica has epoch history
     cannot promote, and repair cannot fix it.** That means logs whose
     records predate their epoch journal on every replica, or journals lost
@@ -1533,6 +1535,52 @@ Short procedures now; expand into a full ops runbook before go-live.
     remedies, in order: restore the range from backup; failing that, the
     last-resort override below ("Promote a range whose lineage cannot be
     proven").
+  - **A replica that was refused does not take the lease again until
+    something changes, or a wait has run out (#727).** Every lease it takes
+    and cannot serve adds an epoch to the live replicas' histories, which hold
+    4,096 and are marked broken by the next one. Asking adds nothing. So it
+    asks the replicas again on every `lease.poll_interval_ms`, at the epoch it
+    was refused at, and campaigns on the first poll that finds a majority it
+    can prove. If another replica has taken an epoch since, it cannot ask that
+    way: it looks instead, and campaigns on the first poll that finds a replica
+    whose lineage it can prove and that it had not counted before, an epoch
+    history of its own, a recorded replica set that is its own, or an
+    attestation naming it. What it cannot see, only a campaign finds out:
+    - With nothing changed it campaigns after 5 minutes, then after 10, 20 and
+      40, and then once an hour. While it cannot ask, it first tries again at
+      once, then after one lease lifetime, doubling to 5 minutes.
+    - That is about 24 epochs a day for each replica that is waiting: 4,096
+      last 170 days with one of them, and 85 days with two.
+    - If the replicas it needs refuse it because they hold a newer epoch than
+      metadata has granted, it campaigns every 5 minutes until metadata has
+      reached that epoch, and logs both. If they are more than 256 epochs ahead
+      it does not try, and logs an error: metadata and replicas do not belong
+      together. If `fencing_epoch` in a replica's configuration is above
+      metadata's epoch for the range, lower it to that epoch and restart the
+      replica. If it is not, metadata was replaced by an older or a new copy
+      while the replicas ran; restore the metadata they followed. The same two
+      steps end a shorter gap sooner.
+    - If the replicas' answers promised a majority and the campaign did not get
+      it, as with a replica that keeps crashing at start, the next such answers
+      must last for one lease lifetime first, doubling each time. A replica that
+      went away and came back as it was is believed on the same terms.
+    - If metadata grants the lease and then cannot be read, or does not record
+      the promotion, the first three campaigns are followed by no wait. After
+      that it waits one lease lifetime, doubling to 5 minutes, which is also the
+      longest the range stays without a leader once metadata works again. A
+      fault of this kind that lasts takes up to 288 epochs a day for each
+      replica that is waiting: 4,096 last 14 days with one of them, and 7 days
+      with two.
+    - Restarting the waiting node ends any of these waits: it campaigns as soon
+      as the lease is free. That costs one epoch, so do it once the cause is
+      gone, not in a loop.
+    - A refusal that names a better replica (`leader_behind`, for one) first
+      stands aside for two lease lifetimes, in which it looks at nothing.
+    - It logs "this replica is not campaigning" with the reason and
+      `next_campaign_in_seconds`, sets `vtop_broker_campaign_withheld` to 1, and
+      keeps counting on `vtop_broker_promotion_refusals_total`, so an alert
+      stays up. A replica set that is not the recorded one is refused without
+      a count there; the gauge shows it.
   - **A replica whose only dispute with the candidate is below its retained
     base is not counted.** The replica itself finds the retained records in
     agreement (#408), but the candidate cannot see its base, so the answer
@@ -1676,6 +1724,90 @@ Short procedures now; expand into a full ops runbook before go-live.
   refused, naming the nodes, until every live range member reports it
   supports 8 (`vtopctl meta node-versions`). Below level 8 the override is
   refused before anything is recorded, and says so.
+- **A data node's disk is full: never delete segment files.** Leave every file
+  in `data_dir` alone, above all `range-*`. They are the replica's copy of
+  acknowledged records, and a replica that has forgotten records can help elect
+  a leader that lacks them. To get space back, in this order:
+
+  1. Grow the volume, or move whatever else lives on it.
+  2. Lower `retention.max_total_bytes` in the node's config and restart the
+     node. As writes continue it deletes its own oldest sealed segments, never
+     one that holds uncommitted records. Consumers can no longer read what it
+     removed. It needs some free space to do this, so on a completely full disk
+     do step 1 first.
+  3. Stop the node and rebuild the replica on a larger disk, as below.
+- **A data node refuses to start because records are missing.** The error says
+  either that `data_dir` "holds no segment files" beside a file that shows the
+  range was opened there before, or that the log "ends at offset N" below what
+  `committed-floor` recorded. Files were deleted or lost; no crash leaves a
+  directory like that. The node stays down on purpose: started empty or short,
+  it would count in elections as if it had never acknowledged those records, and
+  the range could lose them on the replicas that still hold them.
+
+  The same applies when files were deleted and the error is about "quarantined"
+  files, or about a segment that begins where the one before it did not end.
+  The files it names are what is left of the deleted segments. Do not delete
+  them as well.
+
+  A node that also runs the metadata role stops as a whole when its range is
+  refused, so its metadata voter is down until the replica is rebuilt. Take no
+  other node down in the meantime.
+
+  Do not delete the remaining files to get past the error, do not start the
+  node on an empty directory, and do not put back an older copy of the
+  directory: each makes the replica forget records without anyone noticing. See
+  [A replica's disk was lost](operate/lost-replica-disk.md) for these cases. The
+  node cannot detect them. Nor can it detect that every file of its oldest
+  segments was deleted, because retention leaves the same directory. Such a node
+  starts, and serves the range without those records if it becomes the leader.
+
+  Rebuild it from the range's leader, with `--seal-tail`:
+
+  ```bash
+  # the node is already stopped; --into must be new and empty
+  vtopctl node repair --config node-client.yaml \
+    --from <the range's leader> --into <a new, empty directory> \
+    --fencing-epoch <the range's current epoch> --seal-tail
+  # then point the data node's data_dir at the new directory and start it
+  ```
+
+  Only the leader serves a repair; any other replica refuses it. The leader
+  holds every acknowledged record. `--seal-tail` makes the copy reach the
+  leader's last record at that moment, so the rebuilt replica holds everything
+  it had acknowledged before and that retention has not removed. Without it the
+  copy stops at the last sealed segment, which can be short of that.
+
+  If the error named a `committed-floor` offset, compare it with "tail begins at
+  offset" in the output of the repair before you start the node. The copy must
+  reach at least the offset in the error. If it does not, the leader lacks acknowledged records too: stop,
+  and go on with "If records were already hidden" in
+  [A replica's disk was lost](operate/lost-replica-disk.md#if-records-were-already-hidden).
+  Keep the old directory until you have compared them.
+
+  With no leader, wait for one before you repair: bring the other replicas back.
+  If the range has a single replica, or no replica can lead, keep every
+  directory as it is and recover the missing files themselves from the disk.
+
+  If the repair itself is interrupted, or fails before it copies anything, run
+  it again with the same `--into`. A node started on such a directory refuses to
+  start. If the repair answers "was repaired already" and the node still refuses
+  that directory, or if it answers "no repair copied anything", repair into
+  another new, empty one.
+- **A data node refuses to start: "its tail was sealed without a successor".**
+  The node stopped while it was closing one segment and opening the next, or
+  someone deleted the newest segment's files. The directory looks the same in
+  both cases, so the node stays down. Rebuild it from the range's leader as
+  above; that is right in both cases.
+
+  Only if you are sure that no file was deleted, you can keep the directory
+  instead, for example when the range has a single replica. With the node
+  stopped, this adds the missing segment and keeps every record:
+
+  ```bash
+  # give the value the node's config already has
+  vtopctl node reconfigure-range --data-dir <data_dir> \
+    --max-segment-records <max_segment_records>
+  ```
 - **Reconcile state store vs object storage:** list `SOURCE_COMMITTED` rows and
   confirm each object+manifest exists; flag orphan objects (no row) and missing
   objects (row but no object) for remediation.

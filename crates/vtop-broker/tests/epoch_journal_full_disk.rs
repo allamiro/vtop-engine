@@ -877,7 +877,10 @@ fn take_over_then_lead(disk: &Disk, shape: &Shape, context: &str) {
     loop {
         broker.adopt_fencing_epoch(granted);
         match produce(&broker, granted, shape.leader_tail) {
-            Ok(offset) => break assert_eq!(offset, shape.leader_tail, "{context}"),
+            Ok(offset) => {
+                assert_eq!(offset, shape.leader_tail, "{context}");
+                break;
+            }
             Err((_, message)) => {
                 assert!(Instant::now() < deadline, "{message} ({context})");
                 std::thread::sleep(Duration::from_millis(20));

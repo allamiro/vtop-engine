@@ -73,6 +73,12 @@ on a cluster.
   same node identity. It forgets every record acknowledged since the copy was
   taken, so it is a lost disk too. Do not start a restored directory: discard
   it and rebuild the replica from the leader (steps below).
+- **The oldest segment files of a replica were deleted**, all files of each.
+  Retention leaves the same directory, so the node starts without a word. Its
+  log still ends where it did, so elections are not affected, but if it becomes
+  the leader it serves the range without those records, and a replica rebuilt
+  from it lacks them too. Stop it, wait until another replica leads if this
+  one did, and rebuild it from the leader (steps below).
 - **A replica rebuilt with `vtopctl node repair` and started** counts the moment
   its process starts, at the offset the repair reached. Repair it from the leader
   with `--seal-tail`, as below; without it the copy can stop well short.

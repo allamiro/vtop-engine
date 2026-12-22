@@ -314,7 +314,7 @@ groups:
           severity: page
         annotations:
           summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) lost its epoch history"
-          description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: run vtopctl node repair against a replica whose history is intact."
+          description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
 
       # The disk refuses a write to a replica's epoch journal (#727). The

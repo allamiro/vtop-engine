@@ -90,7 +90,7 @@
 //!   history finds a divergence below both tails and judges that answer
 //!   Unknown, which #577/#607 never counts. That is the behaviour such a
 //!   replica already has; it is repaired the way any unprovable replica is
-//!   (`vtopctl node repair` from a replica whose history is right, #315), or
+//!   (`vtopctl node repair` from the range's leader, #315), or
 //!   by a truncation that cuts below the mislabel. Replicas mislabelled the
 //!   SAME way (each caught up from the same leader at the same offset) still
 //!   agree with each other.
@@ -292,8 +292,8 @@ impl EpochHistoryHealth {
              history: no leader gives it a replication session and no promotion counts its \
              offset, and it stays out of the range until it is repaired. The mark is kept \
              beside the journal (fencing-epochs.broken), so a restart keeps refusing, and free \
-             space alone does not help. Stop it and run `vtopctl node repair` against a replica \
-             whose history is intact (#881)",
+             space alone does not help. Stop it and rebuild it from the range's leader, the only \
+             replica that serves a repair, with `vtopctl node repair --seal-tail` (#881)",
             replica.node_id, replica.topic, replica.range_id
         );
         eprintln!("error: {message}");

@@ -740,7 +740,7 @@ tests:
         range: r1
       exp_annotations:
         summary: Replica data-1:9611 of range r1 (telemetry) lost its epoch history
-        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: run vtopctl node repair against a replica whose history is intact."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken
 - name: 'VtopEpochHistoryBroken: quiet while every history is intact'
   interval: 1m
