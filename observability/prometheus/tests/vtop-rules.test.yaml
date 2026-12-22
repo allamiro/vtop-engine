@@ -797,6 +797,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 290m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 290m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 290m
@@ -886,6 +889,24 @@ tests:
         description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 661m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 663m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 655m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 655m
@@ -956,6 +977,18 @@ tests:
         description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
   - eval_time: 960m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 960m
     alertname: VtopPromotionsRefused
     exp_alerts:
     - exp_labels:
@@ -1004,7 +1037,7 @@ tests:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
         description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
-- name: "A healthy cluster with a planned fault every hour: 47 epochs in 11 hours, and none of the five alerts"
+- name: "A healthy cluster with a planned fault every hour: 47 epochs in 11 hours, and none of the six alerts"
   interval: 1m
   input_series:
   # Each hour data-2 is down for 3 minutes, and a failover refuses twice before it settles.
@@ -1036,6 +1069,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 12m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 12m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 12m
@@ -1049,6 +1085,9 @@ tests:
     exp_alerts: []
   - eval_time: 16m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 16m
     alertname: VtopPromotionsRefused
@@ -1064,6 +1103,9 @@ tests:
     exp_alerts: []
   - eval_time: 62m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 62m
     alertname: VtopPromotionsRefused
@@ -1079,6 +1121,9 @@ tests:
     exp_alerts: []
   - eval_time: 66m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 66m
     alertname: VtopPromotionsRefused
@@ -1094,6 +1139,9 @@ tests:
     exp_alerts: []
   - eval_time: 71m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 71m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 71m
     alertname: VtopPromotionsRefused
@@ -1109,6 +1157,9 @@ tests:
     exp_alerts: []
   - eval_time: 75m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 75m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 75m
     alertname: VtopPromotionsRefused
@@ -1124,6 +1175,9 @@ tests:
     exp_alerts: []
   - eval_time: 125m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 125m
     alertname: VtopPromotionsRefused
@@ -1139,6 +1193,9 @@ tests:
     exp_alerts: []
   - eval_time: 370m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 370m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 370m
     alertname: VtopPromotionsRefused
@@ -1154,6 +1211,9 @@ tests:
     exp_alerts: []
   - eval_time: 490m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 490m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 490m
     alertname: VtopPromotionsRefused
@@ -1169,6 +1229,9 @@ tests:
     exp_alerts: []
   - eval_time: 600m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 600m
     alertname: VtopPromotionsRefused
@@ -1184,6 +1247,9 @@ tests:
     exp_alerts: []
   - eval_time: 655m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 655m
     alertname: VtopPromotionsRefused
@@ -1258,6 +1324,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 10m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 10m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 10m
@@ -1267,6 +1336,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 12m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 12m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 12m
@@ -1276,6 +1348,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 14m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 14m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 14m
@@ -1285,6 +1360,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 16m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 16m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 16m
@@ -1294,6 +1372,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 17m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 17m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 17m
@@ -1303,6 +1384,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 21m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 21m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 21m
@@ -1312,6 +1396,9 @@ tests:
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
   - eval_time: 25m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 25m
     alertname: VtopPromotionsRefused
     exp_alerts: []
   - eval_time: 25m
@@ -1319,6 +1406,9 @@ tests:
     exp_alerts: []
   - eval_time: 40m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopRangeWithoutLeader
     exp_alerts: []
   - eval_time: 40m
     alertname: VtopPromotionsRefused
@@ -1396,6 +1486,391 @@ tests:
         summary: "Range r2b (telemetry) is one failure from losing its write quorum"
         description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+- name: "VtopRangeWithoutLeader: fires when no replica campaigns and no refusal is counted, where no other alert does"
+  interval: 1m
+  input_series:
+  # data-1 leads and goes at minute 10. The other two are configured with another
+  # replica set than the recorded one: they hold back, count nothing, and take no epoch.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x9 stale'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x120'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x120'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x9 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x9 stale'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '4x120'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '4x120'
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x120'
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x120'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 120m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 13m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 60m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 60m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 60m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 120m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 120m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 120m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+- name: "VtopRangeWithoutLeader: fires when metadata stops answering, and clears when a replica leads again"
+  interval: 1m
+  input_series:
+  # Every node is up. The leader's lease runs out at minute 10 and nobody can ask for it until 40.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x9 0x80'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x40 1x49'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x90'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '4x90'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '4x40 5x49'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '4x40 5x49'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 40m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 42m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 90m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+- name: "VtopRangeWithoutLeader: names the range without a leader, and not one that is led or has just changed leader"
+  interval: 1m
+  input_series:
+  # Two ranges have a leader; one of them changed it, with two scrapes between.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="a-1:1",topic="telemetry",range="led"}
+    values: '1x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="a-2:1",topic="telemetry",range="led"}
+    values: '0x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="b-1:1",topic="telemetry",range="moved"}
+    values: '1x19 0x40'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="b-2:1",topic="telemetry",range="moved"}
+    values: '0x20 0 1x38'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="c-1:1",topic="telemetry",range="lost"}
+    values: '0x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="c-2:1",topic="telemetry",range="lost"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: lost
+      exp_annotations:
+        summary: "Range lost (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 20m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: lost
+      exp_annotations:
+        summary: "Range lost (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 21m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: lost
+      exp_annotations:
+        summary: "Range lost (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 22m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: lost
+      exp_annotations:
+        summary: "Range lost (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 23m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: lost
+      exp_annotations:
+        summary: "Range lost (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 60m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: lost
+      exp_annotations:
+        summary: "Range lost (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+- name: "VtopRangeWithoutLeader: quiet through a rolling restart where each takeover ends within 2 minutes"
+  interval: 30s
+  input_series:
+  # data-3 restarts at minute 5. data-1, the leader, restarts at minute 11 and data-2
+  # leads 90 seconds later; data-2 restarts at minute 15 and data-3 leads 90 seconds later.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x21 stale _x2 0x55'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x24 1x4 stale _x2 0x47'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x9 stale _x2 0x19 1x47'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+- name: "VtopRangeWithoutLeader: quiet for a new range, and fires for one whose nodes run but that was never created"
+  interval: 30s
+  input_series:
+  # The nodes of both ranges start at minute 0. One range gets its first leader 90 seconds later.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="a-1:1",topic="telemetry",range="new"}
+    values: '0x2 1x57'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="a-2:1",topic="telemetry",range="new"}
+    values: '0x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="a-3:1",topic="telemetry",range="new"}
+    values: '0x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="b-1:1",topic="telemetry",range="absent"}
+    values: '0x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="b-2:1",topic="telemetry",range="absent"}
+    values: '0x60'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="b-3:1",topic="telemetry",range="absent"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: absent
+      exp_annotations:
+        summary: "Range absent (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 5m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: absent
+      exp_annotations:
+        summary: "Range absent (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 30m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: absent
+      exp_annotations:
+        summary: "Range absent (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+- name: "VtopRangeWithoutLeader: silent when every replica of the range is down, which is for `up` to report"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x9 stale'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x9 stale'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x9 stale'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
 - name: "VtopPromotionsRefused: fires for want of replicas too, across scrape gaps and a restart of the refusing node"
   interval: 1m
   input_series:
