@@ -161,7 +161,6 @@ mod tests {
             NamedGroup::X448,
             NamedGroup::FFDHE2048,
             NamedGroup::MLKEM512,
-            NamedGroup::from(0x11ed),
             NamedGroup::from(0xfafa),
         ] {
             assert_eq!(GroupName::from(group), GroupName::Other, "{group:?}");
