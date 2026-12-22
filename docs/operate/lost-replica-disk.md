@@ -294,7 +294,8 @@ These replace steps 1, 5 and 6 above.
    ```
 2. **Run a one-off pod that mounts the volume**, with the lost replica's own
    certificate. The volume can be mounted by it because the replica's pod is
-   gone. Save this as `lost-disk-repair.yaml` and fill in the values from
+   gone. Save the two manifests below as `lost-disk-client.yaml` and
+   `lost-disk-repair.yaml`, and fill in the values from
    `helm get values <release> -a` (`data.range.*`, `data.nodeUuids`,
    `tls.dataSecretName`, `ports.replica`, `clusterDomain`). For the image, copy
    the one the replicas run, because `image.tag` is empty in the values when
@@ -304,7 +305,6 @@ These replace steps 1, 5 and 6 above.
    ```bash
    kubectl -n <ns> get pod <sts>-<L> -o jsonpath='{.spec.containers[0].image}'
    ```
-
 
    ```yaml
    apiVersion: v1
@@ -326,7 +326,9 @@ These replace steps 1, 5 and 6 above.
            addr: "<pod FQDN of ordinal L>:<ports.replica>"
            server_name: <tls.serverName if you set one, else the same FQDN>
            role: leader
-   ---
+   ```
+
+   ```yaml
    apiVersion: v1
    kind: Pod
    metadata:
@@ -369,7 +371,7 @@ These replace steps 1, 5 and 6 above.
    ```
 
    ```bash
-   kubectl -n <ns> apply -f lost-disk-repair.yaml
+   kubectl -n <ns> apply -f lost-disk-client.yaml -f lost-disk-repair.yaml
    kubectl -n <ns> wait --for=condition=Ready pod/lost-disk-repair --timeout=300s
    ```
 
