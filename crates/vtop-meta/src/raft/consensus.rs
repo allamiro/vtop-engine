@@ -130,6 +130,13 @@ pub trait MemberVersionProbe: Send + Sync {
 /// this long however many there are.
 pub const MEMBER_VERSION_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the leader keeps trying to confirm that it is current before it
+/// refuses a membership change, and the pause between two tries. One try is
+/// one round of heartbeats with the heartbeat interval as its deadline (60 ms
+/// by default), which a healthy but busy cluster misses now and then.
+const MEMBERSHIP_FENCE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+const MEMBERSHIP_FENCE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The redirect a non-leader answers a WRITE with.
 ///
 /// Every Raft call site used to be `error.to_string()`, which is why the
@@ -340,6 +347,27 @@ impl OpenraftConsensus {
         })
     }
 
+    /// The read fence a membership change starts behind, tried again until
+    /// [`MEMBERSHIP_FENCE_PATIENCE`] is over: a missed heartbeat round is no
+    /// reason to refuse an operator, and nothing has been written yet.
+    async fn membership_fence(&self) -> ConsensusResult<()> {
+        let deadline = tokio::time::Instant::now() + MEMBERSHIP_FENCE_PATIENCE;
+        loop {
+            let error = match tokio::time::timeout_at(deadline, Consensus::read_index(self)).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error @ ConsensusError::NotLeader { .. })) => return Err(error),
+                Ok(Err(error)) => error,
+                Err(_) => ConsensusError::Message(
+                    "what was committed before it is still being applied".to_owned(),
+                ),
+            };
+            if tokio::time::Instant::now() + MEMBERSHIP_FENCE_RETRY >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(MEMBERSHIP_FENCE_RETRY).await;
+        }
+    }
+
     /// Before a learner is added or the voters changed, commit who asked
     /// (#706, feature level 10): an attributed membership intent with the
     /// client's request id (a fresh one for the older frames), and only once
@@ -385,14 +413,15 @@ impl OpenraftConsensus {
             return Ok(None);
         };
         let operation = change.operation_name();
-        match Consensus::read_index(self).await {
-            Ok(_) => {}
+        match self.membership_fence().await {
+            Ok(()) => {}
             Err(error @ ConsensusError::NotLeader { .. }) => return Err(to_transport_error(error)),
             Err(error) => {
                 return Err(TransportError::Refused(format!(
-                    "{operation} was not started: this leader could not confirm that it has \
-                     applied everything committed before it ({error}). Membership is unchanged. \
-                     Retry once a majority of the metadata voters is reachable"
+                    "{operation} was not started: this leader could not confirm within {}s that \
+                     it has applied everything committed before it ({error}). Membership is \
+                     unchanged. Retry once a majority of the metadata voters is reachable",
+                    MEMBERSHIP_FENCE_PATIENCE.as_secs()
                 )))
             }
         }

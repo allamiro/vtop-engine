@@ -1952,7 +1952,8 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     engine instead of being refused.
   - **A membership change needs a majority to start.** The leader confirms
     with a majority that it is current before an `add-learner` or a
-    `change-membership`, at every level, and refuses the change if it cannot.
+    `change-membership`, at every level, and refuses the change if it cannot
+    within 5 seconds.
     Before, it appended the change and waited.
   - No config key, schema marker or wire frame changes.
 

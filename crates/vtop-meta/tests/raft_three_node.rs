@@ -3700,13 +3700,16 @@ fn log_end(node: &NodeHandle) -> Option<u64> {
 
 /// `work`'s output, with `leader` sending a heartbeat now and then, or a
 /// panic when it is still waiting after a bounded number of turns: a change
-/// with no quorum waits for one forever, and the paused clock does not move
-/// while a replication stream retries.
+/// with no quorum waits for one forever. The paused clock does not move on
+/// its own while a replication stream retries, so it is moved here.
 async fn settled<F: std::future::Future>(label: &str, leader: &MemRaft, work: F) -> F::Output {
     tokio::pin!(work);
     for turn in 0..500_000u32 {
         if turn % 1_000 == 999 {
             let _ = leader.trigger().heartbeat().await;
+        }
+        if turn < 10_000 {
+            tokio::time::advance(Duration::from_millis(1)).await;
         }
         tokio::select! {
             biased;
@@ -3952,6 +3955,46 @@ async fn a_learner_has_an_intent_and_a_change_raft_refuses_names_its_own() {
     }
     assert_eq!(membership(&cluster), before, "the membership changed");
     cluster.assert_converged_snapshots();
+}
+
+/// Review of #1014: the leader confirms it is current before a membership
+/// change, and one missed round of heartbeats is not an answer. A healthy
+/// cluster under load misses one now and then (live chaos scenario 01), so
+/// the change waits for a round that gets through instead of being refused.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_membership_change_outlasts_missed_heartbeats() {
+    use vtop_meta::{AdminHandler, OpenraftConsensus, MEMBERSHIP_INTENT_FEATURE_LEVEL};
+
+    let seed = SEED ^ 0x706b;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader_id = cluster.leader_id();
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone())
+        .with_member_probe(this_build());
+    raise_level(&mut cluster, &consensus, MEMBERSHIP_INTENT_FEATURE_LEVEL).await;
+    let alice = operator("ops-alice");
+
+    cluster.router.mute_appends_from(leader_id);
+    let work = AdminHandler::cluster_change_as(
+        &consensus,
+        change_voters(&[1, 2, 3]),
+        Some(Uuid::new_v4()),
+        &alice,
+    );
+    tokio::pin!(work);
+    for _ in 0..500 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::select! {
+            biased;
+            answer = &mut work => panic!("answered while no heartbeat got through: {answer:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    cluster.router.unmute_appends_from(leader_id);
+    let done = settled("the change", &cluster.leader().raft, work.as_mut())
+        .await
+        .unwrap_or_else(|e| panic!("refused over missed heartbeats (seed={seed:#x}): {e}"));
+    assert!(done.intent_log_index.is_some(), "{done:?}");
 }
 
 /// Review of #1014: a follower at level 10 sends the client to the leader

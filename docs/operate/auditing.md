@@ -177,10 +177,10 @@ it is committed starts the change:
   endpoint's record keeps the list as the client sent it.
 * The leader first confirms with a majority that it leads and has applied
   everything committed before it, so a leader elected right after the raise to
-  10 cannot miss the raise. If it cannot, the change is refused: `add_learner
-  was not started: this leader could not confirm that it has applied everything
-  committed before it (...). Membership is unchanged. Retry once a majority of
-  the metadata voters is reachable`.
+  10 cannot miss the raise. It tries for 5 seconds. If it cannot, the change is
+  refused: `add_learner was not started: this leader could not confirm within
+  5s that it has applied everything committed before it (...). Membership is
+  unchanged. Retry once a majority of the metadata voters is reachable`.
 * If the intent cannot be committed, the change is not started and the
   membership is unchanged: `add_learner was not started: its audit entry was
   not confirmed committed (...). Membership is unchanged. Retry once a leader
