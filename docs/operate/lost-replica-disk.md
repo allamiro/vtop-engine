@@ -81,6 +81,11 @@ on a cluster.
 
 Do these in order. Stop at the first step that does not hold.
 
+Running the Helm chart? A StatefulSet restarts a stopped pod by itself, and the
+chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
+2, 3, 4 and 7 as written and replace steps 1, 5 and 6 with
+[the Kubernetes steps](#on-kubernetes-the-helm-chart) below.
+
 1. **Do not start the node on the empty or new disk.** Leave it stopped. A
    stopped replica is absent from an election, which is safe; an empty running
    replica is the problem. The range now runs on two of its three replicas.
@@ -156,6 +161,297 @@ If `vtopctl node repair` cannot run (no leader can be brought back), the range
 stays on two replicas. That is slower to recover and safe; starting the empty
 replica is neither.
 
+## On Kubernetes (the Helm chart)
+
+!!! warning "Not run on a cluster"
+    These steps were written from the chart templates (`helm/vtop/templates`,
+    `values.yaml`) and from the source of `vtopctl node repair`
+    (`crates/vtop-cli/src/node_tools.rs`). They have not been run on a cluster.
+    Read each one before you run it, and expect to adjust names.
+
+These steps are for `data.topology: replicated`, the only topology with more
+than one replica of a range.
+
+Names used below: `<ns>` is the namespace, `<k>` the pod ordinal of the replica
+that lost its disk, and `<L>` the ordinal of the pod that holds the range's
+lease. `<fullname>` is the chart's full name (the release name, with the chart
+name added unless the release name already contains it). Every `kubectl`
+command takes `-n <ns>`. Two names depend on the chart mode:
+
+| Chart mode | StatefulSet `<sts>` | Data claim `<claim>` | Pod FQDN of ordinal `i` |
+|---|---|---|---|
+| co-located (default) | `<fullname>` | `data-<fullname>-<k>` (the metadata claim is `meta-<fullname>-<k>`) | `<sts>-<i>.<sts>-headless.<ns>.svc.<clusterDomain>` |
+| `deployment.mode: separated` | `<fullname>-data` | `data-<fullname>-data-<k>` | `<sts>-<i>.<sts>-headless.<ns>.svc.<clusterDomain>` |
+
+The pod of ordinal `i` is `<sts>-<i>`.
+
+What the chart cannot do today, stated plainly, because each one shapes the
+steps:
+
+- It has **no way to keep one pod from starting**, other than scaling the
+  StatefulSet down from the top ordinal. It also has no check that refuses to
+  start the node on an empty volume. A pod whose volume claim is deleted comes
+  back at once on a new, empty claim.
+- It **cannot point `data_dir` anywhere else**: both nodes read
+  `/var/lib/vtop/data`, the root of the volume. So a rebuilt directory has to
+  be moved into the root of the volume.
+- It **cannot set `transfer_peers`**, so a repair has to present the lost
+  replica's own certificate, not an operator certificate.
+
+None of this is changed here.
+
+### What stopping the pod costs the metadata group
+
+In the default co-located mode the pod runs a metadata voter and the data
+replica in one process, so stopping the replica stops that voter. With the
+default three voters, the other two are a majority, and metadata keeps working
+**only while both stay up**: every lease renewal and every election goes through
+it. Before you stop the pod, check each of the other pods:
+
+```bash
+kubectl -n <ns> port-forward pod/<sts>-<i> 9200:9200 &
+vtopctl meta status --config admin.yaml      # admin.yaml names that pod's FQDN as server_name
+```
+
+Forward a specific pod, not the Service, as the chart's README says. Every
+other voter must answer, and one must be the leader. It is **not safe** to stop
+the pod when:
+
+- another voter is down or far behind: the group has no majority, and the
+  range loses its leader;
+- `replicaCount` is 2 or less: stopping one voter leaves no majority;
+- the pod's `meta` volume was lost too. A metadata voter that restarts empty is
+  its own problem, replaced through
+  [membership change](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures),
+  and not covered here; do not start that pod either, and stop here;
+- the pod is the range's leader. Its disk is the old leader's disk: step 4.
+
+Scaling and deleting are not evictions, so the PodDisruptionBudget does **not**
+stop you from taking a second voter. In `separated` mode the data pods hold no
+voter, so only the last point applies, and metadata must still be healthy for
+the lease.
+
+The stopped voter loses nothing: its `meta` volume is kept, and it catches up
+when the pod returns.
+
+### Steps for the chart
+
+These replace steps 1, 5 and 6 above.
+
+1. **Hold the pod before anything else touches its volume.** Never delete a
+   replica's data volume claim to unstick a pod: the StatefulSet makes a new
+   empty claim and a new pod at once, and the node starts on it.
+
+   - If the pod is the **highest ordinal** (`<k>` is one less than the
+     StatefulSet's replica count), scale the StatefulSet down to `<k>`:
+
+     ```bash
+     kubectl -n <ns> scale statefulset <sts> --replicas=<k>
+     ```
+
+     The pod is deleted and its claims are kept: the chart sets no
+     `persistentVolumeClaimRetentionPolicy`, and the default keeps them. The
+     other pods' configs are not touched. **Do not run `helm upgrade` until the
+     end**: it renders `replicas` from `replicaCount` and brings the pod back.
+   - For **any other ordinal** there is no switch. The workaround is to delete
+     the StatefulSet and leave its pods and claims, then delete the one pod,
+     which nothing now recreates:
+
+     ```bash
+     kubectl -n <ns> get statefulset <sts> -o yaml > statefulset-backup.yaml
+     kubectl -n <ns> delete statefulset <sts> --cascade=orphan
+     kubectl -n <ns> delete pod <sts>-<k>
+     ```
+
+     The cost is that, until the StatefulSet is recreated (step 7), nothing
+     restarts any pod of the set that dies. Keep this window short and watch
+     `kubectl -n <ns> get pods`. This is the same orphan delete that is used to
+     change a StatefulSet's immutable fields without restarting its pods.
+
+   Check that `kubectl -n <ns> get pod <sts>-<k>` says not found. Then check
+   `kubectl -n <ns> get pvc <claim>`. If it is `Bound`, carry on. If it is
+   gone (the volume was lost with its claim), create it again under the same
+   name, with the chart's `persistence.data` values, before the next step:
+
+   ```yaml
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata:
+     name: <claim>
+   spec:
+     accessModes: [ReadWriteOnce]     # persistence.data.accessModes
+     storageClassName: <persistence.data.storageClass>   # leave the line out if it is empty
+     resources:
+       requests:
+         storage: <persistence.data.size>
+   ```
+2. **Run a one-off pod that mounts the volume**, with the lost replica's own
+   certificate. The volume can be mounted by it because the replica's pod is
+   gone. Save this as `lost-disk-repair.yaml` and fill in the values from
+   `helm get values <release> -a` (`data.range.*`, `data.nodeUuids`,
+   `tls.dataSecretName`, `ports.replica`, `clusterDomain`, `image.*`):
+
+   ```yaml
+   apiVersion: v1
+   kind: ConfigMap
+   metadata:
+     name: lost-disk-client
+   data:
+     node-client.yaml: |
+       range:
+         topic: <data.range.topic>
+         topic_epoch: <data.range.topicEpoch>
+         range_id: <data.range.rangeId>
+         range_generation: <data.range.rangeGeneration>
+       ca_cert: /etc/vtop/tls/data/ca.pem
+       client_cert: /etc/vtop/tls/data/node-<k>.pem
+       client_key: /etc/vtop/tls/data/node-<k>-key.pem
+       replicas:
+         - node_uuid: <data.nodeUuids[L]>
+           addr: "<pod FQDN of ordinal L>:<ports.replica>"
+           server_name: <tls.serverName if you set one, else the same FQDN>
+           role: leader
+   ---
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: lost-disk-repair
+     # With networkPolicy.enabled, give the pod the two labels the chart's pods
+     # have (see `kubectl get pod <sts>-0 --show-labels`):
+     # app.kubernetes.io/name and app.kubernetes.io/instance. Otherwise the
+     # policy refuses its traffic to the replica port.
+   spec:
+     restartPolicy: Never
+     automountServiceAccountToken: false
+     securityContext:            # the chart's podSecurityContext
+       runAsNonRoot: true
+       runAsUser: 10001
+       runAsGroup: 10001
+       fsGroup: 10001
+       seccompProfile: { type: RuntimeDefault }
+     containers:
+       - name: repair
+         image: <image.repository>:<image.tag>
+         command: ["sleep", "infinity"]
+         securityContext:        # the chart's containerSecurityContext
+           allowPrivilegeEscalation: false
+           readOnlyRootFilesystem: true
+           capabilities: { drop: [ALL] }
+         volumeMounts:
+           - { name: data, mountPath: /var/lib/vtop/data }
+           - { name: tls, mountPath: /etc/vtop/tls/data, readOnly: true }
+           - { name: client, mountPath: /etc/client, readOnly: true }
+           - { name: tmp, mountPath: /tmp }
+     volumes:
+       - name: data
+         persistentVolumeClaim: { claimName: <claim> }
+       - name: tls
+         secret: { secretName: <tls.dataSecretName>, defaultMode: 0440 }
+       - name: client
+         configMap: { name: lost-disk-client }
+       - name: tmp
+         emptyDir: {}
+   ```
+
+   ```bash
+   kubectl -n <ns> apply -f lost-disk-repair.yaml
+   kubectl -n <ns> wait --for=condition=Ready pod/lost-disk-repair --timeout=300s
+   ```
+
+   - **Which certificate.** The pod presents `node-<k>.pem` from the data TLS
+     Secret: the lost replica's own, whose CN is `data.nodeUuids[<k>]`. A
+     leader allows the other peers in its config, and this replica is one, so no
+     `transfer_peers` entry is needed. An operator certificate would be refused,
+     and the chart cannot add it. Anyone who can create a pod in the namespace
+     and mount that Secret can use it, so delete the pod when you are done.
+   - **Run it as the chart's user, not as root.** The node runs as uid 10001
+     and must be able to write what the repair leaves. Files made by root are
+     not writable by it.
+   - `--from` in the repair below must be the leader's node UUID, the
+     `node_uuid` in the `replicas` list.
+3. **Put anything that is on the volume aside.** A new volume can hold only
+   `lost+found`, which counts as content to the repair. A volume the node
+   already started on holds a new, empty range, which would clash with the
+   repaired files. Move it, delete nothing:
+
+   ```bash
+   kubectl -n <ns> exec lost-disk-repair -- sh -ec '
+     cd /var/lib/vtop/data
+     ls -A
+     mkdir old
+     find . -mindepth 1 -maxdepth 1 ! -name old ! -name lost+found -exec mv {} old/ \;'
+   ```
+
+   The `ls -A` line shows what was there. If it lists anything besides
+   `lost+found`, the volume was not new: it may be a restored copy, or the empty
+   range the node created. It is now in `old`. Do not copy anything back from
+   it; remove `old` once the replica has caught up (step 7 of the main list).
+4. **Repair into a subdirectory** of the volume, with `--seal-tail`, from the
+   leader:
+
+   ```bash
+   kubectl -n <ns> exec lost-disk-repair -- vtopctl node repair \
+     --config /etc/client/node-client.yaml \
+     --from <node uuid of the leader> \
+     --into /var/lib/vtop/data/rebuild \
+     --fencing-epoch <the range's current epoch> --seal-tail
+   ```
+
+   The exit codes and the flags are those of step 5 above. A repair needs a
+   directory with nothing in it, and a volume root is never empty on a file
+   system that makes `lost+found`, so it goes into `rebuild`. If the pod, the
+   node or the host lost power during the repair, use `rebuild-2` and leave
+   `rebuild` where it is.
+5. **Move the result into the root of the volume.** The node reads the root;
+   this is the swap that `data_dir` would have done:
+
+   ```bash
+   kubectl -n <ns> exec lost-disk-repair -- sh -ec '
+     cd /var/lib/vtop/data
+     find rebuild -mindepth 1 -maxdepth 1 -exec mv {} . \;
+     rmdir rebuild
+     sync
+     ls -lnA'
+   ```
+
+   - **A repaired directory can be moved.** Nothing in it records its own path:
+     the node and the log build every path from `data_dir`, and the repair
+     writes none. A `mv` inside one volume is a rename, so ownership and
+     permissions are exactly what the repair wrote, and the repair ran as the
+     node's uid. The last line prints numeric owners: every repaired entry
+     should show `10001` as the owner (`lost+found` belongs to root, as it
+     always does).
+   - It is not one atomic step. If it is cut off, run the same `find` again to
+     move what is left. This is safe because the pod is still held, so the node
+     cannot start on a half-moved volume. Do not release the hold until `ls -A`
+     shows the repaired files and no `rebuild`.
+   - The files `.vtop-repair-owned` and `.vtop-repair-lock` come along. They are
+     the same files a repaired directory holds when `data_dir` points at it
+     directly.
+6. **Remove the one-off pod**, and keep the claim:
+
+   ```bash
+   kubectl -n <ns> delete pod lost-disk-repair
+   kubectl -n <ns> delete configmap lost-disk-client
+   ```
+7. **Let the StatefulSet start the replica.** The pod now opens the repaired
+   volume.
+
+   - Highest ordinal: `kubectl -n <ns> scale statefulset <sts>
+     --replicas=<k+1>`, the old replica count.
+   - Any other ordinal: recreate the StatefulSet that step 1 deleted, from the
+     rendered chart: `helm get manifest <release> | kubectl -n <ns> apply -f -`.
+     It takes the running pods back and, with an unchanged template, does not
+     restart them. If you cannot do that, `kubectl apply -f
+     statefulset-backup.yaml` after deleting `status`, `uid`,
+     `resourceVersion` and `creationTimestamp` from it.
+
+   Then follow step 7 above. To read each replica's committed offset, run
+   `vtopctl node status` from a copy of the one-off pod that has no `data`
+   volume, with every replica in its `replicas` list (and `role: leader` on the
+   leader). Do not run `helm upgrade` or touch any other pod of the range until
+   the rebuilt replica has caught up.
+
 ## If records were already hidden
 
 If a promotion happened with an empty or short replica counted, and the old
@@ -173,6 +469,8 @@ record(s) from offset X that the epoch E fence kept in dispute`.
   from another replica into a directory. They describe that directory's own
   records.
 - Do not rebuild two replicas of one range at once.
+- On Kubernetes, do not delete a replica's data volume claim, and do not run
+  `helm upgrade`, while the range is short a replica. Hold the pod first.
 
 ## What is planned
 
