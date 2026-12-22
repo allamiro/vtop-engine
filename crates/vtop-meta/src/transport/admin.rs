@@ -1312,6 +1312,10 @@ struct Walk {
     waits: Vec<bool>,
     /// Is to be asked again.
     again: Vec<bool>,
+    /// Was named by a redirect after it had redirected itself, and not asked
+    /// since. An election can end between the two answers: then the voter that
+    /// said it does not lead does by now.
+    named_late: Option<usize>,
 }
 
 impl Walk {
@@ -1322,11 +1326,18 @@ impl Walk {
             redirected: vec![false; candidates],
             waits: vec![false; candidates],
             again: vec![false; candidates],
+            named_late: None,
         }
     }
 
-    /// `index` redirected, to `named` if that is a candidate.
-    fn note_redirect(&mut self, index: usize, named: Option<usize>) {
+    /// `index` redirected, to `named` if that is a candidate. `pending` are the
+    /// others that still have the request. Once every first answer is in, a
+    /// redirect sends the request nowhere any more, or it might not end.
+    fn note_redirect(&mut self, index: usize, named: Option<usize>, pending: &[Asked<'_>]) {
+        if !self.redirected[index] || self.may_ask_again(pending) {
+            let late = named.filter(|named| self.waits[*named] || self.again[*named]);
+            self.named_late = late.or(self.named_late);
+        }
         self.redirected[index] = true;
         self.waits[index] = true;
         if let Some(named) = named {
@@ -2260,9 +2271,10 @@ impl AdminClient {
     /// Neither a cluster mid-election nor voters that name each other can turn
     /// one request into an unbounded chase: every candidate is asked once, and
     /// those that redirected are asked again only while another one's first
-    /// answer is pending, at intervals of `silent_after` or more. The loop says
-    /// what that comes to. After a long time in which nobody could serve, the
-    /// next request waits a little first ([`super::voters`]).
+    /// answer is pending, at intervals of `silent_after` or more, and then one
+    /// of them if another named it since. The loop says what that comes to.
+    /// After a long time in which nobody could serve, the next request waits a
+    /// little first ([`super::voters`]).
     ///
     /// When nobody serves it, the failure that says most is returned: "none of
     /// these is the leader" rather than a connection error from whichever one
@@ -2300,8 +2312,9 @@ impl AdminClient {
 
         // WHAT ENDS THIS LOOP. Every entry is asked for the first time once.
         // One that redirected is asked again only while the first answer of
-        // another is pending ([`Self::next_to_ask`]), and no answer is waited
-        // for longer than ANSWER_DEADLINE. Two voters that are slow to redirect
+        // another is pending ([`Self::next_to_ask`]), and when all of those are
+        // in, the one that was named late, and no answer is waited for longer
+        // than ANSWER_DEADLINE. Two voters that are slow to redirect
         // could otherwise keep each other's request going for ever, for a
         // caller that has no deadline of its own.
         //
@@ -2315,6 +2328,10 @@ impl AdminClient {
         // and the second entry. [`Repeat::Once`] has no such bound: it is sent
         // to no voter twice, and waits for its answer.
         loop {
+            if next.is_none() && repeat != Repeat::Once && !walk.may_ask_again(&asked) {
+                let late = walk.named_late.take();
+                next = late.filter(|late| self.has_no_copy(&asked, *late));
+            }
             if refused_by.is_some() {
                 next = None;
             }
@@ -2412,7 +2429,7 @@ impl AdminClient {
                 // may be asked; otherwise go on to the next one that may, so a
                 // bouncing pair cannot trap the walk.
                 let named = hint.leader.and_then(|leader| self.index_of(leader));
-                walk.note_redirect(index, named);
+                walk.note_redirect(index, named, &asked);
                 next = self.next_to_ask(&walk, &asked, current, named);
                 if index == 0 {
                     self.first_redirected
@@ -2579,6 +2596,7 @@ impl AdminClient {
         }
         walk.asked[index] = true;
         walk.again[index] = false;
+        walk.named_late = walk.named_late.filter(|late| *late != index);
     }
 
     /// Who is asked next, if anybody may be: `named` by a redirect, else the
@@ -2596,11 +2614,7 @@ impl AdminClient {
     ) -> Option<usize> {
         let count = self.candidates.len();
         let ring = || (0..count).map(move |offset| (from + offset) % count);
-        let free = |index: &usize| {
-            !pending.iter().any(|asked| {
-                asked.index == *index || self.seems_the_same_voter(asked.index, *index)
-            })
-        };
+        let free = |index: &usize| self.has_no_copy(pending, *index);
         let may_ask_again = walk.may_ask_again(pending);
         let again = |index: &usize| walk.again[*index] && may_ask_again;
         named
@@ -2609,6 +2623,13 @@ impl AdminClient {
                 ring().find(|index| !walk.asked[*index] && !walk.covered[*index] && free(index))
             })
             .or_else(|| ring().find(|index| again(index) && free(index)))
+    }
+
+    /// Whether nothing is pending at a voter that `index` seems to be.
+    fn has_no_copy(&self, pending: &[Asked<'_>], index: usize) -> bool {
+        !pending
+            .iter()
+            .any(|asked| asked.index == index || self.seems_the_same_voter(asked.index, index))
     }
 
     /// Two entries with node ids are told apart by them, whatever their
@@ -5952,10 +5973,11 @@ mod tests {
     }
 
     /// Nobody leads and the hints go round in circles: each voter is asked
-    /// once per request, the request ends, and the error is the one that says
-    /// something, not the last redirect.
+    /// once per request, and the one that the last answer names once more. The
+    /// request ends, and the error is the one that says something, not the last
+    /// redirect.
     #[tokio::test]
-    async fn a_hint_loop_ends_with_every_voter_asked_once() {
+    async fn a_hint_loop_ends_with_one_voter_asked_once_more() {
         let tier = StubTier::of(vec![
             Treats::Fails("raft stopped"),
             Treats::Names(Some(3)),
@@ -5964,7 +5986,7 @@ mod tests {
         .await;
         let error = lease_read(&tier.client()).await.unwrap_err();
         assert!(error.to_string().contains("raft stopped"), "{error}");
-        assert_eq!(tier.reads(), [1, 1, 1]);
+        assert_eq!(tier.reads(), [1, 2, 1]);
         // And with nobody else to ask, one that names itself.
         let tier = StubTier::of(vec![Treats::Names(Some(1))]).await;
         let error = lease_read(&tier.client()).await.unwrap_err();
@@ -6042,6 +6064,14 @@ mod tests {
         let tier = StubTier::of(vec![slow, Treats::Serves]).await;
         tier.client().add_learner(3).await.unwrap();
         assert_eq!(tier.voters[1].memberships.load(Ordering::SeqCst), 0);
+
+        // Voters that name each other each get it once. A read goes to the
+        // first of them again.
+        let tier = StubTier::of(vec![Treats::Names(Some(2)), Treats::Names(Some(1))]).await;
+        tier.client().add_learner(3).await.unwrap_err();
+        for voter in &tier.voters {
+            assert_eq!(voter.memberships.load(Ordering::SeqCst), 1);
+        }
     }
 
     /// A caller whose own deadline is shorter than the client's patience
@@ -6244,6 +6274,36 @@ mod tests {
             assert_eq!(reads.remove(hangs), 1);
             assert!(reads.iter().all(|reads| *reads <= most), "{reads:?}");
         }
+    }
+
+    /// Voter 1 redirects and then wins the election, and another one names it.
+    /// The third is down. Whichever of the two answers last, the request goes to
+    /// voter 1 once more: the caller was told that nobody leads after an answer
+    /// that said who does.
+    #[tokio::test]
+    async fn a_voter_that_is_named_after_it_redirected_is_asked_once_more() {
+        for down in [1, 2] {
+            let elected = tokio::time::Instant::now() + S / 4;
+            let names_it = || Treats::NamesAfter(S / 2, Some(1));
+            let mut tier =
+                StubTier::of(vec![Treats::LeadsFrom(elected), names_it(), names_it()]).await;
+            let (closed, _held) = closed_address();
+            tier.addresses[down].1 = closed;
+            lease_read(&tier.client()).await.unwrap();
+            let mut reads = tier.reads();
+            assert_eq!(reads.remove(down), 0);
+            assert_eq!(reads, [2, 1], "voter {} is down", down + 1);
+        }
+
+        // Once: if it still does not lead, the caller hears that nobody does.
+        let tier = StubTier::of(vec![
+            Treats::Names(Some(2)),
+            Treats::NamesAfter(S / 2, Some(1)),
+        ])
+        .await;
+        let error = lease_read(&tier.client()).await.unwrap_err();
+        assert!(matches!(error, TransportError::NotLeader { .. }), "{error}");
+        assert_eq!(tier.reads(), [2, 1]);
     }
 
     #[tokio::test]

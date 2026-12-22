@@ -798,6 +798,13 @@ async fn leader_isolation_elects_new_leader_and_heals_without_losing_committed_w
 
     // Partition the leader; elect among the remaining majority.
     cluster.router.isolate(old_leader);
+    // A write it can no longer commit.
+    let env = cluster.envelope();
+    let waiting = tokio::spawn({
+        let raft = cluster.nodes[&old_leader].raft.clone();
+        let command = register_cmd(env, Uuid::from_u128(0x400));
+        async move { raft.client_write(command).await }
+    });
     let candidate = [1u64, 2, 3]
         .into_iter()
         .find(|id| *id != old_leader)
@@ -893,6 +900,23 @@ async fn leader_isolation_elects_new_leader_and_heals_without_losing_committed_w
         .unwrap_or(0);
     cluster.wait_applied_at_least(target).await;
     cluster.assert_converged_snapshots();
+
+    // The write that waited is answered with a redirect to the new leader once
+    // that one's log replaces it. `AdminClient` counts on it (#727): it follows
+    // such a late redirect even to a voter that did not lead when it was asked.
+    let refused = tokio::time::timeout(Duration::from_secs(60), waiting)
+        .await
+        .expect("the write that waited is answered")
+        .unwrap()
+        .expect_err("the old leader committed alone");
+    assert!(
+        matches!(
+            &refused,
+            RaftError::APIError(openraft::error::ClientWriteError::ForwardToLeader(to))
+                if to.leader_id == Some(new_leader)
+        ),
+        "{refused:?} seed={seed:#x}"
+    );
 
     // Committed prefix from before the partition is still present.
     let final_snap = cluster
