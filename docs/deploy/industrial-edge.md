@@ -227,7 +227,7 @@ What each choice is for:
 | Setting | Value | Why |
 |---|---|---|
 | `batching.max_bytes` | 4 MiB | Each file is one record, so this is the largest file accepted. Small objects re-send little when an upload fails. |
-| `batching.max_concurrent_batches` | 2 | One batch uploads while the next is compressed. Reading pauses while sealed batches hold twice this many batches or this many times `max_bytes`. It does not bound one read pass, which reads every matching file ([below](#resource-limits-under-systemd)). |
+| `batching.max_concurrent_batches` | 2 | One batch uploads while the next is compressed. Reading pauses while sealed batches hold twice this many batches or this many times `max_bytes`. In releases up to v0.12.5 it does not bound one read pass, which reads every matching file ([below](#resource-limits-under-systemd)). |
 | `batching.max_batch_age_seconds` | 300 | Fewer, larger objects for line-based sources. |
 | `compression` | `zstd`, level 3 | On the CEF sample measured in [`examples/config.yaml`](../../examples/config.yaml): a better ratio than gzip -1 at several times gzip -6's throughput. Measure on your own data. |
 | `checksum.algorithm` | `sha256` | Verified from the store's own checksum, with no download (next section). |
@@ -316,19 +316,24 @@ load before lowering them.
 
 !!! warning "A backlog is read in one pass"
 
-    One read pass of the file source reads every matching file that has
-    unread bytes, up to `max_bytes` from each, and holds them all until the
-    pass ends; only then are batches sealed and uploaded
-    (`FileSource::read_all_batch_candidates` collects every file's read, and
-    the engine waits for the whole report). `max_concurrent_batches` bounds
+    In releases up to v0.12.5, one read pass of the file source reads every
+    matching file that has unread bytes, up to `max_bytes` from each, and
+    holds them all until the pass ends; only then are batches sealed and
+    uploaded. `max_concurrent_batches` bounds
     what is uploaded at once, not what one pass reads. After an outage, a
     spool of a thousand 2 MiB files is about 2 GiB in memory in a single pass.
     Under `MemoryMax=256M` that pass is killed, systemd restarts the engine,
     and the next pass reads the same files again: nothing is lost or
     committed unverified, but the backlog never drains.
 
-    Until the engine bounds a pass by bytes (planned for v0.13), keep the
-    number of files the pattern matches small:
+    From v0.12.6 a pass is bounded: at most 4,096 files,
+    and only while their bytes, with what is already buffered or waiting to
+    be uploaded, fit in `max_concurrent_batches` times `max_bytes`, but
+    always at least one file (#1046). What that means in memory on a small
+    board has not been measured.
+
+    On a release up to v0.12.5, keep the number of files the pattern matches
+    small:
 
     - Have the collector write its finished files to a directory the pattern
       does **not** match (an outbox on the same filesystem), and release them
@@ -400,9 +405,10 @@ These are recorded in [Known limitations](../reference/limitations.md):
   outage lands under the hour it was uploaded. `partitioning.time_source:
   event` applies to Kafka message timestamps only. Planned for v0.13
   ([roadmap](../ROADMAP.md#planned-for-v013)).
-- **A read pass is not bounded in bytes.** The file source reads every
-  matching file with unread bytes in one pass, so the memory a backlog takes
-  grows with the number of files waiting. Planned for v0.13.
+- **A read pass is not bounded in bytes in releases up to v0.12.5.** The file
+  source reads every matching file with unread bytes in one pass, so the
+  memory a backlog takes grows with the number of files waiting. Bounded from
+  v0.12.6 (#1046).
 - **No byte budget or upload window** for a metered link. Only the rate cap
   exists. Planned for v0.13.
 - **The bytes on the wire per archived byte** (with HEAD verification versus
