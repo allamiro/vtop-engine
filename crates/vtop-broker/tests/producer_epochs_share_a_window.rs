@@ -17,7 +17,7 @@ use vtop_log::env::Env;
 use vtop_log::sim::{FaultPlan, SimDiskState, SimStorage, TraceKind};
 use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentConfigV2, SegmentDescriptor,
-    SegmentDescriptorV2, PRODUCER_SEQUENCE_WINDOW,
+    SegmentDescriptorV2, SegmentSet, PRODUCER_SEQUENCE_WINDOW,
 };
 use vtop_protocol::{
     Durability as WireDurability, ErrorCode, Message, ProduceRecord, ProduceRequest, RangeIdentity,
@@ -53,6 +53,10 @@ fn new_disk() -> SimStorage {
 /// The same header on every disk, so that two logs with the same records are
 /// the same bytes.
 fn create_segment(env: &Env, v2: bool) -> ActiveSegment {
+    create_segment_of(env, v2, SegmentConfigV2::default().max_segment_records)
+}
+
+fn create_segment_of(env: &Env, v2: bool, max_segment_records: u64) -> ActiveSegment {
     let range = range();
     let segment_id = Uuid::from_u128(0xE1);
     let lineage = RangeLineage {
@@ -72,7 +76,11 @@ fn create_segment(env: &Env, v2: bool) -> ActiveSegment {
             creation_node_id: LEADER,
             creation_fencing_epoch: LEADER_EPOCH,
         };
-        ActiveSegment::create_v2_in(env, active_path(), descriptor, SegmentConfigV2::default())
+        let config = SegmentConfigV2 {
+            max_segment_records,
+            ..SegmentConfigV2::default()
+        };
+        ActiveSegment::create_v2_in(env, active_path(), descriptor, config)
     } else {
         let descriptor = SegmentDescriptor {
             segment_id,
@@ -81,7 +89,11 @@ fn create_segment(env: &Env, v2: bool) -> ActiveSegment {
             lineage,
             base_offset: 0,
         };
-        ActiveSegment::create_in(env, active_path(), descriptor, SegmentConfig::default())
+        let config = SegmentConfig {
+            max_segment_records,
+            ..SegmentConfig::default()
+        };
+        ActiveSegment::create_in(env, active_path(), descriptor, config)
     }
     .unwrap()
 }
@@ -91,7 +103,7 @@ fn journal(env: &Env) -> ProducerEpochJournal {
 }
 
 /// A follower over `segment` that has observed the quorum's mark `mark`.
-fn follower(env: &Env, segment: ActiveSegment, mark: u64) -> InProcessFollower {
+fn follower(env: &Env, segment: impl Into<SegmentSet>, mark: u64) -> InProcessFollower {
     InProcessFollower::new(
         FOLLOWER,
         segment,
@@ -259,6 +271,50 @@ fn a_follower_refilling_older_epochs_ends_with_the_leaders_bytes() {
                     "{when}"
                 );
             }
+        }
+    }
+}
+
+/// A leader rebuilt by `vtopctl node repair` has the log and no epoch journal.
+/// In a v1 range its log does not tell a producer's epochs apart, so it admits
+/// a stale session. A follower whose log holds the newer epoch must refuse the
+/// record, or a quorum would acknowledge it.
+#[test]
+fn a_follower_refuses_a_stale_producer_that_a_repaired_leader_admitted() {
+    for v2 in [false, true] {
+        for (epoch, sequence) in [(1, 6), (2, 4)] {
+            let when = format!("v2 {v2}, epoch {epoch}");
+            let disk = new_disk();
+            let env = disk.env(SEED);
+            let node = follower(&env, create_segment(&env, v2), 0);
+            node.apply_append_batch(&history_from(0)).unwrap();
+            drop(node);
+
+            let repaired = new_disk();
+            repaired.restore(&disk.snapshot());
+            let repaired = repaired.env(SEED);
+            let segment = ActiveSegment::recover_in(&repaired, active_path()).unwrap();
+            let lost = ProducerEpochJournal::open_in(&repaired, "/range/lost-epochs").unwrap();
+            let leader = LocalBroker::new(segment, lost, range(), LEADER_EPOCH).unwrap();
+            let admitted = produce(&leader, (PRODUCER, epoch), sequence);
+            if v2 {
+                assert_eq!(admitted, Err(ErrorCode::Fenced), "{when}");
+            } else {
+                assert_eq!(admitted, Ok(HISTORY_END), "{when}");
+            }
+
+            let stale = append(HISTORY_END, (PRODUCER, epoch), sequence, 1);
+            let node = restarted(&env, 0);
+            for answer in [
+                node.apply_append(&stale).map(|_| ()),
+                node.apply_append_batch(&[stale]).map(|_| ()),
+            ] {
+                assert!(
+                    matches!(answer, Err((ErrorCode::Fenced, _))),
+                    "{when}: {answer:?}"
+                );
+            }
+            assert_eq!(node.next_offset(), HISTORY_END, "{when}");
         }
     }
 }
@@ -447,6 +503,46 @@ fn a_contradicting_request_never_cuts_below_the_acknowledged_mark() {
         assert!(answer.is_err(), "acknowledged: {answer:?}");
         assert_eq!(node.next_offset(), FORGOTTEN_TIP, "mark {mark}");
     }
+}
+
+/// A log is only cut inside its active segment or between two segments. When
+/// the place to cut is inside a sealed one, the request is refused each time
+/// and nothing changes: the follower stays behind until it is rebuilt.
+#[test]
+fn a_contradicting_request_never_cuts_inside_a_sealed_segment() {
+    let sim = new_disk();
+    let env = sim.env(SEED);
+    let per_segment = PRODUCER_SEQUENCE_WINDOW / 2;
+    let node = follower(&env, create_segment_of(&env, true, per_segment), 0);
+    node.apply_append(&append(0, (PRODUCER, 1), 0, OLD))
+        .unwrap();
+    let mut sent = 0;
+    while sent < PRODUCER_SEQUENCE_WINDOW {
+        let request = append(OLD + sent, (PRODUCER, 2), sent, 512);
+        node.apply_append(&request).unwrap();
+        sent += 512;
+    }
+    drop(node);
+    let open = || SegmentSet::open_in(&env, "/range").unwrap().unwrap();
+    let set = open();
+    assert!(
+        set.sealed()[0].next_offset() > OLD,
+        "the cut must be sealed"
+    );
+    let node = follower(&env, set, 0);
+
+    // The epoch's last sequence and one the follower never had.
+    let contradicting = append(OLD, (PRODUCER, 1), OLD - 1, 2);
+    for attempt in 0..2 {
+        let answer = node.apply_append(&contradicting);
+        assert!(
+            matches!(answer, Err((ErrorCode::Storage, _))),
+            "attempt {attempt}: {answer:?}"
+        );
+        assert_eq!(node.next_offset(), FORGOTTEN_TIP, "attempt {attempt}");
+    }
+    drop(node);
+    assert_eq!(open().committed_offset(), FORGOTTEN_TIP);
 }
 
 /// The follower is cut and takes the leader's record. The leader repeats
