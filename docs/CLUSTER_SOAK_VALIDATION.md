@@ -122,15 +122,26 @@ It runs nightly, after the smoke.
 
 ### What does not stop or fail a run
 
-- **A replica that is up but out of the replica set.** A full disk can break a
-  data node's epoch history
-  ([why](EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)). The leader then gives that
-  replica no session, and it stays out until an operator repairs it with
-  `vtopctl node repair`. The process is up and answers, the other two replicas keep acknowledging, and no criterion below
-  looks at whether a replica caught up again. So today the smoke does not fail
-  on it: the nightly smokes examined for #727 each passed with one replica left
-  out from the `disk_full` fault to the end of the run. A passing verdict does
-  not say that all three replicas were in the set.
+- **A replica that is up but out of the replica set.** The leader gives a
+  replica whose epoch history is marked broken no session, and it stays out
+  until an operator repairs it with `vtopctl node repair`. Up to v0.12.1 a full
+  disk was enough for that; a later release waits for space and comes back by
+  itself ([how](EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)). Such a
+  process is up and answers, the other two replicas keep acknowledging, and no
+  criterion below looks at whether a replica caught up again. So the smoke does
+  not fail on it: the nightly smokes of v0.12.1's code examined for #727 each
+  passed with one replica left out from the `disk_full` fault to the end of the
+  run. A passing verdict does
+  not say that all three replicas were in the set. The soak does not repair
+  such a replica. `scripts/live-chaos/soak/repair-drill.sh RUN_DIR` shows that
+  the repair works, on a cluster of its own: a replica whose history is marked
+  broken gets no session, is rebuilt from the live leader with the runbook's
+  command ([VtopEpochHistoryBroken](operate/runbooks.md#vtopepochhistorybroken))
+  while the range serves, is caught up, and then takes the range over with every
+  acknowledged record. The copy itself has to reach every record acknowledged
+  before the command, and to carry the leader's epoch history, because the
+  leader would send a replica that copied less whatever is missing. It runs
+  nightly, after the dead-node drill.
 - **A node that exits now and then.** Three exits spread wider than the limit
   above do not stop the run. Each is an unplanned exit, so the verdict fails at
   the end.

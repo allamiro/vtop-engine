@@ -54,8 +54,14 @@ directory), and then reproduced in a test that runs the real promotion and
 replication code over simulated disks, on the unfixed code: records that a
 majority had acknowledged were gone from every replica at the end
 ([#1078](https://github.com/allamiro/vtop-engine/pull/1078)). It has not been
-seen on real processes or in production, and the steps below have not been run
-on a cluster.
+seen on real processes or in production.
+
+Of the seven [steps for a lost disk](#when-a-replicas-disk-is-lost-steps), 5 to
+7 have been run on real processes, by the repair drill
+([cluster soak validation](../CLUSTER_SOAK_VALIDATION.md)). Its replica had a
+broken epoch history, not a lost disk, and its range was a few thousand records
+of two epochs on one machine. Steps 1 to 4, and the Kubernetes steps, have not been run on a
+cluster.
 
 ## The same risk in other places
 
