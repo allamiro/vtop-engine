@@ -19,7 +19,7 @@
 #          client history of its runs: the promotion crash sweep
 #          (crates/vtop-node/src/promotion_crash_sweep.rs: the real replica
 #          code on simulated disks, a crash at every storage operation) and
-#          the loopback test of a returning deposed leader
+#          the loopback tests of a returning deposed leader
 #          (crates/vtop-broker/tests/networked_replication.rs: the real
 #          networked replica set over local TLS). Then check_history.py
 #          judges every history written. The tests failing on the patched
@@ -130,7 +130,7 @@ if [[ "$MODE" == sweep ]]; then
     611) PREDICTED="lost (acknowledged records truncated at the fence)" ;;
     261) PREDICTED="rewritten or lost (a diverged replica acknowledged records it does not hold)" ;;
     640) PREDICTED="unavailable (no candidate established after a second failover)" ;;
-    641) PREDICTED="rewritten (a deposed leader's records under the new leader's mark)" ;;
+    641) PREDICTED="rewritten (a deposed leader's records under the new leader's mark), and lost once it leads again" ;;
   esac
   # Built first, so a patch that breaks the build is exit 2 and never
   # mistaken for a test failing on the bug.

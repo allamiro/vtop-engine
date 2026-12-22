@@ -1502,6 +1502,29 @@ fn a_deposed_leader_returning_to_a_quiet_range_shows_the_mark_over_the_records_i
     deposed_leader_returns(true);
 }
 
+/// The deposed leadership's own suffix, 5..10: on `deposed` alone, durable,
+/// never acknowledged.
+fn append_deposed_suffix(deposed: &InProcessFollower, range: &RangeIdentity) {
+    for offset in 5..10 {
+        deposed
+            .apply_append(&ReplicaAppendRequest {
+                range: range.clone(),
+                fencing_epoch: FENCING_EPOCH,
+                leader_node_id: FOLLOWER_1,
+                expected_base_offset: offset,
+                producer_id: Uuid::from_u128(0xB2),
+                producer_epoch: 1,
+                first_sequence: offset - 5,
+                records: vec![ProduceRecord {
+                    timestamp_millis: 1_000,
+                    key: b"k".to_vec(),
+                    value: format!("deposed-{offset}").into_bytes(),
+                }],
+            })
+            .unwrap();
+    }
+}
+
 /// The scenario of the two tests above. `quiet`: the leader's last record is
 /// committed while the deposed replica is still down.
 fn deposed_leader_returns(quiet: bool) {
@@ -1551,26 +1574,7 @@ fn deposed_leader_returns(quiet: bool) {
         deposed.local_committed_offset(),
         h.followers[1].local_committed_offset()
     );
-    // The deposed leadership's own suffix: on follower 1 alone, durable,
-    // never acknowledged.
-    for offset in 5..10 {
-        deposed
-            .apply_append(&ReplicaAppendRequest {
-                range: h.range.clone(),
-                fencing_epoch: FENCING_EPOCH,
-                leader_node_id: FOLLOWER_1,
-                expected_base_offset: offset,
-                producer_id: Uuid::from_u128(0xB2),
-                producer_epoch: 1,
-                first_sequence: offset - 5,
-                records: vec![ProduceRecord {
-                    timestamp_millis: 1_000,
-                    key: b"k".to_vec(),
-                    value: format!("deposed-{offset}").into_bytes(),
-                }],
-            })
-            .unwrap();
-    }
+    append_deposed_suffix(&deposed, &h.range);
 
     // Follower 1 is down for the election. The leader and follower 2 take
     // epoch 19 with the leader's tail at 5; follower 1 is never fenced.
@@ -1649,6 +1653,236 @@ fn deposed_leader_returns(quiet: bool) {
         deposed.next_offset(),
         deposed.local_committed_offset(),
         deposed.cluster_committed().get()
+    );
+}
+
+/// #641 where only the session fence protects. The deposed leader is down
+/// for two changes of leader: the first successor commits 5 and 6 and dies,
+/// and the second one starts with nothing buffered for anybody.
+///
+/// The two tests above have one successor, which still holds every record it
+/// owes the returning replica. Since #937 (a conflicting append replaces the
+/// follower's tail) and #957 (a record not acked as this leader's stays
+/// queued, and caps the mark) that alone repairs the replica, so they pass
+/// without the fence. The second successor never sent 5 and 6 to anybody:
+/// unfenced, it appends at 7, the replica discards its tail from 7 on, acks,
+/// and keeps its own 5 and 6 under the mark. That ack makes the quorum, and
+/// the replica now ends in the newest epoch, so the next election may choose
+/// it: 5 and 6, acknowledged, are then gone.
+///
+/// Invariant: the replica holds every acknowledged record before its ack
+/// counts, so it can lead next. The election itself is not run: its rule
+/// (the last epoch, then the length) is asserted, and the replica's log is
+/// then served as the next leader would.
+#[test]
+fn a_deposed_leader_returning_to_a_later_successor_holds_what_was_acknowledged_meanwhile() {
+    let flow = FlowControlConfig {
+        reconnect_backoff: Duration::from_millis(20),
+        ack_timeout: Duration::from_millis(500),
+        ..FlowControlConfig::default()
+    };
+    let down = Arc::new(AtomicBool::new(false));
+    let h = harness_in_format(
+        FENCING_EPOCH,
+        flow.clone(),
+        None,
+        None,
+        None,
+        FollowerAddressing::Resolved,
+        Some(Arc::clone(&down)),
+        true,
+    );
+    let journals = tempfile::tempdir().unwrap();
+    let journal = |name: &str| FencingEpochJournal::open(journals.path().join(name)).unwrap();
+    h.leader.set_fencing_epoch_journal(journal("leader"));
+    h.followers[0].set_fencing_epoch_journal(journal("deposed"));
+    h.followers[1].set_fencing_epoch_journal(journal("successor-2"));
+    let deposed = Arc::clone(&h.followers[0]);
+    let promoted = Arc::clone(&h.followers[1]);
+    let mut acks = Vec::new();
+
+    for sequence in 0..5 {
+        let response = produce_ok(&h.leader, h.range.clone(), sequence);
+        acks.push((sequence, acknowledged_offset(&response)));
+    }
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            deposed.local_committed_offset() == 5 && promoted.local_committed_offset() == 5
+        }),
+        "precondition: both followers hold the committed prefix"
+    );
+    append_deposed_suffix(&deposed, &h.range);
+
+    // The first successor commits 5 and 6 with follower 2, and dies.
+    down.store(true, Ordering::SeqCst);
+    let first = FENCING_EPOCH + 1;
+    h.meta.set(first);
+    h.leader.adopt_fencing_epoch(first);
+    promoted.adopt_fencing_epoch(first);
+    for sequence in 5..7 {
+        acks.push((
+            sequence,
+            produce_at(&h.leader, h.range.clone(), first, sequence),
+        ));
+    }
+    assert!(
+        await_within(Duration::from_secs(5), || promoted.local_committed_offset()
+            == 7),
+        "precondition: follower 2 holds the first successor's records"
+    );
+    let first_successors_epochs = h.leader.epoch_starts();
+    let NetworkHarness {
+        _dirs,
+        _runtime: runtime,
+        _server_abort,
+        range,
+        meta,
+        leader,
+        followers: _followers,
+        replica_set,
+        cluster_committed,
+        follower_configs,
+        leader_cert,
+        follower_certs,
+        ..
+    } = h;
+    drop(leader);
+    drop(replica_set);
+
+    // Follower 2 is the second successor. An address nothing listens on
+    // stands for the first, so its quorum needs the deposed replica.
+    let second = first + 1;
+    meta.set(second);
+    let placeholder = tempfile::tempdir().unwrap();
+    let (log, producer_epochs) = promoted
+        .swap_storage(
+            open_segment_v2(&placeholder, 0xF2, &range),
+            ProducerEpochJournal::open(placeholder.path().join("epochs")).unwrap(),
+        )
+        .unwrap();
+    let new_set = Arc::new(
+        NetworkedReplicaSet::start_on_handle_with_memory(
+            runtime.handle().clone(),
+            vec![
+                follower_configs[0].clone(),
+                NetworkFollowerConfig {
+                    node_id: LEADER,
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    host: None,
+                    server_name: "localhost".to_owned(),
+                },
+            ],
+            material(&leader_cert, &[&follower_certs[0], &follower_certs[1]]),
+            flow,
+            None,
+        )
+        .unwrap(),
+    );
+    let successor = Arc::new(
+        LocalBroker::with_replication(
+            log,
+            producer_epochs,
+            range.clone(),
+            first,
+            meta.clone(),
+            LEADER,
+            Some(cluster_committed.clone()),
+            Some(new_set.clone() as Arc<dyn ReplicaSet>),
+        )
+        .unwrap(),
+    );
+    successor.set_fencing_epoch_journal(journal("successor-2"));
+    assert!(successor.adopt_fencing_epoch(second));
+    assert!(new_set.reconcile_followers_against(
+        Arc::downgrade(&successor) as std::sync::Weak<dyn LeaderLineage>
+    ));
+
+    // The deposed replica returns, having adopted the grant and nothing else.
+    deposed.adopt_fencing_epoch(second);
+    assert_eq!(
+        deposed.next_offset(),
+        10,
+        "precondition: the suffix is still held"
+    );
+    down.store(false, Ordering::SeqCst);
+    // A producer that starts now, as a promoted leader's own marker does: a
+    // follower that lacks 5 and 6 would refuse the old producer's 7 as a gap.
+    let mut frame = produce_frame(range.clone(), 7, 8, WireDurability::Quorum);
+    if let Message::ProduceRequest(request) = &mut frame.message {
+        request.fencing_epoch = second;
+        request.producer_id = Uuid::from_u128(0xB3);
+        request.first_sequence = 0;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let offset = loop {
+        match successor.handle(Role::Producer, frame.clone()).message {
+            Message::ProduceResponse(response) => break acknowledged_offset(&response),
+            Message::Error(ErrorResponse {
+                retryable: true, ..
+            }) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => panic!("produce at epoch {second}: {other:?}"),
+        }
+    };
+    acks.push((7, offset));
+
+    let expected: Vec<String> = (0..8).map(|sequence| format!("v{sequence}")).collect();
+    let caught_up = await_within(Duration::from_secs(5), || {
+        deposed.local_committed_offset() == 8 && served_values(&deposed, 0) == expected
+    });
+    let mark = cluster_committed.get();
+    let successors_records = leader_records(&successor, range.clone(), second);
+    let deposeds_records = served_records(&deposed);
+    let deposeds_epochs = deposed.epoch_starts();
+
+    // The second successor dies too, and the replica whose ack it counted
+    // leads next.
+    drop(successor);
+    drop(new_set);
+    let third = second + 1;
+    meta.set(third);
+    let placeholder = tempfile::tempdir().unwrap();
+    let (log, producer_epochs) = deposed
+        .swap_storage(
+            open_segment_v2(&placeholder, 0xF4, &range),
+            ProducerEpochJournal::open(placeholder.path().join("epochs")).unwrap(),
+        )
+        .unwrap();
+    let next = LocalBroker::with_replication(
+        log,
+        producer_epochs,
+        range.clone(),
+        second,
+        meta.clone(),
+        FOLLOWER_1,
+        Some(cluster_committed.clone()),
+        None,
+    )
+    .unwrap();
+    assert!(next.adopt_fencing_epoch(third));
+    // Written before the assertions, as in `deposed_leader_returns`.
+    write_client_history(
+        "networked-deposed-leader-returns-to-a-later-successor",
+        &acks,
+        &(1_005..1_010).collect::<Vec<u64>>(),
+        &[
+            ("successor", successors_records),
+            ("deposed", deposeds_records.clone()),
+            ("next-leader", leader_records(&next, range.clone(), third)),
+        ],
+        mark,
+    );
+    let last_epoch = |starts: &[EpochStart]| starts.last().map(|start| start.epoch);
+    assert!(
+        last_epoch(&deposeds_epochs) > last_epoch(&first_successors_epochs),
+        "the deposed replica ({deposeds_epochs:?}) must win an election against the first \
+         successor ({first_successors_epochs:?})"
+    );
+    assert!(
+        caught_up,
+        "the returning replica must hold every acknowledged record before its ack counts: it \
+         serves {deposeds_records:?}, not {expected:?}"
     );
 }
 
@@ -2270,6 +2504,11 @@ fn a_leader_admits_a_stale_producer() {
 fn followers_adopt_an_epoch_late() {
     let h = harness();
     let _ = produce_ok(&h.leader, h.range.clone(), 0);
+    // One follower was enough for the quorum; the other must hold it too, or
+    // it refuses the record for the epoch below.
+    assert!(await_within(Duration::from_secs(5), || {
+        h.followers.iter().all(|f| f.next_offset() == 1)
+    }));
     let epoch = FENCING_EPOCH + 1;
     h.meta.set(epoch);
     assert!(h.leader.adopt_fencing_epoch(epoch));
