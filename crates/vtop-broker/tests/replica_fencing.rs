@@ -2306,3 +2306,45 @@ fn an_uncomparable_replica_is_left_as_it_is_and_says_so() {
         "the fence kept a dispute over records it cannot judge"
     );
 }
+
+/// #727: a candidate paces its campaigns by the epoch a refusing replica says
+/// it holds. The refusal crosses the wire as text, so the text every release
+/// since v0.11 sends is pinned here with what is read from it.
+#[test]
+fn a_refused_fence_names_the_newer_epoch_the_replica_holds() {
+    use vtop_broker::replication::held_epoch_in;
+    let h = follower();
+    h.meta.set(NEW_EPOCH);
+    h.node.fence(NEW_EPOCH, &[]).unwrap();
+    let (_, by_a_peer) = h
+        .node
+        .fence(OLD_EPOCH, &[])
+        .expect_err("below what it holds");
+    assert_eq!(
+        by_a_peer,
+        format!(
+            "fence request at epoch {OLD_EPOCH} is below this replica's held epoch {NEW_EPOCH}"
+        )
+    );
+    let (_, by_itself) = h
+        .node
+        .fence_locally(OLD_EPOCH)
+        .expect_err("below what it holds");
+    let (_, not_granted) = h
+        .node
+        .fence(NEW_EPOCH + 1, &[])
+        .expect_err("not granted yet");
+    for (refusal, held) in [
+        (by_a_peer.as_str(), Some(NEW_EPOCH)),
+        (by_itself.as_str(), Some(NEW_EPOCH)),
+        (
+            "replica refused the fence: Fenced: this replica's held epoch 12; retry",
+            Some(12),
+        ),
+        (not_granted.as_str(), None),
+        ("connection refused", None),
+        ("this replica's held epoch unknown", None),
+    ] {
+        assert_eq!(held_epoch_in(refusal), held, "{refusal}");
+    }
+}
