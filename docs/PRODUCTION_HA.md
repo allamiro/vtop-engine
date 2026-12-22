@@ -1574,17 +1574,18 @@ Short procedures now; expand into a full ops runbook before go-live.
   2. Change ONE member at a time, in this order. Register the new node (D)
      in metadata if it is not yet (`vtopctl meta register-node`): a set
      naming an unregistered node is refused. Start D configured with the new
-     set. D starts EMPTY, and a running empty replica counts in an election at
-     once, so keep the leader up and do not record the new set (which clears
-     the lease and holds an election) until D's committed offset equals the
-     leader's (`vtopctl node status`); see
-     [A replica's disk was lost](operate/lost-replica-disk.md). Restart the
+     set. D starts EMPTY, and from the moment a leader and followers with the
+     new set are running it counts in elections at its own offset (see
+     [A replica's disk was lost](operate/lost-replica-disk.md)). Restart the
      FOLLOWERS with the new set; the leader keeps the old config
      and keeps leading, because it still matches the record. Then record the
      new set with the generation `replica-set` reported (`--members A,B,C,D
      --expected-generation 1`): the lease is cleared, the old-config leader
      now refuses and stands aside, and a replica configured with the new set
-     wins. Restart the old leader with the new set last. Restarting it before
+     wins. Restart the old leader with the new set last, and only after D has
+     caught up with the new leader (`vtopctl node status`: D's committed
+     offset equals the leader's): while the old leader is down, D's short
+     answer can count in an election. Restarting it before
      the record would leave no node matching the record, and the range
      without a leader until it is made. **Between the follower restarts and
      the record, only the old leader matches the record**: if it fails in

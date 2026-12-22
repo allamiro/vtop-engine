@@ -59,10 +59,12 @@ replica from being counted.
 
 - **A new member of a replica set.** A node added to a range's set
   ([change a range's replica set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures))
-  starts empty and counts in elections from the moment it runs. It is the same case
-  as a replaced disk. Until its committed offset equals the leader's
-  (`vtopctl node status`), keep the leader running and do not record the new
-  set, because recording clears the lease and holds an election.
+  starts empty and counts in elections once the new set is in force. It is the
+  same case as a replaced disk. The old leader does not send D records until it
+  is restarted with the new set, so D catches up from the new leader after the
+  set is recorded. Restart the old leader (the last step of that procedure) only
+  after D's committed offset equals the new leader's (`vtopctl node status`):
+  while the old leader is down, D's short answer can count in an election.
 - **A replica restored from a backup or a volume snapshot** and started under the
   same node identity. It forgets every record acknowledged since the copy was
   taken, so it is a lost disk too. Do not start a restored directory: discard
@@ -110,7 +112,12 @@ Do these in order. Stop at the first step that does not hold.
    ```
 
    - `node-client.yaml` is the node client config of
-     [`vtopctl node status`](../NODE_OBSERVABILITY.md#vtopctl-node-status).
+     [`vtopctl node status`](../NODE_OBSERVABILITY.md#vtopctl-node-status). The
+     leader authorizes a repair by the UUID in the certificate that config
+     presents (`client_cert`), not by the replica being rebuilt. Use that
+     replica's own node certificate there, or an operator certificate whose
+     UUID is listed under `transfer_peers` (next point). An operator
+     certificate that is not listed is refused, even for a configured follower.
    - `--from` must be the leader. Only the leader serves a repair; any other
      replica refuses it.
    - `--fencing-epoch` is the epoch step 3 printed. The leader checks it on
@@ -121,10 +128,12 @@ Do these in order. Stop at the first step that does not hold.
      retention has already removed. Without it the copy stops at the
      last sealed segment, which on a range that has not rolled is nothing: you
      would have an empty replica.
-   - If the replica is not one of the leader's configured followers, the leader
-     refuses the transfer unless the replica's node UUID is listed under
-     `transfer_peers` in the leader's config. The leader reads that list when it
-     starts.
+   - The leader allows the UUIDs of its own configured followers and the UUIDs
+     under `transfer_peers` in its config, and nothing else. A rebuilt replica
+     that kept its identity is one of its followers, so its own certificate
+     needs no entry. Any other certificate needs one, and the leader reads that
+     list only when it starts: a change needs a restart of the leader, so
+     prefer the replica's own certificate.
    - Exit status 0 means no records remain to catch up. 1 means the replica is
      behind by the number of records printed (written after the seal); that is
      fine, and the replica fetches them from the leader after it starts. 2 means the
