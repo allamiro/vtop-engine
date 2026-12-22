@@ -1730,7 +1730,8 @@ Short procedures now; expand into a full ops runbook before go-live.
   had synced. A replica started on a new, empty or restored disk, or a new
   member of a replica set, counts in an election at its own (low) offset and
   can let a shorter replica win, hiding acknowledged records. Found by reading
-  the code; a reproducing test is running in #1078. Every release to v0.12.1
+  the code and reproduced in a simulated-disk test on the unfixed code
+  (#1078), not seen on real processes. Every release to v0.12.1
   is affected; the steps that avoid it are in
   [A replica's disk was lost](operate/lost-replica-disk.md). A fix is planned.
 - **Engine loop is single-process** — no horizontal scale until Kafka

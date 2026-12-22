@@ -47,13 +47,14 @@ offset 5, its vote misleads in the same way.
 
 ### How sure this is
 
-This comes from reading the code (the promotion vote in
+This was found by reading the code (the promotion vote in
 `crates/vtop-node/src/promotion.rs`, and how a data node opens an empty
-directory), not from a reproduction. A test that reproduces it is running in
-[#1078](https://github.com/allamiro/vtop-engine/pull/1078); until that run
-reports, treat this page as derived from the code. The steps below are safe
-whether or not the reproduction fails, because they only keep an empty or short
-replica from being counted.
+directory), and then reproduced in a test that runs the real promotion and
+replication code over simulated disks, on the unfixed code: records that all
+replicas had acknowledged were gone from every replica at the end
+([#1078](https://github.com/allamiro/vtop-engine/pull/1078)). It has not been
+seen on real processes or in production, and the steps below have not been run
+on a cluster.
 
 ## The same risk in other places
 
