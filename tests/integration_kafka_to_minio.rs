@@ -2977,6 +2977,40 @@ async fn one_process_once_rebuilds_a_window_that_takes_two_reads() {
     assert_eq!(mock.version_count(&orphan), 1, "which was not put again");
 }
 
+/// The same with a second topic in the assignment and the default poll wait.
+/// The later pass reads only the topic with the window, so the consumer is
+/// assigned anew, and the broker has to deliver the rest within that wait. What
+/// happens when it does not is the next test.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn beside_another_topic_one_process_once_rebuilds_a_window_that_takes_two_reads() {
+    let (topic, _cleanup) = fresh_topic("beside_rebuild", 20).await;
+    let _other = create_topic(&format!("{topic}_other")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite://{}", dir.path().join("state.db").display());
+    let work = dir.path().to_str().unwrap();
+    let mut cfg = vtop_cli::testkit::file_config(work, &db, vec![], "mock");
+    cfg.sources.file = None;
+    let mut kafka = kafka_cfg(&bootstrap(), &unique_group("beside-rebuild"));
+    kafka.topic_include_regex = format!("^{topic}(_other)?$");
+    cfg.sources.kafka = Some(kafka);
+    assert_eq!(cfg.batching.source_poll_wait_ms, 250, "the default");
+    let mut engine =
+        vtop_cli::Engine::new(cfg, vtop_core::config::StreamsConfig { streams: vec![] })
+            .await
+            .expect("the engine starts");
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+    let (start, end, orphan) = fail_first_window(&mut engine, &mock).await;
+    assert_eq!((start, end), (0, 19));
+
+    engine.config.batching.max_records = 10;
+    let out = through_warm_up!("the rebuild", engine.process_once(SOURCE).await);
+    let whole: Vec<_> = out.iter().map(|o| o.record_count).collect();
+    assert_eq!(whole, [20], "in one run: {out:?}");
+    let committed = commit_through(&mut engine, 19).await;
+    assert_eq!(committed, [(0, 19, orphan)]);
+}
+
 /// #736, against a live broker: half of a failed window is read again and the
 /// partition then delivers nothing. The run ends, commits no part of the
 /// window and counts it as unfinished; the next process archives it once,
