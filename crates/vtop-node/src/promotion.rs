@@ -84,6 +84,17 @@
 //! divergence and truncate down to the candidate first. See the comment above
 //! the vote restriction in [`establish`].
 //!
+//! **Closed (#727): a replica that lost its disk does not vote for a leader
+//! that lacks what it forgot.** A replica that starts again on an empty disk
+//! answers 0, and 0 is a prefix of every history, so its answer agreed with
+//! every candidate. With the last leader down, it and a replica that lagged
+//! were a majority: the lagging one led, and the records the empty one had
+//! acknowledged were written over everywhere. Now an answer of 0 does not
+//! count once the range is known to have acknowledged records: see
+//! [`EmptyReplicas`], for the one exception too. What remains is a replica
+//! that lost its disk and holds SOME records again: one that is being
+//! refilled, or was restored from an old copy, votes with what it holds.
+//!
 //! **Closed (#641): a replica absent from the election is fenced when it
 //! returns.** An election fences only the replicas it reaches, so a deposed
 //! leader that was down came back holding records it wrote under its old
@@ -164,7 +175,8 @@
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::{compare_lineages, EpochStart, Lineage};
-use vtop_meta::AnswerLineage;
+use vtop_meta::transport::AdminRangeReplicaSetView;
+use vtop_meta::{AnswerLineage, QuorumAnswer};
 
 /// What one replica reported, or that it did not answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +243,9 @@ pub fn epoch_a_majority_would_accept(
 /// offset of 0 is a prefix of every history, so it is Agreed whatever either
 /// vector says. That is the normal shape of a fresh range, where a lease-led
 /// broker has adopted no epoch yet and so sends an empty vector (live-chaos
-/// scenarios 09 and 11-13 caught a first draft that refused it).
+/// scenarios 09 and 11-13 caught a first draft that refused it). Whether an
+/// empty replica may also COUNT is another question: once the range has
+/// acknowledged records, [`set_aside_empty`] withdraws this verdict (#727).
 ///
 /// The mirror rule holds for the candidate's own tail (#611):
 /// `candidate_tail` is where the candidate's log ENDS, every record it holds
@@ -269,6 +283,222 @@ pub fn fenced_lineage(
         }
         Lineage::Agreed | Lineage::DivergesAt(_) => AnswerLineage::Agreed,
     }
+}
+
+/// What an operator can do when a promotion is refused because a replica
+/// holds nothing (#727), safest first.
+pub const EMPTY_REPLICA_REMEDY: &str =
+    "First bring back a replica that holds records, the last leader if you can. Once one leads, \
+     it fills the empty replica again, or rebuild that one from the leader with `vtopctl node \
+     repair --seal-tail`. If no other replica can come back, the last resort is `vtopctl node \
+     promote-unproven`, which loses every record the replica it names does not hold \
+     (docs/operate/lost-replica-disk.md)";
+
+/// Whether the range is known to have acknowledged records: an earlier
+/// promotion published a boundary above 0, or the candidate has seen a
+/// quorum mark above 0 (#727). `false` means only that nothing says so.
+pub fn records_are_known(published_floor: Option<u64>, candidate_mark: Option<u64>) -> bool {
+    published_floor.max(candidate_mark) > Some(0)
+}
+
+/// Whether a replica that holds nothing counts toward a promotion (#727).
+///
+/// It may be new, or it may have lost its disk, and with it records it had
+/// acknowledged. It cannot tell which. Counting one that lost its disk lets
+/// two replicas that both lack a record elect one of them, so once the range
+/// is known to have acknowledged records, an empty replica does not count.
+///
+/// That would also stop a set that can do without it. In a set of an even
+/// size `n`, a majority is `n/2 + 1`. Let X be the only empty replica that
+/// answered, and take any acknowledged record:
+///
+/// - The set has been led with its whole log on a majority: the record was on
+///   at least `n/2 + 1` members, so on at least `n/2` of the `n - 1` others
+///   besides X.
+/// - The set was made by adding X, and has not been led yet: the record was on
+///   a majority of the `n - 1` others, which is also `n/2`.
+///
+/// The election needs `n/2 + 1` answers at or below the candidate's log. With
+/// X counted, `n/2` of those are among the same `n - 1`. Two groups of `n/2`
+/// among `n - 1` share a member, so a replica that held the record is at or
+/// below the candidate, and the candidate holds it too. The vote restriction
+/// in [`establish`] makes that so, not this type: X's vote never refuses.
+///
+/// None of this holds in a set of an odd size, or with two empty replicas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmptyReplicas {
+    /// Nothing says the range has acknowledged a record: a new range, where
+    /// every replica is empty.
+    Counted,
+    NotCounted,
+    /// The only empty replica that answered counts, unless it is one of these:
+    /// they answered the last promotion before the set changed, so they are
+    /// not the member it added.
+    OneCounted {
+        but_not: Vec<Uuid>,
+    },
+}
+
+impl EmptyReplicas {
+    /// The rule for the range's recorded set. A set that is not recorded, or
+    /// whose history was not read, gives no exception.
+    pub fn rule(
+        records_known: bool,
+        set: Option<&AdminRangeReplicaSetView>,
+        history: Option<&SetHistory>,
+    ) -> Self {
+        if !records_known {
+            return Self::Counted;
+        }
+        let (Some(set), Some(history)) = (set, history) else {
+            return Self::NotCounted;
+        };
+        if set.members.len() % 2 != 0 || history.generation != set.generation {
+            return Self::NotCounted;
+        }
+        match &history.answered_before {
+            _ if history.established => Self::OneCounted {
+                but_not: Vec::new(),
+            },
+            Some(answered) => Self::OneCounted {
+                but_not: answered.clone(),
+            },
+            None => Self::NotCounted,
+        }
+    }
+
+    /// Whether the empty answer of `node` is left out, when `empty` replicas
+    /// answered with nothing.
+    pub fn sets_aside(&self, node: Uuid, empty: usize) -> bool {
+        match self {
+            Self::Counted => false,
+            Self::NotCounted => true,
+            Self::OneCounted { but_not } => empty > 1 || but_not.contains(&node),
+        }
+    }
+}
+
+/// Make the answers of the empty replicas that `rule` leaves out Unknown, and
+/// name them (#727). They are then recorded and not counted, like any answer
+/// that proves nothing, and an operator's attestation counts them (#636).
+///
+/// Never the candidate's own: an empty candidate cannot win a range that has
+/// records, and its answer lets the refusal name a replica that holds more.
+pub fn set_aside_empty(
+    probes: &mut [ReplicaProbe],
+    candidate: Uuid,
+    rule: &EmptyReplicas,
+) -> Vec<Uuid> {
+    let is_empty = |probe: &ReplicaProbe| probe.local_committed_offset == Some(0);
+    let empty = probes.iter().filter(|probe| is_empty(probe)).count();
+    let mut set_aside = Vec::new();
+    for probe in probes.iter_mut() {
+        if is_empty(probe) && probe.node_id != candidate && rule.sets_aside(probe.node_id, empty) {
+            probe.lineage = AnswerLineage::Unknown;
+            set_aside.push(probe.node_id);
+        }
+    }
+    set_aside
+}
+
+/// What the range's transition chain says about its recorded replica set, for
+/// [`EmptyReplicas::rule`] (#727).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetHistory {
+    /// The set's generation this was read for.
+    generation: u64,
+    /// Whether the range has been led under the set with the leader's whole
+    /// log on a majority of it: what metadata asks before it lets the set
+    /// change again (`MetaStateMachine::established_under`).
+    established: bool,
+    /// Who answered the last promotion before the set was recorded, if that
+    /// promotion shows that the change ADDED a member.
+    answered_before: Option<Vec<Uuid>>,
+}
+
+impl SetHistory {
+    pub fn new(set: &AdminRangeReplicaSetView) -> Self {
+        Self {
+            generation: set.generation,
+            established: false,
+            answered_before: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Take one established promotion of the chain into account. They come in
+    /// the order of their epochs.
+    pub fn note(
+        &mut self,
+        set: &AdminRangeReplicaSetView,
+        epoch: u64,
+        holder: Uuid,
+        quorum: &[QuorumAnswer],
+        required: u32,
+    ) {
+        if epoch > set.recorded_at_epoch {
+            self.established |= led_with_its_log_on_a_majority(&set.members, holder, quorum);
+        } else {
+            self.answered_before = answered_before_an_addition(set, holder, quorum, required);
+        }
+    }
+}
+
+fn led_with_its_log_on_a_majority(members: &[Uuid], holder: Uuid, quorum: &[QuorumAnswer]) -> bool {
+    if quorum.is_empty() {
+        return members == [holder];
+    }
+    let offset_of = |node: Uuid| {
+        quorum
+            .iter()
+            .find(|answer| answer.node_uuid == node && answer.counts())
+            .map(|answer| answer.offset)
+    };
+    let Some(own) = offset_of(holder).filter(|_| members.contains(&holder)) else {
+        return false;
+    };
+    let holding = members
+        .iter()
+        .filter(|member| offset_of(**member).is_some_and(|offset| offset >= own))
+        .count();
+    holding >= majority(members.len())
+}
+
+/// Who answered this promotion, the last one before `set` was recorded, if it
+/// was made under `set` less one member.
+///
+/// Metadata changes a set one member at a time and only after a promotion
+/// under it, so from the second generation on this promotion was made under
+/// the set before. The first may differ from what the nodes were configured
+/// with in any way.
+fn answered_before_an_addition(
+    set: &AdminRangeReplicaSetView,
+    holder: Uuid,
+    quorum: &[QuorumAnswer],
+    required: u32,
+) -> Option<Vec<Uuid>> {
+    let smaller = set
+        .members
+        .len()
+        .checked_sub(1)
+        .filter(|_| set.generation > 1)?;
+    if quorum.is_empty() {
+        // A standalone promotion: the set was the holder alone.
+        return (smaller == 1 && set.members.contains(&holder)).then(|| vec![holder]);
+    }
+    let is_smaller_set = required as usize == majority(smaller)
+        && set.members.contains(&holder)
+        && quorum
+            .iter()
+            .all(|answer| set.members.contains(&answer.node_uuid));
+    // A record without verdicts may have left an answer out
+    // (`PromotionOutcome::without_lineage`).
+    let names_everyone = quorum.iter().all(|answer| answer.lineage.is_some());
+    (is_smaller_set && names_everyone)
+        .then(|| quorum.iter().map(|answer| answer.node_uuid).collect())
 }
 
 /// The outcome of asking a replica set where it stands.

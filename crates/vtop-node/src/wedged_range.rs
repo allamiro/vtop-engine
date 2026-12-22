@@ -323,6 +323,10 @@ impl QuorumProbe for Plane {
             .is_some_and(|own| !own.epoch_starts().is_empty() || own.local_committed_offset() == 0)
     }
 
+    fn candidate_mark(&self) -> Option<u64> {
+        up(&self.replicas, self.me).and_then(|own| own.seen_mark())
+    }
+
     async fn peek(
         &self,
         budget: Option<Duration>,

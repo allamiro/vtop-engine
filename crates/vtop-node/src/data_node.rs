@@ -4112,6 +4112,14 @@ impl crate::lease_agent::CandidateLocalView for SwitchingLocalView {
             .and_then(|view| view.local_next_offset())
     }
 
+    fn seen_mark(&self) -> Option<u64> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|view| view.seen_mark())
+    }
+
     fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
         self.delegate
             .read()

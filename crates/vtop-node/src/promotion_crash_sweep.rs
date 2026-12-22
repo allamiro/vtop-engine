@@ -145,7 +145,10 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::data_node::{open_segments, FirstSegment};
-use crate::promotion::{establish, fenced_lineage, Promotion, ReplicaProbe};
+use crate::promotion::{
+    establish, fenced_lineage, records_are_known, set_aside_empty, EmptyReplicas, Promotion,
+    ReplicaProbe,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -1269,6 +1272,14 @@ impl Cluster {
         }
         if !self.still_the_same(candidate, &own) {
             return None;
+        }
+        // What a candidate knows of acknowledged records (#727): the floor
+        // metadata has, and the marks it has seen. No set is recorded here.
+        let mark = own.cluster_committed().get();
+        let known = records_are_known(Some(self.published), Some(mark));
+        let rule = EmptyReplicas::rule(known, None, None);
+        for node in set_aside_empty(&mut probes, node_id(candidate), &rule) {
+            self.note(format!("{node} holds nothing, so it does not count"));
         }
         let promotion = establish(
             &probes,

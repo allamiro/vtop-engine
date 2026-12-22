@@ -42,13 +42,15 @@
 //! instant a rival could legally acquire. Administrative grants have no
 //! deadline and are exempt: an operator's pin outlives any partition.
 
+use crate::promotion::{EmptyReplicas, SetHistory, EMPTY_REPLICA_REMEDY};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::transport::{
-    AdminReadPromotionAttestationResponse, AdminReadRangeReplicaSetResponse,
+    AdminRangeReplicaSetView, AdminReadPromotionAttestationResponse,
+    AdminReadRangeReplicaSetResponse,
 };
 use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
 
@@ -211,6 +213,11 @@ pub trait QuorumProbe: Send + Sync {
     fn candidate_history_is_provable(&self) -> bool {
         true
     }
+    /// The highest quorum mark the candidate has seen for the range, `None`
+    /// when it cannot say. Above 0, the range has acknowledged records (#727).
+    fn candidate_mark(&self) -> Option<u64> {
+        None
+    }
     /// What a verification would find now, as far as it can be told WITHOUT
     /// fencing: this node first, then the other members as they answer. Only
     /// for noticing that something changed since a refusal (#727); nothing
@@ -271,6 +278,20 @@ impl KnownReplicas {
             self.0.insert(peek.node_uuid, answer);
         }
     }
+
+    /// These, and that `empty` replicas hold nothing: a look that finds them
+    /// so has found no news, and goes on to ask the others.
+    fn with_empty(&self, empty: impl IntoIterator<Item = Uuid>) -> Self {
+        let mut known = self.clone();
+        let nothing = PeekedReplica {
+            provable: true,
+            next_offset: Some(0),
+        };
+        known
+            .0
+            .extend(empty.into_iter().map(|node| (node, nothing)));
+        known
+    }
 }
 
 /// Probes over the replication plane, one RPC per follower.
@@ -309,6 +330,11 @@ pub trait CandidateLocalView: Send + Sync {
     fn local_next_offset(&self) -> Option<u64> {
         None
     }
+    /// The highest quorum mark this view has seen: what the range is known to
+    /// have acknowledged at least (#727). `None` when the view cannot say.
+    fn seen_mark(&self) -> Option<u64> {
+        None
+    }
     /// Stop this view's log at `fencing_epoch` and return the vote — the
     /// committed offset AS STOPPED (review, #410, twice). Every REMOTE
     /// vote in the promotion probe is read from a log the fence RPC has
@@ -343,6 +369,10 @@ impl CandidateLocalView for LocalBroker {
         Some(self.local_offsets().1)
     }
 
+    fn seen_mark(&self) -> Option<u64> {
+        self.cluster_committed().map(|mark| mark.get())
+    }
+
     fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
         self.epoch_starts()
     }
@@ -365,6 +395,10 @@ impl CandidateLocalView for vtop_broker::replication::InProcessFollower {
 
     fn local_next_offset(&self) -> Option<u64> {
         Some(self.next_offset())
+    }
+
+    fn seen_mark(&self) -> Option<u64> {
+        Some(self.cluster_committed().get())
     }
 
     fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
@@ -497,6 +531,10 @@ impl QuorumProbe for ReplicaPlaneProbe {
 
     fn candidate_history_is_provable(&self) -> bool {
         !self.view.epoch_starts().is_empty() || self.view.local_committed_offset() == 0
+    }
+
+    fn candidate_mark(&self) -> Option<u64> {
+        self.view.seen_mark()
     }
 
     async fn peek(
@@ -1986,7 +2024,16 @@ struct Promoter {
     /// The replica set metadata recorded for this range, read before each
     /// verification (#553); `None` when none was ever recorded, and then the
     /// configured set is counted as it always was.
-    recorded_replica_set: Option<Vec<Uuid>>,
+    recorded_replica_set: Option<AdminRangeReplicaSetView>,
+    /// What the transition chain says about that set, read with the floor.
+    set_history: Option<SetHistory>,
+    /// Whether the range is known to have acknowledged records (#727). Stays
+    /// set: a mark this node saw as leader is in memory only, and is gone once
+    /// it follows.
+    records_known: bool,
+    /// The replicas that last answered with an empty log and were left out for
+    /// it: see [`EmptyReplicas`].
+    without_records: Vec<Uuid>,
     /// Where the range's live promotion attestation is read (#636); `None`
     /// reads as no attestation, so no Unknown answer is ever counted.
     attestations: Option<Arc<dyn AttestationSource>>,
@@ -2096,6 +2143,7 @@ impl Promoter {
             return Prospect::Unknown;
         }
         let answers = self.ask_replicas(&probe, refused).await;
+        let answers = self.weigh(&probe, &answers, self.empty_replicas_foreseen());
         match crate::promotion::establish(
             &answers,
             probe.replication_factor(),
@@ -2130,18 +2178,42 @@ impl Promoter {
     /// Asked only while the node is waiting, so what the asking takes delays
     /// no campaign that is due, and within `left`, the rest of that wait.
     async fn outlook(&self, known: Option<&KnownReplicas>, left: Duration) -> Outlook {
-        let replicas = match &self.probe {
+        // An empty replica that would not count is no reason to campaign, and
+        // neither is an empty log of this node's own once the range is known
+        // to have records.
+        let rule = self.empty_replicas_foreseen();
+        let sets_aside = |node: Uuid, empty: usize| {
+            rule.sets_aside(node, empty)
+                || (node == self.node_uuid && rule != EmptyReplicas::Counted)
+        };
+        let mut replicas = match &self.probe {
             Some(probe) => {
                 let budget = self
                     .round
                     .remaining()
                     .map_or(left, |round| (round / 2).min(left));
-                self.within_round(probe.peek(Some(budget), known))
+                let mut empty = probe.members().unwrap_or_default();
+                empty.retain(|node| sets_aside(*node, 1));
+                empty.extend(&self.without_records);
+                let known = known.map(|known| known.with_empty(empty));
+                self.within_round(probe.peek(Some(budget), known.as_ref()))
                     .await
                     .unwrap_or_default()
             }
             None => Vec::new(),
         };
+        let is_empty = |peek: &ReplicaPeek| {
+            peek.answer
+                .is_some_and(|answer| answer.next_offset == Some(0))
+        };
+        let empty = replicas.iter().filter(|peek| is_empty(peek)).count();
+        for peek in &mut replicas {
+            if is_empty(peek) && sets_aside(peek.node_uuid, empty) {
+                if let Some(answer) = &mut peek.answer {
+                    answer.provable = false;
+                }
+            }
+        }
         let counts_recorded_set = self.replica_set_mismatch().is_none();
         let provable = |peek: &ReplicaPeek| peek.answer.is_some_and(|answer| answer.provable);
         let majority = self.probe.as_ref().is_some_and(|probe| {
@@ -2182,18 +2254,66 @@ impl Promoter {
     /// end threw away a quorum the candidate and one healthy follower had
     /// already formed (review of #566).
     async fn ask_replicas(
-        &mut self,
+        &self,
         probe: &Arc<dyn QuorumProbe>,
         fencing_epoch: u64,
     ) -> Vec<crate::promotion::ReplicaProbe> {
-        let answers = match self.round.remaining() {
+        match self.round.remaining() {
             Some(left) => {
                 self.within_round(probe.probe_within(fencing_epoch, left / 2))
                     .await
             }
             None => Some(probe.probe(fencing_epoch).await),
         }
-        .unwrap_or_default();
+        .unwrap_or_default()
+    }
+
+    /// Whether the range is known to have acknowledged records (#727).
+    fn has_records(&self) -> bool {
+        let mark = self.probe.as_ref().and_then(|probe| probe.candidate_mark());
+        self.records_known || crate::promotion::records_are_known(self.published_floor, mark)
+    }
+
+    /// Whether an empty replica counts in the verification being made.
+    fn empty_replicas(&self) -> EmptyReplicas {
+        EmptyReplicas::rule(
+            self.has_records(),
+            self.recorded_replica_set.as_ref(),
+            self.set_history.as_ref(),
+        )
+    }
+
+    /// The same before a campaign, when the transition chain may not have been
+    /// read for the recorded set. Then the campaign has to find out, so an
+    /// answer it could count is taken to count.
+    fn empty_replicas_foreseen(&self) -> EmptyReplicas {
+        let unread = self.recorded_replica_set.as_ref().is_some_and(|set| {
+            set.members.len() % 2 == 0
+                && self
+                    .set_history
+                    .as_ref()
+                    .is_none_or(|history| history.generation() != set.generation)
+        });
+        if unread && self.has_records() {
+            return EmptyReplicas::OneCounted {
+                but_not: Vec::new(),
+            };
+        }
+        self.empty_replicas()
+    }
+
+    /// The replicas' answers with the empty ones left out as `rule` says, and
+    /// what follows from them for the next campaign.
+    fn weigh(
+        &mut self,
+        probe: &Arc<dyn QuorumProbe>,
+        answers: &[crate::promotion::ReplicaProbe],
+        rule: EmptyReplicas,
+    ) -> Vec<crate::promotion::ReplicaProbe> {
+        self.records_known = self.has_records();
+        let mut answers = answers.to_vec();
+        self.without_records =
+            crate::promotion::set_aside_empty(&mut answers, self.node_uuid, &rule);
         self.epoch_to_reach = crate::promotion::epoch_a_majority_would_accept(
             &answers,
             probe.replication_factor(),
@@ -2213,7 +2333,7 @@ impl Promoter {
     /// cannot say), if it is not the one metadata recorded for the range
     /// (#553).
     fn replica_set_mismatch(&self) -> Option<Option<Vec<Uuid>>> {
-        let recorded = self.recorded_replica_set.as_ref()?;
+        let recorded = &self.recorded_replica_set.as_ref()?.members;
         let configured = match &self.probe {
             Some(probe) => probe.members().map(|mut members| {
                 members.sort_unstable();
@@ -2357,6 +2477,7 @@ impl Promoter {
         self.cut_short = None;
         self.epoch_to_reach = None;
         self.counted = None;
+        self.without_records = Vec::new();
         // A report sent for THIS epoch whose answer never came may have been
         // recorded. Probing afresh and reporting again would be refused once
         // it was - the outcome is already established - and the lease would
@@ -2424,7 +2545,7 @@ impl Promoter {
             tracing::warn!(
                 range = %self.range_uuid,
                 fencing_epoch,
-                recorded = ?self.recorded_replica_set,
+                recorded = ?self.recorded_replica_set.as_ref().map(|set| &set.members),
                 ?configured,
                 "refusing promotion: this node's configured replica set is not the one \
                  metadata recorded for the range (#553), so a majority of it need not \
@@ -2448,7 +2569,8 @@ impl Promoter {
             // form would make single-replica deployments unleadable.
             None => None,
             Some(probe) => {
-                let probes = self.ask_replicas(&probe, fencing_epoch).await;
+                let answers = self.ask_replicas(&probe, fencing_epoch).await;
+                let mut probes = self.weigh(&probe, &answers, self.empty_replicas());
                 // THE FLOOR AFTER THE FENCE (review of #566; see `floor`):
                 // only once a majority answered the fence, so no earlier
                 // epoch can publish anything this read could miss. Without
@@ -2460,8 +2582,16 @@ impl Promoter {
                     .filter(|answer| answer.local_committed_offset.is_some())
                     .count();
                 if let Some(source) = self.floor.clone().filter(|_| fenced >= majority) {
-                    match source.read(fencing_epoch).await {
-                        Ok(floor) => self.published_floor = floor,
+                    let set = self.recorded_replica_set.as_ref();
+                    let read = source.read(fencing_epoch, set).await;
+                    match read {
+                        // The same read says whether the range is known to have
+                        // records, so the answers are weighed again (#727).
+                        Ok(floor) => {
+                            self.published_floor = floor;
+                            self.set_history = source.set_history(fencing_epoch);
+                            probes = self.weigh(&probe, &answers, self.empty_replicas());
+                        }
                         Err(error) => {
                             tracing::warn!(
                                 range = %self.range_uuid,
@@ -2566,7 +2696,15 @@ impl Promoter {
                             .local_committed_offset
                             .is_some_and(|offset| offset > 0)
                 });
-                let candidate_unproven = candidate_unproven || candidate_empty_behind_unproven;
+                // Nor can an empty log lead a range known to have records
+                // (#727), whoever else answers.
+                let candidate_unproven = candidate_unproven
+                    || candidate_empty_behind_unproven
+                    || (self.records_known
+                        && probes.iter().any(|answer| {
+                            answer.node_id == self.node_uuid
+                                && answer.local_committed_offset == Some(0)
+                        }));
                 match verdict {
                     crate::promotion::Promotion::Established {
                         committed_offset,
@@ -2676,24 +2814,42 @@ impl Promoter {
                         // can prove no answer, or holds nothing beside a
                         // replica holding records, stands aside; any other
                         // keeps the lease and retries.
-                        tracing::warn!(
-                            range = %self.range_uuid,
-                            fencing_epoch,
-                            reason = vtop_meta::PromotionRefusal::LineageUnproven.as_str(),
-                            answered,
-                            required,
-                            unproven,
-                            candidate_unproven,
-                            "refusing promotion: enough replicas answered, but too few with a \
-                             lineage this candidate could prove (#577); answers whose epoch \
-                             history could not be compared are not counted, whatever their \
-                             offsets. A replica holding records with no epoch history can be \
-                             repaired (`vtopctl node repair`) from a replica that has one. If NO \
-                             replica of the range has epoch history, restore the range from \
-                             backup; failing that, the last resort is `vtopctl node \
-                             promote-unproven`, which loses every record the replica it names \
-                             does not hold (docs/PRODUCTION_HA.md)"
-                        );
+                        if self.without_records.is_empty() {
+                            tracing::warn!(
+                                range = %self.range_uuid,
+                                fencing_epoch,
+                                reason = vtop_meta::PromotionRefusal::LineageUnproven.as_str(),
+                                answered,
+                                required,
+                                unproven,
+                                candidate_unproven,
+                                "refusing promotion: enough replicas answered, but too few with a \
+                                 lineage this candidate could prove (#577); answers whose epoch \
+                                 history could not be compared are not counted, whatever their \
+                                 offsets. A replica holding records with no epoch history can be \
+                                 repaired (`vtopctl node repair`) from a replica that has one. If \
+                                 NO replica of the range has epoch history, restore the range \
+                                 from backup; failing that, the last resort is `vtopctl node \
+                                 promote-unproven`, which loses every record the replica it names \
+                                 does not hold (docs/PRODUCTION_HA.md)"
+                            );
+                        } else {
+                            tracing::warn!(
+                                range = %self.range_uuid,
+                                fencing_epoch,
+                                reason = vtop_meta::PromotionRefusal::LineageUnproven.as_str(),
+                                without_records = ?self.without_records,
+                                answered,
+                                required,
+                                unproven,
+                                candidate_unproven,
+                                "refusing promotion: the range has acknowledged records, and the \
+                                 replicas in without_records hold none. They may have lost their \
+                                 disks, and with them records this node does not have either, so \
+                                 they are not counted, and too few others answered (#727). \
+                                 {EMPTY_REPLICA_REMEDY}"
+                            );
+                        }
                         self.evidence = Some(vtop_meta::PromotionOutcome::Refused {
                             reason: vtop_meta::PromotionRefusal::LineageUnproven,
                         });
@@ -2737,6 +2893,7 @@ impl Promoter {
                             range = %self.range_uuid,
                             fencing_epoch,
                             reason = vtop_meta::PromotionRefusal::QuorumUnavailable.as_str(),
+                            without_records = ?self.without_records,
                             answered,
                             required,
                             unproven,
@@ -3053,7 +3210,7 @@ struct RoundGuard(RoundClock);
 
 /// A published-floor scan's progress for one epoch (see
 /// [`LeaseAgent::floor_scan`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FloorScan {
     for_epoch: u64,
     /// The epoch the next page starts at.
@@ -3063,6 +3220,8 @@ struct FloorScan {
     /// The newest Established promotion in the pages read so far (#636
     /// review).
     newest: Option<EstablishedPromotion>,
+    /// What those pages say about the recorded replica set, if there is one.
+    set: Option<SetHistory>,
     complete: bool,
     /// The round its last page was read in; a completed scan is reused in
     /// that round and the next, no later.
@@ -3073,8 +3232,20 @@ struct FloorScan {
 #[async_trait::async_trait]
 trait FloorSource: Send + Sync {
     /// The highest boundary any earlier promotion of the range published;
-    /// `None` when none has.
-    async fn read(&self, fencing_epoch: u64) -> Result<Option<u64>, String>;
+    /// `None` when none has. `set` is the range's recorded replica set, for
+    /// [`Self::set_history`].
+    async fn read(
+        &self,
+        fencing_epoch: u64,
+        set: Option<&AdminRangeReplicaSetView>,
+    ) -> Result<Option<u64>, String>;
+
+    /// What the chain the last successful `read` for `fencing_epoch` scanned
+    /// says about the set it was given (#727); `None` when it was given none,
+    /// no such read completed, or this source does not say.
+    fn set_history(&self, _fencing_epoch: u64) -> Option<SetHistory> {
+        None
+    }
 
     /// The newest Established promotion in the chain the last successful
     /// `read` for `fencing_epoch` scanned (#636 review); `None` when it held
@@ -3115,7 +3286,11 @@ struct AdminFloorSource {
 
 #[async_trait::async_trait]
 impl FloorSource for AdminFloorSource {
-    async fn read(&self, fencing_epoch: u64) -> Result<Option<u64>, String> {
+    async fn read(
+        &self,
+        fencing_epoch: u64,
+        set: Option<&AdminRangeReplicaSetView>,
+    ) -> Result<Option<u64>, String> {
         const PAGE: u16 = 256;
         let taken = self
             .scan
@@ -3125,6 +3300,8 @@ impl FloorSource for AdminFloorSource {
         let mut scan = match taken {
             Some(scan)
                 if scan.for_epoch == fencing_epoch
+                    && scan.set.as_ref().map(SetHistory::generation)
+                        == set.map(|set| set.generation)
                     && scan
                         .completed_in_round
                         .is_none_or(|round| self.round.number() <= round + 1) =>
@@ -3136,6 +3313,7 @@ impl FloorSource for AdminFloorSource {
                 next_from: 1,
                 floor: None,
                 newest: None,
+                set: set.map(SetHistory::new),
                 complete: false,
                 completed_in_round: None,
             },
@@ -3176,6 +3354,7 @@ impl FloorSource for AdminFloorSource {
             if !page.found {
                 scan.floor = None;
                 scan.newest = None;
+                scan.set = set.map(SetHistory::new);
                 scan.complete = true;
                 scan.completed_in_round = Some(self.round.number());
                 break;
@@ -3193,10 +3372,16 @@ impl FloorSource for AdminFloorSource {
                     scan.floor = Some(scan.floor.map_or(*boundary, |seen| seen.max(*boundary)));
                 }
                 if let vtop_meta::TransitionOutcome::Reported {
-                    outcome: established @ vtop_meta::PromotionOutcome::Established { .. },
+                    outcome:
+                        established @ vtop_meta::PromotionOutcome::Established {
+                            quorum, required, ..
+                        },
                     ..
                 } = &view.outcome
                 {
+                    if let (Some(history), Some(set)) = (&mut scan.set, set) {
+                        history.note(set, view.epoch_to, view.holder_to, quorum, *required);
+                    }
                     // Pages run in epoch order, so the last one seen is the
                     // newest.
                     scan.newest = Some(EstablishedPromotion {
@@ -3230,6 +3415,15 @@ impl FloorSource for AdminFloorSource {
             .as_ref()
             .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
             .and_then(|scan| scan.newest)
+    }
+
+    fn set_history(&self, fencing_epoch: u64) -> Option<SetHistory> {
+        self.scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
+            .and_then(|scan| scan.set.clone())
     }
 }
 
@@ -3793,6 +3987,9 @@ impl LeaseAgent {
                 round: round_clock.clone(),
                 unanswered: None,
                 recorded_replica_set: None,
+                set_history: None,
+                records_known: false,
+                without_records: Vec::new(),
                 attestations: Some(Arc::new(AdminAttestationSource {
                     admin: Arc::clone(&admin),
                     topic_uuid,
@@ -4666,6 +4863,21 @@ impl LeaseAgent {
                  cost an epoch each time (#727). It campaigns in next_campaign_in_seconds at the \
                  latest. Check the replicas for one that keeps restarting"
             );
+        } else if !self.promoter.without_records.is_empty() {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = reason.map_or("not_known", |reason| reason.as_str()),
+                without_records = ?self.promoter.without_records,
+                consecutive_refusals = self.campaign_backoff.refused,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: the range \
+                 has acknowledged records, the replicas in without_records hold none, and \
+                 without them too few replicas answer (#727). This replica looks again on every \
+                 poll, campaigns as soon as that changes, and in next_campaign_in_seconds even \
+                 if it does not. {EMPTY_REPLICA_REMEDY}"
+            );
         } else {
             tracing::warn!(
                 range = %self.range_uuid,
@@ -4798,7 +5010,7 @@ impl LeaseAgent {
     /// The replica set metadata recorded for this range (#553), `None` when
     /// none was ever recorded - or when the metadata node answering predates
     /// the read, which cannot hold one (see `AdminClient::read_range_replica_set`).
-    async fn read_recorded_replica_set(&self) -> Result<Option<Vec<Uuid>>, String> {
+    async fn read_recorded_replica_set(&self) -> Result<Option<AdminRangeReplicaSetView>, String> {
         let read = self
             .bounded(
                 "read range replica set",
@@ -4806,9 +5018,7 @@ impl LeaseAgent {
                     .read_range_replica_set(self.topic_uuid, self.range_uuid),
             )
             .await?;
-        Ok(read
-            .and_then(|response| response.replica_set)
-            .map(|set| set.members))
+        Ok(read.and_then(|response| response.replica_set))
     }
 
     async fn publish_held(&mut self, fencing_epoch: u64, held_until_ms: Option<i64>) -> Promoted {
@@ -6048,6 +6258,9 @@ mod tests {
             round: RoundClock::default(),
             unanswered: None,
             recorded_replica_set: None,
+            set_history: None,
+            records_known: false,
+            without_records: Vec::new(),
             attestations: None,
             refusals: Arc::new(PromotionRefusals::default()),
             own_history_unproven: false,
@@ -6762,7 +6975,7 @@ mod tests {
 
         let first = {
             let _round = round.open(deadline);
-            source.read(9).await
+            source.read(9, None).await
         };
         assert!(
             first.is_err(),
@@ -6777,7 +6990,7 @@ mod tests {
 
         let second = {
             let _round = round.open(deadline);
-            source.read(9).await
+            source.read(9, None).await
         };
         assert_eq!(
             second,
@@ -6809,19 +7022,19 @@ mod tests {
         // Complete: reused within one round, so a scan that took the whole
         // round can still be verified in the next...
         let asked = handler.asked.lock().unwrap().len();
-        assert_eq!(source.read(9).await, Ok(Some(77)));
+        assert_eq!(source.read(9, None).await, Ok(Some(77)));
         assert_eq!(handler.asked.lock().unwrap().len(), asked);
         // ...and in the round right after it, the attempt it was read for...
         {
             let _round = round.open(deadline);
-            assert_eq!(source.read(9).await, Ok(Some(77)));
+            assert_eq!(source.read(9, None).await, Ok(Some(77)));
         }
         assert_eq!(handler.asked.lock().unwrap().len(), asked);
         // ...but not by a later retry, however soon: it is read again, since a
         // Pending or Refused record can still become Established (review).
         let _ = {
             let _round = round.open(deadline);
-            source.read(9).await
+            source.read(9, None).await
         };
         assert_eq!(
             handler.asked.lock().unwrap().get(asked),
@@ -6833,7 +7046,7 @@ mod tests {
         // A new epoch reads the chain afresh.
         let _ = {
             let _round = round.open(deadline);
-            source.read(10).await
+            source.read(10, None).await
         };
         assert_eq!(handler.asked.lock().unwrap()[asked], 1);
         serving.abort();
@@ -6848,7 +7061,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FloorSource for OrderedFloor {
-        async fn read(&self, _fencing_epoch: u64) -> Result<Option<u64>, String> {
+        async fn read(
+            &self,
+            _fencing_epoch: u64,
+            _set: Option<&AdminRangeReplicaSetView>,
+        ) -> Result<Option<u64>, String> {
             self.read_after_probes
                 .lock()
                 .unwrap()
@@ -7044,6 +7261,15 @@ mod tests {
         nodes.iter().copied().map(Uuid::from_u128).collect()
     }
 
+    /// The set of `nodes` as metadata records it the first time.
+    fn recorded(nodes: &[u128]) -> AdminRangeReplicaSetView {
+        AdminRangeReplicaSetView {
+            generation: 1,
+            members: uuids(nodes),
+            recorded_at_epoch: 0,
+        }
+    }
+
     /// #553, the scenario itself: the range's set is recorded as {1,2,3},
     /// and node 1 has been reconfigured for five replicas ahead of the
     /// record. {1,4,5} answering is a majority of what node 1 is configured
@@ -7059,7 +7285,7 @@ mod tests {
             &[1, 2, 3, 4, 5],
         );
         let mut verifier = promoter(recorder.clone(), Some(probe.clone()));
-        verifier.recorded_replica_set = Some(uuids(&[1, 2, 3]));
+        verifier.recorded_replica_set = Some(recorded(&[1, 2, 3]));
         assert!(!verifier.ensure(7).await);
         assert!(verifier.take_stand_aside(), "an eligibility verdict");
         assert!(!verifier.take_quorum_miss(), "not a quorum miss");
@@ -7079,7 +7305,7 @@ mod tests {
             &[3, 1, 2],
         );
         let mut verifier = promoter(recorder.clone(), Some(probe));
-        verifier.recorded_replica_set = Some(uuids(&[1, 2, 3]));
+        verifier.recorded_replica_set = Some(recorded(&[1, 2, 3]));
         assert!(verifier.ensure(8).await);
         assert_eq!(
             recorder.promoted.lock().unwrap().last(),
@@ -7107,20 +7333,20 @@ mod tests {
             "no record: a probe need not name its set"
         );
         let mut verifier = promoter(recorder.clone(), Some(unnamed));
-        verifier.recorded_replica_set = Some(uuids(&[1, 2, 3]));
+        verifier.recorded_replica_set = Some(recorded(&[1, 2, 3]));
         assert!(
             !verifier.ensure(3).await,
             "a set it cannot name is not the recorded one"
         );
 
         let mut standalone = promoter(recorder.clone(), None);
-        standalone.recorded_replica_set = Some(uuids(&[1]));
+        standalone.recorded_replica_set = Some(recorded(&[1]));
         assert!(
             standalone.ensure(4).await,
             "a standalone range recorded as itself"
         );
         let mut standalone = promoter(recorder.clone(), None);
-        standalone.recorded_replica_set = Some(uuids(&[1, 2, 3]));
+        standalone.recorded_replica_set = Some(recorded(&[1, 2, 3]));
         assert!(
             !standalone.ensure(5).await,
             "a node configured standalone may not lead a range recorded with replicas"
@@ -8678,7 +8904,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FloorSource for ChainFloor {
-        async fn read(&self, _fencing_epoch: u64) -> Result<Option<u64>, String> {
+        async fn read(
+            &self,
+            _fencing_epoch: u64,
+            _set: Option<&AdminRangeReplicaSetView>,
+        ) -> Result<Option<u64>, String> {
             Ok(None)
         }
 
@@ -8904,7 +9134,7 @@ mod tests {
             Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
         );
         assert!(!candidate.ensure(7).await);
-        candidate.recorded_replica_set = Some(uuids(&[1, 2, 4]));
+        candidate.recorded_replica_set = Some(recorded(&[1, 2, 4]));
         assert_eq!(candidate.prospect(Some(7)).await, Prospect::Unknown);
         assert_eq!(*probe.fenced_at.lock().unwrap(), vec![7]);
     }
