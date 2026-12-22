@@ -20,6 +20,56 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.4 to v0.12.5
+
+A patch release with one fix for the archive engine (PR #1107). Replace the
+binaries or the image. There is no config, format, default or feature-level
+step, no marker, and no one-way change, and no order for the upgrade: engines,
+data nodes and metadata nodes can go in any order. The image's `latest` tag
+moves to 0.12.5. From an earlier release, follow the steps below first. The
+Helm chart is 0.7.12: nothing in it changed but the versions.
+
+1. **The engine's retry back-off now grows while a store keeps failing.**
+   v0.11.0 to v0.12.4 retried a failing store at about the idle interval
+   (`batching.idle_poll_interval_ms`, 2 s by default) for as long as the outage
+   lasted, because the cycle that only sent a failed batch again ended the
+   count of failures in a row. It put more load on a store that was already
+   failing and, for a fault that shows at verification, left an object in the
+   store with no ledger row naming it for each attempt. No acknowledged data is
+   involved. In the disaster-recovery drill, a 20 s verification fault at an
+   idle interval of 300 ms (the drill's setting) cost 148 failed attempts and
+   142 such objects before, and costs 14 and 12 now.
+2. **After a long outage the next try can be up to 60 s away.** The wait is the
+   idle interval, doubled for each failure in a row, up to a minute, less up to
+   a quarter as jitter. A commit of any stream starts the count again. If you
+   set the idle interval low to retry fast, it is now only the first wait after
+   a failure. The wait holds up the whole loop: while another stream keeps
+   failing, a stream with nothing to commit for several failing rounds can find
+   its next records read up to a minute late. With the default settings that
+   can happen for each batch such a quiet stream seals on age; the delay stays
+   at about a minute and does not add up.
+3. **Failed-batch counters rise more slowly during an outage.** A rule or a
+   dashboard that counts failed batches per minute sees fewer. No alert rule
+   changed.
+
+**Known open in v0.12.5.**
+
+- A replica's lost disk is covered only in part. An empty replica no longer
+  helps elect a leader that lacks acknowledged records, since v0.12.3. One that
+  holds some of its records again, such as a refilled or restored one, still
+  counts with what it has, and every release up to and including v0.12.5 can
+  lose acknowledged records then. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.4 reads everything this release leaves behind.
+
 ## Upgrading from v0.12.3 to v0.12.4
 
 A patch release with one fix for the cluster plane (#727, PR #1089). Replace
