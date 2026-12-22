@@ -18,7 +18,7 @@ use super::{corrupt, io_error, MetaStoreError, MetaStoreResult};
 use crate::command::MetadataCommand;
 use crate::keys::MetaNodeId;
 use crate::wire::{put_bounded_str, put_u16, put_u32, put_u64, put_u8, CodecError, Reader};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use vtop_log::env::{Env, OpenMode};
@@ -362,6 +362,44 @@ fn parse_frame(bytes: &[u8], position: usize) -> FrameParse {
         index,
         payload,
         total_bytes,
+    }
+}
+
+/// Decode the frame at `position` of `bytes`, which must be the entry
+/// `location` names; its offset in the chunk is what errors report.
+fn decode_located(
+    path: &Path,
+    bytes: &[u8],
+    position: usize,
+    location: &EntryLocation,
+) -> MetaStoreResult<MetaLogEntry> {
+    match parse_frame(bytes, position) {
+        FrameParse::Complete {
+            term,
+            index,
+            payload,
+            ..
+        } => {
+            if index != location.index || term != location.term {
+                return Err(corrupt(
+                    path,
+                    format!("entry at byte {} changed identity on disk", location.offset),
+                ));
+            }
+            Ok(MetaLogEntry {
+                term,
+                index,
+                payload,
+            })
+        }
+        FrameParse::Newer(reason) => Err(MetaStoreError::NewerFormat {
+            path: path.to_path_buf(),
+            reason: format!("entry at byte {}: {reason}", location.offset),
+        }),
+        FrameParse::Torn | FrameParse::Corrupt(_) => Err(corrupt(
+            path,
+            format!("entry at byte {} failed re-validation", location.offset),
+        )),
     }
 }
 
@@ -786,6 +824,13 @@ impl MetaLog {
     }
 
     /// Read entries in `[start, end)`, re-verifying every frame checksum.
+    ///
+    /// Reads the frames it was asked for and nothing else (#727). Every
+    /// command is read back at least twice on every voter (the Raft layer
+    /// reads the entry to apply, then [`super::MetaStorage::apply_through`]
+    /// does), and once more per follower on the leader. This used to read the
+    /// whole chunk file each time, so one 150-byte lease renewal allocated
+    /// and copied up to [`DEFAULT_MAX_CHUNK_BYTES`].
     pub fn read_range(&self, start: u64, end: u64) -> MetaStoreResult<Vec<MetaLogEntry>> {
         if start >= end {
             return Ok(Vec::new());
@@ -800,62 +845,65 @@ impl MetaLog {
                 "read range [{start}, {end}) is outside the log [{first}, {last}]"
             )));
         }
-        let offset_in_entries = (start - first) as usize;
-        let count = (end - start) as usize;
-        let mut out = Vec::with_capacity(count);
-        let mut cached: Option<(u64, Vec<u8>)> = None;
-        for location in &self.entries[offset_in_entries..offset_in_entries + count] {
+        let from = (start - first) as usize;
+        let to = from + (end - start) as usize;
+        let mut out = Vec::with_capacity(to - from);
+        let mut position = from;
+        while position < to {
+            // The requested entries that share a chunk are contiguous in it,
+            // so one read covers them: from the first one's frame to where
+            // the entry after the last one starts, or to the chunk's end.
+            let chunk_first_index = self.entries[position].chunk_first_index;
+            let run = self.entries[position..to]
+                .iter()
+                .take_while(|entry| entry.chunk_first_index == chunk_first_index)
+                .count();
             let chunk = self
                 .chunks
                 .iter()
-                .find(|chunk| chunk.first_index == location.chunk_first_index)
+                .find(|chunk| chunk.first_index == chunk_first_index)
                 .expect("every entry location points at a live chunk");
-            if cached
-                .as_ref()
-                .is_none_or(|(first_index, _)| *first_index != chunk.first_index)
-            {
-                let bytes = self
-                    .env
-                    .storage
-                    .read(&chunk.path)
-                    .map_err(|source| io_error(&chunk.path, source))?;
-                cached = Some((chunk.first_index, bytes));
+            let span_start = self.entries[position].offset;
+            let span_end = self
+                .entries
+                .get(position + run)
+                .filter(|next| next.chunk_first_index == chunk_first_index)
+                .map_or(chunk.len, |next| next.offset);
+            let bytes = self.read_span(&chunk.path, span_start, span_end)?;
+            for location in &self.entries[position..position + run] {
+                out.push(decode_located(
+                    &chunk.path,
+                    &bytes,
+                    (location.offset - span_start) as usize,
+                    location,
+                )?);
             }
-            let (_, bytes) = cached.as_ref().expect("cache was just filled");
-            match parse_frame(bytes, location.offset as usize) {
-                FrameParse::Complete {
-                    term,
-                    index,
-                    payload,
-                    ..
-                } => {
-                    if index != location.index || term != location.term {
-                        return Err(corrupt(
-                            &chunk.path,
-                            format!("entry at byte {} changed identity on disk", location.offset),
-                        ));
-                    }
-                    out.push(MetaLogEntry {
-                        term,
-                        index,
-                        payload,
-                    });
-                }
-                FrameParse::Newer(reason) => {
-                    return Err(MetaStoreError::NewerFormat {
-                        path: chunk.path.clone(),
-                        reason: format!("entry at byte {}: {reason}", location.offset),
-                    });
-                }
-                FrameParse::Torn | FrameParse::Corrupt(_) => {
-                    return Err(corrupt(
-                        &chunk.path,
-                        format!("entry at byte {} failed re-validation", location.offset),
-                    ));
-                }
-            }
+            position += run;
         }
         Ok(out)
+    }
+
+    /// The bytes `[start, end)` of the chunk at `path`. A file that ends
+    /// before `end` lost bytes this log acknowledged: corruption, as it was
+    /// when a whole-chunk read came back short.
+    fn read_span(&self, path: &Path, start: u64, end: u64) -> MetaStoreResult<Vec<u8>> {
+        let mut bytes = vec![0_u8; end.saturating_sub(start) as usize];
+        let read = self
+            .env
+            .storage
+            .open(path, OpenMode::Read)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut bytes)
+            });
+        match read {
+            Ok(()) => Ok(bytes),
+            Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => Err(corrupt(
+                path,
+                format!("the chunk ends before byte {end}, which its entries reach"),
+            )),
+            Err(source) => Err(io_error(path, source)),
+        }
     }
 
     /// Delete every entry with index >= `index`: later whole chunks are
