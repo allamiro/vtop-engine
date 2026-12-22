@@ -1824,6 +1824,10 @@ pub struct RetentionConfig {
     /// below the acknowledged (cluster-committed) floor are ever eligible,
     /// so unacknowledged data is never reclaimed whatever this says.
     ///
+    /// The disk needs more than this. Each retained segment also has a
+    /// producer sidecar, which is not counted: about 3 MiB per busy producer
+    /// (#727; "What a range takes on disk" in the broker architecture page).
+    ///
     /// MUST be greater than zero; startup refuses zero rather than guessing
     /// between "reclaim everything" and "disabled". Disabling retention is
     /// spelled by omitting the whole `retention` block.

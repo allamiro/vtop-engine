@@ -349,11 +349,66 @@ epoch fences a restarted or superseded producer identity but is not a v1
 record-frame field: v1 derives a deterministic storage namespace from
 `(producer_id, producer_epoch)`, and the epoch (with per-record attributes)
 becomes an explicit field only in segment v2. Sequence state is scoped by
-`(producer_id, producer_epoch)` and retained within a bounded window (the
-`PRODUCER_SEQUENCE_WINDOW` most recently accepted sequences per scope), which
-keeps retries unambiguous across segment roll while bounding per-producer
-memory. A retry older than the window cannot have its idempotency verified
-and is rejected fail-closed.
+`(producer_id, producer_epoch)` and retained within a bounded window: a
+producer's `PRODUCER_SEQUENCE_WINDOW` (65,536) most recently accepted records.
+In a v2 range its epochs share that one window, newest first (#727). In a v1
+range each epoch is stored as a producer of its own, so each has its own. The
+window keeps retries unambiguous across segment roll while bounding
+per-producer memory. A retry older than the window cannot have its idempotency
+verified and is rejected fail-closed. The leader refuses an older epoch before
+it looks at the window; a follower takes the leader's records in log order,
+older epochs included unless its own log already holds a newer one, and
+compares a record its window no longer covers with its own log.
+
+A v1 log stores a hash of the producer and the epoch, so a follower can only ask
+it about one epoch at a time. It asks about every newer epoch that its producer
+epoch journal names, and about the next 256 epochs after the record's own. It
+misses an epoch that is further away and that the journal does not name. That
+takes a replica rebuilt by `vtopctl node repair`, which has no journal, or one
+that was cut back after it had recorded a still newer epoch.
+
+#### What a range takes on disk
+
+Retention (`retention.max_total_bytes`) counts record bytes only, those of the
+segment being written included. Beside them,
+every segment after a range's first carries a `.producers` sidecar: a copy of
+the producer state it inherited, window included. Retention does not count
+these, so a range takes about:
+
+```text
+max_total_bytes + the sidecar of each retained segment
+
+sidecar bytes = 18 + 24 x producers + 52 x (producer, epoch) pairs
+                   + 48 x remembered records
+```
+
+A producer that has written 65,536 records or more adds 3 MiB to every
+retained segment's sidecar. With 4 MiB segments under a 64 MiB bound, one busy
+producer takes the range to about 112 MiB, not 64. Larger segments mean fewer
+copies: the same bound with 32 MiB segments has two or three.
+
+Not bounded: the number of producers. Every one ever seen by the range has its
+own window and stays in the state. Two common cases count as new producers, so
+a range still grows with them:
+
+- **Every producer epoch in a v1 range.** v1 is the default `segment_format`,
+  and a range in it gets nothing from the shared window.
+- **Every restart of an idempotent Kafka client, in v1 and v2 ranges.** The
+  Kafka gateway gives each start a new producer ID.
+
+In a v2 range an old epoch of a native producer keeps only its 52-byte entry.
+
+A sidecar written before v2 epochs shared a window can hold up to 3 MiB per
+epoch. It is read as it is and never rewritten, so it goes when its segment
+does. A sidecar written since can remember less than v0.12.1 expects. v0.12.1
+reads it, with one exception: a node that crashes in the middle of a segment
+roll and is started next with v0.12.1 may refuse the range. Start the newer
+release once and it repairs the roll.
+
+A follower that finds its log contradicted by its leader cuts it, but only
+inside its active segment or between two segments. When the place to cut is
+inside a sealed segment, it answers `Storage`, keeps its log and stays behind
+until it is rebuilt with `vtopctl node repair` into a new, empty directory.
 
 ### 6.2 Durable commit marker
 
