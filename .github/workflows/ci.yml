@@ -1792,6 +1792,12 @@ jobs:
         run: python -m unittest discover -s scripts/tests -p 'test_check_action_pins.py' -v
       - name: every workflow action is pinned to a commit SHA
         run: python scripts/check-action-pins.py
+      # The decision dependabot-merge.yml merges by (which update is minor or
+      # patch, when checks count as passed, one issue per pull request). Here
+      # as well as in that workflow's own path-filtered dry run, so the rules
+      # that merge to main without a person are tested on every pull request.
+      - name: the dependabot merge decision (minor merged, major left, pending waits, one issue)
+        run: python -m unittest discover -s scripts/tests -p 'test_dependabot_merge.py' -v
       # The helm job runs the check on every render; its own tests run here,
       # on every pull request, because they need PyYAML and not helm.
       - name: the chart pod security check can fail for each setting it reads

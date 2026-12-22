@@ -1,0 +1,116 @@
+# Merges the dependabot pull requests that are safe to merge, and says why the
+# others are not (scripts/dependabot-merge.py decides; its docstring has the
+# rules). Every two hours, and by hand.
+#
+#   merged     a minor or patch update whose head contains current main and
+#              whose checks on that exact head all passed (skipped and neutral
+#              count as passed), at least 10 of them, the newest finished 15
+#              minutes ago. Squash, pinned to the head SHA it was judged on.
+#   rebase     a head behind main gets one `@dependabot rebase` comment.
+#   issue      a conflict, a failed check on the current head, a merge GitHub
+#              refused, or a rebase dependabot did not do within six hours
+#              opens or updates one issue, `dependabot: #N needs attention`,
+#              closed when the pull request is merged or closed.
+#   left       a major update (labelled `needs-review`), a draft, or a pull
+#              request labelled `do-not-merge`.
+#
+# WHY NOT GITHUB'S AUTO-MERGE. No ruleset requires a check, so auto-merge
+# would merge at once, before CI has run. This workflow is the requirement.
+#
+# MAIN'S CI AFTER A MERGE. A merge made with GITHUB_TOKEN starts no `push`
+# workflow, and this one does not dispatch ci.yml either. It merges only a
+# head that contains current main, pinned to that head, so main's new tree is
+# the head's tree: the one the pull request's CI ran on (the merge ref of a
+# head with an ancestor is the head). No ci.yml job runs only on a push to
+# main, and the scheduled workflows (fuzz, compat, the matrices) run on main
+# that night. Dispatching ci.yml would need `actions: write` and would run
+# the same jobs on the same tree again. The one push-only step it skips is
+# the docs site deploy in docs.yml, which dependabot's changes do not reach
+# except Cargo.toml; the next docs change to main deploys it.
+#
+# A pull request that changes this file, the script or its tests runs the
+# script read-only against the live pull requests (`--dry-run`): it prints
+# what a scheduled run would do and writes nothing.
+name: Dependabot merge
+
+on:
+  schedule:
+    # Every two hours at :41, off the hour, because scheduled runs queue
+    # heavily at :00.
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print what it would do; merge, comment and label nothing"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/dependabot-merge.yml"
+      - "scripts/dependabot-merge.py"
+      - "scripts/tests/test_dependabot_merge.py"
+
+permissions: {}
+
+# One run at a time, never cancelled part-way through a merge.
+concurrency:
+  group: dependabot-merge-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+jobs:
+  dry-run:
+    name: dependabot merge (dry run)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Unit tests for the decision
+        run: python -m unittest discover -s scripts/tests -p 'test_dependabot_merge.py' -v
+      - name: What a scheduled run would do now
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python scripts/dependabot-merge.py --repo "$REPO" --dry-run
+
+  merge:
+    name: dependabot merge
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the squash merge
+      pull-requests: write # the rebase comment and the needs-review label
+      issues: write # the needs-attention issue
+      checks: read
+      statuses: read
+    steps:
+      # main's own copy of the script: this job never checks out pull request
+      # code, and the token is not left in the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Merge, rebase or report each dependabot pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          # shellcheck disable=SC2086
+          python scripts/dependabot-merge.py --repo "$REPO" $DRY_RUN
