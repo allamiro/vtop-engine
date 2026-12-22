@@ -132,7 +132,7 @@ each add the same delta and leave the export permanently above its source.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `vtop_meta_raft_running` | gauge | 0 once a fatal error stopped the Raft core (a failed write to its data directory, a full disk above all). The node then ends its process with an error that names the cause (#727), so a scrape sees 0 for a moment at most: on a co-located node, while its data role drains. On v0.12.1 and older the process stays up at 0 and still answers `/healthz`. `VtopMetaRaftStopped` pages on it. |
+| `vtop_meta_raft_running` | gauge | 0 once a fatal error stopped the Raft core (a failed write to its data directory, a full disk above all). The node then ends its process with an error that names the cause (#727), so a scrape sees 0 for a moment at most: on a co-located node, while its data role drains. On v0.12.2 and older the process stays up at 0 and still answers `/healthz`. `VtopMetaRaftStopped` pages on it. |
 | `vtop_meta_raft_term` | gauge | Current Raft term. |
 | `vtop_meta_raft_state{state}` | gauge | One-hot across `learner\|follower\|candidate\|leader\|shutdown`, so `sum by (state)` counts leaders across a cluster directly. |
 | `vtop_meta_raft_leader_id` | gauge | Believed leader; `-1` when none is known. |

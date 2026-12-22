@@ -126,7 +126,7 @@ set when:
 - the journal refuses the entry itself: it holds its 4,096 entries, or the
   entry contradicts an earlier one;
 - the log is not where it was when the disk refused the write;
-- **an earlier release marked it.** v0.12.1 and older marked a replica on any
+- **an earlier release marked it.** v0.12.2 and older marked a replica on any
   failed journal write, and went on appending over sessions already open. This
   release cannot tell which of those histories has a hole, so it refuses them
   all, as before.
@@ -142,7 +142,7 @@ exactly this state: it needs a repair.
 ## Compatibility
 
 No file format and no wire format changed. A journal, lineage or mark written
-by this release reads the same in v0.12.1. A node that goes back to v0.12.1
+by this release reads the same in v0.12.2. A node that goes back to v0.12.2
 while a write is owed opens a journal without the refused entry, over a log
 with no record that entry would have described, or with records it files from
 `fencing-epochs.leader` itself. Both are what it finds after a crash in the
