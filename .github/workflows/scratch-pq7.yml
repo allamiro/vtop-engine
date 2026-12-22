@@ -1,0 +1,282 @@
+name: scratch pq7 full
+on:
+  push:
+    branches: ['scratch/pq7-*']
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  actions: read
+concurrency:
+  group: scratch-pq7
+  cancel-in-progress: false
+env:
+  RUST_BACKTRACE: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: |
+          rm -f .github/workflows/scratch-pq7.yml; rm -rf scratch-pq7
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+      - name: naming
+        if: always()
+        run: |
+          bash scripts/check-naming.sh
+      - name: egress
+        if: always()
+        run: |
+          bash scripts/check-egress-claims.sh
+      - name: formats
+        if: always()
+        run: |
+          python scripts/check-format-registry.py --base $(git merge-base HEAD origin/main)
+      - name: surface
+        if: always()
+        run: |
+          python scripts/check-surface-deprecations.py --base $(git merge-base HEAD origin/main)
+      - name: threat map
+        if: always()
+        run: |
+          python scripts/check-threat-map.py
+      - name: action pins
+        if: always()
+        run: |
+          python scripts/check-action-pins.py
+      - name: script tests
+        if: always()
+        run: |
+          python -m unittest discover -s scripts/tests -p 'test_*.py'
+          python -m unittest discover -s scripts/compat/tests -p 'test_*.py'
+      - name: docs yaml
+        if: always()
+        run: |
+          python scripts/check-docs-yaml.py
+      - name: config reference
+        if: always()
+        run: |
+          python scripts/check-config-reference.py
+      - name: security policy
+        if: always()
+        run: |
+          python scripts/check-security-policy.py
+      - name: release versions
+        if: always()
+        run: |
+          python scripts/check-release-versions.py
+      - name: component status
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/check-component-status.py --online
+      - name: release gate
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/check-release-gate.py --online
+      - name: mkdocs strict
+        if: always()
+        run: |
+          mkdocs build --strict --site-dir /tmp/site
+      - name: cargo deny
+        if: always()
+        run: |
+          cargo deny check
+      - name: cargo audit
+        if: always()
+        run: |
+          cargo audit
+      - name: actionlint
+        if: always()
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+      - name: bats
+        if: always()
+        run: |
+          docker run --rm -v "$PWD:/code" -w /code bats/bats:1.13.0 docker/tests/ scripts/tests/
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    needs: checks
+    if: always()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: fmt
+        if: always()
+        run: |
+          cargo fmt --all
+          git diff > /tmp/fmt.patch
+          echo FMT-BEGIN; cat /tmp/fmt.patch; echo FMT-END
+          test ! -s /tmp/fmt.patch
+      - name: clippy
+        if: always()
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: test
+        if: always()
+        run: |
+          cargo test --workspace --locked --no-fail-fast
+      - name: release build
+        if: always()
+        run: |
+          cargo build --release --bin vtopctl --locked
+          bash scripts/check-failpoints-absent.sh --binary target/release/vtopctl
+  without:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: checks
+    if: always()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: each part taken out
+        if: always()
+        run: |
+          python3 scratch-pq7/without.py
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: without
+    if: always()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: core without the feature
+        if: always()
+        run: |
+          cargo clippy -p vtop-core --all-targets --locked -- -D warnings
+          cargo test -p vtop-core --locked
+      - name: core with the feature
+        if: always()
+        run: |
+          cargo clippy -p vtop-core --all-targets --features pq-signatures --locked -- -D warnings
+          cargo test -p vtop-core --features pq-signatures --locked
+      - name: binaries
+        if: always()
+        run: |
+          cargo build --locked -p vtop-cli --no-default-features --bin vtopctl
+          cargo build --locked -p vtop-core --features pq-signatures --example pq_sign_manifest
+      - name: oracle check
+        if: always()
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src python@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 python3 scripts/compat/pq_manifest_oracle.py check
+      - name: interop
+        if: always()
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src python@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 python3 scripts/compat/pq_manifest_oracle.py interop --vtopctl target/debug/vtopctl --signer target/debug/examples/pq_sign_manifest
+      - name: key forms and rawin (recorded)
+        if: always()
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src python@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 bash scratch-pq7/forms.sh
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: interop
+    if: always()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.94.1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-msrv-1.94.1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-msrv-1.94.1-
+      - name: msrv
+        if: always()
+        run: |
+          cargo check --workspace --all-targets --locked
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: msrv
+    if: always()
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: nightly-2026-07-22
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df
+        with:
+          tool: cargo-fuzz
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-fuzz-
+      - name: fuzz
+        if: always()
+        run: |
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo +nightly-2026-07-22 fuzz build --target x86_64-unknown-linux-gnu
+          cargo +nightly-2026-07-22 fuzz run manifest_parse --target x86_64-unknown-linux-gnu -- -runs=0
+          cargo +nightly-2026-07-22 fuzz run manifest_parse --target x86_64-unknown-linux-gnu -- -max_total_time=300 -print_final_stats=1
