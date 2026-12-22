@@ -1862,6 +1862,7 @@ A patch release on `release/v0.12.x`, cut from v0.12.1 with nine fixes from `mai
 - **A full disk on a data node can leave a replica marked broken** until `vtopctl node repair` rebuilds it. The fix is in #1080, not in this release. An epoch history marked broken by a failed write still needs `vtopctl node repair` before the replica counts toward a promotion ([Epoch history after a failed write](EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)).
 - **A metadata node whose disk is full stays up without working.** Its Raft core stops and it goes on answering every request with an error. Stop the node at once, and start it when there is room. The fix is in #1083, not in this release.
 - **A refused `vtopctl node reconfigure-range` on a directory without a range leaves `.vtop-repair-lock` in it.** Since v0.12.2 a data node refuses to start on a directory with that file and no segment (PR #1078), with advice about a repair that never ran. If no repair was ever run on that directory, delete the file. The fix is in #1093, not in this release.
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix is in #1081, not in this release.
 - **In a v1 range, a leader that was rebuilt by `vtopctl node repair` can hold a record of a producer session that had already been replaced.** See the first item of the upgrade steps below.
 
 **Upgrading from v0.12.1.** Replace the binaries or the image, one node at a time. No config key, format, frame or feature level changes, and there is no one-way step. The image's `latest` tag moves to 0.12.2. From an earlier release, read the notes of every release in between first. Each rule below applies on a node as soon as that node is upgraded.
@@ -1874,7 +1875,7 @@ A patch release on `release/v0.12.x`, cut from v0.12.1 with nine fixes from `mai
 
 **Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.1.
 
-**Downgrade.** Only what the compatibility matrix records for the previous release (the ledger, its digests and the audit trail). There is no one-way step. One case is known: the sidecars that v0.12.2 writes can remember less than v0.12.1 expects. v0.12.1 reads them, found by reading the code and not with a released binary, with one exception. If a node crashes in the middle of a segment roll and is started next with v0.12.1, v0.12.1 may refuse the range. Start v0.12.2 once and it repairs the roll.
+**Downgrade.** Only what the compatibility matrix records for the previous release (the ledger, its digests and the audit trail). There is no one-way step. One case is known: the sidecars that v0.12.2 writes can remember less than v0.12.1 expects. v0.12.1 reads them, found by reading the code and not with a released binary, with one exception. If a node crashes in the middle of a segment roll and is started next with v0.12.1, v0.12.1 may refuse the range. v0.12.2 repairs this when the new segment was already created. If v0.12.2 refuses too, with "its tail was sealed without a successor", follow that entry in the [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures).
 
 ## v0.12.0 and beyond
 

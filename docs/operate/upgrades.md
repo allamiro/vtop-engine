@@ -117,6 +117,11 @@ releases.
   leaves `.vtop-repair-lock` there (#1093), and the data node then refuses
   the first start, with advice about a repair that never ran. If no repair was
   ever run on that directory, delete the file.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases (#1081). The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps.
 
 **Downgrade.** Only what the
 [compatibility matrix](../reference/compatibility.md#downgrade) records for the
@@ -124,7 +129,10 @@ previous release. One case is known: v0.12.2 writes sidecars that can remember
 less than v0.12.1 expects. v0.12.1 reads them, which was checked in the code
 and not with a released binary, with one exception. If a node crashes in the
 middle of a segment roll and is started next with v0.12.1, v0.12.1 may refuse
-the range. Start v0.12.2 once and it repairs the roll.
+the range. v0.12.2 repairs this when the new segment was already created. If
+v0.12.2 refuses too, with "its tail was sealed without a successor", follow that
+entry in the
+[operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures).
 
 ## Upgrading from v0.12.0 to v0.12.1
 
