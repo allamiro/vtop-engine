@@ -1,5 +1,5 @@
-//! What `status`, `list-batches` and `audit-coverage` take of memory for each
-//! ledger row (#736). They used to load every row before they printed
+//! What `status`, `list-batches`, `audit-coverage` and `scrub` take of memory
+//! for each ledger row (#736). They used to load every row before they printed
 //! anything. What they keep now still grows with the ledger, except in
 //! `status`, by a small part of a row.
 //!
@@ -122,7 +122,17 @@ async fn compare() {
     let ledger = Ledger::new().await;
     ledger.committed(0, FEW).await;
     ledger.objects(0, FEW);
-    let commands: [(&[&str], u64); 6] = [
+    // A scrub that has nothing left to check: what it keeps of the ledger to
+    // choose from. The rows of the batches it does check come and go by page.
+    let cursor = ledger.dir.path().join("scrub.cursor");
+    let scrub = ["scrub", "--cursor-file", cursor.to_str().unwrap()];
+    let peak = |args: &[&str]| {
+        let at_the_end = r#"{"vtop_scrub_cursor": 1, "after": "zzz", "passes_completed": 0,
+            "pass_started_at": null, "updated_at": ""}"#;
+        std::fs::write(&cursor, at_the_end).unwrap();
+        peak(&ledger, args)
+    };
+    let commands: [(&[&str], u64); 7] = [
         // Counts, nothing a row.
         (&["status"], 400),
         // The ids.
@@ -133,16 +143,15 @@ async fn compare() {
         (&["--json", "audit-coverage"], 1_200),
         // The same, and the ids. The rows come and go by page.
         (&["audit-coverage", "--check-storage"], 1_200),
+        // The ids.
+        (&scrub, 700),
     ];
-    let few: Vec<u64> = commands
-        .iter()
-        .map(|(args, _)| peak(&ledger, args))
-        .collect();
+    let few: Vec<u64> = commands.iter().map(|(args, _)| peak(args)).collect();
     ledger.committed(FEW, MANY).await;
     ledger.objects(FEW, MANY);
     let mut over = Vec::new();
     for ((args, limit), few) in commands.iter().zip(few) {
-        let many = peak(&ledger, args);
+        let many = peak(args);
         let a_row = many.saturating_sub(few) / u64::from(MANY - FEW);
         println!("{args:?}: {few} bytes at {FEW} rows, {many} at {MANY}: {a_row} a row");
         if a_row > *limit {

@@ -187,8 +187,72 @@ Each batch gets one result:
 | `missing` | The object, the pinned manifest version or the manifest's current key is gone. | Yes |
 | `mismatched` | Something is stored, and it is not what was committed. | Yes |
 | `unauthenticated` | The manifest does not parse, fails its self-hash or MAC, or does not bind to the ledger row. Also a manifest signed with a key this config does not hold, or a retired one: the detail names the key id ([key rotation](manifest-key-rotation.md#what-the-messages-mean)). | Yes |
-| `unreadable` | The store answered with an error other than absence. Nothing was proven. | Yes |
+| `unreadable` | The store answered with an error other than absence, or the batch left the ledger during the run and no digest has it. Nothing was proven. | Yes |
 | `unsupported_version` | The manifest is from a newer release than this binary reads. Upgrade the scrub's binary and run it again. | Yes |
+
+The scrub can run for hours beside a running engine. It reads which batches are
+committed when it starts, from the ledger and then from the prune digests, and
+reads their rows 500 at a time as it comes to them. No read of the ledger is
+open while it asks the object store. Its memory grows with the ledger by the id
+of each committed batch, up to 200 bytes, and by the whole row of each batch in
+a prune digest.
+
+What the paged reads mean for a run:
+
+- **A batch committed after the start** is not in the run. The next pass, or
+  the next run over everything, has it.
+- **A batch pruned from the ledger before its turn** is checked from the digest
+  the prune wrote. If that digest is not in the directory the scrub reads, the
+  batch is reported as `unreadable`, with a detail that begins `not checked`:
+  nothing says where its object is. This is not a damaged object, and there is
+  nothing to restore. Pass the directory the prune writes to as `--digest-dir`,
+  on every scheduled run. The next pass then checks the batch; to check it at
+  once, run a scrub without `--cursor-file`. The alert on findings clears a
+  window after the run that reported it, as for any finding.
+- **A ledger that cannot be read when the next rows are due** is waited for: the
+  scrub logs one line that begins `scrub waiting` and tries again for two
+  minutes, or for four times `engine.state_store_timeout_seconds` if that is
+  less. A database fail-over is usually over by then, and the run goes on. That
+  is when the last try starts. A database that accepts connections and does not
+  answer can hold the first and the last try for ten times the limit each, so
+  the scrub may take 12 minutes to give up at the default.
+- **A database that refuses** is not asked again: a refused login (which could
+  lock the account), a database, table or column it does not have, or a missing
+  privilege. The run ends as below, at once. This is told apart on PostgreSQL
+  only, by the error code; a pooler in between may answer with another, and the
+  scrub then tries again as for a ledger that cannot be read.
+- **A PostgreSQL login has to stay valid for the whole run**, which can be
+  hours. The scrub replaces a connection after 30 minutes, and logs in again
+  with the credentials it started with.
+- **A ledger that stays away** ends the run. A row this release cannot read does
+  the same, after the same wait. The report has the batches checked until then
+  and their findings, a line `scrub: INCOMPLETE: N of M batch(es) checked, ...`
+  (with `--json` the field `incomplete`, with `checked`, `of` and `error`, which
+  is absent otherwise), and `scrub INCOMPLETE` as its last line, or `scrub
+  FAILED` if it had found something. The command exits non-zero. With
+  `--metrics-file`:
+    - A stopped run with findings writes them to the file and moves the cursor
+      to the first batch that was not checked, where the next run goes on.
+    - A stopped run without findings leaves the file and the cursor as they
+      were and says so on standard error, so the next run checks the same slice
+      again.
+
+    One exception: a value that SQLite holds with another type than its
+    column's stops the command with exit status 101, and without a report.
+- **A finding of a stopped run stays in the metrics** until the pass is complete
+  and after it: `vtop_scrub_last_finding_timestamp_seconds` and the counters are
+  carried from run to run. `vtop_scrub_last_run_findings` is not; it is about
+  the latest run only. Alert on the first, and on the age of
+  `vtop_scrub_last_run_timestamp_seconds`, which a stopped run without findings
+  does not move.
+- **A report that cannot be written**, for example to a full disk, makes the
+  command exit 1. With `--metrics-file` the file is written all the same and the
+  cursor moves on; which batches had findings is then in the log only, a warning
+  for each. Without it the cursor does not pass a finding, so the next run
+  reports it again.
+- **Without `--metrics-file`** the report is all there is, and `--cursor-file`
+  moves to the first batch that was not checked either way. Without a cursor the
+  next run starts again. Use `--limit` so that a slice is short.
 
 With a manifest key configured, the report also counts the manifests that
 authenticated by the key that verified them (`manifests authenticated by

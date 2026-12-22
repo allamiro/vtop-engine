@@ -247,7 +247,20 @@ pub struct PgStateStore {
 }
 
 fn map_sqlx(e: sqlx::Error) -> VtopError {
-    VtopError::State(redact_postgres_urls(&e.to_string()))
+    let text = redact_postgres_urls(&e.to_string());
+    match e.as_database_error().and_then(|db| db.code()) {
+        Some(code) if refused(&code) => VtopError::StateRefused(text),
+        _ => VtopError::State(text),
+    }
+}
+
+/// Whether an SQLSTATE says that asking again gets the same answer: a refused
+/// login (class 28), no such database or schema, and class 42: no such table
+/// or column, or no privilege on it.
+fn refused(sqlstate: &str) -> bool {
+    sqlstate.starts_with("28")
+        || sqlstate.starts_with("42")
+        || matches!(sqlstate, "3D000" | "3F000")
 }
 
 /// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix)` row of a cursor

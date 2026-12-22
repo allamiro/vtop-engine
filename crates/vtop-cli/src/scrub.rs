@@ -25,8 +25,12 @@
 //! a concurrency limit, an object rate and a byte rate, and either a cursor
 //! file with a per-run limit (a rotating schedule that covers everything once
 //! per pass) or a random sample.
+//!
+//! What a run keeps of the ledger is the committed batch ids
+//! ([`CommittedBatches`], #736). The rows are read a page at a time when their
+//! turn comes, never while a request to the object store is out.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -42,11 +46,13 @@ use vtop_core::manifest::{
 };
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::ChecksumAlgorithm;
-use vtop_state::BatchRecord;
+use vtop_state::{BatchRecord, StateStore};
 use vtop_upload::{
     EncryptionCheck, ObjectChecksum, ObjectLockMode, RetentionCheck, RetentionExpectation,
     UploadBackend, VerificationMethod,
 };
+
+use crate::coverage::Incomplete;
 
 /// What a check found. The `result` label of `vtop_scrub_objects_total`: a
 /// small closed set, never a batch id or a URI.
@@ -1062,6 +1068,245 @@ pub fn committed_rows(ledger: Vec<BatchRecord>, digested: Vec<BatchRecord>) -> V
     rows
 }
 
+/// Committed batches whose rows a run reads, and holds, at a time.
+pub const ROW_PAGE: usize = 500;
+
+/// How long a run waits, by default, for a ledger that cannot be read when the
+/// next rows are due.
+pub const LEDGER_PATIENCE: Duration = Duration::from_secs(120);
+
+/// The committed batches a run chooses from, each once and in batch-id order
+/// (as [`committed_rows`]), and where the row of each is read when its turn
+/// comes.
+///
+/// A ledger row is several KB in memory and a run can take hours, so of the
+/// ledger only the ids are kept (#736). The order is the ids' bytes', which
+/// the cursor file names a place in; a database's collation can differ.
+pub struct CommittedBatches<'a> {
+    ids: Vec<String>,
+    /// Rows that need no read of the ledger: the prune digests'.
+    at_hand: HashMap<String, ScrubRow>,
+    ledger: Option<LiveLedger<'a>>,
+    sources: RowSources,
+    page: usize,
+    patience: Duration,
+}
+
+/// A ledger that an engine may be writing to, and pruning, meanwhile.
+struct LiveLedger<'a> {
+    store: &'a dyn StateStore,
+    digest_dir: &'a Path,
+    /// The digest files read so far, sorted.
+    digests_read: Vec<PathBuf>,
+}
+
+impl LiveLedger<'_> {
+    /// The rows of the digests that were not read before, and how many files
+    /// those were.
+    fn new_digests(&mut self) -> Result<(Vec<BatchRecord>, usize), VtopError> {
+        let digests = crate::coverage::Digests::since(self.digest_dir, &self.digests_read)?;
+        let files = digests.files.len();
+        self.digests_read.extend(digests.files);
+        self.digests_read.sort();
+        Ok((digests.rows, files))
+    }
+}
+
+impl<'a> CommittedBatches<'a> {
+    /// The committed batches of the ledger, which is one statement and so one
+    /// instant, and of the prune digests in `digest_dir`. The digests are read
+    /// after it: a prune writes its digest before it deletes, so a batch
+    /// pruned between the two reads is in one of them.
+    ///
+    /// Every ledger row is read whole, the uncommitted ones too: one that this
+    /// release cannot read fails the run, as it fails every other command.
+    pub async fn read(store: &'a dyn StateStore, digest_dir: &'a Path) -> Result<Self, VtopError> {
+        let mut ids = Vec::new();
+        let mut ledger_rows = 0;
+        store
+            .for_each_batch(&mut |row| {
+                ledger_rows += 1;
+                if row.state == BatchState::SourceCommitted {
+                    ids.push(row.batch_id);
+                }
+                Ok(())
+            })
+            .await?;
+        let mut ledger = LiveLedger {
+            store,
+            digest_dir,
+            digests_read: Vec::new(),
+        };
+        let (digested, digest_files) = ledger.new_digests()?;
+        let sources = RowSources {
+            ledger_rows,
+            digest_rows: digested.len(),
+            digest_files,
+        };
+        let mut batches = Self {
+            ids,
+            at_hand: HashMap::new(),
+            ledger: Some(ledger),
+            sources,
+            page: ROW_PAGE,
+            patience: LEDGER_PATIENCE,
+        };
+        batches.keep(digested, None);
+        batches.ids.extend(batches.at_hand.keys().cloned());
+        batches.ids.sort_unstable();
+        batches.ids.dedup();
+        Ok(batches)
+    }
+
+    /// Read `page` rows at a time instead of [`ROW_PAGE`].
+    pub fn with_page(mut self, page: usize) -> Self {
+        self.page = page.max(1);
+        self
+    }
+
+    /// Wait `patience` for a ledger that went away instead of
+    /// [`LEDGER_PATIENCE`].
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    /// How many rows and digest files the batches came from.
+    pub fn sources(&self) -> &RowSources {
+        &self.sources
+    }
+
+    /// Keep the committed rows of `digested`, from batch `from` on; of a batch
+    /// digested twice, the first.
+    fn keep(&mut self, digested: Vec<BatchRecord>, from: Option<&str>) {
+        for record in digested {
+            if record.state == BatchState::SourceCommitted
+                && from.is_none_or(|from| record.batch_id.as_str() >= from)
+            {
+                self.at_hand
+                    .entry(record.batch_id.clone())
+                    .or_insert(ScrubRow {
+                        record,
+                        origin: RowOrigin::Digest,
+                    });
+            }
+        }
+    }
+
+    /// The rows of the batches `ids`, which are in order and none of them
+    /// given out before: the ledger's, else a digest's. `None` for a batch
+    /// that neither has.
+    ///
+    /// A batch the ledger had and has no longer was pruned since. The prune
+    /// wrote its digest before it deleted, so the digests written since are
+    /// read then. Nothing of the ledger is open when this returns.
+    async fn rows(&mut self, ids: &[String]) -> Result<Vec<Option<ScrubRow>>, VtopError> {
+        let mut found: HashMap<String, BatchRecord> = HashMap::new();
+        if let Some(ledger) = &mut self.ledger {
+            for record in ledger.store.batches_by_ids(ids).await? {
+                if record.state == BatchState::SourceCommitted {
+                    found.insert(record.batch_id.clone(), record);
+                }
+            }
+            let gone = ids
+                .iter()
+                .find(|id| !found.contains_key(*id) && !self.at_hand.contains_key(*id));
+            if let Some(gone) = gone {
+                let (digested, _) = ledger.new_digests()?;
+                // Later pages may miss rows of these digests too.
+                self.keep(digested, Some(gone));
+            }
+        }
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let digested = self.at_hand.remove(id);
+                found
+                    .remove(id)
+                    .map(|record| ScrubRow {
+                        record,
+                        origin: RowOrigin::Ledger,
+                    })
+                    .or(digested)
+            })
+            .collect())
+    }
+
+    /// [`Self::rows`], asked for again while the ledger or a digest cannot be
+    /// read. The run may be hours old, and a database that fails over, or a
+    /// connection that a firewall dropped while the objects of the last page
+    /// were checked, is usually back within a minute.
+    ///
+    /// Asking again is safe: `rows` gives nothing away before its last read
+    /// has succeeded. No try begins after the patience has run out, so the
+    /// wait is bounded by it and the time limits of two reads.
+    async fn rows_when_back(&mut self, ids: &[String]) -> Result<Vec<Option<ScrubRow>>, VtopError> {
+        // One second, then twice as long each time up to 15, at the default.
+        let mut wait = self.patience / 120;
+        let mut give_up: Option<tokio::time::Instant> = None;
+        loop {
+            let error = match self.rows(ids).await {
+                Ok(rows) => return Ok(rows),
+                // Not cured by waiting, and a login refused again and again
+                // can lock the account.
+                Err(error @ VtopError::StateRefused(_)) => return Err(error),
+                Err(error) => error,
+            };
+            let now = tokio::time::Instant::now();
+            let until = *give_up.get_or_insert_with(|| {
+                tracing::warn!(
+                    error = %error,
+                    "scrub waiting: the next rows could not be read from the ledger or its prune \
+                     digests. It tries again for {:?} and goes on when they can be read; until \
+                     then no object is checked",
+                    self.patience
+                );
+                now + self.patience
+            });
+            if now >= until {
+                return Err(error);
+            }
+            tokio::time::sleep(wait.min(until - now)).await;
+            wait = (wait * 2).min(self.patience / 8);
+        }
+    }
+
+    /// Why a batch that [`Self::rows`] had no row for was not checked.
+    fn not_checked(&self) -> String {
+        let digests = self.ledger.as_ref().map_or_else(
+            || "no prune digest".to_owned(),
+            |ledger| format!("no prune digest in {}", ledger.digest_dir.display()),
+        );
+        format!(
+            "not checked: the batch was committed in the ledger when the scrub started and is \
+             not any more, and {digests} has it, so nothing says where its object is. If it was \
+             pruned, pass the directory the prune writes its digests to as --digest-dir: the \
+             next run that comes to this batch checks it"
+        )
+    }
+}
+
+/// Rows in memory, for a caller that has them.
+impl From<Vec<ScrubRow>> for CommittedBatches<'_> {
+    fn from(rows: Vec<ScrubRow>) -> Self {
+        let mut ids: Vec<String> = rows.iter().map(|row| row.record.batch_id.clone()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut at_hand = HashMap::with_capacity(rows.len());
+        for row in rows {
+            at_hand.entry(row.record.batch_id.clone()).or_insert(row);
+        }
+        Self {
+            ids,
+            at_hand,
+            ledger: None,
+            sources: RowSources::default(),
+            page: ROW_PAGE,
+            patience: LEDGER_PATIENCE,
+        }
+    }
+}
+
 // ---- Bounds -----------------------------------------------------------------
 
 /// How a run is bounded.
@@ -1231,6 +1476,31 @@ impl Cursor {
     }
 }
 
+/// Where a cursor file has the pass: the batch it resumes after, and how many
+/// passes are complete.
+pub type CursorPosition = (Option<String>, u64);
+
+/// The position in the cursor file. No file is the start of the first pass.
+pub fn cursor_position(path: &Path) -> Result<CursorPosition, VtopError> {
+    Cursor::load(path).map(|cursor| (cursor.after, cursor.passes_completed))
+}
+
+/// Whether the cursor is known to have moved from where it `was`. A file that
+/// cannot be read says nothing, so the answer is no and the log says why.
+pub fn cursor_moved(path: &Path, was: &CursorPosition) -> bool {
+    match cursor_position(path) {
+        Ok(position) => position != *was,
+        Err(error) => {
+            tracing::warn!(
+                cursor_file = %path.display(),
+                "the cursor file cannot be read after the run ({error}); the audit record says \
+                 that the cursor did not move, which is not known"
+            );
+            false
+        }
+    }
+}
+
 /// Parse a cursor file's text as a run reads it; `name` is what the errors
 /// call it. Returns the batch the pass resumes after (`None` at a pass's
 /// start). Public for the `session_files` fuzz target (#729), which drives
@@ -1295,7 +1565,8 @@ fn lock_file(path: &Path, what: &str, create_dir: bool) -> Result<std::fs::File,
 /// published. Until then the saved cursor stays before its first finding, so
 /// a run killed in between resumes at the damage and finds it again (review
 /// of #652). [`scrub`] commits it at once (it publishes nothing). The
-/// command commits it after the report and the metrics file are out.
+/// command commits it once the metrics file is written, or, without one, once
+/// the report is.
 #[derive(Debug, Clone)]
 pub struct PendingCursor {
     path: PathBuf,
@@ -1401,7 +1672,7 @@ pub struct CursorProgress {
     pub passes_completed: u64,
 }
 
-/// Where the rows came from; filled in by the caller that read them.
+/// Where the rows came from; zero for rows the caller had in memory.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RowSources {
     pub ledger_rows: usize,
@@ -1457,30 +1728,50 @@ pub struct ScrubReport {
     /// something: committed once the findings are published.
     #[serde(skip)]
     pub pending_cursor: Option<PendingCursor>,
+    /// The run ended before it had checked every batch it selected: the ledger
+    /// or a prune digest could not be read when a page of rows was due, nor
+    /// for a while after. The counts and findings are of the batches checked
+    /// before that, and the run did not pass. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
 }
 
-/// Pick `n` rows at random: the `n` whose keyed hash of the batch id is
-/// smallest, so a seed reproduces its sample and every row is equally likely.
-fn sample_rows(rows: Vec<ScrubRow>, n: usize, seed: u64) -> Vec<ScrubRow> {
+/// Pick `n` batches at random: the `n` whose keyed hash of the batch id is
+/// smallest, so a seed reproduces its sample and every batch is equally likely.
+fn sample_ids(ids: Vec<String>, n: usize, seed: u64) -> Vec<String> {
     let mut key = [0u8; 32];
     key[..8].copy_from_slice(&seed.to_le_bytes());
-    let mut keyed: Vec<([u8; 32], ScrubRow)> = rows
+    let mut keyed: Vec<([u8; 32], String)> = ids
         .into_iter()
-        .map(|row| {
-            (
-                *blake3::keyed_hash(&key, row.record.batch_id.as_bytes()).as_bytes(),
-                row,
-            )
-        })
+        .map(|id| (*blake3::keyed_hash(&key, id.as_bytes()).as_bytes(), id))
         .collect();
-    keyed.sort_by_key(|(hash, _)| *hash);
+    keyed.sort_unstable_by_key(|(hash, _)| *hash);
     keyed.truncate(n);
-    let mut picked: Vec<ScrubRow> = keyed.into_iter().map(|(_, row)| row).collect();
-    picked.sort_by(|a, b| a.record.batch_id.cmp(&b.record.batch_id));
+    let mut picked: Vec<String> = keyed.into_iter().map(|(_, id)| id).collect();
+    picked.sort_unstable();
     picked
 }
 
-/// Check `rows` (from [`committed_rows`]) as `opts` bounds the run.
+/// The batches a run without a sample checks: those after the one the cursor
+/// names, `limit` at most. And whether that is all of them, so that the run,
+/// once it finishes, completes the pass.
+fn slice_ids(
+    mut ids: Vec<String>,
+    resumed_after: Option<&str>,
+    limit: Option<usize>,
+) -> (Vec<String>, bool) {
+    if let Some(after) = resumed_after {
+        ids.drain(..ids.partition_point(|id| id.as_str() <= after));
+    }
+    let remaining = ids.len();
+    if let Some(limit) = limit {
+        ids.truncate(limit);
+    }
+    let reaches_end = ids.len() == remaining;
+    (ids, reaches_end)
+}
+
+/// Check `batches` as `opts` bounds the run.
 ///
 /// With a cursor file, the run resumes after the batch it names, checks up to
 /// `limit` batches in order, and records each one as it completes, in order,
@@ -1491,14 +1782,19 @@ fn sample_rows(rows: Vec<ScrubRow>, n: usize, seed: u64) -> Vec<ScrubRow> {
 /// entry point publishes nothing, so it saves the final position before it
 /// returns. The `vtopctl scrub` command, which publishes, saves it only once
 /// the report and metrics are out ([`PendingCursor`]).
-pub async fn scrub(
+///
+/// The rows are read a page at a time (#736). When a page cannot be read the
+/// run waits for the ledger ([`LEDGER_PATIENCE`]). If it stays away the run
+/// ends there, and reports what it checked until then
+/// ([`ScrubReport::incomplete`]).
+pub async fn scrub<'a>(
     backend: &dyn UploadBackend,
     keyring: &ManifestKeyring,
-    rows: Vec<ScrubRow>,
+    batches: impl Into<CommittedBatches<'a>>,
     opts: &ScrubOptions,
 ) -> Result<ScrubReport, VtopError> {
     let lock = lock_run(opts.cursor_file.as_deref(), None)?;
-    let mut report = scrub_held(backend, keyring, rows, opts, &lock).await?;
+    let mut report = scrub_held(backend, keyring, batches.into(), opts, &lock).await?;
     if let Some(pending) = report.pending_cursor.take() {
         pending.commit(&lock)?;
     }
@@ -1511,11 +1807,12 @@ pub async fn scrub(
 pub async fn scrub_held(
     backend: &dyn UploadBackend,
     keyring: &ManifestKeyring,
-    rows: Vec<ScrubRow>,
+    mut batches: CommittedBatches<'_>,
     opts: &ScrubOptions,
     _held: &RunLock,
 ) -> Result<ScrubReport, VtopError> {
-    let committed = rows.len();
+    let ids = std::mem::take(&mut batches.ids);
+    let committed = ids.len();
     let concurrency = opts.concurrency.max(1);
 
     let mut cursor = match &opts.cursor_file {
@@ -1524,26 +1821,14 @@ pub async fn scrub_held(
     };
     let resumed_after = cursor.as_ref().and_then(|c| c.after.clone());
     // `reaches_end`: whether this run, once it finishes, has checked every
-    // committed row after the cursor, which completes the pass.
-    let (mode, sample_seed, selected, reaches_end) = if let Some(n) = opts.sample {
+    // committed batch after the cursor, which completes the pass.
+    let (mode, sample_seed, mut selected, reaches_end) = if let Some(n) = opts.sample {
         let seed = opts
             .seed
             .unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0);
-        ("sample", Some(seed), sample_rows(rows, n, seed), false)
+        ("sample", Some(seed), sample_ids(ids, n, seed), false)
     } else {
-        let mut after: Vec<ScrubRow> = rows
-            .into_iter()
-            .filter(|row| {
-                resumed_after
-                    .as_deref()
-                    .is_none_or(|after| row.record.batch_id.as_str() > after)
-            })
-            .collect();
-        let remaining = after.len();
-        if let Some(limit) = opts.limit {
-            after.truncate(limit);
-        }
-        let reaches_end = after.len() == remaining;
+        let (after, reaches_end) = slice_ids(ids, resumed_after.as_deref(), opts.limit);
         if let Some(c) = cursor.as_mut().filter(|c| c.after.is_none()) {
             c.pass_started_at = Some(chrono::Utc::now().to_rfc3339());
         }
@@ -1584,13 +1869,39 @@ pub async fn scrub_held(
         } else {
             BTreeMap::new()
         };
-    let mut checked_ids = Vec::with_capacity(selected.len());
+    // The batches are checked in order, so these are the first of `selected`.
+    let mut checked = 0;
     let selected_count = selected.len();
+    let mut incomplete = None;
 
-    {
-        let pacer = &pacer;
-        let mut checks = futures::stream::iter(selected.iter())
-            .map(|row| async move {
+    let pacer = &pacer;
+    for page in selected.chunks(batches.page) {
+        // The checks of the page before are done, so no request to the object
+        // store is out while the ledger is read, and the read is closed before
+        // the next request.
+        let rows = match batches.rows_when_back(page).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::error!(
+                    checked,
+                    selected = selected_count,
+                    error = %error,
+                    "scrub stopped: the next rows could not be read from the ledger or its \
+                     prune digests"
+                );
+                incomplete = Some(Incomplete {
+                    checked,
+                    of: selected_count,
+                    error: error.to_string(),
+                });
+                break;
+            }
+        };
+        let mut checks = futures::stream::iter(page.iter().zip(&rows))
+            .map(|(id, row)| async move {
+                let Some(row) = row else {
+                    return (id, None);
+                };
                 let bytes = row
                     .record
                     .object_size_bytes
@@ -1645,12 +1956,43 @@ pub async fn scrub_held(
                         "ok"
                     },
                 );
-                (row, check, retention, receipt)
+                (id, Some((row, check, retention, receipt)))
             })
             // In order, so the cursor only ever passes a contiguous run of
             // checked batches.
             .buffered(concurrency);
-        while let Some((row, check, retention, receipt)) = checks.next().await {
+        while let Some((id, outcome)) = checks.next().await {
+            checked += 1;
+            let Some((row, check, retention, receipt)) = outcome else {
+                // Nothing was proven about it, as for an object the store
+                // could not read, so it is the same finding: a scrub that
+                // could not look did not pass.
+                let result = ScrubResult::Unreadable;
+                let detail = batches.not_checked();
+                tracing::warn!(
+                    batch_id = %id,
+                    result = result.as_str(),
+                    detail = %detail,
+                    "scrub finding"
+                );
+                *results.entry(result.as_str()).or_default() += 1;
+                findings.push(ScrubFinding {
+                    batch_id: id.clone(),
+                    result,
+                    origin: RowOrigin::Ledger,
+                    object_uri: None,
+                    manifest_uri: None,
+                    manifest_version_id: None,
+                    retention: None,
+                    receipt: None,
+                    receipt_retention: None,
+                    detail,
+                });
+                if let Some(c) = cursor.as_mut() {
+                    c.after = Some(id.clone());
+                }
+                continue;
+            };
             if let Some(ReceiptCheck {
                 result: found,
                 detail,
@@ -1746,7 +2088,6 @@ pub async fn scrub_held(
             if let Some(key) = check.key.as_ref().filter(|k| k.result == KeyResult::Ok) {
                 *manifest_keys.entry(key.key_id.clone()).or_default() += 1;
             }
-            checked_ids.push(row.record.batch_id.clone());
             if check.result.is_finding() {
                 tracing::warn!(
                     batch_id = %row.record.batch_id,
@@ -1780,6 +2121,7 @@ pub async fn scrub_held(
         }
     }
 
+    let reaches_end = reaches_end && incomplete.is_none();
     let mut pending_cursor = None;
     let progress = match (cursor.as_mut(), opts.cursor_file.as_deref()) {
         (Some(c), Some(path)) => {
@@ -1807,17 +2149,18 @@ pub async fn scrub_held(
         _ => None,
     };
 
-    let passed = findings.is_empty();
+    let passed = findings.is_empty() && incomplete.is_none();
     let pass_complete = match &progress {
         Some(progress) => progress.pass_complete,
-        None => mode == "all" && selected_count == committed,
+        None => mode == "all" && checked == committed,
     };
+    selected.truncate(checked);
     Ok(ScrubReport {
-        sources: RowSources::default(),
+        sources: batches.sources,
         committed_rows: committed,
         mode,
         selected: selected_count,
-        checked: checked_ids.len(),
+        checked,
         results,
         manifest_keys,
         retention: retention_counts,
@@ -1829,8 +2172,9 @@ pub async fn scrub_held(
         pass_complete,
         warnings: Vec::new(),
         passed,
-        checked_ids,
+        checked_ids: selected,
         pending_cursor,
+        incomplete,
     })
 }
 
@@ -1857,6 +2201,66 @@ pub fn missing_digests_warning(
 }
 
 impl ScrubReport {
+    /// The report's last line. What was found stays found when the run
+    /// stopped after it.
+    fn verdict(&self) -> &'static str {
+        match (self.findings.is_empty(), &self.incomplete) {
+            (false, _) => "scrub FAILED",
+            (true, Some(_)) => "scrub INCOMPLETE",
+            (true, None) => "scrub PASSED",
+        }
+    }
+
+    /// Whether the metrics file is to say what this run found. Findings are
+    /// published however far the run came, so that no clean run's file stands
+    /// beside them, and the cursor then moves on as after any run with
+    /// findings. A run that found nothing and stopped is not published: the
+    /// file's readers would take it for a clean one.
+    pub fn settles_the_metrics(&self) -> bool {
+        self.incomplete.is_none() || !self.findings.is_empty()
+    }
+
+    /// How far the run came and how much it found, for a run whose report
+    /// nobody has.
+    pub fn tally(&self) -> String {
+        let findings = self.findings.len();
+        match &self.incomplete {
+            Some(stop) => format!(
+                "the run stopped early: {} of {} batch(es) checked, {findings} finding(s)",
+                stop.checked, stop.of
+            ),
+            None => format!("{} batch(es) checked, {findings} finding(s)", self.checked),
+        }
+    }
+
+    /// What the command exits with once the report is published.
+    pub fn outcome(&self) -> Result<(), VtopError> {
+        if self.passed {
+            return Ok(());
+        }
+        let stopped = match &self.incomplete {
+            Some(stop) => format!(
+                ", and only {} of {} batch(es) checked",
+                stop.checked, stop.of
+            ),
+            None => String::new(),
+        };
+        Err(VtopError::Other(format!(
+            "{}: {} finding(s){stopped} (see the report above)",
+            self.verdict(),
+            self.findings.len()
+        )))
+    }
+
+    /// The run's cursor was put back to where the run found it, and nothing
+    /// is left to commit.
+    pub fn cursor_put_back(&mut self) {
+        self.pending_cursor = None;
+        if let Some(cursor) = &mut self.cursor {
+            cursor.next_after.clone_from(&cursor.resumed_after);
+        }
+    }
+
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!(
             "scrubbed {} of {} committed batch(es) ({} ledger row(s), {} digested row(s) from {} \
@@ -1957,14 +2361,21 @@ impl ScrubReport {
                     "cursor {}: the next run resumes after {after}",
                     cursor.file.display()
                 ),
+                (None, false) if self.incomplete.is_some() => format!(
+                    "cursor {}: the next run starts at the first batch",
+                    cursor.file.display()
+                ),
                 (None, false) => format!("cursor {}: nothing checked", cursor.file.display()),
             });
         }
-        out.push(if self.passed {
-            "scrub PASSED".into()
-        } else {
-            "scrub FAILED".into()
-        });
+        if let Some(stop) = &self.incomplete {
+            out.push(format!(
+                "scrub: INCOMPLETE: {} of {} batch(es) checked, then the scrub stopped: {}. \
+                 Nothing is known about the rest; run the scrub again",
+                stop.checked, stop.of, stop.error
+            ));
+        }
+        out.push(self.verdict().into());
         out
     }
 
@@ -2330,6 +2741,7 @@ mod tests {
             passed: findings == 0,
             checked_ids: Vec::new(),
             pending_cursor: None,
+            incomplete: None,
         }
     }
 
@@ -2369,6 +2781,79 @@ mod tests {
             never.contains("vtop_scrub_last_success_timestamp_seconds 0\n"),
             "{never}"
         );
+    }
+
+    /// The choice of the batches, from their ids, against the one that was made
+    /// on whole rows before #736: the same batches, and so the same sample for
+    /// a seed an operator noted.
+    #[test]
+    fn the_batches_chosen_by_id_are_those_chosen_by_row() {
+        fn sample_before(ids: &[String], n: usize, seed: u64) -> Vec<String> {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&seed.to_le_bytes());
+            let mut keyed: Vec<([u8; 32], String)> = ids
+                .iter()
+                .map(|id| {
+                    let hash = blake3::keyed_hash(&key, id.as_bytes());
+                    (*hash.as_bytes(), id.clone())
+                })
+                .collect();
+            keyed.sort_by_key(|(hash, _)| *hash);
+            keyed.truncate(n);
+            let mut picked: Vec<String> = keyed.into_iter().map(|(_, id)| id).collect();
+            picked.sort();
+            picked
+        }
+        fn slice_before(
+            ids: &[String],
+            after: Option<&str>,
+            limit: Option<usize>,
+        ) -> (Vec<String>, bool) {
+            let mut rest: Vec<String> = ids
+                .iter()
+                .filter(|id| after.is_none_or(|after| id.as_str() > after))
+                .cloned()
+                .collect();
+            let remaining = rest.len();
+            if let Some(limit) = limit {
+                rest.truncate(limit);
+            }
+            let reaches_end = rest.len() == remaining;
+            (rest, reaches_end)
+        }
+
+        // Ids whose bytes are not in the order a database may collate them.
+        let mut all: Vec<String> = (0..30)
+            .map(|i| {
+                format!(
+                    "{}-{}",
+                    ["Zeta", "alpha", "_x", "\u{e9}"][i % 4],
+                    i * 7 % 30
+                )
+            })
+            .collect();
+        all.sort();
+        for count in [0, 1, 2, 29, 30] {
+            let ids = &all[..count];
+            for seed in 0..20 {
+                for n in [0, 1, 5, 29, 30, 31] {
+                    let before = sample_before(ids, n, seed);
+                    assert_eq!(sample_ids(ids.to_vec(), n, seed), before);
+                }
+            }
+            // From the start, after each batch, and after one that is gone.
+            let gone = ["", "Zeta-1x", "zzz"].map(str::to_owned);
+            for after in std::iter::once(None).chain(all.iter().chain(&gone).map(Some)) {
+                let after = after.map(String::as_str);
+                for limit in [None, Some(1), Some(7), Some(30), Some(31)] {
+                    assert_eq!(
+                        slice_ids(ids.to_vec(), after, limit),
+                        slice_before(ids, after, limit),
+                        "{count} batches after {after:?}, at most {limit:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// With ledger retention on, pruned rows are known only from the digests;
@@ -2470,6 +2955,31 @@ mod tests {
         let error = parse_cursor(&newer, "c").unwrap_err().to_string();
         assert!(error.contains("version 2"), "{error}");
         assert!(parse_cursor("{ half", "c").is_err());
+    }
+
+    #[test]
+    fn a_cursor_moved_when_its_file_says_so_and_not_when_it_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub.cursor");
+        let start = cursor_position(&path).unwrap();
+        assert!(!cursor_moved(&path, &start), "no file yet");
+        let mut cursor = Cursor {
+            vtop_scrub_cursor: CURSOR_VERSION,
+            ..Cursor::default()
+        };
+        cursor.store(&path).unwrap();
+        assert!(!cursor_moved(&path, &start), "a file at the start");
+        cursor.after = Some("batch-7".to_owned());
+        cursor.store(&path).unwrap();
+        assert!(cursor_moved(&path, &start));
+        let there = cursor_position(&path).unwrap();
+        // The end of a pass, from where the last one ended too.
+        cursor.after = None;
+        cursor.passes_completed = 1;
+        cursor.store(&path).unwrap();
+        assert!(cursor_moved(&path, &there) && cursor_moved(&path, &start));
+        std::fs::write(&path, "{ half").unwrap();
+        assert!(!cursor_moved(&path, &there), "nothing is known");
     }
 
     #[test]

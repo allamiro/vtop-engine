@@ -59,6 +59,12 @@ pub enum VtopError {
 
     #[error("state store error: {0}")]
     State(String),
+    /// The state store's database refused, and refuses again until somebody
+    /// changes something there: a login, a database, table or column it does
+    /// not have, a privilege. Kept apart from `State` for a caller that would
+    /// wait and ask again; repeated logins can lock an account.
+    #[error("state store error: {0}")]
+    StateRefused(String),
 
     #[error("compression error: {0}")]
     Compression(String),

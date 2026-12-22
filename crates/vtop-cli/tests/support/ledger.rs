@@ -159,12 +159,31 @@ upload:
         config
     }
 
+    /// Have the config file give up on a ledger that stays away after seconds:
+    /// a scrub waits four times this limit for it.
+    pub fn impatient(&self) {
+        let config = self.dir.path().join("config.yaml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(text.matches("\nbatching:").count(), 1);
+        let text = text.replace(
+            "\nbatching:",
+            "\n  state_store_timeout_seconds: 1\nbatching:",
+        );
+        std::fs::write(&config, text).unwrap();
+    }
+
     pub fn command(&self, args: &[&str]) -> Command {
+        self.config();
+        self.command_with_config_as_it_is(args)
+    }
+
+    /// [`Self::command`] with the config file a test has changed.
+    pub fn command_with_config_as_it_is(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
         command
             .args(args)
             .arg("--config")
-            .arg(self.config())
+            .arg(self.dir.path().join("config.yaml"))
             .env_remove("VTOP_LOG_FORMAT")
             .env_remove("RUST_LOG")
             .env_remove("RUST_BACKTRACE")

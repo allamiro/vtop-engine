@@ -930,10 +930,10 @@ fn digest_files(dir: &Path) -> Result<Vec<PathBuf>, VtopError> {
 }
 
 /// Prune digests as read at one time.
-struct Digests {
+pub(crate) struct Digests {
     /// Every row of every file, in the files' name order.
-    rows: Vec<BatchRecord>,
-    files: Vec<PathBuf>,
+    pub(crate) rows: Vec<BatchRecord>,
+    pub(crate) files: Vec<PathBuf>,
 }
 
 impl Digests {
@@ -943,7 +943,7 @@ impl Digests {
 
     /// The digests in `dir` that are not among the files `read`, which are
     /// sorted.
-    fn since(dir: &Path, read: &[PathBuf]) -> Result<Self, VtopError> {
+    pub(crate) fn since(dir: &Path, read: &[PathBuf]) -> Result<Self, VtopError> {
         let mut files = digest_files(dir)?;
         files.retain(|file| read.binary_search(file).is_err());
         Self::of(files)
@@ -1176,13 +1176,13 @@ impl StorageFinding {
     }
 }
 
-/// Where a storage check stopped, because the ledger or the prune digests
-/// could not be read any further.
+/// Where a storage check, or a scrub, stopped, because the ledger or the prune
+/// digests could not be read any further.
 #[derive(Debug, Clone, Serialize)]
 pub struct Incomplete {
     /// Committed batches whose objects were asked about.
     pub checked: usize,
-    /// Committed batches the check had to cover.
+    /// Committed batches the run had to cover.
     pub of: usize,
     pub error: String,
 }
