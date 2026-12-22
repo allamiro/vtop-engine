@@ -58,6 +58,52 @@ its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
   manager a longer stop timeout next time. See
   [Stopping `vtopctl run`](../reference/cli.md#stopping-vtopctl-run).
 
+## A range without a leader after its node restarted
+
+A data node was killed or lost power, came back on its own disk, and the range
+still has no leader. The node logs one WARN line again and again, with this
+message and this error:
+
+```text
+refusing to expose the boundary this round: its transition record could not be written first, and a boundary metadata does not hold cannot floor the next promotion (#449)
+error=metadata refused the promotion report (Rejected(InvalidTransition("epoch <N> is already recorded as established; an established transition is final"))); the transition stays as it was
+```
+
+Read the lease:
+
+```bash
+vtopctl meta range-lease --config <meta client yaml> \
+  --topic-uuid <topic uuid> --range-uuid <range uuid>
+```
+
+**It prints a time after `expires_at_ms=`.** Wait. The lease runs out, after about
+two lease durations (15 seconds each by default), and a replica leads at a new
+epoch.
+
+**It prints `expires_at_ms=never`.** This is an *administrative lease*: an
+operator's program gave the range to this node, with no end. `vtopctl`
+has no command for that. The node does not lead again by itself, and no other
+replica may take over. This holds up to v0.12.5 and on `main`. It was read in
+the code, not run.
+
+- **Cause.** The restarted node reports its promotion a second time, metadata
+  keeps the first report and refuses the second, and the epoch never changes
+  because this lease never runs out.
+- **What to do.** Stop that data node in the normal way (SIGTERM, not a kill) and
+  wait until it has ended. On the way out it gives the lease back and logs
+  `range lease released for shutdown`. Then start it on the same disk. The
+  range now has an ordinary lease that any of its replicas can take. If it must
+  stay on this node, grant the administrative lease again with the program that
+  granted it.
+- **If the log says `lease release refused` or `lease release failed` instead**,
+  this lease does not run out, whatever the line says. Metadata was not
+  reachable, or it is below feature level 9 and allows only operators to
+  release a lease. Release it, or grant it again, with the program that granted
+  it. The same is needed when the node does not come back at all.
+
+An orderly stop of a healthy node gives an administrative lease back too. So do
+not count on such a lease to keep a range on one node across restarts.
+
 ## Cluster plane on Kubernetes
 
 | Symptom | Cause and fix |

@@ -2104,8 +2104,9 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **One-way.** The raise is permanent. After it, a metadata node on
     v0.12.x or earlier refuses the directory at open ("... downgrade is not
     supported") and changes nothing; before it, rolling back to v0.12.x
-    works as for v0.12.0. Back up the metadata tier's data directories
-    before the raise if a way back may be needed.
+    works as for v0.12.0. There is no way back afterwards: putting back an
+    older copy of the metadata tier's directories can lose acknowledged
+    records ([The metadata tier](operate/backup-and-recovery.md#the-metadata-tier)).
   - **What an older `vtopctl` does.** `vtopctl meta audit-tail` from v0.12.x
     names an intent entry on stderr as a newer release's and leaves it out;
     upgrade `vtopctl` to export it.
@@ -2275,7 +2276,9 @@ matrix automatically. **Downgrades are not supported**, except for what the
 previous release (the state ledger, its prune digests and the audit trail): a
 newer release's directory may hold artifacts an older release cannot
 interpret, and nothing else tests that path; going back means a fresh
-directory or a verified backup taken before the upgrade.
+directory or a verified backup taken before the upgrade (of the state ledger;
+an older copy of the metadata tier
+[can lose acknowledged records](operate/backup-and-recovery.md#the-metadata-tier)).
 
 Which releases get fixes, what a 0.x minor may break, and what 1.x will
 commit to are in [Versioning and support](SUPPORT.md).

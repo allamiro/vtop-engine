@@ -12,7 +12,9 @@ every upgrade.
   the previous release: the state ledger, its prune digests and the audit
   trail. A newer release may write data an older one cannot read, and nothing
   else tests that path. Going back means a fresh directory, or a verified
-  backup taken before the upgrade.
+  backup taken before the upgrade. That holds for the state ledger. Do not put
+  back an older copy of the metadata nodes' directories: it can lose
+  acknowledged records ([The metadata tier](backup-and-recovery.md#the-metadata-tier)).
 
 The source for this page is the release notes in the [roadmap](../ROADMAP.md);
 read the section for the release you are moving to. What each format
