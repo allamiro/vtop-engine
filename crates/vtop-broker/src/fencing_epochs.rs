@@ -287,6 +287,7 @@ impl EpochHistoryHealth {
             None => what.to_owned(),
         };
         let message = format!(
+<<<<<<< HEAD
             "replica {} of range {}/{}: its epoch history is broken ({cause}). The history may \
              have a hole, so this replica answers every fence and promotion probe with no \
              history: no leader gives it a replication session and no promotion counts its \
@@ -294,6 +295,24 @@ impl EpochHistoryHealth {
              beside the journal (fencing-epochs.broken), so a restart keeps refusing, and free \
              space alone does not help. Stop it and rebuild it from the range's leader, the only \
              replica that serves a repair, with `vtopctl node repair --seal-tail` (#881)",
+||||||| c7f43642
+            "replica {} of range {}/{}: its epoch history could not be written ({cause}). \
+             The history may now have a hole, so this replica answers every fence and \
+             promotion probe with no history: no leader gives it a replication session and no \
+             promotion counts its offset, and it stays out of the range until it is repaired. \
+             The mark is kept beside the journal (fencing-epochs.broken), so a restart keeps \
+             refusing. Free space on its data directory (or fix the storage fault), then stop \
+             it and run `vtopctl node repair` against a replica whose history is intact (#881)",
+=======
+            "replica {} of range {}/{}: its epoch history could not be written ({cause}). \
+             The history may now have a hole, so this replica answers every fence and \
+             promotion probe with no history: no leader gives it a replication session and no \
+             promotion counts its offset, and it stays out of the range until it is repaired. \
+             The mark is kept beside the journal (fencing-epochs.broken), so a restart keeps \
+             refusing. Free space on its data directory (or fix the storage fault), then stop \
+             it and rebuild it from the range's leader, the only replica that serves a repair, \
+             with `vtopctl node repair --seal-tail` (#881)",
+>>>>>>> origin/main
             replica.node_id, replica.topic, replica.range_id
         );
         eprintln!("error: {message}");
