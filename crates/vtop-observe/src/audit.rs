@@ -238,6 +238,7 @@ impl Action {
                 "into",
                 "fencing_epoch",
                 "seal_tail",
+                "checked_against_metadata",
                 "side",
                 "request",
             ],

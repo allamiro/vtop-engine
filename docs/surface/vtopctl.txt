@@ -274,8 +274,10 @@ vtopctl node repair --config value=<CONFIG> required
 vtopctl node repair --fencing-epoch value=<FENCING_EPOCH> required
 vtopctl node repair --from value=<FROM> required
 vtopctl node repair --into value=<INTO> required
+vtopctl node repair --meta-config value=<META_CONFIG>
 vtopctl node repair --seal-tail flag
 vtopctl node repair --timeout-seconds value=<TIMEOUT_SECONDS> default=30
+vtopctl node repair --topic value=<TOPIC>
 vtopctl node status
 vtopctl node status --config value=<CONFIG> required
 vtopctl node status --timeout-seconds value=<TIMEOUT_SECONDS> default=5

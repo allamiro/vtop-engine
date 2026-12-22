@@ -133,7 +133,8 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
    vtopctl node repair --config node-client.yaml \
      --from <node uuid of the range's leader> \
      --into <a new, empty directory on the replica's host> \
-     --fencing-epoch <the range's current epoch> --seal-tail
+     --fencing-epoch <the range's current epoch> --seal-tail \
+     --meta-config <meta client yaml> --topic <topic uuid>
    ```
 
    - `node-client.yaml` is the node client config of
@@ -147,6 +148,26 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
      replica refuses it.
    - `--fencing-epoch` is the epoch step 3 printed. The leader checks it on
      every chunk and refuses a stale one.
+   - `--meta-config` and `--topic` are what step 3 used. With them the repair
+     asks metadata before it copies anything, and again before it finishes the
+     copy. It is refused if `--from` is not the recorded leader at that epoch
+     (the message names the ones to give), if the epoch history it would install
+     does not fit the recorded epochs and boundaries, or if the leader's log ends
+     below a boundary metadata recorded. A leader that was just deposed can still
+     serve a copy at its old epoch, and only metadata knows. Without the two
+     options the repair warns that nothing was checked. They came with v0.13.0;
+     leave them out with an older `vtopctl`.
+   - Read what a refusal says about the copy, because there are two kinds. "Metadata
+     could not be asked" says nothing against the copy: keep it, and run the same
+     command again into the same directory once metadata answers. The repair has
+     then already retried for `--timeout-seconds` (30 by default), and a finished
+     part is not copied again. The kept copy is of use only while the same node leads
+     at the same epoch: if step 3 shows another by then, remove the copy and start
+     over from the new leader in a new, empty directory. Any other refusal of these two checks is metadata's
+     answer: remove the copy and use a new, empty directory. A copy refused after it
+     was made is marked, and a later repair into it, or a node started on it, is
+     refused too. If it is the leader's epoch history that does not fit, go to
+     [the leader's epoch history is refused](#the-leaders-epoch-history-is-refused).
    - `--seal-tail` makes the leader seal its tail first, so the copy reaches the
      leader's last record at that moment. That is at or past every record the
      replica had acknowledged before the loss, except records the leader's
@@ -176,6 +197,74 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
 If `vtopctl node repair` cannot run (no leader can be brought back), the range
 stays on two replicas. That is slower to recover and safe; starting the empty
 replica is neither.
+
+## The leader's epoch history is refused
+
+A repair with `--meta-config` stops with "the epoch history of <uuid> does not fit
+what metadata records for the range". It will say so for every repair from that
+leader, because the entry it names is in the leader's own history. Do not drop
+`--meta-config` to get past it: the copy would then carry the entry on, unchecked.
+
+First find out what the entry is. `node-client.yaml` must list every replica of
+the range:
+
+```bash
+vtopctl meta transitions --config <meta client yaml> \
+  --topic-uuid <topic uuid> --range-uuid <range uuid> --replicas node-client.yaml
+```
+
+It prints each epoch with the time it was granted and the boundary its promotion
+proved, then each replica's history as `epoch@first offset`, with what is wrong. The
+stopped replica is listed as not reachable.
+
+**The known cause is an old, wrongly labelled entry.** Before v0.8.0 a follower that
+was behind when an epoch began filed the older records it was then sent under the
+new epoch (#640). Its history says that the epoch began earlier than it did, about
+records that are right. An upgrade does not correct such an entry, and a repair
+copies it. For example: A led epoch 5, which began at offset 100. B was behind and
+recorded that epoch 5 began at 80. Later B led, and A was rebuilt from B. Now A,
+which led epoch 5 itself, holds a history that puts it at 80, and once A leads again
+every repair from A is refused.
+
+Take it for this cause only if all of these are true:
+
+- every finding is `BELOW BOUNDARY`, and none is `STRAY EPOCH`;
+- each epoch named was granted before all data nodes ran v0.8.0;
+- the leader was rebuilt with `vtopctl node repair` after that epoch.
+
+They make this cause likely. They do not prove that the records are right, so keep
+the stopped replica's old directory until the end of the steps below.
+
+If one of them is not true, or you cannot tell, do not repair any replica from this
+leader. Keep every replica's directory as it is, leave the stopped replica stopped,
+and follow [disaster recovery](disaster-recovery.md).
+
+**The way out is to repair from another leader**, one whose history has no finding.
+These steps follow from how a leader is elected. They have not been rehearsed on a
+cluster.
+
+1. Leave the replica you want to rebuild stopped. Every other replica must run, and
+   have the leader's committed offset (`vtopctl node status`). The list above must
+   show no finding for at least one of them. **Pause the producers first**, and
+   compare the offsets after that: a leader that holds records the other replica
+   lacks wins the next election again.
+2. Stop the leader's data node, wait until its lease has run out
+   (`lease_duration_ms`, 15 seconds by default), and start it again **on the disk it
+   has**. In a range of three nobody leads until it is back, because the last
+   replica cannot be elected alone. The other replica is then elected with its vote.
+3. Read the holder and the epoch with `vtopctl meta range-lease`. If the same node
+   leads again, compare the offsets again and repeat step 2. If a replica that has a
+   finding leads, or no replica is without one, stop: the range is safe on the
+   replicas it has, and no leader can be repaired from yet.
+4. Repair the stopped replica from the new leader, at the new epoch, with
+   `--meta-config` as in step 5 above, and start it. The producers can go on now.
+5. When it has caught up, the old leader can be rebuilt from the new one in the
+   same way, if the new leader's history has the named epoch begin at or above the
+   boundary. If it begins below it there too, a rebuild changes nothing: leave it.
+   The replicas agree with each other, and only a repair from the old leader is
+   refused.
+6. Remove the first replica's old directory only when every replica has caught up
+   and consumers read the range as you expect.
 
 ## On Kubernetes (the Helm chart)
 
@@ -306,7 +395,8 @@ These replace steps 1, 5 and 6 above.
    gone. Save the two manifests below as `lost-disk-client.yaml` and
    `lost-disk-repair.yaml`, and fill in the values from
    `helm get values <release> -a` (`data.range.*`, `data.nodeUuids`,
-   `tls.dataSecretName`, `ports.replica`, `clusterDomain`). For the image, copy
+   `data.lease.topicUuid`, `tls.dataSecretName`, `tls.serverName`,
+   `ports.replica`, `ports.metaAdmin`, `clusterDomain`). For the image, copy
    the one the replicas run, because `image.tag` is empty in the values when
    the chart's default is used and the chart then resolves it to its app
    version:
@@ -335,7 +425,27 @@ These replace steps 1, 5 and 6 above.
            addr: "<pod FQDN of ordinal L>:<ports.replica>"
            server_name: <tls.serverName if you set one, else the same FQDN>
            role: leader
+     meta-client.yaml: |
+       # With transport.admin: plaintext, put `transport: plaintext` here and
+       # leave out the server names and the three PEM paths.
+       endpoint: "<metadata pod FQDN>:<ports.metaAdmin>"
+       server_name: <tls.serverName if you set one, else the same FQDN>
+       ca_cert: /etc/vtop/tls/data/ca.pem
+       client_cert: /etc/vtop/tls/data/node-<k>.pem
+       client_key: /etc/vtop/tls/data/node-<k>-key.pem
+       peers:                    # each other metadata pod that runs
+         - node_id: <its ordinal + 1>
+           endpoint: "<its FQDN>:<ports.metaAdmin>"
+           server_name: <tls.serverName if you set one, else the same FQDN>
    ```
+
+   `meta-client.yaml` is for the check against metadata in step 4. The metadata
+   pods are the pods of `<sts>` in the co-located mode, and
+   `<fullname>-meta-<i>.<fullname>-meta-headless.<ns>.svc.<clusterDomain>` in
+   `separated` mode. List every one that runs, because only the metadata leader
+   answers, and not the pod you hold: its name does not resolve, and the repair
+   then stops before it asks. Reading metadata needs no operator certificate, so
+   the replica's own is enough.
 
    ```yaml
    apiVersion: v1
@@ -420,15 +530,18 @@ These replace steps 1, 5 and 6 above.
      --config /etc/client/node-client.yaml \
      --from <node uuid of the leader> \
      --into /var/lib/vtop/data/rebuild \
-     --fencing-epoch <the range's current epoch> --seal-tail
+     --fencing-epoch <the range's current epoch> --seal-tail \
+     --meta-config /etc/client/meta-client.yaml --topic <data.lease.topicUuid>
    ```
 
-   The exit codes and the flags are those of step 5 above. A repair needs a
+   With an image older than v0.13.0 leave the last line out. The exit codes and the flags are those of step 5 above. A repair needs a
    directory with nothing in it, and a volume root is never empty on a file
    system that makes `lost+found`, so it goes into `rebuild`. If the pod, the
    node or the host lost power during the repair, run it again into `rebuild-2`
    (then `rebuild-3`), and use the directory whose repair finished, called
-   `<done>` below, in the next step. Never use an interrupted one.
+   `<done>` below, in the next step. Do the same after a refusal that says to
+   remove the copy; after "metadata could not be asked", run it again into the
+   same directory. Never use an interrupted or refused one.
 5. **Move the result into the root of the volume.** The node reads the root;
    this is the swap that `data_dir` would have done:
 

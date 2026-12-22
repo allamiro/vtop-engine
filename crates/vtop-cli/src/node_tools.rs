@@ -15,6 +15,7 @@
 //! is unreachable or was never configured — and it reports the replicas it
 //! *could not* reach as findings rather than failing the whole command.
 
+use crate::repair_check::{Checked, MetadataCheck, Refusal};
 use clap::{Args, Subcommand};
 use serde::Deserialize;
 use std::fs;
@@ -80,6 +81,18 @@ pub enum NodeCommand {
         /// transfer itself; sealing early costs one shorter segment.
         #[arg(long)]
         seal_tail: bool,
+        /// A `vtopctl meta` admin client YAML. With it, and --topic, the
+        /// repair is held to what metadata records for the range, and refused
+        /// if --from is not the leader at --fencing-epoch, or if the epoch
+        /// history it would install does not fit the recorded epochs and
+        /// boundaries (#727). Give it whenever metadata can be reached: a
+        /// leader that was just deposed can still serve a copy at its old
+        /// epoch, and only metadata knows.
+        #[arg(long, requires = "topic")]
+        meta_config: Option<PathBuf>,
+        /// The range's topic UUID, for --meta-config.
+        #[arg(long, requires = "meta_config")]
+        topic: Option<Uuid>,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
     },
@@ -588,6 +601,8 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
             into,
             fencing_epoch,
             seal_tail,
+            meta_config,
+            topic,
             timeout_seconds,
         } => {
             let config = load_config(&common.config);
@@ -595,18 +610,35 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                 .as_ref()
                 .ok()
                 .map(|config| format!("{}/{}", config.range.topic, config.range.range_id));
+            let timeout = Duration::from_secs(timeout_seconds);
+            let mut checked = meta_config.as_ref().map(|_| Checked::NotAsked);
             let repaired = match &config {
                 Ok(config) => {
-                    repair(
-                        config,
-                        from,
-                        &into,
-                        fencing_epoch,
-                        seal_tail,
-                        Duration::from_secs(timeout_seconds),
-                        json,
-                    )
-                    .await
+                    let check = meta_config
+                        .as_deref()
+                        .zip(topic)
+                        .map(|(path, topic)| {
+                            MetadataCheck::new(path, topic, config.range.range_id, timeout)
+                        })
+                        .transpose();
+                    match check {
+                        Ok(check) => {
+                            let repaired = repair(
+                                config,
+                                check.as_ref(),
+                                from,
+                                &into,
+                                fencing_epoch,
+                                seal_tail,
+                                timeout,
+                                json,
+                            )
+                            .await;
+                            checked = check.as_ref().map(MetadataCheck::checked);
+                            repaired
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error.clone()),
             };
@@ -617,7 +649,11 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                 .param("from", from)
                 .param("into", into.display())
                 .param("fencing_epoch", fencing_epoch)
-                .param("seal_tail", seal_tail);
+                .param("seal_tail", seal_tail)
+                .param(
+                    "checked_against_metadata",
+                    checked.map_or("not_requested", Checked::as_str),
+                );
             crate::audit::record_best_effort(&event);
             repaired.map(|copy| copy.exit_code())
         }
@@ -1142,10 +1178,10 @@ fn check_prior_divergence(into: &Path, diverged: &Path) -> Result<(), String> {
     }
     let detail = std::fs::read_to_string(diverged).unwrap_or_default();
     Err(format!(
-        "{} was found to have DIVERGED from its source by an earlier repair, and that verdict \
-         stands until the directory is cleared. Do not start a replica against it: it holds \
-         records the source no longer has, and serving them would hand out a history the range \
-         has disowned. Delete {} and repair again once the source is stable.\n\nThe earlier \
+        "{} was condemned by an earlier repair, and that verdict stands until the directory is \
+         cleared. Do not start a replica against it: what it holds does not fit the history of \
+         the range, so serving it could hand out records the range has disowned, or miss some it \
+         acknowledged. Delete {} and repair again into a new, empty directory.\n\nThe earlier \
          finding was:\n{}",
         into.display(),
         into.display(),
@@ -1195,8 +1231,10 @@ fn remaining_gap(source_tip: u64, adopted_next_offset: u64) -> Result<u64, Strin
 /// the gap could not be measured. Only `0` means "start it and stop looking",
 /// and `2` in particular must not be read as a failed transfer — repeating the
 /// repair is the wrong response to it.
+#[allow(clippy::too_many_arguments)]
 async fn repair(
     config: &NodeClientConfig,
+    check: Option<&MetadataCheck>,
     from: Uuid,
     into: &Path,
     fencing_epoch: u64,
@@ -1215,6 +1253,33 @@ async fn repair(
                 common_config_hint()
             )
         })?;
+    // Before the destination is touched, so a wrong source leaves nothing.
+    match check {
+        Some(check) => check
+            .grant(from, fencing_epoch)
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::NotAsked(error) => format!(
+                    "metadata could not be asked who leads the range: {error}. Nothing was \
+                     copied. Run the same command again once metadata answers"
+                ),
+                Refusal::TooOld => format!(
+                    "{}. Nothing was copied. Upgrade metadata first, or leave out --meta-config \
+                     and --topic to repair unchecked",
+                    crate::repair_check::TOO_OLD
+                ),
+                Refusal::Contradicted(why) => format!(
+                    "{why}. Nothing was copied. If {} holds part of an earlier copy, give the \
+                     next repair a new, empty directory",
+                    into.display()
+                ),
+            })?,
+        None => eprintln!(
+            "warning: this repair is not checked against metadata. If {from} is no longer the \
+             range's leader, or {fencing_epoch} not its current epoch, the copy can lack \
+             acknowledged records. Give --meta-config and --topic to have both checked"
+        ),
+    }
 
     // EMPTY, or a directory a previous repair owned. Not "empty" alone, and not
     // "anything goes".
@@ -1484,6 +1549,55 @@ async fn repair(
     // The proof listing's contents beyond the proof itself are deliberately
     // unused: `transferred_end` is the bound everything below works from.
     drop(listing);
+    // Before the history is installed and the tail adopted: a node refuses to
+    // start on what is here until then.
+    if let Some(check) = check {
+        check
+            .source(from, fencing_epoch, &history, sealed_tail_end)
+            .await
+            .map_err(|refusal| match refusal {
+                // It may be hours of copying, and nothing speaks against it.
+                Refusal::NotAsked(error) => format!(
+                    "metadata could not be asked whether the copy fits the range: {error}. The \
+                     copy in {} is kept but not finished, and no node starts on it. Run the same \
+                     command again into the same directory once metadata answers: what is there \
+                     is not copied again. If {from} no longer leads at epoch {fencing_epoch} by \
+                     then, start over in a new, empty directory",
+                    into.display()
+                ),
+                Refusal::TooOld => format!(
+                    "{}, so whether the copy fits the range is not known. The copy in {} is kept \
+                     but not finished, and no node starts on it. While {from} leads at epoch \
+                     {fencing_epoch}, the same command finishes it in the same directory after \
+                     metadata was upgraded, or, unchecked, without --meta-config and --topic",
+                    crate::repair_check::TOO_OLD,
+                    into.display()
+                ),
+                Refusal::Contradicted(why) => {
+                    // A repair into the same directory would keep the segments
+                    // that are there, whatever its own source has.
+                    // A node prints this too, after words that fit a finished
+                    // range: this one does not open without the verdict either.
+                    let detail = format!(
+                        "{why}\n(source {from} at epoch {fencing_epoch})\nThis copy was never \
+                         finished: removing this verdict does not make it a range. Remove the \
+                         directory."
+                    );
+                    let unrecorded = match record_divergence(&diverged, &detail) {
+                        Ok(()) => String::new(),
+                        Err(error) => format!(
+                            ". This verdict could not be recorded there ({error}), so a later \
+                             repair will not know of it"
+                        ),
+                    };
+                    format!(
+                        "{why}. The copy in {} was not finished, and no node starts on it: \
+                         remove it, and give the next repair a new, empty directory{unrecorded}",
+                        into.display()
+                    )
+                }
+            })?;
+    }
     // The seal's promise is checked against what the TRANSFER actually held:
     // retention runs after every append on the leader, so a produce landing
     // between the seal and the transfer's listing can reclaim the freshly

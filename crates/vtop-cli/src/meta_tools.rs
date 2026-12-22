@@ -889,7 +889,7 @@ fn note_redirects(client: &AdminClient) {
     }
 }
 
-fn connect(config: &MetaAdminConfig) -> Result<AdminClient, String> {
+pub(crate) fn connect(config: &MetaAdminConfig) -> Result<AdminClient, String> {
     // Dialed the way the metadata node listens (#294): under TLS with the
     // operator's identity, or plaintext with none — the node's own choice,
     // matched here rather than guessed.
@@ -3776,7 +3776,7 @@ fn outcome_text(view: &AdminTransitionView, record: &TransitionAudit) -> String 
 /// presenting the last pass as a snapshot.
 ///
 /// `Ok(None)` is a range that does not exist.
-async fn read_chain_consistently<F, Fut>(
+pub(crate) async fn read_chain_consistently<F, Fut>(
     mut fetch: F,
     from_epoch: u64,
     limit: u16,

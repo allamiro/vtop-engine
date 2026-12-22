@@ -62,6 +62,8 @@ bytes = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Certificates for the leader a `node repair` test copies from (#727).
+rcgen = { workspace = true }
 # The multipart part type a test store passes through.
 bytes = { workspace = true }
 # The surface snapshot (#719): the vtopctl command tree and the engine's

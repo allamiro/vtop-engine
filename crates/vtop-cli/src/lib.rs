@@ -19,6 +19,7 @@ pub mod object_lock;
 pub mod otel;
 mod rebuild;
 mod receipts;
+mod repair_check;
 pub mod report;
 pub mod scrub;
 pub mod segment_tools;
