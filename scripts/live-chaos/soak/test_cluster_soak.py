@@ -9,6 +9,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import re
 import shutil
 import socket
@@ -249,7 +250,7 @@ class Evaluator(unittest.TestCase):
         self.assertTrue(verdict(self.profile, self.run)["passed"])
 
     def test_a_data_directory_over_its_ceiling_fails(self):
-        self.run["samples"][30]["nodes"]["data-3"]["data_dir_bytes"] = 9_000_000
+        self.run["samples"][30]["nodes"]["data-3"]["data_dir_bytes"] = cs.data_dir_ceiling(self.profile) + 1
         self.assertEqual(failed(verdict(self.profile, self.run)), {"ceiling_data_dir_bytes"})
 
     def test_a_segment_that_does_not_verify_fails(self):
@@ -349,6 +350,93 @@ def one_node_samples(profile, node):
 
 def trends(profile, samples):
     return {c.id: c for c in ce.check_trends(profile, samples)}
+
+
+class DataDirectorySize(unittest.TestCase):
+    """The ceiling comes from the settings, and a directory still growing at
+    the end fails under it (#727). The first seven-day soak grew by a whole
+    retry window in every segment for each producer session."""
+
+    HOUR = 3600
+
+    def setUp(self):
+        self.profile = cs.load("7d")
+
+    def levels(self, size, profile=None):
+        profile = profile or self.profile
+        samples = one_node_samples(profile, lambda t: (1, 50 * MiB, 40, int(size(t))))
+        return ce.check_data_dir_levels(profile, samples), ce.check_ceilings(profile, samples)[0]
+
+    def test_the_ceiling_is_the_records_the_sidecars_and_the_margin(self):
+        # 64 MiB of records, and 3 MiB for each of the 16 full segments and
+        # the one being written, with a fifth on top.
+        self.assertEqual(cs.data_dir_ceiling(self.profile), math.ceil((64 + 17 * 3) * MiB * 1.2))
+        # The smoke run writes 14,400 records, which do not fill the window.
+        smoke = cs.load("smoke")
+        self.assertEqual(cs.data_dir_ceiling(smoke), math.ceil((2 * MiB + 9 * 14_400 * 48) * 1.2))
+
+    def test_the_ceiling_follows_the_settings(self):
+        larger = copy.deepcopy(self.profile)
+        larger["max_segment_bytes"] *= 4
+        self.assertLess(cs.data_dir_ceiling(larger), cs.data_dir_ceiling(self.profile))
+
+    def test_a_tmpfs_that_cannot_hold_the_directory_is_refused(self):
+        self.profile["data_tmpfs_mib"] = 138
+        with self.assertRaisesRegex(cs.ProfileError, "data_tmpfs_mib"):
+            cs.validate(self.profile)
+        self.profile["data_tmpfs_mib"] = 139
+        cs.validate(self.profile)
+
+    def test_a_directory_under_retention_passes(self):
+        # Fills for six and a half hours, then a segment and its sidecar come
+        # and go every 23 minutes.
+        def size(t):
+            return min(t / (6.5 * self.HOUR), 1.0) * 108 * MiB + (t % 1380) / 1380 * 7 * MiB
+
+        levels, ceiling = self.levels(size)
+        self.assertTrue(levels.passed, levels.observed)
+        self.assertTrue(ceiling.passed, ceiling.observed)
+
+    def test_the_growth_of_the_first_soak_fails(self):
+        # 3 MiB more in each of 17 segments with every hourly session.
+        levels, ceiling = self.levels(lambda t: 64 * MiB + 15 * MiB * (t / self.HOUR))
+        self.assertFalse(levels.passed, levels.observed)
+        self.assertFalse(ceiling.passed, ceiling.observed)
+
+    def test_slow_growth_under_the_ceiling_fails(self):
+        def size(t):
+            return 64 * MiB + 0.36 * MiB * (t / self.HOUR) + (t % 1380) / 1380 * 7 * MiB
+
+        levels, ceiling = self.levels(size)
+        self.assertTrue(ceiling.passed, ceiling.observed)
+        self.assertFalse(levels.passed, levels.observed)
+
+    def test_growth_that_starts_late_fails_where_the_trend_passes(self):
+        def size(t):
+            return 64 * MiB + max(0, t - 126 * self.HOUR) / self.HOUR * 0.5 * MiB + (t % 1380) / 1380 * 7 * MiB
+
+        samples = one_node_samples(self.profile, lambda t: (1, 50 * MiB, 40, int(size(t))))
+        trend = trends(self.profile, samples)["trend_data_dir_bytes"]
+        self.assertTrue(trend.passed, trend.observed)
+        levels, ceiling = self.levels(size)
+        self.assertTrue(ceiling.passed, ceiling.observed)
+        self.assertFalse(levels.passed, levels.observed)
+
+    def test_a_short_run_may_still_be_filling_its_window(self):
+        smoke = cs.load("smoke")
+
+        def filling(t):
+            return 2 * MiB + 9 * cs.producer_window_bytes(smoke, t)
+
+        self.assertTrue(self.levels(filling, smoke)[0].passed)
+        self.assertFalse(self.levels(lambda t: 3 * filling(t), smoke)[0].passed)
+
+    def test_a_node_not_measured_at_the_end_fails(self):
+        samples = one_node_samples(self.profile, lambda t: (1, 50 * MiB, 40, 64 * MiB))
+        for sample in samples:
+            sample["nodes"]["data-2"]["up"] = sample["elapsed_s"] < 0.8 * self.profile["duration_s"]
+        self.assertFalse(ce.check_data_dir_levels(self.profile, samples).passed)
+        self.assertFalse(ce.check_data_dir_levels(self.profile, []).passed)
 
 
 class TrendsAcrossProcesses(unittest.TestCase):
