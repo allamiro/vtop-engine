@@ -421,28 +421,39 @@ does.
 
 ## VtopEpochHistoryBroken
 
-**What it means.** A write to a data node replica's epoch journal failed,
-usually because its data directory filled up. The journal records which
-fencing epoch wrote each stretch of the replica's log; with a write missing,
-that record may have a hole, and a replica reconciled against a history with
-a hole could be told to keep or discard the wrong records.
+**What it means.** A data node replica's epoch history may have a hole. The
+epoch journal records which fencing epoch wrote each stretch of the replica's
+log, and a replica reconciled against a history with a hole could be told to
+keep or discard the wrong records. It has one of these causes:
+
+- **The replica was marked broken by v0.12.1 or an earlier release.** Those
+  releases marked a replica when any write to its journal failed, usually on a
+  full disk. This release only waits for such a write
+  ([VtopEpochHistoryWritePending](#vtopepochhistorywritepending)), but it
+  cannot tell what a replica marked earlier missed, so the mark stays.
+- **The journal refused an entry**: the range has changed leader more often
+  than a journal holds (4,096 times), or the entry contradicts the ones before
+  it.
+- **The log moved while a write was waiting.** Nothing appends then, so
+  this means files were changed by hand or by another process.
 
 **What the node already did.** It marked the history broken and logged one
-ERROR line naming the replica, the range and the write that failed. From then
-on it answers every fence and promotion probe with no history, so no leader
-gives it a replication session and no promotion counts its offset. The range
-runs with one replica fewer than configured. Nothing is lost by this, but the
-next failure of another replica can leave the range without a quorum.
+ERROR line naming the replica, the range and the cause. From then on it
+answers every fence and promotion probe with no history, so no leader gives it
+a replication session and no promotion counts its offset. The range runs with
+one replica fewer than configured. Nothing is lost by this, but the next
+failure of another replica can leave the range without a quorum.
 The mark is kept on disk beside the journal, as `fencing-epochs.broken` in
 the replica's data directory, so neither freeing space nor a restart clears
 it: a restarted node logs the ERROR again ("marked broken in an earlier run")
-and keeps refusing. If the disk was too full to take the mark either, the node
-says so in a warning, retries on every fence and append, and writes it as soon
-as space is back. Do not restart it before that warning stops.
+and keeps refusing. If the disk was too full to take the mark, the node says
+so in a warning, takes no record, and writes the mark as soon as space is back.
+Do not restart it before that warning stops.
 
-**What to check.** The ERROR line on that node (`its epoch history could not
-be written`), its free disk space, and `vtop_broker_follower_connected` on the
-leader, which shows the replica without a session.
+**What to check.** The ERROR line on that node (`its epoch history is broken`,
+or `was marked broken in an earlier run`), its free disk space, and
+`vtop_broker_follower_connected` on the leader, which shows the replica without
+a session.
 
 **What to do.** Free space on the replica's data directory, or fix the storage
 fault. Then stop the data node (`repair` refuses a live range) and rebuild its
@@ -474,5 +485,41 @@ catches up. Keep the old directory until it has, then remove it. Do not delete
 beside it may have the hole the mark is there to refuse.
 
 **When it is safe to ignore.** Never while the range is meant to run at its
-full replication factor. Why the node does not repair itself once space is
-back is in [the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
+full replication factor. Why the node does not repair itself is in
+[the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
+
+## VtopEpochHistoryWritePending
+
+**What it means.** The disk under a data node replica has refused a write to
+its epoch journal for five minutes, usually because the data directory is full.
+The history has no hole: the replica takes no record until the write succeeds,
+so there is nothing the journal fails to describe.
+
+**What the node already did.** It logged one WARN line naming the replica, the
+range, the write and the error (`its epoch history could not be written`), and
+repeats it now and then while it lasts. Until the write succeeds the replica
+refuses appends and fences with a retryable error, gives no vote and cannot
+become leader; if it leads, it refuses produce requests. It retries the write
+about once a second. A restart is harmless and does not help: the node starts
+on a full disk and waits the same way.
+
+**What to check.** Free space on the replica's data directory, and the error in
+the WARN line. `No space left on device` is the usual one; an I/O error means a
+failing disk. `VtopFollowerDisconnected` and `VtopRangeShortOfReplicas`, where
+your rules have them, can fire for the same replica.
+
+**What to do.** Free space, then wait. Within seconds the node logs that its
+epoch history is written and the gauge returns to 0; the replica then gets a
+session and catches up from the leader. Do not run `vtopctl node repair`,
+delete files of the range or move its directory: nothing is damaged. If the
+error is not about space, fix or replace the disk; a replica on a new disk is
+rebuilt with `vtopctl node repair`, as under
+[VtopEpochHistoryBroken](#vtopepochhistorybroken).
+
+With two of three replicas waiting at once the range has no leader and takes no
+writes until one of them has space. That is deliberate: a waiting replica
+cannot say which leader wrote its records, so it must not decide what was
+acknowledged. The action is the same, free space, then wait.
+
+**When it is safe to ignore.** When it clears by itself and the disk has room
+again. While it is 1, the range has no margin for another failure.

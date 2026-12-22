@@ -3996,6 +3996,14 @@ impl crate::observe::ReplicaObservation for SwitchingLocalView {
             .and_then(|view| view.epoch_history_broken())
     }
 
+    fn epoch_history_write_pending(&self) -> Option<bool> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|view| view.epoch_history_write_pending())
+    }
+
     /// ONE acquisition for the whole reading, which is the point of it
     /// (review). Asked question by question, `clear()` could land between "is
     /// a role installed?" and the answers, and the scrape would publish this
