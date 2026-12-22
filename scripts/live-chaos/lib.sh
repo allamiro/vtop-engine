@@ -101,6 +101,10 @@ REGISTER_PORT="${CHAOS_REGISTER_PORT:-9200}"
 READY_TIMEOUT_SECONDS="${CHAOS_READY_TIMEOUT_SECONDS:-20}"
 ELECTION_TIMEOUT_SECONDS="${CHAOS_ELECTION_TIMEOUT_SECONDS:-30}"
 PROGRESS_TIMEOUT_SECONDS="${CHAOS_PROGRESS_TIMEOUT_SECONDS:-30}"
+# What a retrying producer may live through (start_retrying_producer, which
+# says where the two numbers come from).
+PRODUCE_MAX_RETRIES="${CHAOS_PRODUCE_MAX_RETRIES:-3}"
+PRODUCE_MAX_ACK_GAP_MS="${CHAOS_PRODUCE_MAX_ACK_GAP_MS:-10000}"
 STOP_TIMEOUT_SECONDS="${CHAOS_STOP_TIMEOUT_SECONDS:-10}"
 
 meta_peer_port()  { echo "$((META_PEER_BASE_PORT + $1))"; }
@@ -196,6 +200,8 @@ preflight_settings() {
   require_integer_in_range CHAOS_READY_TIMEOUT_SECONDS "$READY_TIMEOUT_SECONDS" 1 3600
   require_integer_in_range CHAOS_ELECTION_TIMEOUT_SECONDS "$ELECTION_TIMEOUT_SECONDS" 1 3600
   require_integer_in_range CHAOS_PROGRESS_TIMEOUT_SECONDS "$PROGRESS_TIMEOUT_SECONDS" 1 3600
+  require_integer_in_range CHAOS_PRODUCE_MAX_RETRIES "$PRODUCE_MAX_RETRIES" 0 1000
+  require_integer_in_range CHAOS_PRODUCE_MAX_ACK_GAP_MS "$PRODUCE_MAX_ACK_GAP_MS" 1 3600000
   require_integer_in_range CHAOS_STOP_TIMEOUT_SECONDS "$STOP_TIMEOUT_SECONDS" 1 3600
 
   local labels=() endpoints=() id existing
@@ -1062,20 +1068,200 @@ assert_fenced_produce() {
 $WORKDIR/logs/fenced-produce.log): $message"
 }
 
-# await_acked_floor <acked-file> <floor> — block until the producer's persisted
-# acknowledged floor reaches <floor>. The producer rewrites the file after
-# every acknowledged batch, so this is how a scenario knows a kill will land
-# mid-flight rather than after the fact.
+# await_acked_floor <acked-file> <floor> [<producer-pid> <producer-log>] —
+# block until the producer's persisted acknowledged floor reaches <floor>. The
+# producer rewrites the file after every acknowledged batch, so this is how a
+# scenario knows a kill will land mid-flight rather than after the fact.
+#
+# With the pid of a producer this shell started, a producer that has exited
+# below the floor fails the wait at once, with its exit status and its last
+# log line: nobody is left to raise the floor, and "never reached within 30s"
+# would name the wait instead of the refusal that ended it.
 await_acked_floor() {
-  local file="$1" floor="$2"
-  local deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) acked
+  local file="$1" floor="$2" producer="${3:-}" producer_log="${4:-}"
+  local deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) acked gone code
   while :; do
+    # Asked before the floor is read, so the last thing a producer persisted
+    # before it exited is still seen.
+    gone=0
+    if [[ -n "$producer" ]] && ! kill -0 "$producer" 2>/dev/null; then gone=1; fi
     acked="$(cat "$file" 2>/dev/null)" || acked=""
-    [[ -n "$acked" && "$acked" -ge "$floor" ]] && return 0
+    if [[ "$acked" =~ ^[0-9]+$ ]]; then
+      [[ "$acked" -ge "$floor" ]] && return 0
+    else
+      acked="unreadable ($file)" # not there yet, or no number: never "0"
+    fi
+    if [[ "$gone" == 1 ]]; then
+      code=0
+      wait "$producer" 2>/dev/null || code=$?
+      fail "the producer exited (status $code) with the acknowledged floor $acked, \
+below $floor: $(tail -n 1 "$producer_log" 2>/dev/null || echo "no log at '$producer_log'")"
+    fi
     [[ $SECONDS -lt $deadline ]] \
-      || fail "acknowledged floor ${acked:-0} never reached $floor within ${PROGRESS_TIMEOUT_SECONDS}s"
+      || fail "acknowledged floor $acked never reached $floor within ${PROGRESS_TIMEOUT_SECONDS}s"
     sleep 0.1
   done
+}
+
+# --- a producer that outlives a transient refusal ------------------------------
+# `vtop-node produce` exits at the first refusal. A cluster with one replica
+# down answers "Overloaded quorum not reached" whenever the other follower
+# misses one metadata read: that follower
+# refuses the batch until its next read (LEASE_POLL_MS), and the leader reports
+# it once its wait for the dead replica runs out (2 s, vtop-broker's
+# ack_timeout). Run 51064947282 failed scenario 23 on one such refusal.
+#
+# So a stream that has to survive a dead replica goes through
+# start_retrying_producer, which sends the refused batch again from the
+# acknowledged floor, under the same producer id, epoch and sequences: to the
+# broker, and to check_history.py, the same request. It is bounded, because a
+# range that stays refused is what the scenarios are there to find:
+#   * at most PRODUCE_MAX_RETRIES (3) retries in the whole stream, each at
+#     least PRODUCE_RETRY_SPACING_MS (2.2 s) after the attempt before it and
+#     after the last acknowledgement. The refusing replica is back within one
+#     poll, so one retry is what the known case needs. A range that does not
+#     recover is refused a fourth time after 7 to 9 s, and that fails. The
+#     spacing is what makes the count a time: a leader that is waiting for a
+#     dead replica refuses after 2 s, but one that has an answer from both
+#     followers refuses at once (the repair drill, whose broken replica runs),
+#     and three retries were then over in 1.2 s;
+#   * at most PRODUCE_MAX_ACK_GAP_MS (10 s) between two acknowledgements, from
+#     the start of the stream to its end. That catches a leader which accepts a
+#     batch and never answers, and one that recovers too slowly. The longest
+#     gap of 1,296 campaign runs of scenario 23 was 619 ms, but for that one.
+# And it retries only from replica_out on, which the scenario calls when it has
+# taken a replica away. Until then every replica is up, and one refusal is a
+# finding: it ends the stream, as every other refusal does at any time (the
+# broker's other "Overloaded" ones too: request capacity, byte window), and a
+# lost connection and a dead leader. A scenario whose claim is that a healthy
+# quorum acknowledges everything has no use for it.
+RETRYING_PRODUCER_PID=""
+PRODUCER_SUMMARY=""
+PRODUCE_RETRY_SPACING_MS=2200
+PRODUCE_GAVE_UP=4 # the exit status of a stream that ran into a bound
+QUORUM_REFUSAL="error: produce rejected: Overloaded quorum not reached"
+
+# replica_out <name> — the scenario has just stopped or killed a replica: from
+# here on the stream <name> may retry a batch refused for want of a quorum. A
+# refusal takes the leader's 2 s wait, so one that this replica's absence
+# explains cannot come before the call that follows its kill.
+replica_out() { : > "$WORKDIR/$1.replica-out"; }
+
+# longest_ack_gap_ms <ack-log> <start-ms> <end-ms> — the longest time without
+# an acknowledgement in [start, end], both ends included, so a stream that is
+# silent now counts. The log is `produce --ack-log`'s: wall-clock microseconds
+# first on each line. A log that is not there is an error, never "no gap".
+longest_ack_gap_ms() {
+  [[ -r "$1" ]] || return 1
+  awk -v last="$2" -v end="$3" '
+    NF == 3 { at = $1 / 1000; if (at > end) at = end
+              if (at - last > gap) gap = at - last
+              if (at > last) last = at }
+    END { if (end - last > gap) gap = end - last; printf "%.0f\n", gap }' "$1"
+}
+
+# produce_with_retries <name> <leader-pid> <acked-file> <records> <produce args...>
+# — the background half of start_retrying_producer. Exits with the client's
+# status, or PRODUCE_GAVE_UP; the last line of its log says why.
+produce_with_retries() {
+  local name="$1" leader="$2" acked="$3" records="$4"
+  shift 4
+  local out="$WORKDIR/logs/$name.log" acks="$WORKDIR/$name.acks"
+  local floor=0 retries=0 started code refusal gap idle sent acked_at pause
+  started="$(cat "$WORKDIR/$name.started")"
+  # stop_retrying_producer's TERM: the client in flight (or the pause before
+  # the next one) goes first, so nothing moves the acknowledged floor
+  # afterwards. `$!` names it from the moment it exists; `idle` is what `$!` is while there is none, and it starts as a
+  # child that is over, never a process of the scenario's.
+  : &
+  idle=$!
+  trap 'if [[ "$!" != "$idle" ]]; then kill -9 "$!" 2>/dev/null || true; wait "$!" 2>/dev/null || true; fi; exit 143' TERM
+  while :; do
+    sent="$(wall_ms)"
+    "$VTOP_NODE" produce "$@" --records "$((records - floor))" --first-sequence "$floor" \
+      --acked-file "$acked" --ack-log "$acks" --request-timeout-ms "$PRODUCE_MAX_ACK_GAP_MS" \
+      >> "$out" 2>&1 &
+    echo "$!" >> "$WORKDIR/pids"
+    code=0
+    wait "$!" || code=$?
+    idle="$!"
+    refusal="$(tail -n 1 "$out")"
+    if [[ $code -ne 1 || "$refusal" != "$QUORUM_REFUSAL"* ]]; then
+      exit "$code"
+    fi
+    if [[ ! -e "$WORKDIR/$name.replica-out" ]]; then
+      echo "produce_not_retried: every replica is up; refusal: $refusal" >> "$out"
+      exit "$code"
+    fi
+    if ! kill -0 "$leader" 2>/dev/null; then
+      echo "produce_not_retried: the leader (pid $leader) is gone; last refusal: $refusal" >> "$out"
+      exit "$code"
+    fi
+    gap="$(longest_ack_gap_ms "$acks" "$started" "$(wall_ms)")" || gap=unknown
+    # The floor as the client persisted it. An unreadable one is not zero.
+    floor="$(cat "$acked" 2>/dev/null)" || floor=""
+    if [[ ! "$floor" =~ ^[0-9]+$ || "$gap" == unknown ]]; then
+      echo "produce_gave_up: cannot read where to resume ($acked: '$floor', $acks: gap $gap); last refusal: $refusal" >> "$out"
+      exit "$PRODUCE_GAVE_UP"
+    fi
+    if [[ $retries -ge $PRODUCE_MAX_RETRIES || $gap -gt $PRODUCE_MAX_ACK_GAP_MS ]]; then
+      echo "produce_gave_up at floor $floor after $retries retries (at most $PRODUCE_MAX_RETRIES) and up to $gap ms without an acknowledgement (at most $PRODUCE_MAX_ACK_GAP_MS); last refusal: $refusal" >> "$out"
+      exit "$PRODUCE_GAVE_UP"
+    fi
+    retries=$((retries + 1))
+    echo "$retries" > "$WORKDIR/$name.retries"
+    echo "produce_retry $retries from floor $floor after: $refusal" >> "$out"
+    log "$name: retry $retries from the acknowledged floor $floor, after: $refusal"
+    # The attempt may have been acknowledging batches for a long time.
+    acked_at="$(tail -n 1 "$acks" | awk '{ printf "%d", $1 / 1000 }')"
+    [[ "${acked_at:-0}" -le "$sent" ]] || sent="$acked_at"
+    pause=$((sent + PRODUCE_RETRY_SPACING_MS - $(wall_ms)))
+    [[ $pause -ge 200 ]] || pause=200
+    sleep "$((pause / 1000)).$(printf %03d $((pause % 1000)))" &
+    wait "$!"
+    idle="$!"
+  done
+}
+
+# start_retrying_producer <name> <leader-pid> <acked-file> <records> <produce args...>
+# — produce sequences 0 to <records> in the background and set
+# RETRYING_PRODUCER_PID. The records, the sequence, the acked file, the ack log
+# and the request timeout are set here; the rest are the caller's. Its output
+# goes to logs/<name>.log.
+start_retrying_producer() {
+  local name="$1"
+  wall_ms > "$WORKDIR/$name.started"
+  echo 0 > "$WORKDIR/$name.retries"
+  produce_with_retries "$@" &
+  RETRYING_PRODUCER_PID=$!
+  echo "$RETRYING_PRODUCER_PID" >> "$WORKDIR/pids"
+}
+
+# stop_retrying_producer <name> <end-ms> — stop it, client included, hold the
+# stream to its bounds up to <end-ms> (wall_ms when the scenario ended it, by
+# killing the leader or here), and set PRODUCER_SUMMARY for the RESULT line.
+stop_retrying_producer() {
+  local name="$1" end="$2" code=0 gap retries last
+  kill -TERM "$RETRYING_PRODUCER_PID" 2>/dev/null || true
+  wait "$RETRYING_PRODUCER_PID" 2>/dev/null || code=$?
+  retries="$(cat "$WORKDIR/$name.retries" 2>/dev/null)" \
+    || fail "no retry count at $WORKDIR/$name.retries"
+  last="$(tail -n 1 "$WORKDIR/logs/$name.log" 2>/dev/null)" || last="no log at $WORKDIR/logs/$name.log"
+  gap="$(longest_ack_gap_ms "$WORKDIR/$name.acks" "$(cat "$WORKDIR/$name.started")" "$end")" \
+    || fail "no acknowledgement times at $WORKDIR/$name.acks"
+  # shellcheck disable=SC2034 # read by the scenarios
+  PRODUCER_SUMMARY="produce_retries=$retries longest_ack_gap_ms=$gap"
+  [[ $code -ne $PRODUCE_GAVE_UP ]] \
+    || fail "the producer ran into its bounds: $last"
+  # 143 is the TERM above. A stream that a refusal had ended before it, after
+  # the scenario's last look at the floor, was not stopped by the scenario.
+  if [[ $code -ne 143 && "$last" == *"produce rejected: "* \
+    && "$last" != "produce_not_retried: the leader "* ]]; then
+    fail "a refusal had ended the producer (status $code): $last"
+  fi
+  [[ $gap -le $PRODUCE_MAX_ACK_GAP_MS ]] \
+    || fail "no batch was acknowledged for $gap ms, over the $PRODUCE_MAX_ACK_GAP_MS ms a \
+transient refusal may cost ($retries retries; see $WORKDIR/logs/$name.log)"
 }
 
 # follower_committed_offset <n> — a follower's durable commit boundary, from

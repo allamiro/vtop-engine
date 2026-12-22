@@ -28,9 +28,10 @@ s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", int(sys.argv[1])))
 s.listen(1)
+open(sys.argv[2], "w").close()
 time.sleep(60)'
 spawn() { # <port>
-  python3 -c "$NODE" "$1" > /dev/null 2>&1 &
+  python3 -c "$NODE" "$1" "$DIR/listening" > /dev/null 2> "$DIR/node.err" &
   echo $!
 }
 # Started inside $(...), as start_node is: not a child of this shell, so its
@@ -40,8 +41,18 @@ node() { # <port> <pids-file>
   pid="$(spawn "$1")"
   echo "$pid" > "$2"
 }
+# The stand-in says itself when it listens. addresses_in_use cannot be asked:
+# it binds the port to find out, and a stand-in that binds in that moment is
+# the one that fails.
 await_bound() { # <address>
-  until [[ -n "$(addresses_in_use "$1")" ]]; do sleep 0.05; done
+  local deadline=$((SECONDS + 20))
+  until [[ -e "$DIR/listening" ]]; do
+    if [[ $SECONDS -ge $deadline ]]; then
+      echo "the stand-in does not listen on $1 after 20s: $(tail -n 1 "$DIR/node.err")" >&2
+      exit 1
+    fi
+    sleep 0.05
+  done
 }
 """
 

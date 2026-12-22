@@ -147,18 +147,21 @@ produce_until "$(emit_client_config_at_epoch "$EPOCH" 2)" "$(candidate_native_ad
   "$BATCH" "$WORKDIR/acked-second" "$(history_file produce-second)"
 BEFORE_LOAD=$((2 * BATCH))
 LOAD_ACKED="$WORKDIR/acked-load"
-"$VTOP_NODE" produce --client-config "$(emit_client_config_at_epoch "$EPOCH" 3)" \
-  --addr "$(candidate_native_addr "$LEADER")" --records 100000000 --batch "$BATCH" --rate "$RATE" \
-  --durability quorum --acked-file "$LOAD_ACKED" --history "$(history_file produce-load)" \
-  > "$WORKDIR/logs/produce-load.log" 2>&1 &
-LOAD=$!
-echo "$LOAD" >> "$WORKDIR/pids"
-await_acked_floor "$LOAD_ACKED" 500
+# Retried within bounds (lib.sh), and only once the broken replica is out
+# (replica_out below): from then on one missed metadata read at the other
+# follower refuses a batch. Before that a refusal is a finding.
+start_retrying_producer produce-load "${PIDS[LEADER]}" "$LOAD_ACKED" 100000000 \
+  --client-config "$(emit_client_config_at_epoch "$EPOCH" 3)" \
+  --addr "$(candidate_native_addr "$LEADER")" --batch "$BATCH" --rate "$RATE" \
+  --durability quorum --history "$(history_file produce-load)"
+LOAD=$RETRYING_PRODUCER_PID
+await_acked_floor "$LOAD_ACKED" 500 "$LOAD" "$WORKDIR/logs/produce-load.log"
 await_metric_at_least "$(metrics_of "$BROKEN")" vtop_broker_local_committed_offset 500 \
   "candidate $BROKEN must follow before it is broken"
 
 # --- 1. broken: it holds records and gets no session ----------------------------
 stop_node_gracefully "candidate $BROKEN" "${PIDS[BROKEN]}"
+replica_out produce-load
 OLD_DIR="$WORKDIR/data-candidate-$BROKEN"
 [[ -s "$OLD_DIR/fencing-epochs" ]] \
   || fail "no epoch journal at $OLD_DIR/fencing-epochs; this drill no longer breaks what it means to"
@@ -169,7 +172,7 @@ await_metric_equals "$(metrics_of "$BROKEN")" vtop_broker_epoch_history_broken 1
 await_log_line "$WORKDIR/logs/data-candidate-$LEADER-first.log" "has no epoch history this leader can compare" \
   "the leader must refuse the broken replica a session, and say so"
 STUCK="$(committed_at "$BROKEN")" || fail "candidate $BROKEN does not report its offset"
-await_acked_floor "$LOAD_ACKED" $(($(cat "$LOAD_ACKED") + MISSED))
+await_acked_floor "$LOAD_ACKED" $(($(cat "$LOAD_ACKED") + MISSED)) "$LOAD" "$WORKDIR/logs/produce-load.log"
 STILL="$(committed_at "$BROKEN")" || fail "candidate $BROKEN does not report its offset"
 [[ "$STILL" == "$STUCK" ]] \
   || fail "candidate $BROKEN went from $STUCK to $STILL with a broken history: it was given a session"
@@ -252,8 +255,7 @@ await_metric_equals "$(metrics_of "$BROKEN")" vtop_broker_epoch_history_broken 0
   "the repaired replica must not call its history broken"
 kill -0 "$LOAD" 2> /dev/null \
   || fail "the producer stopped during the repair: $(tail -3 "$WORKDIR/logs/produce-load.log")"
-kill -TERM "$LOAD"
-wait "$LOAD" 2> /dev/null || true
+stop_retrying_producer produce-load "$(wall_ms)"
 ACKED=$((BEFORE_LOAD + $(cat "$LOAD_ACKED")))
 # What the operator waits on (docs/operate/lost-replica-disk.md, step 7): the
 # replicas at one offset in one answer of `vtopctl node status`. The producer
@@ -272,7 +274,7 @@ while :; do
     || fail "vtopctl node status (exit $code) never showed every replica at the leader's offset, with $ACKED records acknowledged: $(cat "$WORKDIR/logs/node-status.log")"
   sleep 0.5
 done
-log "candidate $BROKEN is at the leader's offset $END by vtopctl node status; $ACKED records are acknowledged"
+log "candidate $BROKEN is at the leader's offset $END by vtopctl node status; $ACKED records are acknowledged; $PRODUCER_SUMMARY"
 
 # --- 4. it leads -------------------------------------------------------------------
 # The other follower is paused until the repaired one holds the lease, or it
