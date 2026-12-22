@@ -14,7 +14,7 @@ use vtop_log::sim::{FaultPlan, SimStorage, TraceEntry, TraceKind};
 use vtop_log::{
     ActiveSegment, AppendOutcome, CatalogSegmentState, Durability, FetchedRecord, LogError,
     LogRecord, QuarantineReason, RangeLineage, SegmentConfig, SegmentDescriptor, SegmentReader,
-    SegmentSet, StartupCatalog, PRODUCER_SEQUENCE_WINDOW,
+    SegmentSet, StartupCatalog, VtopLogResult, PRODUCER_SEQUENCE_WINDOW,
 };
 
 const SEED: u64 = 0x5eed_0093;
@@ -1220,5 +1220,298 @@ fn sweep_roll_under_full_disk(build: &dyn Fn(&Env) -> SegmentSet) {
             .unwrap_or_else(|| panic!("the range disappeared ({context})"));
         assert_eq!(reopened.next_offset(), resumed_to, "{context}");
         read_back(&mut reopened, &format!("{context}, reopened"));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RangeFormat {
+    V1,
+    V2,
+}
+
+fn range_descriptor_v2() -> vtop_log::SegmentDescriptorV2 {
+    vtop_log::SegmentDescriptorV2 {
+        base_offset: 0,
+        ..descriptor_v2()
+    }
+}
+
+/// What a data node does at every start: finish a first segment an earlier
+/// start left unfinished, then open the range, or create its first segment
+/// when there is none.
+fn start_range(env: &Env, format: RangeFormat) -> VtopLogResult<SegmentSet> {
+    let root = Path::new(ROOT);
+    match format {
+        RangeFormat::V1 => {
+            SegmentSet::finish_creation_in(env, root, &range_descriptor(), range_config())?
+        }
+        RangeFormat::V2 => {
+            SegmentSet::finish_creation_v2_in(env, root, &range_descriptor_v2(), config_v2())?
+        }
+    };
+    if let Some(set) = SegmentSet::open_in(env, root)? {
+        return Ok(set);
+    }
+    match format {
+        RangeFormat::V1 => SegmentSet::create_in(env, root, range_descriptor(), range_config()),
+        RangeFormat::V2 => SegmentSet::create_v2_in(env, root, range_descriptor_v2(), config_v2()),
+    }
+}
+
+/// How a start of a range was interrupted.
+#[derive(Clone, Copy, Debug)]
+enum StartFault {
+    /// Power lost before the operation: nothing unsynced survives.
+    PowerLossBefore(u64),
+    /// Power lost inside a write, which reaches the disk cut at a byte.
+    PowerLossDuringWrite { op: u64, byte_cut: usize },
+    /// The process killed before the operation: the page cache survives, so
+    /// the next start sees bytes that were written but never synced.
+    KilledBefore(u64),
+}
+
+const FIRST_START_RECORDS: u64 = 2;
+
+fn append_range_record(set: &mut SegmentSet, sequence: u64) -> VtopLogResult<()> {
+    set.append_group(
+        &[range_record(sequence)],
+        Durability::Fsync,
+        Uuid::from_u128(1000 + u128::from(sequence)),
+    )
+    .map(|_| ())
+}
+
+/// Create the first segment and append to it, returning how many records were
+/// acknowledged before the fault.
+fn first_start(env: &Env, format: RangeFormat) -> u64 {
+    let Ok(mut set) = start_range(env, format) else {
+        return 0;
+    };
+    (0..FIRST_START_RECORDS)
+        .take_while(|sequence| append_range_record(&mut set, *sequence).is_ok())
+        .count() as u64
+}
+
+/// Run `start` under `fault`, leaving the disk as the next start finds it.
+fn interrupt<T>(sim: &SimStorage, fault: StartFault, start: impl FnOnce() -> T) -> T {
+    sim.set_fault(match fault {
+        StartFault::PowerLossBefore(op) => FaultPlan::CrashBefore(op),
+        StartFault::PowerLossDuringWrite { op, byte_cut } => {
+            FaultPlan::CrashDuringWrite { op, byte_cut }
+        }
+        // Every operation from here on fails, so the process gets nothing
+        // more done, cleanup included, and nothing it wrote is dropped.
+        StartFault::KilledBefore(op) => FaultPlan::FailOpsFrom {
+            op,
+            kind: std::io::ErrorKind::Other,
+        },
+    });
+    let outcome = start();
+    if matches!(fault, StartFault::KilledBefore(_)) {
+        sim.set_fault(FaultPlan::None);
+    } else {
+        assert!(sim.has_crashed(), "{fault:?} did not trigger");
+        sim.reboot();
+    }
+    outcome
+}
+
+fn interrupted_first_start(format: RangeFormat, fault: StartFault) -> (SimStorage, Env, u64) {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(ROOT));
+    let env = sim.env(SEED);
+    let acked = interrupt(&sim, fault, || first_start(&env, format));
+    (sim, env, acked)
+}
+
+/// The next start must open the range, with every acknowledged record in it,
+/// and the range must take new records. Refusing to open is a failure: nothing
+/// but an operator gets a refused node running again.
+fn assert_next_start_opens(
+    sim: &SimStorage,
+    env: &Env,
+    format: RangeFormat,
+    acked: u64,
+    context: &str,
+) {
+    let mut set = start_range(env, format)
+        .unwrap_or_else(|error| panic!("the range must reopen ({context}): {error}"));
+    let next = set.next_offset();
+    assert!(
+        (acked..=FIRST_START_RECORDS).contains(&next),
+        "{acked} record(s) were acknowledged and the range reopened at {next} ({context})"
+    );
+    append_range_record(&mut set, next)
+        .unwrap_or_else(|error| panic!("the reopened range takes no record ({context}): {error}"));
+    let batch = set
+        .fetch_through(0, usize::MAX, usize::MAX, next + 1)
+        .unwrap();
+    let read: Vec<_> = batch
+        .records
+        .iter()
+        .map(|fetched| (fetched.offset, fetched.record.clone()))
+        .collect();
+    let expected: Vec<_> = (0..=next)
+        .map(|sequence| (sequence, range_record(sequence)))
+        .collect();
+    assert_eq!(read, expected, "{context}");
+    let catalog = discover_read_only(sim, env, context);
+    assert!(
+        catalog.quarantined.is_empty(),
+        "{:?} ({context})",
+        catalog.quarantined
+    );
+}
+
+/// Every point at which the storage operations in `trace` can be interrupted,
+/// with the byte cuts of the writes chosen by `cuts`.
+fn faults_in(trace: &[TraceEntry], cuts: impl Fn(usize) -> Vec<usize>) -> Vec<StartFault> {
+    let mut faults = Vec::new();
+    for entry in trace {
+        faults.push(StartFault::PowerLossBefore(entry.index));
+        faults.push(StartFault::KilledBefore(entry.index));
+        if entry.kind == TraceKind::HandleWrite {
+            faults.extend(cuts(entry.len as usize).into_iter().map(|byte_cut| {
+                StartFault::PowerLossDuringWrite {
+                    op: entry.index,
+                    byte_cut,
+                }
+            }));
+        }
+    }
+    faults
+}
+
+/// Every point at which the first start of a range can be interrupted.
+fn first_start_faults(format: RangeFormat, cuts: impl Fn(usize) -> Vec<usize>) -> Vec<StartFault> {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(ROOT));
+    assert_eq!(
+        first_start(&sim.env(SEED), format),
+        FIRST_START_RECORDS,
+        "the clean run must finish"
+    );
+    faults_in(&sim.trace(), cuts)
+}
+
+/// Safety: no acknowledged record is lost. Liveness: a range whose first
+/// start was interrupted anywhere, at any byte, OPENS on the next start.
+/// Crash-recovery process, honest storage that keeps what it synced.
+#[test]
+fn sim_a_range_reopens_after_its_first_start_is_interrupted_anywhere() {
+    for format in [RangeFormat::V1, RangeFormat::V2] {
+        for fault in first_start_faults(format, |len| (0..=len).collect()) {
+            let (sim, env, acked) = interrupted_first_start(format, fault);
+            let context = format!("{format:?} {fault:?} seed={SEED:#x}");
+            assert_next_start_opens(&sim, &env, format, acked, &context);
+        }
+    }
+}
+
+/// The same, with the start that follows the interrupted one interrupted too,
+/// in all the same ways: what repairs a half-made first segment must itself
+/// survive being cut short. Last, power is lost right after a repair that
+/// finished: what it published must rest on what is on the disk.
+#[test]
+fn sim_a_range_reopens_after_the_repair_of_its_first_segment_is_interrupted_too() {
+    let cuts = |len: usize| vec![0, 1, len / 2, len - 1, len];
+    for format in [RangeFormat::V1, RangeFormat::V2] {
+        for first in first_start_faults(format, cuts) {
+            let context = format!("{format:?} {first:?} seed={SEED:#x}");
+            let (sim, env, acked) = interrupted_first_start(format, first);
+            let restart_begins = sim.op_count();
+            start_range(&env, format)
+                .map(drop)
+                .unwrap_or_else(|error| panic!("the range must reopen ({context}): {error}"));
+            let restart: Vec<_> = sim
+                .trace()
+                .into_iter()
+                .filter(|entry| entry.index >= restart_begins)
+                .collect();
+            sim.crash();
+            sim.reboot();
+            assert_next_start_opens(
+                &sim,
+                &env,
+                format,
+                acked,
+                &format!("{context}, then power loss after the repair"),
+            );
+
+            for second in faults_in(&restart, cuts) {
+                let (sim, env, acked) = interrupted_first_start(format, first);
+                // Whether this start got as far as opening does not matter;
+                // the next one has to.
+                let _ = interrupt(&sim, second, || start_range(&env, format).map(drop));
+                assert_next_start_opens(
+                    &sim,
+                    &env,
+                    format,
+                    acked,
+                    &format!("{context}, then {second:?}"),
+                );
+            }
+        }
+    }
+}
+
+/// A roll killed before it synced its successor's header leaves a header that
+/// reads back whole from the page cache and is on no disk. Repairing it must
+/// not make the commit boundary durable first: power lost right after would
+/// leave a boundary that vouches for a segment with no header, which nothing
+/// repairs.
+#[test]
+fn sim_a_repaired_successor_header_reaches_the_disk_before_its_boundary() {
+    let killed_roll = || {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(ROOT));
+        let env = sim.env(SEED);
+        let mut set =
+            SegmentSet::create_in(&env, Path::new(ROOT), range_descriptor(), range_config())
+                .unwrap();
+        append_range_record(&mut set, 0).unwrap();
+        let roll_starts = sim.op_count();
+        (sim, env, set, roll_starts)
+    };
+    let successor = Path::new(ROOT).join(format!("{}.active", vtop_log::segment_stem(1)));
+    let header_sync = {
+        let (sim, _, mut set, roll_starts) = killed_roll();
+        set.roll(Uuid::from_u128(2)).unwrap();
+        sim.trace()
+            .into_iter()
+            .find(|entry| {
+                entry.index >= roll_starts
+                    && entry.kind == TraceKind::HandleSyncData
+                    && entry.path == successor
+            })
+            .expect("a roll syncs its successor's header")
+            .index
+    };
+
+    for step in 0_u64.. {
+        let context = format!("power loss at step {step} of the reopen seed={SEED:#x}");
+        let (sim, env, mut set, _) = killed_roll();
+        sim.set_fault(FaultPlan::FailOpsFrom {
+            op: header_sync,
+            kind: std::io::ErrorKind::Other,
+        });
+        assert!(set.roll(Uuid::from_u128(2)).is_err(), "{context}");
+        drop(set);
+        sim.set_fault(FaultPlan::CrashBefore(sim.op_count() + step));
+        let reopened = SegmentSet::open_in(&env, Path::new(ROOT)).map(drop);
+        let finished = !sim.has_crashed();
+        if finished {
+            reopened.unwrap_or_else(|error| panic!("the roll must be repaired: {error}"));
+            break;
+        }
+        sim.reboot();
+        match SegmentSet::open_in(&env, Path::new(ROOT)) {
+            Ok(Some(set)) => assert_eq!(set.next_offset(), 1, "{context}"),
+            Ok(None) => panic!("the range disappeared ({context})"),
+            // The successor's name never reached the disk: a sealed range
+            // with no tail, which its writer continues.
+            Err(LogError::TailSealedWithoutSuccessor { .. }) => {}
+            Err(error) => panic!("the range must reopen ({context}): {error}"),
+        }
     }
 }
