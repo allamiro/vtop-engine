@@ -611,9 +611,11 @@ repeats it now and then while it lasts. Until the write succeeds the replica
 refuses appends and fences with a retryable error, gives no vote and cannot
 become leader; if it leads, it refuses produce requests, and it refuses to be
 the source of a `vtopctl node repair`. It retries the write about once a
-second by itself, also on a leader that nobody writes to. A restart is
-harmless and does not help: the node starts on a full disk and waits the same
-way.
+second by itself, also on a leader that nobody writes to. Only a follower
+without metadata leases (a static range) waits for the next record or fence, so
+on an idle range its gauge can stay at 1 after there is room; nothing is at
+risk meanwhile. A restart is harmless and does not help: the node starts on a
+full disk and waits the same way.
 
 **What to check.** Free space on the replica's data directory, and the error in
 the WARN line. `No space left on device` is the usual one; an I/O error means a
