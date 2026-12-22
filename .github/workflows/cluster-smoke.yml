@@ -14,6 +14,11 @@ name: cluster smoke
 # still take its final evidence. That path ends a seven-day run, so it is
 # exercised here rather than for the first time there.
 #
+# Then the operator repair drill (scripts/live-chaos/soak/repair-drill.sh), on
+# a cluster of its own: a replica whose epoch history is marked broken is
+# rebuilt with the runbook's `vtopctl node repair` while the range serves, and
+# must rejoin, catch up and then lead with every acknowledged record.
+#
 # Before this workflow the smoke ran only by hand: one of the three full runs
 # recorded when the soak was built (#881) passed, the causes of the other two
 # were fixed (#886, #887, #888), and no run since was recorded. This records
@@ -30,8 +35,8 @@ name: cluster smoke
 #                 for it here; ci.yml's live-chaos job is the per-PR gate.
 #
 # Expected duration: a release build of vtop-node and vtopctl (about 15
-# minutes cold, a few with the cache), about 15 minutes of smoke and about 10
-# of the dead-node drill.
+# minutes cold, a few with the cache), about 15 minutes of smoke, about 10
+# of the dead-node drill and a few of the repair drill.
 on:
   schedule:
     - cron: "53 1 * * *"
@@ -55,13 +60,14 @@ jobs:
   smoke:
     name: cluster smoke (smoke profile, release binaries)
     runs-on: ubuntu-24.04
-    # The build, the smoke step's own 45 minutes, the drill's 25, and the
-    # summaries and uploads.
-    timeout-minutes: 115
+    # The build, the smoke step's own 45 minutes, the drills' 25 and 15, and
+    # the summaries and uploads.
+    timeout-minutes: 130
     # How each part ended, for the nightly alert.
     outputs:
       smoke: ${{ steps.smoke.outcome }}
       drill: ${{ steps.drill.outcome }}
+      repair: ${{ steps.repair.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -207,6 +213,48 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The runbook's repair of a replica whose epoch history broke. Its own
+      # cluster, not the soak's: the soak must not repair what it is there to
+      # report.
+      - name: Run the operator repair drill
+        id: repair
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
+        timeout-minutes: 15
+        env:
+          CHAOS_PROFILE: release
+          RUN_DIR: ${{ runner.temp }}/cluster-smoke/repair
+        run: |
+          set -euo pipefail
+          scripts/live-chaos/soak/repair-drill.sh "$RUN_DIR" 2>&1 | tee "$RUNNER_TEMP/cluster-smoke/repair-drill.txt"
+
+      - name: The repair drill's result in the run summary
+        if: ${{ !cancelled() && steps.repair.outcome != 'skipped' }}
+        env:
+          OUTCOME: ${{ steps.repair.outcome }}
+          OUT: ${{ runner.temp }}/cluster-smoke/repair-drill.txt
+        run: |
+          set -uo pipefail
+          {
+            echo
+            echo "Operator repair drill (a replica with a broken epoch history is rebuilt from the leader, rejoins, and then leads): **$OUTCOME**"
+            echo
+            echo '```'
+            grep '^\[repair-drill\]' "$OUT" || echo "no result; see the step's log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the repair drill's logs
+        if: always() && steps.repair.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-smoke-repair-drill
+          path: |
+            ${{ runner.temp }}/cluster-smoke/repair-drill.txt
+            ${{ runner.temp }}/cluster-smoke/repair/history/
+            ${{ runner.temp }}/cluster-smoke/repair/logs/
+          if-no-files-found: error
+          retention-days: 14
+
   # A nightly failure mails only whoever last edited the schedule, so it
   # comments on #727, the issue this smoke is evidence for, instead. It never
   # opens an issue of its own.
@@ -226,11 +274,13 @@ jobs:
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SMOKE: ${{ needs.smoke.outputs.smoke }}
           DRILL: ${{ needs.smoke.outputs.drill }}
+          REPAIR: ${{ needs.smoke.outputs.repair }}
         run: |
           set -euo pipefail
           failed=()
           [ "$SMOKE" != failure ] || failed+=("the smoke run")
           [ "$DRILL" != failure ] || failed+=("the dead-node drill (the soak did not stop early as it must)")
+          [ "$REPAIR" != failure ] || failed+=("the operator repair drill (the runbook's node repair)")
           [ "${#failed[@]}" -gt 0 ] || failed+=("the build, the setup or an upload")
           what="$(printf '%s; ' "${failed[@]}")"
           gh issue comment 727 --body "The nightly cluster smoke job failed in: ${what%; }. $RUN"
