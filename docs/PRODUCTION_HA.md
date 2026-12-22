@@ -1351,7 +1351,8 @@ major, from the images pinned in `postgres-matrix.yml`.
 - Distributed-SQL backup policy.                                 [PROPOSED]
 - Restore drill against a ledger of production size, a Kafka source (whose
   offsets live in the broker), a source that deletes after commit, and the
-  metadata tier.                                                 [PROPOSED]
+  metadata tier (until then: do not restore an older copy of it, see
+  "The metadata tier" in Backup and recovery).                   [PROPOSED]
 ```
 
 ---
@@ -1601,8 +1602,13 @@ Short procedures now; expand into a full ops runbook before go-live.
       together. If `fencing_epoch` in a replica's configuration is above
       metadata's epoch for the range, lower it to that epoch and restart the
       replica. If it is not, metadata was replaced by an older or a new copy
-      while the replicas ran; restore the metadata they followed. The same two
-      steps end a shorter gap sooner.
+      while the replicas ran. Stop the data nodes: from an older copy the same
+      epochs are granted a second time, and acknowledged records can be lost.
+      Bring back the metadata the replicas followed, and read
+      [The metadata tier](operate/backup-and-recovery.md#the-metadata-tier)
+      before you start a data node again. A shorter gap has the same two
+      causes. With the second one, stop the data nodes too and do not wait for
+      the campaigns to close it.
     - If the replicas' answers promised a majority and the campaign did not get
       it, as with a replica that keeps crashing at start, the next such answers
       must last for one lease lifetime first, doubling each time. A replica that

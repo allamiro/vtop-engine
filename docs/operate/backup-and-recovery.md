@@ -5,7 +5,10 @@ without help is a lost ledger or lost objects, so those are what you back up.
 This page gives the commands for backing up and restoring the ledger on SQLite
 and on PostgreSQL, the recovery targets, and the drill that CI runs against
 each procedure and what it measured. When there is no backup, or the bucket or
-a whole region is lost, see [Disaster recovery](disaster-recovery.md).
+a whole region is lost, see [Disaster recovery](disaster-recovery.md). The
+metadata nodes of the cluster plane are a different case: putting back an older
+copy of them can lose acknowledged records, so read
+[The metadata tier](#the-metadata-tier) first.
 
 ## What the engine recovers by itself
 
@@ -382,6 +385,118 @@ audit trail's hash chain, which a restore must leave unbroken. Keep the row
 count and last link it prints: a chain cannot show rows removed from its end
 ([Auditing](auditing.md)).
 
+## The metadata tier
+
+This section is about the cluster plane: the metadata nodes (`vtop-node meta`,
+or the metadata role of a `vtop-node node`) and the data nodes they serve. It
+holds for every release up to v0.12.5 and for `main`.
+
+!!! warning "Do not restore the metadata tier from a backup if anything else is possible"
+    An older copy can lose acknowledged records, without an error. There is no
+    tested procedure for it. This section was written from the code. Nothing in
+    it was run on a cluster.
+
+### When you do not need a backup
+
+| What is lost | What to do |
+|---|---|
+| One metadata voter of three | The other two hold everything. Replace the voter by a new node with a new id: `vtopctl meta add-learner`, then `vtopctl meta change-membership`. The steps are under [VtopMetaRaftStopped](runbooks.md#vtopmetaraftstopped). Do not put an older copy of its directory back: like an empty one, it has forgotten what the voter confirmed |
+| Two of three are down, and their disks are intact | Start them on the disks they have |
+| A data node's disk | [A replica's disk was lost](lost-replica-disk.md) |
+
+Only when a majority of the voters has lost its disks for good is nothing left
+but a copy. `vtopctl` has no command that continues with the voters that remain.
+
+### What an older copy no longer knows
+
+Each time a node takes the leadership of a range, metadata gives it the next
+number, the *fencing epoch*. Every replica stores which epoch wrote which part
+of its log. When two replicas differ, those numbers decide which records are
+kept. That works only because no number is ever given twice.
+
+An older copy has forgotten everything since it was made:
+
+- **The epochs granted since.** Metadata counts on from the old number and
+  grants the same epochs a second time. A replica refuses an epoch lower than
+  its own, and accepts one that is equal. So a second leader can write under an
+  epoch that an earlier leader already used. The replicas then see the same
+  number at the same place, take two different records for the same one, and
+  report no difference. If the wrong one is used later, an acknowledged record
+  is gone.
+- **Changes to a range's replica set.** Metadata names the old members again. A
+  majority of the old set can be nodes that lack the newest records.
+- **What each promotion proved**, and that a range has acknowledged records at
+  all. A new leader is held to both.
+- **That an override was used.** `vtopctl node promote-unproven` can be used
+  once. A copy made between the command and its use holds it as unused.
+- **Topics, node registrations and consumer group positions** that are newer
+  than the copy. A group that keeps its positions in metadata reads records
+  again.
+
+The data nodes do not stop this. A node that wants to lead asks for one epoch
+after the other until the replicas accept, and the first one they accept can be
+a number that was already used. From v0.12.2 on a node does this only while the
+replicas are at most 256 epochs ahead. Further ahead it does not try, and logs an
+error that begins `replicas of this range hold a much newer epoch than metadata
+has granted`.
+
+### If a majority of the voters is really gone
+
+These steps keep what is there, and tell you whether the copy is too old. They
+do not make an old copy safe.
+
+1. **Note each replica's epoch while the data nodes still run.** On the
+   `/metrics` of every data node of the range, read
+   `vtop_broker_meta_fencing_epoch{topic,range}`, the newest epoch the node has
+   seen. It needs no metadata. If Prometheus scrapes the nodes, take the
+   highest value it ever stored, for every node that was ever a replica of the
+   range: a node that restarted since can show less. Do this for every range.
+2. **Stop every data node, before the restore.** A node that runs through the
+   restore acts at once on what the old copy says. On nodes that run both
+   roles, metadata must then be started alone (`vtop-node meta`), without the
+   data role.
+3. **Keep every disk as it is:** the data directories of all data nodes, and
+   the directories of all metadata voters, the survivor's too. Delete nothing,
+   repair nothing.
+4. **Restore the metadata directories** and start only the metadata nodes.
+   Whether voters started from copied directories form a working group was not
+   tested.
+5. **Compare, for every range.** This reads metadata only:
+
+   ```bash
+   vtopctl meta range-lease --config <meta client yaml> \
+     --topic-uuid <topic uuid> --range-uuid <range uuid>
+   ```
+
+   Compare its `fencing_epoch` with the highest number from step 1. Compare
+   the members that `vtopctl meta replica-set` prints with the set in the data
+   nodes' configuration.
+
+| What you find | What it means |
+|---|---|
+| A replica's epoch is higher than metadata's | The copy is too old. The next grants repeat numbers that were used. **Do not start the data nodes.** There is no tested way to continue |
+| They are equal | The next grant is a new number. What else changed since the copy was made is still missing, and nothing shows it. There is no tested way to continue here either |
+| Metadata's epoch is higher | The same as equal |
+| You could not read the epoch of a replica | You do not know. Treat it as higher |
+| The replica sets differ | The copy is from before a change of the set. **Do not start the data nodes** |
+
+In all of these cases, first look for a newer copy, or a voter's disk that can
+still be read. If there is none, keep the disks and
+[ask](../SUPPORT.md) before you start anything.
+
+**An idea from the code, not a procedure.** Metadata raises a range's epoch by
+one for each lease an operator's program grants, and asks no data node about it.
+So with all data nodes stopped, enough grants would bring the number above every
+replica's. Nobody has tried this. `vtopctl` has no command that grants a lease.
+It would restore the numbers only: the replica set, the override and the results
+of promotions stay as old as the copy.
+
+### Before you raise the feature level
+
+A raise cannot be undone, and an older copy of the metadata directories is not a
+way back from it, for the reasons above. Such a copy has forgotten nothing only
+if no data node ran, and no `vtopctl` command changed anything, since it was made.
+
 ## The drill
 
 [`scripts/restore-drill.sh`](https://github.com/allamiro/vtop-engine/blob/main/scripts/restore-drill.sh)
@@ -460,8 +575,8 @@ kept as a workflow artifact, and into the run's summary.
   removes bytes it has committed. A restore to a ledger older than a deletion
   cannot bring those bytes back from the source; the archive still holds the
   objects, and the `scrub` reads only batches a ledger or digest row names.
-- **The metadata tier.** `vtop-meta`'s own backup after a feature-level raise
-  is not part of this drill.
+- **The metadata tier.** No drill restores it, and restoring an older copy is
+  not safe: see [The metadata tier](#the-metadata-tier).
 - **Managed services.** A managed PostgreSQL has its own backup and
   point-in-time restore; use that, and run the checks above on the result.
 
@@ -478,4 +593,6 @@ by running the drill's procedure, not the script, on a copy of your ledger.
 Downgrades are not supported. Restoring a backup taken before an upgrade is
 the only way back; see [Upgrades](upgrades.md). That restore is this page's
 procedure, and `vtopctl migrate` after it brings the schema to the running
-release.
+release. It is the ledger's way back only. For the cluster plane's metadata
+nodes there is none that was tested, and an older copy of them can lose
+acknowledged records: see [The metadata tier](#the-metadata-tier).

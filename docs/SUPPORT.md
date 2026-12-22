@@ -60,7 +60,9 @@ such change and every one-way step. The
   working or are refused with a message and left unchanged
   ([downgrade](reference/compatibility.md#downgrade)). Nothing else is
   tested. Going back otherwise means a fresh directory, or a verified backup
-  taken before the upgrade ([Upgrades](operate/upgrades.md)).
+  taken before the upgrade ([Upgrades](operate/upgrades.md)). An older copy
+  of the metadata nodes is not such a backup: it
+  [can lose acknowledged records](operate/backup-and-recovery.md#the-metadata-tier).
 - **To 1.0 through the bridge release**, the last 0.x minor: upgrade to it
   first ([upgrade](reference/compatibility.md#upgrade)).
 

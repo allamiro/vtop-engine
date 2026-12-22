@@ -313,13 +313,13 @@ to a pair once the matrix records a downgrade result for it.
 - **After a feature level is raised,** a release that implements the raised
   level still opens the metadata tier's directories and takes writes, and
   the matrix and live-chaos scenario 22 test that for the previous release.
-  Going back to a release below the raised level is possible only by
-  restoring a backup taken before the raise. The ledger's restore is
-  documented and drilled
+  There is no tested way back to a release below the raised level, and
+  there is no export tool. The ledger's restore is documented and drilled
   ([#734](https://github.com/allamiro/vtop-engine/issues/734),
   [Backup and recovery](../operate/backup-and-recovery.md)); the metadata
-  tier's is not, so there is no tested way back to a release below a raised
-  level, and there is no export tool.
+  tier's is not, and a copy taken before the raise can lose acknowledged
+  records once data nodes ran after it
+  ([The metadata tier](../operate/backup-and-recovery.md#the-metadata-tier)).
 
 Today the matrix records downgrade results for these formats, against the
 **previous release** (the older releases down to v0.7.0 are run too, and
