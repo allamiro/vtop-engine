@@ -1,5 +1,6 @@
 use crate::env::Env;
 use crate::retention_intent::{RetentionIntent, RETENTION_INTENT_FILE};
+use crate::roll_intent::ROLL_INTENT_FILE;
 use crate::segment::{inspect_active_segment, inspect_sealed_segment, SegmentInspection};
 use crate::truncate_intent::{TruncateIntent, TRUNCATE_INTENT_FILE};
 use crate::{LogError, SegmentDescriptor, SegmentId, VtopLogResult};
@@ -423,10 +424,16 @@ fn interrupted_atomic_write(name: &str) -> bool {
     if !canonical {
         return false;
     }
-    // The two range-level markers are single fixed names, so their scratch
+    // The range-level markers are single fixed names, so their scratch
     // files are matched exactly — a suffix match would sweep an unrelated
     // `.notes.retention-intent.<uuid>.tmp`, which is nobody's scratch file.
-    if target == TRUNCATE_INTENT_FILE || target == RETENTION_INTENT_FILE {
+    if [
+        TRUNCATE_INTENT_FILE,
+        RETENTION_INTENT_FILE,
+        ROLL_INTENT_FILE,
+    ]
+    .contains(&target)
+    {
         return true;
     }
     [

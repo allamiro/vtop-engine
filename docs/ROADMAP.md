@@ -1957,6 +1957,28 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     Before, it appended the change and waited.
   - No config key, schema marker or wire frame changes.
 
+- **A data node that stopped while it rolled a segment starts again (#727).**
+  A node that was killed, or lost power, after it sealed the newest segment and
+  before the next one existed refused to start, with "its tail was sealed
+  without a successor", because deleted segment files leave the same
+  directory. A roll now writes a small file, `range.roll-intent`, into the
+  range's data directory before it seals the segment and removes it when the
+  next one exists. The next start finds the file and finishes the roll. Without
+  it, or with one that is damaged or from another roll, the node still refuses,
+  and says which.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Order.** None. An older release starts beside the file and ignores it.
+  - **Before going back to v0.12.x or earlier**, stop the data node and look
+    for `range.roll-intent` in its data directory. If it is there, a roll was
+    interrupted: start v0.13.0 once more, which finishes the roll and removes
+    the file, and stop it again. If you cannot do that, delete the file. An
+    older release never removes it, and after records were written there it is
+    wrong: if the newest segment's files are lost later, v0.13.0 would take
+    that for an interrupted roll and start without those records.
+  - **Never delete a `.active` file to make a node start.** One that is longer
+    than its header holds records.
+
 ---
 
 ## Versioning

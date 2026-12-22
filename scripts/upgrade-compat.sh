@@ -270,9 +270,34 @@ if [[ -n "${UPGRADE_STOP_AFTER_OLD:-}" ]]; then
   exit 0
 fi
 
+# The current build marks a segment roll in flight with a file that older
+# releases do not know (#727). A node stopped there and put back on one must
+# still start, so the old binary opens its own directory once more with one in
+# it. Standalone, as in phase 2, and not as the leader: one that has only
+# ever led serves nothing after a restart until its next quorum write, with or
+# without the file. This says nothing else about downgrades. The file then
+# stays for the current build, which must take it away.
+if [[ "$PROFILE" != legacy ]]; then
+  for dir in "$DATA_DIR" "$FOLLOWER_DIR"; do
+    printf 'VTOPLIN1' > "$dir/range.roll-intent"
+    printf 'VTOPLIN1' > "$dir/.range.roll-intent.00000000-0000-4000-8000-000000000727.tmp"
+  done
+  OLD_FOLLOWER_PID="$(start_node "$NODE_BIN" "$OLD_FOLLOWER_CFG" "old-follower-with-marker")"
+  OLD_PID="$(start_node "$NODE_BIN" "$NEW_CFG" "old-node-with-marker")"
+  "$CLIENT_BIN" verify --client-config "$CLIENT_CFG" --addr "127.0.0.1:$NATIVE_PORT" \
+    --expect-at-least "$RECORDS" > "$WORKDIR/logs/old-verify-with-marker.log" 2>&1 \
+    || fail "$OLD_LABEL does not serve beside a roll marker: \
+$(tail -3 "$WORKDIR/logs/old-verify-with-marker.log")"
+  kill_hard "$OLD_PID"
+  kill_hard "$OLD_FOLLOWER_PID"
+  log "$OLD_LABEL starts and serves beside a roll marker it does not know"
+fi
+
 # --- phase 2: the current build must open that directory ---------------------
 NEW_PID="$(start_node "$NEW_BIN" "$NEW_CFG" "new-node")"
 log "current build opened the $OLD_LABEL directory and reported ready"
+[[ ! -e "$DATA_DIR/range.roll-intent" ]] \
+  || fail "the current build left a roll marker beside a tail"
 if grep -qi "quarantin" "$WORKDIR/logs/new-node.log"; then
   fail "the current build quarantined artifacts from a $OLD_LABEL directory: \
 $(grep -i quarantin "$WORKDIR/logs/new-node.log" | head -2)"

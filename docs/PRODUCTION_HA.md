@@ -1836,10 +1836,23 @@ Short procedures now; expand into a full ops runbook before go-live.
   that directory, or if it answers "no repair copied anything", repair into
   another new, empty one.
 - **A data node refuses to start: "its tail was sealed without a successor".**
-  The node stopped while it was closing one segment and opening the next, or
-  someone deleted the newest segment's files. The directory looks the same in
-  both cases, so the node stays down. Rebuild it from the range's leader as
-  above; that is right in both cases.
+  The newest segment's files are gone. A node that stops while it closes one
+  segment and opens the next leaves a `range.roll-intent` file and finishes the
+  work at its next start, so without that file they were probably deleted. An
+  older release leaves no such file, and then the directory looks the same in
+  both cases. So it does after `vtop-node seal-active` on the newest segment.
+  Rebuild it from the range's leader as above; that is always right.
+
+  The error says so if there is a `range.roll-intent` file that does not help:
+
+  - *damaged or from a newer release*: the file cannot be read. If the node ran
+    a newer release before, start that release again; it can read the file.
+  - *from another roll*: the file is not about the segment that the log ends
+    with now. Segment files were deleted, or an older release ran here after the
+    file was written.
+
+  In both cases rebuild too. Do not delete the file to get past the error: the
+  node refuses the directory without it as well.
 
   Only if you are sure that no file was deleted, you can keep the directory
   instead, for example when the range has a single replica. With the node

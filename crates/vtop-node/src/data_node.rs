@@ -35,7 +35,7 @@ use vtop_broker::{
 use vtop_log::env::Env;
 use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, RecoveryReport, SegmentConfig, SegmentDescriptor,
-    SegmentSet,
+    SegmentSet, UnprovenRoll,
 };
 use vtop_protocol::RangeIdentity;
 
@@ -657,6 +657,54 @@ fn refuse_a_log_below_its_floor(
     ))
 }
 
+/// Open a range whose newest segment is sealed with nothing after it (#727).
+///
+/// The marker a roll leaves while it is under way proves that a crash did
+/// this, and the roll is finished. Deleting the newest segment's files leaves
+/// the same directory without the marker, or with one of another roll, and that
+/// stays refused.
+fn finish_interrupted_roll(
+    env: &Env,
+    data_dir: &Path,
+    range: &RangeIdentity,
+    error: &vtop_log::LogError,
+) -> Result<SegmentSet, String> {
+    let set = SegmentSet::finish_interrupted_roll_in(env, data_dir)
+        .map_err(|problem| format!("{error}, and finishing the roll failed: {problem}"))?
+        .map_err(|unproven| {
+            let marker = data_dir.join("range.roll-intent");
+            let marker = marker.display();
+            let why = match unproven {
+                UnprovenRoll::NoMarker => format!(
+                    "There is no {marker}, which a crash in the middle of a roll leaves, so \
+                     nothing shows that a crash caused this"
+                ),
+                UnprovenRoll::UnreadableMarker => format!(
+                    "{marker} is there, but it is damaged or from a newer release, so it does not \
+                     show that a crash caused this"
+                ),
+                UnprovenRoll::MarkerOfAnotherRoll => format!(
+                    "{marker} is there, but it is from another roll: it does not name the segment \
+                     this log ends with, or not the offset where that segment ends. So it does \
+                     not show that a crash caused this"
+                ),
+            };
+            format!(
+                "{error}. {why}, and the newest segment's files may have been deleted, and their \
+                 records with them. (A crash in the middle of a roll under an older release \
+                 leaves the same.) {REBUILD_FROM_THE_LEADER}"
+            )
+        })?;
+    println!(
+        "interrupted_roll_finished range={} next_offset={} note=\"an earlier run stopped after it \
+         sealed a segment and before it created the next; the next one is created now, and no \
+         record is missing\"",
+        range_target(range),
+        set.next_offset()
+    );
+    Ok(set)
+}
+
 /// Open the range `data_dir` holds, or create its first segment when it holds
 /// none. True when the range was created.
 pub(crate) fn open_segments(
@@ -666,21 +714,21 @@ pub(crate) fn open_segments(
     range: &RangeIdentity,
 ) -> Result<(SegmentSet, bool), String> {
     let left_unfinished = first_segment.finish_creation(env, data_dir, range)?;
-    let opened = SegmentSet::open_in(env, data_dir).map_err(|error| match &left_unfinished {
-        Some(reason) => format!("{error}. {reason}"),
-        // The directory does not say which of the two happened.
-        None if matches!(error, vtop_log::LogError::TailSealedWithoutSuccessor { .. }) => format!(
-            "{error}. A crash while the range was changing segments leaves this, and then nothing \
-             is missing. Deleting the newest segment's files leaves it too, and then their records \
-             are gone. {REBUILD_FROM_THE_LEADER}"
-        ),
-        // Files that do not belong together, or a gap between segments.
-        None if matches!(error, vtop_log::LogError::InvalidDescriptor(_)) => format!(
-            "{error}. If segment files were deleted here, their records are gone, and deleting \
-             what is left of those segments would only hide that. {REBUILD_FROM_THE_LEADER}"
-        ),
-        None => error.to_string(),
-    })?;
+    let opened = match SegmentSet::open_in(env, data_dir) {
+        Err(error @ vtop_log::LogError::TailSealedWithoutSuccessor { .. }) => {
+            Some(finish_interrupted_roll(env, data_dir, range, &error)?)
+        }
+        opened => opened.map_err(|error| match &left_unfinished {
+            Some(reason) => format!("{error}. {reason}"),
+            // Files that do not belong together, or a gap between segments.
+            None if matches!(error, vtop_log::LogError::InvalidDescriptor(_)) => format!(
+                "{error}. If segment files were deleted here, their records are gone, and \
+                 deleting what is left of those segments would only hide that. \
+                 {REBUILD_FROM_THE_LEADER}"
+            ),
+            None => error.to_string(),
+        })?,
+    };
     if let Some(set) = opened {
         refuse_a_log_below_its_floor(env, data_dir, &set)?;
         return Ok((set, false));

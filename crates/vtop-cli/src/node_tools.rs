@@ -1086,8 +1086,8 @@ fn refuse_an_adopted_range(into: &Path) -> Result<(), String> {
          reported, another repair over this directory cannot close it: those \
          records are in the source's active segment, which never transfers. If that \
          repair ran with --seal-tail, start the replica against this directory and let \
-         it catch up; if it is then refused for a base-offset mismatch, the gap was too \
-         large to catch up. In that case, and whenever that repair ran without \
+         it catch up from the leader's log. If retention has removed what it lacks, the \
+         leader's log says so. In that case, and whenever that repair ran without \
          --seal-tail, run a fresh repair into an EMPTY directory with --seal-tail, \
          which seals the leader's tail so the copy reaches its position (#306). A copy \
          made without it may miss records this replica acknowledged.",
@@ -1566,13 +1566,11 @@ async fn repair(
     // without checking would be the most expensive kind of wrong answer.
     //
     // Only SEALED segments transfer — the active tail is still being appended
-    // to, so its bytes can be superseded by a truncation mid-copy. But the tail
-    // is bounded at 8 GiB by default while the leader's retransmission buffer
-    // is 8 MiB, a factor of a thousand. So the rebuilt replica starts at the
-    // end of the sealed prefix and the leader may be far beyond it, inside a
-    // tail that catch-up cannot replay. The replica restarts, is refused for a
-    // base-offset mismatch, and an operator who was told "repaired" has no
-    // reason to look here.
+    // to, so its bytes can be superseded by a truncation mid-copy. So the
+    // rebuilt replica starts at the end of the sealed prefix, and the leader
+    // may be far beyond it. The leader sends the rest from its log when the
+    // replica connects (#881), but not what retention removed meanwhile, and
+    // an operator who was told "repaired" has no reason to look here.
     //
     // The gap is measured and reported rather than assumed away. This asks the
     // source where it actually is instead of trusting the listing, because the
@@ -1752,11 +1750,11 @@ fn after_a_repair(from: &str, gap: u64, seal_tail: bool) -> String {
             "\nThe {gap} record(s) between this prefix and {from}'s current position are in its \
              ACTIVE segment, which does not transfer — a tail is still being appended to, so its \
              bytes can be superseded by a truncation mid-copy. The tail WAS sealed for this \
-             repair, so these records arrived after the seal. Starting the replica lets it \
-             replay them from the leader's retransmission buffer, which is bounded (8 MiB by \
-             default). If the gap exceeds it the replica is refused for a base-offset mismatch: \
-             run a FRESH repair into an empty directory with --seal-tail — this directory is \
-             adopted now, and a second repair over it is refused."
+             repair, so these records arrived after the seal. Start the replica: the leader \
+             sends them from its log. If the replica does not catch up, the leader's log says \
+             why; when retention has removed those records already, run a FRESH repair into an \
+             empty directory with --seal-tail — this directory is adopted now, and a second \
+             repair over it is refused."
         ),
         (gap, false) => format!(
             "\nwarning: this copy ends {gap} record(s) before {from}'s current position, and may \
@@ -1776,8 +1774,10 @@ fn after_an_unmeasured_repair(from: &str, next_offset: u64, seal_tail: bool) -> 
         format!(
             "The directory is repaired and servable. Do NOT repair it again — that would \
              re-download an intact prefix. Read {from}'s offset with `vtopctl node status` and \
-             compare it against {next_offset}, or start the replica: if the gap is too large it \
-             is refused for a base-offset mismatch rather than serving records it does not have."
+             compare it against {next_offset}, or start the replica: the leader sends it the \
+             records it lacks from its log. If the replica does not catch up, the leader's log \
+             says why; when retention has removed those records already, run a FRESH repair into \
+             an empty directory with --seal-tail."
         )
     } else {
         format!(

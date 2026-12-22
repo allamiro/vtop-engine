@@ -33,10 +33,11 @@ use crate::catalog::unfinished_first_segment;
 use crate::env::Env;
 use crate::producer_snapshot::ProducerSnapshot;
 use crate::retention_intent::{RetainedSegment, RetentionIntent, RETENTION_INTENT_FILE};
+use crate::roll_intent::{RollIntent, ROLL_INTENT_FILE};
 use crate::segment::{
-    finish_first_segment, io_error, rewrite_empty_header_in_place, roll_in_with, segment_stem,
-    write_atomic, ActiveSegment, FirstSegmentHeader, SegmentReader, SuccessorConfig,
-    UnfinishedCreation,
+    finish_first_segment, io_error, remove_roll_intent, rewrite_empty_header_in_place,
+    roll_in_with, segment_stem, write_atomic, ActiveSegment, FirstSegmentHeader, SegmentReader,
+    SuccessorConfig, UnfinishedCreation,
 };
 use crate::truncate_intent::{DoomedSegment, TruncateIntent, TRUNCATE_INTENT_FILE};
 use crate::{
@@ -536,6 +537,118 @@ fn repair_roll_window_successor(env: &Env, catalog: &StartupCatalog) -> VtopLogR
     )
 }
 
+/// Why a range without a tail was not taken for one whose roll a crash
+/// interrupted (#727). Its newest segment may have been deleted instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnprovenRoll {
+    /// No roll left its marker here.
+    NoMarker,
+    /// The marker is damaged, or was written by a newer release.
+    UnreadableMarker,
+    /// The marker is of another roll: it names another segment than the one
+    /// the log ends with, or another end for it.
+    MarkerOfAnotherRoll,
+}
+
+/// The marker of a roll that did not finish. One that cannot be read proves
+/// nothing, exactly like none.
+fn pending_roll(env: &Env, directory: &Path) -> VtopLogResult<Result<RollIntent, UnprovenRoll>> {
+    let marker = directory.join(ROLL_INTENT_FILE);
+    if !env
+        .storage
+        .exists(&marker)
+        .map_err(|source| io_error(&marker, source))?
+    {
+        return Ok(Err(UnprovenRoll::NoMarker));
+    }
+    let bytes = env
+        .storage
+        .read(&marker)
+        .map_err(|source| io_error(&marker, source))?;
+    Ok(RollIntent::decode(&bytes).map_err(|_| UnprovenRoll::UnreadableMarker))
+}
+
+/// The segment `roll` was sealing, if the range ends in exactly that one, with
+/// no tail after it. The successor then never took a record, as long as no
+/// older release wrote here since: see [`crate::roll_intent`].
+fn segment_the_roll_sealed<'a>(
+    roll: &RollIntent,
+    catalog: &'a StartupCatalog,
+) -> Option<&'a crate::CatalogEntry> {
+    let has_tail = catalog
+        .entries
+        .iter()
+        .any(|entry| entry.state == CatalogSegmentState::Active);
+    if has_tail {
+        return None;
+    }
+    catalog
+        .entries
+        .iter()
+        .max_by_key(|entry| entry.next_offset)
+        .filter(|last| {
+            last.descriptor.segment_id == roll.sealing && last.next_offset == roll.successor_base
+        })
+}
+
+/// Remove a successor that an interrupted roll left without a commit boundary
+/// and that [`repair_roll_window_successor`] could not explain: a header cut
+/// so near its end that its own bytes do not prove it was never whole (#410).
+/// The marker says that no record was ever stored in it.
+///
+/// An older release ignores the marker and may have stored records there since
+/// it was written, so a file that is more than a broken header stays. So does
+/// one beside a producer snapshot that does not decode: the range is refused
+/// for that anyway, and both files are evidence.
+fn discard_unfinished_successor(
+    env: &Env,
+    directory: &Path,
+    catalog: &StartupCatalog,
+    roll: Option<&RollIntent>,
+) -> VtopLogResult<bool> {
+    let (Some(roll), [bundle]) = (roll, catalog.quarantined.as_slice()) else {
+        return Ok(false);
+    };
+    let stem = segment_stem(roll.successor_base);
+    let active_path = directory.join(format!("{stem}.active"));
+    let sidecar = directory.join(format!("{stem}.producers"));
+    let Some(sealed) = segment_the_roll_sealed(roll, catalog) else {
+        return Ok(false);
+    };
+    if !bundle.paths.contains(&active_path)
+        || !bundle
+            .paths
+            .iter()
+            .all(|path| *path == active_path || *path == sidecar)
+    {
+        return Ok(false);
+    }
+    if bundle.paths.contains(&sidecar) {
+        let bytes = env
+            .storage
+            .read(&sidecar)
+            .map_err(|source| io_error(&sidecar, source))?;
+        if ProducerSnapshot::decode(&bytes).is_err() {
+            return Ok(false);
+        }
+    }
+    if !crate::segment::is_only_a_broken_successor_header(
+        env,
+        &active_path,
+        &sealed.path,
+        roll.successor_base,
+    )? {
+        return Ok(false);
+    }
+    env.storage
+        .remove_file(&active_path)
+        .map_err(|source| io_error(&active_path, source))?;
+    env.storage
+        .sync_dir(directory)
+        .map_err(|source| io_error(directory, source))?;
+    Ok(true)
+}
+
 /// The header is built only for a directory that needs it, so an existing
 /// range still opens when the configured limits for a NEW one are invalid.
 fn finish_creation(
@@ -589,9 +702,11 @@ impl SegmentSet {
         // successor can expose the orphan sidecar its roll wrote first, so
         // one pass is not always enough. Two suffice — the windows are
         // sequential — and the bound is a backstop, not a loop condition.
+        let roll = pending_roll(env, &directory)?.ok();
         for _ in 0..3 {
             if sweep_roll_window_sidecar(env, &directory, &catalog)?
                 || repair_roll_window_successor(env, &catalog)?
+                || discard_unfinished_successor(env, &directory, &catalog, roll.as_ref())?
             {
                 // The layout changed — a consumed sidecar, a rebuilt
                 // boundary, or a discarded torn create — so re-read it: the
@@ -671,6 +786,9 @@ impl SegmentSet {
             sealed.push(SegmentReader::open_in(env, &path)?);
         }
         let active = ActiveSegment::recover_in(env, &active_path)?;
+        // There is a tail, so whatever roll the marker spoke of is over. Left
+        // behind, it could later vouch for a tail that somebody deleted.
+        remove_roll_intent(env, &directory.join(ROLL_INTENT_FILE))?;
 
         let set = Self {
             env: env.clone(),
@@ -804,6 +922,31 @@ impl SegmentSet {
         // reopened one are the same thing by the time either is returned.
         set.validate_contiguous()?;
         Ok(set)
+    }
+
+    /// Finish a roll that a crash interrupted: give the range the tail it was
+    /// about to get, and return it open. Unless the roll's own marker proves
+    /// that this is what happened, nothing is changed and the reason is
+    /// returned (#727).
+    ///
+    /// For the writer that owns the range, after [`Self::open_in`] answered
+    /// [`LogError::TailSealedWithoutSuccessor`]. The same directory is left
+    /// when somebody deletes the newest segment's files, which may have held
+    /// acknowledged records, so the layout alone must not be acted on.
+    pub fn finish_interrupted_roll_in(
+        env: &Env,
+        directory: impl AsRef<Path>,
+    ) -> VtopLogResult<Result<Self, UnprovenRoll>> {
+        let directory = directory.as_ref();
+        let roll = match pending_roll(env, directory)? {
+            Ok(roll) => roll,
+            Err(unproven) => return Ok(Err(unproven)),
+        };
+        if segment_the_roll_sealed(&roll, &StartupCatalog::discover_in(env, directory)?).is_none() {
+            return Ok(Err(UnprovenRoll::MarkerOfAnotherRoll));
+        }
+        let successor_id = Uuid::from_u128(env.rng.next_u128());
+        Self::adopt_in(env, directory, successor_id).map(Ok)
     }
 
     /// The range's first segment, if all the directory holds is that segment
@@ -4021,6 +4164,171 @@ mod tests {
             !matches!(refused, LogError::TailSealedWithoutSuccessor { .. }),
             "a sidecar at an offset roll_in never wrote must not be consumed as if it were              the roll window"
         );
+    }
+
+    /// Every file of `directory` with its content.
+    fn files(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A rolled range with a tail that holds records, and the marker of the
+    /// roll that created that tail.
+    fn rolled_range_and_its_marker(directory: &Path) -> RollIntent {
+        build_rolled_range(directory, Uuid::from_u128(77));
+        let set = SegmentSet::open_in(&Env::real(), directory)
+            .unwrap()
+            .unwrap();
+        assert!(set.next_offset() > set.active().base_offset());
+        RollIntent {
+            sealing: set.sealed().last().unwrap().segment_id(),
+            successor_base: set.active().base_offset(),
+        }
+    }
+
+    /// The marker proves a roll only when it names the segment the log ends
+    /// with AND where that one ends. The newest segment was deleted here, so
+    /// taking any other for proof would lose records silently (#727).
+    #[test]
+    fn a_marker_speaks_only_for_the_segment_and_the_offset_it_names() {
+        let base = tempdir().unwrap();
+        let marker_of = |case: &str, change: fn(&mut RollIntent, &SegmentSet)| {
+            let directory = base.path().join(case);
+            std::fs::create_dir(&directory).unwrap();
+            let mut marker = rolled_range_and_its_marker(&directory);
+            let stem = segment_stem(marker.successor_base);
+            let set = SegmentSet::open_in(&Env::real(), &directory)
+                .unwrap()
+                .unwrap();
+            change(&mut marker, &set);
+            drop(set);
+            for extension in ["active", "commit", "producers"] {
+                std::fs::remove_file(directory.join(format!("{stem}.{extension}"))).unwrap();
+            }
+            (directory, marker.encode())
+        };
+        let earlier = |marker: &mut RollIntent, set: &SegmentSet| {
+            marker.sealing = set.sealed()[0].segment_id();
+        };
+        let cases = [
+            ("own", marker_of("own", |_, _| {}), None),
+            (
+                "another segment",
+                marker_of("another segment", earlier),
+                Some(UnprovenRoll::MarkerOfAnotherRoll),
+            ),
+            (
+                "another offset",
+                marker_of("another offset", |marker, _| marker.successor_base += 1),
+                Some(UnprovenRoll::MarkerOfAnotherRoll),
+            ),
+            (
+                "an earlier roll",
+                marker_of("an earlier roll", |marker, set| {
+                    marker.sealing = set.sealed()[0].segment_id();
+                    marker.successor_base = set.sealed()[1].base_offset();
+                }),
+                Some(UnprovenRoll::MarkerOfAnotherRoll),
+            ),
+            (
+                "damaged",
+                {
+                    let (directory, mut bytes) = marker_of("damaged", |_, _| {});
+                    bytes[20] ^= 1;
+                    (directory, bytes)
+                },
+                Some(UnprovenRoll::UnreadableMarker),
+            ),
+        ];
+        for (case, (directory, marker), expected) in cases {
+            std::fs::write(directory.join(ROLL_INTENT_FILE), marker).unwrap();
+            let before = files(&directory);
+            let refused = SegmentSet::open_in(&Env::real(), &directory)
+                .map(drop)
+                .expect_err("a range without a tail does not open by itself");
+            assert!(
+                matches!(refused, LogError::TailSealedWithoutSuccessor { .. }),
+                "{case}: {refused}"
+            );
+            let finished = SegmentSet::finish_interrupted_roll_in(&Env::real(), &directory)
+                .unwrap()
+                .map(drop);
+            assert_eq!(finished.err(), expected, "{case}");
+            if expected.is_some() {
+                assert_eq!(files(&directory), before, "{case}: files changed");
+            }
+        }
+    }
+
+    /// An older release ignores the marker and can store records in the
+    /// successor beside it. If that one then loses its commit boundary, the
+    /// marker must not get the records deleted, whatever else is damaged. A
+    /// header that was cut short is still removed, but not beside a producer
+    /// snapshot that does not decode: the range stays refused for that one,
+    /// and both files are evidence (#727).
+    #[test]
+    fn a_marker_removes_a_broken_header_and_never_records() {
+        let base = tempdir().unwrap();
+        let header_len = |tail: &[u8]| {
+            let (_, header_len) =
+                crate::codec::read_header(&mut std::io::Cursor::new(tail)).unwrap();
+            header_len as usize
+        };
+        type Damage<'a> = &'a dyn Fn(&mut Vec<u8>, &mut Vec<u8>);
+        let cases: [(&str, bool, Damage); 5] = [
+            ("records", false, &|_, _| {}),
+            ("records after a damaged header", false, &|tail, _| {
+                tail[20] ^= 0xFF
+            }),
+            ("another format", false, &|tail, _| {
+                let len = header_len(tail);
+                tail.truncate(len);
+                tail[7] = b'9';
+            }),
+            ("a cut header", true, &|tail, _| {
+                let len = header_len(tail);
+                tail.truncate(len - 1);
+            }),
+            ("a cut header and snapshot", false, &|tail, snapshot| {
+                let len = header_len(tail);
+                tail.truncate(len - 1);
+                snapshot.truncate(snapshot.len() - 1);
+            }),
+        ];
+        for (case, removed, damage) in cases {
+            let directory = base.path().join(case);
+            std::fs::create_dir(&directory).unwrap();
+            let marker = rolled_range_and_its_marker(&directory);
+            let stem = segment_stem(marker.successor_base);
+            let tail = directory.join(format!("{stem}.active"));
+            let snapshot = directory.join(format!("{stem}.producers"));
+            let mut tail_bytes = std::fs::read(&tail).unwrap();
+            let mut snapshot_bytes = std::fs::read(&snapshot).unwrap();
+            damage(&mut tail_bytes, &mut snapshot_bytes);
+            std::fs::write(&tail, tail_bytes).unwrap();
+            std::fs::write(&snapshot, snapshot_bytes).unwrap();
+            std::fs::remove_file(directory.join(format!("{stem}.commit"))).unwrap();
+            std::fs::write(directory.join(ROLL_INTENT_FILE), marker.encode()).unwrap();
+            let before = files(&directory);
+
+            let refused = SegmentSet::open_in(&Env::real(), &directory)
+                .map(drop)
+                .expect_err("the range has no usable tail");
+            assert_eq!(
+                matches!(refused, LogError::TailSealedWithoutSuccessor { .. }),
+                removed,
+                "{case}: {refused}"
+            );
+            assert_eq!(tail.exists(), !removed, "{case}");
+            if !removed {
+                assert_eq!(files(&directory), before, "{case}: files changed");
+            }
+        }
     }
 
     /// The roll's LAST window: the successor's file exists — synced, valid,
