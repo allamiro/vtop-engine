@@ -1,11 +1,10 @@
 //! What a metadata node holds in memory for a cluster that is only renewing
 //! its leases (#727).
 //!
-//! In the seven-day soak every metadata node's resident memory rose from the
-//! first hour on, with one range, one leader and nothing but a renewal every
-//! two seconds. Two things follow the number of commands: how much of the log
-//! is read back to apply one, and the state the commands leave behind. Both
-//! must stay where they are however many commands there have been.
+//! Two things here follow the number of commands: how much of the log is read
+//! back to apply one, and the state the commands leave behind. Both must stay
+//! where they are however many commands there have been. Neither test measures
+//! the process's resident memory.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -156,8 +155,8 @@ impl Storage for CountsReads {
 /// A lease renewal is about 150 bytes, and every voter reads it back twice to
 /// apply it (openraft's read, then `apply_through`'s), the leader once more
 /// for each follower. What those reads cost must not depend on how long the
-/// log's newest chunk has become: it grows to 8 MiB, and a buffer of that
-/// size per read is memory the allocator keeps.
+/// log's newest chunk has become: it grows to 8 MiB, and every read of it
+/// allocated a buffer of that size.
 #[test]
 fn applying_a_renewal_reads_that_renewal_not_the_whole_log_chunk() {
     const RENEWALS: u64 = 20_000;

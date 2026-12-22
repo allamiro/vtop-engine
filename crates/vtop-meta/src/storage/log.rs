@@ -817,10 +817,7 @@ impl MetaLog {
     /// entry to apply, then [`super::MetaStorage::apply_through`] does), and
     /// once more per follower on the leader. This used to read the whole
     /// chunk file each time, so one 150-byte lease renewal allocated and
-    /// copied up to [`DEFAULT_MAX_CHUNK_BYTES`]; the allocator then kept a
-    /// buffer of that size for every runtime thread that had served a read,
-    /// and the node's resident memory followed the length of its newest chunk
-    /// through restarts.
+    /// copied up to [`DEFAULT_MAX_CHUNK_BYTES`].
     pub fn read_range(&self, start: u64, end: u64) -> MetaStoreResult<Vec<MetaLogEntry>> {
         if start >= end {
             return Ok(Vec::new());
