@@ -3419,8 +3419,9 @@ pub struct Engine {
     /// the top of each cycle by [`Engine::run`]; it keeps a failing store from
     /// being retried at read speed.
     cycle_had_failure: bool,
-    /// Set by a cycle in which a batch was committed. Reset at the top of
-    /// each cycle by [`Engine::run`].
+    /// Set by a cycle in which a batch was committed, by the pass that
+    /// verified it or by a later one ([`Engine::settle_one`]). Reset at the
+    /// top of each cycle by [`Engine::run`].
     cycle_had_commit: bool,
     /// Consecutive failures seen by the loop. Drives the retry backoff in
     /// [`Engine::run`]; see [`next_failure_streak`] for what ends it.
@@ -4275,7 +4276,7 @@ impl Engine {
 
     /// Settle one row; `true` when it needs no more attention (committed, or
     /// no longer this process's to commit).
-    async fn settle_one(&self, adapter: &mut dyn SourceAdapter, row: &Unsettled) -> bool {
+    async fn settle_one(&mut self, adapter: &mut dyn SourceAdapter, row: &Unsettled) -> bool {
         let rec = match self.store.get_batch(&row.batch_id).await {
             Ok(Some(rec)) if rec.state == BatchState::Verified => rec,
             // Retired half-way: FAILED was written, SUPERSEDED was not.
@@ -4410,6 +4411,9 @@ impl Engine {
         }
         match self.store.mark_source_committed(&rec.batch_id).await {
             Ok(()) => {
+                // A stream whose commits only land on a retry commits all the
+                // same: it ends a failure streak like any other.
+                self.cycle_had_commit = true;
                 if let Some(mx) = telemetry::metrics() {
                     let l = [
                         rec.tenant.as_str(),
@@ -14523,8 +14527,13 @@ mod tests {
         /// pass does while the fetch restarts after a seek.
         empty_after_rewind: usize,
         empty_left: usize,
+        /// The one file those passes find empty; every file when `None`.
+        empty_only: Option<std::path::PathBuf>,
         /// A file that gains a line with each rewind.
         grows: Option<std::path::PathBuf>,
+        /// Refuse the first source commit of each range of this file.
+        first_commit_fails: Option<std::path::PathBuf>,
+        refused_commits: std::collections::HashSet<String>,
         /// Rewinds to grant before refusing every later one.
         grants: usize,
         refused: bool,
@@ -14541,7 +14550,10 @@ mod tests {
                 one_record: false,
                 empty_after_rewind: 0,
                 empty_left: 0,
+                empty_only: None,
                 grows: None,
+                first_commit_fails: None,
+                refused_commits: Default::default(),
                 grants: usize::MAX,
                 refused: false,
                 passes_since_refusal: Arc::default(),
@@ -14566,7 +14578,10 @@ mod tests {
             max_bytes: usize,
             max_wait: Duration,
         ) -> Result<Vec<ReadResult>, VtopError> {
-            if self.empty_left > 0 {
+            let only = self.empty_only.as_deref();
+            if self.empty_left > 0
+                && only.is_none_or(|path| path == std::path::Path::new(&source.source_name))
+            {
                 self.empty_left -= 1;
                 return Ok(Vec::new());
             }
@@ -14576,6 +14591,12 @@ mod tests {
                 .await
         }
         async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if let Some(path) = &self.first_commit_fails {
+                let of_the_file = unit_key(marker).contains(&*path.to_string_lossy());
+                if of_the_file && self.refused_commits.insert(format!("{marker:?}")) {
+                    return Err(VtopError::Source("test: commit refused".to_owned()));
+                }
+            }
             self.inner.commit_progress(marker).await
         }
         async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
@@ -14709,35 +14730,71 @@ mod tests {
         );
     }
 
-    /// The wait after a failure stops the whole loop. A stream that keeps
-    /// failing must not space out the rounds of one that commits beside it:
-    /// the healthy file here has one new line a round, and commits it in the
-    /// cycle that sees the other file fail again.
-    #[tokio::test]
-    async fn a_failing_stream_does_not_slow_a_healthy_one_down_to_the_backoff_cap() {
-        const ROUNDS: usize = 8;
+    /// Rounds a healthy file runs beside one that fails every time, with one
+    /// new line in it each round.
+    const ROUNDS: usize = 8;
+
+    /// The failure streak after [`ROUNDS`] commits of the healthy file, whose
+    /// path `shape` is given.
+    async fn streak_beside_a_failing_stream(
+        shape: impl FnOnce(&mut ShapedReplay, std::path::PathBuf),
+    ) -> u32 {
         let dir = tempfile::tempdir().unwrap();
         let files = [("failing.log", "line 1\n"), ("healthy.log", "line 1\n")];
         let (mut engine, backend) =
             engine_on_a_failing_store(dir.path(), &files, 1, ("failing.log", usize::MAX)).await;
-        // The healthy batch, sealed behind the failing one, has verified by
-        // the time that one's failure lets it commit.
+        // The healthy batch has verified by the time the other one fails.
         *backend.bad_read_delay.lock().unwrap() = Duration::from_millis(50);
+        let healthy = dir.path().join("healthy.log");
         ShapedReplay::install(&mut engine, |shaped| {
-            shaped.grows = Some(dir.path().join("healthy.log"));
+            shaped.grows = Some(healthy.clone());
+            shape(shaped, healthy);
         });
         run_loop_until(&mut engine, |rows| {
             let committed = |r: &&BatchRecord| r.state == BatchState::SourceCommitted;
             rows.iter().filter(committed).count() >= ROUNDS
         })
         .await;
+        engine.failure_streak
+    }
+
+    /// The wait after a failure stops the whole loop. A stream that keeps
+    /// failing must not space out the rounds of one that commits beside it.
+    ///
+    /// The healthy batch commits in the cycle that sees the other one fail:
+    /// it is read one pass later, so it is always sealed behind it, and
+    /// commits are applied from the front of the queue.
+    #[tokio::test]
+    async fn a_failing_stream_does_not_slow_a_healthy_one_down_to_the_backoff_cap() {
+        let streak = streak_beside_a_failing_stream(|shaped, healthy| {
+            shaped.empty_only = Some(healthy);
+            shaped.empty_after_rewind = 1;
+            shaped.empty_left = 1;
+        })
+        .await;
         // One, or a little more where a slow machine let a round's failure
         // and its commit fall into different cycles.
         assert!(
-            engine.failure_streak <= 3,
-            "the healthy stream committed in each of {ROUNDS} rounds and the streak is {}: the \
-             wait doubles every round, up to a minute",
-            engine.failure_streak
+            streak <= 3,
+            "the healthy stream committed in each of {ROUNDS} rounds and the streak is {streak}: \
+             the wait doubles every round, up to a minute"
+        );
+    }
+
+    /// The same for a healthy stream whose source refuses each commit once: a
+    /// later pass commits its VERIFIED row (#624), and that commit counts.
+    /// It did not (review of #1108), so beside a failing stream the streak
+    /// grew though every round committed.
+    #[tokio::test]
+    async fn a_commit_that_lands_on_a_later_pass_ends_the_streak() {
+        let streak = streak_beside_a_failing_stream(|shaped, healthy| {
+            shaped.first_commit_fails = Some(healthy);
+        })
+        .await;
+        assert!(
+            streak <= 3,
+            "the healthy stream committed on the retry in each of {ROUNDS} rounds and the streak \
+             is {streak}: the wait doubles every round, up to a minute"
         );
     }
 
