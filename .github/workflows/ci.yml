@@ -589,7 +589,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # #728: the promotion crash sweep's runs with no fault, its
       # reproductions, and the loopback test of a returning deposed leader,

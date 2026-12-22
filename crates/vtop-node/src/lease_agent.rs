@@ -8394,4 +8394,86 @@ mod tests {
              were {holders:?} (A={RACE_A}, B={RACE_B}, C={RACE_C})"
         );
     }
+
+    /// #727, the soak's wedge: three replicas, C without epoch history since
+    /// a full disk, A stopped. B can prove its own lineage, but B alone is no
+    /// majority of three and C's answer cannot be counted, so nobody can lead
+    /// until A is back. B and C took the lease in turn all that time, 87,000
+    /// epochs in 6.5 days. Every one is a transition record metadata keeps,
+    /// and an entry in B's epoch journal, whose 4,096 entries ran out: the
+    /// loop cost the range its last intact history.
+    ///
+    /// Invariant: a candidate mints no epoch it can already tell it must
+    /// refuse to serve, so the epoch stops moving while nothing changes. And
+    /// it is not a delay: once A answers, B takes the range on its next poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_range_nobody_can_lead_stops_minting_epochs_until_a_replica_returns() {
+        let h = LeaseRaceHarness::start().await;
+        let config = race_config();
+        let unproven = |node: Uuid| crate::promotion::ReplicaProbe {
+            lineage: vtop_meta::AnswerLineage::Unknown,
+            ..race_answer(node, Some(0))
+        };
+        let probe_b = fixed(
+            vec![
+                race_answer(RACE_B, Some(0)),
+                unproven(RACE_C),
+                race_answer(RACE_A, None),
+            ],
+            3,
+        );
+        let probe_c = fixed(
+            vec![
+                unproven(RACE_C),
+                unproven(RACE_B),
+                race_answer(RACE_A, None),
+            ],
+            3,
+        );
+        let (release_b, run_b) = h.agent(1, RACE_B, config, Arc::clone(&probe_b));
+        let (release_c, run_c) = h.agent(2, RACE_C, config, probe_c);
+
+        // B, then C, then B again: C's epoch is not one B may ask at. Eight
+        // lease lifetimes; the loop needed five to go past this.
+        const MOST_EPOCHS: u64 = 3;
+        let mut newest = 0;
+        let watch_until = std::time::Instant::now() + 8 * config.lease_duration;
+        while std::time::Instant::now() < watch_until && newest <= MOST_EPOCHS {
+            if let Some(lease) = h.lease().await {
+                newest = lease.fencing_epoch;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            (1..=MOST_EPOCHS).contains(&newest),
+            "with nobody able to lead, the candidates reached epoch {newest}; at most \
+             {MOST_EPOCHS} can tell them anything new"
+        );
+
+        // A is back.
+        *probe_b.probes.lock().unwrap() = vec![
+            race_answer(RACE_B, Some(0)),
+            unproven(RACE_C),
+            race_answer(RACE_A, Some(0)),
+        ];
+        let returned = std::time::Instant::now();
+        let mut led = false;
+        while returned.elapsed() < Duration::from_secs(5) && !led {
+            led = h.lease().await.is_some_and(|lease| {
+                lease.holder_node_uuid == RACE_B && lease.fencing_epoch > newest
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for release in [release_b, release_c] {
+            let _ = release.send(true);
+        }
+        for run in [run_b, run_c] {
+            let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+        }
+        h.serving.abort();
+        assert!(
+            led,
+            "B must take the range as soon as a second provable replica answers"
+        );
+    }
 }
