@@ -46,7 +46,7 @@ design is the [native broker architecture](../NATIVE_BROKER_ARCHITECTURE.md).
     The cluster's promise about acknowledged records assumes each replica comes
     back with the storage it had synced. A replica started on a restored disk,
     or on a new one that has been refilled only in part, counts in elections and
-    can let a shorter replica win; up to v0.12.1 an empty one does too. If a disk is lost or replaced, do not start the node
+    can let a shorter replica win; up to v0.12.2 an empty one does too. If a disk is lost or replaced, do not start the node
     on it: follow [A replica's disk was lost](../operate/lost-replica-disk.md).
 
 ### Run every node under a supervisor

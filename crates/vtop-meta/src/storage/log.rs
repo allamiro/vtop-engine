@@ -19,7 +19,7 @@
 //! out. One case is left. When an fsync fails (an I/O error, or space that a
 //! network or thin-provisioned volume promised and does not have) and the
 //! entries are not cut out either - the cut fails too, or the process that
-//! wrote them is v0.12.1 or older - a restart without a reboot reads them
+//! wrote them is v0.12.2 or older - a restart without a reboot reads them
 //! from the page cache, and its fsync can succeed without writing them. A
 //! power loss after that takes them away. A disk that is simply full refuses
 //! the write itself and is not affected.

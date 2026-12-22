@@ -23,7 +23,7 @@
 #
 # The break is the mark a node leaves when its epoch history may have a hole
 # (`fencing-epochs.broken`, #881), put there while the node is stopped, so the
-# drill does not depend on what causes it. v0.12.1 and older left it after any
+# drill does not depend on what causes it. v0.12.2 and older left it after any
 # failed write to the epoch journal; later releases wait for a full disk
 # instead, and still refuse a replica that carries the mark (#727).
 #

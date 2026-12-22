@@ -405,8 +405,14 @@ A sidecar written before v2 epochs shared a window can hold up to 3 MiB per
 epoch. It is read as it is and never rewritten, so it goes when its segment
 does. A sidecar written since can remember less than v0.12.1 expects. v0.12.1
 reads it, with one exception: a node that crashes in the middle of a segment
-roll and is started next with v0.12.1 may refuse the range. Start the newer
-release once and it repairs the roll.
+roll and is started next with v0.12.1 may refuse the range. Start the release
+that crashed again. v0.12.2 and the later v0.12.x releases repair the roll only
+when the new segment was already created; if they refuse too, with "its tail
+was sealed without a successor", the
+[operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+has the steps. From v0.13.0 a node that crashed in a roll finishes it at its
+next start (#1081), as long as the roll left a `range.roll-intent` file; a roll
+cut by an older release left none, and for it the runbook still applies.
 
 A follower that finds its log contradicted by its leader cuts it, but only
 inside its active segment or between two segments. When the place to cut is
