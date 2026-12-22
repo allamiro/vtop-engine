@@ -218,19 +218,21 @@ mode is planned ([Roadmap](../ROADMAP.md)).
 
 ## Run it
 
-For a fixed estate, one pass at a time:
+For a fixed estate, one run at a time:
 
 ```bash
 vtopctl process-once --source file --config /etc/vtop/migration.yaml
 ```
 
-It makes one read pass, archives and verifies what it read, and exits. A
-pass takes in at most 4,096 files with new data (above), so against a larger
-estate one run archives part of it and prints how many files with new data
-it left for the next run; run it again until it prints
-`no records available`. Or run the engine (`vtopctl run`) while waves are
-renamed in; it stops after the current pass on SIGTERM
-([CLI](../reference/cli.md#stopping-vtopctl-run)). Run windows (off hours,
+It reads every file that is there when it starts once, archives and verifies
+what it read, and exits. Over more files than one pass takes in (above) it
+makes several passes. A file whose batch failed prints `committed=false`; the
+next run reads it again, and takes in the files added since. A run that finds
+nothing new prints `no records available`. It does not print that line while a
+file could not be read, such as one over `max_bytes`: it prints how many
+instead, and the log names each with the reason. Or run the engine
+(`vtopctl run`) while waves are renamed in; it stops after the current pass on
+SIGTERM ([CLI](../reference/cli.md#stopping-vtopctl-run)). Run windows (off hours,
 say) are a cron job or a systemd timer around either; there is no schedule
 inside the engine. `upload.max_egress_bytes_per_second` caps the upload
 rate of the process (`s3_native` only); it is read at startup.
@@ -239,10 +241,18 @@ rate of the process (`s3_native` only); it is read at startup.
 
 1. **Freeze.** Stop every writer of the estate. Move the last files in by
    rename. Nothing in the watched directory may change from here on.
-2. **Drain.** Run `vtopctl process-once --source file` again and again
-   until it prints `no records available` (or let `run` go idle), then stop
-   the engine. One run stops at 4,096 files with new data and prints how
-   many it left.
+2. **Drain.** Run `vtopctl process-once --source file` until it prints
+   `no records available` (or let `run` go idle), then stop the engine. The
+   first run tries every file; the next reads again what failed in it, or
+   shows that nothing is left. A run that could not read a file prints how many
+   it could not read, never `no records available`, and exits 0 all the same:
+   find each one in the log (`source read failed; skipping this cycle`), fix or
+   move it, and go on. `run` going idle does not show this, so search its log
+   for the same line. A script that repeats the command until it sees the line
+   needs a limit on the number of runs: while one file cannot be read, or a
+   range that failed is gone from its source, the line never comes. A
+   directory the engine may not list or enter, a dead link and an unmounted
+   share are not reported at all: step 3 is what finds the files behind them.
 3. **Every file is committed.** List the ledger:
 
    ```bash

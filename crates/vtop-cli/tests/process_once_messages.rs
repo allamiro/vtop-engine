@@ -1,0 +1,165 @@
+//! What `vtopctl process-once` prints when a source could not be read.
+//!
+//! A drain repeats the command until it prints `no records available`. It
+//! used to print that line whenever a pass produced no batch, also when files
+//! could not be read, so the drain ended with those files unarchived (#736).
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+const DRAINED: &str = "no records available";
+const NOT_READ: &str = "1 source(s) could not be read";
+
+/// A tree with one file the pass can archive and one it cannot read: a record
+/// longer than `max_bytes` is refused on every pass.
+fn tree(root: &Path) -> std::path::PathBuf {
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.log"), "short\n").unwrap();
+    std::fs::write(
+        root.join("src/b.log"),
+        format!("{}\nshort\n", "x".repeat(200)),
+    )
+    .unwrap();
+    let config = root.join("config.yaml");
+    // Single-quoted YAML: a path is taken as it is.
+    let at = root.display();
+    std::fs::write(
+        &config,
+        format!(
+            r#"engine:
+  name: process-once-messages
+  state_store: 'sqlite://{at}/state.db'
+  work_dir: '{at}/work'
+batching: {{max_bytes: 100}}
+compression: {{type: none}}
+checksum: {{algorithm: sha256}}
+sources:
+  file:
+    enabled: true
+    paths: ['{at}/src/*.log']
+upload:
+  backend: localfs
+  bucket: telemetry-data
+  local_path: '{at}/store'
+partitioning: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// One run: it exits 0, and what it wrote to stdout and to stderr.
+fn process_once(config: &Path, global: &[&str]) -> (String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    command
+        .args(global)
+        .args(["process-once", "--source", "file", "--config"])
+        .arg(config);
+    for (name, _) in std::env::vars() {
+        if name.starts_with("OTEL_") || name == "RUST_LOG" || name == "VTOP_LOG_FORMAT" {
+            command.env_remove(name);
+        }
+    }
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command.output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    );
+    assert!(status.success(), "{stdout}\n{stderr}");
+    (stdout, stderr)
+}
+
+#[test]
+fn no_records_available_is_printed_only_when_every_source_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tree(dir.path());
+
+    // One file archived, one not read.
+    let (stdout, log) = process_once(&config, &[]);
+    assert_eq!(stdout.matches("committed=true").count(), 1, "{stdout}");
+    assert!(stdout.contains(NOT_READ), "{stdout}");
+    assert!(
+        log.lines()
+            .any(|line| line.contains("skipping this cycle") && line.contains("b.log")),
+        "the line the message names is in the log: {log}"
+    );
+
+    // Nothing to archive but the file it still cannot read: not drained.
+    let (stdout, log) = process_once(&config, &[]);
+    assert!(stdout.contains(NOT_READ), "{stdout}");
+    assert!(
+        !stdout.contains(DRAINED) && !log.contains(DRAINED),
+        "the drain's last line, with a file unread: {stdout}\n{log}"
+    );
+
+    // The cause fixed: its records are archived, and then it is drained.
+    std::fs::write(dir.path().join("src/b.log"), "now short\n").unwrap();
+    let (stdout, _) = process_once(&config, &[]);
+    assert_eq!(stdout.matches("committed=true").count(), 1, "{stdout}");
+    assert!(!stdout.contains("could not be read"), "{stdout}");
+    let (stdout, _) = process_once(&config, &[]);
+    assert!(stdout.starts_with(DRAINED), "{stdout}");
+    assert!(!stdout.contains("could not be read"), "{stdout}");
+}
+
+/// With `--json`, stdout stays one JSON document and the line goes to stderr.
+#[test]
+fn with_json_the_sources_not_read_are_named_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tree(dir.path());
+    process_once(&config, &[]);
+    let (stdout, stderr) = process_once(&config, &["--json"]);
+    let batches: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(batches, serde_json::json!([]), "{stdout}");
+    assert!(stderr.contains(NOT_READ), "{stderr}");
+    // For whoever collects the log: `[]` alone reads as "nothing left".
+    let event = stderr
+        .lines()
+        .filter(|line| line.contains("\"sources_not_read\":1"))
+        .collect::<Vec<_>>();
+    assert_eq!(event.len(), 1, "one event: {stderr}");
+    assert!(event[0].contains("WARN"), "{}", event[0]);
+}
+
+/// A batch failed, and its file is gone when the next run would read it
+/// again. Recovery logged that the range will not be re-read, and the run
+/// then found nothing and printed that nothing was left.
+#[test]
+fn a_range_its_source_no_longer_has_is_named_and_is_not_nothing_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tree(dir.path());
+    std::fs::remove_file(dir.path().join("src/b.log")).unwrap();
+    // A file where the store's directory would be: every write fails.
+    let store = dir.path().join("store");
+    std::fs::write(&store, "not a directory").unwrap();
+    let (stdout, log) = process_once(&config, &[]);
+    assert_eq!(stdout.matches("committed=false  ").count(), 1, "{stdout}");
+    // Said last, after the batch it is about, and in the log.
+    let last = stdout.lines().last().unwrap();
+    assert!(
+        last.starts_with("1 batch(es) were not committed"),
+        "{stdout}"
+    );
+    assert!(log.contains("batches_not_committed"), "{log}");
+    std::fs::remove_file(&store).unwrap();
+    std::fs::remove_file(dir.path().join("src/a.log")).unwrap();
+
+    for run in 1..=2 {
+        let (stdout, log) = process_once(&config, &[]);
+        assert!(
+            stdout.contains("1 range(s) that failed earlier could not be read again"),
+            "run {run}: {stdout}\n{log}"
+        );
+        assert!(!stdout.contains(DRAINED), "run {run}: {stdout}");
+        assert!(
+            log.lines()
+                .any(|line| line.contains("ERROR") && line.contains("will not be re-read")),
+            "the line the message names is in the log: {log}"
+        );
+    }
+}

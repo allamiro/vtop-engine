@@ -27,13 +27,13 @@ the reason. An archive that did not commit every file leaves the point's later s
 failed point is kept, and the harness still attempts the plan's later points: "tested up to" on the page is
 the largest point at which a step passed, and a larger failed point is named beside it.
 
-The engine may hold a descriptor for every file of a pass. Past the limit on open files it logs a line for each
-file it could not open, goes on, exits 0 and can still print `no records available`, so a run under a low limit
-measures passes that read a part of the files, and takes less memory for it. The harness therefore sets its soft
-limit, which the engine inherits, to 1,048,576, or to the hard limit when that is lower; it refuses to start when
-that is not above the largest point's file count, and says how to raise it. `--open-files N` measures another limit
-on purpose: a low one is marked in `environment.json` (`low_open_files`), and the page refuses the run. The limit
-is in each row's conditions on the page.
+An engine before v0.12.6 may hold a descriptor for every file of a pass. Past the limit on open files it logs a
+line for each file it could not open, goes on, exits 0 and can still print `no records available`, so a run under
+a low limit measures passes that read a part of the files, and takes less memory for it. The harness therefore
+sets its soft limit, which the engine inherits, to 1,048,576, or to the hard limit when that is lower; it refuses
+to start when that is not above the largest point's file count, and says how to raise it. `--open-files N`
+measures another limit on purpose: a low one is marked in `environment.json` (`low_open_files`), and the page
+refuses the run. The limit is in each row's conditions on the page.
 
 The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
 poll's own query time; the interval is 0.1 s at 10,000 files or fewer (0.5 s with a PostgreSQL ledger), growing with the ledger (files / 100,000 s)

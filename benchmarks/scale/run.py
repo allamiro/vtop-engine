@@ -30,10 +30,10 @@ the localfs backend's checksum sidecars). A step counts as `ok`
 only when it exits 0 and its output shows the step did its whole job: every source discovered, every file
 committed to its end, a pass that found nothing new, every file's source unit audited (and every object
 present), every committed batch scrubbed; and when its stderr reports no source read that failed, because the
-engine goes on past a file it could not read, exits 0 and can still print `no records available`. Otherwise it is
-a `failed` row with the reason. An archive that did not commit every file leaves nothing for the later steps to
-read, so they are `skipped`; any other failed step does not stop the point's later steps, which measure
-independent things. A failed point is kept, and the run still attempts
+engine goes on past a file it could not read, exits 0 and, before v0.12.6, can still print `no records
+available`. Otherwise it is a `failed` row with the reason. An archive that did not commit every file leaves
+nothing for the later steps to read, so they are `skipped`; any other failed step does not stop the point's
+later steps, which measure independent things. A failed point is kept, and the run still attempts
 the plan's later points and exits 1 at the end; the page's "tested up to" is the largest point at which a
 step passed, and a larger failed point is named beside it.
 
@@ -583,7 +583,10 @@ def judge(step: str, m: Measured, stdout_path: str, files: int, committed_rows: 
         # With every file committed, the pass must find nothing; a batch here means the archive was not done.
         if idle(stdout_path):
             return True, "nothing new to archive"
-        return False, "the pass did not report `no records available`: it found work after the archive"
+        return False, (
+            "the pass did not report `no records available`: it found work after the archive, or could not "
+            "read a source"
+        )
     if step in ("audit_coverage", "audit_coverage_storage"):
         got = audit_summary(stdout_path)
         if got is None:
