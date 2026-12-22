@@ -1132,6 +1132,16 @@ Kafka partitions**, not big boxes. Memory spikes only in **whole-file mode** on
 large files. State-store sizing is dominated by **write IOPS + fsync latency**; use
 fast SSD/NVMe. Distributed SQL needs **3 nodes minimum** + NVMe.
 
+**A metadata node** of the cluster plane settles at about 35 MiB of resident
+memory when all it does is renew leases. It grows until its table of recent
+request ids holds 65,536 entries, then stops: measured on a release build, three
+nodes and four ranges, from command 71,224 to 171,756
+([run](https://github.com/allamiro/vtop-engine/actions/runs/50972192495/job/157360045550)). It
+peaked at 42 MiB on the way. Memory moves in steps of up to 4 MiB, up or down,
+when a node takes a snapshot, every 5,000 commands. Allow for more ranges, and
+for the transition record each new leader epoch leaves behind for good, about
+510 bytes. [Scenario 36](LIVE_CHAOS_VALIDATION.md) repeats the measurement.
+
 These are starting points, not measurements. [Sizing from measurements](operate/sizing.md)
 states measured figures only from the runs committed under `benchmarks/scale/results/`,
 each with the range it was tested over; until a run is committed it lists what is not
