@@ -141,7 +141,7 @@ pub const BASELINE_FEATURE_LEVEL: u32 = 3;
 /// behaviour on the recorded level, so every replica applies the same
 /// thing). `every_kind_newer_than_the_baseline_release_is_gated` catches a
 /// kind that forgets; the other two are on the author.
-pub const SUPPORTED_FEATURE_LEVEL: u32 = 10;
+pub const SUPPORTED_FEATURE_LEVEL: u32 = 11;
 
 /// The level at which a promotion report may carry a lineage verdict on each
 /// quorum answer (#577). Gated by PAYLOAD rather than by kind: the command is
@@ -212,6 +212,22 @@ pub const HOLDER_RELEASE_FEATURE_LEVEL: u32 = 9;
 /// endpoint's record only. A bootstrap never has an intent: it runs before
 /// any level exists.
 pub const MEMBERSHIP_INTENT_FEATURE_LEVEL: u32 = 10;
+
+/// The level at which a range's old epochs stop costing a transition record
+/// each (#727). A range nobody could lead took one epoch after another for
+/// 6.5 days and left 87,021 records in every metadata node's memory and in
+/// every snapshot. From this level each run of epochs with no recorded
+/// promotion is one record, once the epochs are more than
+/// [`crate::state::RETAINED_TRANSITION_EPOCHS`] behind the range's current one
+/// (`MetaStateMachine::fold_transition`).
+///
+/// No command and no encoding is new: a record already names the first and the
+/// last epoch it covers, and every release reads one that covers several. The
+/// level is there because voters must hold the same state, and an older one
+/// would keep every record. A level of its own, because the raise gives up who
+/// held each of those old epochs, which an operator may want to decide apart
+/// from level 10.
+pub const TRANSITION_FOLDING_FEATURE_LEVEL: u32 = 11;
 
 /// Bound on the voters a membership intent records (#706): the admin plane's
 /// own bound on a membership request, so every change a client can ask for
@@ -4862,7 +4878,7 @@ pub(crate) mod tests {
     #[test]
     fn a_membership_intent_round_trips_and_is_gated_at_level_10() {
         const { assert!(MEMBERSHIP_INTENT_FEATURE_LEVEL > ATTRIBUTED_COMMANDS_FEATURE_LEVEL) };
-        assert_eq!(SUPPORTED_FEATURE_LEVEL, MEMBERSHIP_INTENT_FEATURE_LEVEL);
+        const { assert!(SUPPORTED_FEATURE_LEVEL >= MEMBERSHIP_INTENT_FEATURE_LEVEL) };
         for (request, change, operation) in [
             (
                 90,

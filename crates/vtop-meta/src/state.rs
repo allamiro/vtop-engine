@@ -17,6 +17,7 @@ use crate::command::{
     RangeAssignment, VerificationMethod, MAX_ASSIGNED_RANGES, MAX_ATTESTATION_OPERATOR_BYTES,
     MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES, MAX_TIER_OBJECT_URI_BYTES,
     MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM, NODE_VERSION_REPORTS_FEATURE_LEVEL,
+    TRANSITION_FOLDING_FEATURE_LEVEL,
 };
 use crate::command::{
     encode_membership_intent, membership_operation_name, COMMAND_KIND_ATTRIBUTED, SUBJECT_COMMAND,
@@ -48,6 +49,16 @@ pub const DEDUP_CAPACITY: usize = 65_536;
 /// At most about 230 bytes an entry, so the tail is at most about 240 KB of a
 /// snapshot, against a dedup table that can already be 2 MB.
 pub const AUDIT_TAIL_ENTRIES: usize = 1024;
+
+/// How many of a range's newest epochs keep a transition record of their own
+/// from [`TRANSITION_FOLDING_FEATURE_LEVEL`] on, the current one included
+/// (#727). Older ones are folded, except those a promotion was established
+/// under.
+///
+/// A count of epochs and a constant tied to the level, for the reasons
+/// [`AUDIT_TAIL_ENTRIES`] is: every voter must fold the same records at the
+/// same command. A different count is a new level.
+pub const RETAINED_TRANSITION_EPOCHS: u64 = 1024;
 
 /// The most attributed entries a snapshot may hold when it is READ. Above
 /// [`AUDIT_TAIL_ENTRIES`] on purpose, so a later level can raise the tail it
@@ -489,25 +500,8 @@ pub enum TransitionOutcome {
     },
 }
 
-/// One epoch transition of a range (#240 item 5): minted by the state
-/// machine at the moment the epoch is, so the chain of a range's records is
-/// gapless by construction — every grant has one, whether or not anyone
-/// ever served under it. The evidence the promotion computed (the fenced
-/// quorum, the boundary adopted, the §5.4.1 vote) arrives afterwards from
-/// the holder and is kept here rather than logged and lost.
-///
-/// What it asserts is checkable afterwards by anyone holding the record and
-/// the replicas: `epoch_to > epoch_from` and the chain has no gaps; the
-/// boundary is at or below what a majority in the quorum reported; the vote
-/// recomputes from the quorum. What it does NOT claim, stated plainly: it
-/// prevents nothing, it does not attest the outgoing holder's final state
-/// (`holder_from` is who metadata believed held the range, usually dead by
-/// then), and an unfenced replica's offset never appears in it.
-///
-/// The canonical encoding — [`MetaValue::encode`] — is the signing input
-/// for the transition statement; a MAC over these bytes is computed where
-/// the record is served, not inside `apply`, because the replicated state
-/// machine must stay deterministic without a secret every voter shares.
+/// A range's split into two children (#473), written with the seal of the
+/// parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageTransitionRecord {
     /// The range whose key interval the children now carry.
@@ -527,6 +521,34 @@ pub struct LineageTransitionRecord {
     pub issued_at_ms: i64,
 }
 
+/// One epoch transition of a range (#240 item 5): minted by the state
+/// machine at the moment the epoch is, so the chain of a range's records is
+/// gapless by construction — every grant has one, whether or not anyone
+/// ever served under it. The evidence the promotion computed (the fenced
+/// quorum, the boundary adopted, the §5.4.1 vote) arrives afterwards from
+/// the holder and is kept here rather than logged and lost.
+///
+/// What it asserts is checkable afterwards by anyone holding the record and
+/// the replicas: `epoch_to > epoch_from` and the chain has no gaps; the
+/// boundary is at or below what a majority in the quorum reported; the vote
+/// recomputes from the quorum. What it does NOT claim, stated plainly: it
+/// prevents nothing, it does not attest the outgoing holder's final state
+/// (`holder_from` is who metadata believed held the range, usually dead by
+/// then), and an unfenced replica's offset never appears in it.
+///
+/// The canonical encoding — [`MetaValue::encode`] — is the signing input
+/// for the transition statement; a MAC over these bytes is computed where
+/// the record is served, not inside `apply`, because the replicated state
+/// machine must stay deterministic without a secret every voter shares.
+///
+/// Minted for one epoch: `epoch_to`, which the record is stored under, is
+/// `epoch_from + 1`. From [`TRANSITION_FOLDING_FEATURE_LEVEL`] on, a run of old
+/// epochs with no recorded promotion is folded into one record (#727). It covers
+/// exactly `epoch_to - epoch_from` epochs, since only records that meet are
+/// folded and each stands for that many grants. Its `epoch_from`,
+/// `holder_from`, `granted_at_ms` and `granted_apply_index` are the first
+/// epoch's; its `epoch_to`, `holder_to`, `grant` and `outcome` the last one's.
+/// Who held the epochs between, and why each was refused, is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RangeTransitionRecord {
     pub epoch_from: u64,
@@ -544,6 +566,31 @@ pub struct RangeTransitionRecord {
 }
 
 impl RangeTransitionRecord {
+    fn is_established(&self) -> bool {
+        matches!(
+            self.outcome,
+            TransitionOutcome::Reported {
+                outcome: PromotionOutcome::Established { .. },
+                ..
+            }
+        )
+    }
+
+    /// This record and the one after it as one (#727), if neither is an
+    /// established promotion and no epoch is missing between them.
+    fn folded_with(&self, next: &Self) -> Option<Self> {
+        if self.is_established() || next.is_established() || self.epoch_to != next.epoch_from {
+            return None;
+        }
+        Some(Self {
+            epoch_from: self.epoch_from,
+            holder_from: self.holder_from,
+            granted_at_ms: self.granted_at_ms,
+            granted_apply_index: self.granted_apply_index,
+            ..next.clone()
+        })
+    }
+
     /// The record's canonical encoding — the same bytes the snapshot
     /// carries — which is the signing input for the transition statement.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, CodecError> {
@@ -1964,6 +2011,11 @@ impl MetaStateMachine {
                     feature_level: requested,
                 }),
             );
+            if current < TRANSITION_FOLDING_FEATURE_LEVEL
+                && requested >= TRANSITION_FOLDING_FEATURE_LEVEL
+            {
+                self.fold_every_old_transition();
+            }
         }
         MetadataResponse::Ack {
             generation: u64::from(self.feature_level()),
@@ -3324,22 +3376,101 @@ impl MetaStateMachine {
     }
 
     /// Record the transition an epoch mint IS (#240 item 5), in the same
-    /// apply as the mint, so the chain can never have a legitimate gap: a
-    /// missing record means a missing record.
+    /// apply as the mint, so the chain can never have a legitimate gap: an
+    /// epoch no record covers means a missing record.
     fn mint_transition(
         &mut self,
         topic_uuid: Uuid,
         range_uuid: Uuid,
         transition: RangeTransitionRecord,
     ) {
-        let key = MetaKey::RangeTransition {
-            topic_uuid,
-            range_uuid,
-            fencing_epoch: transition.epoch_to,
+        let minted = transition.epoch_to;
+        self.records.insert(
+            transition_key(topic_uuid, range_uuid, minted),
+            MetaValue::RangeTransition(transition),
+        );
+        // One epoch a mint, so one record becomes old with it.
+        if self.feature_level() >= TRANSITION_FOLDING_FEATURE_LEVEL {
+            if let Some(epoch) = newest_old_epoch(minted) {
+                self.fold_transition(topic_uuid, range_uuid, epoch);
+            }
         }
-        .encode();
-        self.records
-            .insert(key, MetaValue::RangeTransition(transition));
+    }
+
+    /// Fold the record of `epoch`, which has just become old, into the one
+    /// before it (#727). That one already covers every epoch of its run,
+    /// because each was folded here in its turn, or at the raise.
+    fn fold_transition(&mut self, topic_uuid: Uuid, range_uuid: Uuid, epoch: u64) {
+        let key = transition_key(topic_uuid, range_uuid, epoch);
+        let Some(MetaValue::RangeTransition(transition)) = self.records.get(&key) else {
+            return;
+        };
+        let first = transition_key(topic_uuid, range_uuid, 0);
+        let Some((run_key, MetaValue::RangeTransition(run))) =
+            self.records.range(first..key.clone()).next_back()
+        else {
+            return;
+        };
+        let Some(folded) = run.folded_with(transition) else {
+            return;
+        };
+        let run_key = run_key.clone();
+        self.records.remove(&run_key);
+        self.records.insert(key, MetaValue::RangeTransition(folded));
+    }
+
+    /// Fold what every range left behind below
+    /// [`TRANSITION_FOLDING_FEATURE_LEVEL`] (#727), once, when the level is
+    /// raised to it: the state [`Self::fold_transition`] would have left, had
+    /// it run at every mint. One pass over the old records, in one apply.
+    fn fold_every_old_transition(&mut self) {
+        let prefix = MetaKey::Range {
+            topic_uuid: Uuid::nil(),
+            range_uuid: Uuid::nil(),
+        }
+        .encode()[..3]
+            .to_vec();
+        let ranges: Vec<(Uuid, Uuid, u64)> = self
+            .records
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .filter_map(|(key, value)| match (MetaKey::decode(key), value) {
+                (
+                    Ok(MetaKey::Range {
+                        topic_uuid,
+                        range_uuid,
+                    }),
+                    MetaValue::Range(range),
+                ) => Some((
+                    topic_uuid,
+                    range_uuid,
+                    newest_old_epoch(range.fencing_epoch)?,
+                )),
+                _ => None,
+            })
+            .collect();
+        for (topic_uuid, range_uuid, newest_old) in ranges {
+            let old = transition_key(topic_uuid, range_uuid, 0)
+                ..=transition_key(topic_uuid, range_uuid, newest_old);
+            let mut runs: Vec<RangeTransitionRecord> = Vec::new();
+            for (_, value) in self.records.extract_if(old, |_, value| {
+                matches!(value, MetaValue::RangeTransition(transition) if !transition.is_established())
+            }) {
+                let MetaValue::RangeTransition(transition) = value else {
+                    unreachable!("only transitions are taken out");
+                };
+                match runs.last().and_then(|run| run.folded_with(&transition)) {
+                    Some(folded) => *runs.last_mut().expect("just read") = folded,
+                    None => runs.push(transition),
+                }
+            }
+            for run in runs {
+                self.records.insert(
+                    transition_key(topic_uuid, range_uuid, run.epoch_to),
+                    MetaValue::RangeTransition(run),
+                );
+            }
+        }
     }
 
     /// The holder of an epoch reports what its promotion established or why
@@ -3363,6 +3494,24 @@ impl MetaStateMachine {
                 return reject(MetadataError::limit(format!(
                     "a promotion report may carry at most {MAX_TRANSITION_QUORUM} quorum answers"
                 )));
+            }
+        }
+        // An old epoch is closed, folded or not (#727): the record its report
+        // would go to may cover others as well, or be gone. Nobody serves
+        // under such an epoch, and a holder this refuses exposes nothing.
+        if self.feature_level() >= TRANSITION_FOLDING_FEATURE_LEVEL {
+            if let Some(MetaValue::Range(range)) = self.record(&MetaKey::Range {
+                topic_uuid,
+                range_uuid,
+            }) {
+                let current = range.fencing_epoch;
+                if newest_old_epoch(current).is_some_and(|old| fencing_epoch <= old) {
+                    return reject(MetadataError::invalid_transition(format!(
+                        "epoch {fencing_epoch} is {RETAINED_TRANSITION_EPOCHS} or more epochs \
+                         behind the range's current epoch {current}; its transition takes no more \
+                         reports"
+                    )));
+                }
             }
         }
         let key = MetaKey::RangeTransition {
@@ -6762,6 +6911,23 @@ fn decode_replica_nodes(reader: &mut Reader<'_>) -> Result<Vec<Uuid>, CodecError
 
 fn reject(error: MetadataError) -> MetadataResponse {
     MetadataResponse::Rejected(error)
+}
+
+fn transition_key(topic_uuid: Uuid, range_uuid: Uuid, fencing_epoch: u64) -> Vec<u8> {
+    MetaKey::RangeTransition {
+        topic_uuid,
+        range_uuid,
+        fencing_epoch,
+    }
+    .encode()
+}
+
+/// The newest epoch of a range at `current_epoch` that no longer has a claim
+/// to a transition record of its own (#727); `None` while there is none.
+fn newest_old_epoch(current_epoch: u64) -> Option<u64> {
+    current_epoch
+        .checked_sub(RETAINED_TRANSITION_EPOCHS)
+        .filter(|epoch| *epoch > 0)
 }
 
 #[cfg(test)]

@@ -1139,8 +1139,10 @@ nodes and four ranges, from command 71,224 to 171,756
 ([run](https://github.com/allamiro/vtop-engine/actions/runs/50972192495/job/157360045550)). It
 peaked at 42 MiB on the way. Memory moves in steps of up to 4 MiB, up or down,
 when a node takes a snapshot, every 5,000 commands. Allow for more ranges, and
-for the transition record each new leader epoch leaves behind for good, about
-510 bytes. [Scenario 36](LIVE_CHAOS_VALIDATION.md) repeats the measurement.
+for the transition record each new leader epoch leaves behind, about 510 bytes.
+From feature level 11 only the newest 1,024 epochs of a range and the epochs a
+promotion was established under keep one each; below it every epoch does, for
+good. [Scenario 36](LIVE_CHAOS_VALIDATION.md) repeats the measurement.
 
 These are starting points, not measurements. [Sizing from measurements](operate/sizing.md)
 states measured figures only from the runs committed under `benchmarks/scale/results/`,
@@ -1463,6 +1465,27 @@ Short procedures now; expand into a full ops runbook before go-live.
   every metadata member and every counted data node to report 10. Below 10
   the actor of a membership change is in the admin endpoint's audit record
   only.
+
+  Level 11 (#727) bounds what a range without a leader leaves in the metadata
+  state. Every new leader epoch writes a transition record, and below 11 none
+  is ever removed. From 11 a range keeps the record of each of its newest
+  1,024 epochs and of every epoch a promotion was established under. Each run
+  of older epochs between those is one record, which names its first and last
+  epoch; the difference is how many epochs it stands for. The raise folds what
+  is already there, on every voter; a process may hold on to the memory until
+  it restarts. **What is lost:** for an epoch in such a run, except the last,
+  which node held it and why its promotion was refused, or that it never
+  reported. An epoch whose promotion v0.5.0 made but failed to report counts
+  as one that never reported. Folding goes on after the raise: each new epoch
+  folds the one that is then 1,024 behind. To keep the detail, export each
+  range's chain with `vtopctl --json meta transitions` before the raise, and
+  again before 1,024 more epochs pass (a range refused at the rate of the
+  seven-day soak took 1,024 in under two hours); or do not raise the level to
+  11. The data nodes' logs name the epoch of each promotion they refuse, too.
+  Upgrade `vtopctl` first:
+  one from v0.12.x or earlier reports each folded record as a broken link and
+  the epochs in it as never granted.
+
   The check runs only on a leader on this release or later: raise once
   `vtopctl meta status` shows one leads, because an older leader proposes
   the raise unchecked. It runs when the raise is proposed, not when it is

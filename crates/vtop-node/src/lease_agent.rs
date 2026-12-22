@@ -7204,6 +7204,233 @@ mod tests {
         serving.abort();
     }
 
+    /// Metadata's state machine behind the admin plane: it applies what is
+    /// proposed and answers reads of the chain, and counts both.
+    struct MetadataOf {
+        state: std::sync::Mutex<vtop_meta::MetaStateMachine>,
+        applied: std::sync::atomic::AtomicU64,
+        proposals: std::sync::atomic::AtomicUsize,
+        pages: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MetadataOf {
+        const NODE: Uuid = Uuid::from_u128(1);
+        const TOPIC: Uuid = Uuid::from_u128(20);
+        const RANGE: Uuid = Uuid::from_u128(21);
+        const LED: u64 = 7;
+
+        /// A range at `epochs` epochs under feature level `level`, all held by
+        /// `NODE`. It established a promotion under `LED`, and reported nothing
+        /// for any other.
+        fn led_once(level: u32, epochs: u64) -> Self {
+            let metadata = Self {
+                state: std::sync::Mutex::new(vtop_meta::MetaStateMachine::new()),
+                applied: std::sync::atomic::AtomicU64::new(0),
+                proposals: std::sync::atomic::AtomicUsize::new(0),
+                pages: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let mut request = 0x727_0000;
+            let mut apply = |command: &dyn Fn(CommandEnvelope) -> MetadataCommand| {
+                request += 1;
+                let response = metadata.apply(&command(CommandEnvelope {
+                    request_id: Uuid::from_u128(request),
+                    issued_at_ms: 0,
+                }));
+                assert!(
+                    !matches!(response, MetadataResponse::Rejected(_)),
+                    "request {request:#x}: {response:?}"
+                );
+            };
+            apply(&|env| MetadataCommand::RegisterNode {
+                env,
+                node_uuid: Self::NODE,
+                addr: "n1:9200".to_owned(),
+                expected_generation: None,
+            });
+            apply(&|env| MetadataCommand::CreateTopic {
+                env,
+                name: "events.v1".to_owned(),
+                topic_uuid: Self::TOPIC,
+                root_range_uuid: Self::RANGE,
+            });
+            // Nobody holds the range yet, so no data node has to report first.
+            apply(&|env| MetadataCommand::SetFeatureLevel {
+                env,
+                feature_level: level,
+            });
+            for epoch in 1..=epochs {
+                apply(&|env| MetadataCommand::GrantRangeLease {
+                    env,
+                    topic_uuid: Self::TOPIC,
+                    range_uuid: Self::RANGE,
+                    holder_node_uuid: Self::NODE,
+                    expected_range_generation: epoch - 1,
+                });
+                if epoch == Self::LED {
+                    apply(&|env| MetadataCommand::ReportPromotionOutcome {
+                        env,
+                        topic_uuid: Self::TOPIC,
+                        range_uuid: Self::RANGE,
+                        holder_node_uuid: Self::NODE,
+                        fencing_epoch: Self::LED,
+                        outcome: vtop_meta::PromotionOutcome::Established {
+                            boundary_offset: Some(77),
+                            sealed_prefix_end: None,
+                            quorum: Vec::new(),
+                            votes: 0,
+                            required: 0,
+                            attestation: None,
+                        },
+                    });
+                }
+            }
+            metadata
+        }
+
+        fn apply(&self, command: &MetadataCommand) -> MetadataResponse {
+            let index = 1 + self
+                .applied
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.state.lock().unwrap().apply(index, command)
+        }
+
+        fn chain(&self) -> Vec<vtop_meta::RangeTransitionRecord> {
+            self.state
+                .lock()
+                .unwrap()
+                .range_transitions(Self::TOPIC, Self::RANGE, 0, usize::MAX)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LeaseMetadata for MetadataOf {
+        async fn propose(
+            &self,
+            command: MetadataCommand,
+        ) -> TransportResult<vtop_meta::AdminProposeResponse> {
+            self.proposals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vtop_meta::AdminProposeResponse {
+                log_id: vtop_meta::transport::WireLogId { term: 1, index: 1 },
+                response: self.apply(&command),
+            })
+        }
+        async fn read_range_lease(
+            &self,
+            _topic_uuid: Uuid,
+            _range_uuid: Uuid,
+        ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
+            Err(unused())
+        }
+        async fn read_range_replica_set(
+            &self,
+            _topic_uuid: Uuid,
+            _range_uuid: Uuid,
+        ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>> {
+            Err(unused())
+        }
+        async fn read_promotion_attestation(
+            &self,
+            _topic_uuid: Uuid,
+            _range_uuid: Uuid,
+        ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+            Err(unused())
+        }
+        async fn read_range_transitions(
+            &self,
+            topic_uuid: Uuid,
+            range_uuid: Uuid,
+            from_epoch: u64,
+            limit: u16,
+        ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
+            self.pages
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vtop_meta::AdminReadRangeTransitionsResponse {
+                found: true,
+                transitions: self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .range_transitions(topic_uuid, range_uuid, from_epoch, usize::from(limit))
+                    .into_iter()
+                    .map(vtop_meta::AdminTransitionView::from)
+                    .collect(),
+                read_at_applied_index: 1,
+            })
+        }
+    }
+
+    /// #727: a candidate reads the whole chain in every round it verifies a
+    /// boundary in. After 20,000 epochs that is 79 pages, and 5 once metadata
+    /// folds the old ones, with the same floor and the same newest promotion.
+    #[tokio::test]
+    async fn the_floor_scan_of_a_long_refused_chain_stays_short() {
+        const EPOCHS: u64 = 20_000;
+        async fn scan(level: u32) -> (Option<u64>, Option<EstablishedPromotion>, usize) {
+            let admin = Arc::new(MetadataOf::led_once(level, EPOCHS));
+            let source = AdminFloorSource {
+                admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
+                topic_uuid: MetadataOf::TOPIC,
+                range_uuid: MetadataOf::RANGE,
+                round: RoundClock::default(),
+                rpc_deadline: Duration::from_secs(60),
+                scan: std::sync::Mutex::new(None),
+            };
+            let floor = source.read(EPOCHS, None).await.unwrap();
+            let newest = source.newest_established(EPOCHS);
+            let pages = admin.pages.load(std::sync::atomic::Ordering::Relaxed);
+            (floor, newest, pages)
+        }
+
+        let folding = vtop_meta::TRANSITION_FOLDING_FEATURE_LEVEL;
+        let every = scan(folding - 1).await;
+        let folded = scan(folding).await;
+        let led = EstablishedPromotion {
+            epoch: MetadataOf::LED,
+            holder: MetadataOf::NODE,
+            attested: false,
+        };
+        assert_eq!(every, (Some(77), Some(led), 79));
+        assert_eq!(folded, (Some(77), Some(led), 5));
+    }
+
+    /// #727: a holder that reports a promotion after its epoch was folded into
+    /// a run is refused by metadata, whose chain stays as it was. The refusal
+    /// is an answer: the report is not sent again, and
+    /// `an_unrecorded_boundary_is_not_exposed` shows what follows from it.
+    #[tokio::test]
+    async fn a_promotion_reported_after_its_epoch_was_folded_is_refused_once() {
+        let admin = Arc::new(MetadataOf::led_once(
+            vtop_meta::TRANSITION_FOLDING_FEATURE_LEVEL,
+            2_000,
+        ));
+        let chain = admin.chain();
+        let reporter = AdminTransitionReporter {
+            admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
+            topic_uuid: MetadataOf::TOPIC,
+            range_uuid: MetadataOf::RANGE,
+            node_uuid: MetadataOf::NODE,
+            attempt_deadline: Duration::from_secs(5),
+        };
+        let reported = reporter
+            .report(
+                500,
+                outcome_with_an_unknown_answer(),
+                Uuid::from_u128(0x577),
+            )
+            .await;
+        assert!(
+            matches!(&reported, Err(ReportFailure::Refused(why))
+                if why.contains("takes no more reports")),
+            "{reported:?}"
+        );
+        assert_eq!(
+            admin.proposals.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(admin.chain(), chain);
+    }
+
     /// A floor source that records how many probes had run when it was read.
     struct OrderedFloor {
         probe: Arc<FixedProbe>,

@@ -53,7 +53,7 @@ pub use command::{
     MAX_LEASE_DURATION_MS, MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES,
     MAX_TIER_OBJECT_URI_BYTES, MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM,
     MEMBERSHIP_INTENT_FEATURE_LEVEL, NODE_VERSION_REPORTS_FEATURE_LEVEL,
-    PROMOTE_UNPROVEN_FEATURE_LEVEL, SUPPORTED_FEATURE_LEVEL,
+    PROMOTE_UNPROVEN_FEATURE_LEVEL, SUPPORTED_FEATURE_LEVEL, TRANSITION_FOLDING_FEATURE_LEVEL,
 };
 pub use keys::{
     validate_group_name, validate_topic_name, MetaKey, MetaNodeId, MAX_GROUP_NAME_BYTES,
@@ -76,6 +76,7 @@ pub use state::{
     RangeReplicaSetRecord, RangeTransitionRecord, RebalanceIntentRecord, ReplacementProofRecord,
     SegmentPlacementRecord, SegmentRecord, SegmentState, TierCopyRecord, TopicNameRecord,
     TopicRecord, TopicRetentionPolicyRecord, TransitionOutcome, AUDIT_TAIL_ENTRIES, DEDUP_CAPACITY,
+    RETAINED_TRANSITION_EPOCHS,
 };
 pub use storage::hardstate::{HardState, HardStateFile};
 pub use storage::log::{

@@ -4378,3 +4378,139 @@ async fn a_level_9_voter_is_never_sent_an_intent_and_only_it_stalls_when_forced(
     assert_eq!(intents(&cluster.nodes[&upgraded]), 1, "seed={seed:#x}");
     assert_eq!(intents(cluster.leader()), 1, "seed={seed:#x}");
 }
+
+/// #727, feature level 11: the raise folds a range's old epochs on every
+/// voter as it applies there. A voter that was down for it folds them when it
+/// catches up, one restarted afterwards when it replays its log, and the state
+/// stays byte for byte the same on all three.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_raise_to_11_folds_old_epochs_on_every_voter() {
+    use vtop_meta::{
+        NODE_VERSION_REPORTS_FEATURE_LEVEL, RETAINED_TRANSITION_EPOCHS,
+        TRANSITION_FOLDING_FEATURE_LEVEL,
+    };
+
+    let seed = SEED ^ 0x727b;
+    let (node_uuid, topic_uuid, range_uuid) = (
+        Uuid::from_u128(0x10),
+        Uuid::from_u128(0x20),
+        Uuid::from_u128(0x21),
+    );
+    let raise = |env: CommandEnvelope, feature_level: u32| MetadataCommand::SetFeatureLevel {
+        env,
+        feature_level,
+    };
+    let grant = |env: CommandEnvelope, epoch: u64| MetadataCommand::GrantRangeLease {
+        env,
+        topic_uuid,
+        range_uuid,
+        holder_node_uuid: node_uuid,
+        // The grant before it is all that moved the range.
+        expected_range_generation: epoch - 1,
+    };
+    let covered = |cluster: &Cluster| -> Vec<Vec<(u64, u64)>> {
+        let chain = |node: &NodeHandle| {
+            node.store.with_storage(|s| {
+                s.state()
+                    .range_transitions(topic_uuid, range_uuid, 0, usize::MAX)
+                    .iter()
+                    .map(|transition| (transition.epoch_from, transition.epoch_to))
+                    .collect()
+            })
+        };
+        cluster.nodes.values().map(chain).collect()
+    };
+    let folded_at = |current: u64| -> Vec<(u64, u64)> {
+        let old = current - RETAINED_TRANSITION_EPOCHS;
+        std::iter::once((0, old))
+            .chain((old..current).map(|epoch| (epoch, epoch + 1)))
+            .collect()
+    };
+
+    let mut cluster = Cluster::boot(seed).await;
+    let env = cluster.envelope();
+    cluster.write(register_cmd(env, node_uuid)).await;
+    let env = cluster.envelope();
+    cluster
+        .write(MetadataCommand::CreateTopic {
+            env,
+            name: "events.v1".into(),
+            topic_uuid,
+            root_range_uuid: range_uuid,
+        })
+        .await;
+    let env = cluster.envelope();
+    cluster
+        .write(raise(env, NODE_VERSION_REPORTS_FEATURE_LEVEL))
+        .await;
+    let env = cluster.envelope();
+    cluster
+        .write(MetadataCommand::ReportNodeVersion {
+            env,
+            node_uuid,
+            release: "0.13.0".to_owned(),
+            max_replica_protocol: 2,
+            supported_feature_level: TRANSITION_FOLDING_FEATURE_LEVEL,
+        })
+        .await;
+    let env = cluster.envelope();
+    cluster
+        .write(raise(env, TRANSITION_FOLDING_FEATURE_LEVEL - 1))
+        .await;
+
+    let mut epoch = RETAINED_TRANSITION_EPOCHS + 200;
+    for taken in 1..epoch {
+        let env = cluster.envelope();
+        let written = cluster
+            .leader()
+            .raft
+            .client_write(grant(env, taken))
+            .await
+            .unwrap_or_else(|e| panic!("grant {taken} (seed={seed:#x}): {e}"));
+        assert_eq!(
+            MetadataResponse::decode(&written.data).unwrap(),
+            MetadataResponse::LeaseGranted {
+                fencing_epoch: taken
+            }
+        );
+    }
+    let env = cluster.envelope();
+    cluster.write(grant(env, epoch)).await;
+    for chain in covered(&cluster) {
+        assert_eq!(chain.len() as u64, epoch, "seed={seed:#x}");
+    }
+
+    // One follower is down when the level is raised.
+    let leader = cluster.leader_id();
+    let mut followers = [1u64, 2, 3].into_iter().filter(|id| *id != leader);
+    let (behind, other) = (followers.next().unwrap(), followers.next().unwrap());
+    let (sim, root) = cluster.take_and_shutdown(behind).await;
+    let env = cluster.envelope();
+    let raised = cluster
+        .write(raise(env, TRANSITION_FOLDING_FEATURE_LEVEL))
+        .await;
+    assert_eq!(
+        raised,
+        MetadataResponse::Ack {
+            generation: u64::from(TRANSITION_FOLDING_FEATURE_LEVEL)
+        }
+    );
+    assert_eq!(covered(&cluster), vec![folded_at(epoch); 2]);
+    epoch += 1;
+    let env = cluster.envelope();
+    cluster.write(grant(env, epoch)).await;
+    cluster.restart_node(behind, sim, root).await;
+
+    // The other is restarted on a log that holds the raise.
+    epoch += 1;
+    let env = cluster.envelope();
+    cluster.write(grant(env, epoch)).await;
+    let (sim, root) = cluster.take_and_shutdown(other).await;
+    cluster.restart_node(other, sim, root).await;
+    epoch += 1;
+    let env = cluster.envelope();
+    cluster.write(grant(env, epoch)).await;
+
+    assert_eq!(covered(&cluster), vec![folded_at(epoch); 3]);
+    cluster.assert_converged_snapshots();
+}

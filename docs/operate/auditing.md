@@ -34,16 +34,21 @@ the logs), and the object-store work of `vtopctl tier copy`, `rehydrate` and
 `cleanup-abandoned` (the tier evidence they commit to the metadata plane is
 audited, as `cluster.propose` `CommitTierEvidence`).
 
-On the cluster plane, every **refusal** is recorded, whatever the command:
-a node certificate asking for another node's lease, a non-operator asking
-for a membership change. Successful commands are recorded for the operator
-command kinds only. The commands the nodes propose themselves all the time
-(lease acquire and renew, promotion and version reports, a leaseholder's
-split) and the consumer-group commands the Kafka gateway proposes for its
-clients are not: they are recorded as range transitions already, and they
-run at client rate. The list is an exhaustive match in
-`crates/vtop-meta/src/audit.rs`; a new command does not compile until it is
-put on one side.
+On the cluster plane, every **refusal** is recorded, whatever the command: a
+node certificate asking for another node's lease, a non-operator asking for a
+membership change. Successful commands are recorded for the operator command
+kinds only. The commands the nodes propose themselves all the time (lease
+acquire and renew, promotion and version reports, a leaseholder's split) and
+the consumer-group commands the Kafka gateway proposes for its clients are not:
+they run all the time or at client rate. A lease grant and the outcome of its
+promotion are kept as a range transition instead, which `vtopctl meta
+transitions` lists: from feature level 11 one for each of a range's newest
+1,024 epochs and for every recorded promotion. Which node held an older epoch
+with no recorded promotion, and why it was refused, is then in neither place;
+to keep it, [export the transitions
+regularly](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). The
+list is an exhaustive match in `crates/vtop-meta/src/audit.rs`; a new command
+does not compile until it is put on one side.
 
 ## The record
 

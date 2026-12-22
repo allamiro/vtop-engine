@@ -8,7 +8,9 @@
 //! consumer-group commands the Kafka gateway proposes at client rate. Not the
 //! node-initiated commands either (lease acquire and renew, promotion
 //! reports, version reports, the fenced group cursors, a leaseholder's
-//! split): they run continuously and are recorded as transitions already.
+//! split): they run continuously. A grant and its promotion's outcome are kept
+//! as a range transition, from feature level 11 only for a range's newest
+//! epochs and for recorded promotions (#727).
 //! The match in [`command_audit`] has no wildcard arm, so a command added
 //! later does not compile until it is put on one side of the list
 //! deliberately.
@@ -716,7 +718,7 @@ pub fn command_audit(command: &MetadataCommand) -> Option<CommandAudit> {
         // ---- Not audited: node-initiated, continuous, or at client rate ----
         // A node's own lease, its promotion report, its version report and a
         // leaseholder's split: proposed by the nodes themselves, all the
-        // time, and recorded as range transitions already.
+        // time. What a range keeps of its leases is its transitions.
         MetadataCommand::AcquireRangeLease { .. }
         | MetadataCommand::RenewRangeLease { .. }
         | MetadataCommand::ReportPromotionOutcome { .. }

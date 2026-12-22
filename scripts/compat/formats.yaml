@@ -300,13 +300,16 @@ formats:
     state: unfrozen
     constants:
       - {file: crates/vtop-meta/src/command.rs, name: BASELINE_FEATURE_LEVEL, value: '3'}
-      - {file: crates/vtop-meta/src/command.rs, name: SUPPORTED_FEATURE_LEVEL, value: '10'}
+      - {file: crates/vtop-meta/src/command.rs, name: SUPPORTED_FEATURE_LEVEL, value: '11'}
       - {file: crates/vtop-meta/src/command.rs, name: LINEAGE_VERDICTS_FEATURE_LEVEL, value: '6'}
       - {file: crates/vtop-meta/src/command.rs, name: NODE_VERSION_REPORTS_FEATURE_LEVEL, value: '7'}
       - {file: crates/vtop-meta/src/command.rs, name: PROMOTE_UNPROVEN_FEATURE_LEVEL, value: '8'}
       - {file: crates/vtop-meta/src/command.rs, name: ATTRIBUTED_COMMANDS_FEATURE_LEVEL, value: '9'}
       - {file: crates/vtop-meta/src/command.rs, name: HOLDER_RELEASE_FEATURE_LEVEL, value: '9'}
       - {file: crates/vtop-meta/src/command.rs, name: MEMBERSHIP_INTENT_FEATURE_LEVEL, value: '10'}
+      # No new kind or tag (#727): from 11 a range's old transition records are
+      # folded, and a record that covers several epochs decodes in every release.
+      - {file: crates/vtop-meta/src/command.rs, name: TRANSITION_FOLDING_FEATURE_LEVEL, value: '11'}
       - {file: crates/vtop-meta/src/command.rs, name: COMMAND_KIND_SET_FEATURE_LEVEL, value: '36'}
       - {file: crates/vtop-meta/src/command.rs, name: COMMAND_KIND_REPORT_NODE_VERSION, value: '38'}
       - {file: crates/vtop-meta/src/versions.rs, name: FIRST_MEMBER_CHECKED_FEATURE_LEVEL, value: '8'}

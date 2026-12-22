@@ -909,6 +909,8 @@ churn itself.
    (`vtop_meta_raft_millis_since_quorum_ack`). A lease shorter than the slowest
    renewal lapses again and again.
 3. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
+   From feature level 11 that is the newest 1,024 epochs and every recorded
+   promotion; each run of older epochs is one line (`folded=`).
 
 **What to do.** Fix the cause. If it is a missing replica, bring it back on the
 disk it had, or repair it. One whose disk was lost is not started: follow
@@ -938,20 +940,29 @@ Every metadata node keeps the whole state in memory and copies it again for each
 snapshot, so a growing state is growing memory on all of them.
 
 **What the node already did.** Nothing: it applies what the cluster commits.
-It never drops a record to save space.
+It never drops a record to save space. From feature level 11 it keeps at most
+1,024 of the epochs of a range that have no recorded promotion, and one record
+for each run of older ones, so a range without a leader stops adding records
+once it has that many.
 
 **What to check.** `vtop_meta_state_records` and `vtop_meta_snapshot_bytes` over
 the last days, for when the growth began.
 [VtopFencingEpochChurn](#vtopfencingepochchurn) firing for a range is the usual
-cause: each epoch leaves one transition record, and those records are not
-removed. If no range is churning, look for a client that creates
-topics, consumer groups or cursors under new names. The rule is not scaled to
-the size of the cluster: with hundreds of ranges, ordinary failovers alone can
-pass 1,000 records in 6 hours, and the number should be raised.
+cause: each epoch leaves one transition record. Below feature level 11 (`vtopctl
+meta node-versions` prints the level) those records are never removed. If no
+range is churning, look for a client that creates topics, consumer groups or
+cursors under new names. The rule is not scaled to the size of the cluster: with
+hundreds of ranges, ordinary failovers alone can pass 1,000 records in 6 hours,
+and the number should be raised.
 
 **What to do.** Stop the cause; the growth stops with it. The records already
-written stay. Give the metadata nodes memory for about three times the
-snapshot's size on top of what they use, until the cause is fixed.
+written stay below feature level 11. If they are transition records, upgrade
+every node to v0.13.0 or later and raise the level to 11: the raise folds them
+([what it gives
+up](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). Then restart
+the metadata nodes one at a time, because a process may hold on to the memory it
+had. Until the cause is fixed, give the metadata nodes memory for about three
+times the snapshot's size on top of what they use.
 
 **When it is safe to ignore.** After you created that many topics or groups on
 purpose, over several hours. A bulk creation that has ended does not raise it.

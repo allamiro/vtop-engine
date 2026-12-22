@@ -1957,6 +1957,48 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     Before, it appended the change and waited.
   - No config key, schema marker or wire frame changes.
 
+- **A range nobody can lead stops growing the metadata state, from feature
+  level 11 (#727).** Every new leader epoch leaves a transition record in every
+  metadata node's memory and in every snapshot, and none was ever removed: a
+  range that was refused a leader for 6.5 days left 87,021. From level 11 a
+  range keeps the record of each of its newest 1,024 epochs and of **every**
+  epoch a promotion was established under. Each run of older epochs between
+  those becomes one record. A candidate reads the chain in every promotion
+  round, so that read gets as short.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Order.** Upgrade every metadata voter, data node, engine and `vtopctl`,
+    then raise the level with `vtopctl meta enable-features --level 11`. Level
+    11 includes level 10. Nothing changes before the raise. It waits for every
+    metadata member and every counted data node to show it implements level 11.
+  - **What level 11 gives up.** For an old epoch with no recorded promotion,
+    which node held it, when it was granted and why it was refused are
+    dropped. The audit log does not have them either. (An epoch led on v0.5.0
+    whose promotion that release failed to report is one of these.) A folded
+    record keeps the first and the last epoch of its run, so the number of
+    epochs is exact (`folded=` in `vtopctl meta transitions`), who held the
+    range before the first, when the first was granted, and the last epoch's
+    holder and outcome.
+  - **It goes on after the raise.** Each new epoch folds the one that is then
+    1,024 behind, so one export before the raise is not enough to keep the
+    detail. Export `vtopctl --json meta transitions` for each range before the
+    raise and regularly after it, before 1,024 more epochs pass. A range refused
+    at the rate of that soak took 1,024 in under two hours. Or stay at level 10,
+    where nothing is folded and the state keeps growing.
+  - **A report about an epoch 1,024 or more behind the current one is
+    refused**, on every voter alike. Such an epoch was deposed long before, and
+    a holder that gets this answer serves nothing.
+  - **One-way.** The raise is permanent. After it, a metadata node on v0.12.x
+    or earlier refuses the directory at open ("... downgrade is not supported")
+    and changes nothing.
+  - **What an older `vtopctl` does.** `vtopctl meta transitions` from v0.12.x
+    or earlier reports each folded record as a broken link and exits non-zero,
+    and with `--replicas` reports the epochs in it as never granted.
+  - **To get the memory back**, restart the metadata voters one at a time after
+    the raise. It shrinks the state and every snapshot after it at once, but a
+    running process may hold on to the memory it had.
+  - No config key, schema marker, record encoding or wire frame changes.
+
 - **A data node that stopped while it rolled a segment starts again (#727).**
   A node that was killed, or lost power, after it sealed the newest segment and
   before the next one existed refused to start, with "its tail was sealed
