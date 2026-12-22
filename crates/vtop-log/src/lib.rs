@@ -26,7 +26,7 @@ pub use catalog::{
 pub use codec_v2::RECORD_FRAME_OVERHEAD_BYTES_V2;
 pub use segment::{
     rebuild_chunk_index, rebuild_chunk_index_in, rebuild_index, rebuild_index_in, roll_in,
-    segment_stem, ActiveSegment, SegmentReader,
+    segment_stem, ActiveSegment, SegmentReader, UnfinishedCreation,
 };
 pub use segment_set::{
     ReconfigureOutcome, RetentionBlocked, RetentionOutcome, RetentionPolicy, SegmentSet,
