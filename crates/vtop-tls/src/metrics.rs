@@ -20,6 +20,10 @@ use std::sync::OnceLock;
 use prometheus::{IntCounterVec, Opts};
 use vtop_surface::Registry;
 
+/// The error [`register`] returns: prometheus's, re-exported so a caller can
+/// match `Error::AlreadyReg` without depending on prometheus itself.
+pub use prometheus::Error;
+
 use crate::{GroupName, TlsVersion};
 
 /// The counter of handshakes, without the registry's prefix.
@@ -83,14 +87,17 @@ impl TlsStats {
         }
     }
 
-    /// Register both counters into `registry`. Registering into the same
-    /// registry twice is not an error: the second call finds them there.
-    pub fn register(&self, registry: &Registry) -> Result<(), prometheus::Error> {
+    /// Register both counters into `registry`.
+    ///
+    /// `AlreadyReg` is returned, not swallowed: prometheus reports it for any
+    /// collector with the same name and labels, which may be a different set
+    /// than this one, and counting into a set the registry does not serve
+    /// would lose every count without a sign. A caller that can run twice
+    /// against one registry registers once (`vtop_cli::metrics_server`
+    /// does).
+    pub fn register(&self, registry: &Registry) -> Result<(), Error> {
         for collector in [self.handshakes.clone(), self.pq_refused.clone()] {
-            match registry.register(Box::new(collector)) {
-                Ok(()) | Err(prometheus::Error::AlreadyReg) => {}
-                Err(e) => return Err(e),
-            }
+            registry.register(Box::new(collector))?;
         }
         Ok(())
     }
@@ -121,8 +128,9 @@ pub fn stats() -> &'static TlsStats {
     STATS.get_or_init(TlsStats::new)
 }
 
-/// Register the process's counters into `registry`.
-pub fn register(registry: &Registry) -> Result<(), prometheus::Error> {
+/// Register the process's counters into `registry`; as
+/// [`TlsStats::register`], a second registration is an error.
+pub fn register(registry: &Registry) -> Result<(), Error> {
     stats().register(registry)
 }
 
@@ -219,21 +227,43 @@ mod tests {
         );
     }
 
+    /// A second registration of the same set is refused, and the first
+    /// one still serves.
     #[test]
-    fn registering_twice_into_one_registry_is_not_an_error() {
+    fn registering_twice_into_one_registry_is_refused() {
         let registry = registry();
         let stats = TlsStats::new();
         stats.register(&registry).unwrap();
-        stats.register(&registry).unwrap();
-        let text = {
-            stats.record_pq_refused(Peer::S3);
-            encode(&registry)
-        };
+        assert!(matches!(
+            stats.register(&registry),
+            Err(prometheus::Error::AlreadyReg)
+        ));
+        stats.record_pq_refused(Peer::S3);
+        let text = encode(&registry);
         assert_eq!(
             text.matches("vtop_tls_pq_refused_total{").count(),
             1,
             "registered once, served once:\n{text}"
         );
+    }
+
+    /// A different collector already holding the name is not taken for
+    /// this set: registering fails, so the counts this set would record are
+    /// not silently left unserved.
+    #[test]
+    fn a_different_collector_under_the_same_name_is_an_error() {
+        let registry = registry();
+        let impostor = IntCounterVec::new(
+            Opts::new(HANDSHAKES_TOTAL, "someone else's"),
+            &["peer", "tls_version", "group"],
+        )
+        .unwrap();
+        registry.register(Box::new(impostor)).unwrap();
+        let stats = TlsStats::new();
+        assert!(matches!(
+            stats.register(&registry),
+            Err(prometheus::Error::AlreadyReg)
+        ));
     }
 
     #[test]

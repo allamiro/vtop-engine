@@ -151,8 +151,14 @@ fn populated() -> String {
             .inc_by(0);
     }
     // The TLS key-exchange counters, registered as `init_registry` does,
-    // with every label value they can take.
-    vtop_tls::metrics::register(&m.registry).expect("the TLS counters register");
+    // with every label value they can take. `telemetry::init` is one
+    // registry per process, and other tests in this binary build it (or
+    // call `init_registry`) first, so an `AlreadyReg` here is this same
+    // process-wide set registered earlier; any other error fails.
+    match vtop_tls::metrics::register(&m.registry) {
+        Ok(()) | Err(vtop_tls::metrics::Error::AlreadyReg) => {}
+        Err(e) => panic!("the TLS counters did not register: {e}"),
+    }
     let tls = vtop_tls::metrics::stats();
     for peer in vtop_tls::metrics::Peer::ALL {
         tls.pq_refused

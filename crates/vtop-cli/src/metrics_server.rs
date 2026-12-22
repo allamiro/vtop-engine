@@ -81,13 +81,20 @@ pub fn init_registry() -> Result<&'static telemetry::Metrics, String> {
         tracing::warn!(error = %e, "OpenTelemetry counters could not be registered");
     }
     // What each TLS handshake negotiated (vtop_tls_*). The families carry no
-    // series until a connection records one.
-    if let Err(e) = vtop_tls::metrics::register(&m.registry) {
-        tracing::warn!(
-            error = %e,
-            "the TLS key-exchange counters could not be registered; they will be missing from \
-             /metrics, and batches are unaffected"
-        );
-    }
+    // series until a connection records one. `telemetry::init` hands back
+    // the one process-wide registry every time, and this function runs once
+    // for the scrape endpoint and again for the OTLP export, so the counters
+    // are registered once: vtop_tls refuses a second registration, because
+    // it cannot tell its own set from another one under the same name.
+    static TLS_COUNTERS: std::sync::Once = std::sync::Once::new();
+    TLS_COUNTERS.call_once(|| {
+        if let Err(e) = vtop_tls::metrics::register(&m.registry) {
+            tracing::warn!(
+                error = %e,
+                "the TLS key-exchange counters could not be registered; they will be missing \
+                 from /metrics, and batches are unaffected"
+            );
+        }
+    });
     Ok(m)
 }
