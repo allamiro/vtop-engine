@@ -907,8 +907,9 @@ async fn takeover_from_a_silent_host(refused_before: bool) -> Duration {
     let half_a_poll = CONFIG.poll_interval / 2;
     if refused_before {
         cluster.start(HEALTHY);
-        tokio::time::sleep(6 * CONFIG.lease_duration + half_a_poll).await;
-        assert!(cluster.refused() > 0, "precondition");
+        // Long enough that its next campaign is 20 minutes away.
+        tokio::time::sleep(Duration::from_secs(20 * 60) + half_a_poll).await;
+        assert!(cluster.metadata.range().fencing_epoch >= 3, "precondition");
     }
     cluster.start(LOST);
     cluster.start_follower(BROKEN, 0);
@@ -944,22 +945,22 @@ async fn takeover_from_a_silent_host(refused_before: bool) -> Duration {
     taken
 }
 
-/// #727: a candidate that was refused once, long ago, takes a dead leader's
-/// range as fast as one that never was. The leader's host drops packets, so
+/// #727: a candidate that was refused for 20 minutes before the range had its
+/// leader takes it over as fast as one that never was. The leader's host drops packets, so
 /// asking it anything before the campaign would take half a round.
 #[tokio::test(start_paused = true)]
 async fn an_old_refusal_does_not_slow_the_takeover_from_a_silent_host() {
     let _clock = virtual_clock::follow();
     let never_refused = takeover_from_a_silent_host(false).await;
-    let refused_once = takeover_from_a_silent_host(true).await;
+    let refused_before = takeover_from_a_silent_host(true).await;
     println!(
-        "taken {never_refused:?} after the lapse, and {refused_once:?} with an old refusal; half \
+        "taken {never_refused:?} after the lapse, and {refused_before:?} with old refusals; half \
          a round is {:?}",
         CONFIG.renew_interval / 2
     );
     // The next poll after the lapse, and a little for this test's own.
     let next_poll = CONFIG.poll_interval + Duration::from_millis(10);
-    assert!(never_refused <= next_poll && refused_once <= next_poll);
+    assert!(never_refused <= next_poll && refused_before <= next_poll);
 }
 
 /// #727: a standalone node on a range whose recorded set is not itself alone
