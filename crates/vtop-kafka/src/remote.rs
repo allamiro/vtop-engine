@@ -174,6 +174,7 @@ impl RemoteBridge {
             tracing::warn!(%addr, %error, "kafka remote: bootstrap connect failed");
             SendError::Unsent(ErrorCode::BrokerNotAvailable)
         })?;
+        crate::no_delay::no_delay("remote", stream.set_nodelay(true));
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|_| SendError::Unsent(ErrorCode::BrokerNotAvailable))?;

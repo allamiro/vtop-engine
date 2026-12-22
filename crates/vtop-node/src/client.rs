@@ -117,6 +117,7 @@ async fn connect(config: &ClientConfig, addr: &str, role: Role) -> Result<Sessio
     let socket = TcpStream::connect(addr)
         .await
         .map_err(|error| format!("connect {addr}: {error}"))?;
+    vtop_meta::transport::no_delay("client", socket.set_nodelay(true));
     let mut stream = match config.native_tls()? {
         Some(paths) => {
             let connector = TlsConnector::from(tls::client_config(paths)?);
@@ -907,6 +908,7 @@ pub async fn replica_status(
     let socket = TcpStream::connect(addr)
         .await
         .map_err(|error| format!("connect {addr}: {error}"))?;
+    vtop_meta::transport::no_delay("client", socket.set_nodelay(true));
     // Dialed the way the replica plane is served (#294): with the leader
     // identity under TLS, or plaintext with none — the status verb is one a
     // plaintext replica plane still answers.

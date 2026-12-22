@@ -369,6 +369,7 @@ impl AdminServer {
                 || listener.accept(),
             )
             .await;
+            super::no_delay("metadata admin listener", tcp.set_nodelay(true));
             // Over the cap: closed now, before the handshake, and counted.
             let Some(slot) = self.limit.admit(peer) else {
                 drop(tcp);
@@ -2228,6 +2229,7 @@ impl AdminClient {
 
     async fn establish(&self, candidate: &AdminCandidate) -> TransportResult<MaybeTls<TcpStream>> {
         let tcp = TcpStream::connect(candidate.endpoint).await?;
+        super::no_delay("metadata admin client", tcp.set_nodelay(true));
         if candidate.plaintext {
             return Ok(MaybeTls::Plain(tcp));
         }
