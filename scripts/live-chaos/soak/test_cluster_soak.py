@@ -825,6 +825,24 @@ class EarlyAbort(unittest.TestCase):
         # A short stop much later, sampled down, is not the old one going on.
         self.assertIsNone(self.decide(events, 90000, down=[("data-1", 3601, 3630), ("data-1", 89970, None)]))
 
+    def test_a_node_that_stays_down_is_found_when_its_exit_was_never_recorded(self):
+        # Review of #1076: the samples alone say it is down, and only the
+        # start attempts that failed were recorded.
+        retries = [ev(39650 + 30 * n, "node_restart_failed", node="data-1") for n in range(60)]
+        down = [("data-1", 39608, None)]
+        self.assertIsNone(self.decide(retries, 39630 + 1799, down=down))
+        found = self.decide(retries, 39630 + 1800, down=down)
+        self.assertEqual((found["rule"], found["node"], found["since_s"]), ("node_down", "data-1", 39630))
+
+    def test_a_planned_stop_whose_exit_was_never_recorded_counts_from_its_faults_end(self):
+        fault = [ev(3600, "fault_start", id=1)]
+        down = [("data-1", 3601, None)]
+        self.assertIsNone(self.decide(fault, 3600 + 7200, down=down))
+        # Later faults do not start the count anew.
+        ended = [*fault, ev(3700, "fault_end", id=1, ok=True), ev(4600, "fault_start", id=2), ev(4700, "fault_end", id=2, ok=True)]
+        self.assertIsNone(self.decide(ended, 3700 + 1799, down=down))
+        self.assertEqual(self.decide(ended, 3700 + 1800, down=down)["since_s"], 3700)
+
     def test_a_sampler_that_stopped_ends_the_run_as_a_harness_fault(self):
         samples = acked_samples(40000, lambda t: t * 5)
         last = samples[-1]["elapsed_s"]

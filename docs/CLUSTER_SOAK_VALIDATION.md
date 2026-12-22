@@ -90,7 +90,8 @@ these holds:
 
 A node a fault stopped counts from the end of that fault, and only if it did
 not come back. A node counts as down only while the samples find it down too,
-so a start that went unrecorded cannot end a healthy run. The last rule is a
+so a start that went unrecorded cannot end a healthy run. One whose exit
+went unrecorded counts from the first sample that found it down. The last rule is a
 fault of the harness, not of the cluster, and its reason says so: without
 samples nothing more can be judged. A profile whose time limits are shorter than its longest fault
 hold and `recovery_timeout_s` together is refused, because it would abort a run

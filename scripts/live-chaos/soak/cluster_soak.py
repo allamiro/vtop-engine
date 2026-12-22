@@ -490,11 +490,13 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
     lost (a host too short of memory to start the recorder, say), and a node
     whose start went unrecorded must not end a healthy run (review of #1076):
     a node counts as down only while the samples find it down too, from the
-    later of the two."""
+    later of the two. One whose exit went unrecorded counts from the first
+    sample that found it down, or from the end of the fault that ran then."""
     window = profile["node_down_abort_s"]
     down: dict[str, tuple[bool, float]] = {}  # node -> (planned, since)
     exits: dict[str, list[float]] = {}
     failed: list[float] = []
+    faults: list[list] = []  # [start, end or None while it runs]
     fault_running = False
     load_start = None
     for event in events:
@@ -507,8 +509,11 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
             down.pop(node, None)
         elif kind == "fault_start":
             fault_running = True
+            faults.append([at, None])
         elif kind == "fault_end":
             fault_running = False
+            if faults:
+                faults[-1][1] = at
             down = {name: (False, at if planned else since) for name, (planned, since) in down.items()}
         elif kind == "recovered":
             failed = [] if event.get("ok") else [*failed, at]
@@ -520,6 +525,12 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
     sampler_limit = SAMPLER_STOPPED_GAPS * profile["criteria"]["max_sample_gap_s"]
     sampled = last_s is not None and now_s - last_s < sampler_limit
     found = (samples[-1].get("nodes") or {}) if samples and sampled else {}
+    for node, entry in found.items():
+        sampled_since = entry.get("node_down_since")
+        if node not in down and sampled_since is not None:
+            during = [end for start, end in faults if start <= sampled_since and (end is None or sampled_since < end)]
+            since = during[-1] if during else sampled_since
+            down[node] = (since is None, sampled_since if since is None else since)
     for node, (planned, since) in sorted(down.items(), key=lambda item: item[1][1]):
         sampled_since = (found.get(node) or {}).get("node_down_since")
         if (planned and fault_running) or sampled_since is None:
