@@ -447,9 +447,9 @@ runs out. The entry it could not write was not acknowledged.
 even when the replica's own volume has room, and the node ends again after each
 restart until there is room. A range with a `lease` moves to another replica. A
 co-located range without one has nowhere to move, and is down until the node
-stays up; v0.12.1 kept serving it.
+stays up; v0.12.2 kept serving it.
 
-**A node of v0.12.1 or older does not end by itself.** It stays up, `/healthz`
+**A node of v0.12.2 or older does not end by itself.** It stays up, `/healthz`
 stays green, and it answers every read with an error. A data node that was
 asking it keeps asking it and cannot renew its lease, so a range can stop even
 though the other voters are healthy. **Stop that node now.** Its core cannot
@@ -545,7 +545,7 @@ epoch journal records which fencing epoch wrote each stretch of the replica's
 log, and a replica reconciled against a history with a hole could be told to
 keep or discard the wrong records. It has one of these causes:
 
-- **The replica was marked broken by v0.12.1 or an earlier release.** Those
+- **The replica was marked broken by v0.12.2 or an earlier release.** Those
   releases marked a replica when any write to its journal failed, usually on a
   full disk. This release only waits for such a write
   ([VtopEpochHistoryWritePending](#vtopepochhistorywritepending)), but it

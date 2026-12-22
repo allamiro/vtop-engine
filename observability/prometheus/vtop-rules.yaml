@@ -322,7 +322,7 @@ groups:
       # its log or state, a full disk above all. The node exits on it at once
       # (co-located, once its data role has drained), so 0 is there for one
       # scrape at most, and min_over_time keeps that one sample alive for ten
-      # minutes, past the end of the process. A node of v0.12.1 or older stays
+      # minutes, past the end of the process. A node of v0.12.2 or older stays
       # up at 0 and answers nobody, and this fires until it is stopped. A node
       # that exits between two scrapes leaves no 0 behind: that is for the
       # next rule, and a restart loop for an alert on restarts.
@@ -333,7 +333,7 @@ groups:
           severity: page
         annotations:
           summary: "Metadata node {{ $labels.instance }} stopped: its Raft core ended on an error"
-          description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+          description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.2 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped"
 
       # A metadata group that runs with fewer voters than it has (#727). A node

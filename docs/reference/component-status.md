@@ -105,11 +105,14 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register on 2026-12-11, and A3's engine soak against #726 on
+against the register on 2026-12-22, and A3's engine soak against #726 on
 2026-12-21. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 5 rows
-found and fixed in pull requests, the most recent found on 2026-12-08 (#1030,
-in the file source); before it, #937 and #957 on 2026-11-23. Every one is fixed; a component's are listed on its *Data-safety bugs*
+[data-safety register](data-safety-register.md): 24 labelled issues and 6 rows
+found and fixed in pull requests, the most recent found on 2026-12-22 (#1091,
+in promotion, fixed in part); before it, #1030 on 2026-12-08 (in the file
+source) and #937 and #957 on 2026-11-23. Every one is fixed, #1091 in part: a
+replica that holds some records again still counts in an election. A
+component's are listed on its *Data-safety bugs*
 line, and they hold its *Open criteria* open only through A1, the quiet period
 counted from the most recent of them. An *Open criteria* line names only open
 issues as `#N`, and a merged pull request it cites as `PR #N`. The criterion
@@ -119,7 +122,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (`soak.yml`, `docs/SOAK_VALIDATION.md`: Kafka to the engine on a SQLite ledger to MinIO, with scheduled faults), which passed all 21 of its criteria on v0.12.0-rc.3 from 2026-12-11 to 2026-12-14 (#726).
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-08 in the file source, PR #1030; the engine's own most recent was found on 2026-11-22, PR #924); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-22 in promotion, PR #1091; the engine's own most recent was found on 2026-11-22, PR #924); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -135,7 +138,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: the source with the most data-safety bugs (eight register rows, three of them, #558, #578 and #891, shared with the spool source), all fixed; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
-- **Open criteria:** A1 (the quiet period, as for the engine; this source's PR #1030, found on 2026-12-08, is the register's most recent; the source-side residuals are listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
+- **Open criteria:** A1 (the quiet period, as for the engine; this source's most recent is PR #1030, found on 2026-12-08, and the register's is PR #1091, found on 2026-12-22; the source-side residuals are listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
 - **Data-safety bugs:** eight, all fixed: #65, #558, #578, #619, #620 and #621 labelled, #891 and #1030 found in pull requests.
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
 
@@ -243,10 +246,10 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### Data node (`vtop-node`)
 
-- **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had three data-safety bugs.
+- **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had four data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
-- **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
-- **Data-safety bugs:** three, all fixed: #449, #611, #641.
+- **Open criteria:** A1, as for the engine (its own most recent, PR #1091, was found on 2026-12-22); a replica that holds some records again still counts in an election, so a lost or restored disk is covered only in part (`limitations.md`); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
+- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, #1091 found in a pull request and fixed in part.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)

@@ -742,7 +742,7 @@ tests:
         instance: meta-1:9500
       exp_annotations:
         summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
-        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.2 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
   - eval_time: 8m
     alertname: VtopMetaRaftStopped
@@ -753,7 +753,7 @@ tests:
         instance: meta-1:9500
       exp_annotations:
         summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
-        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.2 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
   - eval_time: 16m
     alertname: VtopMetaRaftStopped
@@ -773,7 +773,7 @@ tests:
         instance: meta-1:9500
       exp_annotations:
         summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
-        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.2 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
 - name: 'VtopMetaRaftStopped: quiet while every core runs, and when a node goes away without a 0'
   interval: 1m

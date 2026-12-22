@@ -1640,7 +1640,7 @@ Short procedures now; expand into a full ops runbook before go-live.
     records the candidate lacks too. The refusal is `lineage_unproven` as well,
     but here a returning replica does clear it: the log names the empty
     replicas in `without_records` and says what to do, and
-    [A replica's disk was lost](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-after-v0121)
+    [A replica's disk was lost](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-from-v0123)
     has the steps, what it costs and what it does not cover.
 
   Recording the verdicts needs
@@ -1732,7 +1732,7 @@ Short procedures now; expand into a full ops runbook before go-live.
   counting it could expose another leadership's records or drop
   acknowledged ones. A range whose only other replicas are empty is refused
   the same way (#727); first try to bring back a replica that holds records
-  ([the steps](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-after-v0121)).
+  ([the steps](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-from-v0123)).
   For a range of two replicas, where this usually loses nothing, see
   [a pair with one empty replica](operate/lost-replica-disk.md#a-pair-with-one-empty-replica).
   The override is an explicit, audited, single-use
@@ -1951,8 +1951,8 @@ Short procedures now; expand into a full ops runbook before go-live.
   member of a replica set, counts in an election at its own (low) offset and
   can let a shorter replica win, hiding acknowledged records. Found by reading
   the code and reproduced in a simulated-disk test on the unfixed code
-  (#1078), not seen on real processes. Every release to v0.12.1
-  is affected. After v0.12.1 a replica that holds nothing no longer counts
+  (#1078), not seen on real processes. Every release to v0.12.2
+  is affected. From v0.12.3 a replica that holds nothing no longer counts
   once the range is known to have acknowledged records; one that holds some of
   its records again (being refilled, repaired short, or restored from an older
   copy) still does. The steps that avoid it are in
