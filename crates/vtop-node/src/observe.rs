@@ -2211,9 +2211,10 @@ impl Collector for ConnectionLimitCollector {
 /// many it made under an operator's attestation (#636).
 ///
 /// `reason="lineage_unproven"` is the one to alert on: enough replicas
-/// answered, too few could prove their lineage, and waiting will not change
-/// that - unlike `quorum_unavailable`, which more replicas coming back
-/// cures. `vtop_broker_promotions_attested_total` should be zero for the
+/// answered, and too few could be counted. Either they could not prove their
+/// lineage, which waiting will not change - unlike `quorum_unavailable`, which
+/// more replicas coming back cures - or they hold nothing (#727), which ends
+/// when a replica with records is back. `vtop_broker_promotions_attested_total` should be zero for the
 /// life of a cluster; each increment is a promotion that may have lost
 /// records, made because an operator said so.
 pub struct PromotionRefusalCollector {
@@ -2235,7 +2236,8 @@ impl PromotionRefusalCollector {
             refusals: CounterFamily::new(
                 "broker_promotion_refusals_total",
                 "Promotions of this range this node refused, by reason; lineage_unproven is a \
-                 quorum that answered without provable lineage, which waiting does not cure",
+                 quorum that answered, some of it without provable lineage or with an empty log, \
+                 which waiting for those replicas does not cure",
                 &["topic", "range", "reason"],
             )?,
             attested: CounterFamily::new(

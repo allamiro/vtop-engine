@@ -44,9 +44,9 @@ design is the [native broker architecture](../NATIVE_BROKER_ARCHITECTURE.md).
 
 !!! warning "A replica must keep its disk"
     The cluster's promise about acknowledged records assumes each replica comes
-    back with the storage it had synced. A replica started on a new, empty or
-    restored disk counts in elections from the moment it runs, and can let a
-    shorter replica win. If a disk is lost or replaced, do not start the node
+    back with the storage it had synced. A replica started on a restored disk,
+    or on a new one that has been refilled only in part, counts in elections and
+    can let a shorter replica win; up to v0.12.1 an empty one does too. If a disk is lost or replaced, do not start the node
     on it: follow [A replica's disk was lost](../operate/lost-replica-disk.md).
 
 The ports the Helm chart uses for each plane:
