@@ -111,7 +111,10 @@ against the register on 2026-12-22, and A3's engine soak against #726 on
 found and fixed in pull requests, the most recent found on 2026-12-22 (#1091,
 in promotion, fixed in part); before it, #1030 on 2026-12-08 (in the file
 source) and #937 and #957 on 2026-11-23. Every one is fixed, #1091 in part: a
-replica that holds some records again still counts in an election. A
+replica that holds some records again still counts in an election. Two more were
+found on 2026-12-22 and are not fixed yet, so they are not in these counts (an
+acknowledged record after repeated leader changes, and lines skipped after the
+host's clock is set back; both in `limitations.md`). A
 component's are listed on its *Data-safety bugs*
 line, and they hold its *Open criteria* open only through A1, the quiet period
 counted from the most recent of them. An *Open criteria* line names only open
@@ -122,8 +125,8 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (`soak.yml`, `docs/SOAK_VALIDATION.md`: Kafka to the engine on a SQLite ledger to MinIO, with scheduled faults), which passed all 21 of its criteria on v0.12.0-rc.3 from 2026-12-11 to 2026-12-14 (#726).
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-22 in promotion, PR #1091; the engine's own most recent was found on 2026-11-22, PR #924); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
-- **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests.
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-22 in promotion, PR #1091; the engine's own most recent there was found on 2026-11-22, PR #924); lines can be skipped after the host's clock is set back (`limitations.md`; found on 2026-12-22, a fix is in work); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Data-safety bugs:** six in the engine, all fixed: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests. A seventh, the clock set back above, reaches all three sources and is not fixed yet; it enters the register with the pull request that fixes it.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
 ### Kafka source
