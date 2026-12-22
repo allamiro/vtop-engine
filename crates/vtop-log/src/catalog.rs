@@ -496,6 +496,49 @@ fn classify_artifact(path: &Path) -> Option<ArtifactClassification> {
     })
 }
 
+/// Whether the directory's segment artifacts are only what creating a range's
+/// first segment writes before its commit boundary exists: the primary file at
+/// `active_path`, and scratch files of that boundary.
+///
+/// Any other artifact, a boundary above all, is history this cannot explain.
+/// Judged by name alone, so it costs a healthy range one directory listing.
+pub(crate) fn holds_only_an_unfinished_first_segment(
+    env: &Env,
+    directory: &Path,
+    active_path: &Path,
+) -> VtopLogResult<bool> {
+    let Some(stem) = active_path.file_stem().and_then(OsStr::to_str) else {
+        return Ok(false);
+    };
+    let boundary_scratch = format!(".{stem}.commit.");
+    let mut found = false;
+    for entry in env
+        .storage
+        .read_dir(directory)
+        .map_err(|source| LogError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?
+    {
+        let Some(classification) = classify_artifact(&entry.path) else {
+            continue;
+        };
+        match classification.kind {
+            ArtifactKind::Active if entry.is_regular_file && entry.path == active_path => {
+                found = true;
+            }
+            ArtifactKind::Temporary
+                if entry
+                    .path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(&boundary_scratch)) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(found)
+}
+
 struct Candidate {
     entry: CatalogEntry,
     paths: Vec<PathBuf>,

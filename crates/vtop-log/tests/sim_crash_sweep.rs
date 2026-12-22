@@ -1236,10 +1236,19 @@ fn range_descriptor_v2() -> vtop_log::SegmentDescriptorV2 {
     }
 }
 
-/// What a data node does at every start: open the range, or create its first
-/// segment when there is none.
+/// What a data node does at every start: finish a first segment an earlier
+/// start left unfinished, then open the range, or create its first segment
+/// when there is none.
 fn start_range(env: &Env, format: RangeFormat) -> VtopLogResult<SegmentSet> {
     let root = Path::new(ROOT);
+    match format {
+        RangeFormat::V1 => {
+            SegmentSet::finish_creation_in(env, root, &range_descriptor(), range_config())?
+        }
+        RangeFormat::V2 => {
+            SegmentSet::finish_creation_v2_in(env, root, &range_descriptor_v2(), config_v2())?
+        }
+    };
     if let Some(set) = SegmentSet::open_in(env, root)? {
         return Ok(set);
     }
@@ -1414,6 +1423,67 @@ fn sim_a_range_reopens_after_the_repair_of_its_first_segment_is_interrupted_too(
                     format!("{format:?} {fault:?}, then power loss at step {step} seed={SEED:#x}");
                 assert_next_start_opens(&sim, &env, format, acked, &context);
             }
+        }
+    }
+}
+
+/// A roll killed before it synced its successor's header leaves a header that
+/// reads back whole from the page cache and is on no disk. Repairing it must
+/// not make the commit boundary durable first: power lost right after would
+/// leave a boundary that vouches for a segment with no header, which nothing
+/// repairs.
+#[test]
+fn sim_a_repaired_successor_header_reaches_the_disk_before_its_boundary() {
+    let killed_roll = || {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(ROOT));
+        let env = sim.env(SEED);
+        let mut set =
+            SegmentSet::create_in(&env, Path::new(ROOT), range_descriptor(), range_config())
+                .unwrap();
+        append_range_record(&mut set, 0).unwrap();
+        let roll_starts = sim.op_count();
+        (sim, env, set, roll_starts)
+    };
+    let successor = Path::new(ROOT).join(format!("{}.active", vtop_log::segment_stem(1)));
+    let header_sync = {
+        let (sim, _, mut set, roll_starts) = killed_roll();
+        set.roll(Uuid::from_u128(2)).unwrap();
+        sim.trace()
+            .into_iter()
+            .find(|entry| {
+                entry.index >= roll_starts
+                    && entry.kind == TraceKind::HandleSyncData
+                    && entry.path == successor
+            })
+            .expect("a roll syncs its successor's header")
+            .index
+    };
+
+    for step in 0_u64.. {
+        let context = format!("power loss at step {step} of the reopen seed={SEED:#x}");
+        let (sim, env, mut set, _) = killed_roll();
+        sim.set_fault(FaultPlan::FailOpsFrom {
+            op: header_sync,
+            kind: std::io::ErrorKind::Other,
+        });
+        assert!(set.roll(Uuid::from_u128(2)).is_err(), "{context}");
+        drop(set);
+        sim.set_fault(FaultPlan::CrashBefore(sim.op_count() + step));
+        let reopened = SegmentSet::open_in(&env, Path::new(ROOT)).map(drop);
+        let finished = !sim.has_crashed();
+        if finished {
+            reopened.unwrap_or_else(|error| panic!("the roll must be repaired: {error}"));
+            break;
+        }
+        sim.reboot();
+        match SegmentSet::open_in(&env, Path::new(ROOT)) {
+            Ok(Some(set)) => assert_eq!(set.next_offset(), 1, "{context}"),
+            Ok(None) => panic!("the range disappeared ({context})"),
+            // The successor's name never reached the disk: a sealed range
+            // with no tail, which its writer continues.
+            Err(LogError::TailSealedWithoutSuccessor { .. }) => {}
+            Err(error) => panic!("the range must reopen ({context}): {error}"),
         }
     }
 }

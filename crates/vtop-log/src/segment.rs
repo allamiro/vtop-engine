@@ -2938,17 +2938,125 @@ pub(crate) fn rebuild_empty_successor_commit(
     } else if !expected_frontier.is_empty() {
         return Ok(false);
     }
-    let paths = SegmentPaths::from_active(active_path)?;
+    publish_empty_boundary(env, active_path, header.segment_id(), header.base_offset())?;
+    Ok(true)
+}
+
+/// Publish the commit boundary of a segment that holds a header and nothing
+/// else, as the last step of the creation that never got there.
+///
+/// The file is synced FIRST. A killed process leaves its writes in the page
+/// cache, so a header can read back whole without being on disk; a boundary
+/// made durable ahead of it would, after a power loss, vouch for a segment
+/// with no header, which nothing may repair.
+fn publish_empty_boundary(
+    env: &Env,
+    active_path: &Path,
+    segment_id: Uuid,
+    base_offset: u64,
+) -> VtopLogResult<()> {
+    env.storage
+        .open(active_path, OpenMode::ReadWrite)
+        .and_then(|mut file| file.sync_data())
+        .map_err(|source| io_error(active_path, source))?;
     write_commit_boundary_atomic(
         env,
-        &paths.commit,
+        &SegmentPaths::from_active(active_path)?.commit,
         CommitBoundary {
-            segment_id: header.segment_id(),
-            committed_offset: header.base_offset(),
+            segment_id,
+            committed_offset: base_offset,
             content_bytes: 0,
         },
-    )?;
-    Ok(true)
+    )
+}
+
+/// What a start found of an earlier attempt to create the range's first
+/// segment, and did about it (#727).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnfinishedCreation {
+    /// The directory does not hold exactly an unfinished first segment.
+    /// Nothing was changed.
+    NotFound,
+    /// The header was cut short: the file is removed and the segment can be
+    /// created again.
+    Discarded { header_bytes: u64 },
+    /// The header was whole and only its commit boundary was missing: the
+    /// boundary is published and the segment opens, empty.
+    Completed,
+}
+
+/// A range's first segment as its creation would write it.
+pub(crate) struct FirstSegmentHeader {
+    encoded: Vec<u8>,
+    segment_id: Uuid,
+    base_offset: u64,
+}
+
+impl FirstSegmentHeader {
+    pub(crate) fn v1(descriptor: &SegmentDescriptor, config: SegmentConfig) -> VtopLogResult<Self> {
+        descriptor.validate()?;
+        Ok(Self {
+            segment_id: descriptor.segment_id,
+            base_offset: descriptor.base_offset,
+            encoded: encode_header(&SegmentHeader::new(descriptor.clone(), config.validate()?))?,
+        })
+    }
+
+    pub(crate) fn v2(
+        descriptor: &SegmentDescriptorV2,
+        config: SegmentConfigV2,
+    ) -> VtopLogResult<Self> {
+        descriptor.validate()?;
+        Ok(Self {
+            segment_id: descriptor.segment_id,
+            base_offset: descriptor.base_offset,
+            encoded: encode_header_v2(&SegmentHeaderV2::new(
+                descriptor.clone(),
+                config.validate()?,
+            ))?,
+        })
+    }
+}
+
+/// Finish, or clear away, a first segment whose creation was interrupted.
+///
+/// The caller has established that no commit boundary and no other segment
+/// artifact exists. What is left to prove is that the file holds no record,
+/// and the bytes prove it: a creation writes the header, syncs it, publishes
+/// the boundary, and only then can an append be acknowledged. So a file that
+/// is a byte-for-byte prefix of the header this very creation writes ends
+/// before any record could begin. One byte that differs, or one byte more,
+/// and the file is something else, damaged or foreign, and stays as found.
+pub(crate) fn finish_first_segment(
+    env: &Env,
+    active_path: &Path,
+    header: &FirstSegmentHeader,
+) -> VtopLogResult<UnfinishedCreation> {
+    let expected = header.encoded.as_slice();
+    let mut found = Vec::new();
+    let mut file = env
+        .storage
+        .open(active_path, OpenMode::Read)
+        .map_err(|source| io_error(active_path, source))?;
+    // One byte past the header is enough to know the file goes on.
+    Read::take(file.as_mut(), expected.len() as u64 + 1)
+        .read_to_end(&mut found)
+        .map_err(|source| io_error(active_path, source))?;
+    drop(file);
+    if !expected.starts_with(&found) {
+        return Ok(UnfinishedCreation::NotFound);
+    }
+    if found.len() == expected.len() {
+        publish_empty_boundary(env, active_path, header.segment_id, header.base_offset)?;
+        return Ok(UnfinishedCreation::Completed);
+    }
+    env.storage
+        .remove_file(active_path)
+        .map_err(|source| io_error(active_path, source))?;
+    sync_parent(env.storage.as_ref(), active_path)?;
+    Ok(UnfinishedCreation::Discarded {
+        header_bytes: found.len() as u64,
+    })
 }
 
 /// Replace an EMPTY tail's header atomically, in place (#314).
