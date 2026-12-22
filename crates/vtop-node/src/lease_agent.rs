@@ -9341,10 +9341,10 @@ mod tests {
     #[test]
     fn a_replica_that_did_not_count_is_news_on_the_first_look() {
         let seen = outlook(&[(1, Some((true, 9))), (2, Some((true, 9))), (3, None)]);
-        for (counted, news) in [(vec![1], true), (vec![1, 2], false)] {
+        for (nodes, news) in [(vec![1], true), (vec![1, 2], false)] {
             let mut backoff = CampaignBackoff::default();
-            let counted = uuids(&counted);
-            assert_eq!(backoff.learn(&seen, Some(&counted)), news, "{counted:?}");
+            let counted = uuids(&nodes);
+            assert_eq!(backoff.learn(&seen, Some(&counted)), news, "{nodes:?}");
             assert!(!backoff.learn(&seen, Some(&counted)), "news once");
         }
     }
