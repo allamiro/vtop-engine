@@ -1535,6 +1535,52 @@ Short procedures now; expand into a full ops runbook before go-live.
     remedies, in order: restore the range from backup; failing that, the
     last-resort override below ("Promote a range whose lineage cannot be
     proven").
+  - **A replica that was refused does not take the lease again until
+    something changes, or a wait has run out (#727).** Every lease it takes
+    and cannot serve adds an epoch to the live replicas' histories, which hold
+    4,096 and are marked broken by the next one. Asking adds nothing. So it
+    asks the replicas again on every `lease.poll_interval_ms`, at the epoch it
+    was refused at, and campaigns on the first poll that finds a majority it
+    can prove. If another replica has taken an epoch since, it cannot ask that
+    way: it looks instead, and campaigns on the first poll that finds a replica
+    whose lineage it can prove and that it had not counted before, an epoch
+    history of its own, a recorded replica set that is its own, or an
+    attestation naming it. What it cannot see, only a campaign finds out:
+    - With nothing changed it campaigns after 5 minutes, then after 10, 20 and
+      40, and then once an hour. While it cannot ask, it first tries again at
+      once, then after one lease lifetime, doubling to 5 minutes.
+    - That is about 24 epochs a day for each replica that is waiting: 4,096
+      last 170 days with one of them, and 85 days with two.
+    - If the replicas it needs refuse it because they hold a newer epoch than
+      metadata has granted, it campaigns every 5 minutes until metadata has
+      reached that epoch, and logs both. If they are more than 256 epochs ahead
+      it does not try, and logs an error: metadata and replicas do not belong
+      together. If `fencing_epoch` in a replica's configuration is above
+      metadata's epoch for the range, lower it to that epoch and restart the
+      replica. If it is not, metadata was replaced by an older or a new copy
+      while the replicas ran; restore the metadata they followed. The same two
+      steps end a shorter gap sooner.
+    - If the replicas' answers promised a majority and the campaign did not get
+      it, as with a replica that keeps crashing at start, the next such answers
+      must last for one lease lifetime first, doubling each time. A replica that
+      went away and came back as it was is believed on the same terms.
+    - If metadata grants the lease and then cannot be read, or does not record
+      the promotion, the first three campaigns are followed by no wait. After
+      that it waits one lease lifetime, doubling to 5 minutes, which is also the
+      longest the range stays without a leader once metadata works again. A
+      fault of this kind that lasts takes up to 288 epochs a day for each
+      replica that is waiting: 4,096 last 14 days with one of them, and 7 days
+      with two.
+    - Restarting the waiting node ends any of these waits: it campaigns as soon
+      as the lease is free. That costs one epoch, so do it once the cause is
+      gone, not in a loop.
+    - A refusal that names a better replica (`leader_behind`, for one) first
+      stands aside for two lease lifetimes, in which it looks at nothing.
+    - It logs "this replica is not campaigning" with the reason and
+      `next_campaign_in_seconds`, sets `vtop_broker_campaign_withheld` to 1, and
+      keeps counting on `vtop_broker_promotion_refusals_total`, so an alert
+      stays up. A replica set that is not the recorded one is refused without
+      a count there; the gauge shows it.
   - **A replica whose only dispute with the candidate is below its retained
     base is not counted.** The replica itself finds the retained records in
     agreement (#408), but the candidate cannot see its base, so the answer
