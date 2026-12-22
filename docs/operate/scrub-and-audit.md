@@ -40,6 +40,65 @@ as duplicates. What it can and cannot judge, including file rotation and
 replaced files, is in
 [Production HA §6.6](../PRODUCTION_HA.md#66-ledger-retention--pruning-implemented--incremental-delete-128).
 
+### Beside a running engine
+
+The verdict is about one instant. The audit reads the ledger with one
+statement, so what an engine writes while it runs is not in it, and it reads
+the prune digests after that, so a row pruned meanwhile is judged from the
+ledger it read or from the digest, once.
+
+The audit's memory grows with the ledger. It keeps a short form of each row,
+not the row itself, and the report of each file; with `--check-storage` it also
+lists the ids of the batches it has to ask about. In the project's test that
+took about 600 bytes a batch without `--check-storage` and about 500 with it.
+The ids in that test are 12 characters. Real ones are longer, up to 200 bytes,
+and with `--check-storage` add that length for each batch; longer file names add
+theirs.
+
+`--check-storage` comes after the verdict and can take hours. It reads the
+ledger again, 500 rows at a time, and holds no statement open while it asks
+the object store, so it does not hold back SQLite's WAL or PostgreSQL's
+vacuum. It covers the batches the verdict covers, so it ends however fast an
+engine commits new ones; the next audit has those. A row pruned before its
+turn is checked from the digest the prune wrote: when the ledger is through,
+the audit reads the digests that are new since it started. If the prune wrote
+its digest to a directory the audit does not read, the audit cannot check those
+batches; it reports how many as a storage finding and exits non-zero. Give it
+the directory the prune writes to (`--digest-dir`) and run it again. With
+`--json` that finding has `"kind": "not_checked"` and a `count`, and its
+`batch_id` and `uri` are empty: it is not about one batch. No other finding has
+a `kind`.
+
+A ledger that cannot be read to its end gives no verdict: the command prints
+the error and exits non-zero, and `--metrics-file` is left as it was.
+
+If the ledger or a digest stops being readable during `--check-storage`, a
+database failover for example, the verdict stands and the check ends there. The
+report has the verdict, the findings so far and how far the check came:
+
+```text
+storage: INCOMPLETE: 1000 of 84211 committed batch(es) checked, then the check stopped: ...
+coverage audit INCOMPLETE
+```
+
+The last line is `coverage audit FAILED` instead if something had been found.
+Either way the command exits non-zero. With `--json` the report has
+`storage_incomplete`, with `checked`, `of` and `error`; the field is absent when
+the check covered everything, and an empty `storage` beside it says nothing
+about the batches that were not checked. Run the audit again: it starts from
+the first batch.
+
+`--metrics-file` then depends on what was found:
+
+- **Something was**, in the verdict or in the storage check: the file is
+  written, with `vtop_coverage_audit_passed 0`.
+  `vtop_coverage_audit_storage_findings` counts what the check found before it
+  stopped, so there may be more. If that is nothing it is `-1`, not checked,
+  and not `0`.
+- **Nothing was**: the file is left as it was, and standard error says so.
+  `vtop_coverage_audit_last_run_timestamp_seconds` then keeps the time of the
+  audit before. Alert on its age as well as on `vtop_coverage_audit_passed`.
+
 ### Objects no committed row names
 
 A failed attempt can leave an object in the store that no committed row names

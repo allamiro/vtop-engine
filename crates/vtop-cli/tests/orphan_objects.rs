@@ -67,6 +67,7 @@ fn report_of(rows: &[BatchRecord], options: &OrphanOptions) -> AuditReport {
         digest_files: 0,
         units: coverage::audit(rows.to_vec()),
         storage: None,
+        storage_incomplete: None,
         orphans: coverage::orphans(rows, options),
     }
 }

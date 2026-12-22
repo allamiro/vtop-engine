@@ -15,8 +15,9 @@ use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
     VerificationClass,
 };
-use crate::store::StateStore;
+use crate::store::{BatchVisitor, StateStore};
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
@@ -772,6 +773,13 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                                AND b.tid = r.tid \
              WHERE r.rn = 1";
 
+/// Every row, newest first: one statement, so one instant of the ledger.
+const LIST_BATCHES: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches ORDER BY created_at DESC"
+);
+
 #[async_trait]
 impl StateStore for SqliteStateStore {
     /// Insert a new batch. Plain INSERT (not INSERT OR REPLACE): a `batch_id` is
@@ -976,15 +984,44 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
-        self.query_records(
-            concat!(
-                "SELECT ",
-                batch_columns!(),
-                " FROM batches ORDER BY created_at DESC"
-            ),
-            None,
-        )
+        self.query_records(LIST_BATCHES, None).await
+    }
+
+    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(LIST_BATCHES).fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            visit(row_to_record(row)?)?;
+        }
+        Ok(())
+    }
+
+    async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
+        // NOT INDEXED: an index holds both columns, and rows with an equal
+        // `created_at` would come in its order instead of the table's, which
+        // is the order `LIST_BATCHES` gives them in.
+        let mut rows =
+            sqlx::query("SELECT batch_id FROM batches NOT INDEXED ORDER BY created_at DESC")
+                .fetch(&self.pool);
+        let mut ids = Vec::new();
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            ids.push(row.get("batch_id"));
+        }
+        Ok(ids)
+    }
+
+    async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
+        // One JSON array, not one variable an id: SQLite bounds those.
+        let ids = serde_json::to_string(batch_ids)?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM batches WHERE batch_id IN (SELECT value FROM json_each(?))"
+        ))
+        .bind(ids)
+        .fetch_all(&self.pool)
         .await
+        .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
     }
 
     async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
@@ -1908,6 +1945,69 @@ mod tests {
     /// The test-only raw SQL hook reports a statement SQLite refuses; a test
     /// that installs a trigger through it would otherwise pass on a trigger
     /// that never existed.
+    #[tokio::test]
+    async fn rows_created_together_come_in_one_order_from_every_read() {
+        // #736: list-batches reads the ids first and the audit streams the
+        // rows; both must keep the order `list_batches` gives, ties included.
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("ties.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        for i in 0..500 {
+            // Ids that do not ascend with the insertion, five instants.
+            let mut row = test_battery::sample_record(&format!("tie-{:03}", (i * 263) % 500));
+            row.created_at = format!("2026-01-01T00:00:0{}.000000000+00:00", i % 5);
+            store.save_batch_state(&row).await.unwrap();
+        }
+        let ids = |rows: Vec<BatchRecord>| -> Vec<String> {
+            rows.into_iter().map(|row| row.batch_id).collect()
+        };
+        let list = ids(store.list_batches().await.unwrap());
+        assert_eq!(list.len(), 500);
+        assert_eq!(store.batch_ids_newest_first().await.unwrap(), list);
+        let mut rows = Vec::new();
+        store
+            .for_each_batch(&mut |row| {
+                rows.push(row);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids(rows), list);
+    }
+
+    #[tokio::test]
+    async fn a_read_of_every_row_is_one_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("instant.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        test_battery::seed_an_instant(&store).await;
+        let mut change = || {
+            let url = url.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let other = SqliteStateStore::connect(&url).await.unwrap();
+                    other
+                        .execute_raw("DELETE FROM batches WHERE batch_id = 'instant-0'")
+                        .await
+                        .unwrap();
+                    other
+                        .execute_raw(
+                            "UPDATE batches SET state = 'failed' WHERE batch_id = 'instant-1'",
+                        )
+                        .await
+                        .unwrap();
+                    other
+                        .save_batch_state(&test_battery::sample_record("instant-new"))
+                        .await
+                        .unwrap();
+                });
+            })
+            .join()
+            .unwrap();
+        };
+        test_battery::a_read_of_every_row_is_one_instant(&store, &mut change).await;
+    }
+
     #[tokio::test]
     async fn execute_raw_reports_a_statement_sqlite_refuses() {
         let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();

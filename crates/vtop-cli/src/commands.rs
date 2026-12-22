@@ -558,6 +558,74 @@ pub async fn dispatch(cli: Cli) -> i32 {
     code
 }
 
+/// Rows `list-batches` reads and prints at a time.
+const LIST_PAGE: usize = 500;
+
+/// `list-batches`: the ledger's rows, newest first, a page at a time (#736).
+///
+/// The ids are read first and each page of rows by its ids, so no statement
+/// is open while a page is printed: a pager left open over the output would
+/// otherwise hold a snapshot, and SQLite's WAL or PostgreSQL's dead rows
+/// would grow behind it. A row that a prune deletes before its page is left
+/// out, and a row is printed as it was when its page was read.
+async fn print_batches(store: &dyn vtop_state::StateStore, json: bool) -> Result<(), VtopError> {
+    let ids = store.batch_ids_newest_first().await?;
+    let mut rows = crate::report::JsonRows::top_level();
+    let mut out = crate::report::Printer::stdout();
+    let mut header = !json;
+    // Nothing is printed before the first page was read: a ledger that cannot
+    // be read at all prints no table. An error later leaves a JSON array
+    // without its end, which does not parse.
+    let mut pages = ids.chunks(LIST_PAGE);
+    let mut page = pages.next().unwrap_or_default();
+    loop {
+        let mut found: std::collections::HashMap<String, vtop_state::BatchRecord> = store
+            .batches_by_ids(page)
+            .await?
+            .into_iter()
+            .map(|row| (row.batch_id.clone(), row))
+            .collect();
+        if std::mem::take(&mut header) {
+            out.line(&format!(
+                "{:<18} {:<10} {:<14} SOURCE",
+                "STATE", "RECORDS", "TYPE"
+            ))?;
+        }
+        for b in page.iter().filter_map(|id| found.remove(id)) {
+            if json {
+                let row = serde_json::json!({
+                    "batch_id": b.batch_id,
+                    "state": b.state.as_str(),
+                    "source_type": b.source_type.as_str(),
+                    "source_name": b.source_name,
+                    "object_uri": b.object_uri,
+                    "record_count": b.record_count,
+                });
+                out.text(&rows.row(&row)?)?;
+            } else {
+                out.line(&format!(
+                    "{:<18} {:<10} {:<14} {}",
+                    b.state,
+                    b.record_count.unwrap_or(0),
+                    b.source_type,
+                    b.source_name
+                ))?;
+            }
+        }
+        match pages.next() {
+            Some(next) => page = next,
+            None => break,
+        }
+        // Before the ledger is asked again: a page is on its way to the
+        // reader while the next one is read. The last page goes with the end.
+        out.flush()?;
+    }
+    if json {
+        out.line(rows.end())?;
+    }
+    out.flush()
+}
+
 async fn run_command(cli: &Cli) -> Result<(), VtopError> {
     match &cli.command {
         Command::Run { config } => {
@@ -757,15 +825,22 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            let batches = engine.store.list_batches().await?;
+            // Counted from whole rows, not by the database: a row this release
+            // cannot read fails the command, as it fails every other.
+            let mut total = 0usize;
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-            for b in &batches {
-                *counts.entry(b.state.to_string()).or_default() += 1;
-            }
+            engine
+                .store
+                .for_each_batch(&mut |b| {
+                    total += 1;
+                    *counts.entry(b.state.to_string()).or_default() += 1;
+                    Ok(())
+                })
+                .await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&counts)?);
             } else {
-                println!("total batches: {}", batches.len());
+                println!("total batches: {total}");
                 for (state, n) in counts {
                     println!("  {state:<18} {n}");
                 }
@@ -783,35 +858,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            let batches = engine.store.list_batches().await?;
-            if cli.json {
-                let v: Vec<_> = batches
-                    .iter()
-                    .map(|b| {
-                        serde_json::json!({
-                            "batch_id": b.batch_id,
-                            "state": b.state.as_str(),
-                            "source_type": b.source_type.as_str(),
-                            "source_name": b.source_name,
-                            "object_uri": b.object_uri,
-                            "record_count": b.record_count,
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else {
-                println!("{:<18} {:<10} {:<14} SOURCE", "STATE", "RECORDS", "TYPE");
-                for b in batches {
-                    println!(
-                        "{:<18} {:<10} {:<14} {}",
-                        b.state,
-                        b.record_count.unwrap_or(0),
-                        b.source_type,
-                        b.source_name
-                    );
-                }
-            }
-            Ok(())
+            print_batches(engine.store.as_ref(), cli.json).await
         }
         Command::VerifyManifest { manifest, config } => {
             let (cfg, streams) = load(config)?;
@@ -1026,49 +1073,55 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .unwrap_or_else(|| crate::coverage::default_digest_dir(&cfg));
             // Read-only construction: an audit may run beside a live engine.
             let engine = Engine::new(cfg, streams).await?;
-            let ledger = engine.store.list_batches().await?;
-            let (digested, digest_files) = crate::coverage::read_digests(&digest_dir)?;
-            let (ledger_rows, digest_rows) = (ledger.len(), digested.len());
-            let all: Vec<_> = ledger.into_iter().chain(digested).collect();
-            let storage = if *check_storage {
-                Some(crate::coverage::check_storage(engine.backend.as_ref(), &all).await)
-            } else {
-                None
-            };
-            let orphans = crate::coverage::orphans(
-                &all,
+            let (mut report, storage) = crate::coverage::audit_ledger(
+                engine.store.as_ref(),
+                &digest_dir,
                 &crate::coverage::OrphanOptions {
                     limit: *orphans_limit as usize,
                     after: orphans_after.clone(),
                 },
-            );
-            let report = crate::coverage::AuditReport {
-                ledger_rows,
-                digest_rows,
-                digest_files,
-                units: crate::coverage::audit(all),
-                storage,
-                orphans,
-            };
-            if let Some(path) = metrics_file {
+            )
+            .await?;
+            if *check_storage {
+                let checked = storage
+                    .run(
+                        engine.backend.as_ref(),
+                        engine.store.as_ref(),
+                        &digest_dir,
+                        crate::coverage::STORAGE_PAGE,
+                    )
+                    .await;
+                report.storage = Some(checked.findings);
+                report.storage_incomplete = checked.incomplete;
+            }
+            let publish = report.settles_the_metrics();
+            if let Some(path) = metrics_file.as_ref().filter(|_| publish) {
                 crate::coverage::write_textfile(
                     path,
                     &report.prometheus_text(chrono::Utc::now().timestamp()),
                 )?;
             }
+            let (verdict, passed) = (report.verdict(), report.passed());
+            let mut out = crate::report::Printer::stdout();
             if cli.json {
-                println!("{}", crate::report::pretty(&report)?);
+                report.write_json(&mut |text| out.text(text))?;
+                out.line("")?;
             } else {
-                for line in report.lines() {
-                    println!("{line}");
-                }
+                report.write_lines(&mut |line| out.line(&line))?;
             }
-            if report.passed() {
+            out.flush()?;
+            if passed {
                 Ok(())
             } else {
-                Err(VtopError::Other(
-                    "coverage audit FAILED (see the report above)".into(),
-                ))
+                let kept = match metrics_file {
+                    Some(path) if !publish => {
+                        format!("; {} was left as it was", path.display())
+                    }
+                    _ => String::new(),
+                };
+                Err(VtopError::Other(format!(
+                    "{verdict} (see the report above){kept}"
+                )))
             }
         }
         Command::Scrub {

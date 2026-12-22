@@ -614,7 +614,12 @@ ranges tile:
 `--check-storage` also HEADs every committed object and manifest: both must be
 present, and an object must be of the size the ledger recorded (a manifest has
 no recorded size). A committed row that names no object or manifest, and an
-object whose size the store does not report, are findings. Content is
+object whose size the store does not report, are findings. So are batches
+pruned while the check ran whose digest is not in the directory the audit
+reads: nothing was asked about them. If the ledger stops answering before the
+check is through, the audit prints what it found with how many batches it
+checked and exits non-zero; it writes the metrics file if it had found
+something, and leaves it alone if not. Content is
 `vtopctl scrub`'s job (§7.5), or `verify-manifest`'s for one manifest. `--metrics-file`
 writes the result as a Prometheus text file, with counts by source type and
 never by path, for a node exporter's textfile collector. The command exits
@@ -1179,7 +1184,7 @@ path needed by the distributed options is already implemented (§6.3).
 | `engine.state_store` | backend selector: inline `sqlite://…`, or `{ env: … }` / `{ file: … }` secret reference for PostgreSQL |
 | `engine.work_dir` / `log_level` | scratch dir; verbosity |
 | `engine.ledger_retention_days` / `ledger_prune_batch` | committed-row retention (§6.6; SQLite engine-side only) |
-| `engine.state_store_timeout_seconds` | wall-clock bound on every state-store request (default 30 s; whole-ledger scans get 10x) — a blackholed Postgres fails the request instead of hanging the engine (#556) |
+| `engine.state_store_timeout_seconds` | wall-clock bound on every state-store request (default 30 s; whole-ledger scans get 10x) — a blackholed Postgres fails the request instead of hanging the engine (#556). `vtopctl status` and `audit-coverage` read every row and may take longer than 10x while rows keep arriving: they fail when none has arrived for one such scan deadline, noticed after at most two (10 minutes at the default, 20 s at the smallest setting) |
 | `upload.request_timeout_seconds` | wall-clock bound on one attempt of one object-store request on the native S3 backend (default 300 s; the SDK's retries apply) (#556); a request that carries a body gets this plus its size at `request_min_bytes_per_second` |
 | `upload.request_min_bytes_per_second` | the slowest rate one request's body may cross the link at and still be waited for, native S3 backend (default 4096, must be > 0) (#663): each attempt of an object, part or manifest upload is allowed `request_timeout_seconds` plus its size at this rate, so a slow or policed uplink stretches the deadline instead of failing every body. Per request: the width times the parts in flight share the link |
 | `engine.ledger_digest_dir` | where prune digests are written and read (default: beside a SQLite database file; else under `work_dir`, which is scratch) |

@@ -349,6 +349,21 @@ pub(crate) mod wrap {
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
         }
+        async fn for_each_batch(
+            &self,
+            visit: &mut vtop_state::BatchVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.0.for_each_batch(visit).await
+        }
+        async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
+            self.0.batch_ids_newest_first().await
+        }
+        async fn batches_by_ids(
+            &self,
+            batch_ids: &[String],
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.batches_by_ids(batch_ids).await
+        }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_incomplete_batches().await
         }

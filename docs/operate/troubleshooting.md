@@ -48,6 +48,13 @@ entrypoint or the chart prints. Build and library-loading errors are on
 `vtopctl status` and `vtopctl list-batches --json` show where each batch is in
 its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
 
+`status` counts the ledger at one instant. `list-batches` prints a large ledger
+as it reads it, 500 rows at a time, newest first: the batches are those of the
+moment it started, each in the state it had when its page was read, and one
+that a prune deleted before that is left out. If it fails partway it prints the
+error on stderr and exits non-zero, and what it wrote with `--json` is not
+valid JSON. Check the exit status before you use the output.
+
 ## Stopping
 
 - **`shutdown flush incomplete`, exit 1.** The engine could not archive

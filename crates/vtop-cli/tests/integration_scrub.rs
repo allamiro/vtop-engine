@@ -216,6 +216,21 @@ async fn a_corrupted_object_byte_is_reported_as_mismatched() {
     assert_eq!(count(&report, ScrubResult::Mismatched), 1);
 }
 
+/// What `audit-coverage --check-storage` finds at the object store.
+async fn check_storage(engine: &Engine) -> Vec<vtop_cli::coverage::StorageFinding> {
+    use vtop_cli::coverage::{audit_ledger, OrphanOptions, STORAGE_PAGE};
+    let digests = std::path::Path::new("/nonexistent/no-digests");
+    let store = engine.store.as_ref();
+    let (_, check) = audit_ledger(store, digests, &OrphanOptions::default())
+        .await
+        .unwrap();
+    let checked = check
+        .run(engine.backend.as_ref(), store, digests, STORAGE_PAGE)
+        .await;
+    assert!(checked.incomplete.is_none(), "{checked:?}");
+    checked.findings
+}
+
 /// The issue's "done when": an object replaced with same-size bytes. The
 /// existing HEAD-only `audit-coverage --check-storage` passes it; the scrub
 /// must not.
@@ -228,7 +243,7 @@ async fn an_object_replaced_with_same_size_bytes_is_reported_where_a_head_check_
     let size = victim.object_size_bytes.unwrap() as usize;
     a.overwrite(uri, &vec![0x42; size], false).await;
 
-    let head_only = vtop_cli::coverage::check_storage(a.mock.as_ref(), &ledger).await;
+    let head_only = check_storage(&a.engine).await;
     assert!(
         head_only.is_empty(),
         "a HEAD sees the right size and cannot tell: {head_only:?}"

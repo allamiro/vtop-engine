@@ -398,7 +398,10 @@ produces.
 `..._duplicated`, `..._units`, `..._unproven_ranges`, `..._storage_findings`
 and `vtop_coverage_audit_passed`), it carries two for objects a failed attempt
 left that no committed row names (#774). They are storage cost, never loss, and
-are not part of `passed`.
+are not part of `passed`. Alert on the age of
+`vtop_coverage_audit_last_run_timestamp_seconds` too: an audit that could not
+read the ledger to its end, and had found nothing, leaves the whole file as it
+was.
 
 | Metric | Type | Meaning |
 |---|---|---|
