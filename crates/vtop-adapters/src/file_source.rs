@@ -16,8 +16,10 @@ use crate::write_lease;
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vtop_core::checksum::PrefixChain;
 use vtop_core::errors::VtopError;
 use vtop_core::types::{
@@ -886,6 +888,10 @@ pub struct FileSource {
     /// Every operator message a delete decision produced, as logged (#619).
     #[cfg(test)]
     notices: Vec<String>,
+    /// Runs in each pass once every read is done, before any is applied: when
+    /// the most descriptors are open (#736).
+    #[cfg(test)]
+    after_reads: Option<Box<dyn Fn() + Send + Sync>>,
     /// Files left under a delete's hidden name that discovery has warned
     /// about (#619), so the warning is said once per file.
     warned_leftovers: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1362,6 +1368,8 @@ impl FileSource {
             no_open_check: false,
             #[cfg(test)]
             notices: Vec::new(),
+            #[cfg(test)]
+            after_reads: None,
             warned_leftovers: std::sync::Mutex::new(std::collections::HashSet::new()),
             // Off by default. Except in this crate's own tests off Linux
             // (#619): no platform but Linux has a check that no process holds
@@ -2517,10 +2525,10 @@ impl FileSource {
         }
         // A path with a window to rebuild (#626) reads it as recorded.
         if (renamed_in || first_read) && !self.cuts.contains_key(path) {
-            if let Some(at) = identity
-                .inode
-                .and_then(|inode| self.adopt_renamed(path, inode, descriptor.as_ref()))
-            {
+            if let Some(at) = identity.inode.and_then(|inode| {
+                let read = descriptor.as_ref().map(|kept| &kept.file);
+                self.adopt_renamed(path, inode, read)
+            }) {
                 if let Some(why) = discontinuity {
                     self.retire_held(path, read_byte_before, why);
                 }
@@ -2553,6 +2561,9 @@ impl FileSource {
         if let Some(why) = discontinuity {
             self.retire_held(path, read_byte_before, why);
         }
+        // The place the descriptor took among those the pass keeps is given
+        // back here: held, it counts among `held` instead.
+        let descriptor = descriptor.map(|kept| kept.file);
         self.hold(path, descriptor, &identity, start, end);
         ReadResult {
             progress_start: Self::marker_from(path, &identity, start, start, start_tail.as_ref()),
@@ -2904,6 +2915,25 @@ impl FileSource {
         let mut held = HeldFile::new(file, inode, content, end, committed, identity.file_size);
         held.tail = identity.tail.clone();
         self.held.insert(path.to_string(), held);
+    }
+
+    /// How many descriptors a read pass may keep from its reads until they are
+    /// applied: as many as [`Self::hold`] can still take. A rotated file with
+    /// no re-read in progress gives way to a new one ([`Self::make_room`]), so
+    /// it does not count.
+    ///
+    /// A read that finds the file held for its path replaced or truncated
+    /// needs no place here: what it read takes the place of what is held, in
+    /// [`Self::hold`]. There are at most as many such reads as held files, so
+    /// a pass has at most twice the limit open, what is held included.
+    ///
+    /// Without it a pass kept one open for every file it read until the last
+    /// read was done, and over more files than the process may have open the
+    /// rest of the pass failed with "Too many open files" (#736).
+    fn room_to_keep(&self) -> Arc<Semaphore> {
+        let replaying = self.rotated.iter().filter(|r| r.replaying()).count();
+        let taken = self.held.len() + replaying;
+        Arc::new(Semaphore::new(self.max_held.saturating_sub(taken)))
     }
 
     /// Whether one more descriptor may be kept. At the limit, the rotated file
@@ -3502,8 +3532,15 @@ impl FileSource {
             // The read on from a cut goes on with a file this pass already
             // read, within that read's budgets: it takes nothing from the
             // pass's bound of files (#736).
-            let (outcome, drained, _) =
-                Self::run_job(job, max_records - records, budget, self.whole_file, None).await;
+            let (outcome, drained, _) = Self::run_job(
+                job,
+                max_records - records,
+                budget,
+                self.whole_file,
+                None,
+                None,
+            )
+            .await;
             match self.apply_outcome(path, start, outcome, drained) {
                 Ok(more) => {
                     let got: usize = more
@@ -3588,13 +3625,16 @@ impl FileSource {
     /// that the read took a slot of the pass's bound and kept it (#736).
     ///
     /// `turn` is the job's place in a bounded pass ([`PassBudget`]); `None`
-    /// for a read the bound does not apply to.
+    /// for a read the bound does not apply to. `keep` is the pass's room for
+    /// descriptors ([`Self::room_to_keep`]); `None` for a read that is applied
+    /// before the next one starts, so that only [`Self::hold`] bounds it.
     async fn run_job(
         job: ReadJob,
         max_records: usize,
         max_bytes: usize,
         whole_file: bool,
         turn: Option<Turn<'_>>,
+        keep: Option<&Arc<Semaphore>>,
     ) -> (PassOutcome, bool, bool) {
         let mut turn = turn;
         let budget = turn.as_ref().map(|turn| turn.budget);
@@ -3696,6 +3736,7 @@ impl FileSource {
                     job.held_inode,
                     job.cut,
                     job.prefix,
+                    keep,
                 )
                 .await;
                 let got = read
@@ -3800,7 +3841,9 @@ impl FileSource {
     ///
     /// `held_inode` is the file the adapter already holds a descriptor on for
     /// this path (#621); a read of any other file hands back a duplicate of
-    /// its own descriptor for the adapter to keep.
+    /// its own descriptor for the adapter to keep, when it returned records and
+    /// `keep` has room for one more ([`Self::room_to_keep`]), or it replaces
+    /// the one held.
     #[expect(
         clippy::too_many_arguments,
         reason = "the read is pure over the cursor snapshot; each argument is a part of it"
@@ -3815,6 +3858,7 @@ impl FileSource {
         held_inode: Option<u64>,
         cut: Option<(u64, Option<u64>)>,
         prefix: Option<PrefixState>,
+        keep: Option<&Arc<Semaphore>>,
     ) -> Result<SliceRead, SliceError> {
         // Read AND fingerprint through one open descriptor: a rotation between
         // "read the bytes" and "stat the path" would otherwise mix the old
@@ -3950,7 +3994,15 @@ impl FileSource {
             // The size and mtime are the descriptor's after the read; the
             // content is what it held at open, which an append cannot change.
             slice.identity.content = opened.content;
-            slice.descriptor = descriptor;
+            // Only a read that returned records leaves a range to re-read
+            // (#621). One that returned none - every file of an idle restart -
+            // closes its duplicate here, and takes no room from one that did.
+            // One that replaces a held file needs none: at the limit, every
+            // held file rotated in one pass would else be held no more.
+            let keep = keep.filter(|_| held_inode.is_none());
+            slice.descriptor = descriptor
+                .filter(|_| slice.end > slice.start)
+                .and_then(|file| KeptDescriptor::take(file, keep, &path));
             // The tails are of the bytes this read consumed, not a second
             // read of the file after it: one rewritten in between must not
             // be fingerprinted as what was archived (#620).
@@ -4588,12 +4640,46 @@ struct SliceRead {
     start_tail: Option<continuity::Tail>,
     /// A duplicate of the read's descriptor, for the adapter to keep while
     /// the ranges read through it are outstanding (#621).
-    descriptor: Option<std::fs::File>,
+    descriptor: Option<KeptDescriptor>,
     /// What the cursor knows of the bytes below where it reads after this
     /// read (#748): the chain it was given, carried on over the bytes read
     /// where they start at its position. A re-read of a rotated file leaves
     /// it `None` and it is not applied.
     prefix: Option<PrefixState>,
+}
+
+/// A duplicate of a read's descriptor, kept from the read until it is applied,
+/// with the place it takes among those one pass may keep
+/// ([`FileSource::room_to_keep`]); the place is given back when this is
+/// dropped. No place for one that needs none.
+struct KeptDescriptor {
+    file: std::fs::File,
+    _place: Option<OwnedSemaphorePermit>,
+}
+
+impl KeptDescriptor {
+    /// `file` with a place in `keep`, or `None`, closing it, when there is
+    /// none left: the file is not held, as when [`FileSource::hold`] finds no
+    /// room. Without a `keep` it needs no place.
+    fn take(file: std::fs::File, keep: Option<&Arc<Semaphore>>, path: &str) -> Option<Self> {
+        let Some(keep) = keep else {
+            return Some(Self { file, _place: None });
+        };
+        match Arc::clone(keep).try_acquire_owned() {
+            Ok(place) => Some(Self {
+                file,
+                _place: Some(place),
+            }),
+            Err(_) => {
+                tracing::debug!(
+                    path,
+                    "not holding a descriptor: this pass keeps as many as may be held; a failed \
+                     range of this file can still be found by its inode if the file is rotated"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// A descriptor on a rotated file, and where to re-read it from (#621).
@@ -5043,7 +5129,7 @@ impl SourceAdapter for FileSource {
         let job = self.read_job(&path);
         let start = job.start;
         let (outcome, drained, _) =
-            Self::run_job(job, max_records, max_bytes, self.whole_file, None).await;
+            Self::run_job(job, max_records, max_bytes, self.whole_file, None, None).await;
         let mut reads = self.apply_outcome(&path, start, outcome, drained)?;
         // A read of one source is not a bounded pass: no byte room.
         let mut room = usize::MAX;
@@ -5142,6 +5228,8 @@ impl SourceAdapter for FileSource {
         }
         let budget = limit.map(PassBudget::new);
         let budget = budget.as_ref();
+        let keep = self.room_to_keep();
+        let keep = Some(&keep);
 
         let results: Vec<(usize, usize, String, u64, PassOutcome, bool, bool)> =
             futures::stream::iter(jobs.into_iter().enumerate().map(|(order, (i, job))| {
@@ -5159,13 +5247,17 @@ impl SourceAdapter for FileSource {
                 async move {
                     let (path, start) = (job.path.clone(), job.start);
                     let (outcome, drained, admitted) =
-                        Self::run_job(job, max_records, max_bytes, whole_file, turn).await;
+                        Self::run_job(job, max_records, max_bytes, whole_file, turn, keep).await;
                     (i, order, path, start, outcome, drained, admitted)
                 }
             }))
             .buffer_unordered(FILE_READ_CONCURRENCY)
             .collect()
             .await;
+        #[cfg(test)]
+        if let Some(hook) = &self.after_reads {
+            hook();
+        }
         // The first file, in the order the reads were started, that the bound
         // left unread: the next pass starts with it.
         let deferred = results
@@ -16450,6 +16542,280 @@ mod tests {
         assert_eq!(
             read.last().unwrap().progress_end.prefix_digest(),
             Some(&digest_of(b"new\n"))
+        );
+    }
+
+    // ---- how many descriptors one read pass keeps open (#736) -------------
+
+    /// How many descriptors of this process are open on files under `dir`:
+    /// counted by path, so other tests running beside this one do not count.
+    #[cfg(target_os = "linux")]
+    fn open_under(dir: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter(|target| target.starts_with(dir))
+            .count()
+    }
+
+    /// Have each pass of `fs` record how many descriptors are open under
+    /// `dir` once all its reads are done and none is applied.
+    #[cfg(target_os = "linux")]
+    fn count_after_reads(fs: &mut FileSource, dir: &Path) -> Arc<std::sync::Mutex<Vec<usize>>> {
+        let counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (dir, into) = (dir.to_path_buf(), counts.clone());
+        fs.after_reads = Some(Box::new(move || {
+            into.lock().unwrap().push(open_under(&dir));
+        }));
+        counts
+    }
+
+    /// `count` files under `dir`, one line each, and their paths.
+    #[cfg(unix)]
+    fn many_files(dir: &Path, prefix: &str, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| {
+                let path = dir.join(format!("{prefix}{n:04}.log"));
+                std::fs::write(&path, format!("{prefix} {n}\n")).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    /// Seed `path` as a restart does when it is archived to its end.
+    #[cfg(unix)]
+    fn seed_archived(fs: &mut FileSource, path: &str) {
+        let bytes = std::fs::read(path).unwrap();
+        let inode = inode_of(&std::fs::metadata(path).unwrap());
+        let len = bytes.len() as u64;
+        fs.seed_committed_from(
+            path,
+            len,
+            inode,
+            Some(len),
+            ContentFingerprint::of(&bytes),
+            ContentFingerprint::of_tail(&bytes),
+        );
+    }
+
+    #[cfg(unix)]
+    async fn pass_over_all(fs: &mut FileSource, paths: &[String]) -> Vec<Vec<String>> {
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        pass_over(fs, &paths).await
+    }
+
+    /// A pass over more new files than the source may hold (#621) keeps a
+    /// descriptor on as many as it may hold, and no more. It used to keep one
+    /// on every file it read until the last read was done, so over more files
+    /// than the process may have open the rest failed with "Too many open
+    /// files". What is held already counts: the second pass keeps only what
+    /// is left of the limit.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pass_keeps_no_more_descriptors_than_the_source_may_hold() {
+        for (limit, first, second) in [(rotated::MAX_HELD_FILES, 400, 40), (5, 3, 40), (0, 40, 40)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut paths = many_files(dir.path(), "a", first);
+            let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false)
+                .with_hold_limits(limit, Duration::from_secs(3600));
+            let counts = count_after_reads(&mut fs, dir.path());
+            let read = pass_over_all(&mut fs, &paths).await;
+            assert!(read.iter().all(|lines| lines.len() == 1), "every file read");
+            assert_eq!(fs.held.len(), limit.min(first), "limit {limit}");
+            paths.extend(many_files(dir.path(), "b", second));
+            let read = pass_over_all(&mut fs, &paths).await;
+            assert_eq!(
+                read.iter().filter(|lines| lines.len() == 1).count(),
+                second,
+                "limit {limit}: every new file read"
+            );
+            assert_eq!(fs.held.len(), limit, "limit {limit}");
+            assert_eq!(
+                *counts.lock().unwrap(),
+                vec![limit.min(first), limit],
+                "limit {limit}: descriptors open on the source's files when the reads of each \
+                 pass were done, over {first} new files and then {second} more"
+            );
+        }
+    }
+
+    /// The first pass after a restart opens every archived file, since a
+    /// seeded cursor has no mtime to skip it by, and finds nothing new in
+    /// them. None of their descriptors outlives its read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_idle_restart_keeps_no_descriptor_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = many_files(dir.path(), "a", 400);
+        let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+        for path in &paths {
+            seed_archived(&mut fs, path);
+        }
+        let counts = count_after_reads(&mut fs, dir.path());
+        let read = pass_over_all(&mut fs, &paths).await;
+        assert!(read.iter().all(Vec::is_empty), "nothing new in any file");
+        assert_eq!(
+            *counts.lock().unwrap(),
+            vec![0],
+            "descriptors open on the 400 archived files when the pass's reads were done"
+        );
+    }
+
+    /// Files with nothing new take no room from the ones with data: with room
+    /// for two, the two files that returned records are the two held, though
+    /// 60 others - archived to their end, or with no complete line yet - were
+    /// read before them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_with_nothing_new_do_not_keep_files_with_data_from_being_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = many_files(dir.path(), "a", 30);
+        let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false)
+            .with_hold_limits(2, Duration::from_secs(3600));
+        for path in &paths {
+            seed_archived(&mut fs, path);
+        }
+        for n in 0..30 {
+            let path = dir.path().join(format!("b{n:04}.log"));
+            std::fs::write(&path, "no newline yet").unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let with_data = many_files(dir.path(), "c", 2);
+        paths.extend(with_data.iter().cloned());
+        pass_over_all(&mut fs, &paths).await;
+        let mut held: Vec<String> = fs.held.keys().cloned().collect();
+        held.sort_unstable();
+        assert_eq!(held, with_data, "held after the pass");
+    }
+
+    /// A file renamed while the source runs resumes at its committed end
+    /// (#748) when the pass had no room to keep the read's descriptor either:
+    /// it is proven through its path instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_renamed_file_resumes_when_the_pass_had_no_room_for_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        let mut fs = archived_while_running(&p("app.log*"), &at, false).await;
+        fs.max_held = 0;
+        append_to(&at, "three\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        assert_eq!(
+            pass_over(&mut fs, &[at.as_str(), rotated.as_str()]).await,
+            vec![vec!["fresh"], vec!["three"]]
+        );
+        assert!(fs.held.is_empty() && fs.rotated.is_empty());
+    }
+
+    /// #1121 (review): at the limit there is no room for one more file, but a
+    /// held file that is replaced leaves its own. The file that took its path
+    /// is held in its turn, so a range of it that fails can be read again even
+    /// after it was itself renamed and removed. However it was replaced: by a
+    /// rotation, by a truncation that kept the inode, or by a file already
+    /// archived in part under another name (#748), which is read on from there
+    /// in the same pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_replaces_a_held_one_at_the_limit_is_held() {
+        for case in ["rotated", "truncated", "renamed onto it"] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (a, b, other) = (p("a.log"), p("b.log"), p("other.log"));
+            std::fs::write(&other, "archived\n").unwrap();
+            let mut fs = archived_while_running(&p("*.log"), &other, false).await;
+            fs.max_held = 2;
+            std::fs::write(&a, "old a 1\nold a 2\n").unwrap();
+            std::fs::write(&b, "old b\n").unwrap();
+            pass_over(&mut fs, &[&a, &b]).await;
+            assert_eq!(fs.held.len(), 2, "{case}: at the limit");
+
+            match case {
+                "rotated" => {
+                    std::fs::rename(&a, p("a.log.1")).unwrap();
+                    std::fs::write(&a, "new\n").unwrap();
+                }
+                "truncated" => std::fs::write(&a, "new\n").unwrap(),
+                _ => {
+                    append_to(&other, "new\n");
+                    std::fs::rename(&other, &a).unwrap();
+                }
+            }
+            let sources = [src(&a), src(&b)];
+            let mut report = fs
+                .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let reads = report.outcomes.swap_remove(0).result.unwrap();
+            assert_eq!(lines(&reads), ["new"], "{case}");
+            let failed = reads
+                .iter()
+                .find(|read| !read.is_empty())
+                .unwrap()
+                .progress_start
+                .clone();
+            let inode = inode_of(&std::fs::metadata(&a).unwrap());
+            assert_eq!(
+                fs.held.get(&a).map(|held| held.inode),
+                inode,
+                "{case}: the file at the path now is the one held"
+            );
+            assert!(fs.held.len() + fs.rotated.len() <= 2, "{case}: the limit");
+
+            // The new file goes too, and then its batch fails.
+            std::fs::rename(&a, p("a.log.2")).unwrap();
+            std::fs::remove_file(p("a.log.2")).unwrap();
+            std::fs::write(&a, "newer\n").unwrap();
+            fs.replay_from_marker(&failed)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: the range can be read again: {e}"));
+            let mut got = Vec::new();
+            for _ in 0..3 {
+                got.extend(pass_over(&mut fs, &[&a]).await.remove(0));
+            }
+            assert_eq!(got, ["new", "newer"], "{case}");
+        }
+    }
+
+    /// #1121 (review): logs that rotate together, as at midnight. With every
+    /// place taken, all of them are replaced in one pass that also finds new
+    /// files: every replacement is held, no new file is, and no more than
+    /// twice the limit is open, what is held included.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn held_files_that_all_rotate_in_one_pass_are_all_held_again() {
+        let limit = rotated::MAX_HELD_FILES;
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = many_files(dir.path(), "a", limit);
+        let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+        let counts = count_after_reads(&mut fs, dir.path());
+        pass_over_all(&mut fs, &paths).await;
+        assert_eq!(fs.held.len(), limit, "at the limit");
+
+        for path in &paths {
+            std::fs::rename(path, format!("{path}.1")).unwrap();
+        }
+        assert_eq!(many_files(dir.path(), "a", limit), paths);
+        let rotated: Vec<String> = paths.clone();
+        paths.extend(many_files(dir.path(), "b", 40));
+        let read = pass_over_all(&mut fs, &paths).await;
+        assert!(read.iter().all(|lines| lines.len() == 1), "every file read");
+        for path in &rotated {
+            assert_eq!(
+                fs.held.get(path).map(|held| held.inode),
+                inode_of(&std::fs::metadata(path).unwrap()),
+                "{path}: the new file is held"
+            );
+        }
+        assert_eq!(fs.held.len() + fs.rotated.len(), limit, "the limit");
+        assert_eq!(
+            *counts.lock().unwrap(),
+            vec![limit, 2 * limit],
+            "descriptors open on the source's files when the reads of each pass were done"
         );
     }
 }
