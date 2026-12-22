@@ -1180,3 +1180,129 @@ mod newer_format_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tail_durability_tests {
+    //! What an open log accepts must be on the disk (#727).
+    //!
+    //! A voter counts every entry its log holds when it opens: it reports the
+    //! last index in elections and to its leader. A process that died between
+    //! a write and its fsync, or whose fsync failed, leaves entries that read
+    //! back and are not on the disk.
+    use super::*;
+    use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
+
+    const DIR: &str = "/n1";
+
+    fn cluster() -> Uuid {
+        Uuid::from_u128(0x727)
+    }
+
+    fn sim() -> (SimStorage, Env) {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(DIR));
+        let env = sim.env(0x727);
+        (sim, env)
+    }
+
+    fn open(env: &Env) -> MetaLog {
+        MetaLog::open_in(env, DIR, cluster(), MetaLogConfig::default()).unwrap()
+    }
+
+    fn blank(index: u64) -> MetaLogEntry {
+        MetaLogEntry {
+            term: 1,
+            index,
+            payload: MetaLogPayload::Blank,
+        }
+    }
+
+    fn chunk() -> PathBuf {
+        Path::new(DIR).join(chunk_file_name(1))
+    }
+
+    fn power_loss(sim: &SimStorage) {
+        sim.crash();
+        sim.reboot();
+    }
+
+    /// The process is killed after an append's write and before its fsync.
+    /// The next one reads the entry back, so it must make it durable before
+    /// it counts it: a power loss must not take it away again.
+    #[test]
+    fn an_entry_a_killed_process_left_unsynced_is_durable_once_the_log_is_open() {
+        let (sim, env) = sim();
+        let mut log = open(&env);
+        log.append(&[blank(1)]).unwrap();
+        drop(log);
+        // The killed process's last write.
+        let mut file = env.storage.open(&chunk(), OpenMode::ReadWrite).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&blank(2).encode_frame().unwrap()).unwrap();
+        drop(file);
+
+        let restarted = open(&env);
+        assert_eq!(restarted.last_index(), Some(2), "precondition: it reads");
+        drop(restarted);
+        power_loss(&sim);
+        assert_eq!(
+            open(&env).last_index(),
+            Some(2),
+            "an entry the open log counted was lost in a power loss"
+        );
+    }
+
+    /// Killed one step earlier: the chunk is on the disk and its directory
+    /// entry is not. Entries appended to it later are only as durable as the
+    /// file's name.
+    #[test]
+    fn a_chunk_a_killed_process_left_unpublished_is_durable_once_the_log_is_open() {
+        let (sim, env) = sim();
+        let mut file = env.storage.open(&chunk(), OpenMode::CreateNew).unwrap();
+        file.write_all(&encode_chunk_header(cluster(), 1)).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+
+        let mut restarted = open(&env);
+        restarted.append(&[blank(1)]).unwrap();
+        drop(restarted);
+        power_loss(&sim);
+        assert_eq!(
+            open(&env).last_index(),
+            Some(1),
+            "an acknowledged entry went with its chunk's directory entry"
+        );
+    }
+
+    /// After a failed fsync the bytes read back, are not on the disk, and a
+    /// later fsync of the file can succeed without writing them (Linux marks
+    /// the pages clean). So the append that failed takes them back out, and a
+    /// restarted process does not find an entry nobody acknowledged.
+    #[test]
+    fn an_append_whose_fsync_failed_leaves_nothing_for_the_next_open() {
+        let (sim, env) = sim();
+        let mut log = open(&env);
+        log.append(&[blank(1)]).unwrap();
+        // Open, seek, write, fsync.
+        let fsync = sim.op_count() + 3;
+        sim.set_fault(FaultPlan::FailOp {
+            op: fsync,
+            kind: std::io::ErrorKind::Other,
+        });
+        log.append(&[blank(2)]).unwrap_err();
+        assert!(
+            sim.trace()
+                .iter()
+                .any(|entry| entry.index == fsync && entry.kind == TraceKind::HandleSyncData),
+            "precondition: the fsync is what failed"
+        );
+        log.append(&[blank(2)]).unwrap_err();
+        drop(log);
+        sim.set_fault(FaultPlan::None);
+        assert_eq!(
+            open(&env).last_index(),
+            Some(1),
+            "the refused entry must not come back at the next open"
+        );
+    }
+}
