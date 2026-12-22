@@ -2032,9 +2032,8 @@ the first, which changes the read path and needs a crash-sweep test.
 
 - **Streaming whole files.** Hash and upload a whole file from its
   descriptor in parts instead of reading it into memory, lifting the
-  `batching.max_bytes` ceiling for whole-file mode, with a byte budget for a
-  read pass (today one pass reads every new file at once). The marker still
-  moves only after VERIFIED.
+  `batching.max_bytes` ceiling for whole-file mode. The marker still moves
+  only after VERIFIED.
 - **A settled-file gate and an expected-checksum check.** Read a whole file
   only once it has stopped changing (an age, or a completion marker), and
   refuse a file whose digest does not match the checksum its producer wrote
@@ -2071,11 +2070,9 @@ Work that the v0.12 guides for edge sites name as missing
   that `partitioning.time_source: event` files late data after an outage
   under when it was measured. A replay must rebuild the same object key, as
   the Kafka path already does.
-- **A read pass bounded by bytes.** The file source reads up to
-  `max_bytes` from every matching file in one pass, so a spool's backlog is
-  held in memory at once after an outage. Stop a pass at a byte budget and
-  read the remaining files in later passes, so memory stays bounded however
-  many files wait.
+- **A read pass bounded by bytes.** Done on `main` (#1046): a pass stops at a
+  number of files and a byte budget, and later passes read the rest. It comes
+  with the next release.
 - **A byte budget for metered links, with upload windows.** A budget of
   bytes per period and the times of day uploads may run, gating uploads and
   never commits, with read-back downloads counted in the budget and in a
