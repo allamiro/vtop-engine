@@ -20,7 +20,7 @@ differ in one of them, or a healthy one can hide the other.
 
 **Before you start or restart a data node, for any alert below, make sure it has
 the disk it had.** A replica whose disk was lost, replaced or restored from a
-copy starts without records it acknowledged. The election still counts its
+copy starts without records it acknowledged. An election can still count its
 answer, and the cluster can lose acknowledged records. Do not start it: follow
 [A replica's disk was lost or replaced](lost-replica-disk.md). On Kubernetes the
 StatefulSet starts the pod again by itself, so that page has
@@ -869,7 +869,7 @@ replica answered:
 | `reason` | What it means | What to do |
 |---|---|---|
 | `quorum_unavailable` | Too few replicas answered | Bring the missing nodes back, except one whose disk was lost, replaced or restored from a copy: do not start that one, follow [a replica's disk was lost](lost-replica-disk.md) |
-| `lineage_unproven` | Enough answered, but too few have an epoch history the others can check. Unless one of them waits for its disk, this does not clear by itself | Bring back a replica with an intact history first, on the disk it had. Once the range has a leader again, repair the broken ones from that leader, with `--seal-tail` ([VtopEpochHistoryBroken](#vtopepochhistorybroken)). Only the leader serves a repair, and it need not be the replica you brought back |
+| `lineage_unproven` | Enough answered, but too few of the answers count, above all where the others cannot check the epoch history. The WARN line says which replica and why. Unless one of them waits for its disk, this does not clear by itself | Bring back a replica that has its records and an intact history first, on the disk it had. Once the range has a leader again, repair the broken ones from that leader, with `--seal-tail` ([VtopEpochHistoryBroken](#vtopepochhistorybroken)). Only the leader serves a repair, and it need not be the replica you brought back |
 | `candidate_behind_voters`, `leader_behind`, `below_published` | This replica is missing records that another one, or the metadata, says were committed | Bring back the replica that holds them, on the disk it had; it will lead. If that disk is lost, stop and read [a replica's disk was lost](lost-replica-disk.md) |
 
 If no replica is left with an intact history, read "Promote a range whose
