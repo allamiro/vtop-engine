@@ -465,6 +465,32 @@ jobs:
       # The checks below read the binaries back out of the archive, so they
       # judge exactly what ships. Inline, not a script: a workflow_dispatch
       # dry-run builds an older tag's tree, which would not have a new script.
+      #
+      # The first: the S3 client records the key-exchange group it negotiates
+      # only in a build with --cfg aws_sdk_unstable (.cargo/config.toml), which
+      # flags set in the build's environment would replace. The build would
+      # still pass, so look for the start-up line only such a build holds
+      # (crates/vtop-upload/src/tls.rs). The image has the same check in
+      # docker/Dockerfile.
+      - name: Check vtopctl records the S3 key-exchange group
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.pkg.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          if [ ! -e crates/vtop-upload/src/tls.rs ]; then
+            echo "this tree is from before the explicit S3 client; nothing to check"
+            exit 0
+          fi
+          x="$RUNNER_TEMP/s3-tls-archive"
+          rm -rf "$x" && mkdir -p "$x"
+          tar -xzf "$ARCHIVE" -C "$x"
+          if ! LC_ALL=C grep -qaF 'provider=explicit(aws-lc-rs)' "$x/$(basename "$ARCHIVE" .tar.gz)/vtopctl"; then
+            echo "::error::vtopctl was built without --cfg aws_sdk_unstable: it would not record the S3 key-exchange group"
+            exit 1
+          fi
+          echo "vtopctl has the explicit S3 TLS client"
+
       - name: Check the Linux glibc archive's library floor (#808)
         if: endsWith(matrix.target, '-linux-gnu')
         shell: bash

@@ -7,3 +7,17 @@
 # environment in charge. Other platforms ignore it.
 [env]
 MACOSX_DEPLOYMENT_TARGET = { value = "11.0", force = false }
+
+# The AWS SDK takes a rustls provider from its caller only under this cfg. The
+# S3 client uses that to record which key-exchange group each connection
+# negotiated (crates/vtop-upload/src/tls.rs). It switches on no other SDK
+# code this workspace builds; it only makes serde, already in the tree, a
+# dependency of aws-smithy-types.
+#
+# A RUSTFLAGS environment variable replaces this list, and so does a
+# `target.*.rustflags` in a user's own cargo configuration; a build started
+# outside this repository does not read this file. Such a build works and warns
+# that it records nothing; add `--cfg aws_sdk_unstable` to its flags to keep
+# the record (docs/install/from-source.md).
+[build]
+rustflags = ["--cfg", "aws_sdk_unstable"]

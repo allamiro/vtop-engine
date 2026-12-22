@@ -17,6 +17,8 @@ testkit = ["dep:rcgen", "dep:tokio", "dep:tokio-rustls"]
 [dependencies]
 prometheus = { workspace = true }
 rustls = { workspace = true }
+# The line the first key exchange on each group logs (`observe`).
+tracing = { workspace = true }
 vtop-surface = { workspace = true }
 rcgen = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
@@ -30,3 +32,5 @@ rcgen = { workspace = true }
 rustls = { workspace = true, features = ["tls12"] }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
+# Captures that line, for the test that pins it.
+tracing-subscriber = { workspace = true }

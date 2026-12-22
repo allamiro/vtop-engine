@@ -83,6 +83,46 @@ floors from where they are built (see
 The exact commands and image digests are in the "Build" steps of
 [`.github/workflows/release.yml`](../../.github/workflows/release.yml).
 
+## The S3 client and RUSTFLAGS
+
+`.cargo/config.toml` builds the workspace with `--cfg aws_sdk_unstable`. Under
+that flag the AWS SDK takes its TLS provider from VTOP, which is how the engine
+counts the key-exchange group each S3 connection settles on
+(`vtop_tls_handshakes_total{peer="s3"}`,
+[TLS for S3-compatible endpoints](../SECURITY_MODEL.md#tls-for-s3-compatible-endpoints)).
+
+A build loses that setting in three ways. The first two replace it, because
+Cargo does not merge them with it:
+
+- a `RUSTFLAGS` environment variable, even an empty one. Distribution packaging
+  tools often set it;
+- a `rustflags` under `[target.<triple>]` or `[target.'cfg(...)']` in your own
+  `~/.cargo/config.toml`;
+- a build started outside this repository. Cargo looks for
+  `.cargo/config.toml` from the current directory up, not from the manifest, so
+  `cargo build --manifest-path <repository>/Cargo.toml` run from elsewhere does
+  not read it. Neither does `cargo install --git`, nor a workspace that uses
+  these crates as a git dependency. `cargo install --path` does.
+
+The build still succeeds without the flag, and uploads work and offer the same
+key-exchange groups, but the group is not recorded. The engine says which build
+it is when it creates its S3 client:
+
+| Log line starts with | Build |
+|---|---|
+| `S3 TLS: provider=explicit(aws-lc-rs)` (INFO) | with the flag |
+| `S3 TLS: this build uses the SDK default client` (WARN) | without it |
+
+To keep the record, build from inside the repository, or add the flag to your
+own:
+
+```bash
+export RUSTFLAGS="<your flags> --cfg aws_sdk_unstable"
+```
+
+A project that uses `vtop-upload` as a library is built with its own cargo
+configuration, not this one, so it needs the flag there.
+
 ## Optional builds
 
 - **Without the Kafka source.** `cargo build -p vtop-cli --no-default-features`

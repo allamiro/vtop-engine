@@ -9,6 +9,9 @@
 //! - [`GroupName`] and [`TlsVersion`]: what a handshake negotiated, as
 //!   bounded metric labels.
 //! - [`metrics`]: the `vtop_tls_*` counters.
+//! - [`observed_provider`]: a provider that counts the key exchanges a client
+//!   completes, for a client whose TLS state VTOP cannot read but whose
+//!   provider it can choose (the S3 upload client).
 //! - `testkit` (feature `testkit`): a TLS server that records what each
 //!   handshake negotiated, and a proxy that reads the negotiated group off
 //!   the wire. Tests use them for clients whose TLS state VTOP cannot read
@@ -20,8 +23,10 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 pub mod metrics;
 mod names;
+pub mod observe;
 
 pub use names::{GroupName, TlsVersion};
+pub use observe::observed_provider;
 
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;

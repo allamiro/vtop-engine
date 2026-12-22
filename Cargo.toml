@@ -51,6 +51,9 @@ http-body = "1"
 # link the system OpenSSL instead.
 rdkafka = { version = "0.40", features = ["cmake-build", "ssl-vendored"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
+# The SDK's HTTPS client. Its version is the one whose client recipe
+# crates/vtop-upload/src/tls.rs copies.
+aws-smithy-http-client = { version = "1.1.13", default-features = false, features = ["rustls-aws-lc"] }
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 # Default features minus legacy "rustls": that feature drags the unmaintained

@@ -1,4 +1,4 @@
-//! The `vtop_tls_*` counters: what each TLS handshake negotiated, and each
+//! The `vtop_tls_*` counters: what each TLS key exchange settled on, and each
 //! connection refused because the peer could not do the post-quantum key
 //! exchange a setting required.
 //!
@@ -26,7 +26,7 @@ pub use prometheus::Error;
 
 use crate::{GroupName, TlsVersion};
 
-/// The counter of handshakes, without the registry's prefix.
+/// The counter of completed key exchanges, without the registry's prefix.
 pub const HANDSHAKES_TOTAL: &str = "tls_handshakes_total";
 /// The counter of post-quantum refusals, without the registry's prefix.
 pub const PQ_REFUSED_TOTAL: &str = "tls_pq_refused_total";
@@ -59,7 +59,8 @@ impl Peer {
 /// The two counters.
 #[derive(Clone)]
 pub struct TlsStats {
-    /// Completed handshakes, by `peer`, `tls_version` and `group`.
+    /// Completed key exchanges, by `peer`, `tls_version` and `group`. One is
+    /// not yet a verified connection: [`crate::observe`] says what it means.
     pub handshakes: IntCounterVec,
     /// Connections refused because the peer did not negotiate the hybrid
     /// post-quantum group a setting required, by `peer`.
@@ -76,7 +77,7 @@ impl TlsStats {
         TlsStats {
             handshakes: counter_vec(
                 HANDSHAKES_TOTAL,
-                "Completed TLS handshakes, by peer, TLS version and the key-exchange group negotiated",
+                "TLS key exchanges completed, by peer, TLS version and group. Under TLS 1.3 the server certificate is checked after this point",
                 &["peer", "tls_version", "group"],
             ),
             pq_refused: counter_vec(
@@ -102,7 +103,7 @@ impl TlsStats {
         Ok(())
     }
 
-    /// Count one completed handshake.
+    /// Count one completed key exchange.
     pub fn record_handshake(&self, peer: Peer, version: TlsVersion, group: GroupName) {
         self.handshakes
             .with_label_values(&[peer.as_label(), version.as_label(), group.as_label()])

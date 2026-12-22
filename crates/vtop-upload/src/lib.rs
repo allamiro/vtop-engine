@@ -16,6 +16,7 @@ pub mod mock;
 pub mod multipart;
 pub mod s3_native;
 pub mod s3cmd_backend;
+pub mod tls;
 
 pub use vtop_core::effective_config::{verification_method, VerificationMethod};
 

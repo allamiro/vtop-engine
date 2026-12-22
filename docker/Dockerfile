@@ -64,6 +64,13 @@ COPY . .
 # Kafka source stays in; failpoints, Kerberos and the other test or opt-in
 # features stay out.
 RUN cargo build --release --locked --bin vtopctl --bin vtop-node --features vtop-cli/postgres
+# The S3 client records the key-exchange group it negotiates only in a build
+# with --cfg aws_sdk_unstable, which .cargo/config.toml sets (cargo-chef puts
+# that file in the recipe, so the dependency layer above has the flag too).
+# A build that lost the flag still succeeds, so look for the start-up line
+# only the right one holds (crates/vtop-upload/src/tls.rs).
+RUN grep -qaF 'provider=explicit(aws-lc-rs)' target/release/vtopctl \
+    || { echo "vtopctl was built without --cfg aws_sdk_unstable" >&2; exit 1; }
 
 # ---- Runtime stage ---------------------------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime

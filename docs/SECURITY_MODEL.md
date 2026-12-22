@@ -84,14 +84,15 @@ classical handshake today.
 | Connection | TLS stack | Groups offered, most preferred first | Negotiated group recorded? |
 |---|---|---|---|
 | Kafka source | librdkafka with the OpenSSL it is built with (3.6.3, vendored) | OpenSSL's default: X25519MLKEM768, then X25519 (a key share for each), then P-256, X448, P-384, P-521, ffdhe2048, ffdhe3072. VTOP sets no curve list. | No |
-| S3 upload | AWS SDK default client: rustls with aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 | No |
+| S3 upload | The AWS SDK's HTTPS client on a rustls provider VTOP names: aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 | Yes, `vtop_tls_handshakes_total{peer="s3"}`: counted when the key exchange completes, which under TLS 1.3 is before the certificate check. Not for the connections of the credential providers, and only in a build with `--cfg aws_sdk_unstable`, as the release binaries are ([TLS for S3-compatible endpoints](#tls-for-s3-compatible-endpoints)) |
 | PostgreSQL state store | sqlx with rustls on aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 (on a pool's first connection, a key share for X25519MLKEM768 and for P-384). The server chooses; PostgreSQL 15 to 17 never choose the hybrid group ([TLS for PostgreSQL](#tls-for-postgresql-state-stores)) | No |
 | Cluster planes (admin, Raft peer, replica, native) | rustls with aws-lc-rs, TLS 1.3 only | X25519MLKEM768, X25519, P-256 (§16.2) | No |
 | OTLP export | rustls with aws-lc-rs (the `/metrics` TLS listener uses the same provider) | X25519MLKEM768, X25519, P-256 ([OpenTelemetry export](#opentelemetry-export-683)) | No |
 
 The Kafka, S3 and PostgreSQL rows come from the libraries' defaults, not from
-VTOP code, so a dependency bump can change them. The cluster-plane and OTLP
-order is set in VTOP and pinned by tests (§16.2).
+VTOP code, so a dependency bump can change them. For S3 a test fails when that
+happens. The cluster-plane and OTLP order is set in VTOP and pinned by tests
+(§16.2).
 
 ### TLS for Kafka
 
@@ -123,14 +124,38 @@ order is set in VTOP and pinned by tests (§16.2).
 
 - Connections to S3-compatible object storage endpoints **SHOULD** use TLS (HTTPS).
 - Custom CA bundles **MAY** be supplied for private/self-hosted endpoints, through `SSL_CERT_FILE` or `SSL_CERT_DIR` in the engine's environment; there is no setting that turns certificate verification off ([Store credentials, private CAs and proxies](deploy/store-identity.md)).
-- Key exchange. The S3 client is the AWS SDK's default HTTPS client
-  (`aws-smithy-http-client` 1.1.13), which builds rustls 0.23 on rustls's
-  `aws_lc_rs::default_provider()` and keeps its key-exchange groups. In
-  rustls 0.23.48 and 0.23.49 they are X25519MLKEM768, P-384, X25519 and P-256, so the
-  hybrid group is offered first by default. VTOP installs no HTTP client of
-  its own for the default `tcp_tls` transport and does not set the order. A
-  rustls or SDK bump can change it. The SDK exposes no TLS state for a
-  connection, so the engine does not record which group the endpoint chose.
+- Key exchange. For the default `tcp_tls` transport the S3 client is the AWS
+  SDK's HTTPS client (`aws-smithy-http-client` 1.1.13), built the way the SDK
+  builds its default one, except that VTOP hands it the rustls provider
+  (`crates/vtop-upload/src/tls.rs`). The provider is rustls 0.23's
+  `aws_lc_rs::default_provider()` with its groups as they are, in 0.23.49
+  X25519MLKEM768, P-384, X25519 and P-256, and with the seven cipher suites
+  the SDK's client allows. The endpoint sees the ClientHello it saw before:
+  `crates/vtop-upload/tests/s3_tls_observe.rs` compares the two, and fails when
+  a rustls or SDK bump changes either. Trusted roots, proxies and timeouts stay
+  the SDK's.
+- What the endpoint chose is recorded, since the SDK exposes no TLS state: each
+  completed key exchange adds one to
+  `vtop_tls_handshakes_total{peer="s3",tls_version,group}`, and the first on
+  each TLS version and group logs `S3 TLS negotiated tls=... group=...` at INFO.
+  The endpoint decides, and a classical group is accepted: nothing refuses it.
+  Read the count with these limits:
+  - It is a key exchange, not a verified connection. Under TLS 1.3 the client
+    checks the certificate after the exchange, so a connection it then refuses
+    has been counted. Under TLS 1.2 it checks the certificate first.
+  - It counts connections, not requests. A resumed TLS 1.2 session makes no new
+    key exchange and is not counted.
+  - The connections the SDK's credential providers open (STS, SSO, web
+    identity) use the SDK's own client and are not counted.
+  - Behind an `https://` proxy, the client's TLS connection to the proxy is
+    counted as `peer="s3"` too.
+  - **No series means nothing was recorded, not that a connection was
+    classical.** The SDK accepts a provider only in a build with
+    `--cfg aws_sdk_unstable`. The release binaries and the image have it; your
+    own build may not ([Building from source](install/from-source.md#the-s3-client-and-rustflags)).
+    Such a build offers the same groups, records nothing, and logs a WARN that
+    begins `S3 TLS: this build uses the SDK default client`. Releases up to
+    v0.12.x recorded nothing either.
 
 ### TLS for PostgreSQL state stores
 
@@ -1045,7 +1070,7 @@ flagged and collected below the tables.
 |---|---|---|---|
 | Cluster-plane TLS (admin, Raft peer, replica, native client; each plane's transport is a node config knob defaulting to TLS; plaintext is selectable per plane, loopback-only unless named, and confidentiality holds only on the planes left at `tls`, §2) | rustls 0.23, **aws-lc-rs pinned at every construction site** (`vtop_meta::transport::tls::crypto_provider`), TLS 1.3 only, mutual; key exchange offers the hybrid post-quantum group X25519MLKEM768 first, then X25519 and P-256, so a peer on a release without the hybrid group still completes on X25519 with no HelloRetryRequest (P-384 is not offered: a rustls 0.23.49 server ranks it above X25519 and would draw such a peer onto it after a retry); CN identity via `x509-parser` after chain validation on the admin, Raft-peer and replica planes — and, on the native-client plane, the leaf CN must equal the node's `principal_id` (Q3 below) | peer authentication, confidentiality; authorization input where the CN is read (CN is a Raft **safety** input on the peer plane) — a native session is admitted only for the configured principal and only on the certificate issued to it | security function |
 | Kafka source transport | librdkafka (vendored C, cmake) + **OpenSSL 3.6.3 built from source and compiled in** (`ssl-vendored`, `openssl-src` 300.6.1, since #677; `OPENSSL_NO_VENDOR=1` links the system OpenSSL instead); SASL PLAIN, SCRAM and OAUTHBEARER built into librdkafka, **system Cyrus SASL** only for GSSAPI with the opt-in `kafka-gssapi` feature; key exchange is OpenSSL's default list, X25519MLKEM768 first with an X25519 share beside it, because VTOP sets no `ssl.curves.list` (§2); the negotiated group is not recorded | broker TLS + SASL auth; plaintext unless configured (SHOULD-level, §2); missing password env is a hard startup error, never a silent downgrade | security function |
-| S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; key exchange is rustls's aws-lc-rs default (0.23.48 and 0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is first by default, set by the SDK and rustls rather than VTOP, and the negotiated group is not recorded (the SDK exposes no TLS state, §2); SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
+| S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; the provider is named in `crates/vtop-upload/src/tls.rs`; key exchange is rustls's aws-lc-rs default (0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is first, in rustls's order rather than one VTOP sets; the negotiated group is counted in `vtop_tls_handshakes_total{peer="s3"}` in a build with `--cfg aws_sdk_unstable`, as the release binaries are (§2); SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
 | OpenTelemetry export (off until configured, #683) | opentelemetry-otlp (traces) and opentelemetry-proto (metrics), HTTP/protobuf over the hyper 1 + hyper-rustls client already in the tree; rustls 0.23 with **aws-lc-rs pinned** at its one construction site (`crates/vtop-observe/src/otel/http.rs`, provider from `crates/vtop-observe/src/tls.rs`, which the `/metrics` TLS endpoint uses too), X25519MLKEM768 offered first, system roots | collector TLS for `https://` endpoints (verification not disableable); authentication only as the operator's `OTEL_EXPORTER_OTLP_HEADERS` | security function |
 | Postgres state store (`--features postgres`) | sqlx with `tls-rustls-aws-lc-rs` (the one place the workspace picks the stack), so rustls on **aws-lc-rs** with sqlx's own `aws_lc_rs::default_provider()` and webpki-roots; key exchange is rustls's aws-lc-rs default (0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is offered first, but the server chooses: PostgreSQL 15 to 17 complete on P-256, 18 on X25519 unless `ssl_groups` names the hybrid group and its OpenSSL is 3.5 or newer; the negotiated group is not recorded (sqlx exposes no TLS state, §2); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
 | Release supply chain | cosign keyless (Sigstore), SPDX SBOM, provenance, SHA256SUMS | image + artifact authenticity; SHA256SUMS alone is integrity only, and the release notes say so | security function |
@@ -1069,9 +1094,11 @@ helper rather than taken from rustls, whose default order changes with
 crate features and versions, and a test pins it. This TLS is **not** a
 FIPS-validated module: the default aws-lc-rs build is not aws-lc's FIPS
 build (`aws-lc-fips-sys`, a different native build), and no FIPS claim is
-made for any TLS plane. The AWS SDK's S3 client is not built through
-that helper: it keeps rustls's default order (§2), which no VTOP test
-pins. First-party code contains **no HMAC, no SHA-1, no MD5**;
+made for any TLS plane. The S3 client's provider is named explicitly too,
+in `crates/vtop-upload/src/tls.rs`, but not taken from that helper: it is
+rustls's aws-lc-rs default, whose groups and order match the SDK's own
+client (§2), and `crates/vtop-upload/tests/s3_tls_observe.rs` pins them.
+First-party code contains **no HMAC, no SHA-1, no MD5**;
 those appear only inside the delegated stacks above. Of the delegated
 stacks, only the Postgres client will actually execute MD5 as an
 authentication primitive, and only when the server requests it. Closing
@@ -1186,6 +1213,7 @@ the rows in §17.7 that say "every plane" apply to all four.
 | A23 | A workflow action is swapped behind a mutable tag | Every action from another repository is pinned to a full lowercase commit SHA with a non-empty trailing comment (by convention its version; the check requires only that the comment is there), for example `.github/workflows/ci.yml::actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`; a local action (`uses: ./path`) is pinned by the checkout and a `docker://` action by digest. `scripts/check-action-pins.py::check_file` finds every `uses` key by parsing the YAML, reads the comment from the line the parsed value sits on, and refuses a tag, a branch, a short SHA, a docker image by tag, a SHA with no comment and a form it cannot read the comment from; `scripts/check-action-pins.py::check` reads every workflow, every composite action under .github/actions and every local action a workflow names, and refuses a local reference to nothing | `scripts/tests/test_check_action_pins.py::test_a_tag_a_branch_or_a_short_sha_is_refused`, `scripts/tests/test_check_action_pins.py::test_a_new_workflow_with_a_tag_fails_the_check`, `scripts/tests/test_check_action_pins.py::test_a_flow_mapping_or_a_quoted_key_is_read_not_skipped`, `scripts/tests/test_check_action_pins.py::test_a_comment_is_read_from_the_value_s_own_line_not_borrowed`, `scripts/tests/test_check_action_pins.py::test_a_local_reference_to_nothing_is_refused`, `scripts/tests/test_check_action_pins.py::test_a_local_action_is_read_wherever_it_lives`, `.github/workflows/ci.yml::every workflow action is pinned to a commit SHA` (the `claims` job, on every pull request) | A pin is only as good as the commit reviewed when it was pinned; a bump is a reviewed pull request. Actions that a pinned action calls in turn are pinned by their author, not here. |
 | A24 | A compromised container runs as root, with a writable root filesystem and all capabilities | `docker/Dockerfile::USER vtop`; the chart sets `helm/vtop/values.yaml::readOnlyRootFilesystem`, `runAsNonRoot` and drops all capabilities | `scripts/check-chart-security.py::check_pod` over every rendered shape in `.github/workflows/ci.yml::Every rendered pod runs non-root, read-only, with every capability dropped`, which also shows a writable override is refused; its rules in `scripts/tests/test_check_chart_security.py::test_a_writable_root_filesystem_is_refused`, `scripts/tests/test_check_chart_security.py::test_runasnonroot_removed_from_the_pod_is_refused`, `scripts/tests/test_check_chart_security.py::test_capabilities_kept_or_added_are_refused`, `scripts/tests/test_check_chart_security.py::test_a_new_container_without_a_security_context_is_refused`; the image's user in `.github/workflows/ci.yml::The image runs as a non-root user` | A chart edit fails CI; an operator's own values override can still turn the settings off at install. Pod Security Standards `restricted` enforces non-root, no privilege escalation and dropping `ALL`, but permits adding `NET_BIND_SERVICE` and does not require a read-only root filesystem; those two need an admission policy of the cluster's own. |
 | A25 | An adversary records state-store traffic now, to decrypt it once a quantum computer can break its classical key exchange | The PostgreSQL client offers the hybrid group X25519MLKEM768 first, with a key share for it on a pool's first connection: sqlx's aws-lc-rs stack, chosen by `crates/vtop-state/Cargo.toml::tls-rustls-aws-lc-rs` | `crates/vtop-state/tests/pg_tls_group.rs::rustls_aws_lc_rs_default_groups_are_what_sqlx_offers`, `crates/vtop-state/tests/pg_tls_group.rs::the_client_offers_the_hybrid_group_first_and_takes_it_from_a_server_that_has_it`, and against each real PostgreSQL major in the `postgres backend (battery)` legs, `crates/vtop-state/tests/pg_tls_live.rs::a_real_server_negotiates_the_expected_group_with_the_hybrid_group_offered_first` | The server chooses. PostgreSQL 15 to 17 cannot choose the hybrid group; PostgreSQL 18 does only with OpenSSL 3.5 or newer and `ssl_groups` naming it (§2), and an engine connected before that change can stay classical until it restarts. Otherwise the connection is classical, the engine cannot tell (sqlx exposes no TLS state), and nothing refuses it. |
+| A26 | An adversary records uploads to the object store now, to decrypt them once a quantum computer can break their classical key exchange, and no one can tell which connections are exposed | The S3 client offers the hybrid group X25519MLKEM768 first, with a key share for it, on a provider VTOP names: `crates/vtop-upload/src/tls.rs::observed_provider`. Every completed key exchange is counted by the group the endpoint chose, by `crates/vtop-tls/src/observe.rs::fn record` | `crates/vtop-upload/tests/s3_tls_observe.rs::a_hybrid_endpoint_is_counted_as_hybrid`, `crates/vtop-upload/tests/s3_tls_observe.rs::a_classical_endpoint_is_counted_as_classical`, `crates/vtop-upload/tests/s3_tls_observe.rs::the_client_hello_offers_what_the_sdk_default_client_offers`, `crates/vtop-upload/tests/s3_tls_build.rs::a_build_without_the_flag_uploads_records_nothing_and_says_so` | The endpoint chooses, and a classical connection is counted, not refused. A build without `--cfg aws_sdk_unstable` offers the same groups but records nothing, and the credential providers' connections are never counted (§2). |
 
 ### 17.2 Audit trail
 

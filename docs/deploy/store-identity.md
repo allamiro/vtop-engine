@@ -94,6 +94,12 @@ in the same test file serves an `https://` store with a certificate that only
 different certificate in the file the same store is refused and no request
 reaches it.
 
+VTOP hands the SDK's client its TLS provider, to count which key exchange each
+store connection settles on
+([TLS for S3-compatible endpoints](../SECURITY_MODEL.md#tls-for-s3-compatible-endpoints)).
+Trusted roots and proxies are still the SDK's. The tests named on this page run
+in both kinds of build, with that provider and without it.
+
 There is no setting that turns certificate verification off.
 `upload.verify_tls: false` only allows a plaintext `http://` endpoint; it does
 not stop certificates being checked on `https://`. The engine's other TLS

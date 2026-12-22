@@ -78,6 +78,7 @@ jobs:
       helm: ${{ steps.filter.outputs.helm }}
       file_source: ${{ steps.filter.outputs.file_source }}
       s3_report: ${{ steps.filter.outputs.s3_report }}
+      s3_tls_fallback: ${{ steps.filter.outputs.s3_tls_fallback }}
       prometheus_rules: ${{ steps.filter.outputs.prometheus_rules }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -178,6 +179,20 @@ jobs:
               - 'crates/vtop-s3-testkit/**'
               - 'tests/s3-compat/**'
               - 'docker/minio/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - 'rust-toolchain*'
+              - '.github/workflows/ci.yml'
+
+            # vtop-upload and what it is built from, for the job that builds it
+            # without the SDK flag.
+            s3_tls_fallback:
+              - 'crates/vtop-core/**'
+              - 'crates/vtop-surface/**'
+              - 'crates/vtop-tls/**'
+              - 'crates/vtop-upload/**'
+              - 'crates/vtop-s3-testkit/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
@@ -633,6 +648,33 @@ jobs:
       # build is the positive control (engine-crash-sweep.yml).
       - name: Release build carries no failpoint
         run: bash scripts/check-failpoints-absent.sh --binary target/release/vtopctl
+
+  # The S3 client without --cfg aws_sdk_unstable. .cargo/config.toml sets that
+  # flag for every other job here, but a RUSTFLAGS in a packager's environment
+  # replaces it, so the build without it has to compile, upload and say that
+  # it records no key-exchange group. The non-empty RUSTFLAGS below is such an
+  # environment. No cache: the flags change every artifact, and the
+  # repository's cache space goes to build-and-test.
+  s3-tls-fallback:
+    name: s3 tls fallback (built without the SDK flag)
+    needs: changes
+    if: needs.changes.outputs.s3_tls_fallback == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: -C debuginfo=0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Clippy (deny warnings)
+        run: cargo clippy -p vtop-upload --all-targets --locked -- -D warnings
+      # store_identity: the proxy and private-CA cases, on the SDK's client.
+      - name: The fallback uploads, records nothing and says so
+        run: cargo test -p vtop-upload --test s3_tls_build --test store_identity --locked
 
   docker:
     name: docker image build

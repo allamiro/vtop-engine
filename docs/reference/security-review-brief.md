@@ -73,8 +73,8 @@ own. The transports differ by listener:
 
 1. **TLS.** Every first-party rustls endpoint (the cluster planes,
    `/metrics`, the OTLP client) names rustls's aws-lc-rs provider where it
-   is built, and the AWS SDK's S3 client uses the same provider (#975;
-   [§16.2](../SECURITY_MODEL.md#162-delegated-primitives-an-external-library-chooses-and-implements)).
+   is built, and so does the AWS SDK's S3 client, with rustls's own group
+   order (#975; [§16.2](../SECURITY_MODEL.md#162-delegated-primitives-an-external-library-chooses-and-implements)).
    A cluster plane left at `tls` is TLS 1.3 only and mutual, and offers
    X25519MLKEM768 first; a plane set to `plaintext` has neither, and the
    rules for choosing it are in scope. The PostgreSQL client (sqlx) also

@@ -12,6 +12,12 @@ vtop-core = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
+# The SDK's own HTTPS client, which src/tls.rs builds with a named rustls
+# provider. Already in the tree through the SDK's `default-https-client`.
+aws-smithy-http-client = { workspace = true }
+rustls = { workspace = true }
+# The provider that counts the negotiated group.
+vtop-tls = { workspace = true }
 # `http-body-1-x` for `SdkBody::from_body_1_x`, which the egress shaper (#481)
 # wraps request bodies with. The aws-sdk already enables it; naming it here
 # keeps this crate from compiling only by feature unification.
@@ -55,8 +61,11 @@ vtop-s3-testkit = { workspace = true }
 # that hop against a loopback store with a certificate they make.
 # tests/store_identity.rs: a store behind a proxy, with a certificate from a
 # private CA the test makes (docs/deploy/store-identity.md).
-# All four are already in the tree (vtop-observe, vtop-meta).
+# All of them are already in the tree (vtop-observe, vtop-meta).
 hyper-rustls = { workspace = true }
 rcgen = { workspace = true }
-rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# tests/s3_tls_observe.rs: a recording TLS server and a sniffer, and the log
+# lines the client writes.
+vtop-tls = { workspace = true, features = ["testkit"] }
+tracing-subscriber = { workspace = true }

@@ -654,6 +654,15 @@ impl S3NativeBackend {
     /// Build the backend from config, resolving credentials via the standard
     /// AWS credential chain (env vars, profile, instance metadata).
     pub async fn new(cfg: &S3NativeConfig) -> Result<Self, VtopError> {
+        Self::new_with_tls(cfg, crate::tls::S3TlsMode::Offer).await
+    }
+
+    /// [`Self::new`], with what the client asks of a connection's key
+    /// exchange.
+    pub async fn new_with_tls(
+        cfg: &S3NativeConfig,
+        tls: crate::tls::S3TlsMode,
+    ) -> Result<Self, VtopError> {
         // Resolve the transport FIRST (#479): an unknown name fails closed here,
         // and the resolved transport drives both the scheme policy below and the
         // client-config install just before construction. It is shared rather
@@ -732,10 +741,12 @@ impl S3NativeBackend {
         // THE SEAM (#479): the transport installs itself into the client config
         // here, after endpoint validation and before the client is built. The
         // default tcp_tls install is a strict no-op, so the shipping client is
-        // `Builder::from(&shared).force_path_style(..)` carrying the #488 scheme
-        // gate and nothing else — the seam itself contributes no difference.
-        let mut builder =
+        // `Builder::from(&shared).force_path_style(..)` with the HTTPS client
+        // of `crate::tls`, carrying the #488 scheme gate and nothing else — the
+        // seam itself contributes no difference.
+        let builder =
             aws_sdk_s3::config::Builder::from(&shared).force_path_style(cfg.force_path_style);
+        let mut builder = crate::tls::install(builder, tls);
         // A write under Object Lock needs an integrity header (#684), and the
         // BLAKE3 path relies on the SDK computing a CRC32 for it. With
         // AWS_REQUEST_CHECKSUM_CALCULATION=when_required the SDK names the
