@@ -2746,7 +2746,7 @@ impl Promoter {
                         // it — fenced replicas at or below the candidate's
                         // own offset — so a checker can recompute it from
                         // the quorum rather than trust it.
-                        let candidate_offset = answered
+                        let agentfset = answered
                             .get(&self.node_uuid)
                             .copied()
                             .unwrap_or(committed_offset);
@@ -2793,7 +2793,7 @@ impl Promoter {
                             quorum: quorum.into_values().collect(),
                             votes: answered
                                 .values()
-                                .filter(|offset| **offset <= candidate_offset)
+                                .filter(|offset| **offset <= agentfset)
                                 .count() as u32,
                             required: crate::promotion::majority(probe.replication_factor()) as u32,
                             attestation: attestation.clone(),
@@ -2957,7 +2957,7 @@ impl Promoter {
                         return false;
                     }
                     crate::promotion::Promotion::CandidateBehindVoters {
-                        candidate_offset,
+                        agentfset,
                         votes,
                         required,
                         most_complete,
@@ -2965,7 +2965,7 @@ impl Promoter {
                         tracing::warn!(
                             range = %self.range_uuid,
                             fencing_epoch,
-                            candidate_offset,
+                            agentfset,
                             votes,
                             required,
                             most_complete_node = %most_complete.0,
@@ -8038,6 +8038,14 @@ mod tests {
         Vec<crate::promotion::ReplicaProbe>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        let (probe, stop) = one_reachable_follower(candidate, follower).await;
+        (probe.probe(LINEAGE_NEW_EPOCH).await, stop)
+    }
+
+    async fn one_reachable_follower(
+        candidate: Arc<dyn CandidateLocalView>,
+        follower: Arc<vtop_broker::replication::InProcessFollower>,
+    ) -> (ReplicaPlaneProbe, tokio::sync::oneshot::Sender<()>) {
         let (client_material, server_material) =
             lineage_tls(Uuid::from_u128(1), follower.node_id());
         let follower_uuid = follower.node_id();
@@ -8066,7 +8074,39 @@ mod tests {
             ],
             lineage_range(),
         );
-        (probe.probe(LINEAGE_NEW_EPOCH).await, stop)
+        (probe, stop)
+    }
+
+    /// #727 through the REAL probe and peek: replica 2 holds nothing and
+    /// replica 3 is down. While nothing says the range has records, as in a new
+    /// range, replica 2 completes the majority. Once the candidate has seen a
+    /// mark it does not, and seeing it there is no reason to campaign.
+    #[tokio::test]
+    async fn the_real_probe_leaves_an_empty_replica_out_once_a_mark_was_seen() {
+        let candidate_dir = tempfile::tempdir().unwrap();
+        let (candidate, _) = lineage_replica(candidate_dir.path(), Uuid::from_u128(1), 10);
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (follower, meta) = lineage_replica(follower_dir.path(), Uuid::from_u128(2), 0);
+        meta.set(LINEAGE_NEW_EPOCH);
+        let view = Arc::clone(&candidate) as Arc<dyn CandidateLocalView>;
+        let (probe, _stop) = one_reachable_follower(view, follower).await;
+        let recorder = Arc::new(Recorder::default());
+        let mut agent = promoter(recorder.clone(), Some(Arc::new(probe)));
+        assert!(agent.ensure(LINEAGE_NEW_EPOCH).await, "a new range");
+        assert!(agent.outlook(None, WARN_EVERY).await.majority);
+
+        candidate.cluster_committed().advance_to(5);
+        meta.set(LINEAGE_NEW_EPOCH + 1);
+        assert!(!agent.ensure(LINEAGE_NEW_EPOCH + 1).await);
+        assert_eq!(agent.without_records, uuids(&[2]));
+        assert_eq!(
+            recorder.last_reported(),
+            Some(vtop_meta::PromotionOutcome::Refused {
+                reason: vtop_meta::PromotionRefusal::LineageUnproven,
+            })
+        );
+        let outlook = agent.outlook(None, WARN_EVERY).await;
+        assert!(!outlook.majority, "{outlook:?}");
     }
 
     /// #727 through the REAL peek: what wakes a waiting candidate. Replica 2
@@ -8299,7 +8339,7 @@ mod tests {
         assert_eq!(
             promotion,
             crate::promotion::Promotion::CandidateBehindVoters {
-                candidate_offset: 5,
+                agentfset: 5,
                 votes: 1,
                 required: 2,
                 most_complete: (Uuid::from_u128(2), 8),
@@ -8461,7 +8501,7 @@ mod tests {
         assert_eq!(
             promotion,
             crate::promotion::Promotion::CandidateBehindVoters {
-                candidate_offset: 5,
+                agentfset: 5,
                 votes: 1,
                 required: 2,
                 most_complete: (Uuid::from_u128(2), 10),
@@ -9157,6 +9197,141 @@ mod tests {
         fn candidate_history_is_provable(&self) -> bool {
             false
         }
+    }
+
+    /// #727: replica 2 came back on an empty disk and replica 3 is down, in a
+    /// range that published 10. This node may lack what the other two
+    /// acknowledged, so it waits: the refusal is counted, asking again finds the
+    /// same, and a look at the replicas is no reason to campaign. It ends when
+    /// replica 3 is back, when replica 2 holds records again, or when an
+    /// operator names this node.
+    #[tokio::test]
+    async fn an_empty_replica_is_not_counted_until_it_holds_records_again() {
+        let lost = vec![at(1, Some(50)), at(2, Some(0)), at(3, None)];
+        let refused = || {
+            let probe = fixed(lost.clone(), 3);
+            let mut candidate = promoter(
+                Arc::new(Recorder::default()),
+                Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
+            );
+            candidate.published_floor = Some(10);
+            probe
+                .history
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            (probe, candidate)
+        };
+        let unproven = vtop_meta::PromotionRefusal::LineageUnproven;
+        for back in [
+            vec![at(1, Some(50)), at(2, Some(0)), at(3, Some(50))],
+            vec![at(1, Some(50)), at(2, Some(20)), at(3, None)],
+        ] {
+            let (probe, mut candidate) = refused();
+            assert!(!candidate.ensure(5).await);
+            assert_eq!(refused_for(&candidate, unproven), 1);
+            assert_eq!(candidate.without_records, uuids(&[2]));
+            assert!(candidate.take_quorum_miss() && !candidate.take_stand_aside());
+            assert_eq!(
+                candidate.prospect(Some(5)).await,
+                Prospect::Refusal(unproven)
+            );
+
+            // Its lease lapsed and another node's did after it: it may only
+            // look, and replica 2 is not news however often it is seen.
+            let mut backoff = CampaignBackoff::default();
+            for _ in 0..3 {
+                let known = backoff.known.as_ref().map(|known| &known.replicas);
+                let outlook = candidate.outlook(known, WARN_EVERY).await;
+                assert!(!outlook.majority);
+                assert!(!backoff.learn(&outlook, candidate.counted.as_deref()));
+            }
+
+            *probe.probes.lock().unwrap() = back;
+            let known = backoff.known.as_ref().map(|known| &known.replicas);
+            let outlook = candidate.outlook(known, WARN_EVERY).await;
+            assert!(outlook.majority);
+            assert!(backoff.learn(&outlook, candidate.counted.as_deref()));
+            assert_eq!(candidate.prospect(Some(5)).await, Prospect::Promising);
+            assert!(candidate.ensure(6).await);
+        }
+
+        let (_, mut candidate) = refused();
+        candidate.attestations = Some(Arc::new(FixedAttestation(Ok(Some(attestation_naming(1))))));
+        assert!(candidate.ensure(5).await, "the operator's last resort");
+    }
+
+    /// #727: this node is the one whose disk is new. It cannot lead a range
+    /// known to have records, so it leaves the lease to the others, and an
+    /// answer from another empty replica does not change that.
+    #[tokio::test]
+    async fn an_empty_candidate_stands_aside_in_a_range_with_records() {
+        for others in [
+            vec![at(2, Some(0)), at(3, None)],
+            vec![at(2, None), at(3, None)],
+            vec![at(2, Some(50)), at(3, None)],
+        ] {
+            let mut answers = vec![at(1, Some(0))];
+            answers.extend(others);
+            let mut candidate = promoter(Arc::new(Recorder::default()), Some(fixed(answers, 3)));
+            candidate.published_floor = Some(10);
+            assert!(!candidate.ensure(5).await);
+            assert!(candidate.take_stand_aside() && !candidate.take_quorum_miss());
+            assert!(!candidate.outlook(None, WARN_EVERY).await.majority);
+        }
+    }
+
+    /// A floor source whose chain shows the range led under its recorded set.
+    struct LedUnderItsSet;
+
+    #[async_trait::async_trait]
+    impl FloorSource for LedUnderItsSet {
+        async fn read(
+            &self,
+            _fencing_epoch: u64,
+            _set: Option<&AdminRangeReplicaSetView>,
+        ) -> Result<Option<u64>, String> {
+            Ok(Some(10))
+        }
+
+        fn set_history(&self, _fencing_epoch: u64) -> Option<SetHistory> {
+            let set = recorded(&[1, 2]);
+            let answers: Vec<_> = uuids(&[1, 2])
+                .into_iter()
+                .map(|node_uuid| vtop_meta::QuorumAnswer {
+                    node_uuid,
+                    offset: 10,
+                    lineage: Some(vtop_meta::AnswerLineage::Agreed),
+                })
+                .collect();
+            let mut history = SetHistory::new(&set);
+            history.note(&set, 1, Uuid::from_u128(1), &answers, 2);
+            Some(history)
+        }
+    }
+
+    /// #727: a recorded pair that lost one disk elects the other, which holds
+    /// every acknowledged record. The chain that says so is read only once a
+    /// majority answered, so a node refused before that must not take the
+    /// empty replica's return for another refusal.
+    #[tokio::test]
+    async fn a_recorded_pair_elects_the_replica_that_kept_its_disk() {
+        let probe = configured(vec![at(1, Some(50)), at(2, None)], &[1, 2]);
+        let mut candidate = promoter(
+            Arc::new(Recorder::default()),
+            Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
+        );
+        candidate.recorded_replica_set = Some(recorded(&[1, 2]));
+        candidate.floor = Some(Arc::new(LedUnderItsSet));
+        candidate.records_known = true;
+        assert!(!candidate.ensure(5).await, "alone");
+
+        *probe.probes.lock().unwrap() = vec![at(1, Some(50)), at(2, Some(0))];
+        assert_eq!(candidate.prospect(Some(5)).await, Prospect::Promising);
+        assert!(candidate.ensure(6).await);
+
+        // Not recorded, there is nothing to show that the other did not hold
+        // records this node lacks.
+        candidate.recorded_replica_set = None;
+        assert!(!candidate.ensure(7).await);
     }
 
     /// #656 with #727: the refusal is where an attested promotion's history
