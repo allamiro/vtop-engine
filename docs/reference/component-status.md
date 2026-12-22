@@ -204,7 +204,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`, `production` at 1.0: the evidence tooling for the promise; tested against MinIO and local stores only.
 - **Tests and CI:** `crates/vtop-cli/tests/integration_scrub.rs`, `verification_receipts.rs`, `live_s3_verification_receipts.rs`, `size_only_verification.rs`, `verification_class.rs`.
-- **Open criteria:** B1 (partial in the release gate, held by #741); scrub and audit cost at scale is not measured (E5, #736: the scale harness, up to a million files, is built in PR #982, and no run is committed).
+- **Open criteria:** B1 (partial in the release gate, held by #741); scrub and audit cost is measured up to 100,000 files on a SQLite ledger and a local store (E5, #736; PR #1047, [Sizing](../operate/sizing.md)); at 1,000,000 files the archive ran out of memory before either could run.
 - **Data-safety bugs:** #64 (strong verification passing on metadata), fixed.
 - **Docs:** `operate/scrub-and-audit.md`; size-only verification is documented as an opt-out that accepts same-size corruption.
 
@@ -240,7 +240,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` at both stages: Raft metadata with deterministic crash sweeps, live scenarios and a history checker, but without a soak, and its first 24-hour campaign saw metadata-leader elections stall (fixed since, and not yet shown by a full campaign).
 - **Tests and CI:** `crates/vtop-meta/tests` (`raft_three_node`, `storage_crash_sweep`, `recovery_e2e`, `state_machine_matrix`, `codec_golden`); live-chaos scenarios 01 to 03, 06, 08, 22 (rolling upgrade); fuzz targets `meta_storage_files`, `vtpm_frame`.
-- **Open criteria:** A3 7-day soak (#727); A4 (partial: the first 24-hour campaign found 0 history violations in 8,945 runs, but 3 runs failed on metadata-leader elections that stalled; PR #991 fixes both causes, and no full 24-hour campaign has run with the fix); D1 external review (#730); its formats are `evolving` and unfrozen in the inventory, to be classified when 1.0 is frozen (C1, #743).
+- **Open criteria:** A3 7-day soak (#727); A4 (partial: the 24-hour campaign of 2026-12-22, with PR #991's fixes, found 0 history violations in 9,086 runs, but one run failed because its scenario's producer gave up at a retryable refusal, [run](https://github.com/allamiro/vtop-engine/actions/runs/51064947282)); D1 external review (#730); its formats are `evolving` and unfrozen in the inventory, to be classified when 1.0 is frozen (C1, #743).
 - **Data-safety bugs:** one, fixed: #657.
 - **Docs:** `deploy/cluster-plane.md` carries a prototype warning.
 
@@ -248,8 +248,8 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had four data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
-- **Open criteria:** A1, as for the engine (its own most recent, PR #1091, was found on 2026-12-22); a replica that holds some records again still counts in an election, so a lost or restored disk is covered only in part (`limitations.md`); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
-- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, #1091 found in a pull request and fixed in part.
+- **Open criteria:** A1, as for the engine (its own most recent, PR #1091, was found on 2026-12-22); a replica that holds some records again still counts in an election, so a lost or restored disk is covered only in part (`limitations.md`); an acknowledged record can be lost after repeated leader changes (`limitations.md`; a fix is in work, and no scenario of the campaign reaches it); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
+- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, #1091 found in a pull request and fixed in part. A fifth, the acknowledged record above, was found on 2026-12-22 and is not fixed yet; it enters the register with the pull request that fixes it.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)
