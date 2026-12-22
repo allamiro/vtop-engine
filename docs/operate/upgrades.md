@@ -20,6 +20,120 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.1 to v0.12.2
+
+A patch release with nine fixes for the cluster plane (#727). Replace the
+binaries or the image, one node at a time. There is no config, format or
+feature-level step, and no one-way change. The image's `latest` tag moves to
+0.12.2. From an earlier release, follow the v0.12.1 steps below first. Each
+rule here applies on a node as soon as that node is upgraded.
+
+**Read first: a replica's lost disk is still not covered.** Every release up
+to and including v0.12.2 can lose acknowledged records when a replica comes
+back on a disk that was lost, replaced or restored from an older copy. It was
+found by reading the code and by a test over simulated disks, not in
+operation. The conditions, and the steps that avoid it, are in
+[A replica's disk was lost](lost-replica-disk.md). v0.12.2 closes one way into
+it, the first item below.
+
+1. **A data node now refuses to start on a directory that lost its segment
+   files.** That is a directory that still holds `epochs`, `committed-floor`
+   or `fencing-epochs` but no segment file, or whose log ends below its
+   `committed-floor`. It also refuses a directory that an unfinished
+   `vtopctl node repair` began to fill and copied nothing into. Before, it
+   opened an empty range and voted in elections, which could hide records that
+   were acknowledged. The error names the directory and the file. After the
+   upgrade, check that every data node starts. If one does not, rebuild that
+   replica from the range's leader with `vtopctl node repair --seal-tail`, or
+   run the same repair again if the error names an unfinished one. Do not
+   delete segment files to make room on a full disk, and do not copy files in
+   from another replica to get past the error.
+2. **A replica that was refused now waits instead of taking a new epoch every
+   few seconds.** A range that nobody can lead stays without a leader until
+   something changes. The replica asks the others on every poll and leads as
+   soon as their answers let it. With nothing new it takes the lease after 5
+   minutes, then 10, 20 and 40, then once an hour. Watch
+   `vtop_broker_campaign_withheld` (new, 1 while it waits) and
+   `vtop_broker_promotion_refusals_total`. To end the wait, bring back a
+   replica that holds the records. Use `vtopctl node promote-unproven` only
+   if none can return.
+3. **PostgreSQL: a `hostaddr` or `PGHOSTADDR` that points off the machine is
+   a remote connection**, even beside a `localhost` URL. The engine and
+   `vtopctl` now refuse it without `sslmode=verify-full`. Check the
+   connection strings and the environment before you restart them.
+4. **A data node restarts after a first segment that was never finished.** It
+   finishes the creation and prints a `first_segment_unfinished` line. Before,
+   it stayed down.
+5. **A range's disk use is bounded in a v2 range.** A producer keeps its
+   newest 65,536 records across its epochs. Sidecars written by an earlier
+   release are not rewritten; they go when their segment does. This does not
+   bound v1 ranges (the default) or the number of distinct producers, which
+   includes every restart of an idempotent Kafka client.
+6. **`vtopctl node repair`** is audited as `success` when the copy is finished
+   but ends a few records behind the leader. Exit codes are the same. Without
+   `--seal-tail` it now warns that the copy can end before records the replica
+   acknowledged.
+7. **A v1 range may already hold a stale producer's record.** In v0.12.1 a
+   leader rebuilt by `vtopctl node repair` had no record of producer epochs,
+   so in a v1 range it could accept a record from a producer session that had
+   already been replaced. If a quorum took that record, the range's log holds
+   an older epoch after a newer one, and it stays that way. From v0.12.2, a
+   follower that has to refill across that point refuses the record and stays
+   behind. The log of the follower itself says nothing. The range's leader
+   prints this, at most once every 10 seconds:
+
+    ```text
+    warning: replica <node id> at <address>: it refused a catch-up append from this leader's log (Fenced: producer <id> epoch <n> is fenced: this replica's log already holds records of its epoch <m>, so the leader took a stale session's record); the session is retried (#881)
+    ```
+
+    The line can be missing while the leader still has the record in its
+    memory buffer. The sign that is always there is on the leader's metrics:
+    `vtop_broker_follower_durable_offset` for that follower stands still while
+    the range takes writes, and `vtop_broker_follower_lag_records` grows. It
+    does not recover by itself. Stop that follower and rebuild it into a new,
+    empty directory with `vtopctl node repair --seal-tail` from the range's
+    leader; the repair copies the sealed segments as they are and does not
+    repeat the check. Records in the log are not changed or lost by this. It
+    was found by reading the code and has not been seen in operation. v2
+    ranges are not affected.
+
+**What does not repair itself.** A replica already marked broken (its epoch
+history was marked by a failed write) still needs `vtopctl node repair`
+([Epoch history after a failed write](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)).
+A v1 follower that already holds a stale producer's record stays behind until
+it is rebuilt.
+
+**Known open in v0.12.2.** The fix for each is planned for the next patch
+releases.
+
+- An empty replica can still help elect a leader that lacks acknowledged
+  records (#1091). Keep a replica on a new or empty disk stopped, and follow
+  [A replica's disk was lost](lost-replica-disk.md).
+- A full disk on a data node can leave a replica marked broken until
+  `vtopctl node repair` (#1080).
+- A metadata node with a full disk stays up without working (#1083). Stop it
+  at once, and start it when there is room.
+- A refused `vtopctl node reconfigure-range` on a directory without a range
+  leaves `.vtop-repair-lock` there (#1093), and the data node then refuses
+  the first start, with advice about a repair that never ran. If no repair was
+  ever run on that directory, delete the file.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases (#1081). The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. One case is known: v0.12.2 writes sidecars that can remember
+less than v0.12.1 expects. v0.12.1 reads them, which was checked in the code
+and not with a released binary, with one exception. If a node crashes in the
+middle of a segment roll and is started next with v0.12.1, v0.12.1 may refuse
+the range. v0.12.2 repairs this when the new segment was already created. If
+v0.12.2 refuses too, with "its tail was sealed without a successor", follow that
+entry in the
+[operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures).
+
 ## Upgrading from v0.12.0 to v0.12.1
 
 A patch release with one fix for the data node (#727). Replace the
