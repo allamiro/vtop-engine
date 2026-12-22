@@ -1820,7 +1820,7 @@ The fourth release candidate of v0.12.0, published as a GitHub pre-release: the 
 
 The final release of v0.12.0. Its engine code is that of v0.12.0-rc.4: it is cut from the `release/v0.12.x` branch, and nothing in `crates/`, `Cargo.toml`, `Cargo.lock`, `docker/` or `deploy/` changed after v0.12.0-rc.4 apart from the version. Everything in the [v0.12.0-rc.4](#v0120-rc4--group-commit-on-by-default-for-the-data-node), [v0.12.0-rc.3](#v0120-rc3--a-kafka-source-that-reads-again-as-soon-as-a-broker-outage-ends-and-soaks-that-run-the-published-release), [v0.12.0-rc.2](#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back) and [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes is in it, and the container image's `latest` tag moves to 0.12.0. VTOP is still a prototype: the bar for calling it more is #714.
 
-- **Not in this release.** The bounded file read pass (#1046), which takes in a bounded number of files and bytes per pass after the sizing run on v0.12.0-rc.4 ran out of memory at 1,000,000 files, is on `main` for v0.13.0. Until then, the [sizing page](operate/sizing.md) is the tested range: files of 4 KiB archived to their end up to 100,000.
+- **Not in this release.** The bounded file read pass (#1046), which takes in a bounded number of files and bytes per pass after the sizing run on v0.12.0-rc.4 ran out of memory at 1,000,000 files, was only on `main` then; it ships in v0.12.6. The [sizing page](operate/sizing.md) is the tested range: files of 4 KiB archived to their end up to 100,000.
 - **Soaks.** The 72-hour engine soak (#726) on v0.12.0-rc.3 and the 7-day cluster soak (#727) on v0.12.0-rc.4 were still running when this release was cut; their verdicts are posted on their issues, and a finding ships in a v0.12.x patch release.
 
 **Upgrading from v0.12.0-rc.4.** Replace the binaries or the image. No config key, format, frame or feature level changes, and there is no one-way step. From v0.11.2 or an earlier candidate, read the candidates' upgrade notes first: everything in them applies, including group commit on by default for the data node from v0.12.0-rc.4.
@@ -2000,6 +2000,46 @@ A patch release on `release/v0.12.x`, cut from v0.12.4 with one fix from `main`:
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.4 reads everything this release leaves behind.
 
+## v0.12.6 — a tree with more files than the open-files limit is archived, and one `process-once` takes in the whole backlog
+
+A patch release on `release/v0.12.x`, cut from v0.12.5 with fixes from `main` for the archive engine: PRs #1046, #1116, #1121 and #1126. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.**
+
+- **With more files under a source than the process may have open, most of the tree was not read (#736; the fault came with v0.8.0, #621).** A read pass kept every file open until all of them were read. The rest failed with `Too many open files`, one WARN line each, and `process-once` still exited 0. It happened on a new backlog, and on the first pass after any restart, because that pass opens every archived file again. With v0.12.5 and a limit of 1,024, one `process-once` over 3,000 new files archived 1,150. With 100,000 archived files and a limit of 65,536, an idle run did not read 32,867 of them. No data was lost or deleted, but files stayed unarchived.
+- **`process-once` could print `no records available` with files not archived.** That line tells an operator to stop repeating the command. With v0.12.5 and a limit of 1,024 over 3,000 new files it came at run 79, with 42 files not archived. If you drained a directory with an earlier release, look in the log for `source read failed; skipping this cycle`, and compare the files with the ledger ([Cutover and sign-off](operate/verified-migration.md#cutover-and-sign-off)) before you delete anything.
+- **Such a tree is now archived, at any limit of about 300 or more.** A pass takes in at most 4,096 files with new data, and no more bytes than `max_concurrent_batches` times `max_bytes`, but always at least one file. It keeps at most 128 files open besides those it is reading, and up to 128 more while held files are being replaced. There is no key for this.
+- **`process-once` goes on until every file that was there when it started has been read once, and says what it could not archive.** A script that waits for `no records available` now goes on for as long as a file cannot be read, or a range that failed is gone from its source: give such a loop a limit on the number of runs.
+
+**Fixes.**
+
+- **A read pass is bounded in files and bytes (PR #1046).** Up to v0.12.5 one pass read every file with new data at once and held it in memory. In the sizing run on v0.12.0-rc.4 the archive of 1,000,000 files of 4 KiB ran out of memory with nothing committed. That run has not been repeated with this release.
+- **A pass keeps only the descriptors it may hold (PR #1121).** An idle restart over 100,000 archived files has a peak of 31 open descriptors, at a limit of 256 too. One narrow case is worse than in v0.12.5: 128 files are held, one of them is emptied, another file is read in the same pass, and that file is deleted before its batch fails. v0.12.5 could still read it again; now the range is refused with an ERROR and counted.
+- **One `process-once` takes in the whole backlog and says what is left (PR #1126).** It repeats bounded passes. Every file is tried once in each run, and a failed batch or a file that cannot be read stops nothing. After the batches it prints how many sources could not be read, how many ranges that failed earlier could not be read again or only in part, how many files are left for the next run, and how many batches were not committed. With `--json` these lines go to stderr, and stdout stays an array of batches. The log has one WARN event with the same counts. The exit codes are the same.
+- **A range that failed is archived by `process-once` also when it takes several reads (PR #1126; the fault came with v0.10.0, #793).** A range whose batch failed is archived again exactly as it was cut. When one read did not reach its end, because `max_records` or `max_bytes` had been lowered since or because `run` had filled it from several reads, `process-once` dropped what it had read and printed `no records available`, on every run. `run` was not affected.
+- **A commit that lands on a later pass ends the failure streak (PR #1116).** A follow-up to v0.12.5. A stream that commits only that way, beside one that keeps failing, did not end the streak, so the wait before the next read grew to a minute although every round committed.
+- **Tests.** The live Kafka tests pass on 3.7.2 and 4.4.0. PR #1067 adds tests for the bounded pass and changes no code.
+
+**Known open in v0.12.6.** These are not fixed in this release. Each has the workaround that is given here. The full text of the first two and of the fourth is in the [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md).
+
+- **An acknowledged record of a replicated range can be lost after repeated leader changes, with no disk lost.** It takes a rare order of failures, and every release that elects a range leader has it. The archive engine and a range with one or two replicas are not affected. A fix is in work.
+- **The archive engine can skip lines after the host's clock is set back.** It takes a file that was cut short and written again in place, and a restart. With `delete_after_commit` the file is then deleted with those lines in no object. Let the time service slew the clock instead of stepping it, rotate files by renaming, and leave `delete_after_commit` off where the clock can step. After a step back, the last records of a source that has gone quiet also wait in memory for as long as the clock was set back, or until the engine is stopped. The fix for that part (#1128) is on `main`; the rest is in work.
+- **A replica's lost disk is still covered only in part**, as in v0.12.5: every release up to and including v0.12.6 can lose acknowledged records when a replica comes back with only some of its records. The steps that avoid it are on [A replica's disk was lost](operate/lost-replica-disk.md).
+- **Do not put back an older copy of the metadata nodes' directories.** It can lose acknowledged records, and there is no tested procedure for it. One lost voter of three needs no backup.
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
+- **A replica whose epoch history is marked broken still needs `vtopctl node repair`,** and **a v1 follower that already holds a stale producer's record stays behind until it is rebuilt.** Both are as in v0.12.3.
+
+**Upgrading from v0.12.5.** Replace the binaries or the image. No config key, format, frame, default or feature level changes, no marker, and there is no order for the upgrade: only the archive engine and `vtopctl process-once` behave differently. The image's `latest` tag moves to 0.12.6. From v0.12.4 or earlier, read the notes of every release in between first. The Helm chart is 0.7.13: nothing in it changed but the versions.
+
+1. **Files can wait longer for their turn, so rotated names must match a pattern.** v0.12.5 opened every file within seconds. Now a file of a later pass is read minutes later in a large run. If it was renamed by then to a name that no pattern matches, it is not archived. The engine looks for it by its inode among everything the patterns match; if it is not found, or was cut short, a WARN names the path and the inode (`changed before its turn to be read`). Do not run a large `process-once` over files that are being rotated. The same holds for `run` while it works off a backlog. [The archive path](reference/archive-path.md) says what is detected and what is not.
+2. **Give a drain loop a limit on the number of runs.** `no records available` is not printed while a file cannot be read or a failed range is gone from its source. New lines can follow the batches, and a run that ends in an error now prints the batches it settled.
+3. **A Kafka range that failed can stay unfinished under `process-once`.** If the broker delivers nothing within `batching.source_poll_wait_ms` (250 ms by default), `process-once` stops reading it, prints `range(s) that failed earlier were read again only in part` and commits no part of it. If that repeats and the log has no WARN for the source, raise `batching.source_poll_wait_ms`. With two topics on a local broker it did not happen in 160 tries, 100 of them with a wait of 5 to 100 ms; a slow broker was not tested. v0.12.5 did not complete such a range with `process-once` either, and printed `no records available`.
+4. **The time for a file.** About the same as v0.12.5. With 20,000 files of 4 KiB on one machine, two runs each, `process-once` took 2.9 ms for each new file against 3.0 ms with v0.12.5, and 3.6 ms against 3.8 ms after a store outage. During an outage a run ends sooner: 1.5 ms against 2.6 ms for each file. With 100,000 files after an outage a single run each took 6.6 ms against 5.4 ms, but v0.12.5 read only 67,223 of the files there, so the two did not do the same work.
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.5.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.5 reads everything this release leaves behind.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
@@ -2031,9 +2071,8 @@ the first, which changes the read path and needs a crash-sweep test.
 
 - **Streaming whole files.** Hash and upload a whole file from its
   descriptor in parts instead of reading it into memory, lifting the
-  `batching.max_bytes` ceiling for whole-file mode, with a byte budget for a
-  read pass (today one pass reads every new file at once). The marker still
-  moves only after VERIFIED.
+  `batching.max_bytes` ceiling for whole-file mode. The marker still moves
+  only after VERIFIED.
 - **A settled-file gate and an expected-checksum check.** Read a whole file
   only once it has stopped changing (an age, or a completion marker), and
   refuse a file whose digest does not match the checksum its producer wrote
@@ -2070,11 +2109,8 @@ Work that the v0.12 guides for edge sites name as missing
   that `partitioning.time_source: event` files late data after an outage
   under when it was measured. A replay must rebuild the same object key, as
   the Kafka path already does.
-- **A read pass bounded by bytes.** The file source reads up to
-  `max_bytes` from every matching file in one pass, so a spool's backlog is
-  held in memory at once after an outage. Stop a pass at a byte budget and
-  read the remaining files in later passes, so memory stays bounded however
-  many files wait.
+- **A read pass bounded by bytes.** Done in v0.12.6 (#1046): a pass stops at a
+  number of files and a byte budget, and later passes read the rest.
 - **A byte budget for metered links, with upload windows.** A budget of
   bytes per period and the times of day uploads may run, gating uploads and
   never commits, with read-back downloads counted in the budget and in a

@@ -3,7 +3,7 @@
 This page is for the cluster plane: a range replicated over three data nodes
 (a leader and two followers). It says what the cluster promises about
 acknowledged records, what that promise assumes about each node's disk, and what to
-do on any release up to v0.12.5 when a disk is lost, replaced or comes back empty.
+do on any release up to v0.12.6 when a disk is lost, replaced or comes back empty.
 
 It does not apply to the archive engine, to a single-replica range, or to a
 metadata node (a lost metadata voter is replaced through
@@ -115,7 +115,7 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
    before the leader is back.
 4. **If two of the three replicas lost their disks, or the old leader's disk is
    lost too, stop here.** The surviving replica may be missing acknowledged
-   records and nothing in v0.12.5 or an earlier release can tell. Keep every directory as it is and
+   records and nothing in v0.12.6 or an earlier release can tell. Keep every directory as it is and
    follow [disaster recovery](disaster-recovery.md). `vtopctl node
    promote-unproven` is the last resort and loses whatever the replica it names
    does not hold ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
