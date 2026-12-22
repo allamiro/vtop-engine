@@ -21,10 +21,19 @@ Linux carries that peak over from the harness that started the process, so a com
 harness's own memory (about 30 MiB) reads as about 30 MiB: read the smallest figures as "at most".
 A step is `ok` only if it exits 0 and its output shows it did its whole job (every source discovered, every
 file committed to its end, an idle pass that reports `no records available`, every file's source unit audited,
-every committed batch scrubbed); otherwise it is a `failed` row with the reason. A failed archive leaves the
-point's later steps nothing to read, so they are `skipped`; any other failed step does not stop the rest. A
+every committed batch scrubbed), and its stderr reports no read that failed; otherwise it is a `failed` row with
+the reason. An archive that did not commit every file leaves the point's later steps nothing to read, so they are
+`skipped`; any other failed step does not stop the rest. A
 failed point is kept, and the harness still attempts the plan's later points: "tested up to" on the page is
 the largest point at which a step passed, and a larger failed point is named beside it.
+
+The engine may hold a descriptor for every file of a pass. Past the limit on open files it logs a line for each
+file it could not open, goes on, exits 0 and can still print `no records available`, so a run under a low limit
+measures passes that read a part of the files, and takes less memory for it. The harness therefore sets its soft
+limit, which the engine inherits, to 1,048,576, or to the hard limit when that is lower; it refuses to start when
+that is not above the largest point's file count, and says how to raise it. `--open-files N` measures another limit
+on purpose: a low one is marked in `environment.json` (`low_open_files`), and the page refuses the run. The limit
+is in each row's conditions on the page.
 
 The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
 poll's own query time; the interval is 0.1 s at 10,000 files or fewer (0.5 s with a PostgreSQL ledger), growing with the ledger (files / 100,000 s)
@@ -83,13 +92,19 @@ the store were there, not the servers' own disks.
 either ledger and either store, and uploads the run directory. It is good for peak memory, row counts, sizes and
 whether a point finishes. It is not good for throughput: the runner is shared with unknown neighbours, and the
 servers run on it too. The workflow's header has the time, memory and disk each profile may take. It can also build
-a commit, to check a change before a release; the run and the artifact are then marked unreleased.
+a commit, to check a change before a release; the run and the artifact are then marked unreleased. `open_files`
+sets a low limit on purpose, and the run's name says which.
 
 ## Output
 
 `results/<run-id>/` holds `environment.json` (host, CPU, memory, kernel, filesystem, the ledger and store, the binary's
 version, sha256 and origin, the engine config with `<work>` for the paths, the conditions and deviations, `complete`), `points.csv`
-and `steps.csv` (columns in [`schema.py`](schema.py)), and `logs/` with the tail of a failed step's output.
+and `steps.csv` (columns in [`schema.py`](schema.py)), and `logs/`:
+
+- `point-N-STEP.stderr`, what a step wrote to stderr (the first and last 256 KiB of a longer one). It is for
+  diagnosis: it stays in the hosted run's artifact and is not committed (git ignores it).
+- `point-N-STEP.txt`, the tail of a failed step's output, which is committed with its run. Read it, and the failed
+  step's row in `steps.csv`, for bucket, host and account names before you commit them.
 
 ## The page
 
@@ -99,7 +114,8 @@ python3 benchmarks/scale/report.py --check-run DIR # what rows an uncommitted ru
 ```
 
 The page is drawn from committed runs only. A committed run missing a file, edited on disk, or incomplete is
-refused, and so is a run of an unreleased build; an uncommitted run is ignored; with no run the page says nothing is measured. A failed step is kept on
+refused, and so is a run of an unreleased build, or one whose limit on open files was low; an uncommitted run is ignored; with no run the page says nothing is
+measured. A failed step is kept on
 the page, under a warning and in its own "Failures" list: a SIGKILL the harness did not send (no deadline, no kill
 after SIGTERM), at a peak RSS of 90% or more of the host's memory, is named out of memory, with the exit code, the
 peak RSS and the host's memory beside it, since the harness does not read the kernel log. CI regenerates the page

@@ -320,6 +320,8 @@ def test_the_hosted_workflow_is_dispatch_only_and_offers_the_harness_choices():
     # Without this systemd stops the harness too when the kernel kills the engine at the limit, and the point that
     # ran out of memory leaves no row.
     assert "--property=MemoryMax=" in text and "--property=OOMPolicy=continue" in text
+    # The runner's own soft limit on open files is 1,024: far below the profiles' file counts.
+    assert f"prlimit --nofile={harness.OPEN_FILES}:{harness.OPEN_FILES} " in text
     # An input reaches a script through its environment, never by substitution into it.
     for job in workflow["jobs"].values():
         for step in job["steps"]:

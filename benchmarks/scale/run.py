@@ -29,9 +29,11 @@ archive the ledger's rows and file sizes and the store's files and bytes are rec
 the localfs backend's checksum sidecars). A step counts as `ok`
 only when it exits 0 and its output shows the step did its whole job: every source discovered, every file
 committed to its end, a pass that found nothing new, every file's source unit audited (and every object
-present), every committed batch scrubbed. Otherwise it is a `failed` row with the reason. A failed archive
-leaves nothing for the later steps to read, so they are `skipped`; any other failed step does not stop the
-point's later steps, which measure independent things. A failed point is kept, and the run still attempts
+present), every committed batch scrubbed; and when its stderr reports no source read that failed, because the
+engine goes on past a file it could not read, exits 0 and can still print `no records available`. Otherwise it is
+a `failed` row with the reason. An archive that did not commit every file leaves nothing for the later steps to
+read, so they are `skipped`; any other failed step does not stop the point's later steps, which measure
+independent things. A failed point is kept, and the run still attempts
 the plan's later points and exits 1 at the end; the page's "tested up to" is the largest point at which a
 step passed, and a larger failed point is named beside it.
 
@@ -39,7 +41,13 @@ The archive's end is found by polling the ledger, so its wall time is late by up
 poll's own query time; the interval is 0.1 s at 10,000 files or fewer (0.5 s with a PostgreSQL ledger), growing
 with the ledger to 10 s at a million (`poll_seconds`); each archive row's detail names its interval.
 
-Refused, exit 2, before any file is written: no executable `vtopctl`, or one whose `--version` fails; an
+The engine may hold a descriptor for every file of a pass, so the harness raises its own soft limit on open
+files, which the engine inherits, to 1,048,576 or as near as the hard limit allows (`set_open_files`), and
+records it. `--open-files N` sets another limit on purpose; one the engine can reach (the largest point's file
+count and 1,024 more, or less) is marked in `environment.json`, and the sizing page never shows such a run.
+
+Refused, exit 2, before any file is written: a limit on open files that cannot be raised above the largest
+point's file count; no executable `vtopctl`, or one whose `--version` fails; an
 unknown profile; a point above 1,000,000 files or 4 GiB a file, or a size that is not a whole number of lines;
 a run directory that already exists (a run is never overwritten); less free space or fewer free inodes than
 the largest point needs, or with `--keep-work` all of them (`--dry-run` prints both); a PostgreSQL or S3
@@ -47,8 +55,11 @@ server that is not named, or a PostgreSQL server that does not answer; and a Pyt
 functions (the completion poll reads the ledger's progress JSON).
 
 Results: `results/<run-id>/environment.json`, `points.csv`, `steps.csv` (schema in `schema.py`), and
-`logs/` with the tail of a failed step's output. Nothing here commits: a run is committed by hand in a data
-PR, and `report.py` draws docs/operate/sizing.md from committed runs only.
+`logs/`. In it, `point-N-STEP.stderr` is what a step wrote to stderr (the start and the end of it when it is
+long): for diagnosis, not committed (git ignores it). `point-N-STEP.txt` is the tail of a failed step's output and
+is committed with its run: read it, and the failed step's row, for bucket, host and account names first. Nothing
+here commits: a run is committed by hand in a data PR, and `report.py` draws docs/operate/sizing.md from committed
+runs only.
 """
 
 from __future__ import annotations
@@ -102,6 +113,14 @@ PARTITION_DIRS_PER_SOURCE = 6
 DIR_BLOCK_BYTES = 4096
 INODE_MARGIN = 10_000
 TAIL_LINES = 40
+# Of a step's stderr, at most this much from its start and as much from its end go into the run directory.
+STDERR_KEPT_BYTES = 256 * 1024
+# What the engine's soft limit on open files is raised to, and what it needs beside one descriptor a file: its
+# ledger, sockets, runtime and the reads in flight.
+OPEN_FILES = 1_048_576
+OPEN_FILES_SPARE = 1_024
+# Below this the engine cannot start; and to setrlimit -1 means unlimited.
+OPEN_FILES_LEAST = 64
 
 
 class Refused(Exception):
@@ -224,6 +243,44 @@ def check_sqlite_json(connect: Callable[..., Any] = sqlite3.connect) -> None:
             f"this Python's SQLite has no JSON functions ({exc}); the completion poll reads the "
             f"ledger's progress JSON. Use a Python built with SQLite 3.38 or later, or with JSON1"
         ) from exc
+
+
+def open_files_needed(the_plan: dict[str, Any]) -> int:
+    return max(p["files"] for p in the_plan["points"]) + OPEN_FILES_SPARE
+
+
+def set_open_files(the_plan: dict[str, Any], wanted: int | None = None, limits: Any = None) -> int:
+    """Set this process's soft limit on open files, which every measured process inherits, and return it.
+
+    A pass can hold one descriptor for each file it reads. Past the limit the engine's opens fail, it logs a line a
+    file and goes on, so a run under a low limit measures passes that read a part of the files. `wanted` is taken as
+    given; without it the limit is OPEN_FILES, or what the hard limit allows, and never less than the largest point
+    needs."""
+    if wanted is not None and wanted < OPEN_FILES_LEAST:
+        raise Refused(f"--open-files {wanted}: at least {OPEN_FILES_LEAST}")
+    if limits is None:
+        import resource as limits
+    _, hard = limits.getrlimit(limits.RLIMIT_NOFILE)
+    most = float("inf") if hard == limits.RLIM_INFINITY else hard
+    need = open_files_needed(the_plan)
+    if wanted is not None:
+        targets = [wanted] if wanted <= most else []
+    else:
+        # The second is for a system whose own ceiling is below an unlimited hard limit (macOS).
+        targets = [t for t in (int(min(OPEN_FILES, most)), need) if need <= t <= most]
+    for target in targets:
+        try:
+            limits.setrlimit(limits.RLIMIT_NOFILE, (target, hard))
+        except (OSError, ValueError):
+            continue
+        return target
+    raise Refused(
+        f"the limit on open files cannot be set to {wanted if wanted is not None else need:,} here (the hard limit is "
+        f"{'unlimited, but the system refuses it' if most == float('inf') else f'{hard:,}'}). The engine may hold a "
+        f"descriptor for every file of a pass, and past the limit it leaves files unread. Raise this shell's limit "
+        f"and start again (on Linux: `sudo prlimit --nofile={OPEN_FILES}:{OPEN_FILES} --pid $$`), name a smaller "
+        f"profile, or measure a low limit on purpose with --open-files N"
+    )
 
 
 def resolve_vtopctl(given: str | None) -> str:
@@ -546,6 +603,41 @@ def judge(step: str, m: Measured, stdout_path: str, files: int, committed_rows: 
     raise ValueError(step)
 
 
+# The engine's line for a file it could not read (crates/vtop-cli/src/engine.rs); it then goes on with the others and
+# the command still exits 0. The second is the system's own text, wherever else in the engine it surfaces.
+_READ_FAILED = (b"source read failed", b"Too many open files")
+
+
+def failed_reads(path: str) -> str:
+    """How many lines of a step's stderr report a read that failed, with the first of them; "" when none does."""
+    count, first = 0, b""
+    with open(path, "rb") as handle:
+        for text in handle:
+            if any(mark in text for mark in _READ_FAILED):
+                count += 1
+                first = first or text
+    if not count:
+        return ""
+    shown = first.decode("utf-8", "replace").strip()[:300]
+    return f"{count} line(s) of its stderr report a failed read, first: {shown}"
+
+
+def keep_stderr(src: str, dest: str) -> None:
+    """A step's stderr, into the run directory; of a long one the start and the end, and how much was left out."""
+    size = os.path.getsize(src)
+    if not size:
+        return
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(src, "rb") as handle, open(dest, "wb") as out:
+        if size <= 2 * STDERR_KEPT_BYTES:
+            shutil.copyfileobj(handle, out)
+            return
+        out.write(handle.read(STDERR_KEPT_BYTES))
+        out.write(f"\n--- {size - 2 * STDERR_KEPT_BYTES} bytes left out by the harness ---\n".encode())
+        handle.seek(size - STDERR_KEPT_BYTES)
+        shutil.copyfileobj(handle, out)
+
+
 def keep_tail(src: str, dest: str) -> None:
     try:
         with open(src, "rb") as handle:
@@ -632,6 +724,11 @@ def measure_point(
                 "detail": detail,
             }
         )
+        if m:
+            keep_stderr(
+                os.path.join(work, "logs", f"{step}.stderr"),
+                os.path.join(run_dir, "logs", f"point-{index}-{step}.stderr"),
+            )
         if outcome == "failed":
             for name in (f"{step}.stdout", f"{step}.stderr"):
                 keep_tail(os.path.join(work, "logs", name), os.path.join(run_dir, "logs", f"point-{index}-{step}.txt"))
@@ -644,9 +741,11 @@ def measure_point(
             continue
         if step == "archive":
             timeout = float(the_plan["archive_timeout_seconds"])
-            m, detail, ok = archive(binary, cfg, ledger, files, file_bytes, timeout, step_timeout, out, err)
-            record(step, "ok" if ok else "failed", detail, m, timeout)
-            if not ok:
+            m, detail, complete = archive(binary, cfg, ledger, files, file_bytes, timeout, step_timeout, out, err)
+            unread = failed_reads(err)
+            detail = "; ".join(filter(None, (detail, unread)))
+            record(step, "ok" if complete and not unread else "failed", detail, m, timeout)
+            if not complete:
                 blocked = "skipped: the archive did not complete"
                 continue
             rows, committed = ledger.counts()
@@ -664,7 +763,8 @@ def measure_point(
         m = measure([binary, "--log-level", LOG_LEVEL, *COMMANDS[step], "--config", cfg], step_timeout, out, err)
         committed_rows = sizes["committed_rows"] if sizes["committed_rows"] != "" else None
         ok, detail = judge(step, m, out, files, committed_rows)
-        record(step, "ok" if ok else "failed", detail, m)
+        unread = failed_reads(err)
+        record(step, "ok" if ok and not unread else "failed", "; ".join(filter(None, (detail, unread))), m)
 
     failed = [s["step"] for s in steps if s["outcome"] != "ok"]
     row = {
@@ -756,15 +856,10 @@ def environment(
     space: dict[str, Any],
     backends: be.Backends,
     shared_host: str | None = None,
+    open_files: int | None = None,
 ) -> dict[str, Any]:
     ledger, store = backends.describe()
     limit = memory_limit()
-    try:
-        import resource
-
-        open_files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-    except (ImportError, OSError, ValueError):
-        open_files = None
     return {
         "schema_version": schema.SCHEMA_VERSION,
         "run_id": run_id,
@@ -802,6 +897,14 @@ def environment(
             "step_timeout_seconds": the_plan["step_timeout_seconds"],
             "peak_rss": "wait4 ru_maxrss: the process's own peak resident set, as the kernel counted it",
             "child_env_removed": CHILD_ENV_REMOVED,
+            **(
+                {
+                    "low_open_files": f"measured on purpose under {open_files} open files, fewer than the "
+                    f"{open_files_needed(the_plan)} the largest point may need: never for the sizing page"
+                }
+                if open_files is not None and open_files < open_files_needed(the_plan)
+                else {}
+            ),
             "wall": "the harness's monotonic clock from process start to exit (the archive: to the poll that "
             "saw every file committed)",
         },
@@ -842,6 +945,7 @@ def run(
     backends: be.Backends | None = None,
     build: dict[str, Any] | None = None,
     shared_host: str | None = None,
+    open_files: int | None = None,
 ) -> int:
     backends = backends or be.Backends()
     run_dir = os.path.join(results, run_id)
@@ -849,9 +953,10 @@ def run(
         raise Refused(f"{run_dir} exists; a run is never overwritten. Name another --run-id")
     check_sqlite_json()
     space = check_space(work_root, the_plan, keep_work=keep_work)
+    open_files = set_open_files(the_plan, open_files)
     identity = {**vtopctl_identity(binary), **(build or {})}
     try:
-        env = environment(run_id, the_plan, identity, work_root, space, backends, shared_host)
+        env = environment(run_id, the_plan, identity, work_root, space, backends, shared_host, open_files)
     except be.BackendError as exc:
         raise Refused(str(exc)) from exc
     work_base = tempfile.mkdtemp(prefix="vtop-scale-", dir=work_root)
@@ -929,6 +1034,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--shared-host", metavar="TEXT", help="the host is shared (say how): the page then states no throughput"
     )
+    parser.add_argument(
+        "--open-files",
+        type=int,
+        metavar="N",
+        help=f"the soft limit on open files to measure under (default: {OPEN_FILES}, or the hard limit when lower)",
+    )
     parser.add_argument("--keep-work", action="store_true", help="keep each point's work directory")
     parser.add_argument("--dry-run", action="store_true", help="print the points and the space they need")
     parser.add_argument("--check", metavar="RUN_DIR", help="exit 0 when RUN_DIR is a complete run, else 2")
@@ -975,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
             backends,
             build,
             args.shared_host,
+            args.open_files,
         )
     except Refused as exc:
         print(f"scale refused: {exc}", file=sys.stderr)

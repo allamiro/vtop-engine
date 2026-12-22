@@ -10,6 +10,7 @@ output parsing, failure paths and CSVs be tested without a Rust build. `SCALE_ST
     audit-short   `audit-coverage` reports one source unit fewer than there are files
     no-storage    `audit-coverage --check-storage` omits the storage line
     idle-work     `process-once` reports a batch, as if the archive had left work behind
+    unread        `run` and `process-once` do all of `ok`, and report on stderr a file they could not open
     version-fails `--version` exits 1
     no-postgres   `migrate` fails, as a release archive's vtopctl does
 
@@ -26,6 +27,11 @@ import sys
 import time
 
 MODE = os.environ.get("SCALE_STUB_MODE", "ok")
+# The engine's own line (crates/vtop-cli/src/engine.rs), as it is logged past the limit on open files.
+UNREAD = (
+    "2026-12-22T15:25:16Z  WARN vtop_cli::engine: source read failed; skipping this cycle source=/src/f1.log "
+    "error=io error: Too many open files (os error 24)"
+)
 
 
 def config(path):
@@ -78,6 +84,8 @@ def run(cfg):
     if MODE == "exit-early":
         print("engine: stopped", file=sys.stderr)
         return 3
+    if MODE == "unread":
+        print(UNREAD, file=sys.stderr)
     while not stop:
         time.sleep(0.05)
     return 0
@@ -117,6 +125,8 @@ def main(argv):
     if command == "run":
         return run(cfg)
     if command == "process-once":
+        if MODE == "unread":
+            print(UNREAD, file=sys.stderr)
         if MODE == "idle-work":
             print("b-late  state=source_committed  committed=true  records=1")
         else:

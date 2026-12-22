@@ -174,6 +174,9 @@ def load_committed(repo: str) -> list[dict[str, Any]]:
         reason = unreleased(run["environment"])
         if reason:
             raise Refused(f"committed run {rel} cannot be drawn: {reason}. The page states published releases only")
+        reason = unread(run["environment"])
+        if reason:
+            raise Refused(f"committed run {rel} cannot be drawn: {reason}. Measure it again under a higher limit")
         runs.append(run)
     return runs
 
@@ -184,6 +187,20 @@ def unreleased(env: dict[str, Any]) -> str | None:
     if "ledger" not in env or binary.get("released") is True:  # no `ledger`: from before either was recorded
         return None
     return f"its vtopctl is {binary.get('source') or 'of unstated origin (run.py --release or --unreleased)'}"
+
+
+def unread(env: dict[str, Any]) -> str | None:
+    """Why the run's passes may have left files unread, or None. The engine may hold a descriptor for every file of a
+    pass; past the limit it logs the files it could not open, goes on and exits 0. Such a pass takes less time and
+    memory than one that reads them, and a harness from before `low_open_files` called it ok."""
+    low = env["conditions"].get("low_open_files")
+    if low:
+        return f"it was {low}"
+    limit = (env.get("host") or {}).get("open_files_limit")
+    most = max(p["files"] for p in env["points"])
+    if not isinstance(limit, int) or limit > most:
+        return None
+    return f"its limit on open files, {limit:,}, is not above its largest point's {most:,} files"
 
 
 # ------------------------------------------------------------------ the ledger and the store
@@ -382,6 +399,9 @@ def conditions(env: dict[str, Any]) -> str:
         f"{host['cpus']} CPUs" if host.get("cpus") else "",
         f"{fmt_bytes(host['memory_bytes'])} RAM" if host.get("memory_bytes") else "",
         f"the run limited to {fmt_bytes(host['memory_limit_bytes'])}" if host.get("memory_limit_bytes") else "",
+        f"at most {host['open_files_limit']:,} open files"
+        if isinstance(host.get("open_files_limit"), int)
+        else "limit on open files not recorded",
         meta.get("instance_type", "") if meta.get("instance_type") not in (None, "", "unknown") else "",
         meta.get("cpu_model", "") if meta.get("cpu_model") not in (None, "", "unknown") else "",
         meta.get("kernel", ""),
@@ -801,7 +821,7 @@ def check_run(run_dir: str) -> int:
             "check-run: the run is complete but no step finished ok at any point, so it draws no row", file=sys.stderr
         )
         return 1
-    reason = unreleased(run["environment"])
+    reason = unreleased(run["environment"]) or unread(run["environment"])
     if reason:
         print(f"check-run: {len(rows)} row(s), but the page would refuse this run: {reason}")
     else:

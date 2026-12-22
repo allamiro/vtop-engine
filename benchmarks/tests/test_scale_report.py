@@ -363,6 +363,33 @@ def test_refuses_a_committed_run_of_an_unreleased_build(repo, binary, why):
     report.write_page(repo)
 
 
+def test_git_ignores_a_steps_stderr_and_keeps_a_failed_steps_tail():
+    logs = f"{report.RESULTS}/scale-x/logs"
+    asked = [f"{logs}/point-0-archive.stderr", f"{logs}/point-0-archive.txt"]
+    out = subprocess.run(["git", "-C", report.REPO, "check-ignore", *asked], capture_output=True, text=True).stdout
+    assert out.split() == asked[:1]
+
+
+def test_refuses_a_run_whose_passes_may_have_left_files_unread(repo, capsys):
+    run_dir = write_run(repo)
+    most = max(files for files, _ in POINTS)
+    edit_environment(run_dir, lambda env: env["host"].update(open_files_limit=1024))
+    commit(repo)
+    with pytest.raises(report.Refused, match=f"limit on open files, 1,024, is not above its largest point's {most:,}"):
+        report.write_page(repo)
+    assert report.check_run(run_dir) == 0
+    assert "the page would refuse this run: its limit on open files" in capsys.readouterr().out
+    edit_environment(run_dir, lambda env: env["host"].update(open_files_limit=most + 1))
+    commit(repo)
+    report.write_page(repo)
+    assert f"at most {most + 1:,} open files" in page(repo)
+    # Marked by the harness as measured under a low limit on purpose: refused whatever the numbers say.
+    edit_environment(run_dir, lambda env: env["conditions"].update(low_open_files="measured on purpose under 9"))
+    commit(repo)
+    with pytest.raises(report.Refused, match="it was measured on purpose under 9"):
+        report.write_page(repo)
+
+
 def test_a_measured_ledger_or_store_is_no_longer_listed_as_not_measured(repo):
     write_run(repo)
     other = write_run(repo, run_id="scale-files-b")

@@ -17,3 +17,7 @@ __pycache__/
 
 # The long-link rig's runs, logs and ledgers (benchmarks/long_link/README.md).
 long_link/work/
+
+# What each step of a scale run wrote to stderr: for diagnosis, and it can name buckets and hosts. The tail of a
+# failed step (logs/*.txt) is committed with its run (benchmarks/scale/README.md).
+scale/results/*/logs/*.stderr
