@@ -357,8 +357,15 @@ window keeps retries unambiguous across segment roll while bounding
 per-producer memory. A retry older than the window cannot have its idempotency
 verified and is rejected fail-closed. The leader refuses an older epoch before
 it looks at the window; a follower takes the leader's records in log order,
-older epochs included unless its own log already holds the newer one, and
+older epochs included unless its own log already holds a newer one, and
 compares a record its window no longer covers with its own log.
+
+A v1 log stores a hash of the producer and the epoch, so a follower can only ask
+it about one epoch at a time. It asks about every newer epoch that its producer
+epoch journal names, and about the next 256 epochs after the record's own. It
+misses an epoch that is further away and that the journal does not name. That
+takes a replica rebuilt by `vtopctl node repair`, which has no journal, or one
+that was cut back after it had recorded a still newer epoch.
 
 #### What a range takes on disk
 
