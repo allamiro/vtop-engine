@@ -28,7 +28,10 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use vtop_broker::committed_floor::CommittedFloorFile;
 use vtop_broker::fencing_epochs::{canonicalize_lineage, EpochStart, FencingEpochJournal};
-use vtop_broker::replication::{ClusterCommittedOffset, InProcessFollower, LeaderLineage};
+use vtop_broker::replication::{
+    ClusterCommittedOffset, InProcessFollower, LeaderLineage, LeaderSegmentTransferHandler,
+    ReplicaPeerHandler,
+};
 use vtop_broker::{LocalBroker, MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::{DirEntryInfo, Env, OpenMode, Storage, StorageFile};
 use vtop_log::sim::{FaultPlan, SimDiskState, SimStorage, TraceEntry, TraceKind};
@@ -65,6 +68,9 @@ enum Refusal {
 struct DiskState {
     /// Refuse every write that needs space.
     full: bool,
+    /// Refuse every write to a staged file: what a full disk does while the
+    /// journal's own block still has room for an entry.
+    no_new_files: bool,
     /// Refuse exactly this change to the epoch journal's files, counted from
     /// the start.
     refuse_change: Option<(u64, Refusal)>,
@@ -113,6 +119,7 @@ impl Disk {
     fn give_space(&self) {
         let mut state = self.state();
         state.full = false;
+        state.no_new_files = false;
         state.refuse_change = None;
     }
 
@@ -150,7 +157,8 @@ impl Disk {
                 }
             }
         }
-        if state.full && needs_space {
+        let staged = path.to_string_lossy().ends_with(".rewrite");
+        if needs_space && (state.full || (state.no_new_files && staged)) {
             state.refused += 1;
             return Some(Refusal::Whole);
         }
@@ -438,7 +446,11 @@ impl Shape {
     /// fence with the leader's history, then everything the replica's status
     /// says it lacks, then the mark. Any refusal ends the session.
     fn session(&self, node: &InProcessFollower) -> Result<(), String> {
-        let refused = |(code, message): (ErrorCode, String)| format!("{code:?}: {message}");
+        self.open_session(node)?;
+        self.catch_up(node)
+    }
+
+    fn open_session(&self, node: &InProcessFollower) -> Result<(), String> {
         // The lease watcher publishes its grant on every poll.
         node.adopt_fencing_epoch(NEW);
         let leader = starts(self.leader);
@@ -446,6 +458,10 @@ impl Shape {
         if answer.epoch_starts.is_empty() && answer.next_offset > 0 {
             return Err("no epoch history this leader can compare".to_owned());
         }
+        Ok(())
+    }
+
+    fn catch_up(&self, node: &InProcessFollower) -> Result<(), String> {
         let (_, next) = node.replication_status();
         // One at a time, and the last two as a group, so both paths run.
         let single = self.leader_tail - 2;
@@ -532,6 +548,31 @@ impl Shape {
                 held.offset
             );
         }
+    }
+}
+
+fn refused((code, message): (ErrorCode, String)) -> String {
+    format!("{code:?}: {message}")
+}
+
+/// The journal's file and the lineage beside it as a power loss now would
+/// leave them, before any replica attaches them and files what they lack.
+fn on_disk(sim: &SimStorage) -> FencingEpochJournal {
+    let copy = SimStorage::new();
+    copy.restore(&sim.snapshot());
+    FencingEpochJournal::open_in(&copy.env(SEED), JOURNAL).expect("the journal reads back")
+}
+
+/// Ask again, as a lease watcher or a leader's timer does, until `waits`
+/// says that no write is owed.
+fn until_written(context: &str, mut waits: impl FnMut() -> bool) {
+    let deadline = Instant::now() + REJOIN;
+    while waits() {
+        assert!(
+            Instant::now() < deadline,
+            "the disk has room and the history is still not written ({context})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -648,7 +689,12 @@ fn a_crash_anywhere_in_a_refused_write_and_its_retry_leaves_no_hole() {
             let faulted = Disk::holding(&fixture);
             faulted.refuse_change(change, refusal);
             let context = format!("{}: change {change} refused, {refusal:?}", shape.name);
-            run_refused(&faulted, shape, &context);
+            let node = run_refused(&faulted, shape, &context);
+            // The crash points below surround journal writes. A journal that
+            // forgot what it owed makes none while the leader's records come
+            // in, so a power loss after them is a crash point of its own.
+            shape.assert_no_hole(&faulted.sim, true, &format!("{context}, then a power loss"));
+            drop(node);
             for plan in crash_plans(&faulted.sim.trace()) {
                 let context = format!("{context}, then {plan:?}");
                 let disk = Disk::holding(&fixture);
@@ -769,6 +815,133 @@ fn a_disk_that_stays_full_refuses_without_a_hot_loop_and_then_heals() {
     }
 }
 
+/// One leader's takeover and then its loss, with each single write of the
+/// journal's files refused in turn: at the open, at the fence, while the
+/// replica is caught up, and when it becomes the leader itself. The leader
+/// has no reason to fence again once its session is open, so the replica
+/// gets one chance to keep what the fence brought. Judged by the files
+/// themselves, before an open can file what they lack: an answered fence has
+/// left the leader's history on disk, and at the end the journal is the
+/// leader's, entry for entry, with this replica's own epoch after it.
+#[test]
+fn each_refused_write_leaves_the_leaders_history_on_disk_through_a_role_change() {
+    for shape in &SHAPES {
+        let fixture = shape.fixture();
+        let clean = Disk::holding(&fixture);
+        take_over_then_lead(&clean, shape, shape.name);
+        for change in 0..clean.changes() {
+            for refusal in [Refusal::Whole, Refusal::Partial] {
+                let context = format!("{}: change {change} refused, {refusal:?}", shape.name);
+                let disk = Disk::holding(&fixture);
+                disk.refuse_change(change, refusal);
+                take_over_then_lead(&disk, shape, &context);
+                assert_eq!(disk.refused(), 1, "the fault never fired ({context})");
+            }
+        }
+    }
+}
+
+fn take_over_then_lead(disk: &Disk, shape: &Shape, context: &str) {
+    let node = reopen(disk, context);
+    let deadline = Instant::now() + REJOIN;
+    loop {
+        let went = shape.open_session(&node).and_then(|()| {
+            assert_eq!(
+                on_disk(&disk.sim).leader_lineage_epoch(),
+                Some(NEW),
+                "the fence was answered and the history it brought is not on disk ({context})"
+            );
+            shape.catch_up(&node)
+        });
+        let Err(refusal) = went else { break };
+        assert!(Instant::now() < deadline, "{refusal} ({context})");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    until_written(context, || {
+        node.adopt_fencing_epoch(NEW);
+        node.epoch_history_write_pending()
+    });
+    let leaders = canonicalize_lineage(&starts(shape.leader));
+    assert_eq!(
+        canonicalize_lineage(on_disk(&disk.sim).entries()),
+        leaders,
+        "caught up, and the history on disk is not the leader's ({context})"
+    );
+    drop(node);
+
+    // The leader is lost, and this node is granted 21.
+    let granted = NEW + 1;
+    let broker = open_leader(&disk.env(), &MetaFencingEpoch::new(granted))
+        .unwrap_or_else(|problem| panic!("the broker must open: {problem} ({context})"));
+    let deadline = Instant::now() + REJOIN;
+    loop {
+        broker.adopt_fencing_epoch(granted);
+        match produce(&broker, granted, shape.leader_tail) {
+            Ok(offset) => break assert_eq!(offset, shape.leader_tail, "{context}"),
+            Err((_, message)) => {
+                assert!(Instant::now() < deadline, "{message} ({context})");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    until_written(context, || broker.retry_epoch_history_write());
+    let mut expected = leaders;
+    expected.push(EpochStart {
+        epoch: granted,
+        start_offset: shape.leader_tail,
+    });
+    assert_eq!(
+        canonicalize_lineage(on_disk(&disk.sim).entries()),
+        expected,
+        "after the role change the history on disk is not the leader's and then this node's \
+         ({context})"
+    );
+}
+
+/// The entry of an adoption fits where the journal already has room, and the
+/// new file a leader's history needs does not. Every fence is refused while
+/// that lasts, the write stays pending for the gauge and its alert, and the
+/// disk is not hammered.
+#[test]
+fn a_disk_with_room_for_an_entry_and_not_for_a_file_refuses_every_fence() {
+    for shape in &SHAPES {
+        let context = shape.name;
+        let disk = Disk::holding(&shape.fixture());
+        let node = reopen(&disk, context);
+        assert!(!node.epoch_history_write_pending(), "{context}");
+        node.adopt_fencing_epoch(NEW);
+        disk.state().no_new_files = true;
+        assert!(
+            shape.open_session(&node).is_err(),
+            "a fence whose history has nowhere to go was answered ({context})"
+        );
+        let before = disk.sim.op_count();
+        let started = Instant::now();
+        let mut asked = 0_u32;
+        while started.elapsed() < Duration::from_millis(300) {
+            assert!(
+                node.epoch_history_write_pending(),
+                "nothing was written and nothing is pending ({context})"
+            );
+            let answer = node.fence(NEW, &starts(shape.leader));
+            assert!(
+                matches!(answer, Err((ErrorCode::Storage, _))),
+                "a fence must be refused, retryably: {answer:?} ({context})"
+            );
+            asked += 1;
+        }
+        let tried = disk.sim.op_count() - before;
+        assert!(asked > 20, "too few requests to judge the pace: {asked}");
+        assert!(
+            tried < 60,
+            "{asked} fences made {tried} storage operations on a full disk ({context})"
+        );
+        disk.give_space();
+        shape.rejoin(&node, context);
+        shape.assert_rejoined(&disk, &node, context);
+    }
+}
+
 /// The process restarts while the disk is still full, once from an orderly
 /// stop and once with half an entry at the end of the journal. The node
 /// starts, takes nothing, and rejoins when there is room; it neither exits
@@ -816,9 +989,12 @@ fn a_restart_does_not_trust_what_a_failed_fsync_left_in_the_page_cache() {
             let disk = Disk::holding(&fixture);
             disk.refuse_change(change, Refusal::Whole);
             let node = reopen(&disk, &context);
-            // A few sessions, not to the end: the restart comes wherever the
-            // refusal left the takeover.
+            // One session, not to the end: the restart comes wherever the
+            // refusal left the takeover. What it filed is judged now, since
+            // a second session of the same leader can put a wrong entry
+            // right, and nothing says there will be one.
             let _ = shape.session(&node);
+            shape.assert_no_hole(&disk.sim, false, &format!("{context}, before it"));
             drop(node);
             let node = reopen(&disk, &context);
             shape.rejoin(&node, &context);
@@ -1138,4 +1314,39 @@ fn a_role_change_while_a_write_is_pending_files_the_records_first() {
         }
         assert_eq!(owner(&history, caught_up), Some(NEW + 1), "{context}");
     }
+}
+
+/// A leader that starts on a full disk and that nobody writes to: once there
+/// is room, the timer its node runs is enough to write the history, with no
+/// produce. Until then it lists nothing for a repair, which would install its
+/// records without a history.
+#[test]
+fn an_idle_leader_writes_its_history_once_there_is_room_and_serves_no_repair_before() {
+    let disk = Disk::holding(&leader_fixture());
+    disk.fill();
+    let meta = MetaFencingEpoch::new(OLD);
+    let broker = Arc::new(open_leader(&disk.env(), &meta).expect("the node starts"));
+    broker.adopt_fencing_epoch(NEW);
+    meta.set(NEW);
+    let repairs = LeaderSegmentTransferHandler::new(Arc::clone(&broker));
+    let listed = repairs.list_sealed_segments(FOLLOWER, &range(), NEW);
+    match listed {
+        Err((ErrorCode::Storage, message)) => {
+            assert!(message.contains("Free space on this leader"), "{message}");
+        }
+        other => panic!("a repair from a leader that waits must be refused: {other:?}"),
+    }
+    assert!(broker.retry_epoch_history_write(), "the disk is still full");
+
+    disk.give_space();
+    until_written("idle leader", || broker.retry_epoch_history_write());
+    assert!(!broker.epoch_history_write_pending());
+    assert_eq!(
+        on_disk(&disk.sim).entries(),
+        starts(&[(OLD, 0), (NEW, 5)]),
+        "written with no request at all"
+    );
+    repairs
+        .list_sealed_segments(FOLLOWER, &range(), NEW)
+        .expect("a leader whose history is written serves a repair");
 }

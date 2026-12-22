@@ -1400,6 +1400,21 @@ impl LocalBroker {
         self.fencing_epoch_history_broken.write_pending()
     }
 
+    /// Try the epoch-history write the disk refused again, if one is owed and
+    /// a try is due (#727). Returns whether one is still owed.
+    ///
+    /// Every request that needs the history does this. A leader nobody writes
+    /// to gets none, so its node calls this on a timer: without it, the
+    /// gauge, and the alert on it, stood until the next produce, long after
+    /// there was room. Takes the meta lock and may fsync while a write is
+    /// owed; one atomic load otherwise.
+    pub fn retry_epoch_history_write(&self) -> bool {
+        self.epoch_history_write_pending() && {
+            let _ = self.epoch_starts_if_written();
+            self.epoch_history_write_pending()
+        }
+    }
+
     /// The operator message the break was reported with, if it is broken.
     pub fn epoch_history_broken_reason(&self) -> Option<String> {
         self.fencing_epoch_history_broken.reason()

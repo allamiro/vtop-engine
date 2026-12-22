@@ -3688,6 +3688,36 @@ mod tests {
         assert!(text.contains(&format!("{HISTORY_BROKEN} 0")), "{text}");
     }
 
+    /// A leader nobody writes to gets no request that would retry the write,
+    /// so its node does: the gauge, and the alert on it, clear by themselves
+    /// once there is room (#727 review).
+    #[tokio::test]
+    async fn an_idle_leader_clears_the_pending_write_by_itself() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let disk = SimStorage::new();
+        disk.create_dir_all(std::path::Path::new("/journal"));
+        let (_dir, broker, registry) = scraped_over(&disk);
+        crate::data_node::retry_history_writes(&broker);
+
+        disk.set_fault(FaultPlan::FailOpsFrom {
+            op: disk.op_count(),
+            kind: std::io::ErrorKind::StorageFull,
+        });
+        broker.adopt_fencing_epoch(5);
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{HISTORY_PENDING} 1")), "{text}");
+
+        disk.set_fault(FaultPlan::None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !scrape(&registry).contains(&format!("{HISTORY_PENDING} 0")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "there is room and an idle leader still waits"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// The one that matters most: after a steal, metadata's lease is live for
     /// the NEW holder. Exporting "a lease is active" would tell an operator
     /// this broker can take writes at the exact moment it started refusing

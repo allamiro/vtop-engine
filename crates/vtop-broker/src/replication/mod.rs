@@ -648,6 +648,10 @@ impl InProcessFollower {
     /// since #635, so a restart between the fence and the settlement changes
     /// nothing; and it is never followed while it waits, so the kept records
     /// are never filed under the leader's entries.
+    ///
+    /// A write the disk refuses here is owed as the NEW lineage (#727), so
+    /// the caller's `history_answerable`, which retries it, answers only once
+    /// the history this fence brought is on disk.
     fn take_leader_lineage_locked(&self, epoch: u64, leader: &[crate::fencing_epochs::EpochStart]) {
         if self.held_fencing_epoch() != epoch {
             // A newer grant overtook the fence; its own fence brings its own
@@ -681,8 +685,10 @@ impl InProcessFollower {
             return;
         }
         if self.fencing_epoch_history_broken.write_pending() {
-            // Catching up takes a lineage that waited for a dispute; one a
-            // fence brings comes again with the fence, which is refused.
+            // Only after a settlement whose cut is still owed: catching up
+            // takes the lineage that waited for the dispute. A fence does not
+            // come here with a write pending: it asked right before, and
+            // holds the meta lock, without which nothing writes the journal.
             journal.owe(crate::fencing_epochs::Owed::at(tail));
             return;
         }
@@ -2199,7 +2205,20 @@ impl InProcessFollower {
             return Ok(0);
         }
         match self.truncate_to(divergence) {
-            Ok(outcome) => Ok(outcome.records_removed),
+            Ok(outcome) => {
+                // Said here, by the replica that did it: a later step of this
+                // fence can still be refused, and the caller never hears the
+                // count then (#727 review).
+                if outcome.records_removed > 0 {
+                    eprintln!(
+                        "replica {}: discarded {} record(s) from offset {divergence} at the \
+                         epoch {fencing_epoch} fence. A newer leader wrote other records there, \
+                         and these were never acknowledged. Nothing to do (#611)",
+                        self.node_id, outcome.records_removed
+                    );
+                }
+                Ok(outcome.records_removed)
+            }
             Err(BrokerError::TruncationBelowAcknowledged {
                 requested,
                 high_watermark,

@@ -32,17 +32,24 @@ The hole is not the failed write. It is the records taken after it.
 **No record is appended while the journal owes a write.** When the disk
 refuses one:
 
-1. The entries in memory stay at the last state the disk acknowledged. The
-   journal remembers what it owes, and where the log ended.
+1. The journal remembers what it owes, and where the log ended. What it owes
+   is the new state, never the one before it: the epoch it adopts, the cut, or
+   the history the new leader sent with its fence.
 2. The replica refuses appends and fences with a retryable error, gives no
    vote, does not become leader, and answers that its history is unknown. A
    leader refuses produce requests. A newer epoch still becomes visible, so an
    older leader stays fenced.
-3. The write is retried when the next request, fence or lease poll comes: the
-   first time at once, then at most once a second.
-4. When it succeeds, the replica takes part again. The log has not moved, so
+3. The write is retried when the next request, fence or lease poll comes, and
+   on a leader also by a timer, since a leader nobody writes to gets no
+   request: the first time at once, then at most once a second.
+4. When it succeeds, the replica takes part again. A fence is answered as done
+   only then, with everything it brought on disk. The log has not moved, so
    the entry says what it would have said in time. If the log is not where it
    was, the replica is marked broken instead.
+
+A leader that waits also refuses to list its segments for
+`vtopctl node repair`. It cannot say yet which leader wrote its records, so a
+replica repaired from it would hold records whose history nobody can prove.
 
 It costs the append path two atomic loads while nothing is owed.
 
@@ -59,6 +66,20 @@ are on disk before the first of these records arrives, in the
 the batch stays and is acknowledged, and nothing further is appended until it
 is filed. A crash before then loses nothing: the node files the records from
 that same file when it opens the journal, as it always has.
+
+### The history a new leader sends
+
+A fence brings the new leader's history, and the follower files what it
+catches up under it. If the disk refuses that history, memory keeps it, not
+the one from the leader before, and the retry writes it. Keeping the old one
+would be worse than a refusal: the retry would write the old one, succeed, and
+the next records would be filed under the wrong epoch with no mark and no
+alert. The leader does not send its history twice, so nothing would correct
+it.
+
+A dispute, records a fence kept because it could not show that they were
+unacknowledged, is not retried this way. If its record cannot be written the
+fence is refused, and the leader's next fence starts that step again.
 
 ### The retry trusts nothing the failed write left
 

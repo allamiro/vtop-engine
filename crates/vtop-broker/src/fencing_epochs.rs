@@ -98,13 +98,13 @@
 //! # A write the disk refuses (#727)
 //!
 //! A failed write is not a hole. The rule that keeps it from becoming one: NO
-//! RECORD IS APPENDED WHILE THE JOURNAL OWES A WRITE. The entries in memory
-//! stay at the last state the disk acknowledged, the journal remembers what
-//! it owes and the log tail it owes it at ([`Owed`]), and the replica takes
-//! no append, gives no vote and offers no history until
-//! [`FencingEpochJournal::catch_up`] has done it ([`EpochHistoryHealth`] is
-//! the gate and paces the retries). Since the log cannot move meanwhile, the
-//! write that is done late says exactly what it would have said in time.
+//! RECORD IS APPENDED WHILE THE JOURNAL OWES A WRITE. The journal remembers
+//! what it owes and the log tail it owes it at ([`Owed`], whose invariant is
+//! the other half of this rule), and the replica takes no append, gives no
+//! vote and offers no history until [`FencingEpochJournal::catch_up`] has
+//! done it ([`EpochHistoryHealth`] is the gate and paces the retries). Since
+//! the log cannot move meanwhile, the write that is done late says exactly
+//! what it would have said in time.
 //!
 //! The one write that comes AFTER records is the filing of records a leader
 //! sent under its lineage. Those records are described before they arrive, by
@@ -764,6 +764,30 @@ pub(crate) struct LogView {
 }
 
 /// What the journal owes since the disk refused a write (#727).
+///
+/// # Invariant
+///
+/// WHAT IS OWED IS THE NEW STATE, NEVER THE ONE BEFORE IT. A step whose write
+/// was refused has been decided: the epoch is adopted, the log is cut, the
+/// fence brought its leader's history. So the retry must end where the write
+/// would have, and nobody is told the step is done before it does:
+///
+/// * The leader's lineage, held, followed or dropped, is the decided one in
+///   memory from the moment it is decided, whatever the disk said
+///   ([`FencingEpochJournal::set_lineage`], the one place that writes it).
+///   The retry writes what memory holds. Memory kept at the state before
+///   would make the retry write THAT, succeed, and open the gate with the
+///   new leader's history gone; what it sent would then be filed under the
+///   wrong epoch, with nothing to show for it.
+/// * The entries in memory are those the disk last acknowledged, and every
+///   change to them that was refused is named here (`adopt`, `first`), or
+///   follows from the log's tail (a cut) or from the lineage (a filing).
+/// * A kept dispute is not owed. Its write returns the error, which refuses
+///   the fence or the append that asked for it, and the next one starts that
+///   step again.
+/// * [`FencingEpochJournal::catch_up`] succeeds only when all of it is on
+///   disk, and a fence, a vote, an append and a listing for a repair are
+///   answered only then.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Owed {
     /// Where the log stood. Nothing is appended while a write is owed, so it
@@ -1151,6 +1175,7 @@ impl FencingEpochJournal {
         self.file = now.file;
         self.entries = now.entries;
         self.lineage = now.lineage;
+        self.kept_dispute = now.kept_dispute;
         self.dispute_gate = now.dispute_gate;
         self.unsettled |= now.unsettled;
         self.reread = false;
@@ -1202,7 +1227,7 @@ impl FencingEpochJournal {
         }
         if self.lineage_unsettled {
             let lineage = self.lineage.clone();
-            self.write_lineage(lineage.as_ref())?;
+            self.set_lineage(lineage)?;
         }
         if self.owed.is_some() {
             // Entries past the tail claim records the log does not hold: a
@@ -1554,8 +1579,8 @@ impl FencingEpochJournal {
     /// the leader SENDS it, and is no evidence about the ones it already has.
     ///
     /// Persisted before anything is re-derived from it, so a crash after this
-    /// call finds the lineage again at the next open. A replica that cannot
-    /// persist it does not take it. The caller re-derives with
+    /// call finds the lineage again at the next open. One the disk refuses is
+    /// owed (#727, the invariant at [`Owed`]). The caller re-derives with
     /// [`Self::follow_leader_lineage`].
     pub fn take_leader_lineage(
         &mut self,
@@ -1600,8 +1625,7 @@ impl FencingEpochJournal {
             entries: leader.to_vec(),
         };
         if self.lineage_unsettled || self.lineage.as_ref() != Some(&lineage) {
-            self.write_lineage(Some(&lineage))?;
-            self.lineage = Some(lineage);
+            self.set_lineage(Some(lineage))?;
         }
         Ok(true)
     }
@@ -1640,8 +1664,7 @@ impl FencingEpochJournal {
             entries: leader.to_vec(),
         };
         if self.lineage_unsettled || self.lineage.as_ref() != Some(&lineage) {
-            self.write_lineage(Some(&lineage))?;
-            self.lineage = Some(lineage);
+            self.set_lineage(Some(lineage))?;
         }
         Ok(true)
     }
@@ -1677,8 +1700,7 @@ impl FencingEpochJournal {
             .as_ref()
             .is_some_and(|held| held.epoch == epoch)
         {
-            self.write_lineage(None)?;
-            self.lineage = None;
+            self.set_lineage(None)?;
         }
         Ok(())
     }
@@ -1955,26 +1977,30 @@ impl FencingEpochJournal {
             anchor: to,
             ..lineage.clone()
         };
-        self.write_lineage(Some(&lowered))?;
-        self.lineage = Some(lowered);
-        Ok(())
+        self.set_lineage(Some(lowered))
     }
 
-    /// Replace the lineage sidecar with `lineage`, or with nothing,
-    /// atomically (#648 review): written in full to `<sidecar>.rewrite`,
-    /// fsynced, renamed over the sidecar, and the directory fsynced, so a
-    /// crash at any point leaves the old record or the new one. An
-    /// overwrite in place could tear and lose the record whole, and the
-    /// lineage is now relied on across crashes (the anchor, a waiting
-    /// history), not only as a best effort.
+    /// Make `lineage`, or none, the lineage this replica holds, in memory
+    /// and in the sidecar.
     ///
-    /// A failure leaves the sidecar unsettled: it may say either, and memory
-    /// says the old one, which the next catch-up writes again unless the
-    /// fence that brought the new one comes back first.
-    fn write_lineage(&mut self, lineage: Option<&LeaderLineage>) -> BrokerResult<()> {
+    /// The sidecar is replaced atomically (#648 review): written in full to
+    /// `<sidecar>.rewrite`, fsynced, renamed over the sidecar, and the
+    /// directory fsynced, so a crash at any point leaves the old record or
+    /// the new one. An overwrite in place could tear and lose the record
+    /// whole, and the lineage is now relied on across crashes (the anchor, a
+    /// waiting history), not only as a best effort.
+    ///
+    /// Memory takes it also when the disk refuses it: that is what makes the
+    /// retry write this state and not the one before it (the invariant at
+    /// [`Owed`]). The sidecar is then unsettled, it may say either, and
+    /// nothing is answered or appended before [`Self::catch_up`] has written
+    /// it. A crash before that finds one or the other, over a log that holds
+    /// no record either of them describes wrongly.
+    fn set_lineage(&mut self, lineage: Option<LeaderLineage>) -> BrokerResult<()> {
         let handle = self.handle.clone();
         let _current = Self::hold(handle.as_ref(), &self.path)?;
-        let written = self.stage_lineage(lineage);
+        let written = self.stage_lineage(lineage.as_ref());
+        self.lineage = lineage;
         self.lineage_unsettled = written.is_err();
         self.refresh();
         written

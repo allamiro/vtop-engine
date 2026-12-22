@@ -1616,6 +1616,7 @@ async fn run_leader(
         )
         .map_err(|error| error.to_string())?,
     );
+    retry_history_writes(&broker);
     // Every follower session opens reconciled against this leader's history
     // (#641), so a deposed leader that missed the election discards what it
     // wrote under its old epoch before it acks anything. After the journal:
@@ -3533,6 +3534,33 @@ enum Phase {
     Transitioning,
 }
 
+/// How often a leader looks whether its epoch history waits for the disk.
+const HISTORY_RETRY: Duration = Duration::from_secs(1);
+
+/// Retry an epoch-history write the disk refused for as long as `broker`
+/// lives (#727). Every produce retries it too, and so does a follower's lease
+/// watcher. A leader nobody writes to has neither, and would stay refused,
+/// with its alert firing, long after there is room again. One atomic load a
+/// second while nothing is owed. It holds the broker only for the try, so it
+/// keeps no demoted leader alive.
+pub(crate) fn retry_history_writes(broker: &Arc<LocalBroker>) {
+    let broker = Arc::downgrade(broker);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(HISTORY_RETRY).await;
+            let Some(broker) = broker.upgrade() else {
+                return;
+            };
+            if broker.epoch_history_write_pending() {
+                let retry = tokio::task::spawn_blocking(move || broker.retry_epoch_history_write());
+                // Still waiting, or the runtime is going down: either way the
+                // next round, if there is one, finds out.
+                let _ = retry.await;
+            }
+        }
+    });
+}
+
 /// A task that must not outlive its owner: aborted on drop, so a driver
 /// spawned for one leader build can never touch the next.
 struct Aborting(tokio::task::JoinHandle<()>);
@@ -3685,6 +3713,7 @@ async fn build_leader_phase(
         )
         .map_err(|error| error.to_string())?,
     );
+    retry_history_writes(&broker);
     // As in `run_leader` (#641): sessions open reconciled against this
     // leader. Until the supervisor adopts the granted epoch the broker holds
     // none, and its sessions wait for it rather than fence at nothing.

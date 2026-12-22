@@ -499,9 +499,11 @@ so there is nothing the journal fails to describe.
 range, the write and the error (`its epoch history could not be written`), and
 repeats it now and then while it lasts. Until the write succeeds the replica
 refuses appends and fences with a retryable error, gives no vote and cannot
-become leader; if it leads, it refuses produce requests. It retries the write
-about once a second. A restart is harmless and does not help: the node starts
-on a full disk and waits the same way.
+become leader; if it leads, it refuses produce requests, and it refuses to be
+the source of a `vtopctl node repair`. It retries the write about once a
+second by itself, also on a leader that nobody writes to. A restart is
+harmless and does not help: the node starts on a full disk and waits the same
+way.
 
 **What to check.** Free space on the replica's data directory, and the error in
 the WARN line. `No space left on device` is the usual one; an I/O error means a
@@ -515,6 +517,11 @@ delete files of the range or move its directory: nothing is damaged. If the
 error is not about space, fix or replace the disk; a replica on a new disk is
 rebuilt with `vtopctl node repair`, as under
 [VtopEpochHistoryBroken](#vtopepochhistorybroken).
+
+To repair another replica of the range while its leader waits, free the
+leader's disk first. Until then the repair stops with `this leader waits for
+its own disk` and copies nothing. Run the same command again once the leader
+logs that its epoch history is written.
 
 With two of three replicas waiting at once the range has no leader and takes no
 writes until one of them has space. That is deliberate: a waiting replica
