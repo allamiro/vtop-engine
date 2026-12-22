@@ -41,6 +41,10 @@
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
 #   follower_disconnected_hold   2m       VtopFollowerDisconnected (as the lab's Grafana rule)
+#   follower_steady_window       90s      VtopFollowerDisconnected (connected at every scrape in it...)
+#   follower_share_window        10m      VtopFollowerDisconnected (...or, over this window...)
+#   follower_connected_share     0.5      VtopFollowerDisconnected (...at this share of the scrapes at least)
+#   follower_gaining_window      1m       VtopFollowerDisconnected (lag falling over it: being caught up)
 #   replicas_short_hold          5m       VtopRangeShortOfReplicas
 #   refusals_window              5m       VtopPromotionsRefused (a refusal in this window...)
 #   refusals_hold                10m      VtopPromotionsRefused (...at every check for this long)
@@ -336,17 +340,49 @@ groups:
       # count: the same expression and hold as the lab's Grafana rule "Follower
       # disconnected". The gauge turns 1 only once a session has caught the
       # follower up, so a follower that answers, is fenced and then refuses
-      # every catch-up append holds it at 0 and does not flap. The next rule
-      # pages when that leaves the range without a replica to spare.
+      # every catch-up append holds it at 0.
+      #
+      # The expression is 1 for a follower that is fine and 0 for one that is
+      # not, and has three parts:
+      #   - connected now, and either at every scrape of the last 90 seconds or
+      #     at half of those in the last 10 minutes. A follower whose log is
+      #     longer than the leader's has nothing to catch up on: it connects,
+      #     refuses the next append and is dropped, for good, and one scrape
+      #     that meets a 1 would start the 2 minutes again. It is connected for
+      #     one round trip at most and then away for the 50 ms backoff and at
+      #     least four (TCP, TLS, fence, status), a fifth of the time or less;
+      #     half leaves room for unlucky scrapes. One reconnect or a restart
+      #     within the hold leaves the share far above half;
+      #   - or its lag falling over the last minute: a long catch-up that gains
+      #     on the leader ends by itself. This needs two scrapes a minute; with
+      #     fewer the alert fires during a catch-up of over 2 minutes;
+      #   - the 90 seconds, shorter than the hold, clear a follower soon after
+      #     such a catch-up, when its share of the 10 minutes is still low.
+      # The next rule pages when no replica is left to spare. It reads the
+      # gauge's last value, so a follower that flaps can keep it quiet.
       - alert: VtopFollowerDisconnected
         expr: |
-          min by (follower) (vtop_broker_follower_connected) < 1
+          min by (follower) (
+            clamp_max(
+              vtop_broker_follower_connected
+              * (
+                min_over_time(vtop_broker_follower_connected[90s])
+                + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5)
+                > bool 0
+              )
+              + (
+                (delta(vtop_broker_follower_lag_records[1m]) < bool 0)
+                or vtop_broker_follower_connected * 0
+              ),
+              1
+            )
+          ) < 1
         for: 2m
         labels:
           severity: ticket
         annotations:
           summary: "Follower {{ $labels.follower }} is disconnected from its leader"
-          description: "The leader has had no replication stream to follower {{ $labels.follower }} for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+          description: "The leader has not kept a replication stream to follower {{ $labels.follower }} for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
 
       # A leader with no follower to spare: losing one more stops the range.

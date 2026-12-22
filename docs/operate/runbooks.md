@@ -484,13 +484,16 @@ back is in [the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
 
 ## VtopFollowerDisconnected
 
-**What it means.** The leader has had no working replication stream to one
-follower for 2 minutes. The follower is named by node UUID. The range still
+**What it means.** The leader has not kept a working replication stream to one
+follower for 2 minutes: it has none, or loses each one moments after it opens.
+The follower is named by node UUID. The range still
 serves, with one replica fewer than configured. When none is left to spare,
 [VtopRangeShortOfReplicas](#vtoprangeshortofreplicas) pages as well.
 
 A follower counts as connected only once it has been caught up. One whose
-process is up and answers can therefore be reported here.
+process is up and answers can therefore be reported here. One that is still
+being caught up is not reported while its lag falls, however long that takes
+(this needs at least two scrapes a minute).
 
 **What the node already did.** The leader keeps dialing the follower and
 retries the catch-up every time.
@@ -507,6 +510,17 @@ refused a catch-up append from this leader's log (Fenced: ...); the session is r
 A follower that logs this again and again under the same leader refuses the
 records it is missing, and it stays behind for good. Restarting it does not
 help, and neither does waiting.
+
+If `vtop_broker_follower_connected` goes back and forth between 0 and 1
+instead, compare `vtop_broker_local_committed_offset` on the two nodes. A
+follower whose log stays longer than the leader's may hold records it cannot
+cut back. It connects, refuses the next append and is dropped, again and again,
+and the leader's log has no line for it. That does not end by itself either.
+Before you rebuild such a follower, check that its
+`vtop_broker_cluster_committed_offset` is not above the leader's. If it is, it
+may hold acknowledged records the leader lacks: rebuild nothing from this
+leader, and keep every directory as it is until you know which replica holds
+them.
 
 **What to do.** For that follower, stop its data node and rebuild the replica
 from the leader into a new, empty directory:
@@ -528,8 +542,9 @@ replica may accept writes from a producer that has been replaced.
 
 **When it is safe to ignore.** During planned work on that replica.
 
-**When it clears by itself.** When the follower is caught up and connected, or
-when the range has no leader left to report it.
+**When it clears by itself.** Within 90 seconds of the follower being caught up
+and staying connected, while the follower gains on the leader, and when the
+range has no leader left to report it.
 
 ## VtopRangeShortOfReplicas
 

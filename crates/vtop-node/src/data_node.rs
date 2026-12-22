@@ -5265,7 +5265,7 @@ mod stream_wait_tests {
 
     /// The lab's "Follower disconnected" alert asks for a series a candidate
     /// exports (the test above), and vtop-rules.test.yaml evaluates that same
-    /// expression over a candidate's series. This keeps the two copies equal.
+    /// expression over a candidate's series. This keeps the copies equal.
     #[test]
     fn the_follower_disconnected_alert_reads_the_series_a_candidate_exports() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../observability");
@@ -5280,12 +5280,31 @@ mod stream_wait_tests {
             .iter()
             .find(|rule| rule["uid"] == "vtop-follower-disconnected")
             .expect("the lab ships the alert");
-        let expr = rule["data"][0]["model"]["expr"].as_str().unwrap();
-        assert_eq!(expr, "min by (follower) (vtop_broker_follower_connected)");
-        let cases =
-            std::fs::read_to_string(root.join("prometheus/tests/vtop-rules.test.yaml")).unwrap();
+        // Laid out over several lines, so compared by its words.
+        let words = |expr: &serde_yaml::Value| {
+            let expr = expr.as_str().unwrap();
+            expr.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let expr = words(&rule["data"][0]["model"]["expr"]);
+        assert!(expr.starts_with("min by (follower) ("), "{expr}");
+        assert!(expr.contains("vtop_broker_follower_connected"), "{expr}");
+        let threshold = &rule["data"][1]["model"]["conditions"][0]["evaluator"];
+        assert_eq!(threshold["type"], "lt");
+        assert_eq!(threshold["params"][0], 1);
+        let cases: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(root.join("prometheus/tests/vtop-rules.test.yaml")).unwrap(),
+        )
+        .unwrap();
+        let evaluated = cases["tests"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|case| case["promql_expr_test"].as_sequence())
+            .flatten()
+            .filter(|check| words(&check["expr"]) == format!("{expr} < 1"))
+            .count();
         assert!(
-            cases.contains(&format!("- expr: {expr} < 1\n")),
+            evaluated >= 3,
             "vtop-rules.test.yaml no longer evaluates the alert's expression: {expr}"
         );
         // The Prometheus rule set asks the same question for as long.
@@ -5299,10 +5318,7 @@ mod stream_wait_tests {
             .iter()
             .find(|rule| rule["alert"] == "VtopFollowerDisconnected")
             .expect("the Prometheus rules ship the alert");
-        assert_eq!(
-            shipped["expr"].as_str().unwrap().trim(),
-            format!("{expr} < 1")
-        );
+        assert_eq!(words(&shipped["expr"]), format!("{expr} < 1"));
         assert_eq!(shipped["for"], rule["for"]);
     }
 

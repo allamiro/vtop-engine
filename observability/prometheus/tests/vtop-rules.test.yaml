@@ -832,7 +832,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 304m
     alertname: VtopRangeShortOfReplicas
@@ -1562,7 +1562,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 14m
     alertname: VtopRangeShortOfReplicas
@@ -1587,7 +1587,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 240m
     alertname: VtopFollowerDisconnected
@@ -1597,7 +1597,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 240m
     alertname: VtopRangeShortOfReplicas
@@ -1637,7 +1637,7 @@ tests:
         follower: node-2
       exp_annotations:
         summary: "Follower node-2 is disconnected from its leader"
-        description: "The leader has had no replication stream to follower node-2 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 30m
     alertname: VtopFollowerDisconnected
@@ -1647,7 +1647,7 @@ tests:
         follower: node-2
       exp_annotations:
         summary: "Follower node-2 is disconnected from its leader"
-        description: "The leader has had no replication stream to follower node-2 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 30m
     alertname: VtopRangeShortOfReplicas
@@ -1683,6 +1683,422 @@ tests:
   - eval_time: 40m
     alertname: VtopFollowerDisconnected
     exp_alerts: []
+- name: "VtopFollowerDisconnected: fires for a follower that is connected for a moment and refused, again and again"
+  interval: 15s
+  input_series:
+  # node-3's log is longer than the leader's and cannot be cut back. Its catch-up
+  # has nothing to send, so the session counts as connected until the next append
+  # is refused. One scrape in eight meets such a moment, from minute 10 to 40, and
+  # so does every second check here: a rule on the gauge's last value would never
+  # hold for 2 minutes. The lag stays 0, since node-3 lacks nothing.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x240'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x240'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x39 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1x80'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '0x240'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '0x240'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 21m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 22m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 23m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 24m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 25m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 39m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 42m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 50m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 55m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+- name: "VtopFollowerDisconnected: quiet for a short reconnect, a restart and a change of leader"
+  interval: 15s
+  input_series:
+  # node-2 misses one scrape at minute 10, and restarts for 105 seconds at 20.
+  # data-2 takes the range over at minute 35 and connects its followers in 30 s.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x139 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x39 0 1x39 0x6 1x51 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x139 stale'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '0x79 200+200x6 0x51 stale'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '0x139 stale'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '_x140 1x99'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-1"}
+    values: '_x140 0 0 1x97'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-3"}
+    values: '_x140 0 0 1x97'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-2:9612",follower="node-1"}
+    values: '_x140 0x99'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-2:9612",follower="node-3"}
+    values: '_x140 0x99'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 22m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 23m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 24m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 27m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 28m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 29m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 36m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 37m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 38m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 39m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 41m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 42m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 43m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 44m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 59m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+- name: "VtopFollowerDisconnected: quiet while a slow catch-up gains on the leader, fires when it stalls"
+  interval: 15s
+  input_series:
+  # Both followers go down for 45 seconds at minute 10 and are then caught up
+  # from the leader's log. node-2 needs 14 minutes and gets there. node-3 takes
+  # nothing more after minute 15, while the leader goes on.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x240'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x39 0x59 1x140'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x39 0x200'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '0x39 2000+2000x2 5900-100x56 0x140'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '0x39 2000+2000x2 5900-100x17 4300+100x181'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 20m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 21m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 22m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 23m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 24m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 25m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 26m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 27m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 28m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 29m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 30m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 40m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 59m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
 - name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
   interval: 1m
   input_series:
@@ -1718,14 +2134,14 @@ tests:
   - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
     values: '1x4 0x5 stale'
   promql_expr_test:
-  - expr: min by (follower) (vtop_broker_follower_connected) < 1
+  - expr: min by (follower) ( clamp_max( vtop_broker_follower_connected * ( min_over_time(vtop_broker_follower_connected[90s]) + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5) > bool 0 ) + ( (delta(vtop_broker_follower_lag_records[1m]) < bool 0) or vtop_broker_follower_connected * 0 ), 1 ) ) < 1
     eval_time: 4m
     exp_samples: []
-  - expr: min by (follower) (vtop_broker_follower_connected) < 1
+  - expr: min by (follower) ( clamp_max( vtop_broker_follower_connected * ( min_over_time(vtop_broker_follower_connected[90s]) + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5) > bool 0 ) + ( (delta(vtop_broker_follower_lag_records[1m]) < bool 0) or vtop_broker_follower_connected * 0 ), 1 ) ) < 1
     eval_time: 8m
     exp_samples:
     - labels: '{follower="node-3"}'
       value: 0
-  - expr: min by (follower) (vtop_broker_follower_connected) < 1
+  - expr: min by (follower) ( clamp_max( vtop_broker_follower_connected * ( min_over_time(vtop_broker_follower_connected[90s]) + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5) > bool 0 ) + ( (delta(vtop_broker_follower_lag_records[1m]) < bool 0) or vtop_broker_follower_connected * 0 ), 1 ) ) < 1
     eval_time: 12m
     exp_samples: []
