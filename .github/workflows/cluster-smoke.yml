@@ -9,6 +9,11 @@ name: cluster smoke
 # verify` on every replica and the soak's evaluator
 # (scripts/live-chaos/soak/cluster-soak.sh, docs/CLUSTER_SOAK_VALIDATION.md).
 #
+# Then the same soak against a data node that dies and never starts again
+# (scripts/live-chaos/soak/dead-node-drill.sh): it must stop early, fail, and
+# still take its final evidence. That path ends a seven-day run, so it is
+# exercised here rather than for the first time there.
+#
 # Before this workflow the smoke ran only by hand: one of the three full runs
 # recorded when the soak was built (#881) passed, the causes of the other two
 # were fixed (#886, #887, #888), and no run since was recorded. This records
@@ -25,7 +30,8 @@ name: cluster smoke
 #                 for it here; ci.yml's live-chaos job is the per-PR gate.
 #
 # Expected duration: a release build of vtop-node and vtopctl (about 15
-# minutes cold, a few with the cache) and about 15 minutes of smoke.
+# minutes cold, a few with the cache), about 15 minutes of smoke and about 10
+# of the dead-node drill.
 on:
   schedule:
     - cron: "53 1 * * *"
@@ -49,8 +55,9 @@ jobs:
   smoke:
     name: cluster smoke (smoke profile, release binaries)
     runs-on: ubuntu-24.04
-    # The build, the smoke step's own 45 minutes, and the summary and upload.
-    timeout-minutes: 90
+    # The build, the smoke step's own 45 minutes, the drill's 25, and the
+    # summaries and uploads.
+    timeout-minutes: 115
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -150,6 +157,49 @@ jobs:
             ${{ runner.temp }}/cluster-smoke/run/*.stderr
             ${{ runner.temp }}/cluster-smoke/run/history/
             ${{ runner.temp }}/cluster-smoke/run/work/logs/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run the dead-node drill
+        id: drill
+        if: ${{ !cancelled() && steps.smoke.outcome != 'skipped' }}
+        timeout-minutes: 25
+        env:
+          CHAOS_PROFILE: release
+          RUN_DIR: ${{ runner.temp }}/cluster-smoke/dead-node
+        run: |
+          set -euo pipefail
+          scripts/live-chaos/soak/dead-node-drill.sh "$RUN_DIR" 2>&1 | tee "$RUNNER_TEMP/cluster-smoke/dead-node.txt"
+
+      - name: The drill's result in the run summary
+        if: ${{ !cancelled() && steps.drill.outcome != 'skipped' }}
+        env:
+          OUTCOME: ${{ steps.drill.outcome }}
+          OUT: ${{ runner.temp }}/cluster-smoke/dead-node.txt
+        run: |
+          set -uo pipefail
+          {
+            echo
+            echo "Dead-node drill (the soak must stop early and fail when a data node never starts again): **$OUTCOME**"
+            echo
+            echo '```'
+            grep '^\[drill\]' "$OUT" || echo "no result; see the step's log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the drill's run directory
+        if: always() && steps.drill.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cluster-smoke-dead-node-run
+          path: |
+            ${{ runner.temp }}/cluster-smoke/dead-node.txt
+            ${{ runner.temp }}/cluster-smoke/dead-node/*.json
+            ${{ runner.temp }}/cluster-smoke/dead-node/*.jsonl
+            ${{ runner.temp }}/cluster-smoke/dead-node/*.txt
+            ${{ runner.temp }}/cluster-smoke/dead-node/*.stderr
+            ${{ runner.temp }}/cluster-smoke/dead-node/history/
+            ${{ runner.temp }}/cluster-smoke/dead-node/work/logs/
           if-no-files-found: error
           retention-days: 14
 

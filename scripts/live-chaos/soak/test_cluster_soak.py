@@ -976,10 +976,19 @@ class AbortedRunsVerdict(unittest.TestCase):
         self.assertTrue(text.startswith("SOAK ABORTED EARLY at 600 s"), text)
 
     def test_a_damaged_abort_record_is_still_an_abort(self):
-        for damaged in ("", "{", "[]", "{}"):
+        for damaged in ("", "{", "[]", "{}", "null"):
             code, text, saved = self.judge(damaged)
             self.assertEqual((code, failed(saved)), (1, {"ran_to_completion"}), damaged)
             self.assertTrue(text.startswith("SOAK ABORTED EARLY"), text)
+
+    def test_a_run_archived_before_the_abort_limits_can_still_be_judged(self):
+        old = {k: v for k, v in self.profile.items() if k not in cs.ABORT_KEYS}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profile.json"
+            path.write_text(json.dumps(old))
+            self.assertEqual(cs.load(str(path), judging=True)["name"], "smoke")
+            with self.assertRaisesRegex(cs.ProfileError, "node_down_abort_s"):
+                cs.load(str(path))
 
     def test_a_run_nobody_aborted_says_so(self):
         code, text, saved = self.judge()
@@ -997,6 +1006,7 @@ class DriverStopsEarly(unittest.TestCase):
     STUBS = """
 set -euo pipefail
 RUN_DIR="$1" PROFILE=smoke DURATION=9999 RECOVERY_TIMEOUT=60 ABORT_CHECK_INTERVAL=0
+ABORT_CHECK_AT=0 SOAK_ABORTED=false
 WORKDIR="$RUN_DIR/work"; mkdir -p "$WORKDIR/nodes"
 ALL_NODES=(meta-1 data-1)
 log() { echo "log $*"; }

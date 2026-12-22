@@ -70,6 +70,45 @@ After each fault the run waits for recovery: every node up and the producer
 acknowledging again. A node that exits when no fault stopped it is recorded as
 an unplanned exit and started again, so one finding does not end the run.
 
+## When a run stops early
+
+One finding does not end the run, but a cluster that has lost a node for good
+does: the faults after that no longer test what they are meant to, and the
+verdict is already decided. The first seven-day run (v0.12.0-rc.4) lost a data
+node about eleven hours in and went on for six and a half days. Every 30
+seconds while it waits, and after every recovery, the driver now asks whether
+the run can still pass (`cluster_soak.py abort-check`), and stops when any of
+these holds:
+
+| Rule | `7d` | `smoke` | Profile key |
+|---|---|---|---|
+| A node is down, and no running fault is holding it down | 30 min | 5 min | `node_down_abort_s` |
+| A node exits on its own three times | within 30 min | within 5 min | `node_down_abort_s` |
+| Recoveries fail one after another | 3 in a row | 2 in a row | `failed_recoveries_abort` |
+| The producer has nothing acknowledged | 1 h | 5 min | `no_ack_abort_s` |
+
+A node a fault stopped counts from the end of that fault, and only if it did
+not come back. A profile whose time limits are shorter than its longest fault
+hold and `recovery_timeout_s` together is refused, because it would abort a run
+that is still in time.
+
+The driver then prints `=== SOAK ABORTED EARLY: <reason> ===`, writes
+`aborted.json` (the rule, the node, since when, and when it stopped), starts no
+further fault, and does everything a full run does at its end: the producer
+stops, the range is read once more, every segment is verified, the history is
+checked and the evaluator judges it all. The verdict's first line is the abort,
+the criterion below fails, and the harness exits 1, as for any failed run. The
+nodes are stopped, so nothing is left running; whatever started the harness (a
+systemd unit, a rented host) can end with it.
+
+The check runs between the driver's own steps, so a stop can come later than
+the limit: a fault waits up to `recovery_timeout_s` for a leader, and a node
+that hangs while starting holds the driver for up to five minutes.
+
+`scripts/live-chaos/soak/dead-node-drill.sh RUN_DIR` shows it on real
+processes: a smoke run in which a data node is killed and never starts again.
+It runs nightly, after the smoke.
+
 ## Pass or fail
 
 `cluster_soak_eval.py` decides. A criterion with nothing to judge fails.
@@ -77,6 +116,7 @@ an unplanned exit and started again, so one finding does not end the run.
 | Criterion | Pass when |
 |---|---|
 | The run completed | `run_end` recorded and samples reach the full duration |
+| The driver did not have to stop the run early | no `aborted.json` and no `soak_aborted` event ([When a run stops early](#when-a-run-stops-early)) |
 | Every node was sampled throughout | six nodes, each measured and its `/metrics` scraped in at least 90% of its samples, no gap over 300 s in either |
 | Every planned fault landed and the cluster recovered | all 167, each landed, each recovered |
 | Recovery is within the timeout | the slowest at most 600 s |
@@ -184,7 +224,8 @@ python3 scripts/live-chaos/soak/cluster_soak_eval.py --profile RUN/profile.json 
 | `binaries.json` | what ran: the release's tag and archive SHA-256, or a build's paths; each binary's SHA-256 and version; the harness's commit; the feature level |
 | `release/` | with `--release`: the archive, its bundle and `SHA256SUMS` as downloaded, and the extracted binaries |
 | `events.jsonl` | the run's events: node starts and exits, each fault's start, end and recovery, producer sessions, reads, the end |
-| `samples.jsonl` | the per-node samples |
+| `aborted.json` | only when the driver stopped the run early: why, which node, since when |
+| `samples.jsonl` | the per-node samples, and the records acknowledged by then; a node that is down says since when (`node_down_since`) |
 | `history/produce.jsonl`, `history/reads.jsonl` | the operation history |
 | `history-check.json` | the history checker's summary |
 | `leaders.jsonl` | every leadership a data node logged, with its epoch |

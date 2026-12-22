@@ -18,11 +18,14 @@ It is built on the engine soak's evaluator (benchmarks/soak/soak_eval.py,
 #726): the same criterion record, trend fit (memory and open files compared
 across a node's processes, the data directory fitted across the run),
 coverage rule, fault-plan check and report, so the two soaks judge the same
-way. A criterion with nothing to judge fails; it never passes vacuously.
+way. A criterion with nothing to judge fails; it never passes vacuously. A run the
+driver stopped early fails whatever else it recorded, and the verdict's first
+line says so.
 
 Inputs, in the run directory: profile.json, events.jsonl, samples.jsonl,
-leaders.jsonl, finals.json and history-check.json (check_history.py's
-summary over history/). Exit status: 0 every criterion passed, 1 one or more
+leaders.jsonl, finals.json, history-check.json (check_history.py's
+summary over history/) and, when the driver stopped the run early,
+aborted.json. Exit status: 0 every criterion passed, 1 one or more
 failed, 2 an input could not be read.
 """
 
@@ -42,7 +45,7 @@ import soak_eval  # noqa: E402
 import soak_profile  # noqa: E402
 from soak_eval import Criterion, InputError, _coverage, _duration, _fit, _fmt, read_jsonl, sha256_of  # noqa: E402
 
-EVALUATOR_VERSION = 2
+EVALUATOR_VERSION = 3
 
 
 def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
@@ -52,6 +55,38 @@ def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
             if kind is None or node.get("kind") == kind:
                 names.add(name)
     return sorted(names)
+
+
+def abort_record(events: list[dict], saved) -> dict | None:
+    """What says the driver stopped the run early: aborted.json, or the
+    `soak_aborted` event when that file is missing or says nothing. Either one
+    is an abort, and so is a file that cannot be read: the run's directory
+    must not pass because its record of the abort was damaged."""
+    if isinstance(saved, dict) and saved.get("reason"):
+        return saved
+    recorded = [e for e in events if e.get("kind") == "soak_aborted"]
+    if recorded:
+        return {k: v for k, v in recorded[-1].items() if k != "kind"}
+    if saved is not None:
+        return {"rule": None, "node": None, "reason": "aborted.json is there but does not say why"}
+    return None
+
+
+def abort_text(aborted: dict) -> str:
+    at = aborted.get("elapsed_s")
+    when = f" at {at:.0f} s" if isinstance(at, (int, float)) else ""
+    return f"SOAK ABORTED EARLY{when}: {aborted.get('reason')}"
+
+
+def check_ran_to_completion(aborted: dict | None) -> Criterion:
+    return Criterion(
+        "ran_to_completion",
+        "the driver did not have to stop the run early",
+        aborted is None,
+        abort_text(aborted) if aborted else "not aborted",
+        "no abort: no node down or restarting past the profile's limits, no run of failed recoveries, "
+        "and the producer acknowledged",
+    )
 
 
 def check_samples(profile: dict, samples: list[dict]) -> Criterion:
@@ -370,11 +405,13 @@ def evaluate(
     leaders: list[dict],
     finals: dict,
     history: dict | None,
+    aborted: dict | None = None,
 ) -> dict:
     samples = sorted(samples, key=lambda s: s["elapsed_s"])
     events = sorted(events, key=lambda e: e["elapsed_s"])
     criteria: list[Criterion] = [
         soak_eval.check_run_completed(profile, samples, events),
+        check_ran_to_completion(aborted),
         check_samples(profile, samples),
         *_cluster_titles(soak_eval.check_faults(profile, events)),
         check_unplanned_exits(events),
@@ -391,6 +428,7 @@ def evaluate(
     return {
         "evaluator_version": EVALUATOR_VERSION,
         "profile": profile["name"],
+        "aborted": aborted,
         "passed": all(c.passed for c in criteria),
         "criteria": [c.as_dict() for c in criteria],
     }
@@ -418,6 +456,13 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
     for index, row in enumerate(events):
         if not isinstance(row.get("elapsed_s"), (int, float)) or not isinstance(row.get("kind"), str):
             raise InputError(f"{paths['events.jsonl']} record {index + 1} lacks elapsed_s or kind")
+    abort_file = run_dir / "aborted.json"
+    saved = None
+    if abort_file.exists():
+        try:
+            saved = _json(abort_file, None) or {}
+        except InputError:
+            saved = {}
     verdict = evaluate(
         profile,
         samples,
@@ -425,8 +470,11 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
         leaders,
         _json(paths["finals.json"], {}),
         _json(paths["history-check.json"], None),
+        abort_record(events, saved),
     )
     verdict["inputs"] = {name: sha256_of(path) for name, path in paths.items()}
+    if abort_file.exists():
+        verdict["inputs"]["aborted.json"] = sha256_of(abort_file)
     # What was soaked (cluster_soak.py binaries): a release's tag and archive
     # digest, or a build. Not a criterion; the verdict names what it is about.
     soaked = run_dir / "binaries.json"
@@ -443,13 +491,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, help="where to write verdict.json (default: <run-dir>/verdict.json)")
     args = parser.parse_args(argv)
     try:
-        profile = cluster_soak.load(args.profile)
+        profile = cluster_soak.load(args.profile, judging=True)
         verdict = evaluate_run_dir(profile, args.run_dir)
     except (cluster_soak.ProfileError, InputError) as error:
         print(f"cluster_soak_eval: {error}", file=sys.stderr)
         return 2
     out = args.out or args.run_dir / "verdict.json"
     out.write_text(json.dumps(verdict, indent=2) + "\n")
+    if verdict["aborted"]:
+        print(abort_text(verdict["aborted"]))
     print(soak_eval.render(verdict).replace("soak verdict", "cluster soak verdict", 1))
     return 0 if verdict["passed"] else 1
 
