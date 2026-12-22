@@ -127,15 +127,24 @@ rustix = { version = "1", features = ["fs"] }
 # `vtop_tls::crypto_provider` (vtop-meta and vtop-observe re-export it): it
 # offers the hybrid post-quantum group X25519MLKEM768, which ring does not, and rustls 0.23.48 deprecates ring's
 # `default_provider` for that reason. aws-lc-sys is already compiled into
-# every release build through the AWS SDK. ring stays in the tree only through
-# the opt-in Postgres client (sqlx) and rcgen in tests, so two backends can be
-# compiled in at once and nothing may rely on rustls choosing one implicitly.
+# every release build through the AWS SDK. No build compiles ring: the
+# Postgres client (sqlx, `tls-rustls-aws-lc-rs` in crates/vtop-state) and
+# rcgen (below) are on aws-lc-rs too. ring still has a Cargo.lock entry,
+# because rustls-webpki's `alloc` feature names `ring?/alloc` and Cargo's lock
+# resolution counts weak features, even though no build turns on webpki's
+# `ring` feature. Keep it that way: a crate that turns on rustls's `ring`
+# feature again makes two backends, and then any rustls call
+# that leaves the provider implicit (sqlx's `sslmode=verify-ca` path is one)
+# panics at run time instead of choosing. First-party code names the provider
+# regardless.
 # At least 0.23.49: vtop-tls names SecP384r1MLKEM1024, first in that release,
 # and its key-exchange list is set for that release's server-side ranking.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 x509-parser = "0.18"
-rcgen = "0.14"
+# rcgen's default features pick ring (and, through `x509-parser?/verify`,
+# ring for x509-parser too). aws-lc-rs instead, so ring is not compiled.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 # Test-only: the EgressTransport surface guard in vtop-upload PARSES the trait
 # instead of scanning its text (#488 review). Both are already in the tree via
 # proc-macro dependencies, so this adds features, not packages.

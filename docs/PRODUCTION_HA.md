@@ -1609,12 +1609,21 @@ Short procedures now; expand into a full ops runbook before go-live.
   2. Change ONE member at a time, in this order. Register the new node (D)
      in metadata if it is not yet (`vtopctl meta register-node`): a set
      naming an unregistered node is refused. Start D configured with the new
-     set, and restart the FOLLOWERS with it; the leader keeps the old config
+     set. D starts EMPTY, and from the moment a leader and followers with the
+     new set are running it counts in elections at its own offset (see
+     [A replica's disk was lost](operate/lost-replica-disk.md)). Restart the
+     FOLLOWERS with the new set; the leader keeps the old config
      and keeps leading, because it still matches the record. Then record the
      new set with the generation `replica-set` reported (`--members A,B,C,D
      --expected-generation 1`): the lease is cleared, the old-config leader
      now refuses and stands aside, and a replica configured with the new set
-     wins. Restart the old leader with the new set last. Restarting it before
+     wins. Restart the old leader with the new set last, and only after D has
+     caught up with the new leader (`vtopctl node status`: D's committed
+     offset equals the leader's): while the old leader is down, D's short
+     answer can count in an election. If D's offset does not move, because
+     retention has removed the start of the log, stop D and rebuild it from
+     the new leader with `vtopctl node repair ... --seal-tail`, as on that
+     page. Restarting it before
      the record would leave no node matching the record, and the range
      without a leader until it is made. **Between the follower restarts and
      the record, only the old leader matches the record**: if it fails in
@@ -1751,6 +1760,15 @@ Short procedures now; expand into a full ops runbook before go-live.
   too (v0.10.0); one whose boundaries or bytes differ still writes a second
   object (no loss), and manifests stay per attempt. This narrows the gap against protocol
   §15.1 without closing it (ARCHITECTURE.md §13 item 3).
+- **A replica's lost disk is not covered (cluster plane).** The guarantee for
+  acknowledged records assumes each replica comes back with the storage it
+  had synced. A replica started on a new, empty or restored disk, or a new
+  member of a replica set, counts in an election at its own (low) offset and
+  can let a shorter replica win, hiding acknowledged records. Found by reading
+  the code and reproduced in a simulated-disk test on the unfixed code
+  (#1078), not seen on real processes. Every release to v0.12.1
+  is affected; the steps that avoid it are in
+  [A replica's disk was lost](operate/lost-replica-disk.md). A fix is planned.
 - **Engine loop is single-process** — no horizontal scale until Kafka
   consumer-group fleet mode lands (Phase 5).
 - **File/syslog HA is not solved without leases** — single-owner only.

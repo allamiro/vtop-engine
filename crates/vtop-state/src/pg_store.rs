@@ -33,7 +33,7 @@ use crate::models::{
 use crate::store::StateStore;
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
-use sqlx::Row;
+use sqlx::{ConnectOptions, Row};
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -298,26 +298,64 @@ fn redact_postgres_urls(message: &str) -> String {
     out
 }
 
-fn is_local_postgres(options: &PgConnectOptions) -> bool {
-    if options.get_socket().is_some() || options.get_host().starts_with('/') {
-        return true;
-    }
-    let host = options.get_host().trim_matches(|c| matches!(c, '[' | ']'));
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
+/// The preset address sqlx dials instead of the host, from `hostaddr` in the
+/// URL or else `PGHOSTADDR`.
+///
+/// sqlx has no getter for it, but the URL form of the options carries it, so
+/// this reads sqlx's own answer rather than parsing the URL and the
+/// environment a second time. sqlx formats the host and user into that URL
+/// unescaped and panics if it does not parse; neither matters here, so both
+/// are replaced first. The URL holds the password: it must not leave this
+/// function.
+fn preset_hostaddr(options: &PgConnectOptions) -> Option<String> {
+    options
+        .clone()
+        .host("localhost")
+        .username("vtop")
+        .to_url_lossy()
+        .query_pairs()
+        .find(|(key, _)| key == "hostaddr")
+        .map(|(_, address)| address.into_owned())
 }
 
+fn is_loopback_address(address: &str) -> bool {
+    address
+        .parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+/// Refuse a connection that leaves this host without verified TLS.
+///
+/// What counts is where sqlx will connect (`PgStream::connect`): a socket
+/// directory first, from the URL's host, its `host` parameter or `PGHOST`;
+/// then the preset address; and only then the host. A host that is not
+/// loopback is refused even when the preset address is.
 fn enforce_tls_policy(options: &PgConnectOptions) -> Result<(), VtopError> {
-    if is_local_postgres(options) || matches!(options.get_ssl_mode(), PgSslMode::VerifyFull) {
+    if matches!(options.get_ssl_mode(), PgSslMode::VerifyFull) {
         return Ok(());
     }
-    Err(VtopError::Config(
-        "remote PostgreSQL state stores require verified TLS with sslmode=verify-full; configure a trusted root with sslrootcert when the bundled public roots do not contain the database CA"
-            .into(),
-    ))
+    if options.get_socket().is_some() || options.get_host().starts_with('/') {
+        return Ok(());
+    }
+    let host = options.get_host().trim_matches(|c| matches!(c, '[' | ']'));
+    if !host.eq_ignore_ascii_case("localhost") && !is_loopback_address(host) {
+        return Err(VtopError::Config(
+            "remote PostgreSQL state stores require verified TLS with sslmode=verify-full; configure a trusted root with sslrootcert when the bundled public roots do not contain the database CA"
+                .into(),
+        ));
+    }
+    match preset_hostaddr(options) {
+        Some(address) if !is_loopback_address(&address) => Err(VtopError::Config(format!(
+            "the PostgreSQL state-store connection names a loopback host, but hostaddr sends it \
+             to {address}, which is not a loopback address. It comes from hostaddr in the \
+             connection string or from PGHOSTADDR in the environment, and it replaces the host. \
+             Nothing was connected. If the database is on this host, remove hostaddr and unset \
+             PGHOSTADDR. If it is remote, name its host in the connection string and set \
+             sslmode=verify-full, with sslrootcert when the bundled public roots do not contain \
+             the database CA"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 async fn connect_pool(conn_str: &str, max_connections: u32) -> Result<PgPool, VtopError> {
@@ -1393,6 +1431,20 @@ mod security_tests {
         ] {
             enforce_tls_policy(&options(url)).unwrap();
         }
+    }
+
+    /// What `enforce_tls_policy` relies on: the URL form of sqlx's options
+    /// carries `hostaddr`, and building it does not panic on a host or user
+    /// that does not fit in a URL unescaped.
+    #[test]
+    fn the_preset_address_is_read_back_from_sqlx() {
+        let url = "postgres://localhost/vtop?hostaddr=192.0.2.1";
+        assert_eq!(preset_hostaddr(&options(url)).as_deref(), Some("192.0.2.1"));
+
+        let awkward = options("postgres://vtop:p%40ss%2Fword@localhost/vtop?hostaddr=2001:db8::1")
+            .host("not a host")
+            .username("a/b?c#d");
+        assert_eq!(preset_hostaddr(&awkward).as_deref(), Some("2001:db8::1"));
     }
 
     #[test]
