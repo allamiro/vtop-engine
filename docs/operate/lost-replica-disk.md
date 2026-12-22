@@ -3,7 +3,7 @@
 This page is for the cluster plane: a range replicated over three data nodes
 (a leader and two followers). It says what the cluster promises about
 acknowledged records, what that promise assumes about each node's disk, and what to
-do on v0.12.1 and v0.12.2 when a disk is lost, replaced or comes back empty.
+do on any release up to v0.12.3 when a disk is lost, replaced or comes back empty.
 
 It does not apply to the archive engine, to a single-replica range, or to a
 metadata node (a lost metadata voter is replaced through
@@ -26,8 +26,8 @@ A disk that is lost, replaced, or restored from an older copy breaks the
 assumption. The node starts, holds fewer records than it acknowledged, and says
 so honestly (an empty replica answers 0), but the election still counts that
 answer as a valid vote. **In every release up to and including v0.12.2, losing a
-replica's disk is not covered by the promise.** Releases after v0.12.2 cover one
-case of it, [a replica that comes back empty](#a-replica-that-comes-back-empty-after-v0122).
+replica's disk is not covered by the promise.** Releases from v0.12.3 cover one
+case of it, [a replica that comes back empty](#a-replica-that-comes-back-empty-from-v0123).
 The rest is still a limit, and the steps on this page apply to every release.
 Since v0.12.2 a node whose segment files were deleted, while its small files
 stayed, refuses to start
@@ -115,7 +115,7 @@ chart fixes `data_dir`, so steps 1, 5 and 6 cannot be done as written. Do steps
    before the leader is back.
 4. **If two of the three replicas lost their disks, or the old leader's disk is
    lost too, stop here.** The surviving replica may be missing acknowledged
-   records and nothing in v0.12.1 or v0.12.2 can tell. Keep every directory as it is and
+   records and nothing in v0.12.3 or an earlier release can tell. Keep every directory as it is and
    follow [disaster recovery](disaster-recovery.md). `vtopctl node
    promote-unproven` is the last resort and loses whatever the replica it names
    does not hold ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
@@ -485,7 +485,7 @@ it starts.** When it returns it discards the records the new leader's log
 supersedes, and its copy may be the only one. The node logs it as `discarded N
 record(s) from offset X that the epoch E fence kept in dispute`.
 
-## A replica that comes back empty, after v0.12.2
+## A replica that comes back empty, from v0.12.3
 
 A replica that holds no record at all does not count in an election once the
 range is known to have acknowledged records. In the example above, C is refused
@@ -516,7 +516,7 @@ and `vtop_broker_campaign_withheld` is 1.
 In a range of two replicas nobody else can come back. If the pair is recorded in
 metadata (`vtopctl meta set-replica-set`) and has been [led
 since](#led-with-the-whole-log), the replica that kept its disk leads again by
-itself. If it is not, the range waits, where v0.12.2 elected that replica.
+itself. If it is not, the range waits, where v0.12.2 and earlier releases elected that replica.
 
 A pair acknowledges a record only when both replicas have it on disk. So the
 replica that kept its disk holds every acknowledged record, and `vtopctl node
@@ -611,4 +611,4 @@ meanwhile.
 A fix is planned so that a replica with new, empty or older storage is not
 counted in an election until it has caught up with everything it may have
 acknowledged. Until then, the steps above are the protection for the cases that
-are [still not covered](#a-replica-that-comes-back-empty-after-v0122).
+are [still not covered](#a-replica-that-comes-back-empty-from-v0123).

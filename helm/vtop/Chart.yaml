@@ -59,9 +59,16 @@ type: application
 # appVersion 0.12.1.
 # 0.7.9: no template or values change since v0.12.1 — the bump carries
 # appVersion 0.12.2.
-version: 0.7.9
+# 0.7.10: no template or values-key change since v0.12.2 — the shipped alert
+# rules gain VtopEpochHistoryWritePending (#1080), VtopMetaRaftStopped and
+# VtopMetaVoterMissing (#1083), and VtopFollowerDisconnected,
+# VtopRangeShortOfReplicas, VtopRangeWithoutLeader, VtopFencingEpochChurn,
+# VtopPromotionsRefused and VtopMetaStateGrowing (#1074); VtopEpochHistoryBroken
+# gets new text; values.yaml and the chart README change in comments only;
+# carries appVersion 0.12.3.
+version: 0.7.10
 # Must track the workspace version in Cargo.toml; the GHCR image tags follow it.
-appVersion: "0.12.2"
+appVersion: "0.12.3"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/allamiro/vtop-engine
 sources:
