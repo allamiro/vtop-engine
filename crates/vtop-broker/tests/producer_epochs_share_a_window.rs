@@ -319,6 +319,72 @@ fn a_follower_refuses_a_stale_producer_that_a_repaired_leader_admitted() {
     }
 }
 
+/// The same, when the newest epoch in the follower's journal is not the newest
+/// in its log: the journal is ahead after a failed batch or a cut, and a
+/// replica rebuilt by `vtopctl node repair` has none. Any newer epoch in the
+/// log refuses the stale one. A cut that takes that epoch away allows it again.
+#[test]
+fn a_follower_judges_a_stale_producer_by_its_log_and_not_by_its_journal() {
+    let ahead: [(&[u64], u64); 4] = [
+        // Every epoch is in the journal, near or far from the stale one.
+        (&[1, 2, 5], 2),
+        (&[1, 1000, 5000], 1000),
+        // The journal was ahead before the log took its first epoch.
+        (&[5], 2),
+        (&[], 2),
+    ];
+    for (journaled, newer) in ahead {
+        for v2 in [false, true] {
+            let when = format!("v2 {v2}, journal {journaled:?}, log 1 and {newer}");
+            let disk = new_disk();
+            let env = disk.env(SEED);
+            let mut epochs = journal(&env);
+            for epoch in journaled {
+                epochs.accept(PRODUCER, *epoch).unwrap();
+            }
+            drop(epochs);
+            let node = follower(&env, create_segment(&env, v2), 0);
+            node.apply_append_batch(&[
+                append(0, (PRODUCER, 1), 0, 6),
+                append(6, (OTHER, 1), 0, 2),
+                append(8, (PRODUCER, newer), 0, 4),
+            ])
+            .unwrap();
+
+            let stale = |base| append(base, (PRODUCER, 1), 6, 1);
+            let refuses = |node: &InProcessFollower, when: &str| {
+                for answer in [
+                    node.apply_append(&stale(12)).map(|_| ()),
+                    node.apply_append_batch(&[stale(12), append(13, (OTHER, 1), 2, 1)])
+                        .map(|_| ()),
+                ] {
+                    assert!(
+                        matches!(answer, Err((ErrorCode::Fenced, _))),
+                        "{when}: {answer:?}"
+                    );
+                }
+                assert_eq!(node.next_offset(), 12, "{when}");
+            };
+            refuses(&node, &when);
+            drop(node);
+            if journaled.is_empty() {
+                env.storage.remove_file(Path::new("/range/epochs")).unwrap();
+            }
+            let node = restarted(&env, 0);
+            refuses(&node, &format!("{when}, restarted"));
+
+            node.apply_append(&append(12, (PRODUCER, newer), 4, 1))
+                .unwrap_or_else(|error| panic!("the live session, {when}: {error:?}"));
+            node.truncate_to(8).unwrap();
+            node.apply_append(&stale(8))
+                .unwrap_or_else(|error| panic!("after the cut, {when}: {error:?}"));
+            node.apply_append(&append(9, (PRODUCER, newer), 0, 1))
+                .unwrap_or_else(|error| panic!("the refill, {when}: {error:?}"));
+            assert_eq!(node.next_offset(), 10, "{when}");
+        }
+    }
+}
+
 /// A follower that is behind takes several epochs of a producer in one batch.
 /// Each epoch is durable in its journal before the batch's records are, so a
 /// crash in between leaves the journal ahead of the log. Wherever the crash
