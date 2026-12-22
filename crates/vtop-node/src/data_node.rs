@@ -5533,7 +5533,7 @@ mod stream_wait_tests {
             expr.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         let expr = words(&rule["data"][0]["model"]["expr"]);
-        assert!(expr.starts_with("min by (follower) ("), "{expr}");
+        assert!(expr.starts_with("min by (namespace, follower) ("), "{expr}");
         assert!(expr.contains("vtop_broker_follower_connected"), "{expr}");
         let threshold = &rule["data"][1]["model"]["conditions"][0]["evaluator"];
         assert_eq!(threshold["type"], "lt");

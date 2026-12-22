@@ -221,7 +221,7 @@ groups:
               refId: A
               instant: true
               expr: |
-                min by (follower) (
+                min by (namespace, follower) (
                   clamp_max(
                     vtop_broker_follower_connected
                     * (
