@@ -20,6 +20,64 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.3 to v0.12.4
+
+A patch release with one fix for the cluster plane (#727, PR #1089). Replace
+the binaries or the image, one node at a time. There is no config, format or
+feature-level step, and no one-way change. The image's `latest` tag moves to
+0.12.4. From an earlier release, follow the steps below first. The Helm chart
+is 0.7.11: nothing in it changed but the versions.
+
+1. **A full disk no longer stops a replica from taking producers until a
+   restart.** The producer epoch journal is the file `epochs` in a data node's
+   data directory. In v0.12.3 and every earlier release, one write to it that
+   the disk refused switched it off until the node opened it again, and the
+   replica refused every producer, known ones too. Now producers whose epoch
+   the file holds go on. A new producer, or a new epoch of a known one, gets a
+   retryable storage error until there is room, and is then taken with nothing
+   to do. Free space and wait; do not restart the node for this. If a replica
+   of v0.12.3 or older is in that state, upgrade it or restart it once there is
+   room.
+2. **The log is the only sign.** It says `producer epoch journal <path> could
+   not be written`, again about every five minutes while producers ask, and
+   `producer epoch journal <path> is written again` when it is over. No metric
+   or alert is new. `VtopEpochHistoryWritePending` watches the fencing-epoch
+   journal on the same disk, not this one.
+3. **Each start writes that file once more, so leave room for a second copy.**
+   Once per process start and range, a data node writes the whole file to
+   `epochs.rewrite`, fsyncs it, renames it into place and fsyncs the directory.
+   The file has 56 bytes for each producer and epoch it has admitted, and
+   cannot grow past 64 MiB. At that size the write takes 0.1 to 0.6 s on a disk
+   that writes 100 to 500 MB/s; that is calculated, not measured. If the disk
+   refuses it, the node starts all the same, and new producers wait until there
+   is room, as does the producer of the file's last entry. A role change does
+   not repeat the write when the file is known to be whole.
+
+**What does not repair itself.** As in v0.12.3: a replica whose epoch history
+was marked broken stays refused until `vtopctl node repair`
+([Epoch history after a failed write](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)),
+and a v1 follower that already holds a stale producer's record stays behind
+until it is rebuilt.
+
+**Known open in v0.12.4.**
+
+- A replica's lost disk is covered only in part. An empty replica no longer
+  helps elect a leader that lacks acknowledged records, since v0.12.3. One that
+  holds some of its records again, such as a refilled or restored one, still
+  counts with what it has, and every release up to and including v0.12.4 can
+  lose acknowledged records then. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.3 reads everything this release leaves behind. An
+`epochs.rewrite` left by a crash is harmless: no release reads it.
+
 ## Upgrading from v0.12.2 to v0.12.3
 
 A patch release with five fixes and a set of alerts for the cluster plane
