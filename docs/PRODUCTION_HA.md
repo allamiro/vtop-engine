@@ -1513,9 +1513,11 @@ Short procedures now; expand into a full ops runbook before go-live.
   this candidate could prove" only when the proven answers fall short of
   that majority - for example when the reachable replicas include ones with
   records but no epoch history (a log that predates its journal, a journal
-  restarted empty). Repair those replicas from a replica that HAS epoch
-  history (`vtopctl node repair` installs the source's history), rather than
-  lowering anything. Three costs to plan for (#612):
+  restarted empty). Repair those replicas rather than lowering anything:
+  `vtopctl node repair --seal-tail` copies the history of the range's leader,
+  which must have one. Only a leader serves a repair, so first bring back
+  enough replicas with a history for one to lead. Three costs to plan for
+  (#612):
   - **A range that holds records but where no replica has epoch history
     cannot promote, and repair cannot fix it.** That means logs whose
     records predate their epoch journal on every replica, or journals lost
@@ -1722,6 +1724,90 @@ Short procedures now; expand into a full ops runbook before go-live.
   refused, naming the nodes, until every live range member reports it
   supports 8 (`vtopctl meta node-versions`). Below level 8 the override is
   refused before anything is recorded, and says so.
+- **A data node's disk is full: never delete segment files.** Leave every file
+  in `data_dir` alone, above all `range-*`. They are the replica's copy of
+  acknowledged records, and a replica that has forgotten records can help elect
+  a leader that lacks them. To get space back, in this order:
+
+  1. Grow the volume, or move whatever else lives on it.
+  2. Lower `retention.max_total_bytes` in the node's config and restart the
+     node. As writes continue it deletes its own oldest sealed segments, never
+     one that holds uncommitted records. Consumers can no longer read what it
+     removed. It needs some free space to do this, so on a completely full disk
+     do step 1 first.
+  3. Stop the node and rebuild the replica on a larger disk, as below.
+- **A data node refuses to start because records are missing.** The error says
+  either that `data_dir` "holds no segment files" beside a file that shows the
+  range was opened there before, or that the log "ends at offset N" below what
+  `committed-floor` recorded. Files were deleted or lost; no crash leaves a
+  directory like that. The node stays down on purpose: started empty or short,
+  it would count in elections as if it had never acknowledged those records, and
+  the range could lose them on the replicas that still hold them.
+
+  The same applies when files were deleted and the error is about "quarantined"
+  files, or about a segment that begins where the one before it did not end.
+  The files it names are what is left of the deleted segments. Do not delete
+  them as well.
+
+  A node that also runs the metadata role stops as a whole when its range is
+  refused, so its metadata voter is down until the replica is rebuilt. Take no
+  other node down in the meantime.
+
+  Do not delete the remaining files to get past the error, do not start the
+  node on an empty directory, and do not put back an older copy of the
+  directory: each makes the replica forget records without anyone noticing. See
+  [A replica's disk was lost](operate/lost-replica-disk.md) for these cases. The
+  node cannot detect them. Nor can it detect that every file of its oldest
+  segments was deleted, because retention leaves the same directory. Such a node
+  starts, and serves the range without those records if it becomes the leader.
+
+  Rebuild it from the range's leader, with `--seal-tail`:
+
+  ```bash
+  # the node is already stopped; --into must be new and empty
+  vtopctl node repair --config node-client.yaml \
+    --from <the range's leader> --into <a new, empty directory> \
+    --fencing-epoch <the range's current epoch> --seal-tail
+  # then point the data node's data_dir at the new directory and start it
+  ```
+
+  Only the leader serves a repair; any other replica refuses it. The leader
+  holds every acknowledged record. `--seal-tail` makes the copy reach the
+  leader's last record at that moment, so the rebuilt replica holds everything
+  it had acknowledged before and that retention has not removed. Without it the
+  copy stops at the last sealed segment, which can be short of that.
+
+  If the error named a `committed-floor` offset, compare it with "tail begins at
+  offset" in the output of the repair before you start the node. The copy must
+  reach at least the offset in the error. If it does not, the leader lacks acknowledged records too: stop,
+  and go on with "If records were already hidden" in
+  [A replica's disk was lost](operate/lost-replica-disk.md#if-records-were-already-hidden).
+  Keep the old directory until you have compared them.
+
+  With no leader, wait for one before you repair: bring the other replicas back.
+  If the range has a single replica, or no replica can lead, keep every
+  directory as it is and recover the missing files themselves from the disk.
+
+  If the repair itself is interrupted, or fails before it copies anything, run
+  it again with the same `--into`. A node started on such a directory refuses to
+  start. If the repair answers "was repaired already" and the node still refuses
+  that directory, or if it answers "no repair copied anything", repair into
+  another new, empty one.
+- **A data node refuses to start: "its tail was sealed without a successor".**
+  The node stopped while it was closing one segment and opening the next, or
+  someone deleted the newest segment's files. The directory looks the same in
+  both cases, so the node stays down. Rebuild it from the range's leader as
+  above; that is right in both cases.
+
+  Only if you are sure that no file was deleted, you can keep the directory
+  instead, for example when the range has a single replica. With the node
+  stopped, this adds the missing segment and keeps every record:
+
+  ```bash
+  # give the value the node's config already has
+  vtopctl node reconfigure-range --data-dir <data_dir> \
+    --max-segment-records <max_segment_records>
+  ```
 - **Reconcile state store vs object storage:** list `SOURCE_COMMITTED` rows and
   confirm each object+manifest exists; flag orphan objects (no row) and missing
   objects (row but no object) for remediation.
