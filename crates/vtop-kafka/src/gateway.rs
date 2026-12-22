@@ -962,6 +962,7 @@ impl Gateway {
                 }
                 accepted = listener.accept() => {
                     let (socket, peer) = accepted?;
+                    crate::no_delay::no_delay("listener", socket.set_nodelay(true));
                     // One slot per session (review); none free is a closed
                     // socket, at once, and a warning that thins out as the
                     // refusals pile up rather than one line per attempt.

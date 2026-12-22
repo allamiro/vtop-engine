@@ -26,6 +26,7 @@ pub mod admin;
 pub mod authz;
 pub mod limit;
 mod maybe_tls;
+mod no_delay;
 pub mod peer;
 pub mod tls;
 pub mod voters;
@@ -47,6 +48,7 @@ pub use maybe_tls::{
     cross_mode_refusal, judge_dialect, sniff_dialect, tls_handshake_hint, warn_rate_limited,
     with_tls_handshake_hint, DialectVerdict, MaybeTls, WireDialect,
 };
+pub use no_delay::no_delay;
 pub use peer::{local_version, PeerClient, PeerRpcHandler, PeerServer, VersionAskError};
 pub use tls::{
     assert_peer_identity, build_client_connector, build_server_acceptor, common_name_from_cert,

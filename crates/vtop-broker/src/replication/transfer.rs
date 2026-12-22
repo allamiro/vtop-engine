@@ -477,6 +477,7 @@ impl SegmentTransferClient {
                     path: PathBuf::from("seal-tail"),
                     source,
                 })?;
+            vtop_meta::transport::no_delay("segment client", tcp.set_nodelay(true));
             self.connector
                 .connect(name, tcp)
                 .await
@@ -554,6 +555,7 @@ impl SegmentTransferClient {
                     path: PathBuf::from("segment-listing"),
                     source,
                 })?;
+            vtop_meta::transport::no_delay("segment client", tcp.set_nodelay(true));
             self.connector
                 .connect(name, tcp)
                 .await
@@ -610,6 +612,7 @@ impl SegmentTransferClient {
                     path: PathBuf::from("segment-transfer"),
                     source,
                 })?;
+            vtop_meta::transport::no_delay("segment client", tcp.set_nodelay(true));
             self.connector
                 .connect(name, tcp)
                 .await

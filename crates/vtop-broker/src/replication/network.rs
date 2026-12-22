@@ -966,6 +966,7 @@ impl ReplicaPeerServer {
                     || listener.accept(),
                 ) => {
                     let (tcp, peer) = accepted;
+                    vtop_meta::transport::no_delay("replica listener", tcp.set_nodelay(true));
                     // Over the cap: closed now, before the handshake, and
                     // counted (#732, R7).
                     let Some(slot) = self.limit.admit(peer) else {
@@ -2137,7 +2138,9 @@ impl FollowerDriver {
     /// One future so the caller can put one deadline over both.
     async fn resolve_and_connect(&mut self) -> std::io::Result<TcpStream> {
         self.re_resolve_if_due().await;
-        TcpStream::connect(self.config.addr).await
+        let tcp = TcpStream::connect(self.config.addr).await?;
+        vtop_meta::transport::no_delay("replica client", tcp.set_nodelay(true));
+        Ok(tcp)
     }
 
     async fn re_resolve_if_due(&mut self) {
@@ -3683,6 +3686,7 @@ impl ReplicaStatusClient {
                     path: PathBuf::from("replica-status"),
                     source,
                 })?;
+            vtop_meta::transport::no_delay("replica client", tcp.set_nodelay(true));
             // Skipped EXPLICITLY on a plaintext plane: there is no
             // certificate, so the expected node UUID cannot be confirmed and
             // this reports whatever replica answered the address.
@@ -3763,6 +3767,7 @@ impl ReplicaStatusClient {
                     path: PathBuf::from("replica-fence"),
                     source,
                 })?;
+            vtop_meta::transport::no_delay("replica client", tcp.set_nodelay(true));
             // Same explicit skip as `status`: no certificate on a plaintext
             // plane means the expected node UUID cannot be confirmed.
             let mut stream = match self.connector.as_ref() {
@@ -3858,6 +3863,7 @@ impl ReplicaStatusClient {
                     path: PathBuf::from("replica-epoch-history"),
                     source,
                 })?;
+            vtop_meta::transport::no_delay("replica client", tcp.set_nodelay(true));
             // Same explicit skip as `status`: no certificate on a plaintext
             // plane means the expected node UUID cannot be confirmed.
             let mut stream = match self.connector.as_ref() {

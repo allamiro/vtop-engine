@@ -447,6 +447,34 @@ fn harness_in_format(
     v2: bool,
     followers_view: Option<MetaFencingEpoch>,
 ) -> NetworkHarness {
+    harness_below(
+        &std::env::temp_dir(),
+        epoch,
+        flow,
+        group_commit,
+        slow_follower2,
+        memory,
+        followers_by_name,
+        gate_follower1,
+        v2,
+        followers_view,
+    )
+}
+
+/// [`harness_in_format`], with every replica's files below `root`.
+#[allow(clippy::too_many_arguments)]
+fn harness_below(
+    root: &std::path::Path,
+    epoch: u64,
+    flow: FlowControlConfig,
+    group_commit: Option<GroupCommitConfig>,
+    slow_follower2: Option<(Duration, Arc<AtomicBool>)>,
+    memory: Option<Arc<MemoryBudgetPool>>,
+    followers_by_name: FollowerAddressing,
+    gate_follower1: Option<Arc<AtomicBool>>,
+    v2: bool,
+    followers_view: Option<MetaFencingEpoch>,
+) -> NetworkHarness {
     let open = if v2 { open_segment_v2 } else { open_segment };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -463,7 +491,7 @@ fn harness_in_format(
     let f1_cert = cert_for_cn(&FOLLOWER_1.to_string());
     let f2_cert = cert_for_cn(&FOLLOWER_2.to_string());
 
-    let leader_dir = tempfile::tempdir().unwrap();
+    let leader_dir = tempfile::tempdir_in(root).unwrap();
     let leader_segment = open(&leader_dir, 0xD1, &range);
     let leader_epochs = ProducerEpochJournal::open(leader_dir.path().join("epochs")).unwrap();
 
@@ -478,7 +506,7 @@ fn harness_in_format(
         .into_iter()
         .enumerate()
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
         let segment = open(&dir, 0xE1 + index as u128, &range);
         let epochs = ProducerEpochJournal::open(dir.path().join("epochs")).unwrap();
         let follower = Arc::new(
@@ -724,6 +752,76 @@ fn networked_quorum_acks_and_propagates_hwm() {
         h.followers[1].cluster_committed().get(),
         h.replica_set.follower_durable_offset(FOLLOWER_1),
         h.replica_set.follower_durable_offset(FOLLOWER_2),
+    );
+}
+
+/// One batch after another, as one producer sends them. The leader writes the
+/// committed mark, which no follower answers, right before the next batch;
+/// without TCP_NODELAY the kernel held the batch until the follower's delayed
+/// acknowledgement of the mark, 40 ms on Linux, so most batches took that
+/// long. With it a batch takes a few milliseconds.
+///
+/// Every batch also waits for fsyncs, and one other program that keeps the
+/// disk busy made those alone take longer than the limit. So the replicas'
+/// files are in memory here, and without a place for them there the test is
+/// skipped. A machine can be busy otherwise, so one attempt under the limit
+/// is enough. A machine short of CPU can also hide the wait, and the test then
+/// passes without the option; every_stream_sends_at_once.rs reads the source
+/// and does not depend on the time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_batch_after_a_committed_mark_does_not_wait_for_a_delayed_ack() {
+    const LIMIT: Duration = Duration::from_millis(30);
+    let in_memory = std::path::Path::new("/dev/shm");
+    if let Err(error) = tempfile::tempdir_in(in_memory) {
+        // Not `eprintln!`, which a passing test's captured output swallows.
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!(
+                "SKIPPED a_batch_after_a_committed_mark_does_not_wait_for_a_delayed_ack: it needs \
+                 {} for its files, and cannot write there: {error}\n",
+                in_memory.display()
+            )
+            .as_bytes(),
+        );
+        return;
+    }
+    let mut medians = Vec::new();
+    for _ in 0..3 {
+        let h = harness_below(
+            in_memory,
+            FENCING_EPOCH,
+            FlowControlConfig {
+                ack_timeout: Duration::from_secs(10),
+                ..FlowControlConfig::default()
+            },
+            None,
+            None,
+            None,
+            FollowerAddressing::Resolved,
+            None,
+            false,
+            None,
+        );
+        let mut took: Vec<Duration> = (0..60)
+            .map(|sequence| {
+                let sent = std::time::Instant::now();
+                produce_ok(&h.leader, h.range.clone(), sequence);
+                sent.elapsed()
+            })
+            .collect();
+        took.sort();
+        medians.push(took[took.len() / 2]);
+        println!("60 quorum produces one at a time, medians so far: {medians:?}");
+        if medians.last().is_some_and(|median| *median < LIMIT) {
+            return;
+        }
+    }
+    panic!(
+        "the median of 60 quorum produces is {medians:?} in three attempts, never under {LIMIT:?}. \
+         Around 40 ms each time: the batches wait for a delayed acknowledgement, because a stream \
+         of the replica plane lacks TCP_NODELAY. Otherwise this machine may be too busy; its disk \
+         is not the cause, the replicas' files are in memory"
     );
 }
 
