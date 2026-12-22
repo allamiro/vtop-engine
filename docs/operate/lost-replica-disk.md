@@ -546,8 +546,9 @@ needs no override.
   replicas saw no committed offset, looks like a new range.
 - One case after a member was added to a set of odd size, so that the set is now
   even: the empty replica is an old member, and it did not answer the last
-  promotion before the change either. It is taken for the new member until the
-  range has been led under the new set.
+  promotion before the change either, for example because it was down or because
+  its disk was full. It is taken for the new member until the range has been led
+  under the new set.
 - An election in which the candidate still runs v0.12.1 or older. The candidate
   applies the rule, so it applies on each data node as soon as that node is
   upgraded.

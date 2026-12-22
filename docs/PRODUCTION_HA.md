@@ -1658,7 +1658,11 @@ Short procedures now; expand into a full ops runbook before go-live.
      made. Keep the window short - restart the followers and record the set
      in one sitting. **From one replica to two there is no follower yet**, and
      D, being empty, cannot win: restart the old leader with the new set as
-     soon as the record is made. It leads again and fills D.
+     soon as the record is made. It leads again and fills D. **From two
+     replicas to three, do the same if no new leader appears within a few
+     lease lifetimes**, and do not wait for D to catch up: if the old leader
+     holds records the follower had not received yet, as it does under load,
+     the follower cannot win without D's vote, and an empty D has none.
   3. The next change is refused until the range has been led under the
      current set with its leader's whole log on a majority of it - checked
      from the promotion's recorded quorum. If a promotion happened while its
