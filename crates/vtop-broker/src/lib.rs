@@ -403,18 +403,19 @@ impl ProducerEpochJournal {
         Ok(())
     }
 
-    /// Record the epoch of a record a leader replicated, when it is the
-    /// producer's newest here. An older one is no stale session: the leader
-    /// refused those before they reached its log ([`Self::accept`]), and its
-    /// log is what a follower copies, in order. A follower that refills part
-    /// of its log, after a cut or when it is behind, meets a producer's
-    /// earlier epochs again with the newest already in this journal, and
-    /// refusing them would leave it behind for good (#727). What it admits
-    /// when it leads is unchanged, since the journal never goes back.
-    pub(crate) fn follow(&mut self, producer_id: Uuid, epoch: u64) -> BrokerResult<()> {
+    /// Record the epoch of a record a leader replicated. `Some(newest)` when
+    /// this journal already names a newer one, which it keeps: it never goes
+    /// back, so what a promoted follower admits is unchanged.
+    ///
+    /// An older epoch is not by itself a stale session. A follower that
+    /// refills part of its log, after a cut or when it is behind, meets a
+    /// producer's earlier epochs again, and refusing them would leave it
+    /// behind for good (#727). The caller decides, with its log.
+    pub(crate) fn follow(&mut self, producer_id: Uuid, epoch: u64) -> BrokerResult<Option<u64>> {
         match self.accept(producer_id, epoch) {
-            Err(BrokerError::ProducerFenced { .. }) => Ok(()),
-            answer => answer,
+            Ok(()) => Ok(None),
+            Err(BrokerError::ProducerFenced { current, .. }) => Ok(Some(current)),
+            Err(problem) => Err(problem),
         }
     }
 

@@ -357,8 +357,8 @@ window keeps retries unambiguous across segment roll while bounding
 per-producer memory. A retry older than the window cannot have its idempotency
 verified and is rejected fail-closed. The leader refuses an older epoch before
 it looks at the window; a follower takes the leader's records in log order,
-older epochs included, and compares a record its window no longer covers with
-its own log.
+older epochs included unless its own log already holds the newer one, and
+compares a record its window no longer covers with its own log.
 
 #### What a range takes on disk
 
@@ -380,14 +380,28 @@ retained segment's sidecar. With 4 MiB segments under a 64 MiB bound, one busy
 producer takes the range to about 112 MiB, not 64. Larger segments mean fewer
 copies: the same bound with 32 MiB segments has two or three.
 
-Not bounded: the number of producers, and, in a v1 range, of producer epochs,
-since each is a separate producer there. Every one ever seen by the range has
-its own window and stays in the state. In a v2 range an old epoch keeps only
-its 52-byte entry.
+Not bounded: the number of producers. Every one ever seen by the range has its
+own window and stays in the state. Two common cases count as new producers, so
+a range still grows with them:
+
+- **Every producer epoch in a v1 range.** v1 is the default `segment_format`,
+  and a range in it gets nothing from the shared window.
+- **Every restart of an idempotent Kafka client, in v1 and v2 ranges.** The
+  Kafka gateway gives each start a new producer ID.
+
+In a v2 range an old epoch of a native producer keeps only its 52-byte entry.
 
 A sidecar written before v2 epochs shared a window can hold up to 3 MiB per
 epoch. It is read as it is and never rewritten, so it goes when its segment
-does.
+does. A sidecar written since can remember less than v0.12.1 expects. v0.12.1
+reads it, with one exception: a node that crashes in the middle of a segment
+roll and is started next with v0.12.1 may refuse the range. Start the newer
+release once and it repairs the roll.
+
+A follower that finds its log contradicted by its leader cuts it, but only
+inside its active segment or between two segments. When the place to cut is
+inside a sealed segment, it answers `Storage`, keeps its log and stays behind
+until it is rebuilt with `vtopctl node repair` into a new, empty directory.
 
 ### 6.2 Durable commit marker
 

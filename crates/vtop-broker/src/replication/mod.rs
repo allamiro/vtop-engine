@@ -292,6 +292,45 @@ fn disputed_in_log(
     unproven
 }
 
+/// Record the producer epoch of a request about to be appended at this
+/// replica's tail, and refuse it when it comes from a stale session.
+///
+/// A leader's log holds a producer's epochs in order, so an older epoch is
+/// right as long as this log does not hold the newer one yet. When it does,
+/// the leader admitted a session that was already replaced: one rebuilt by
+/// `vtopctl node repair` has no epoch journal to refuse it with. A v2 log
+/// refuses the append itself. A v1 log stores each epoch as a producer of its
+/// own, so it is asked here (#727).
+fn follow_producer_epoch(
+    state: &mut FollowerState,
+    format: SegmentFormat,
+    request: &ReplicaAppendRequest,
+) -> Result<(), (ErrorCode, String)> {
+    let (producer_id, epoch) = (request.producer_id, request.producer_epoch);
+    let newer = state
+        .producer_epochs
+        .follow(producer_id, epoch)
+        .map_err(|problem| (ErrorCode::Storage, problem.to_string()))?;
+    match newer {
+        Some(newer)
+            if format == SegmentFormat::V1
+                && state
+                    .segment
+                    .knows_producer(storage_producer_id(producer_id, newer), 0) =>
+        {
+            Err((
+                ErrorCode::Fenced,
+                format!(
+                    "producer {producer_id} epoch {epoch} is fenced: this replica's log already \
+                     holds records of its epoch {newer}, so the leader took a stale session's \
+                     record"
+                ),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Deterministic in-process follower replica.
 pub struct InProcessFollower {
     node_id: Uuid,
@@ -2513,12 +2552,7 @@ impl InProcessFollower {
                 ),
             ));
         }
-        if let Err(problem) = state
-            .producer_epochs
-            .follow(request.producer_id, request.producer_epoch)
-        {
-            return Err((ErrorCode::Storage, problem.to_string()));
-        }
+        follow_producer_epoch(&mut state, self.segment_format, request)?;
         // A v1 frame stores the producer identity MERGED with the epoch, so
         // a promotion marker written here would lose the reserved identity
         // that keeps it invisible — and would surface as a phantom record if
@@ -2718,12 +2752,7 @@ impl InProcessFollower {
                         ),
                     ));
                 }
-                if let Err(problem) = state
-                    .producer_epochs
-                    .follow(request.producer_id, request.producer_epoch)
-                {
-                    return Err((ErrorCode::Storage, problem.to_string()));
-                }
+                follow_producer_epoch(&mut state, self.segment_format, request)?;
                 // Same refusal as the single-request path: a v1 frame cannot
                 // store the marker's reserved identity, and hiding that loss
                 // would be worse than failing the ack (#240).

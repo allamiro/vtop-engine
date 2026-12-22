@@ -908,6 +908,13 @@ impl ActiveSegment {
             .is_some_and(|state| sequence_forgotten(record, state).is_some())
     }
 
+    /// Whether this segment, or one it inherited its state from, holds a
+    /// record of `producer_id` at `producer_epoch`.
+    pub fn knows_producer(&self, producer_id: Uuid, producer_epoch: u64) -> bool {
+        self.producer_states
+            .contains_key(&(producer_id, producer_epoch))
+    }
+
     /// Fetch records visible at or below `high_watermark`.
     ///
     /// The effective watermark is clamped to the local durable
@@ -1681,8 +1688,13 @@ fn evict_below_window(seen: &mut BTreeMap<u64, SeenRecord>, latest_sequence: u64
 ///
 /// An epoch's summary (first and latest sequence, record count) stays: every
 /// sealed manifest restates it. What is kept depends on the producer's records
-/// alone, never on where a segment or a group began, so every replica and
-/// every restart answers a retry alike.
+/// alone, never on where a segment began, so every replica and every restart
+/// keeps the same. Inside one append group the bound applies only at its end:
+/// an older epoch's record that the group's own records push out is still
+/// answered `Duplicate`, with its right offset.
+///
+/// The walk ends at the epoch where the count is full. That is a few steps for
+/// ordinary sessions, and at most one per remembered record.
 fn bound_producer_window(states: &mut ProducerStates, producer_id: Uuid) {
     let mut room = PRODUCER_SEQUENCE_WINDOW as usize;
     // Newest epoch first. Epochs only rise in a log, so that is newest record

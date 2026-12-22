@@ -216,8 +216,8 @@ fn sim_startup_catalog_classifies_every_crash_boundary_durable_state() {
     }
 }
 
-/// Retries are unambiguous only within the bounded per-(producer, epoch)
-/// sequence window: a retry below the recovered window floor is rejected
+/// Retries are unambiguous only within a producer's bounded sequence window,
+/// which its epochs share: a retry below the recovered window floor is rejected
 /// fail-closed instead of answering `Duplicate`, so the oracle clamps its
 /// full-history retry range to the window. The sweep workloads are far
 /// smaller than the window, so every floor here is zero; the clamp keeps the
@@ -468,7 +468,7 @@ fn clean_run_v2(steps: &[(LogRecord, Durability)], seal: bool) -> Vec<TraceEntry
 
 /// The v1 acknowledgment oracle restated for v2 durable states: sealed via
 /// the v2 manifest, active via recovery plus an idempotent full-history
-/// retry whose per-(producer, epoch) decisions must survive the crash.
+/// retry, whose decision for each record must survive the crash.
 fn verify_v2_acknowledgment_oracle(
     sim: &SimStorage,
     env: &Env,
