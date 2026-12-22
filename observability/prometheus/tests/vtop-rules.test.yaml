@@ -751,3 +751,821 @@ tests:
   - eval_time: 10m
     alertname: VtopEpochHistoryBroken
     exp_alerts: []
+- name: "The seven-day soak's shape: each alert against the hour its cause began (#727)"
+  interval: 1m
+  input_series:
+  # data-1 leads for 8 hours, a planned fault moves the range to data-2, and
+  # data-1 goes for good at hour 11 (minute 660).
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x478 _x2 0x178 stale'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x479 1x179 0x300'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x960'
+  # data-3's epoch history breaks at hour 5 (minute 300): no leader connects it again.
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x478 _x2 0x178 stale'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x960'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x299 1x660'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x478 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x299 0x178 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-1"}
+    values: '_x480 0x2 1x176 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-3"}
+    values: '_x480 0x179 stale'
+  # 47 epochs in the first 11 hours, planned hourly faults included; 565 an hour after.
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '1+0.0712x660 57.4+9.4167x299'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '1+0.0712x660 57.4+9.4167x299'
+  # Every epoch after hour 11 is a promotion data-2 refuses.
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="lineage_unproven"}
+    values: '0x660 9+9.4x299'
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x960'
+  # One transition record per epoch; the snapshot stays far below its bound.
+  - series: vtop_meta_state_records{job="vtop-node",instance="meta-1:9601"}
+    values: '200+0.0712x660 256+9.4167x299'
+  - series: vtop_meta_snapshot_bytes{job="vtop-node",instance="meta-1:9601"}
+    values: '2100000x960'
+  alert_rule_test:
+  - eval_time: 290m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 290m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 290m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 290m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 290m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 302m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-3:9613
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+  - eval_time: 304m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 306m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 478m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 490m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 655m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 655m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 667m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 669m
+    alertname: VtopFencingEpochChurn
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) went through more than 30 fencing epochs in an hour"
+        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
+  - eval_time: 670m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 672m
+    alertname: VtopPromotionsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+        reason: lineage_unproven
+      exp_annotations:
+        summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so one must be repaired. For the other reasons, bring the missing replicas back. The refusing nodes' WARN lines say which replica answered what."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+  - eval_time: 672m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 672m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-3:9613
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+  - eval_time: 884m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 886m
+    alertname: VtopMetaStateGrowing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+      exp_annotations:
+        summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
+  - eval_time: 960m
+    alertname: VtopPromotionsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+        reason: lineage_unproven
+      exp_annotations:
+        summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so one must be repaired. For the other reasons, bring the missing replicas back. The refusing nodes' WARN lines say which replica answered what."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+  - eval_time: 960m
+    alertname: VtopFencingEpochChurn
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) went through more than 30 fencing epochs in an hour"
+        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
+  - eval_time: 960m
+    alertname: VtopMetaStateGrowing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+      exp_annotations:
+        summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
+  - eval_time: 960m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-3:9613
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+- name: "A healthy cluster with a planned fault every hour: 47 epochs in 11 hours, and none of the five alerts"
+  interval: 1m
+  input_series:
+  # Each hour data-2 is down for 3 minutes, and a failover refuses twice before it settles.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x659'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46 1x9 0x2 1x46'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x659'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x659'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x659'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x659'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1+0.0712x659'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '1+0.0712x659'
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x59 2x59 4x59 6x59 8x59 10x59 12x59 14x59 16x59 18x59 20x59'
+  # One record per epoch, on top of what the cluster was created with.
+  - series: vtop_meta_state_records{job="vtop-node",instance="meta-1:9601"}
+    values: '200+0.0712x659'
+  - series: vtop_meta_snapshot_bytes{job="vtop-node",instance="meta-1:9601"}
+    values: '2100000x659'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 71m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 71m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 71m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 71m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 71m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 75m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 75m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 75m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 75m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 75m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 370m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 370m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 370m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 370m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 370m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 490m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 490m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 490m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 490m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 490m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 655m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+- name: "VtopRangeShortOfReplicas: quiet when one follower restarts within the hold"
+  interval: 1m
+  input_series:
+  # Gone for 4 minutes, twice.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x60'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x9 0x3 1x15 0x3 1x26'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x60'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 32m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 34m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+- name: "An ordinary failover: quiet while the old leader is away for 3 minutes and comes back as a follower"
+  interval: 1m
+  input_series:
+  # data-1 stops at minute 10; data-2 leads from minute 11 and data-1 rejoins at 14.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x9 _x4 0x40'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x10 1x43'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x54'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x9 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x9 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-1"}
+    values: '_x11 0x2 1x40'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-3"}
+    values: '_x11 1x43'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '4x10 6x43'
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '4x10 6x43'
+  # Three refusals while it settles, then none.
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x10 3x43'
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="candidate_behind_voters"}
+    values: '0x10 1x43'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+- name: "VtopRangeShortOfReplicas: fires on what is left to spare, for each replica count"
+  interval: 1m
+  input_series:
+  # Five replicas, one follower gone: two more can still ack beyond the majority's need.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="five-a:1",topic="telemetry",range="r5a"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-a:1",follower="n0"}
+    values: '0x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-a:1",follower="n1"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-a:1",follower="n2"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-a:1",follower="n3"}
+    values: '1x30'
+  # Five replicas, two followers gone.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="five-b:1",topic="telemetry",range="r5b"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-b:1",follower="n0"}
+    values: '0x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-b:1",follower="n1"}
+    values: '0x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-b:1",follower="n2"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="five-b:1",follower="n3"}
+    values: '1x30'
+  # Two replicas, both up: nothing to spare by design, and nothing to act on.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="two-a:1",topic="telemetry",range="r2a"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="two-a:1",follower="n0"}
+    values: '1x30'
+  # Two replicas, the follower gone.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="two-b:1",topic="telemetry",range="r2b"}
+    values: '1x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="two-b:1",follower="n0"}
+    values: '0x30'
+  # A range that is not replicated exports no follower series.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="one:1",topic="telemetry",range="r1x"}
+    values: '1x30'
+  # A fenced leader whose followers now serve another.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="fenced:1",topic="telemetry",range="r3"}
+    values: '0x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="fenced:1",follower="n0"}
+    values: '0x30'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="fenced:1",follower="n1"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r5b
+      exp_annotations:
+        summary: "Range r5b (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 2 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r2b
+      exp_annotations:
+        summary: "Range r2b (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+- name: "VtopPromotionsRefused: fires for want of replicas too, across scrape gaps and a restart of the refusing node"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x9 1+2x9 _ _ 25+2x5 0+2x30'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopPromotionsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+        reason: quorum_unavailable
+      exp_annotations:
+        summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so one must be repaired. For the other reasons, bring the missing replicas back. The refusing nodes' WARN lines say which replica answered what."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+  - eval_time: 30m
+    alertname: VtopPromotionsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+        reason: quorum_unavailable
+      exp_annotations:
+        summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so one must be repaired. For the other reasons, bring the missing replicas back. The refusing nodes' WARN lines say which replica answered what."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+  - eval_time: 50m
+    alertname: VtopPromotionsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+        reason: quorum_unavailable
+      exp_annotations:
+        summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so one must be repaired. For the other reasons, bring the missing replicas back. The refusing nodes' WARN lines say which replica answered what."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+- name: "VtopPromotionsRefused: quiet when the refusals stop"
+  interval: 1m
+  input_series:
+  # Refused for six minutes while two nodes restart, then a leader.
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x9 1+5x5 26x40'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 22m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+- name: "VtopFencingEpochChurn: quiet at 30 epochs an hour, and when a replica restarts with no epoch read"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '100+0.5x180'
+  # Restarted at minute 90: it reports 0 until it has read metadata.
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '100+0.5x89 0x1 146+0.5x88'
+  # A whole cluster that restarts long after its range was created: no epoch was known an hour before.
+  - series: vtop_broker_meta_fencing_epoch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="restarted"}
+    values: '0x1 900x120'
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 61m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 62m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 70m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 95m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 150m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 155m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+  - eval_time: 175m
+    alertname: VtopFencingEpochChurn
+    exp_alerts: []
+- name: "VtopMetaStateGrowing: quiet when topics and groups are created in bulk, and on a new cluster"
+  interval: 1m
+  input_series:
+  # 3,000 records over 30 minutes, then none.
+  - series: vtop_meta_state_records{job="vtop-node",instance="meta-1:9601"}
+    values: '200x400 300+100x29 3200x600'
+  # A cluster set up two hours ago has nothing to compare with yet.
+  - series: vtop_meta_state_records{job="vtop-node",instance="meta-9:9601"}
+    values: '0+50x120'
+  alert_rule_test:
+  - eval_time: 120m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 425m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 460m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 520m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 600m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 780m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 900m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+- name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
+  interval: 1m
+  input_series:
+  - series: vtop_meta_state_records{job="vtop-node",instance="meta-1:9601"}
+    values: '400000x200'
+  - series: vtop_meta_snapshot_bytes{job="vtop-node",instance="meta-1:9601"}
+    values: '67108864x30 67108865x169'
+  alert_rule_test:
+  - eval_time: 150m
+    alertname: VtopMetaStateGrowing
+    exp_alerts: []
+  - eval_time: 153m
+    alertname: VtopMetaStateGrowing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+      exp_annotations:
+        summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
+- name: "The lab's Grafana 'Follower disconnected' expression answers for a leading candidate"
+  interval: 1m
+  input_series:
+  # Its expression, copied from vtop-alerts.yaml. data_node.rs checks that the
+  # copy, the file and what a candidate exports agree; this checks that
+  # it picks out the follower that is gone, and only while a leader reports it.
+  - series: vtop_broker_candidate_leading{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x10 0x10'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x10 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x4 0x5 stale'
+  promql_expr_test:
+  - expr: min by (follower) (vtop_broker_follower_connected) < 1
+    eval_time: 4m
+    exp_samples: []
+  - expr: min by (follower) (vtop_broker_follower_connected) < 1
+    eval_time: 8m
+    exp_samples:
+    - labels: '{follower="node-3"}'
+      value: 0
+  - expr: min by (follower) (vtop_broker_follower_connected) < 1
+    eval_time: 12m
+    exp_samples: []

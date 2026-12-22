@@ -5138,6 +5138,157 @@ mod stream_wait_tests {
         );
     }
 
+    /// A leading candidate reports its replica streams under the names a
+    /// rendered leader uses, and only while it leads (#727). Every HA range
+    /// is served by candidates, which exported no follower series at all: the
+    /// lab's "Follower disconnected" alert could not fire on one, and a range
+    /// ran a replica short for six hours with nothing on `/metrics` naming it.
+    ///
+    /// Acquire, lose, re-acquire, through the view and the collector the node
+    /// registers. A series left at 0 or 1 by a node that stopped leading
+    /// would report a stream that no longer exists, so it must be gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_exports_its_followers_while_it_leads_and_only_then() {
+        use prometheus::Encoder as _;
+
+        let leader_dir = tempfile::tempdir().unwrap();
+        let peer_dir = tempfile::tempdir().unwrap();
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (live, _stop) = live_follower(peer_dir.path()).await;
+        let (_addr, _stop_follower, follower) = live_follower_with_log(follower_dir.path()).await;
+        let config = candidate_config(leader_dir.path());
+        let dead = closed_port();
+        let peers = vec![peer(LIVE_PEER, live), peer(DEAD_PEER, dead.addr)];
+        let built = build_leader_phase(
+            &config,
+            &range(),
+            &peers,
+            roll(),
+            &MetaFencingEpoch::new(EPOCH),
+            EPOCH,
+        )
+        .await
+        .expect("the build succeeds with a quorum of streams");
+
+        let view = Arc::new(SwitchingLocalView::empty());
+        let registry = vtop_surface::Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                crate::observe::CandidateCollector::new(
+                    Arc::clone(&view) as Arc<dyn crate::observe::ReplicaObservation>,
+                    &range(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let scrape = || {
+            let mut buf = Vec::new();
+            prometheus::TextEncoder::new()
+                .encode(&registry.gather(), &mut buf)
+                .unwrap();
+            String::from_utf8(buf).unwrap()
+        };
+        let connected = |text: &str, node: Uuid| {
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix(&format!(
+                        "vtop_broker_follower_connected{{follower=\"{node}\"}} "
+                    ))
+                })
+                .map(str::to_owned)
+        };
+        let follower_series = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.contains("{follower=\""))
+                .map(str::to_owned)
+                .collect()
+        };
+
+        assert_eq!(
+            follower_series(&scrape()),
+            Vec::<String>::new(),
+            "no role installed: there are no streams to report"
+        );
+
+        for tenure in ["acquired", "re-acquired"] {
+            view.install(Arc::clone(&built.broker) as Arc<dyn CandidateSurface>);
+            // The build returned on the live peer's stream, but a session may
+            // still end and reopen; wait for the settled answer.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let text = loop {
+                let text = scrape();
+                if connected(&text, LIVE_PEER).as_deref() == Some("1") || Instant::now() > deadline
+                {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert_eq!(
+                connected(&text, LIVE_PEER).as_deref(),
+                Some("1"),
+                "{tenure}: the live peer's stream is up:\n{text}"
+            );
+            assert_eq!(
+                connected(&text, DEAD_PEER).as_deref(),
+                Some("0"),
+                "{tenure}: the dead peer is reported disconnected, not left out:\n{text}"
+            );
+            for family in [
+                "vtop_broker_follower_durable_offset",
+                "vtop_broker_follower_lag_records",
+                "vtop_broker_follower_below_catch_up_horizon",
+            ] {
+                assert!(
+                    text.lines()
+                        .any(|line| line.starts_with(&format!("{family}{{follower=\""))),
+                    "{tenure}: {family} is exported as a rendered leader exports it:\n{text}"
+                );
+            }
+
+            // Between roles, and then following another holder.
+            view.clear();
+            assert_eq!(
+                follower_series(&scrape()),
+                Vec::<String>::new(),
+                "{tenure}, then lost: a node between roles has no followers"
+            );
+            view.install(Arc::clone(&follower) as Arc<dyn CandidateSurface>);
+            assert_eq!(
+                follower_series(&scrape()),
+                Vec::<String>::new(),
+                "{tenure}, then lost: a following candidate has no followers"
+            );
+            view.clear();
+        }
+    }
+
+    /// The lab's "Follower disconnected" alert asks for a series a candidate
+    /// exports (the test above), and vtop-rules.test.yaml evaluates that same
+    /// expression over a candidate's series. This keeps the two copies equal.
+    #[test]
+    fn the_follower_disconnected_alert_reads_the_series_a_candidate_exports() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../observability");
+        let alerts: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(root.join("grafana/provisioning/alerting/vtop-alerts.yaml"))
+                .unwrap(),
+        )
+        .unwrap();
+        let rule = alerts["groups"][0]["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["uid"] == "vtop-follower-disconnected")
+            .expect("the lab ships the alert");
+        let expr = rule["data"][0]["model"]["expr"].as_str().unwrap();
+        assert_eq!(expr, "min by (follower) (vtop_broker_follower_connected)");
+        let cases =
+            std::fs::read_to_string(root.join("prometheus/tests/vtop-rules.test.yaml")).unwrap();
+        assert!(
+            cases.contains(&format!("- expr: {expr} < 1\n")),
+            "vtop-rules.test.yaml no longer evaluates the alert's expression: {expr}"
+        );
+    }
+
     /// Logs written while `run` executes on this thread, as JSON lines at
     /// INFO and above: the format and filter the binary ships.
     pub(super) fn capture_logs<T>(run: impl FnOnce() -> T) -> (T, String) {
