@@ -1821,16 +1821,16 @@ The fourth release candidate of v0.12.0, published as a GitHub pre-release: the 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
 v0.12.0-rc.4 are: see the licence change in the v0.12.0-rc.2 notes above.
 
-The theme is **the road to 1.0**. Before v0.12.0 itself: a 72-hour engine soak
-against a release candidate (#726; one has been running on v0.12.0-rc.3 since
-2026-12-11), and a full 24-hour campaign that is green with
-the fix for the metadata-leader elections that stalled in the first one (#991,
-in v0.12.0-rc.1). The A/B of group commit on a release, which decided
+The theme is **the road to 1.0**. The 72-hour engine soak passed on
+v0.12.0-rc.3 (#726), all 21 criteria. Still to come: a full 24-hour campaign
+that is green with the fix for the metadata-leader elections that stalled in
+the first one (#991, in v0.12.0-rc.1). The A/B of group commit on a release, which decided
 whether it turns on by default for the data node's quorum write (#752), has
 passed, and it is on by default from v0.12.0-rc.4 (above). Beyond v0.12.0, the criteria
 in #714 that must be met before VTOP is called anything but a prototype: the
-7-day cluster-plane soak (#727; the first has been running on v0.12.0-rc.4 since
-2026-12-11), the format freeze (#743), an independent
+7-day cluster-plane soak (#727; the first, on v0.12.0-rc.4, failed: a data node
+could not restart after a full disk, which v0.12.1 fixes, and the metadata
+nodes' memory kept growing, which is open), the format freeze (#743), an independent
 security review (#730), the runbooks completed by someone who did not write
 them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
 pilot (#738). The head-to-head throughput run against Apache Kafka stays open

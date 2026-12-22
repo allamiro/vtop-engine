@@ -205,6 +205,10 @@ without `work/` except `work/logs/` and without `release/`, compressed, with
 release being gated, whose `verdict.json` names that tag under `soaked`, is
 the gate's evidence; a run of binaries built from source is not.
 
+The verdicts of the soaks run so far are in
+[`benchmarks/soak/results`](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/soak/results).
+No release has passed the 7-day soak yet.
+
 ## Not covered
 
 - One range and one producer. Nothing here speaks to many ranges, range

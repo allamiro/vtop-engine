@@ -1,0 +1,22 @@
+{
+  "docker_version": "29.10.2 linux/amd64",
+  "docker_info": "Ubuntu 24.04.5 LTS; 4 CPUs; 16464211968 bytes memory",
+  "uname": "Linux 7.0.0-1021-aws x86_64",
+  "profile": "72h",
+  "engine_image": "vtop-engine:soak",
+  "harness": {
+    "commit": "fc3543d7bf44a367f68cde70dd3949fc41a9d64f",
+    "dirty": false
+  },
+  "engine": {
+    "source": "release",
+    "tag": "v0.12.0-rc.3",
+    "image": "ghcr.io/allamiro/vtop-engine:0.12.0-rc.3",
+    "digest": "sha256:6e194d483a0ed8b75a30db2fc043c7f55c6679704a035f296e0083eca486ee1a",
+    "pinned": "ghcr.io/allamiro/vtop-engine@sha256:6e194d483a0ed8b75a30db2fc043c7f55c6679704a035f296e0083eca486ee1a",
+    "version_label": "v0.12.0-rc.3",
+    "binary_version": "vtopctl 0.12.0-rc.3",
+    "revision": "fc3543d7bf44a367f68cde70dd3949fc41a9d64f",
+    "signature": "verified: https://github.com/allamiro/vtop-engine/.github/workflows/release.yml@refs/tags/v0.12.0-rc.3"
+  }
+}
