@@ -813,11 +813,11 @@ impl MetaLog {
     /// Read entries in `[start, end)`, re-verifying every frame checksum.
     ///
     /// Reads the frames it was asked for and nothing else (#727). Every
-    /// command is read back at least twice on every voter (openraft reads the
-    /// entry to apply, then [`super::MetaStorage::apply_through`] does), and
-    /// once more per follower on the leader. This used to read the whole
-    /// chunk file each time, so one 150-byte lease renewal allocated and
-    /// copied up to [`DEFAULT_MAX_CHUNK_BYTES`].
+    /// command is read back at least twice on every voter (the Raft layer
+    /// reads the entry to apply, then [`super::MetaStorage::apply_through`]
+    /// does), and once more per follower on the leader. This used to read the
+    /// whole chunk file each time, so one 150-byte lease renewal allocated
+    /// and copied up to [`DEFAULT_MAX_CHUNK_BYTES`].
     pub fn read_range(&self, start: u64, end: u64) -> MetaStoreResult<Vec<MetaLogEntry>> {
         if start >= end {
             return Ok(Vec::new());
