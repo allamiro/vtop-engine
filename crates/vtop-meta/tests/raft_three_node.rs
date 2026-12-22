@@ -3581,11 +3581,7 @@ async fn a_request_the_log_cannot_encode_is_refused_and_the_leader_keeps_committ
         let before = last_index(&cluster);
         let refused =
             AdminHandler::cluster_change_as(&consensus, change, request_id, &caller).await;
-        assert_eq!(
-            last_index(&cluster),
-            before,
-            "{label}: the log moved (seed={seed:#x})"
-        );
+        let after = last_index(&cluster);
         // Writes through the leader's own Raft handle: a stopped engine
         // fails here whatever the request was answered with.
         node += 1;
@@ -3602,6 +3598,7 @@ async fn a_request_the_log_cannot_encode_is_refused_and_the_leader_keeps_committ
             leader_id,
             "{label}: the leader changed"
         );
+        assert_eq!(after, before, "{label}: the log moved (seed={seed:#x})");
         match refused {
             Err(ClusterChangeFailed {
                 error: TransportError::Refused(why),
