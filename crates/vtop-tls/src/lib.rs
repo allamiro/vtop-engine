@@ -42,9 +42,10 @@ pub enum KxPolicy {
 
 /// rustls's aws-lc-rs provider with the [`KxPolicy::Offer`] key-exchange
 /// order. Pass it to each config explicitly. Never install it as the process
-/// default: more than one rustls backend is compiled in (ring comes with the
-/// opt-in Postgres client and with rcgen in tests), and a process default
-/// would also change what third-party callers get.
+/// default: it would change what third-party callers that leave the provider
+/// implicit get (sqlx's `sslmode=verify-ca` verifier is one), and a crate that
+/// turns rustls's `ring` feature on again would make the implicit choice
+/// ambiguous.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     crypto_provider_for(KxPolicy::Offer)
 }

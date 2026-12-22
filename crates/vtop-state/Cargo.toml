@@ -13,7 +13,15 @@ description = "Replay-safe SQLite and feature-gated PostgreSQL state stores for 
 test-support = []
 # The Postgres-compatible backend (Phase 3), for an HA fleet sharing one durable
 # ledger. Off by default so the single-node SQLite build pulls no Postgres deps.
-postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-webpki"]
+#
+# sqlx's TLS is rustls on aws-lc-rs, with webpki-roots as before (the same
+# trust as the ring stack it replaces). sqlx builds its own ClientConfig from
+# `rustls::crypto::aws_lc_rs::default_provider()` and takes none from us, so
+# the groups it offers are rustls's default: X25519MLKEM768, P-384, X25519,
+# P-256 on 0.23.49, pinned by tests/pg_tls_group.rs. Nothing else may turn on
+# a `tls-rustls-ring*` feature of sqlx: sqlx-core picks ring whenever one is
+# on, whatever else is.
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
 
 [dependencies]
 vtop-core = { workspace = true }
