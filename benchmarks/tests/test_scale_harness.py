@@ -5,9 +5,11 @@ runs in CI's `scale smoke` job. A refusal must exit 2 and leave no run directory
 and schema-valid (`schema.load_run`) whether its points passed or failed.
 """
 
+import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -19,7 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scale import backends, report, schema  # noqa: E402
 from scale import run as harness  # noqa: E402
 
-STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scale_vtopctl_stub.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+STUB = os.path.join(HERE, "scale_vtopctl_stub.py")
 
 
 @pytest.fixture
@@ -306,6 +309,51 @@ def test_peak_rss_unit_is_bytes_on_macos_and_kib_elsewhere():
     assert harness.rss_bytes(1000, "linux") == 1024000
 
 
+def test_a_commands_peak_does_not_begin_at_the_harness(tmp_path):
+    """In a process of its own that has held 200 MiB: a command that needs nothing still reads small."""
+    code = """if True:
+        import json, sys
+        from scale import run
+        held = bytearray(200 << 20)
+        held[::1024] = b"x" * len(held[::1024])
+        small = run.measure(["true"], 60, sys.argv[1], sys.argv[1])
+        big = run.measure([sys.executable, "-c", "b = b'x' * (100 << 20)"], 60, sys.argv[1], sys.argv[1])
+        print(json.dumps([small, big]))
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=os.path.dirname(HERE),
+    )
+    small, big = (harness.Measured(*m) for m in json.loads(done.stdout))
+    assert small.exit_code == big.exit_code == 0
+    assert 0 < small.peak_rss_bytes < 40 << 20
+    assert big.peak_rss_bytes > 100 << 20 and schema.own_peak(big._asdict(), {})
+
+
+def test_a_command_that_cannot_start_is_a_failed_step_that_says_so(tmp_path):
+    out, err = tmp_path / "out", tmp_path / "err"
+    assert harness.measure([str(tmp_path / "none")], 60, str(out), str(err)).exit_code == 127
+    assert "did not start: [Errno 2]" in err.read_text()
+
+
+def test_a_command_past_its_deadline_is_killed(tmp_path):
+    out = str(tmp_path / "out")
+    late = harness.measure(["sleep", "30"], 0.2, out, out)
+    assert late.timed_out and late.exit_code == -9 and 0.2 <= late.wall_seconds < 20
+
+
+def test_the_stores_size_is_read_without_listing_it(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "one").write_bytes(b"12345")
+    (tmp_path / "a" / "b" / "two").write_bytes(b"123")
+    (tmp_path / "a" / "link").symlink_to(tmp_path / "a" / "one")
+    (tmp_path / "a" / "loop").symlink_to(tmp_path / "a")
+    assert backends.tree_size(str(tmp_path)) == (2, 8)
+
+
 def test_output_parsers_read_the_engine_lines(tmp_path):
     out = tmp_path / "out"
     out.write_text(
@@ -368,6 +416,7 @@ def test_a_clean_run_is_complete_and_draws_rows(tmp_path, vtopctl, monkeypatch):
         (i, step) for i in (0, 1) for step in schema.STEPS_ORDER
     }
     assert all(s["outcome"] == "ok" and s["peak_rss_bytes"] > 0 for s in loaded["steps"])
+    assert all(s["floor_rss_bytes"] > 0 for s in loaded["steps"])
     assert harness.check(run_dir) == 0
     assert not os.listdir(tmp_path / "work"), "the work directories are removed after the run"
     rows = report.rows_for(loaded)

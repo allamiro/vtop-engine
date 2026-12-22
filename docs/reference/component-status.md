@@ -207,7 +207,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`, `production` at 1.0: the evidence tooling for the promise; tested against MinIO and local stores only.
 - **Tests and CI:** `crates/vtop-cli/tests/integration_scrub.rs`, `verification_receipts.rs`, `live_s3_verification_receipts.rs`, `size_only_verification.rs`, `verification_class.rs`.
-- **Open criteria:** B1 (partial in the release gate, held by #741); scrub and audit cost is measured up to 100,000 files on a SQLite ledger and a local store (E5, #736; PR #1047, [Sizing](../operate/sizing.md)); at 1,000,000 files the archive ran out of memory before either could run.
+- **Open criteria:** B1 (partial in the release gate, held by #741); scrub and audit cost is measured up to 100,000 files on a SQLite ledger with a local and with an S3 store (MinIO), and on a PostgreSQL ledger with a local store, never over a network (E5, #736; [Sizing](../operate/sizing.md)); at 1,000,000 files the archive ran out of memory before either could run.
 - **Data-safety bugs:** #64 (strong verification passing on metadata), fixed.
 - **Docs:** `operate/scrub-and-audit.md`; size-only verification is documented as an opt-out that accepts same-size corruption.
 

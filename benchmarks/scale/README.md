@@ -17,8 +17,9 @@ builds engine code.
 
 After the archive the ledger's row count and file sizes (`state.db` and its WAL) and the store's files and
 bytes are recorded. Peak memory is `wait4`'s `ru_maxrss` for the process: the kernel's own peak, not a sample.
-Linux carries that peak over from the harness that started the process, so a command that needs less than the
-harness's own memory (about 30 MiB) reads as about 30 MiB: read the smallest figures as "at most".
+Linux counts it from no less than the peak of the process that forked the command, so each command is started by a
+small process of its own (`spawn.py`), whose peak of a few MB is recorded beside it (`floor_rss_bytes`). The page
+gives a figure that is not clearly above that as "at most".
 A step is `ok` only if it exits 0 and its output shows it did its whole job (every source discovered, every
 file committed to its end, an idle pass that reports `no records available`, every file's source unit audited,
 every committed batch scrubbed), and its stderr reports no read that failed; otherwise it is a `failed` row with

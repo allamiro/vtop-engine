@@ -340,8 +340,8 @@ The limits that matter most when evaluating it:
   it. A group's membership is not carried across a failover; its members
   rejoin.
 - **Not built yet:** public-key manifest signatures. **Not measured yet:**
-  file count and data volume at scale; the harness that measures them up to a
-  million files is built, and no run is committed
+  a million files archived to their end. The committed runs reach 100,000
+  files; the one that tried a million (v0.12.0-rc.4) ran out of memory
   ([sizing](docs/operate/sizing.md)).
 
 Data-safety bugs were still being found as late as December 2026; each one is

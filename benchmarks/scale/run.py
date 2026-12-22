@@ -72,13 +72,13 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -369,19 +369,12 @@ class Measured(NamedTuple):
     user_cpu_seconds: float
     sys_cpu_seconds: float
     timed_out: bool
+    floor_rss_bytes: int = 0
 
 
 def rss_bytes(ru_maxrss: int, system: str = sys.platform) -> int:
     """`ru_maxrss` is bytes on macOS and KiB on Linux and the BSDs."""
     return ru_maxrss if system == "darwin" else ru_maxrss * 1024
-
-
-def _kill(pid: int, fired: list[bool]) -> None:
-    fired.append(True)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
 # Removed from every measured process's environment, and recorded in the run's conditions. RUST_LOG would
@@ -397,28 +390,55 @@ def _child_env(environ: dict[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in environ.items() if k != "RUST_LOG" and not k.startswith(("VTOP_", "OTEL_"))}
 
 
-def reap(pid: int, timeout: float) -> tuple[int, Any, bool]:
-    """wait4 the child, SIGKILLing it at the deadline: (wait status, rusage, timed out)."""
-    fired: list[bool] = []
-    timer = threading.Timer(timeout, _kill, (pid, fired))
-    timer.daemon = True
-    timer.start()
-    try:
-        _, status, usage = os.wait4(pid, 0)
-    finally:
-        timer.cancel()
-    return status, usage, bool(fired)
+class Command:
+    """A measured command, started by spawn.py so that its peak RSS does not begin at this process's."""
+
+    def __init__(self, argv: list[str], stdout_path: str, stderr_path: str):
+        helper = [sys.executable, "-I", "-S", os.path.join(os.path.dirname(os.path.abspath(__file__)), "spawn.py")]
+        # Unbuffered, so that select() sees every line that has not been read.
+        self._helper = subprocess.Popen(
+            [*helper, stdout_path, stderr_path, *argv], stdout=subprocess.PIPE, bufsize=0, env=_child_env()
+        )
+        self.pid = int(self._line()[0])
+        self.start = time.monotonic()
+
+    def _line(self) -> list[str]:
+        words = self._helper.stdout.readline().split()
+        if not words:
+            raise RuntimeError(f"spawn.py ended before its command did (exit {self._helper.wait()})")
+        return [word.decode() for word in words]
+
+    def ended(self, timeout: float) -> bool:
+        """Whether the command ends within `timeout` seconds."""
+        return bool(select.select([self._helper.stdout], [], [], max(0.0, timeout))[0])
+
+    def signal(self, number: int) -> None:
+        try:
+            os.kill(self.pid, number)
+        except ProcessLookupError:
+            pass
+
+    def measured(self, timeout: float) -> Measured:
+        """Wait for the end, with a SIGKILL after `timeout` seconds."""
+        timed_out = not self.ended(timeout)
+        if timed_out:
+            self.signal(signal.SIGKILL)
+        status, wall, peak, user, system, floor = self._line()
+        with self._helper:
+            pass  # closes the pipe and reaps the helper, which has nothing left to do
+        return Measured(
+            os.waitstatus_to_exitcode(int(status)),
+            float(wall),
+            rss_bytes(int(peak)),
+            float(user),
+            float(system),
+            timed_out,
+            rss_bytes(int(floor)),
+        )
 
 
 def measure(argv: list[str], timeout: float, stdout_path: str, stderr_path: str) -> Measured:
-    with open(stdout_path, "wb") as out, open(stderr_path, "wb") as err:
-        start = time.monotonic()
-        proc = subprocess.Popen(argv, stdout=out, stderr=err, env=_child_env())
-        status, usage, timed_out = reap(proc.pid, timeout)
-        wall = time.monotonic() - start
-    code = os.waitstatus_to_exitcode(status)
-    proc.returncode = code
-    return Measured(code, wall, rss_bytes(usage.ru_maxrss), usage.ru_utime, usage.ru_stime, timed_out)
+    return Command(argv, stdout_path, stderr_path).measured(timeout)
 
 
 def poll_seconds(files: int) -> float:
@@ -443,49 +463,36 @@ def archive(
     """`vtopctl run` until every file is committed to its end, then SIGTERM. (measured, detail, ok)."""
     interval = max(ledger.min_poll_seconds, poll_seconds(files))
     covered = 0
-    with open(stdout_path, "wb") as out, open(stderr_path, "wb") as err:
-        start = time.monotonic()
-        proc = subprocess.Popen(
-            [binary, "--log-level", LOG_LEVEL, "run", "--config", cfg], stdout=out, stderr=err, env=_child_env()
-        )
-        done_at = None
-        early = None
-        while True:
-            pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-            if pid == proc.pid:
-                early = (status, usage)
-                break
-            covered = ledger.covered(file_bytes)
-            now = time.monotonic()
-            # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
-            # over the ledger) can run past it.
-            if covered >= files and now - start <= timeout:
-                done_at = now
-                break
-            if now - start >= timeout:
-                break
-            # Never sleep past the deadline, so the last poll is at the deadline and not up to an interval after.
-            time.sleep(min(interval, timeout - (now - start)))
-        stop_seconds = 0.0
-        if early is None:
-            stopping = time.monotonic()
-            try:
-                os.kill(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            status, usage, killed = reap(proc.pid, shutdown_timeout)
-            stop_seconds = time.monotonic() - stopping
-        else:
-            status, usage = early
-            killed = False
-        end = time.monotonic()
-    code = os.waitstatus_to_exitcode(status)
-    proc.returncode = code
-    wall = (done_at if done_at is not None else end) - start
-    measured = Measured(
-        code, wall, rss_bytes(usage.ru_maxrss), usage.ru_utime, usage.ru_stime, done_at is None and early is None
+    command = Command([binary, "--log-level", LOG_LEVEL, "run", "--config", cfg], stdout_path, stderr_path)
+    start = command.start
+    done_at = None
+    early = False
+    while True:
+        if command.ended(0):
+            early = True
+            break
+        covered = ledger.covered(file_bytes)
+        now = time.monotonic()
+        # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
+        # over the ledger) can run past it.
+        if covered >= files and now - start <= timeout:
+            done_at = now
+            break
+        if now - start >= timeout:
+            break
+        # Never sleep past the deadline, so the last poll is at the deadline and not up to an interval after.
+        time.sleep(min(interval, timeout - (now - start)))
+    stopping = time.monotonic()
+    if not early:
+        command.signal(signal.SIGTERM)
+    measured = command.measured(shutdown_timeout)
+    stop_seconds = time.monotonic() - stopping
+    code, killed = measured.exit_code, measured.timed_out
+    measured = measured._replace(
+        wall_seconds=done_at - start if done_at is not None else measured.wall_seconds,
+        timed_out=done_at is None and not early,
     )
-    if early is not None:
+    if early:
         return (
             measured,
             (
@@ -720,6 +727,7 @@ def measure_point(
                 "outcome": outcome,
                 "wall_seconds": f"{m.wall_seconds:.3f}" if m else "",
                 "peak_rss_bytes": m.peak_rss_bytes if m else "",
+                "floor_rss_bytes": m.floor_rss_bytes if m else "",
                 "user_cpu_seconds": f"{m.user_cpu_seconds:.3f}" if m else "",
                 "sys_cpu_seconds": f"{m.sys_cpu_seconds:.3f}" if m else "",
                 "exit_code": "" if m is None or m.exit_code is None else m.exit_code,
@@ -898,7 +906,8 @@ def environment(
             "log_level": LOG_LEVEL,
             "archive_timeout_seconds": the_plan["archive_timeout_seconds"],
             "step_timeout_seconds": the_plan["step_timeout_seconds"],
-            "peak_rss": "wait4 ru_maxrss: the process's own peak resident set, as the kernel counted it",
+            "peak_rss": "wait4 ru_maxrss: the process's peak resident set as the kernel counted it, never less than "
+            "that of the process that forked it (floor_rss_bytes)",
             "child_env_removed": CHILD_ENV_REMOVED,
             **(
                 {
