@@ -808,6 +808,9 @@ tests:
   - eval_time: 290m
     alertname: VtopEpochHistoryBroken
     exp_alerts: []
+  - eval_time: 301m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
   - eval_time: 302m
     alertname: VtopEpochHistoryBroken
     exp_alerts:
@@ -821,6 +824,16 @@ tests:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
         description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+  - eval_time: 303m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 304m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
