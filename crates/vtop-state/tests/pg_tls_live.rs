@@ -46,7 +46,7 @@ struct Live {
 
 fn live() -> Option<Live> {
     let upstream = std::env::var("VTOP_TEST_POSTGRES_TLS_UPSTREAM").ok()?;
-    let upstream = upstream.parse().unwrap_or_else(|e| {
+    let upstream: SocketAddr = upstream.parse().unwrap_or_else(|e| {
         panic!("VTOP_TEST_POSTGRES_TLS_UPSTREAM={upstream:?} is not an IP address and port: {e}")
     });
     let ca = std::env::var("VTOP_TEST_POSTGRES_TLS_CA")
@@ -60,7 +60,7 @@ fn live() -> Option<Live> {
     })
 }
 
-fn url(host: &str, port: u16, ca: &str) -> String {
+fn pg_url(host: &str, port: u16, ca: &str) -> String {
     format!(
         "postgres://vtop:vtop@{host}:{port}/vtop?sslmode=verify-full&sslrootcert={ca}&hostaddr=127.0.0.1"
     )
@@ -85,7 +85,7 @@ async fn a_real_server_negotiates_the_expected_group_with_the_hybrid_group_offer
         .await
         .expect("start the sniffer");
     let port = sniffer.local_addr().port();
-    let url = url(HOST, port, &live.ca);
+    let url = pg_url(HOST, port, &live.ca);
 
     // DDL over TLS, then the engine's own open (connect and schema check)
     // and a read.
@@ -149,7 +149,7 @@ async fn a_real_server_negotiates_the_expected_group_with_the_hybrid_group_offer
     }
 
     // The same server under another name: verify-full must refuse it.
-    let wrong = url("wrong.vtop.test", port, &live.ca);
+    let wrong = pg_url("wrong.vtop.test", port, &live.ca);
     let refused = vtop_state::connect_state_store_with_deadline(&wrong, WAIT).await;
     let message = match refused {
         Ok(_) => panic!("a certificate for {HOST} was accepted for wrong.vtop.test"),
