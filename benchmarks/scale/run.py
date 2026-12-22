@@ -537,7 +537,10 @@ def judge(step: str, m: Measured, stdout_path: str, files: int, committed_rows: 
         # With every file committed, the pass must find nothing; a batch here means the archive was not done.
         if idle(stdout_path):
             return True, "nothing new to archive"
-        return False, "the pass did not report `no records available`: it found work after the archive"
+        return False, (
+            "the pass did not report `no records available`: it found work after the archive, or could not "
+            "read a source"
+        )
     if step in ("audit_coverage", "audit_coverage_storage"):
         got = audit_summary(stdout_path)
         if got is None:

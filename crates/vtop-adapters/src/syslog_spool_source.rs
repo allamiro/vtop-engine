@@ -72,6 +72,8 @@ pub struct SyslogSpoolSource {
     cuts: HashMap<String, std::collections::BTreeMap<u64, (u64, Option<u64>)>>,
     /// Windows a read could not rebuild as cut, for the engine to count.
     refused_cuts: Vec<RefusedCut>,
+    /// See [`Self::take_unfinished`].
+    unfinished: std::collections::HashSet<String>,
 }
 
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
@@ -84,7 +86,15 @@ impl SyslogSpoolSource {
             cursors: HashMap::new(),
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
+            unfinished: Default::default(),
         }
+    }
+
+    /// The spools read since the last call, but not on as far as one read may
+    /// go: the read on past a cut failed (#736). A read of the spool with a
+    /// whole budget tells whether it can be read.
+    pub fn take_unfinished(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.unfinished)
     }
 
     /// The windows a read could not rebuild as cut since the last call (#626).
@@ -185,6 +195,7 @@ impl SyslogSpoolSource {
                 Err(failed) => {
                     let error = self.apply_failed_read(path, failed);
                     tracing::debug!(path, error = %error, "read after a cut failed; retried next pass");
+                    self.unfinished.insert(path.to_string());
                     return;
                 }
             }

@@ -103,7 +103,7 @@ fn kafka_client_never_auto_commits() {
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
-use vtop_adapters::base::{DiscoveredSource, SourceAdapter};
+use vtop_adapters::base::{AdapterReadReport, DiscoveredSource, SourceAdapter, SourceReadOutcome};
 use vtop_adapters::KafkaSource;
 use vtop_core::types::{ProgressMarker, TelemetryFormat};
 
@@ -2192,10 +2192,61 @@ impl OffsetWatch {
 }
 
 /// The Kafka adapter, but its next `failures` source commits fail - a group
-/// coordinator that is unavailable, say.
+/// coordinator that is unavailable, say - and `then` happens after the first
+/// read pass that returns records.
 struct FailingCommits {
     inner: Box<dyn vtop_adapters::SourceAdapter>,
     failures: usize,
+    then: Then,
+    /// Read passes, from that first one on.
+    passes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+enum Then {
+    GoOn,
+    /// The topic's log loses every record below the offset, as retention
+    /// would delete them.
+    LoseBelow(String, i64),
+    /// No later pass delivers anything.
+    Silence,
+}
+
+const SOURCE: vtop_core::types::SourceType = vtop_core::types::SourceType::Kafka;
+
+/// Have `then` happen once `engine` has read records; the count of its read
+/// passes from that one on.
+fn after_the_first_read(
+    engine: &mut vtop_cli::Engine,
+    then: Then,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    let passes = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+    let inner = engine.adapters.remove(&SOURCE).unwrap();
+    let adapter = FailingCommits {
+        inner,
+        failures: 0,
+        then,
+        passes: passes.clone(),
+    };
+    engine.adapters.insert(SOURCE, Box::new(adapter));
+    passes
+}
+
+/// Delete the records of partition 0 of `topic` below `offset`.
+async fn delete_below(topic: &str, offset: i64) {
+    use rdkafka::admin::{AdminClient, AdminOptions};
+    use rdkafka::{Offset, TopicPartitionList};
+    let admin: AdminClient<_> = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-admin"))
+        .unwrap()
+        .create()
+        .expect("admin client");
+    let mut below = TopicPartitionList::new();
+    below
+        .add_partition_offset(topic, 0, Offset::Offset(offset))
+        .unwrap();
+    admin
+        .delete_records(&below, &AdminOptions::new())
+        .await
+        .expect("delete_records");
 }
 
 #[async_trait::async_trait]
@@ -2222,10 +2273,40 @@ impl vtop_adapters::SourceAdapter for FailingCommits {
         max_records: usize,
         max_bytes: usize,
         max_wait: std::time::Duration,
-    ) -> Result<vtop_adapters::base::AdapterReadReport, vtop_core::errors::VtopError> {
-        self.inner
+    ) -> Result<AdapterReadReport, vtop_core::errors::VtopError> {
+        use std::sync::atomic::Ordering;
+        let begun = self.passes.load(Ordering::SeqCst) > 0;
+        if begun {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+        }
+        if begun && matches!(self.then, Then::Silence) {
+            let outcomes = (0..sources.len()).map(|source_index| SourceReadOutcome {
+                source_index,
+                result: Ok(Vec::new()),
+            });
+            return Ok(AdapterReadReport {
+                outcomes: outcomes.collect(),
+                productive_ms: 0,
+                empty_ms: 0,
+                failed_ms: 0,
+                retention_lost: Vec::new(),
+            });
+        }
+        let report = self
+            .inner
             .read_all_batch_candidates(sources, max_records, max_bytes, max_wait)
-            .await
+            .await?;
+        let read = |o: &SourceReadOutcome| {
+            let reads = o.result.as_ref();
+            reads.is_ok_and(|reads| reads.iter().any(|r| !r.is_empty()))
+        };
+        if !begun && report.outcomes.iter().any(read) {
+            self.passes.store(1, Ordering::SeqCst);
+            if let Then::LoseBelow(topic, offset) = &self.then {
+                delete_below(topic, *offset).await;
+            }
+        }
+        Ok(report)
     }
     async fn commit_progress(
         &mut self,
@@ -2285,7 +2366,12 @@ async fn a_failed_kafka_commit_is_retried_by_a_later_pass_and_never_moves_the_gr
     let inner = engine.adapters.remove(&SourceType::Kafka).unwrap();
     engine.adapters.insert(
         SourceType::Kafka,
-        Box::new(FailingCommits { inner, failures: 1 }),
+        Box::new(FailingCommits {
+            inner,
+            failures: 1,
+            then: Then::GoOn,
+            passes: Default::default(),
+        }),
     );
     let mut watch = OffsetWatch::default();
 
@@ -2827,8 +2913,6 @@ async fn a_replay_whose_range_the_log_no_longer_holds_is_refused_and_read_on() {
 #[tokio::test]
 #[ignore = "requires a running Kafka broker"]
 async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused() {
-    use rdkafka::admin::{AdminClient, AdminOptions};
-    use rdkafka::{Offset, TopicPartitionList};
     let (topic, _cleanup) = fresh_topic("expired_rebuild", 20).await;
     let dir = tempfile::tempdir().unwrap();
     let db = format!("sqlite://{}", dir.path().join("state.db").display());
@@ -2839,26 +2923,7 @@ async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused
     assert_eq!(end, 19);
 
     engine.config.batching.max_records = 10;
-    let held = through_warm_up!(
-        "a read pass",
-        engine
-            .process_once(vtop_core::types::SourceType::Kafka)
-            .await
-    );
-    assert!(held.is_empty(), "half the window is held: {held:?}");
-
-    let admin: AdminClient<_> = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-admin"))
-        .unwrap()
-        .create()
-        .expect("admin client");
-    let mut below = TopicPartitionList::new();
-    below
-        .add_partition_offset(&topic, 0, Offset::Offset(20))
-        .unwrap();
-    admin
-        .delete_records(&below, &AdminOptions::new())
-        .await
-        .expect("delete_records");
+    let passes = after_the_first_read(&mut engine, Then::LoseBelow(topic.clone(), 20));
     let refused = || {
         vtop_core::telemetry::init()
             .unwrap()
@@ -2867,6 +2932,8 @@ async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused
             .get()
     };
     let before = refused();
+    // The first pass reads half the window, the log then loses the rest, and
+    // the second finds that out: all in one call.
     let committed = commit_through(&mut engine, 9).await;
     assert_eq!(
         committed
@@ -2879,6 +2946,70 @@ async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused
     assert_ne!(committed[0].2, orphan, "it is not the failed window");
     assert_eq!(mock.version_count(&orphan), 1, "the orphan is untouched");
     assert!(refused() > before, "the bound is counted refused");
+    assert!(passes.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(engine.ranges_unfinished(&SOURCE), 0, "nothing is held");
+}
+
+/// #736, against a live broker: the limits were lowered to ten records after
+/// the window `[0, 19]` failed. One `process_once` reads on until the window is
+/// whole, and resolves to the object the failed attempt left. Before, it read
+/// half, and `vtopctl process-once` dropped that half at exit, on every run.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn one_process_once_rebuilds_a_window_that_takes_two_reads() {
+    let (topic, _cleanup) = fresh_topic("two_read_rebuild", 20).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite://{}", dir.path().join("state.db").display());
+    let group = unique_group("two-read-rebuild");
+    let mut engine = engine_on(&db, dir.path(), &topic, &group).await;
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+    let (start, end, orphan) = fail_first_window(&mut engine, &mock).await;
+    assert_eq!((start, end), (0, 19));
+
+    engine.config.batching.max_records = 10;
+    let out = through_warm_up!("the rebuild", engine.process_once(SOURCE).await);
+    let whole: Vec<_> = out.iter().map(|o| o.record_count).collect();
+    assert_eq!(whole, [20], "one batch, not two halves: {out:?}");
+    // A coordinator still warming up refuses the first commit; the next pass
+    // makes it.
+    let committed = commit_through(&mut engine, 19).await;
+    assert_eq!(committed, [(0, 19, orphan.clone())]);
+    assert_eq!(mock.version_count(&orphan), 1, "which was not put again");
+}
+
+/// #736, against a live broker: half of a failed window is read again and the
+/// partition then delivers nothing. The run ends, commits no part of the
+/// window and counts it as unfinished; the next process archives it once,
+/// under the object the failed attempt left.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_rebuild_whose_partition_goes_silent_ends_and_is_archived_by_the_next_run() {
+    let (topic, _cleanup) = fresh_topic("silent_rebuild", 20).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = format!("sqlite://{}", dir.path().join("state.db").display());
+    let group = unique_group("silent-rebuild");
+    let mut engine = engine_on(&db, dir.path(), &topic, &group).await;
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+    let (_, end, orphan) = fail_first_window(&mut engine, &mock).await;
+    assert_eq!(end, 19);
+
+    engine.config.batching.max_records = 10;
+    let passes = after_the_first_read(&mut engine, Then::Silence);
+    let out = through_warm_up!("the silent run", engine.process_once(SOURCE).await);
+    assert!(out.is_empty(), "half a window is not archived: {out:?}");
+    assert_eq!(engine.ranges_unfinished(&SOURCE), 1, "and it is said");
+    let passes = passes.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(passes, 2, "it does not wait for the partition");
+    assert!(committed_kafka(&engine).await.is_empty());
+    drop(engine);
+
+    let mut next = engine_on(&db, dir.path(), &topic, &group).await;
+    next.config.batching.max_records = 10;
+    next.backend = mock.clone();
+    next.recover().await.expect("recovery");
+    let committed = commit_through(&mut next, 19).await;
+    assert_eq!(committed, [(0, 19, orphan.clone())]);
+    assert_eq!(mock.version_count(&orphan), 1, "which was not put again");
 }
 
 /// Review of #626 PR 3, against a live broker: `batching.max_bytes` is

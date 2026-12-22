@@ -43,6 +43,102 @@ Only `VERIFIED → SOURCE_COMMITTED` reaches the commit. Transitions such as
 | **File** | path, inode, byte range | Reads append-only files line-oriented, or whole-file for binary/compressed sources (`whole_file`). Partial trailing lines are not committed. Replay resumes from the last safe byte offset. A whole-file read archives the file as far as it has been written, and bytes added later go into further objects for the later ranges, so files should be dropped atomically (written elsewhere on the same filesystem, then renamed into place); a file larger than `batching.max_bytes` is refused. |
 | **Syslog spool** | spool ID, byte range | Treats rsyslog or syslog-ng spool files as append-only inputs. External collectors own syslog delivery; VTOP owns batching, upload, verification, replay, and commit safety. |
 
+A file source reads at most 4,096 files with new data in one pass, counting
+the files whose batches are still buffered or in flight, and only while their
+bytes, with the bytes buffered and in flight, fit in
+`batching.max_concurrent_batches` times `batching.max_bytes`; it always reads
+at least one. A read that returns no records (a file whose last line has no
+newline yet, a whole file over `max_bytes`, a read that fails) gives its slot
+back, and files are taken in the order their reads start. Every pass still
+looks over every matched file (a file found unchanged costs a `stat`, not a
+read), and the files over the bound are read by later passes, starting where
+the last pass stopped, so a backlog of many small files is archived a slice at
+a time instead of being held in memory all at once. While files are left
+for later passes, each pass seals the files it took in at once instead of
+holding them for `batching.max_batch_age_seconds`; buffers that the pass went
+on filling keep to their thresholds.
+
+`vtopctl process-once` reads every file that is there when it starts once,
+each up to `batching.max_records` and `batching.max_bytes`. Over a larger
+backlog than one pass takes in it makes several: each later pass reads only
+the files the one before left, once the batches of that one have settled, and
+says how many at INFO. Files added meanwhile are left to the next run, so it
+ends however fast they come. A batch that fails is reported and does not end
+the run; its file is read again by the next run. A range that failed earlier
+is read on until it is rebuilt whole, also when that takes several reads.
+Stopped by a signal, it keeps what it has committed, and the next run goes on
+from there. To drain, run it until it prints `no records available`, or use
+`vtopctl run`.
+
+Do not run a large `process-once` over files that are being rotated. Over a
+backlog of several passes the last files are read long after the run listed
+them, and a file renamed by then to a name that no pattern matches is not
+archived. Stop the writers first, or rotate to names that the patterns match:
+such a file is read under its new name, by this run or the next. The same holds
+for `vtopctl run` while it works off a backlog.
+
+Both check for it. When a file left for a later pass has been replaced or cut
+short by its turn, what is at the path now is read. The file that was there is
+looked for by its inode among everything the patterns match. If it is not
+found, the log names the path at WARN with that inode (`changed before its turn
+to be read`), and `process-once` counts it as a source that could not be read.
+To find the file, search for the inode (`find DIR -inum N`), and add a pattern
+that matches its new name. In one pass 100 such files are named at WARN and the
+rest at DEBUG. When nothing is at the path any more, `process-once` counts it
+as a source that could not be read, also when the file has a new name that the
+patterns match; the next run reads it there.
+
+A file that was cut short is always named, also after a rotation by
+`copytruncate` whose copy a pattern matches and which is archived from that
+copy: the check cannot tell. Two cases are not detected: a file rewritten in
+place that is no shorter than before, and a deleted file whose inode the
+filesystem gave to a new file, under any name the patterns match, that is no
+shorter.
+
+For files and spools it prints that line only when every one it found was read
+and none had anything new. Otherwise it prints what it could not do, and still
+exits 0:
+
+- How many sources could not be read. The log names each at WARN (`skipping
+  this cycle`) with the reason.
+- How many ranges that failed earlier their source would not give again, such
+  as a file deleted since. The log names each at ERROR (`will not be
+  re-read`). Every later run says so again: no run can archive them.
+- How many ranges that failed earlier were read again only in part. No part of
+  them is archived, and the next run reads them again from their start. For
+  Kafka that can be enough: a partition that delivered nothing within
+  `batching.source_poll_wait_ms` ends the read. If the next run stops there
+  too, the WARN for that source in the log says why: if a record is longer than
+  `batching.max_bytes`, set the limit back to what it was when the range
+  failed.
+- How many files were left for the next run.
+- How many batches were not committed, each also printed with
+  `committed=false`. The next run reads their ranges again if the source still
+  has them.
+
+These lines come last, after the batches. With `--json` they go to stderr, and
+stdout stays an array of batches. If the run ends in an error, such as a state
+store that refuses a write, it exits non-zero after it has tried every file,
+and prints the batches that settled and these lines before the error; with
+`--json` all of that goes to stderr and stdout is empty.
+
+An empty array does not mean that nothing is left. When something is, the log
+has one WARN event with the counts in `sources_not_read`,
+`ranges_not_handed_back`, `ranges_unfinished`, `files_left` and
+`batches_not_committed`.
+
+It cannot report what its patterns do not reach, and prints `no records
+available` all the same: a directory that the engine may not list or enter, a
+link whose target is gone, a path whose metadata cannot be read (an I/O error,
+a stale network mount), a share that is not mounted. Nor does it report a last
+line with no newline yet.
+
+For Kafka the line says less: one poll got no record within
+`batching.source_poll_wait_ms`. A slow broker, or a partition left out for now
+(a WARN in the log), looks the same. Whether a topic is drained is told by the
+lag of the consumer group (`sources.kafka.consumer_group`), as
+[`VtopSourceLagGrowing`](../operate/runbooks.md#vtopsourcelaggrowing) reads it.
+
 ## Format detection
 
 When a stream does not explicitly define a format in

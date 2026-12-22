@@ -66,8 +66,8 @@ export AWS_REGION=us-east-1
 vtopctl process-once --source file --config /etc/vtop/config.yaml
 ```
 
-`process-once` runs one cycle and archives what it read, so you can watch each
-step in the log: `object_uploaded`, `manifest_uploaded`,
+`process-once` reads each file once, archives what it read, and exits, so you
+can watch each step in the log: `object_uploaded`, `manifest_uploaded`,
 `verification_passed`, then `source_committed`.
 
 ## 4. Prove it worked
