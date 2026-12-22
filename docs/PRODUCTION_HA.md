@@ -1644,7 +1644,14 @@ Short procedures now; expand into a full ops runbook before go-live.
      answer can count in an election. If D's offset does not move, because
      retention has removed the start of the log, stop D and rebuild it from
      the new leader with `vtopctl node repair ... --seal-tail`, as on that
-     page. **To replace a member that is down or lost its disk, remove it
+     page. **If no new leader appears within a few lease lifetimes of the
+     record, restart the old leader with the new set at once** and do not wait
+     for D. It has every acknowledged record, so it leads and fills D. From two
+     replicas to three this is likely under load: the old leader then holds
+     records the follower has not received, the follower cannot win without
+     D's vote, and an empty D has none there. From three to four it can happen
+     if a replica did not answer the last promotion before the record, because
+     it was down or its disk was full. **To replace a member that is down or lost its disk, remove it
      first and add D after that.** The change starts an election, and an empty
      D may not count in it: never when the new set has an odd size, and in an
      even one only beside enough old members that are up and hold records. If
@@ -1658,11 +1665,7 @@ Short procedures now; expand into a full ops runbook before go-live.
      made. Keep the window short - restart the followers and record the set
      in one sitting. **From one replica to two there is no follower yet**, and
      D, being empty, cannot win: restart the old leader with the new set as
-     soon as the record is made. It leads again and fills D. **From two
-     replicas to three, do the same if no new leader appears within a few
-     lease lifetimes**, and do not wait for D to catch up: if the old leader
-     holds records the follower had not received yet, as it does under load,
-     the follower cannot win without D's vote, and an empty D has none.
+     soon as the record is made. It leads again and fills D.
   3. The next change is refused until the range has been led under the
      current set with its leader's whole log on a majority of it - checked
      from the promotion's recorded quorum. If a promotion happened while its

@@ -511,9 +511,9 @@ and `vtop_broker_campaign_withheld` is 1.
 ### A pair with one empty replica
 
 In a range of two replicas nobody else can come back. If the pair is recorded in
-metadata (`vtopctl meta set-replica-set`) and has been led since, the replica that
-kept its disk leads again by itself. If it is not recorded, the range waits, where
-v0.12.1 elected that replica.
+metadata (`vtopctl meta set-replica-set`) and has been [led
+since](#led-with-the-whole-log), the replica that kept its disk leads again by
+itself. If it is not, the range waits, where v0.12.1 elected that replica.
 
 A pair acknowledges a record only when both replicas have it on disk. So the
 replica that kept its disk holds every acknowledged record, and `vtopctl node
@@ -535,6 +535,15 @@ empty replica has caught up, record the pair with `set-replica-set`, and restart
 the leader once so that the range has been led under it: the next lost disk then
 needs no override.
 
+#### Led with the whole log
+
+The range has been led under a set once there was a promotion after the set was
+recorded, in which a majority of the set held every record the new
+leader held. One promotion under load may not be enough: if the follower was one
+record behind at that moment, it does not count. Wait until the follower has
+caught up and restart the leader, so that the next promotion shows it. `vtopctl
+meta set-replica-set` asks for the same before it accepts the next change.
+
 ### What is still not covered
 
 - A replica that holds some records again: one that is being refilled, a
@@ -544,11 +553,9 @@ needs no override.
   boundary an earlier promotion recorded in metadata, or from a committed offset
   a leader sent it. A range that has had only its first leader, whose remaining
   replicas saw no committed offset, looks like a new range.
-- One case after a member was added to a set of odd size, so that the set is now
-  even: the empty replica is an old member, and it did not answer the last
-  promotion before the change either, for example because it was down or because
-  its disk was full. It is taken for the new member until the range has been led
-  under the new set.
+- A range whose recorded set was reduced to the empty replica itself. It has
+  nobody to ask, so it leads with nothing. Do not remove the replica that holds
+  the records, even while it is down.
 - An election in which the candidate still runs v0.12.1 or older. The candidate
   applies the rule, so it applies on each data node as soon as that node is
   upgraded.
@@ -559,8 +566,20 @@ A replica that is empty because it never received a record is
 treated the same, since it cannot tell. So with three replicas, one down and one
 empty, the third does not lead, even if it was the last leader. In a set of two
 or four replicas that is [recorded in metadata](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
-and has been led since, one empty replica does count, because the election then
-still finds every acknowledged record. If the set is not recorded, it does not.
+and has been [led since](#led-with-the-whole-log), one empty replica does count,
+because the election then still finds every acknowledged record. If the set is not
+recorded, it does not.
+
+A range that has just grown can wait too, because the new replica is empty:
+
+- from two replicas to three, if the old leader holds a record its follower had
+  not received, or is down;
+- from three to four, if fewer than two of the replicas that answered the last
+  promotion before the change (`vtopctl meta transitions` lists them) are up and
+  hold no more than the candidate. A replica can be missing there because it was
+  down or because its disk was full.
+
+In both cases [restart the old leader with the new set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures).
 
 ## What not to do
 

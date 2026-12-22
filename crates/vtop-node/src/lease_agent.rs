@@ -42,7 +42,9 @@
 //! instant a rival could legally acquire. Administrative grants have no
 //! deadline and are exempt: an operator's pin outlives any partition.
 
-use crate::promotion::{EmptyReplicas, SetHistory, EMPTY_PAIR_REMEDY, EMPTY_REPLICA_REMEDY};
+use crate::promotion::{
+    EmptyReplicas, HeldBy, SetHistory, EMPTY_PAIR_REMEDY, EMPTY_REPLICA_REMEDY,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -2182,10 +2184,7 @@ impl Promoter {
         // neither is an empty log of this node's own once the range is known
         // to have records.
         let rule = self.empty_replicas_foreseen();
-        let sets_aside = |node: Uuid, empty: usize| {
-            rule.sets_aside(node, empty)
-                || (node == self.node_uuid && rule != EmptyReplicas::Counted)
-        };
+        let own_may_count = rule == EmptyReplicas::Counted;
         let mut replicas = match &self.probe {
             Some(probe) => {
                 let budget = self
@@ -2193,7 +2192,9 @@ impl Promoter {
                     .remaining()
                     .map_or(left, |round| (round / 2).min(left));
                 let mut empty = probe.members().unwrap_or_default();
-                empty.retain(|node| sets_aside(*node, 1));
+                empty.retain(|node| {
+                    !rule.may_count(*node) || (*node == self.node_uuid && !own_may_count)
+                });
                 empty.extend(&self.without_records);
                 let known = known.map(|known| known.with_empty(empty));
                 self.within_round(probe.peek(Some(budget), known.as_ref()))
@@ -2202,13 +2203,28 @@ impl Promoter {
             }
             None => Vec::new(),
         };
-        let is_empty = |peek: &ReplicaPeek| {
-            peek.answer
-                .is_some_and(|answer| answer.next_offset == Some(0))
-        };
-        let empty = replicas.iter().filter(|peek| is_empty(peek)).count();
+        let answers: Vec<HeldBy> = replicas
+            .iter()
+            .filter_map(|peek| {
+                let answer = peek.answer?;
+                Some(HeldBy {
+                    node: peek.node_uuid,
+                    offset: answer.next_offset?,
+                    is_provable: answer.provable,
+                })
+            })
+            .collect();
+        let mut left_out = rule.left_out(self.node_uuid, &answers);
+        if !own_may_count {
+            left_out.extend(
+                answers
+                    .iter()
+                    .filter(|own| own.node == self.node_uuid && own.offset == 0)
+                    .map(|own| own.node),
+            );
+        }
         for peek in &mut replicas {
-            if is_empty(peek) && sets_aside(peek.node_uuid, empty) {
+            if left_out.contains(&peek.node_uuid) {
                 if let Some(answer) = &mut peek.answer {
                     answer.provable = false;
                 }
@@ -2295,9 +2311,7 @@ impl Promoter {
                     .is_none_or(|history| history.generation() != set.generation)
         });
         if unread && self.has_records() {
-            return EmptyReplicas::OneCounted {
-                but_not: Vec::new(),
-            };
+            return EmptyReplicas::OneCounted;
         }
         self.empty_replicas()
     }
@@ -4883,9 +4897,9 @@ impl LeaseAgent {
                 next_campaign_in_seconds,
                 "the range has no leader and this replica is not campaigning for it: the range \
                  has acknowledged records, the replicas in without_records hold none, and \
-                 without them too few replicas answer (#727). This replica looks again on every \
-                 poll, campaigns as soon as that changes, and in next_campaign_in_seconds even \
-                 if it does not. {}",
+                 without them too few replicas answer or vote for this one (#727). This \
+                 replica looks again on every poll, campaigns as soon as that changes, and in \
+                 next_campaign_in_seconds even if it does not. {}",
                 self.promoter.empty_replica_remedy()
             );
         } else {

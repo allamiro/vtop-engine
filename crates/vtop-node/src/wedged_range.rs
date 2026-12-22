@@ -1312,6 +1312,20 @@ async fn a_recorded_pair_outlives_a_replaced_disk() {
 /// that lets it have one, and that leader has every record.
 #[tokio::test(start_paused = true)]
 async fn a_range_grows_from_one_replica_to_two_and_to_three_as_documented() {
+    grow_to_three(false).await;
+}
+
+/// The same under load: when the third replica is added, the leader of the two
+/// holds a record its follower has not received, so nobody acknowledged it. The
+/// follower has one vote of the two it needs, the empty replica's does not
+/// count, and the old leader is not configured with the new set. Restarting the
+/// old leader with it, the step the documentation gives, ends that.
+#[tokio::test(start_paused = true)]
+async fn a_pair_that_grows_under_load_waits_for_its_old_leader_and_loses_nothing() {
+    grow_to_three(true).await;
+}
+
+async fn grow_to_three(under_load: bool) {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
@@ -1357,7 +1371,29 @@ async fn a_range_grows_from_one_replica_to_two_and_to_three_as_documented() {
     cluster.start(2);
     cluster.kill(follower).await;
     cluster.start(follower);
+    if under_load {
+        cluster.send(two, two.node, RECORDS..RECORDS + 1);
+    }
     cluster.record_set(0..3, 2);
+    if under_load {
+        let refused = cluster.refused();
+        let nobody = cluster.leader_after(two.fencing_epoch, 20 * lease).await;
+        assert_eq!(
+            nobody, None,
+            "the follower lacks a record of the old leader"
+        );
+        assert!(cluster.refused() > refused, "and says so");
+        cluster.kill(two.node).await;
+        cluster.start(two.node);
+        let three = cluster
+            .leader_after(two.fencing_epoch, 4 * lease)
+            .await
+            .expect("the old leader, configured with the new set");
+        assert_eq!(three.node, two.node);
+        assert_eq!(cluster.replica(two.node).next_offset(), RECORDS + 1);
+        assert_eq!(three.committed_offset, Some(RECORDS));
+        return;
+    }
     let three = cluster
         .leader_after(two.fencing_epoch, 4 * lease)
         .await
