@@ -23,7 +23,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::replication::{ReplicaStatusClient, ReplicaTlsMaterial, SegmentTransferClient};
 use vtop_log::env::Env;
-use vtop_log::{SegmentReceiver, SegmentSet};
+use vtop_log::{SegmentReceiver, SegmentSet, StartupCatalog};
 use vtop_meta::{resolve_endpoint, TlsMaterial};
 use vtop_protocol::RangeIdentity;
 
@@ -794,6 +794,54 @@ fn limits_of(set: &SegmentSet) -> (u16, u32, u64, u64, u64) {
     }
 }
 
+fn no_range_found(data_dir: &Path) -> String {
+    format!(
+        "no range found in {}; reconfigure changes an EXISTING range's thresholds — a range not \
+         yet created takes its limits from the node YAML at first start",
+        data_dir.display()
+    )
+}
+
+/// Refuse a directory whose range has yet to be created, or whose creation a
+/// first start did not finish. Changes nothing, so it needs no lock.
+///
+/// Any other directory passes, a damaged one too: opening the range under the
+/// lock says what is wrong with it.
+fn refuse_without_a_range(env: &Env, data_dir: &Path) -> Result<(), String> {
+    let unreadable = |error: std::io::Error| format!("read {}: {error}", data_dir.display());
+    for entry in std::fs::read_dir(data_dir).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        // Enough to go on, and it saves reading every record of a large range
+        // once more while its node is stopped.
+        if path.extension().is_some_and(|name| name == "segment") {
+            return Ok(());
+        }
+    }
+    let unopened =
+        |error: vtop_log::LogError| format!("open the range in {}: {error}", data_dir.display());
+    let found = StartupCatalog::discover_in(env, data_dir).map_err(unopened)?;
+    // A marker names a change that opening the range finishes first, so the
+    // files as they stand do not say that there is no range.
+    if !found.entries.is_empty()
+        || found.truncate_intent.is_some()
+        || found.retention_intent.is_some()
+    {
+        return Ok(());
+    }
+    if found.quarantined.is_empty() {
+        return Err(no_range_found(data_dir));
+    }
+    match SegmentSet::unfinished_first_segment_in(env, data_dir, 0).map_err(unopened)? {
+        Some(segment) => Err(format!(
+            "{} is the first segment of a range and has no commit boundary, so there is no range \
+             to reconfigure yet, and nothing was changed. Start the node on this directory with \
+             its configuration as it is: it finishes creating the range, or says why it cannot",
+            segment.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 fn reconfigure_range(
     data_dir: &Path,
     thresholds: vtop_log::RollThresholds,
@@ -810,12 +858,25 @@ fn reconfigure_range(
     // directory's segment layout, and two of them interleaving would race
     // each other exactly as two repairs would. Sharing the file serializes
     // them, and `flock` means a crashed command releases it.
+    //
+    // CREATED ONLY WHERE THERE IS A RANGE. The file stays, and a data node
+    // without a finished segment takes it for a repair that was cut short, and
+    // does not start (#727). Removing it on the way out instead would let two
+    // commands run at once: one that had opened the removed file could lock
+    // it while another locks a new one. A lock that is there already is only
+    // taken, never judged here: it can come from a real repair.
+    let env = Env::real();
+    let lock = data_dir.join(LOCK_FILE);
+    let unopened = |error: std::io::Error| format!("open the lock {}: {error}", lock.display());
+    if !lock.try_exists().map_err(unopened)? {
+        refuse_without_a_range(&env, data_dir)?;
+    }
     let lock_handle = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(data_dir.join(LOCK_FILE))
-        .map_err(|error| format!("open the lock in {}: {error}", data_dir.display()))?;
+        .open(&lock)
+        .map_err(unopened)?;
     rustix::fs::flock(
         &lock_handle,
         rustix::fs::FlockOperation::NonBlockingLockExclusive,
@@ -828,7 +889,6 @@ fn reconfigure_range(
         )
     })?;
 
-    let env = Env::real();
     // RERUNNING THIS COMMAND IS THE RECOVERY. An interruption between a
     // roll's two steps — this command's own roll included — leaves the tail
     // sealed with no successor, a layout `open_in` refuses because extending
@@ -843,13 +903,9 @@ fn reconfigure_range(
     let mut resumed = false;
     let mut set = match SegmentSet::open_in(&env, data_dir) {
         Ok(Some(set)) => set,
-        Ok(None) => {
-            return Err(format!(
-                "no range found in {}; reconfigure changes an EXISTING range's thresholds — a \
-                 range not yet created takes its limits from the node YAML at first start",
-                data_dir.display()
-            ));
-        }
+        // Beside a lock that was there before, or if the range went away since
+        // it was looked for.
+        Ok(None) => return Err(no_range_found(data_dir)),
         Err(vtop_log::LogError::TailSealedWithoutSuccessor { .. }) => {
             resumed = true;
             // VALIDATE-THEN-ADOPT, in that order: adoption mints a tail,
