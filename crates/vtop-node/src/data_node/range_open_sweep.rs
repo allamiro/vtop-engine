@@ -147,10 +147,12 @@ fn cut_to_the_mark(node: &InProcessFollower) -> Result<(), String> {
     for offset in 0..5 {
         append(node, offset)?;
     }
-    mark(node, 3)?;
+    mark(node, 4)?;
     append(node, 5)?;
-    cut(node, 3)?;
-    append(node, 3)
+    append(node, 6)?;
+    // Removes the tail and the sealed segment before it.
+    cut(node, 4)?;
+    append(node, 4)
 }
 
 fn retain(node: &InProcessFollower) -> Result<(), String> {
@@ -349,8 +351,8 @@ fn a_crash_while_the_log_is_cut_is_not_taken_for_lost_records() {
         assert_eq!(node.next_offset(), 2);
     });
     sweep("cut to the mark", cut_to_the_mark, false, |node| {
-        assert_eq!(node.next_offset(), 4);
-        assert_eq!(node.cluster_committed().get(), 3);
+        assert_eq!(node.next_offset(), 5);
+        assert_eq!(node.cluster_committed().get(), 4);
     });
 }
 
