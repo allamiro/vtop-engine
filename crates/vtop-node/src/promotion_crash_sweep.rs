@@ -2075,10 +2075,11 @@ fn reproduction_a_returning_deposed_leader_keeps_its_unacknowledged_suffix_under
 
 /// L and R acknowledged 5..10, C is behind at 5, and L is down when R comes
 /// back without its segment files (#727). An empty R agrees with everyone and
-/// outvotes nobody, so it used to make C the leader: 5..10 were hidden, C
-/// wrote its own records there, and L, back with its log intact, was fenced
-/// and cut them. R now refuses to start. C is short of a quorum until L is
-/// back, and L, which holds every acknowledged record, leads.
+/// outvotes nobody, so it used to make C the leader: 5..10 were hidden and C
+/// wrote its own records there. L, back with its log intact, kept 5..10 in
+/// dispute when C fenced it, and discarded them when C's first append covered
+/// them. R now refuses to start. C is short of a quorum until L is back, and
+/// L, which holds every acknowledged record, leads.
 #[test]
 fn a_replica_without_its_segment_files_does_not_elect_a_leader_that_lacks_its_records() {
     let setup = setup_disks();

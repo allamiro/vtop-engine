@@ -605,9 +605,7 @@ pub(crate) fn open_segments(
     first_segment: FirstSegment,
     range: &RangeIdentity,
 ) -> Result<(SegmentSet, bool), String> {
-    // Left out for one test run, to show which tests need it (#1073).
-    let _ = (FirstSegment::finish_creation, range);
-    let left_unfinished: Option<String> = None;
+    let left_unfinished = first_segment.finish_creation(env, data_dir, range)?;
     let opened = SegmentSet::open_in(env, data_dir).map_err(|error| match &left_unfinished {
         Some(reason) => format!("{error}. {reason}"),
         None => error.to_string(),
@@ -4811,6 +4809,7 @@ mod tests {
     #[test]
     fn a_range_whose_segment_files_are_gone_is_refused_not_created_empty() {
         use crate::config::SegmentFormatConfig;
+        let mut created_beside = Vec::new();
         for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
             let start = |directory: &Path| {
                 open_range(
@@ -4826,7 +4825,8 @@ mod tests {
                 let evidence = dir.path().join(file);
                 std::fs::write(&evidence, b"").unwrap();
                 let Err(problem) = start(dir.path()) else {
-                    panic!("an empty range was created beside {file}");
+                    created_beside.push((format, file));
+                    continue;
                 };
                 for expected in [
                     evidence.to_str().unwrap(),
@@ -4848,6 +4848,49 @@ mod tests {
             std::fs::create_dir(dir.path().join("lost+found")).unwrap();
             let (set, _) = start(dir.path()).unwrap();
             assert_eq!(set.next_offset(), 0);
+        }
+        assert!(
+            created_beside.is_empty(),
+            "an empty range was created beside each of these: {created_beside:?}"
+        );
+    }
+
+    /// Only the four files prove that a range was opened here. A file this
+    /// release does not know may have been written before the first segment,
+    /// so it proves nothing, whether creation never began or was cut short.
+    #[test]
+    fn a_file_this_node_does_not_know_is_not_proof_of_lost_records() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let start = |directory: &Path| {
+                open_range(
+                    directory,
+                    Uuid::from_u128(0xDC),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            let whole = tempfile::tempdir().unwrap();
+            drop(start(whole.path()).unwrap());
+            let name = "range-00000000000000000000.active";
+            let header = std::fs::read(whole.path().join(name)).unwrap();
+
+            for unknown in ["storage-identity", "storage-identity.json", "epochs.old"] {
+                for left in [None, Some(0), Some(header.len() / 2), Some(header.len())] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let extra = dir.path().join(unknown);
+                    std::fs::write(&extra, b"not ours").unwrap();
+                    if let Some(cut) = left {
+                        std::fs::write(dir.path().join(name), &header[..cut]).unwrap();
+                    }
+                    let (set, _) = start(dir.path()).unwrap_or_else(|error| {
+                        panic!("refused beside {unknown}, segment cut at {left:?}: {error}")
+                    });
+                    assert_eq!(set.next_offset(), 0);
+                    assert_eq!(std::fs::read(&extra).unwrap(), b"not ours");
+                }
+            }
         }
     }
 
