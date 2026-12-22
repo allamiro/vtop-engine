@@ -194,7 +194,7 @@ reference keeps credentials out of config serialization and command arguments.
 
 The engine's PostgreSQL client (sqlx, on rustls with aws-lc-rs) offers the
 hybrid post-quantum group X25519MLKEM768 first, then P-384, X25519 and P-256,
-with key shares for X25519MLKEM768 and X25519
+with key shares for X25519MLKEM768 and P-384
 ([security model](SECURITY_MODEL.md#tls-for-postgresql-state-stores)).
 Releases up to v0.12.x offered no hybrid group. The server chooses, and
 PostgreSQL itself, not OpenSSL's default, sets the groups its OpenSSL may
@@ -203,7 +203,7 @@ use:
 | Server | Group with the server's default settings | Can it negotiate X25519MLKEM768? |
 |---|---|---|
 | PostgreSQL 15, 16, 17 | P-256, after a HelloRetryRequest: `ssl_ecdh_curve` (default `prime256v1`) is the whole list | No. `ssl_ecdh_curve` names one elliptic curve. |
-| PostgreSQL 18 | X25519: `ssl_groups` defaults to `X25519:prime256v1` | Yes, when the server's OpenSSL is 3.5 or newer and `ssl_groups` names it |
+| PostgreSQL 18 | X25519, after a HelloRetryRequest: `ssl_groups` defaults to `X25519:prime256v1` | Yes, when the server's OpenSSL is 3.5 or newer and `ssl_groups` names it |
 
 To have a PostgreSQL 18 server negotiate the hybrid group, put it first in
 `ssl_groups` and keep the classical groups after it, then reload:

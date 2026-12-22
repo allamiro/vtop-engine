@@ -85,7 +85,7 @@ classical handshake today.
 |---|---|---|---|
 | Kafka source | librdkafka with the OpenSSL it is built with (3.6.3, vendored) | OpenSSL's default: X25519MLKEM768, then X25519 (a key share for each), then P-256, X448, P-384, P-521, ffdhe2048, ffdhe3072. VTOP sets no curve list. | No |
 | S3 upload | AWS SDK default client: rustls with aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 | No |
-| PostgreSQL state store | sqlx with rustls on aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 (a key share for X25519MLKEM768 and for X25519). The server chooses; PostgreSQL 15 to 17 never choose the hybrid group ([TLS for PostgreSQL](#tls-for-postgresql-state-stores)) | No |
+| PostgreSQL state store | sqlx with rustls on aws-lc-rs | rustls's aws-lc-rs default: X25519MLKEM768, P-384, X25519, P-256 (a key share for X25519MLKEM768 and for P-384). The server chooses; PostgreSQL 15 to 17 never choose the hybrid group ([TLS for PostgreSQL](#tls-for-postgresql-state-stores)) | No |
 | Cluster planes (admin, Raft peer, replica, native) | rustls with aws-lc-rs, TLS 1.3 only | X25519MLKEM768, X25519, P-256 (§16.2) | No |
 | OTLP export | rustls with aws-lc-rs (the `/metrics` TLS listener uses the same provider) | X25519MLKEM768, X25519, P-256 ([OpenTelemetry export](#opentelemetry-export-683)) | No |
 
@@ -141,7 +141,9 @@ order is set in VTOP and pinned by tests (§16.2).
   stack (`crates/vtop-state/Cargo.toml`), which builds rustls on
   `aws_lc_rs::default_provider()` with the same bundled public roots
   (webpki-roots) as before. In rustls 0.23.49 that offers X25519MLKEM768,
-  P-384, X25519 and P-256, with key shares for X25519MLKEM768 and X25519.
+  P-384, X25519 and P-256. rustls's default key-share selector shares the
+  first post-quantum and the first classical group, here X25519MLKEM768 and
+  P-384, so a server that wants X25519 or P-256 sends a HelloRetryRequest.
   sqlx accepts no rustls configuration from its caller, so VTOP cannot set
   the order, and a rustls bump can change it:
   `crates/vtop-state/tests/pg_tls_group.rs` pins it and reads it off the
@@ -152,11 +154,12 @@ order is set in VTOP and pinned by tests (§16.2).
   - PostgreSQL 15 to 17 pass OpenSSL one elliptic curve, `ssl_ecdh_curve`
     (default `prime256v1`), as the whole list (`SSL_CTX_set_tmp_ecdh` in
     `src/backend/libpq/be-secure-openssl.c`). They answer the client's
-    X25519MLKEM768 and X25519 shares with a HelloRetryRequest for P-256 and
+    X25519MLKEM768 and P-384 shares with a HelloRetryRequest for P-256 and
     complete on P-256, and cannot negotiate the hybrid group whatever their
     OpenSSL.
   - PostgreSQL 18 passes `ssl_groups` (default `X25519:prime256v1`) to
-    `SSL_CTX_set1_groups_list`, so by default it completes on X25519. It
+    `SSL_CTX_set1_groups_list`, so by default it asks for an X25519 share
+    with a HelloRetryRequest and completes on X25519. It
     negotiates X25519MLKEM768 only when its OpenSSL is 3.5 or newer and
     `ssl_groups` names the group
     ([PostgreSQL deployment](POSTGRES_DEPLOYMENT.md#post-quantum-key-exchange)).

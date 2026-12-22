@@ -70,7 +70,7 @@ pub fn crypto_provider_for(policy: KxPolicy) -> Arc<CryptoProvider> {
 ///
 /// Under [`KxPolicy::Offer`], X25519 comes second. That also makes rustls
 /// send an X25519 key share beside the hybrid one, so a peer without
-/// X25519MLKEM768 (a release on ring, or sqlx today) completes on X25519
+/// X25519MLKEM768 (a release on ring, for one) completes on X25519
 /// without a HelloRetryRequest. P-256 follows, as the group every TLS 1.3
 /// peer must implement (RFC 8446 section 9.1).
 ///

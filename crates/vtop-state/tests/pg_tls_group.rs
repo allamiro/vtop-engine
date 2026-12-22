@@ -39,10 +39,11 @@ const OFFERED: [NamedGroup; 4] = [
     NamedGroup::X25519,
     NamedGroup::secp256r1,
 ];
-/// rustls sends a key share for its first group and for that group's
-/// classical half, so a server without the hybrid group can still answer
-/// X25519 with no HelloRetryRequest.
-const KEY_SHARES: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
+/// rustls's default key-share selector (`PostQuantumAndClassical`) shares
+/// the first post-quantum group and the first classical one. In sqlx's list
+/// that classical one is P-384, so there is no X25519 share: a server that
+/// wants X25519 or P-256 asks for it with a HelloRetryRequest.
+const KEY_SHARES: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::secp384r1];
 
 /// One connect through the sniffer, as each of the three saw it.
 struct Attempt {
@@ -178,7 +179,8 @@ async fn the_client_offers_the_hybrid_group_first_and_takes_it_from_a_server_tha
 }
 
 /// PostgreSQL 18's default `ssl_groups` is `X25519:prime256v1`: no hybrid
-/// group. The client's X25519 share is taken as it is.
+/// group, and no P-384 to match the client's classical share, so the server
+/// asks for an X25519 share and completes on it.
 #[tokio::test]
 async fn a_server_with_postgresql_18_default_groups_completes_on_x25519() {
     let pki = TestPki::new(&[HOST]);
@@ -191,7 +193,7 @@ async fn a_server_with_postgresql_18_default_groups_completes_on_x25519() {
     )
     .await;
     assert_offered(&attempt);
-    assert_negotiated(&attempt, NamedGroup::X25519, None);
+    assert_negotiated(&attempt, NamedGroup::X25519, Some(NamedGroup::X25519));
 }
 
 /// PostgreSQL 15 to 17 hand OpenSSL one curve, `ssl_ecdh_curve`

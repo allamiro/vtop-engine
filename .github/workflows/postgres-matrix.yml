@@ -256,8 +256,9 @@ jobs:
           docker exec "$SERVICE" sh -c "dpkg-query -W -f='\${Package} \${Version}\n' 'libssl*'" || true
       # PostgreSQL 15 to 17 give OpenSSL one curve, ssl_ecdh_curve
       # (prime256v1 by default), so they answer the client's hybrid and
-      # X25519 shares with a HelloRetryRequest for P-256. PostgreSQL 18's
-      # default ssl_groups is X25519:prime256v1. The test fails if it skips.
+      # P-384 shares with a HelloRetryRequest for P-256. PostgreSQL 18's
+      # default ssl_groups is X25519:prime256v1, so it asks for X25519. The
+      # test fails if it skips.
       - name: PostgreSQL client TLS against this server, default groups
         env:
           VTOP_TEST_POSTGRES_TLS_UPSTREAM: 127.0.0.1:5432
@@ -267,7 +268,7 @@ jobs:
           set -o pipefail
           cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture 2>&1 | tee tls-default.log
           grep -q 'test result: ok. 1 passed' tls-default.log
-          if grep -q '^skipping' tls-default.log; then echo "::error::the live TLS test skipped"; exit 1; fi
+          if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-default.log; then echo "::error::the live TLS test skipped"; exit 1; fi
       # PostgreSQL 18 with the hybrid group first in ssl_groups, as
       # docs/POSTGRES_DEPLOYMENT.md tells an operator to set it. It needs
       # OpenSSL 3.5 or newer in the server; with an older one the reload
@@ -286,9 +287,16 @@ jobs:
           sql "SELECT pg_reload_conf()" > /dev/null
           sleep 1
           echo "ssl_groups: $(sql 'SHOW ssl_groups')"
+          # SHOW reports the new value even when OpenSSL refused it and the
+          # server kept its previous TLS context; only the log says so.
+          if grep -q 'could not set group names' <<<"$(docker logs "$SERVICE" 2>&1)"; then
+            echo "::error::the server's OpenSSL refused ssl_groups; its log follows"
+            docker logs --tail 20 "$SERVICE"
+            exit 1
+          fi
           cargo test -p vtop-state --features postgres --test pg_tls_live -- --nocapture 2>&1 | tee tls-hybrid.log
           grep -q 'test result: ok. 1 passed' tls-hybrid.log
-          if grep -q '^skipping' tls-hybrid.log; then echo "::error::the live TLS test skipped"; exit 1; fi
+          if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-hybrid.log; then echo "::error::the live TLS test skipped"; exit 1; fi
 
   # The ledger's backup and restore, drilled (#734): scripts/restore-drill.sh
   # starts a server from the leg's pinned image, runs an engine against it,
