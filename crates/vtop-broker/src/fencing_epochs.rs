@@ -231,7 +231,8 @@ impl EpochHistoryHealth {
              promotion counts its offset, and it stays out of the range until it is repaired. \
              The mark is kept beside the journal (fencing-epochs.broken), so a restart keeps \
              refusing. Free space on its data directory (or fix the storage fault), then stop \
-             it and run `vtopctl node repair` against a replica whose history is intact (#881)",
+             it and rebuild it from the range's leader, the only replica that serves a repair, \
+             with `vtopctl node repair --seal-tail` (#881)",
             replica.node_id, replica.topic, replica.range_id
         );
         eprintln!("error: {message}");

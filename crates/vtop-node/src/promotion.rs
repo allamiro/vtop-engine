@@ -176,6 +176,37 @@ pub struct ReplicaProbe {
     /// answer whose lineage was proven counts toward the quorum. Meaningless
     /// for an absent replica, which counts for nothing anyway.
     pub lineage: AnswerLineage,
+    /// The newer epoch it holds, when that is why it refused (#727).
+    pub holds: Option<u64>,
+}
+
+impl ReplicaProbe {
+    /// Whether this answer counts toward the promotion quorum.
+    pub fn counts(&self) -> bool {
+        self.local_committed_offset.is_some() && self.lineage.is_provable()
+    }
+}
+
+/// The epoch a candidate that these probes refused has to be granted before a
+/// majority could accept its fence, when replicas holding newer epochs are
+/// what it is short of; `None` when they are not, or would not be enough
+/// (#727). `candidate` is counted whatever else answers: it must vote too.
+pub fn epoch_a_majority_would_accept(
+    probes: &[ReplicaProbe],
+    replication_factor: usize,
+    candidate: Uuid,
+) -> Option<u64> {
+    let counted = probes.iter().filter(|probe| probe.counts()).count();
+    let mut newer: Vec<u64> = probes.iter().filter_map(|probe| probe.holds).collect();
+    newer.sort_unstable();
+    let missing = majority(replication_factor).checked_sub(counted + 1)?;
+    let own = probes
+        .iter()
+        .find(|probe| probe.node_id == candidate)
+        .and_then(|probe| probe.holds);
+    newer
+        .get(missing)
+        .map(|epoch| own.map_or(*epoch, |own| own.max(*epoch)))
 }
 
 /// The lineage verdict on one fenced replica's answer (#577), judged by the
@@ -628,6 +659,7 @@ mod tests {
             node_id: Uuid::from_u128(node),
             local_committed_offset: offset,
             lineage: AnswerLineage::Agreed,
+            holds: None,
         }
     }
 
@@ -636,6 +668,82 @@ mod tests {
             node_id: Uuid::from_u128(node),
             local_committed_offset: Some(offset),
             lineage,
+            holds: None,
+        }
+    }
+
+    /// #727: which epoch a refused candidate has to reach, and when reaching
+    /// one would not help.
+    #[test]
+    fn the_epoch_to_reach_is_the_lowest_that_completes_a_majority() {
+        let holding = |node: u128, epoch: u64| ReplicaProbe {
+            node_id: Uuid::from_u128(node),
+            local_committed_offset: None,
+            lineage: AnswerLineage::Unknown,
+            holds: Some(epoch),
+        };
+        let me = Uuid::from_u128(1);
+        for (case, probes, factor, reach) in [
+            (
+                "one is enough",
+                vec![probe(1, Some(9)), holding(2, 9), holding(3, 7)],
+                3,
+                Some(7),
+            ),
+            (
+                "the other is down",
+                vec![probe(1, Some(9)), holding(2, 9), probe(3, None)],
+                3,
+                Some(9),
+            ),
+            (
+                "two are needed",
+                vec![
+                    probe(1, Some(9)),
+                    holding(2, 9),
+                    holding(3, 7),
+                    probe(4, None),
+                    probe(5, None),
+                ],
+                5,
+                Some(9),
+            ),
+            (
+                "one is not enough",
+                vec![
+                    probe(1, Some(9)),
+                    holding(2, 9),
+                    probe(3, None),
+                    probe(4, None),
+                    probe(5, None),
+                ],
+                5,
+                None,
+            ),
+            (
+                "a majority answered",
+                vec![probe(1, Some(9)), probe(2, Some(9)), holding(3, 7)],
+                3,
+                None,
+            ),
+            (
+                "nobody holds more",
+                vec![probe(1, Some(9)), probe(2, None), probe(3, None)],
+                3,
+                None,
+            ),
+            (
+                "this log too",
+                vec![holding(1, 12), holding(2, 9), holding(3, 7)],
+                3,
+                Some(12),
+            ),
+        ] {
+            assert_eq!(
+                epoch_a_majority_would_accept(&probes, factor, me),
+                reach,
+                "{case}"
+            );
         }
     }
 

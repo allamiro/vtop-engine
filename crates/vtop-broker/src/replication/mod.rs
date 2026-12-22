@@ -35,6 +35,7 @@ use crate::{
     storage_producer_id, BrokerError, BrokerResult, MetaFencingEpoch, MetaLeaseState,
     ProducerEpochJournal, SegmentFormat, PROMOTION_MARKER_PRODUCER,
 };
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -54,6 +55,22 @@ pub use network::{
 };
 pub use transfer::{LeaderSegmentTransferHandler, SegmentTransferClient, TransferredPrefix};
 pub use version::{ClusterFeatureLevel, PeerVersion, ReplicaVersionPolicy};
+
+/// How a refused fence names the newer epoch the replica holds. The refusal
+/// crosses the wire as text, and has read this way in every release that has
+/// the message, so [`held_epoch_in`] understands older replicas too.
+const HELD_EPOCH: &str = "this replica's held epoch";
+
+/// The epoch a replica said it holds when it refused a fence for being below
+/// it; `None` for any other refusal (#727). It is advice, for pacing: nothing
+/// is fenced, counted or truncated on the strength of it.
+pub fn held_epoch_in(refusal: &str) -> Option<u64> {
+    let held = refusal.split_once(HELD_EPOCH)?.1.trim_start();
+    let end = held
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(held.len());
+    held[..end].parse().ok()
+}
 
 /// Shared quorum-committed high-water mark for a range.
 ///
@@ -201,6 +218,9 @@ struct FollowerState {
     /// every quorum from then on.
     segment: SegmentSet,
     producer_epochs: ProducerEpochJournal,
+    /// V1 only: the last epoch of each producer that
+    /// [`follow_producer_epoch`] let through. This log holds none above it.
+    followed: HashMap<Uuid, u64>,
 }
 
 /// What a replica held at the instant it was fenced (#240).
@@ -217,6 +237,150 @@ pub struct FenceOutcome {
     pub epoch_starts: Vec<crate::fencing_epochs::EpochStart>,
     /// Records discarded to agree with the caller, if any.
     pub truncated_records: u64,
+}
+
+/// Where a conflict found at `offset` cuts the log of a replica whose
+/// acknowledged mark is `mark`: from the request's base when nothing from
+/// there was acknowledged, and otherwise from the difference itself.
+fn cut_from(base: u64, offset: u64, mark: u64) -> u64 {
+    if base >= mark {
+        base
+    } else {
+        offset
+    }
+}
+
+/// The offset at which this replica's log holds other records than a leader
+/// that sent `sent` with base `base`, found by reading the log; `None` when it
+/// holds them. For a request with a record too old for the retry window to
+/// answer for (#727).
+///
+/// The leader has one of the records it sent at the base: the first it wrote
+/// anew, or the lowest when all are retries. After that one, records written
+/// anew follow each other without a gap, and retries keep their order with
+/// other records between them. So a request this replica holds is read in full
+/// from its base on, which is as many records as were sent unless it was
+/// interleaved, and the walk ends at the first record that contradicts it.
+///
+/// A log that cannot be read says nothing, and a request of retries is then
+/// left to the duplicate path, as in the follower's other comparison. A record
+/// the retry window rules out is not held whatever the log says.
+fn disputed_in_log(
+    segment: &mut SegmentSet,
+    base: u64,
+    sent: &[LogRecord],
+    committed: u64,
+) -> Option<u64> {
+    let absent = sent
+        .iter()
+        .any(|record| !segment.below_retry_window(record) && segment.held_offset(record).is_none());
+    let unproven = absent.then_some(base);
+    let mut next = None;
+    let mut cursor = base;
+    while cursor < committed {
+        let Ok(batch) = segment.fetch_through(cursor, usize::MAX, sent.len(), committed) else {
+            return unproven;
+        };
+        if batch.records.is_empty() {
+            return unproven;
+        }
+        cursor = batch.next_offset;
+        for held in batch.records {
+            let at = match next {
+                Some(index) => index,
+                None => match sent.iter().position(|record| *record == held.record) {
+                    Some(index) => index,
+                    None => return Some(held.offset),
+                },
+            };
+            let expected = &sent[at];
+            if held.record == *expected {
+                if at + 1 == sent.len() {
+                    return unproven;
+                }
+                next = Some(at + 1);
+                continue;
+            }
+            let same_place = held.record.producer_id == expected.producer_id
+                && held.record.producer_epoch == expected.producer_epoch
+                && held.record.sequence == expected.sequence;
+            if absent || same_place {
+                return Some(held.offset);
+            }
+        }
+    }
+    unproven
+}
+
+/// How far above a request's epoch [`newer_epoch_in_v1_log`] looks for epochs
+/// that the journal does not name.
+const UNNAMED_EPOCHS_CHECKED: u64 = 256;
+
+/// Record the producer epoch of a request about to be appended at this
+/// replica's tail, and refuse it when it comes from a stale session.
+///
+/// A leader's log holds a producer's epochs in order, so an older epoch is
+/// right as long as this log holds no newer one yet. When it does, the leader
+/// admitted a session that was already replaced: one rebuilt by `vtopctl node
+/// repair` has no epoch journal to refuse it with. A v2 log refuses the append
+/// itself. A v1 log stores each epoch as a producer of its own, so it is asked
+/// here (#727).
+fn follow_producer_epoch(
+    state: &mut FollowerState,
+    format: SegmentFormat,
+    request: &ReplicaAppendRequest,
+) -> Result<(), (ErrorCode, String)> {
+    let (producer_id, epoch) = (request.producer_id, request.producer_epoch);
+    if format == SegmentFormat::V1 {
+        // Every record in the log passed here or was there at open, and a cut
+        // only takes some away. So the log is asked once per producer, and
+        // again only when a producer goes back to an older epoch.
+        let last = state.followed.get(&producer_id);
+        let known_newest = last.is_some_and(|last| epoch >= *last);
+        if !known_newest {
+            if let Some(newer) = newer_epoch_in_v1_log(state, producer_id, epoch) {
+                return Err((
+                    ErrorCode::Fenced,
+                    format!(
+                        "producer {producer_id} epoch {epoch} is fenced: this replica's log \
+                         already holds records of its epoch {newer}, so the leader took a stale \
+                         session's record"
+                    ),
+                ));
+            }
+        }
+        state.followed.insert(producer_id, epoch);
+    }
+    state
+        .producer_epochs
+        .follow(producer_id, epoch)
+        .map_err(|problem| (ErrorCode::Storage, problem.to_string()))
+}
+
+/// An epoch of `producer_id` above `epoch` that a v1 log holds records of.
+///
+/// The log can only be asked about one epoch at a time: it stores a hash of
+/// the producer and the epoch. Every epoch the journal names is asked for,
+/// however far. The log can also hold epochs that the journal does not name:
+/// any of them where `vtopctl node repair` left no journal, and those the log
+/// took while the journal already named a newer one. Of these only the next
+/// [`UNNAMED_EPOCHS_CHECKED`] are asked for. One further away is missed, and
+/// the record is then taken, as every older epoch was before this check.
+fn newer_epoch_in_v1_log(state: &FollowerState, producer_id: Uuid, epoch: u64) -> Option<u64> {
+    let mut last = epoch.saturating_add(UNNAMED_EPOCHS_CHECKED);
+    if let Some(newest) = state.producer_epochs.current(producer_id) {
+        // An epoch is in the journal before its first record is in the log.
+        last = last.min(newest);
+    }
+    state
+        .producer_epochs
+        .newer_than(producer_id, epoch)
+        .chain((epoch..=last).skip(1))
+        .find(|newer| {
+            state
+                .segment
+                .knows_producer(storage_producer_id(producer_id, *newer), 0)
+        })
 }
 
 /// Deterministic in-process follower replica.
@@ -409,6 +573,7 @@ impl InProcessFollower {
             state: Mutex::new(FollowerState {
                 segment,
                 producer_epochs,
+                followed: HashMap::new(),
             }),
             online: AtomicBool::new(true),
             hold_fsync: AtomicBool::new(false),
@@ -1415,13 +1580,18 @@ impl InProcessFollower {
                 // base.
                 //
                 // A record older than this replica's retry window cannot be
-                // looked up, so nothing says whether it is held: such a
-                // request is not judged here and is left to the duplicate
-                // path, as before this rule.
+                // looked up. The log still holds it, so such a request is
+                // judged by reading that (#727).
                 if sent
                     .iter()
                     .any(|record| state.segment.below_retry_window(record))
                 {
+                    let base = request.expected_base_offset;
+                    let disputed = disputed_in_log(&mut state.segment, base, &sent, committed);
+                    if let Some(offset) = disputed {
+                        conflict = Some(cut_from(base, offset, self.cluster_committed.get()));
+                        break;
+                    }
                     continue;
                 }
                 let mut fresh = false;
@@ -1468,12 +1638,11 @@ impl InProcessFollower {
                     // request is still refused (it begins below the new tail,
                     // and a follower does not append part of a request), but
                     // what this replica holds is now a prefix of the leader's.
-                    let base = request.expected_base_offset;
-                    conflict = Some(if base >= self.cluster_committed.get() {
-                        base
-                    } else {
-                        offset
-                    });
+                    conflict = Some(cut_from(
+                        request.expected_base_offset,
+                        offset,
+                        self.cluster_committed.get(),
+                    ));
                     break;
                 }
             }
@@ -1693,10 +1862,7 @@ impl InProcessFollower {
         if held != epoch {
             return Err((
                 ErrorCode::Fenced,
-                format!(
-                    "local fence at epoch {epoch} was overtaken by this replica's held \
-                     epoch {held}"
-                ),
+                format!("local fence at epoch {epoch} was overtaken by {HELD_EPOCH} {held}"),
             ));
         }
         // THE VOTE IS READ INSIDE THE SAME CRITICAL SECTION. Returned from
@@ -1757,7 +1923,7 @@ impl InProcessFollower {
         if epoch < held {
             return Err((
                 ErrorCode::Fenced,
-                format!("fence request at epoch {epoch} is below this replica's held epoch {held}"),
+                format!("fence request at epoch {epoch} is below {HELD_EPOCH} {held}"),
             ));
         }
         let granted = meta.fencing_epoch;
@@ -2208,6 +2374,7 @@ impl InProcessFollower {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let old_segment = std::mem::replace(&mut state.segment, segment);
         let old_epochs = std::mem::replace(&mut state.producer_epochs, producer_epochs);
+        state.followed.clear();
         Ok((old_segment, old_epochs))
     }
 
@@ -2436,15 +2603,7 @@ impl InProcessFollower {
                 ),
             ));
         }
-        if let Err(problem) = state
-            .producer_epochs
-            .accept(request.producer_id, request.producer_epoch)
-        {
-            return Err(match problem {
-                BrokerError::ProducerFenced { .. } => (ErrorCode::Fenced, problem.to_string()),
-                other => (ErrorCode::Storage, other.to_string()),
-            });
-        }
+        follow_producer_epoch(&mut state, self.segment_format, request)?;
         // A v1 frame stores the producer identity MERGED with the epoch, so
         // a promotion marker written here would lose the reserved identity
         // that keeps it invisible — and would surface as a phantom record if
@@ -2644,17 +2803,7 @@ impl InProcessFollower {
                         ),
                     ));
                 }
-                if let Err(problem) = state
-                    .producer_epochs
-                    .accept(request.producer_id, request.producer_epoch)
-                {
-                    return Err(match problem {
-                        BrokerError::ProducerFenced { .. } => {
-                            (ErrorCode::Fenced, problem.to_string())
-                        }
-                        other => (ErrorCode::Storage, other.to_string()),
-                    });
-                }
+                follow_producer_epoch(&mut state, self.segment_format, request)?;
                 // Same refusal as the single-request path: a v1 frame cannot
                 // store the marker's reserved identity, and hiding that loss
                 // would be worse than failing the ack (#240).
