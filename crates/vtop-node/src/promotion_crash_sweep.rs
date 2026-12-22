@@ -1132,6 +1132,12 @@ impl Cluster {
     /// and `establish` do.
     fn elect(&mut self, candidate: usize, epoch: u64) -> Option<Promotion> {
         self.grant(candidate, epoch);
+        self.ask(candidate, epoch)
+    }
+
+    /// The election without its grant: what a candidate does again on every
+    /// round it holds a refused epoch, and before it takes another (#727).
+    fn ask(&mut self, candidate: usize, epoch: u64) -> Option<Promotion> {
         let own = self.up(candidate)?;
         let vote = own.fence_locally(epoch).ok();
         let lineage = own.epoch_starts();
@@ -1568,8 +1574,9 @@ impl Cluster {
     }
 }
 
-/// Run one shape under one fault, from the setup disks.
-fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
+/// A cluster reopened from the setup disks, and each disk's operation count
+/// once its replica is up.
+fn open_cluster(shape: Shape, setup: &[SimDiskState]) -> (Cluster, [u64; 3]) {
     let mut nodes = Vec::new();
     for disk_state in setup {
         let disk = SimStorage::new();
@@ -1620,6 +1627,12 @@ fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
         first_op[node] = cluster.nodes[node].disk.op_count();
     }
     cluster.open_setup_sessions();
+    (cluster, first_op)
+}
+
+/// Run one shape under one fault, from the setup disks.
+fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
+    let (mut cluster, first_op) = open_cluster(shape, setup);
     if let Fault::Storage { node, plan } | Fault::DiskLost { node, plan } = fault {
         cluster.nodes[node].disk.set_fault(plan);
     }
@@ -2034,6 +2047,82 @@ fn reproduction_a_returning_deposed_leader_keeps_its_unacknowledged_suffix_under
         "{}",
         outcome.report(Shape::AckedLeaderStaysDown, &fault)
     );
+}
+
+/// #727, the seven-day soak's wedge, on the real replicas. C's disk fills as
+/// it adopts L's epoch, which breaks its epoch history for good. L dies. R can
+/// prove its own lineage but not C's, so it is refused, and the lease agent
+/// has it ask again at the epoch it was refused at, for days, instead of
+/// taking a new one each time.
+///
+/// Safety: asking again is not a new way to fence or to vote. The verdict
+/// stays a refusal however often it is asked, R's log and history do not
+/// move, and R's disk sees no operation, so there is no step a crash could
+/// cut short that the first fence did not already have. Liveness: once L is
+/// back the same question gets a majority, and the next epoch is established
+/// with everything acknowledged still there.
+#[test]
+fn asking_again_at_a_refused_epoch_spends_no_history_and_the_range_recovers() {
+    let (mut cluster, _) = open_cluster(Shape::AckedLeaderStaysDown, &setup_disks());
+    let full = FaultPlan::FailOpsFrom {
+        op: cluster.nodes[C].disk.op_count(),
+        kind: std::io::ErrorKind::StorageFull,
+    };
+    cluster.nodes[C].disk.set_fault(full);
+    let led = cluster.elect(L, OLD_EPOCH + 1);
+    assert!(
+        matches!(led, Some(Promotion::Established { .. })),
+        "L leads with R's answer: {led:?}"
+    );
+    cluster.nodes[C].disk.set_fault(FaultPlan::None);
+    assert!(
+        cluster.up(C).expect("C is up").epoch_starts().is_empty(),
+        "precondition: the full disk broke C's history"
+    );
+
+    cluster.kill(L);
+    cluster.nodes[L].disk.reboot();
+    cluster.nodes[L].held_down = true;
+    let refused_at = OLD_EPOCH + 2;
+    let refused = cluster.elect(R, refused_at);
+    assert!(
+        matches!(refused, Some(Promotion::LineageUnproven { .. })),
+        "R cannot prove a majority without L: {refused:?}"
+    );
+
+    let r = cluster.up(R).expect("R is up");
+    let history = r.epoch_starts();
+    let tail = r.next_offset();
+    let operations = cluster.nodes[R].disk.op_count();
+    // More rounds than the journal has entries.
+    for round in 0..5_000 {
+        assert_eq!(cluster.ask(R, refused_at), refused, "round {round}");
+    }
+    assert_eq!(r.epoch_starts(), history, "R's history moved");
+    assert_eq!(r.next_offset(), tail, "R's log moved");
+    assert_eq!(
+        cluster.nodes[R].disk.op_count(),
+        operations,
+        "asking again touched R's disk"
+    );
+
+    cluster.nodes[L].held_down = false;
+    cluster.restart(L);
+    let asked = cluster.ask(R, refused_at);
+    assert!(
+        matches!(asked, Some(Promotion::Established { .. })),
+        "L is back, so asking says so: {asked:?}"
+    );
+    let promoted = cluster.elect(R, refused_at + 1);
+    assert!(
+        matches!(
+            promoted,
+            Some(Promotion::Established { committed_offset, .. }) if committed_offset >= SHARED
+        ),
+        "{promoted:?}"
+    );
+    assert_eq!(r.epoch_starts().len(), history.len() + 1);
+    assert!(cluster.violations.is_empty(), "{:?}", cluster.violations);
 }
 
 /// The client history keeps every acknowledgement, a replaced one included:

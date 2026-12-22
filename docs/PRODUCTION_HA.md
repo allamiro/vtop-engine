@@ -1533,6 +1533,18 @@ Short procedures now; expand into a full ops runbook before go-live.
     remedies, in order: restore the range from backup; failing that, the
     last-resort override below ("Promote a range whose lineage cannot be
     proven").
+  - **A replica that was refused does not take the lease again until
+    something changes (#727).** Every lease it takes and cannot serve adds an
+    epoch to the live replicas' histories, which hold 4,096 and are marked
+    broken by the next one. So it asks the replicas again on every
+    `lease.poll_interval_ms`, at the epoch it was refused at, and campaigns on
+    the first poll that finds a majority it can prove. If another replica has
+    taken an epoch since, it cannot ask that way: it waits instead, one lease
+    lifetime after the second refusal and doubling to 5 minutes, and stops
+    waiting on the first poll that finds a replica answering that did not, a
+    history it can now prove, or another recorded replica set or attestation.
+    It logs "this replica is not campaigning" with the reason, and keeps
+    counting on `vtop_broker_promotion_refusals_total`, so an alert stays up.
   - **A replica whose only dispute with the candidate is below its retained
     base is not counted.** The replica itself finds the retained records in
     agreement (#408), but the candidate cannot see its base, so the answer

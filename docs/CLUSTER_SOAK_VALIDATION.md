@@ -40,7 +40,7 @@ evidence, and a night that passes says nothing about how often it passes.
 | Load | 5 records per second of 512 bytes, quorum produce, without a stop. Each producer session is a new producer epoch on whichever node holds the lease; when a fault ends a session, the next one starts on the current holder. Every batch is recorded (`produce --history`). |
 | Reads | Every 15 minutes the range is read from the leader's log start to its committed high watermark, and every record it holds is recorded (`verify --dump --from-offset`). |
 | Faults | One every hour from hour 1, cycling through six kinds, none in the last hour: 167 in all, 27 or 28 of each kind. |
-| Sampled | Every 30 s, per node: whether its process is up, its resident memory and open files, which process lifetime it is, its Raft term and role (metadata) or its lease, epoch, log start and offsets (data), and a data node's directory size and free disk. |
+| Sampled | Every 30 s, per node: whether its process is up, its resident memory and open files, which process lifetime it is, its Raft term and role (metadata) or its lease, epoch, log start and offsets (data), the size of its data directory, and a data node's free disk. A metadata node's directory size is recorded and not judged: no limit has been set for it yet. |
 | At the end | The producer stops, the range is read once more, the followers take the tail, every node is stopped with `SIGTERM`, and every segment of every replica is checked with `vtopctl segment verify` (the active tail is sealed first). |
 
 The rate is low on purpose. The soak is about time and faults, not
