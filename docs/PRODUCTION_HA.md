@@ -1650,8 +1650,8 @@ Short procedures now; expand into a full ops runbook before go-live.
      even one only beside enough old members that are up and hold records. If
      too few are, the range has no leader, and the change cannot be undone
      until it has one. If the old member has to stay in the set, repair D from
-     the leader before you start D for the first time. Restarting the old leader before
-     the record would leave no node matching the record, and the range
+     the leader before you start D for the first time. Restarting the old
+     leader before the record would leave no node matching the record, and the range
      without a leader until it is made. **Between the follower restarts and
      the record, only the old leader matches the record**: if it fails in
      that window, nothing can take over until it returns or the record is
