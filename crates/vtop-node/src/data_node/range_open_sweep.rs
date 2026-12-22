@@ -19,10 +19,12 @@
 
 use super::*;
 use crate::config::SegmentFormatConfig;
+use std::io::Write as _;
 use vtop_broker::committed_floor::CommittedFloorFile;
 use vtop_broker::fencing_epochs::{
     install_transferred_history, BreakMarker, EpochStart, FencingEpochJournal,
 };
+use vtop_log::env::OpenMode;
 use vtop_log::sim::{FaultPlan, SimStorage, TraceEntry, TraceKind};
 use vtop_log::{
     sealed_artifact_path, RetentionPolicy, SegmentPresence, SegmentReceiver, TransferArtifact,
@@ -174,6 +176,22 @@ enum Fault {
     KilledBefore(u64),
 }
 
+/// Whether `fault` hits a segment roll: after the old tail became a sealed
+/// segment and before the new one has its commit boundary.
+fn hits_a_roll(trace: &[TraceEntry], fault: Fault) -> bool {
+    let (Fault::PowerLossBefore(op)
+    | Fault::PowerLossDuringWrite { op, .. }
+    | Fault::KilledBefore(op)) = fault;
+    let mut rolling = false;
+    for entry in trace.iter().take_while(|entry| entry.index < op) {
+        if entry.kind == TraceKind::Rename {
+            let name = entry.path.file_name().unwrap().to_str().unwrap();
+            rolling = name.ends_with(".active") || (rolling && !name.contains(".commit."));
+        }
+    }
+    rolling
+}
+
 fn faults_in(trace: &[TraceEntry]) -> Vec<Fault> {
     let mut faults = Vec::new();
     for entry in trace {
@@ -293,9 +311,8 @@ type Life = fn(&InProcessFollower) -> Result<(), String>;
 
 /// Every crash point of a node that starts on an empty disk and does `life`.
 /// `twice` also loses power at every operation of the start after the crash.
-/// Returns how many crashes left the range without a usable tail.
-fn sweep(name: &str, life: Life, twice: bool, expect: impl Fn(&InProcessFollower)) -> usize {
-    let mut no_usable_tail = 0;
+/// A crash may leave the range without a usable tail only inside a roll.
+fn sweep(name: &str, life: Life, twice: bool, expect: impl Fn(&InProcessFollower)) {
     for format in FORMATS {
         let live = |env: &Env| start(env, format).and_then(|node| life(&node));
         let (sim, env) = new_disk();
@@ -306,8 +323,11 @@ fn sweep(name: &str, life: Life, twice: bool, expect: impl Fn(&InProcessFollower
         for fault in faults_in(&trace) {
             let context = format!("{name}, {format:?}, {fault:?}, seed {SEED:#x}");
             let (_sim, env) = interrupted(fault, live);
-            no_usable_tail +=
-                usize::from(assert_starts_and_serves(&env, format, &context).is_some());
+            let left = assert_starts_and_serves(&env, format, &context);
+            assert!(
+                left.is_none() || hits_a_roll(&trace, fault),
+                "no roll was under way, and there is no usable tail: {left:?} ({context})"
+            );
             if !twice {
                 continue;
             }
@@ -320,17 +340,16 @@ fn sweep(name: &str, life: Life, twice: bool, expect: impl Fn(&InProcessFollower
                 }
                 sim.reboot();
                 let context = format!("{context}, then power loss at step {step} of the start");
-                no_usable_tail +=
-                    usize::from(assert_starts_and_serves(&env, format, &context).is_some());
+                let left = assert_starts_and_serves(&env, format, &context);
+                assert_eq!(left, None, "a start rolls nothing ({context})");
             }
         }
     }
-    no_usable_tail
 }
 
 #[test]
 fn a_crash_while_a_range_is_created_or_served_is_not_taken_for_lost_records() {
-    let no_usable_tail = sweep(
+    sweep(
         "first start",
         |_| Ok(()),
         true,
@@ -338,7 +357,6 @@ fn a_crash_while_a_range_is_created_or_served_is_not_taken_for_lost_records() {
             assert_eq!(node.next_offset(), 0);
         },
     );
-    assert_eq!(no_usable_tail, 0, "creating a range rolls nothing");
     sweep("serving", serve, false, |node| {
         assert_eq!(node.next_offset(), 6);
         assert_eq!(node.cluster_committed().get(), 6);
@@ -413,8 +431,8 @@ fn served(format: SegmentFormatConfig) -> Vec<Served> {
 }
 
 /// The steps of `vtopctl node repair` that write the destination, in its
-/// order (`node_tools::repair`). Run again, it resumes, and it leaves a
-/// directory that already has a tail alone.
+/// order (`node_tools::repair`), beginning with its marker. Run again, it
+/// resumes, and it leaves a directory that already has a tail alone.
 fn repair(env: &Env, source: &[Served]) -> Result<(), String> {
     let text = |error: vtop_log::LogError| error.to_string();
     let entries = env
@@ -427,6 +445,14 @@ fn repair(env: &Env, source: &[Served]) -> Result<(), String> {
     {
         return Ok(());
     }
+    env.storage
+        .open(&path(vtop_log::REPAIR_OWNER_MARKER), OpenMode::CreateAppend)
+        .and_then(|mut marker| {
+            marker.write_all(b"vtop repair destination\n")?;
+            marker.sync_data()
+        })
+        .and_then(|()| env.storage.sync_dir(Path::new(DIR)))
+        .map_err(|error| error.to_string())?;
     let receiver = SegmentReceiver::open(env, DIR).map_err(text)?;
     for segment in source {
         match receiver
@@ -460,7 +486,8 @@ fn repair(env: &Env, source: &[Served]) -> Result<(), String> {
 
 /// A repair cut short anywhere is finished by running it again, and the node
 /// then starts with every record. A node started on the unfinished directory
-/// instead may be refused for having no tail, never for lost segment files.
+/// instead never starts with fewer, and the refusal is not the one for lost
+/// segment files. A directory the repair left no trace in is an empty one.
 #[test]
 fn a_crash_during_a_repair_does_not_look_like_lost_segment_files() {
     for format in FORMATS {
@@ -474,11 +501,18 @@ fn a_crash_during_a_repair_does_not_look_like_lost_segment_files() {
         for fault in faults_in(&trace) {
             let context = format!("{format:?}, {fault:?}, seed {SEED:#x}");
             let (_sim, env) = interrupted(fault, work);
-            if let Err(refusal) = start(&env, format) {
-                assert!(
-                    !refusal.contains("records are missing"),
-                    "{context}: {refusal}"
-                );
+            let untouched = env.storage.read_dir(Path::new(DIR)).unwrap().is_empty();
+            match start(&env, format) {
+                Ok(node) => assert!(
+                    untouched || node.next_offset() == 5,
+                    "started on an unfinished repair with {} of 5 records ({context})",
+                    node.next_offset()
+                ),
+                Err(refusal) => {
+                    for lost in ["holds no segment files", "ends at offset"] {
+                        assert!(!refusal.contains(lost), "{context}: {refusal}");
+                    }
+                }
             }
 
             let (_sim, env) = interrupted(fault, work);

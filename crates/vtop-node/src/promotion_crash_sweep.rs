@@ -819,7 +819,7 @@ impl Cluster {
                         self.fault,
                         Fault::SegmentFilesLost { node: lost } if lost == node
                     );
-                    if !lost_its_files {
+                    if !(lost_its_files && error.contains("holds no segment files")) {
                         self.violations.push(Violation::Liveness(format!(
                             "{} refuses to reopen after the fault: {error}",
                             NAMES[node]

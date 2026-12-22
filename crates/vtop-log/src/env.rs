@@ -141,7 +141,8 @@ impl Storage for RealStorage {
     }
 
     fn exists(&self, path: &Path) -> io::Result<bool> {
-        Ok(path.exists())
+        // Not `Path::exists`, which reports every error as "no such file".
+        path.try_exists()
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
@@ -180,5 +181,27 @@ pub struct RealRng;
 impl Rng for RealRng {
     fn next_u128(&self) -> u128 {
         Uuid::new_v4().as_u128()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A caller that asks whether a file is there decides something with the
+    /// answer, so "could not look" must not read as "not there" (#727).
+    #[test]
+    fn a_file_that_cannot_be_looked_up_is_not_reported_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        assert!(!RealStorage.exists(&file).unwrap());
+        std::fs::write(&file, b"").unwrap();
+        assert!(RealStorage.exists(&file).unwrap());
+        #[cfg(unix)]
+        {
+            let looping = dir.path().join("loop");
+            std::os::unix::fs::symlink(&looping, &looping).unwrap();
+            assert!(RealStorage.exists(&looping).is_err());
+        }
     }
 }

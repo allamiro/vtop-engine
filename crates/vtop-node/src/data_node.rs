@@ -445,9 +445,10 @@ const OPENED_RANGE_FILES: [&str; 4] = [
     "fencing-epochs.broken",
 ];
 
-/// The first of [`OPENED_RANGE_FILES`] that `data_dir` holds.
-fn opened_range_file(env: &Env, data_dir: &Path) -> Result<Option<PathBuf>, String> {
-    for name in OPENED_RANGE_FILES {
+/// The first of `names` that `data_dir` holds. A file that cannot be looked
+/// up is an error, never an absent one.
+fn first_present(env: &Env, data_dir: &Path, names: &[&str]) -> Result<Option<PathBuf>, String> {
+    for name in names {
         let path = data_dir.join(name);
         if env
             .storage
@@ -458,6 +459,27 @@ fn opened_range_file(env: &Env, data_dir: &Path) -> Result<Option<PathBuf>, Stri
         }
     }
     Ok(None)
+}
+
+/// Refuse a directory that `vtopctl node repair` began to fill and copied
+/// nothing into, because the leader could not be reached, say. An empty range
+/// created there would vote as a replica that never held a record, and a
+/// second repair would find it and take the first for finished (#727).
+///
+/// Only for a directory without a finished segment: a repair that finished
+/// leaves the same files beside the segments it copied.
+fn refuse_an_unfinished_repair(env: &Env, data_dir: &Path) -> Result<(), String> {
+    let repair_files = [vtop_log::REPAIR_OWNER_MARKER, vtop_log::REPAIR_LOCK_FILE];
+    match first_present(env, data_dir, &repair_files)? {
+        None => Ok(()),
+        Some(left) => Err(format!(
+            "{} shows that `vtopctl node repair` began to fill this directory, and no segment was \
+             copied into it. The node does not start: with no records it can help elect a leader \
+             that lacks acknowledged ones. Run the same repair again, with the same --into and \
+             with --seal-tail; it goes on where it stopped",
+            left.display()
+        )),
+    }
 }
 
 /// The first segment this configuration creates for a range that has none.
@@ -542,7 +564,7 @@ impl FirstSegment {
             return Ok(None);
         };
         let segment = segment.display();
-        if let Some(evidence) = opened_range_file(env, data_dir)? {
+        if let Some(evidence) = first_present(env, data_dir, &OPENED_RANGE_FILES)? {
             return Ok(Some(format!(
                 "{segment} has no commit boundary, but {} shows that this range was opened \
                  before, so records may be missing and nothing was changed. \
@@ -550,6 +572,7 @@ impl FirstSegment {
                 evidence.display()
             )));
         }
+        refuse_an_unfinished_repair(env, data_dir)?;
         let found = match self {
             Self::V1(descriptor, config) => {
                 SegmentSet::finish_creation_in(env, data_dir, descriptor, *config)
@@ -651,6 +674,11 @@ pub(crate) fn open_segments(
              is missing. Deleting the newest segment's files leaves it too, and then their records \
              are gone. {REBUILD_FROM_THE_LEADER}"
         ),
+        // Files that do not belong together, or a gap between segments.
+        None if matches!(error, vtop_log::LogError::InvalidDescriptor(_)) => format!(
+            "{error}. If segment files were deleted here, their records are gone, and deleting \
+             what is left of those segments would only hide that. {REBUILD_FROM_THE_LEADER}"
+        ),
         None => error.to_string(),
     })?;
     if let Some(set) = opened {
@@ -661,7 +689,7 @@ pub(crate) fn open_segments(
     // nothing removes a range's last segment, so finding one of them alone
     // means that segments were lost. An empty range in their place would be
     // counted in elections as a replica that never held a record.
-    if let Some(evidence) = opened_range_file(env, data_dir)? {
+    if let Some(evidence) = first_present(env, data_dir, &OPENED_RANGE_FILES)? {
         return Err(format!(
             "{} holds no segment files, but {} shows that this range was opened here before, so \
              records are missing. {REBUILD_FROM_THE_LEADER}",
@@ -669,6 +697,7 @@ pub(crate) fn open_segments(
             evidence.display()
         ));
     }
+    refuse_an_unfinished_repair(env, data_dir)?;
     let set = first_segment
         .create(env, data_dir)
         .map_err(|error| error.to_string())?;
@@ -4946,6 +4975,117 @@ mod tests {
                     assert_eq!(set.next_offset(), 0);
                     assert_eq!(std::fs::read(&extra).unwrap(), b"not ours");
                 }
+            }
+        }
+    }
+
+    /// A repair that failed before it copied a segment leaves only its own
+    /// files. A node started there would create an empty range, which votes,
+    /// and which the next repair would take for a finished one (#727).
+    #[test]
+    fn a_directory_where_a_repair_copied_nothing_is_refused_and_left_as_it_is() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let start = |directory: &Path| {
+                open_range(
+                    directory,
+                    Uuid::from_u128(0xDD),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            let whole = tempfile::tempdir().unwrap();
+            drop(start(whole.path()).unwrap());
+            let name = "range-00000000000000000000.active";
+            let header = std::fs::read(whole.path().join(name)).unwrap();
+
+            for left in [vtop_log::REPAIR_OWNER_MARKER, vtop_log::REPAIR_LOCK_FILE] {
+                // Alone, and beside a creation that an earlier release began
+                // there and did not finish.
+                for creation in [None, Some(header.len() / 2), Some(header.len())] {
+                    let dir = tempfile::tempdir().unwrap();
+                    std::fs::write(dir.path().join(left), b"").unwrap();
+                    if let Some(cut) = creation {
+                        std::fs::write(dir.path().join(name), &header[..cut]).unwrap();
+                    }
+                    let Err(problem) = start(dir.path()) else {
+                        panic!("{format:?}: an empty replica beside {left}, {creation:?}");
+                    };
+                    for expected in [left, "Run the same repair again", "--seal-tail"] {
+                        assert!(problem.contains(expected), "{expected}: {problem}");
+                    }
+                    let files = std::fs::read_dir(dir.path()).unwrap().count();
+                    assert_eq!(files, 1 + usize::from(creation.is_some()), "{problem}");
+                }
+                // Beside a finished segment, the same file says nothing.
+                std::fs::write(whole.path().join(left), b"").unwrap();
+                drop(start(whole.path()).unwrap());
+            }
+        }
+    }
+
+    /// Not being able to look is not the same as finding nothing (#727).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_looked_up_keeps_an_empty_range_from_being_created() {
+        for file in OPENED_RANGE_FILES {
+            let dir = tempfile::tempdir().unwrap();
+            let looping = dir.path().join(file);
+            std::os::unix::fs::symlink(&looping, &looping).unwrap();
+            let started = open_range(
+                dir.path(),
+                Uuid::from_u128(0xDE),
+                &test_range(),
+                test_roll(),
+                creation_in(crate::config::SegmentFormatConfig::V1),
+            );
+            let Err(problem) = started else {
+                panic!("an empty range was created although {file} could not be read");
+            };
+            assert!(problem.contains(looping.to_str().unwrap()), "{problem}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// Deleting only the large `.segment` files leaves their sidecars. The
+    /// start is refused, and must say what that means before the operator
+    /// tidies them away: without them the loss looks like retention.
+    #[test]
+    fn segments_deleted_without_their_sidecars_are_refused_with_the_way_out() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let dir = tempfile::tempdir().unwrap();
+            let start = || {
+                open_range(
+                    dir.path(),
+                    Uuid::from_u128(0xDF),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            let (mut set, _) = start().unwrap();
+            for sequence in 0..3 {
+                set.append_group_minting(&[record(sequence)], Durability::Fsync)
+                    .unwrap();
+                set.roll(Uuid::from_u128(0xE00 + u128::from(sequence)))
+                    .unwrap();
+            }
+            drop(set);
+            for base_offset in [0, 1] {
+                let stem = vtop_log::segment_stem(base_offset);
+                std::fs::remove_file(dir.path().join(format!("{stem}.segment"))).unwrap();
+            }
+            let Err(problem) = start() else {
+                panic!("{format:?}: started without its oldest segments");
+            };
+            for expected in [
+                "quarantined",
+                "If segment files were deleted here",
+                "--seal-tail",
+            ] {
+                assert!(problem.contains(expected), "{expected}: {problem}");
             }
         }
     }
