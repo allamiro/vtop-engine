@@ -20,6 +20,27 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.0 to v0.12.1
+
+A patch release with one fix for the data node (#727). Replace the
+binaries or the image; there is no config, format or feature-level step, and
+no one-way change. The image's `latest` tag moves to 0.12.1. From an earlier
+release, follow the v0.12.0 steps below first.
+
+- **A data node now restarts after a crash or a full disk cut its producer
+  epoch journal short.** v0.12.0 and earlier refused to start ("producer
+  epoch journal is corrupt: journal has a torn epoch entry") and stayed down
+  until the file was repaired by hand. The partial last entry is now cut off
+  at startup with a WARN naming the file and the bytes removed. The entry was
+  never acknowledged, so nothing a client was told is lost. Real damage (a
+  checksum mismatch in a whole entry, a wrong magic or version, an epoch that
+  does not advance, a journal over its size cap) is still refused and the
+  file left as found.
+- **Not changed:** a follower whose epoch history was marked broken by a
+  failed write (for example a full disk) still needs `vtopctl node repair`
+  before it counts toward a promotion
+  ([Epoch history after a failed write](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)).
+
 ## Upgrading from v0.12.0-rc.4 to v0.12.0
 
 The final release of v0.12.0, built from the same engine code as

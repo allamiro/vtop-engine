@@ -1825,6 +1825,15 @@ The final release of v0.12.0. Its engine code is that of v0.12.0-rc.4: it is cut
 
 **Upgrading from v0.12.0-rc.4.** Replace the binaries or the image. No config key, format, frame or feature level changes, and there is no one-way step. From v0.11.2 or an earlier candidate, read the candidates' upgrade notes first: everything in them applies, including group commit on by default for the data node from v0.12.0-rc.4.
 
+## v0.12.1 — a data node restarts after a crash or a full disk cut its epoch journal short
+
+A patch release on `release/v0.12.x`, cut from v0.12.0 with one fix (#727, PR #1061; on `main` as PR #1057). VTOP is still a prototype: the bar for calling it more is #714.
+
+- **A data node restarts after a torn producer epoch journal (#727).** The 7-day cluster soak on v0.12.0-rc.4 found it: a full disk cut the last entry of data-1's producer epoch journal short, and every restart after that stopped with "producer epoch journal is corrupt: journal has a torn epoch entry", so the node stayed down for the rest of the run. No acknowledged record was lost, and every safety check of that run passed. An entry is written and synced before any record of its epoch is acknowledged, so a partial last entry was never acknowledged; it is now cut off at startup, the cut synced to the file and its directory, with a WARN naming the file and the bytes removed. Real damage is still refused and left as found. The fencing-epoch journal gets the same recovery of a partial header, and its existing torn-tail cut now logs a WARN. The crash sweeps that counted "refuses to open" as a pass now require a reopen.
+- **Tests.** The compatibility matrix's SQLite upgrade cell now keeps the vacuum mode the release created its ledger in (#1060): v0.12.0 is the first release that creates it in INCREMENTAL, and the cell had assumed NONE.
+
+**Upgrading from v0.12.0.** Replace the binaries or the image. No config key, format, frame or feature level changes, and there is no one-way step. A follower whose epoch history a failed write marked broken still needs `vtopctl node repair`.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
