@@ -1816,6 +1816,25 @@ The fourth release candidate of v0.12.0, published as a GitHub pre-release: the 
   - #714: VTOP remains a prototype.
 - **Downgrade** is supported only for what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests and the audit trail. Nothing else is promised.
 
+## v0.12.0 — the v0.12.0 release candidates, released
+
+The final release of v0.12.0. Its engine code is that of v0.12.0-rc.4: it is cut from the `release/v0.12.x` branch, and nothing in `crates/`, `Cargo.toml`, `Cargo.lock`, `docker/` or `deploy/` changed after v0.12.0-rc.4 apart from the version. Everything in the [v0.12.0-rc.4](#v0120-rc4--group-commit-on-by-default-for-the-data-node), [v0.12.0-rc.3](#v0120-rc3--a-kafka-source-that-reads-again-as-soon-as-a-broker-outage-ends-and-soaks-that-run-the-published-release), [v0.12.0-rc.2](#v0120-rc2--a-licence-change-the-core-is-agpl-30-only-from-this-release-and-the-clusters-audit-tail-can-be-read-back) and [v0.12.0-rc.1](#v0120-rc1--manifest-04-by-default-a-post-quantum-key-exchange-on-the-cluster-planes-and-rotated-files-that-are-not-archived-twice) notes is in it, and the container image's `latest` tag moves to 0.12.0. VTOP is still a prototype: the bar for calling it more is #714.
+
+- **Not in this release.** The bounded file read pass (#1046), which takes in a bounded number of files and bytes per pass after the sizing run on v0.12.0-rc.4 ran out of memory at 1,000,000 files, is on `main` for v0.13.0. Until then, the [sizing page](operate/sizing.md) is the tested range: files of 4 KiB archived to their end up to 100,000.
+- **Soaks.** The 72-hour engine soak (#726) on v0.12.0-rc.3 and the 7-day cluster soak (#727) on v0.12.0-rc.4 were still running when this release was cut; their verdicts are posted on their issues, and a finding ships in a v0.12.x patch release.
+
+**Upgrading from v0.12.0-rc.4.** Replace the binaries or the image. No config key, format, frame or feature level changes, and there is no one-way step. From v0.11.2 or an earlier candidate, read the candidates' upgrade notes first: everything in them applies, including group commit on by default for the data node from v0.12.0-rc.4.
+
+## v0.12.1 — a data node restarts after a crash or a full disk cut its epoch journal short
+
+A patch release on `release/v0.12.x`, cut from v0.12.0 with one fix (#727, PR #1061; on `main` as PR #1057). VTOP is still a prototype: the bar for calling it more is #714.
+
+- **A data node restarts after a torn producer epoch journal (#727).** The 7-day cluster soak on v0.12.0-rc.4 found it: a full disk cut the last entry of data-1's producer epoch journal short, and every restart after that stopped with "producer epoch journal is corrupt: journal has a torn epoch entry", so the node stayed down for the rest of the run. No acknowledged record was lost, and every safety check of that run passed. An entry is written and synced before any record of its epoch is acknowledged, so a partial last entry was never acknowledged; it is now cut off at startup, the cut synced to the file and its directory, with a WARN naming the file and the bytes removed. Real damage is still refused and left as found. The fencing-epoch journal gets the same recovery of a partial header, and its existing torn-tail cut now logs a WARN. The crash sweeps that counted "refuses to open" as a pass now require a reopen.
+- **Tests.** The compatibility matrix's SQLite upgrade cell now keeps the vacuum mode the release created its ledger in (#1060): v0.12.0 is the first release that creates it in INCREMENTAL, and the cell had assumed NONE.
+- **Known issue, not fixed here (#727).** The same soak shows the resident memory of the metadata nodes growing slowly: by 83% to 107% over the last 80% of the seven days, to a peak of 226.9 MiB. The cause is not known yet, and no acknowledged record is involved.
+
+**Upgrading from v0.12.0.** Replace the binaries or the image. No config key, format, frame or feature level changes, and there is no one-way step. A follower whose epoch history a failed write marked broken still needs `vtopctl node repair`.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
