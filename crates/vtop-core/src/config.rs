@@ -5,7 +5,8 @@
 
 use crate::errors::VtopError;
 use crate::manifest::{
-    KeySourceKind, KeyringKey, ManifestKeyring, ManifestMacKey, ManifestWriteVersion,
+    KeySourceKind, KeyringKey, ManifestKeyring, ManifestMacKey, ManifestWriteVersion, PqPublicKey,
+    PqVerifier,
 };
 use crate::secret_file::{SecretFile, SecretFileKind, SecretPolicy};
 use crate::types::{ChecksumAlgorithm, CompressionType, SourceType, TelemetryFormat};
@@ -73,6 +74,100 @@ pub struct SecurityConfig {
     /// Never accepts a file other users can write. Default false.
     #[serde(default)]
     pub allow_loose_secret_permissions: bool,
+    /// ML-DSA signatures in manifests: the public keys they are checked
+    /// with. An engine from before this key refuses the config.
+    #[serde(default)]
+    pub manifest_signature: ManifestSignatureConfig,
+}
+
+/// `security.manifest_signature`. Read by `vtopctl scrub` and `vtopctl
+/// verify-manifest`; the engine's own recovery relies on the self-hash and
+/// the MAC and never on a signature.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSignatureConfig {
+    /// Public keys by the id a manifest names. Every file is read at
+    /// startup; one that cannot be read as an ML-DSA public key is an error.
+    #[serde(default)]
+    pub verify_keys: Vec<PqVerifyKeyConfig>,
+    /// Fail every manifest whose signature is not verified, those without
+    /// one included. Default false: only an invalid signature fails.
+    #[serde(default)]
+    pub require: bool,
+}
+
+/// One entry of `security.manifest_signature.verify_keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PqVerifyKeyConfig {
+    /// 1 to 64 characters from `[A-Za-z0-9._-]`; `none` and `other` are
+    /// reserved metric labels.
+    pub id: String,
+    /// Path of the public key: PEM (`BEGIN PUBLIC KEY`) or raw, ML-DSA-44,
+    /// -65 or -87. Not a secret, but whoever can write it decides whose
+    /// signatures verify.
+    pub file: String,
+}
+
+impl ManifestSignatureConfig {
+    /// The rules that need no file: checked at load, and again when the keys
+    /// are read.
+    fn validate(&self) -> Result<(), VtopError> {
+        let refuse = |why: String| {
+            Err(VtopError::Config(format!(
+                "security.manifest_signature: {why}"
+            )))
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for key in &self.verify_keys {
+            if let Err(why) = crate::manifest::keyring::validate_key_id(&key.id) {
+                return refuse(format!("verify_keys: {why}"));
+            }
+            if !seen.insert(key.id.as_str()) {
+                return refuse(format!(
+                    "verify_keys: key id {:?} appears more than once",
+                    key.id
+                ));
+            }
+            if key.file.trim().is_empty() {
+                return refuse(format!("verify_keys: key {:?} names an empty file", key.id));
+            }
+        }
+        if self.require && self.verify_keys.is_empty() {
+            return refuse(
+                "require is true and verify_keys is empty, so nothing could verify; add the \
+                 public key, or set require: false"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Read every key file, or `None` with no key configured. A key that
+    /// cannot be read is an error naming the id and the file, never a key
+    /// left out: that would report its manifests as signed by a stranger.
+    fn resolve(&self) -> Result<Option<PqVerifier>, VtopError> {
+        self.validate()?;
+        if self.verify_keys.is_empty() {
+            return Ok(None);
+        }
+        let keys = self
+            .verify_keys
+            .iter()
+            .map(|key| {
+                let file = key.file.trim();
+                PqPublicKey::from_file(std::path::Path::new(file))
+                    .and_then(|public| public.with_id(&key.id))
+                    .map_err(|why| {
+                        VtopError::Config(format!(
+                            "security.manifest_signature.verify_keys: key {:?}, file {file}: {why}",
+                            key.id
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        PqVerifier::new(keys, self.require).map(Some)
+    }
 }
 
 /// The `manifest:` section (#671 release B).
@@ -2107,6 +2202,7 @@ impl VtopConfig {
 
         self.engine.state_store.validate()?;
         self.validate_manifest_mac()?;
+        self.security.manifest_signature.validate()?;
         if self
             .manifest_mac_key_env
             .as_deref()
@@ -2411,8 +2507,17 @@ impl VtopConfig {
     /// `manifest_mac_key_env` shorthand (one key, writing no id), or none. A
     /// configured key that is missing or malformed is a hard startup error,
     /// never a silent downgrade to unsigned manifests; the error names the
-    /// variable or file, never its value.
+    /// variable or file, never its value. It carries the public keys of
+    /// `security.manifest_signature`, read here under the same rule.
     pub fn resolve_manifest_keyring(&self) -> Result<ManifestKeyring, VtopError> {
+        let keyring = self.resolve_manifest_mac_keys()?;
+        Ok(match self.security.manifest_signature.resolve()? {
+            Some(verifier) => keyring.with_pq_verifier(verifier),
+            None => keyring,
+        })
+    }
+
+    fn resolve_manifest_mac_keys(&self) -> Result<ManifestKeyring, VtopError> {
         self.validate_manifest_mac()?;
         let policy = self.secret_policy();
         if let Some(mac) = &self.manifest.mac {

@@ -16,8 +16,9 @@
 //! manifest, and a 0.4 one written with `manifest_mac_key_env`) is verified
 //! with the entry marked `legacy`.
 
-use super::{ManifestMacKey, VtopManifest};
+use super::{ManifestMacKey, PqVerifier, VtopManifest};
 use crate::errors::VtopError;
+use std::sync::Arc;
 
 /// The `key_id` label of a key that has no id (`manifest_mac_key_env`), and
 /// of a manifest that names no id where no entry is marked `legacy`. Reserved:
@@ -132,6 +133,11 @@ pub struct ManifestKeyring {
     /// Index of the signing key in `entries`.
     active: Option<usize>,
     retired: Vec<String>,
+    /// The ML-DSA public keys of `security.manifest_signature`, carried here
+    /// so every reader that has the MAC keys has them too. They take no part
+    /// in anything else this type does: "configured", the labels and the
+    /// summary are the MAC keys'.
+    pq_verifier: Option<Arc<PqVerifier>>,
 }
 
 impl std::fmt::Debug for ManifestKeyring {
@@ -155,6 +161,7 @@ impl ManifestKeyring {
             }],
             active: Some(0),
             retired: Vec::new(),
+            pq_verifier: None,
         }
     }
 
@@ -212,7 +219,21 @@ impl ManifestKeyring {
                 .collect(),
             active: Some(active_index),
             retired,
+            pq_verifier: None,
         })
+    }
+
+    /// This keyring, with the keys manifest signatures are checked with.
+    pub fn with_pq_verifier(mut self, verifier: PqVerifier) -> Self {
+        self.pq_verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// The keys manifest signatures are checked with, when any are
+    /// configured. The scrub and `vtopctl verify-manifest` ask; the engine's
+    /// recovery and its read-back never do.
+    pub fn pq_verifier(&self) -> Option<&PqVerifier> {
+        self.pq_verifier.as_deref()
     }
 
     /// Whether any key is configured. Without one, manifests are unsigned and

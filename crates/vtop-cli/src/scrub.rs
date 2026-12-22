@@ -15,7 +15,9 @@
 //! download the manifest at its pinned version, authenticate it (self-hash,
 //! and the keyed MAC when configured), bind it to the ledger row, then have
 //! the backend verify the object's stored content against the manifest's
-//! digest. On top of that it reads the manifest's CURRENT key, because a
+//! digest. With `security.manifest_signature.verify_keys` it also checks the
+//! manifest's ML-DSA signature, which recovery never does. On top of that it
+//! reads the manifest's CURRENT key, because a
 //! reader fetching the archive by key reads that, not the pinned version.
 //!
 //! A finding can only be reported. The scrub repairs nothing: the engine
@@ -38,7 +40,7 @@ use tracing::Instrument;
 use vtop_core::errors::VtopError;
 use vtop_core::manifest::{
     KeyOutcome, KeyResult, ManifestKeyring, ObjectMetadata, ParsedManifest, ParsedReceipt,
-    MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES,
+    PqOutcome, PqVerifier, MAX_MANIFEST_BYTES, MAX_RECEIPT_BYTES,
 };
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::ChecksumAlgorithm;
@@ -131,6 +133,10 @@ pub struct BatchCheck {
     /// and what it found. `None` when no key is configured or the check did
     /// not get that far.
     pub key: Option<KeyOutcome>,
+    /// What the ML-DSA signature check found, by [`PqOutcome::as_str`].
+    /// `None` in recovery, which does not look, and in a scrub with no
+    /// verify key configured or that did not get that far.
+    pub pq_signature: Option<&'static str>,
     /// The check the backend ran on the object (#671 release B, D9), when
     /// the object was verified (`ok` or `limited`): what a receipt recovery
     /// writes names.
@@ -147,6 +153,7 @@ impl BatchCheck {
             result,
             detail: detail.into(),
             key: None,
+            pq_signature: None,
             method: None,
             object: None,
         }
@@ -227,7 +234,10 @@ pub async fn check_stored_batch(
     keyring: &ManifestKeyring,
     rec: &BatchRecord,
 ) -> BatchCheck {
-    check_with_manifest(backend, keyring, rec).await.0
+    // No signature verifier, whatever the keyring carries: recovery runs
+    // this check, and a missing, rotated or wrong public key must never hold
+    // back a batch the MAC and the self-hash authenticate.
+    check_with_manifest(backend, keyring, None, rec).await.0
 }
 
 /// Whether a manifest claiming a version this build cannot authenticate is
@@ -267,9 +277,11 @@ fn newer_manifest_is_the_fleets(rec: &BatchRecord, bytes: &[u8]) -> Result<(), S
 
 /// [`check_stored_batch`], also returning the pinned manifest's bytes when
 /// they were read, so the scrub can compare the current key against them.
+/// With `pq`, the manifest's ML-DSA signature is checked too.
 async fn check_with_manifest(
     backend: &dyn UploadBackend,
     keyring: &ManifestKeyring,
+    pq: Option<&PqVerifier>,
     rec: &BatchRecord,
 ) -> (BatchCheck, Option<Vec<u8>>) {
     let Some(uri) = rec.object_uri.as_deref() else {
@@ -324,13 +336,14 @@ async fn check_with_manifest(
         Ok(_) => {}
         Err(e) => return (read_failure("the encryption of manifest", muri, &e), None),
     }
-    let check = check_manifest_and_object(backend, keyring, rec, uri, muri, &bytes).await;
+    let check = check_manifest_and_object(backend, keyring, pq, rec, uri, muri, &bytes).await;
     (check, Some(bytes))
 }
 
 async fn check_manifest_and_object(
     backend: &dyn UploadBackend,
     keyring: &ManifestKeyring,
+    pq: Option<&PqVerifier>,
     rec: &BatchRecord,
     uri: &str,
     muri: &str,
@@ -358,11 +371,21 @@ async fn check_manifest_and_object(
     let authentication = manifest.authenticate(keyring);
     authentication.count();
     let key = authentication.key.clone();
+    let mut signature = None;
     let mut check = match authentication.into_result() {
         Err(e) => unauthenticated(format!("manifest {muri} does not authenticate: {e}")),
-        Ok(()) => check_authenticated(backend, rec, uri, muri, &manifest).await,
+        Ok(()) => {
+            signature = pq.map(|pq| (pq, crate::pq_tools::check(&manifest, pq)));
+            match &signature {
+                Some((pq, outcome)) if outcome.fails(pq.require()) => {
+                    unauthenticated(format!("manifest {muri}: ML-DSA signature {outcome}"))
+                }
+                _ => check_authenticated(backend, rec, uri, muri, &manifest).await,
+            }
+        }
     };
     check.key = key;
+    check.pq_signature = signature.map(|(_, outcome)| outcome.as_str());
     check
 }
 
@@ -479,7 +502,7 @@ async fn scrub_one(
     keyring: &ManifestKeyring,
     rec: &BatchRecord,
 ) -> BatchCheck {
-    let (check, pinned) = check_with_manifest(backend, keyring, rec).await;
+    let (check, pinned) = check_with_manifest(backend, keyring, keyring.pq_verifier(), rec).await;
     if check.result.is_finding() || rec.manifest_version_id.is_none() {
         return check;
     }
@@ -493,6 +516,7 @@ async fn scrub_one(
         Ok(current) if current == pinned => match backend.check_encryption(muri, None).await {
             Ok(EncryptionCheck::Violation(why)) => BatchCheck {
                 key: check.key,
+                pq_signature: check.pq_signature,
                 ..BatchCheck::new(
                     ScrubResult::Mismatched,
                     format!("the current key of manifest {muri}: {why}"),
@@ -501,11 +525,13 @@ async fn scrub_one(
             Ok(_) => check,
             Err(e) => BatchCheck {
                 key: check.key,
+                pq_signature: check.pq_signature,
                 ..read_failure("the encryption of the current key of manifest", muri, &e)
             },
         },
         Ok(_) => BatchCheck {
             key: check.key,
+            pq_signature: check.pq_signature,
             ..BatchCheck::new(
                 ScrubResult::Mismatched,
                 format!(
@@ -516,6 +542,7 @@ async fn scrub_one(
         },
         Err(e) => BatchCheck {
             key: check.key,
+            pq_signature: check.pq_signature,
             ..read_failure("the current key of manifest", muri, &e)
         },
     }
@@ -1428,6 +1455,11 @@ pub struct ScrubReport {
     /// archive was signed with should appear here and nothing should be a
     /// finding. Empty when no key is configured.
     pub manifest_keys: BTreeMap<String, u64>,
+    /// ML-DSA signature results by [`PqOutcome::as_str`], every one at zero
+    /// when nothing had it; empty when no verify key is configured. A
+    /// manifest that did not authenticate is not counted: its signature was
+    /// not looked at.
+    pub pq_signatures: BTreeMap<&'static str, u64>,
     /// `--check-retention` results by [`RetentionResult`] (#684), every one
     /// at zero when nothing had it; empty without the flag.
     pub retention: BTreeMap<&'static str, u64>,
@@ -1556,6 +1588,11 @@ pub async fn scrub_held(
         ScrubResult::ALL.iter().map(|r| (r.as_str(), 0)).collect();
     let mut manifest_keys: BTreeMap<String, u64> =
         keyring.key_labels().into_iter().map(|k| (k, 0)).collect();
+    let mut pq_signatures: BTreeMap<&'static str, u64> = if keyring.pq_verifier().is_some() {
+        PqOutcome::RESULTS.iter().map(|r| (*r, 0)).collect()
+    } else {
+        BTreeMap::new()
+    };
     let mut findings = Vec::new();
     let mut retention_counts: BTreeMap<&'static str, u64> = if opts.check_retention.is_some() {
         RetentionResult::ALL
@@ -1612,6 +1649,7 @@ pub async fn scrub_held(
                         Err(unreadable) => {
                             check = BatchCheck {
                                 key: check.key,
+                                pq_signature: check.pq_signature,
                                 ..unreadable
                             }
                         }
@@ -1746,6 +1784,9 @@ pub async fn scrub_held(
             if let Some(key) = check.key.as_ref().filter(|k| k.result == KeyResult::Ok) {
                 *manifest_keys.entry(key.key_id.clone()).or_default() += 1;
             }
+            if let Some(signature) = check.pq_signature {
+                *pq_signatures.entry(signature).or_default() += 1;
+            }
             checked_ids.push(row.record.batch_id.clone());
             if check.result.is_finding() {
                 tracing::warn!(
@@ -1820,6 +1861,7 @@ pub async fn scrub_held(
         checked: checked_ids.len(),
         results,
         manifest_keys,
+        pq_signatures,
         retention: retention_counts,
         receipts: receipt_counts,
         receipt_retention: receipt_retention_counts,
@@ -1890,6 +1932,16 @@ impl ScrubReport {
                 self.manifest_keys
                     .iter()
                     .map(|(key, n)| format!("{key}={n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        if !self.pq_signatures.is_empty() {
+            out.push(format!(
+                "ML-DSA signatures: {}",
+                self.pq_signatures
+                    .iter()
+                    .map(|(result, n)| format!("{result}={n}"))
                     .collect::<Vec<_>>()
                     .join(" ")
             ));
@@ -2306,6 +2358,7 @@ mod tests {
             checked: 0,
             results: counts,
             manifest_keys: BTreeMap::new(),
+            pq_signatures: BTreeMap::new(),
             retention: BTreeMap::new(),
             receipts: BTreeMap::new(),
             receipt_retention: BTreeMap::new(),

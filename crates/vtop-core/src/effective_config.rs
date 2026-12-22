@@ -94,6 +94,10 @@ pub struct EffectiveStream {
     /// refused.
     #[serde(rename = "security.allow_loose_secret_permissions")]
     pub allow_loose_secret_permissions: EffectiveSetting<bool>,
+    /// Global: whether the scrub and `verify-manifest` fail a manifest whose
+    /// ML-DSA signature is not verified.
+    #[serde(rename = "security.manifest_signature.require")]
+    pub manifest_signature_require: EffectiveSetting<bool>,
     #[serde(rename = "upload.backend")]
     pub upload_backend: EffectiveSetting<String>,
     #[serde(rename = "upload.prefix")]
@@ -419,6 +423,10 @@ pub fn effective_streams(config: &VtopConfig, streams: Option<&StreamsConfig>) -
             allow_loose_secret_permissions: EffectiveSetting {
                 value: config.security.allow_loose_secret_permissions,
                 origin: global("security.allow_loose_secret_permissions"),
+            },
+            manifest_signature_require: EffectiveSetting {
+                value: config.security.manifest_signature.require,
+                origin: global("security.manifest_signature.require"),
             },
             upload_backend: EffectiveSetting {
                 value: config.upload.backend.clone(),

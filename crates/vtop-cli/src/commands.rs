@@ -74,7 +74,16 @@ pub enum Command {
         manifest: String,
         #[arg(long)]
         config: PathBuf,
+        #[command(flatten)]
+        pq: crate::pq_tools::PqVerifyArgs,
     },
+    /// Check a manifest file's ML-DSA signature with the signer's public
+    /// key. Needs no config, engine, state store, network or MAC key, so
+    /// anyone with the public key can run it. The self-hash and the MAC are
+    /// not checked here; use verify-manifest. Exits 0 only for a verified
+    /// signature, 2 for an invalid one, 3 when it could not be verified (no
+    /// signature, or a newer format), 1 for a usage, read or parse error.
+    VerifySignature(crate::pq_tools::VerifySignatureArgs),
     /// Check a config file (and a `streams.yaml` beside it) without starting
     /// anything: no state store, object store or source is contacted. Exits
     /// non-zero only for an invalid config; a valid but risky setting, such
@@ -499,6 +508,9 @@ pub async fn dispatch(cli: Cli) -> i32 {
     if let Command::Receipt { file } = &cli.command {
         return print_receipts(file, cli.json);
     }
+    if let Command::VerifySignature(args) = &cli.command {
+        return crate::pq_tools::run_verify_signature(args, cli.json);
+    }
     if let Command::Segment { command } = &cli.command {
         return crate::segment_tools::run(command, cli.json);
     }
@@ -860,7 +872,11 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             let engine = Engine::new(cfg, streams).await?;
             print_batches(engine.store.as_ref(), cli.json).await
         }
-        Command::VerifyManifest { manifest, config } => {
+        Command::VerifyManifest {
+            manifest,
+            config,
+            pq,
+        } => {
             let (cfg, streams) = load(config)?;
             init_tracing(
                 cli.log_level.as_deref().unwrap_or(&cfg.engine.log_level),
@@ -871,11 +887,12 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
+            let keyring = pq.apply(engine.manifest_keyring())?;
             let report = verify_manifest_deep(
                 engine.store.as_ref(),
                 engine.backend.as_ref(),
                 manifest,
-                engine.manifest_keyring(),
+                &keyring,
             )
             .await?;
             if cli.json {
@@ -1402,6 +1419,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             .await
         }
         Command::Receipt { .. } => unreachable!("dispatched before run_command"),
+        Command::VerifySignature(_) => unreachable!("dispatched before run_command"),
         Command::Segment { .. } => unreachable!("dispatched before run_command"),
         Command::Meta { .. } => unreachable!("dispatched before run_command"),
         Command::Node { .. } => unreachable!("dispatched before run_command"),
@@ -1424,6 +1442,8 @@ pub struct VerifyReport {
 ///
 /// 1. the manifest downloads and parses as a VTOP manifest;
 /// 2. its self-hash verifies and, when configured, its keyed MAC authenticates;
+///    an ML-DSA signature is checked with the public keys given, and an invalid
+///    one fails;
 /// 3. the referenced object's size AND content digest (recomputed from the
 ///    downloaded bytes, using the manifest's algorithm) match the manifest;
 /// 4. the ledger row for the batch agrees (state and recorded digest).
@@ -1541,6 +1561,13 @@ pub async fn verify_manifest_deep(
         (false, None, _) => "NOT CONFIGURED (self-hash only)".to_string(),
     };
     lines.push(format!("authentication  : {authentication_status}"));
+
+    // 2b. The ML-DSA signature, which anyone with the public key can check.
+    // Its own verdict: a manifest whose MAC is right and whose signature is
+    // wrong is a finding.
+    let (line, pq_signature, pq_failed) = crate::pq_tools::report_line(&parsed, keyring);
+    lines.push(line);
+    failed |= pq_failed;
 
     // 3. The stored object's actual content.
     let object_bytes = backend.get_object(&parsed.fields().object.uri).await?;
@@ -1679,6 +1706,7 @@ pub async fn verify_manifest_deep(
         "manifest_authentication": authentication_status,
         "manifest_authentication_required": keyring.is_configured(),
         "manifest_verified_with_key": verified_with,
+        "pq_signature": pq_signature,
         "object_size_ok": size_ok,
         "object_content": checksum_status,
         "encryption": encryption_json,

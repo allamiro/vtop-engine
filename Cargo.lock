@@ -4124,6 +4124,8 @@ dependencies = [
 name = "vtop-core"
 version = "0.12.5"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
  "blake3",
  "chrono",
  "flate2",

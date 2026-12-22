@@ -7,6 +7,12 @@ license.workspace = true
 authors.workspace = true
 description = "Protocol-independent engine logic for the VTOP Engine (state machine, batch, manifest, checksum, compression, partitioning, replay)."
 
+[features]
+# Check (and in tests, make) ML-DSA manifest signatures. Off by default: a
+# crate that only reads manifests does not need the cryptography. vtop-cli
+# turns it on. Without it a signature is reported as not checked.
+pq-signatures = ["dep:aws-lc-rs"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -16,6 +22,8 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
 hex = { workspace = true }
+base64 = { workspace = true }
+aws-lc-rs = { workspace = true, optional = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }

@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub mod keyring;
+pub mod pq;
 pub mod receipt;
 pub use keyring::{
     Authentication, KeyOutcome, KeyResult, KeySourceKind, KeyringKey, ManifestKeyring,
     KEY_LABEL_NONE, KEY_LABEL_OTHER,
 };
+pub use pq::{PqField, PqOutcome, PqPublicKey, PqVerifier};
 pub use receipt::{
     ParsedReceipt, ReceiptAuth, ReceiptBuilder, ReceiptManifest, ReceiptObject,
     ReceiptVerification, VerificationReceipt, WrittenReceipt, MAX_RECEIPT_BYTES,
@@ -439,6 +441,12 @@ fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
 pub struct ParsedManifest {
     decoded: VtopManifest,
     auth_bytes: Vec<u8>,
+    /// The ML-DSA signature the document carries, as far as it can be read
+    /// without a key. Nothing about it fails the parse.
+    pq: PqField,
+    /// The document's part of what that signature covers, when there is one
+    /// to check.
+    pq_base: Option<Vec<u8>>,
 }
 
 impl ParsedManifest {
@@ -469,6 +477,10 @@ impl ParsedManifest {
                 Ok(Self {
                     decoded,
                     auth_bytes,
+                    // Whatever the bytes say: the legacy hash would not
+                    // cover the member.
+                    pq: PqField::Absent,
+                    pq_base: None,
                 })
             }
             HashScheme::Canonical => {
@@ -492,10 +504,13 @@ impl ParsedManifest {
                         })
                     })
                     .transpose()?;
+                let (pq, pq_base) = PqField::read(&value);
                 let auth_bytes = canonical_auth_bytes(value)?;
                 Ok(Self {
                     decoded,
                     auth_bytes,
+                    pq,
+                    pq_base,
                 })
             }
         }
@@ -530,6 +545,18 @@ impl ParsedManifest {
             };
         }
         keyring.check(&self.decoded, &self.auth_bytes)
+    }
+
+    /// The ML-DSA signature member, unchecked.
+    pub fn pq_field(&self) -> &PqField {
+        &self.pq
+    }
+
+    /// Check the ML-DSA signature with `verifier`'s keys. Independent of
+    /// [`ParsedManifest::authenticate`]: neither implies the other, and this
+    /// does not check the self-hash.
+    pub fn verify_pq(&self, verifier: &PqVerifier) -> PqOutcome {
+        verifier.check(&self.pq, self.pq_base.as_deref())
     }
 }
 

@@ -17,6 +17,7 @@ pub mod metrics_server;
 pub mod node_tools;
 pub mod object_lock;
 pub mod otel;
+pub mod pq_tools;
 mod rebuild;
 mod receipts;
 mod repair_check;

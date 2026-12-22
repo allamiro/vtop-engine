@@ -109,6 +109,9 @@ blake3 = "1"
 openraft = { version = "=0.9.26", features = ["single-term-leader", "storage-v2", "loosen-follower-log-revert"] }
 hex = "0.4"
 base64 = "0.23"
+# ML-DSA manifest signatures. The version rustls and rcgen already bring in;
+# the two features leave out the ring compatibility layer.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1"

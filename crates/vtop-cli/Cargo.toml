@@ -33,7 +33,7 @@ failpoints = ["dep:bytes", "rustix/process"]
 
 [dependencies]
 blake3 = { workspace = true }
-vtop-core = { workspace = true }
+vtop-core = { workspace = true, features = ["pq-signatures"] }
 vtop-log = { workspace = true }
 vtop-meta = { workspace = true }
 vtop-broker = { workspace = true }

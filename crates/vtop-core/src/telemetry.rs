@@ -287,6 +287,11 @@ pub struct Metrics {
     /// `unknown_key` or `retired_key`.
     pub manifest_authentications_total: IntCounterVec,
 
+    /// ML-DSA manifest signature checks, by `key_id` (as above, a configured
+    /// id, `none` or `other`, never the manifest's own text) and `result`,
+    /// one of `PqOutcome::RESULTS`.
+    pub manifest_pq_signatures_total: IntCounterVec,
+
     /// Volume. Rates are derived from these in PromQL, never exported directly.
     pub records_total: IntCounterVec,
     pub bytes_in_total: IntCounterVec,
@@ -595,6 +600,11 @@ impl Metrics {
             "Manifest MAC checks by key_id (a configured key id; none: a key with no id, or no id and no legacy key; other: an id not in this keyring) and result (ok, failed, unknown_key, retired_key). unknown_key or retired_key: the manifest is unauthenticated, not corrupt; add the key as verify-only, or accept that the id was retired",
             vec!["key_id", "result"],
         )?;
+        let manifest_pq_signatures_total = cv(
+            "manifest_pq_signatures_total",
+            "ML-DSA manifest signature checks by key_id (a configured verify key's id; none: a key with no id, or a manifest that names no key; other: an id no verify key has) and result (verified, absent, not_checked, unsupported, unknown_key, invalid). Only verified means a signature was checked and is good; invalid means the manifest or its signature was changed or signed by another key; the rest could not be checked",
+            vec!["key_id", "result"],
+        )?;
         let failed_total = cv(
             "failed_total",
             "Batches that reached the FAILED state",
@@ -781,6 +791,7 @@ impl Metrics {
             manifests_written_total,
             verification_receipts_total,
             manifest_authentications_total,
+            manifest_pq_signatures_total,
             records_total,
             bytes_in_total,
             bytes_out_total,
