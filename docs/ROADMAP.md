@@ -1969,6 +1969,37 @@ A patch release on `release/v0.12.x`, cut from v0.12.3 with one fix from `main` 
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.3 reads everything this release leaves behind. An `epochs.rewrite` left by a crash is harmless: no release reads it.
 
+## v0.12.5 — the archive engine's retry back-off grows while a store keeps failing
+
+A patch release on `release/v0.12.x`, cut from v0.12.4 with one fix from `main`: the engine part of PR #1107. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.**
+
+- **The archive engine retried a failing store at about its idle interval for as long as the outage lasted (PR #1107; the bug came with #892).** v0.11.0 to v0.12.4 have it. When a batch fails, because the store refused its upload or its read-back failed verification, the engine waits before it reads again: the idle interval (`batching.idle_poll_interval_ms`, 2 s by default), doubled for each failure in a row, up to a minute. Since v0.11.0 a batch is sent in one cycle and its failure is seen in a later one, and the cycle in between ended the row. So the wait never grew, and a store that was down for a minute was retried about every idle interval to the end of it.
+- **What it did.** It put more load on a store that was already failing. For a fault that shows at verification, each attempt also left an object in the store that no ledger row names. No acknowledged data is involved: the failed range was read again and archived by the batch that succeeded, as before; only the number of attempts differed. In the disaster-recovery drill, a 20 s verification fault with an idle interval of 300 ms (the drill's setting; the default is 2 s) cost 148 failed attempts and left 142 such objects. With the fix it costs 14 failed attempts and 12 such objects, and the engine had caught up 10.4 s after the fault ended (the drill allows 90 s).
+- **What changes for you.** During a long outage the engine tries less and less often, so after the store is back the next try can be up to 60 s away. The wait is the idle interval, doubled for each failure in a row, up to a minute, less up to a quarter as jitter. The wait holds up the whole loop, not one stream: while another stream keeps failing, a stream with nothing to commit for several failing rounds can find its next records read up to a minute late. With the default settings that can happen for each batch such a quiet stream seals on age; the delay stays at about a minute and does not add up. A commit of any stream ends the row. A failure and a commit in the same cycle count as a first failure, so a stream that commits beside a failing one is not slowed down to the cap.
+- **No format, default or marker changes.** The `idle_poll_interval_ms` row of the configuration reference now says that it is also the first wait after a failure.
+
+**Fixes.**
+
+- **The failure streak is no longer ended by the cycle that only sent a batch again (PR #1107).** The streak follows a rule of five cases: a failure and a commit in one cycle make it 1, a commit makes it 0, a failure adds one, a cycle with neither leaves it as it is while a range is handed back, buffered or in flight, and ends it when nothing is. One limit remains besides the late reads above: a range handed back to a source that then disappears keeps the streak until the next commit.
+- **Tests.** Four tests in the engine fail on v0.12.4's rule and pass on the new one: the back-off grows while a store keeps failing and starts over after a commit; it grows when the re-read takes more than one pass or begins with an empty pass; a failing stream does not slow a healthy one down to the cap; and a streak ends when nothing is left to retry. A table test covers the rule's cases. Not covered: a real store outage on a release build, and a Kafka source over many partitions.
+
+**Known open in v0.12.5.** These are not fixed in this release. Each has the workaround that is given here.
+
+- **A replica's lost disk is still covered only in part.** Since v0.12.3 a replica that holds nothing is not counted in an election once the range is known to have acknowledged records. A replica that holds some of its records again (one that is being refilled, a repaired copy that stopped short of the leader's last record, or a restored backup or snapshot) still counts with the records it has. So does an empty one in a range that nothing says has records, or whose recorded set was reduced to it. Every release up to and including v0.12.5 can lose acknowledged records in these cases. It was found by reading the code and reproduced in a test over simulated disks, not in operation. The steps that avoid it are on [A replica's disk was lost](operate/lost-replica-disk.md).
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
+- **A replica whose epoch history is marked broken still needs `vtopctl node repair`,** and **a v1 follower that already holds a stale producer's record stays behind until it is rebuilt.** Both are as in v0.12.3.
+
+**Upgrading from v0.12.4.** Replace the binaries or the image. No config key, format, frame, default or feature level changes, no marker, and there is no order for the upgrade: engines, data nodes and metadata nodes can go in any order, and only the archive engine behaves differently. The image's `latest` tag moves to 0.12.5. From v0.12.3 or earlier, read the notes of every release in between first. The Helm chart is 0.7.12: nothing in it changed but the versions.
+
+1. **After a long outage the next try can be up to 60 s away, and a quiet stream can be read up to a minute late.** If you set `batching.idle_poll_interval_ms` low to retry fast, it is now only the first wait after a failure; the engine waits longer, up to a minute, while the store keeps failing, and takes up to a minute to try again once it is back. While another stream keeps failing, a stream with nothing to commit can find its next records read up to a minute late, with the default settings for each batch it seals on age.
+2. **Failed-batch counters rise more slowly during an outage.** A rule or a dashboard that counts failed batches per minute sees fewer. No alert rule of this release changed.
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.4.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.4 reads everything this release leaves behind.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
