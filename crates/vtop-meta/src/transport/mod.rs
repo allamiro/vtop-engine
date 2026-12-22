@@ -34,7 +34,8 @@ pub use admin::{
     predates_audit_tail_read, predates_cluster_change_request, predates_cluster_versions_read,
     refuses_holder_release, refuses_lineage_verdicts, refuses_promote_unproven,
     refuses_version_report, resolve_endpoint, stub_status, AdminCandidate, AdminClient,
-    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeSent, ProposalCaller,
+    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeFailed, ClusterChangeSent,
+    ProposalCaller,
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{

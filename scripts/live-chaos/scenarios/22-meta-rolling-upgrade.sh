@@ -33,13 +33,20 @@
 # - below that level a command is committed bare, and from it every voter's
 #   applied audit record names the actor the leader verified, the same on
 #   every replica (#850, #940);
+# - from the membership-intent level (10, #706) a change of voters is
+#   committed after an attributed intent, whose applied record on every voter
+#   names the actor;
 # - then a rollback. When the previous release implements the level, two
 #   voters go back to it, only they can lead, and an attributed entry their
 #   leader commits must reach a voter on this build, which names the same
 #   actor (kind 40 written by one release, read by the other). When it does
-#   not, a voter rolled back refuses the directory as written by a newer
-#   release and changes nothing (the one-way step of
-#   docs/reference/compatibility.md, #743). The tier ends on this build.
+#   not, a voter rolled back refuses the directory, says downgrade is not
+#   supported, and changes nothing (the one-way step of
+#   docs/reference/compatibility.md, #743). When the previous release
+#   implements the attributed level but not this build's highest (v0.11.x and
+#   v0.12.x at 9 under a build at 10), the cluster is first raised to the
+#   previous release's level and rolled back at it - a normal downgrade -
+#   before the one-way raise. The tier ends on this build.
 #
 # Required: CHAOS_OLD_VTOP_NODE, the previous release's vtop-node. This
 # scenario does not fetch it; CI's upgrade job runs the published binary
@@ -93,8 +100,9 @@ level_const() { # <constant name>: its value in this build's command.rs
 }
 REPORT_LEVEL="$(level_const NODE_VERSION_REPORTS_FEATURE_LEVEL)"
 ATTRIBUTED_LEVEL="$(level_const ATTRIBUTED_COMMANDS_FEATURE_LEVEL)"
-[[ -n "$REPORT_LEVEL" && -n "$ATTRIBUTED_LEVEL" ]] \
-  || fail "could not read NODE_VERSION_REPORTS_FEATURE_LEVEL and ATTRIBUTED_COMMANDS_FEATURE_LEVEL"
+INTENT_LEVEL="$(level_const MEMBERSHIP_INTENT_FEATURE_LEVEL)"
+[[ -n "$REPORT_LEVEL" && -n "$ATTRIBUTED_LEVEL" && -n "$INTENT_LEVEL" ]] \
+  || fail "could not read NODE_VERSION_REPORTS_FEATURE_LEVEL, ATTRIBUTED_COMMANDS_FEATURE_LEVEL and MEMBERSHIP_INTENT_FEATURE_LEVEL"
 [[ "$NEW_LEVEL" -ge "$ATTRIBUTED_LEVEL" ]] \
   || fail "this build's level $NEW_LEVEL is below the attributed-commands level $ATTRIBUTED_LEVEL"
 # A data node on the previous release must be able to report what it runs.
@@ -457,6 +465,97 @@ level_in_force() {
   json_field "$WORKDIR/level-in-force.json" 'd["feature_level"]'
 }
 
+# Every listed voter's applied record of a membership intent (#706, level
+# 10) of a change of voters names WANT_ACTOR, an address and the same
+# voucher. The client mints the intent's request id, so the records are found
+# by their command instead: the newest intent each voter applied.
+INTENT_PY="$(cat <<'PY'
+import json, sys
+path = sys.argv[1]
+try:
+    lines = open(path, encoding="utf-8").read().splitlines()
+except FileNotFoundError:
+    sys.exit(1)
+found = None
+for line in lines:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue  # a record still being appended
+    params = record.get("params") or {}
+    if (record.get("stage") == "applied" and record.get("action") == "cluster.membership"
+            and params.get("command") == "MembershipIntent"
+            and params.get("operation") == "change_membership"):
+        found = (record.get("correlation") or {}).get("request_id", "-") + " " + " ".join(
+            params.get(k, "-") for k in ("requested_by", "requested_from", "vouched_by"))
+if found is None:
+    sys.exit(1)
+print(found)
+PY
+)"
+assert_intent_attributed() { # <voter ids...>
+  local id got first="" request by from vouched deadline
+  for id in "$@"; do
+    deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS))
+    until got="$(python3 -c "$INTENT_PY" "$WORKDIR/audit-meta-$id.jsonl" 2>/dev/null)"; do
+      [[ $SECONDS -lt $deadline ]] \
+        || fail "voter $id wrote no applied record of a membership intent within ${PROGRESS_TIMEOUT_SECONDS}s: the change of voters at level $NEW_LEVEL was not preceded by who asked for it"
+      sleep 0.2
+    done
+    read -r request by from vouched <<< "$got"
+    [[ "$by" == "$WANT_ACTOR" && "$from" != "-" && "$vouched" == meta-* ]] \
+      || fail "voter $id's applied record of the membership intent names requested_by=$by requested_from=$from vouched_by=$vouched, not $WANT_ACTOR from an address, vouched by a leader (record: $got)"
+    [[ -z "$first" || "$got" == "$first" ]] \
+      || fail "the voters disagree on the membership intent: '$first', and '$got' on voter $id"
+    first="$got"
+  done
+  log "the change of voters was preceded by its intent (request $request): every voter's applied record names $by"
+}
+
+# Raise the feature level to <level> through the leader, and wait for every
+# voter to apply it.
+raise_to() { # <level>
+  local leader raised
+  leader="$(wait_meta_leader 1 2 3)" || return 1
+  raised="$(meta_admin "$leader" enable-features --level "$1")" \
+    || fail "a raise to $1 was refused with every voter and counted data node on a release that implements it: $raised"
+  [[ "$raised" == *"\"generation\": $1"* || "$raised" == *"\"generation\":$1"* ]] \
+    || fail "enable-features did not report level $1: $raised"
+  await_converged "feature level $1 raised"
+}
+
+# A normal downgrade at <level>, which the previous release implements: it
+# opens this build's directories, attributed entries included. Two voters go
+# back to it, so that with the third stopped only the previous release can
+# lead; the attributed entry that leader commits (<request id>) reaches the
+# voter on this build, which names the same actor. The tier ends on this
+# build.
+rollback_round_trip() { # <level> <request id>
+  local level="$1" request="$2" id old_leader
+  for id in 3 2; do
+    stop_node_now "${PID[$id]}"
+    PID[$id]=$(start_voter "$OLD_VTOP_NODE" "$id") \
+      || fail "voter $id on the previous release (level $OLD_LEVEL) did not open this build's level-$level directory"
+    await_converged "voter $id back on the previous release at level $level"
+  done
+  stop_node_now "${PID[1]}"
+  old_leader="$(wait_meta_leader_except 1 2 3)"
+  write_via "$old_leader" "a leader on the previous release at level $level" \
+    "$(printf '%02x' "$suffix")" "$request"
+  suffix=$((suffix + 1))
+  # The voter on this build appends the previous release's kind-40 entry and
+  # names the actor that leader verified.
+  PID[1]=$(start_voter "$NEW_VTOP_NODE" 1)
+  await_converged "voter 1 back on this build at level $level"
+  assert_attributed "$request" "[23]" 1
+  log "at level $level an attributed entry a leader on the previous release committed reads the same on this build"
+  for id in 2 3; do
+    stop_node_now "${PID[$id]}"
+    PID[$id]=$(start_voter "$NEW_VTOP_NODE" "$id")
+    await_converged "voter $id upgraded again at level $level"
+  done
+}
+
 # A hash of every file in a directory, names included.
 dir_digest() { # <dir>
   (cd "$1" && find . -type f | LC_ALL=C sort | while read -r f; do
@@ -521,51 +620,41 @@ fi
 BARE_REQUEST="dddddddd-0000-0000-0000-000000000001"
 commit_write "below level $ATTRIBUTED_LEVEL" "$(printf '%02x' "$suffix")" "$BARE_REQUEST"
 suffix=$((suffix + 1))
-LEADER="$(wait_meta_leader 1 2 3)"
-RAISED="$(meta_admin "$LEADER" enable-features --level "$NEW_LEVEL")" \
-  || fail "a raise to $NEW_LEVEL was refused with every voter and counted data node on a release that implements it: $RAISED"
-[[ "$RAISED" == *"\"generation\": $NEW_LEVEL"* || "$RAISED" == *"\"generation\":$NEW_LEVEL"* ]] \
-  || fail "enable-features did not report level $NEW_LEVEL: $RAISED"
-await_converged "feature level $NEW_LEVEL raised"
+# A previous release that implements the attributed level but not this
+# build's highest (v0.11.x and v0.12.x at 9 under a build at 10): raised to
+# its level first, the tier still rolls back to it - a normal downgrade - and
+# only the raise past it is one-way.
+if [[ "$OLD_LEVEL" -ge "$ATTRIBUTED_LEVEL" && "$OLD_LEVEL" -lt "$NEW_LEVEL" ]]; then
+  raise_to "$OLD_LEVEL"
+  rollback_round_trip "$OLD_LEVEL" "dddddddd-0000-0000-0000-000000000004"
+fi
+raise_to "$NEW_LEVEL"
 ATTRIBUTED_REQUEST="dddddddd-0000-0000-0000-000000000002"
 commit_write "at level $NEW_LEVEL" "$(printf '%02x' "$suffix")" "$ATTRIBUTED_REQUEST"
 suffix=$((suffix + 1))
 await_converged "an attributed write"
 assert_bare "$BARE_REQUEST" 1 2 3
 assert_attributed "$ATTRIBUTED_REQUEST" "[123]" 1 2 3
+# From the membership-intent level a change of voters (here to the same
+# three) is committed after its intent, which every voter's applied record
+# attributes.
+if [[ "$NEW_LEVEL" -ge "$INTENT_LEVEL" ]]; then
+  LEADER="$(wait_meta_leader 1 2 3)"
+  CHANGED="$(meta_admin "$LEADER" change-membership --voters 1,2,3)" \
+    || fail "a change of voters at level $NEW_LEVEL was refused: $CHANGED"
+  await_converged "a change of voters at level $NEW_LEVEL"
+  assert_intent_attributed 1 2 3
+fi
 stop_node_now "$REPORTER"
 
 # 3. The rollback.
 if [[ "$OLD_LEVEL" -ge "$NEW_LEVEL" ]]; then
-  # A normal downgrade: the previous release opens this build's directories,
-  # attributed entries included. Two voters go back to it, so that with the
-  # third stopped only the previous release can lead.
-  for id in 3 2; do
-    stop_node_now "${PID[$id]}"
-    PID[$id]=$(start_voter "$OLD_VTOP_NODE" "$id") \
-      || fail "voter $id on the previous release (level $OLD_LEVEL) did not open this build's level-$NEW_LEVEL directory"
-    await_converged "voter $id back on the previous release"
-  done
-  stop_node_now "${PID[1]}"
-  OLD_LEADER="$(wait_meta_leader_except 1 2 3)"
-  ROLLBACK_REQUEST="dddddddd-0000-0000-0000-000000000003"
-  write_via "$OLD_LEADER" "a leader on the previous release at level $NEW_LEVEL" \
-    "$(printf '%02x' "$suffix")" "$ROLLBACK_REQUEST"
-  suffix=$((suffix + 1))
-  # The voter on this build appends the previous release's kind-40 entry and
-  # names the actor that leader verified.
-  PID[1]=$(start_voter "$NEW_VTOP_NODE" 1)
-  await_converged "voter 1 back on this build"
-  assert_attributed "$ROLLBACK_REQUEST" "[23]" 1
-  log "an attributed entry a leader on the previous release committed reads the same on this build"
-  for id in 2 3; do
-    stop_node_now "${PID[$id]}"
-    PID[$id]=$(start_voter "$NEW_VTOP_NODE" "$id")
-    await_converged "voter $id upgraded again"
-  done
+  rollback_round_trip "$NEW_LEVEL" "dddddddd-0000-0000-0000-000000000003"
 else
-  # One-way: the previous release must refuse the directory as written by a
-  # newer release, exit non-zero, and change nothing.
+  # One-way: the previous release must refuse the directory (a newer format
+  # below the attributed level, a newer feature level at it), exit non-zero,
+  # and change nothing. Every release since v0.8.0 ends both refusals with
+  # "downgrade is not supported".
   stop_node_now "${PID[3]}"
   BEFORE="$(dir_digest "$WORKDIR/meta-3")"
   code=0
@@ -576,8 +665,8 @@ else
     0) fail "the previous release exited 0 on this build's level-$NEW_LEVEL directory; a refusal exits non-zero" ;;
     124|137) fail "the previous release (level $OLD_LEVEL) kept running for ${READY_TIMEOUT_SECONDS}s on this build's level-$NEW_LEVEL directory instead of refusing it: $(tail -3 "$WORKDIR/logs/meta-3-previous-release.log")" ;;
   esac
-  grep -q "was written by a newer release" "$WORKDIR/logs/meta-3-previous-release.log" \
-    || fail "the previous release's refusal (exit $code) does not say the directory was written by a newer release: $(tail -5 "$WORKDIR/logs/meta-3-previous-release.log")"
+  grep -q "downgrade is not supported" "$WORKDIR/logs/meta-3-previous-release.log" \
+    || fail "the previous release's refusal (exit $code) does not say downgrade is not supported: $(tail -5 "$WORKDIR/logs/meta-3-previous-release.log")"
   [[ "$(dir_digest "$WORKDIR/meta-3")" == "$BEFORE" ]] \
     || fail "the previous release's refusal changed voter 3's directory"
   log "voter 3 rolled back to the previous release refused the level-$NEW_LEVEL directory (exit $code) and changed nothing"

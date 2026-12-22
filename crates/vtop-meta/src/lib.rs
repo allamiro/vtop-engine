@@ -45,13 +45,14 @@ mod fuzz_seeds;
 
 pub use command::{
     lease_skew_bound_ms, AnswerLineage, Attribution, CommandActor, CommandEnvelope,
-    MetadataCommand, MetadataError, MetadataResponse, NodeState, PromotionAttestation,
-    PromotionOutcome, PromotionRefusal, QuorumAnswer, RangeAssignment, VerificationMethod,
-    ATTRIBUTED_COMMANDS_FEATURE_LEVEL, BASELINE_FEATURE_LEVEL, HOLDER_RELEASE_FEATURE_LEVEL,
-    LINEAGE_VERDICTS_FEATURE_LEVEL, MAX_ACTOR_NAME_BYTES, MAX_ASSIGNED_RANGES,
-    MAX_ATTESTATION_OPERATOR_BYTES, MAX_ERROR_DETAIL_BYTES, MAX_LEASE_DURATION_MS,
-    MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES, MAX_TIER_OBJECT_URI_BYTES,
-    MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM, NODE_VERSION_REPORTS_FEATURE_LEVEL,
+    MembershipChange, MetadataCommand, MetadataError, MetadataResponse, NodeState,
+    PromotionAttestation, PromotionOutcome, PromotionRefusal, QuorumAnswer, RangeAssignment,
+    VerificationMethod, ATTRIBUTED_COMMANDS_FEATURE_LEVEL, BASELINE_FEATURE_LEVEL,
+    HOLDER_RELEASE_FEATURE_LEVEL, LINEAGE_VERDICTS_FEATURE_LEVEL, MAX_ACTOR_NAME_BYTES,
+    MAX_ASSIGNED_RANGES, MAX_ATTESTATION_OPERATOR_BYTES, MAX_ERROR_DETAIL_BYTES, MAX_INTENT_VOTERS,
+    MAX_LEASE_DURATION_MS, MAX_NODE_ADDR_BYTES, MAX_RELEASE_BYTES, MAX_TIER_BACKEND_ID_BYTES,
+    MAX_TIER_OBJECT_URI_BYTES, MAX_TIER_VERSION_ID_BYTES, MAX_TRANSITION_QUORUM,
+    MEMBERSHIP_INTENT_FEATURE_LEVEL, NODE_VERSION_REPORTS_FEATURE_LEVEL,
     PROMOTE_UNPROVEN_FEATURE_LEVEL, SUPPORTED_FEATURE_LEVEL,
 };
 pub use keys::{
@@ -69,7 +70,7 @@ pub use raft::{
     RaftPeerHandler, RaftServerState, ReadFence, TlsRaftNetworkFactory,
 };
 pub use state::{
-    AttributedOutcome, AuditEntryRecord, ClusterConfigRecord, ConsumerGroupRecord,
+    AttributedOutcome, AuditEntryRecord, AuditSubject, ClusterConfigRecord, ConsumerGroupRecord,
     CursorCheckpointRecord, GrantKind, GroupCursorPosition, GroupMemberRecord, GroupNameRecord,
     KeyRecord, KeyState, LeaseRecord, MetaStateMachine, MetaValue, NodeRecord, RangeRecord,
     RangeReplicaSetRecord, RangeTransitionRecord, RebalanceIntentRecord, ReplacementProofRecord,
