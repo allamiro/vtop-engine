@@ -110,7 +110,8 @@ exits 0:
   `batching.source_poll_wait_ms` ends the read. If the next run stops there
   too, the WARN for that source in the log says why: if a record is longer than
   `batching.max_bytes`, set the limit back to what it was when the range
-  failed.
+  failed. If there is no such WARN and the source is Kafka, raise
+  `batching.source_poll_wait_ms`: the broker delivered nothing within it.
 - How many files were left for the next run.
 - How many batches were not committed, each also printed with
   `committed=false`. The next run reads their ranges again if the source still

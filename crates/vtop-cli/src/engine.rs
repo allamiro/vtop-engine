@@ -8385,7 +8385,8 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
         "{ranges} range(s) that failed earlier were read again only in part and are not archived. \
          The next run reads them again from their start. If it stops there too, see the WARN \
          for that source in the log: if a record is longer than `max_bytes`, set the limit back \
-         to what it was when the range failed"
+         to what it was when the range failed. If there is none and the source is Kafka, raise \
+         `source_poll_wait_ms`"
     )
 }
 
@@ -13559,6 +13560,7 @@ mod tests {
             assert!(note.starts_with("7 "), "{note}");
             assert!(!note.contains("no records available"), "{note}");
         }
+        assert!(ranges_unfinished_note(7).contains("raise `source_poll_wait_ms`"));
         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
         assert!(sources_not_read_note(7, 3).contains("3 of them"));
     }
