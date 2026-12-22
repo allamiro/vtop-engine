@@ -762,8 +762,9 @@ Limits, stated plainly:
     above the committed point) or, failing that, the one ending at the
     committed point; and the file at least as long as it was last seen. It
     is made through the descriptor the read kept on the file it found,
-    where the read kept one; otherwise (a failed read, for one) the path is
-    opened again and the inode checked before the proof. The
+    where the read kept one; otherwise (a failed read, or a pass that keeps as
+    many as it may, below) the path is opened again and the inode checked
+    before the proof. The
     old path must no longer name the file and must be on its filesystem, so
     a hard link or symlink beside it stays a source of its own (#378). The
     smallest committed point wins. The read that found the file, from byte
@@ -974,6 +975,13 @@ Limits:
   ranges are refused and counted.
 - **The descriptors are bounded.** At most 128 in all (`MAX_HELD_FILES`); past
   that a file is not held, and a failed range falls back to the search. A
+  read pass keeps the descriptors of the reads it has done until it applies
+  them, and only as many as there is room for: of a pass over more new files
+  than that, the first to finish reading are held. A read that returned
+  nothing keeps none, so the first pass after a restart, which opens every
+  archived file, holds none of them (#736). A file that replaced a held one,
+  by a rotation or a truncation, is held in its turn, with no room left too, so
+  up to 256 are open until the pass is applied. A
   descriptor on a rotated file with no re-read in progress is closed one hour
   after it was last used (`HOLD_FOR`) - it keeps a removed file's disk space
   allocated until it is closed. A descriptor being re-read through is kept

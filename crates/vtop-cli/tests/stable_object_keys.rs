@@ -1690,9 +1690,10 @@ async fn a_window_over_four_times_the_limits_is_not_bounded() {
 }
 
 /// #626: a window larger than one read pass's budget is rebuilt across two
-/// passes. A forced flush between them (`process_once`) must not seal it
-/// short of its recorded end, which would name another object: it is sealed
-/// once, at the end, and resolves to the failed attempt's object.
+/// passes. Both flush everything they have (`process_once`, which makes the
+/// second itself, #736), and the first must not seal the window short of its
+/// recorded end, which would name another object: it is sealed once, at the
+/// end, and resolves to the failed attempt's object.
 #[tokio::test]
 async fn a_rebuild_that_takes_two_passes_is_sealed_once_at_its_recorded_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -1716,15 +1717,11 @@ async fn a_rebuild_that_takes_two_passes_is_sealed_once_at_its_recorded_end() {
         .unwrap();
     // Each pass now reads ten lines: the rebuild needs two.
     e.config.batching.max_records = 10;
-    let pass_1 = e.process_once(SourceType::File).await.unwrap();
-    assert!(
-        pass_1.is_empty(),
-        "half a window is held, not flushed: {pass_1:?}"
-    );
-    let pass_2 = e.process_once(SourceType::File).await.unwrap();
-    assert_eq!(pass_2.len(), 1, "{pass_2:?}");
-    assert!(pass_2[0].committed, "{pass_2:?}");
-    assert_eq!(pass_2[0].object_uri.as_deref(), Some(orphan.as_str()));
+    let rebuilt = e.process_once(SourceType::File).await.unwrap();
+    assert_eq!(rebuilt.len(), 1, "one batch, not two halves: {rebuilt:?}");
+    assert_eq!(rebuilt[0].record_count, 20, "{rebuilt:?}");
+    assert!(rebuilt[0].committed, "{rebuilt:?}");
+    assert_eq!(rebuilt[0].object_uri.as_deref(), Some(orphan.as_str()));
     assert!(!put_twice(&backend, &orphan).await);
     let len = std::fs::metadata(&input).unwrap().len();
     assert_eq!(committed_ranges(&e).await, vec![(0, len)]);

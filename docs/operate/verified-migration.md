@@ -200,10 +200,11 @@ published: [Sizing from measurements](sizing.md) gives figures only for runs
 that were made. What the code does:
 
 - each file is read into memory whole, at its size;
-- one read pass reads every matched file that has unread bytes, up to eight
-  files at a time, and holds what it read until the files are routed to
-  batches. A first pass over a directory of new files can therefore hold
-  them all at once;
+- one read pass takes in at most 4,096 files with unread bytes, up to eight
+  at a time, and only while their bytes, with what is already buffered or
+  waiting to be uploaded, fit in `max_concurrent_batches` times `max_bytes`;
+  it always takes in at least one file, whatever its size. The files it
+  leaves are read by later passes;
 - sealed batches waiting to be uploaded are bounded: reading pauses while
   they hold `max_concurrent_batches` times `max_bytes`
   ([reference](../configure/reference.md#batching)).
@@ -217,16 +218,21 @@ mode is planned ([Roadmap](../ROADMAP.md)).
 
 ## Run it
 
-For a fixed estate, one pass at a time:
+For a fixed estate, one run at a time:
 
 ```bash
 vtopctl process-once --source file --config /etc/vtop/migration.yaml
 ```
 
-It reads every matched file once, archives and verifies what it read, and
-exits. Or run the engine (`vtopctl run`) while waves are renamed in; it
-stops after the current pass on SIGTERM
-([CLI](../reference/cli.md#stopping-vtopctl-run)). Run windows (off hours,
+It reads every file that is there when it starts once, archives and verifies
+what it read, and exits. Over more files than one pass takes in (above) it
+makes several passes. A file whose batch failed prints `committed=false`; the
+next run reads it again, and takes in the files added since. A run that finds
+nothing new prints `no records available`. It does not print that line while a
+file could not be read, such as one over `max_bytes`: it prints how many
+instead, and the log names each with the reason. Or run the engine
+(`vtopctl run`) while waves are renamed in; it stops after the current pass on
+SIGTERM ([CLI](../reference/cli.md#stopping-vtopctl-run)). Run windows (off hours,
 say) are a cron job or a systemd timer around either; there is no schedule
 inside the engine. `upload.max_egress_bytes_per_second` caps the upload
 rate of the process (`s3_native` only); it is read at startup.
@@ -235,8 +241,18 @@ rate of the process (`s3_native` only); it is read at startup.
 
 1. **Freeze.** Stop every writer of the estate. Move the last files in by
    rename. Nothing in the watched directory may change from here on.
-2. **Drain.** Run `vtopctl process-once --source file` (or let `run` go
-   idle), then stop the engine.
+2. **Drain.** Run `vtopctl process-once --source file` until it prints
+   `no records available` (or let `run` go idle), then stop the engine. The
+   first run tries every file; the next reads again what failed in it, or
+   shows that nothing is left. A run that could not read a file prints how many
+   it could not read, never `no records available`, and exits 0 all the same:
+   find each one in the log (`source read failed; skipping this cycle`), fix or
+   move it, and go on. `run` going idle does not show this, so search its log
+   for the same line. A script that repeats the command until it sees the line
+   needs a limit on the number of runs: while one file cannot be read, or a
+   range that failed is gone from its source, the line never comes. A
+   directory the engine may not list or enter, a dead link and an unmounted
+   share are not reported at all: step 3 is what finds the files behind them.
 3. **Every file is committed.** List the ledger:
 
    ```bash
@@ -309,7 +325,7 @@ the ledger, the manifests, the receipts and the scrub output. An
 
 | Limit | What it means here | What to do |
 |---|---|---|
-| `max_bytes` is the largest file, and memory grows with it | A file over `batching.max_bytes` is refused on every pass; each file is held in memory whole; a pass reads every new file at once. | Find large files first (`find -size`), feed waves, size memory as in [Size and memory](#size-and-memory). Streaming whole files is planned for v0.13. |
+| `max_bytes` is the largest file, and memory grows with it | A file over `batching.max_bytes` is refused on every pass; each file is held in memory whole; a pass takes in at most 4,096 files, each up to `max_bytes`, and stops taking in files once their bytes would pass `max_concurrent_batches` times `max_bytes` (after its first). | Find large files first (`find -size`), feed waves, size memory as in [Size and memory](#size-and-memory). Streaming whole files is planned for v0.13. |
 | Empty files are not archived | A zero-byte file produces no object, manifest or ledger row, so it is missing from the bucket and from `list-batches`. | List them with `find -type f -empty` before the run and keep the list with the migration record; recreate them from it if the destination needs them. |
 | No "file is finished" check | A file read while it grows is archived as several pieces. | Write, then rename into the watched directory. A settled-file gate is planned. |
 | No source-side plan or dry run | Nothing reports in advance how many files, how many bytes, which are too large or how many requests the run will make. | `find` and `du` on the source; a test run on a copy of a sample. `vtopctl plan` is planned. |
