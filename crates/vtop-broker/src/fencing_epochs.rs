@@ -1171,6 +1171,9 @@ impl FencingEpochJournal {
 
     /// Take the file as it is now, after an earlier handle's last write.
     fn read_again(&mut self) -> BrokerResult<()> {
+        // A change of the kept dispute that failed here is still readable, and
+        // the open would take it as done and lower the gate over it.
+        self.kept_dispute.confirm()?;
         let now = Self::open_in(&self.env, &self.path)?;
         self.file = now.file;
         self.entries = now.entries;
@@ -2912,6 +2915,81 @@ mod tests {
         assert_eq!(header_version(&dir), VERSION);
     }
 
+    /// #727 review. Clearing a dispute writes its file and fails at the fsync:
+    /// the disk may still hold the dispute, though the file reads as cleared.
+    /// A handle that then reads the journal again keeps the dispute and its
+    /// gate until a clear reaches the disk.
+    #[test]
+    fn a_dispute_whose_clear_failed_outlives_reading_the_journal_again() {
+        use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
+        const PATH: &str = "/node/fencing-epochs";
+        let sidecar = crate::kept_dispute::sidecar_path(Path::new(PATH));
+        let open_sim =
+            |env: &Env| FencingEpochJournal::open_in(env, PathBuf::from(PATH)).expect("open");
+        let record = crate::kept_dispute::KeptDisputeRecord {
+            fence_epoch: 19,
+            from: 5,
+            suffix_epoch: 18,
+            caller_tail: 5,
+        };
+        let base = {
+            let sim = SimStorage::new();
+            sim.create_dir_all(Path::new("/node"));
+            let mut j = open_sim(&sim.env(1));
+            j.record(18, 0).unwrap();
+            j.record_kept_dispute(record).unwrap();
+            sim.snapshot()
+        };
+        let clean = SimStorage::new();
+        clean.restore(&base);
+        let mut j = open_sim(&clean.env(1));
+        let opened = clean.op_count();
+        j.clear_kept_dispute().unwrap();
+        let fsync = clean
+            .trace()
+            .iter()
+            .find(|entry| {
+                entry.index >= opened
+                    && entry.kind == TraceKind::HandleSyncData
+                    && entry.path == sidecar
+            })
+            .expect("a clear fsyncs its file")
+            .index;
+
+        let sim = SimStorage::new();
+        sim.restore(&base);
+        let mut j = open_sim(&sim.env(1));
+        let shift = sim.op_count() - opened;
+        sim.set_fault(FaultPlan::FailOp {
+            op: fsync + shift,
+            kind: std::io::ErrorKind::Other,
+        });
+        j.clear_kept_dispute().unwrap_err();
+        sim.set_fault(FaultPlan::None);
+
+        j.reread = true;
+        j.catch_up(LogView {
+            tail: 10,
+            base: 0,
+            take_waiting_unless: None,
+        })
+        .unwrap();
+        assert_eq!(j.kept_dispute(), Some(record), "it was never cleared");
+        assert!(j.dispute_gate());
+        drop(j);
+        sim.crash();
+        sim.reboot();
+
+        let mut j = open_sim(&sim.env(1));
+        assert_eq!(j.kept_dispute(), Some(record));
+        assert!(j.dispute_gate(), "an older release must not open this");
+        j.clear_kept_dispute().unwrap();
+        drop(j);
+        sim.crash();
+        sim.reboot();
+        assert_eq!(open_sim(&sim.env(1)).kept_dispute(), None);
+    }
+
     /// #611, case by case. The replica holds epoch-18 records to 10 and
     /// adopted 20 at its tail; the fence is at 20.
     #[test]
@@ -4059,9 +4137,13 @@ mod tests {
         assert_eq!(second.entries(), starts(&[(1, 0), (2, 0)]).as_slice());
         second.record(4, 0).unwrap();
 
-        // Left with a write undone: the next handle writes the file anew, and
-        // a late retry through the old one does not touch it.
-        second.unsettle();
+        // Left owing the adoption of epoch 9, as a role change on a full disk
+        // leaves it: the next handle writes the file anew, and a late retry
+        // through the old one does not touch it.
+        second.owe(Owed {
+            adopt: Some(9),
+            ..Owed::at(log.tail)
+        });
         let (mut third, behind) = attached();
         assert!(third.unsettled && behind.load(Ordering::SeqCst));
         third.catch_up(log).unwrap();
