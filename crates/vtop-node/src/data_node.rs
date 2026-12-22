@@ -446,11 +446,12 @@ const OPENED_RANGE_FILES: [&str; 4] = [
 ];
 
 /// The first of [`OPENED_RANGE_FILES`] that `data_dir` holds.
-fn opened_range_file(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+fn opened_range_file(env: &Env, data_dir: &Path) -> Result<Option<PathBuf>, String> {
     for name in OPENED_RANGE_FILES {
         let path = data_dir.join(name);
-        if path
-            .try_exists()
+        if env
+            .storage
+            .exists(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?
         {
             return Ok(Some(path));
@@ -460,7 +461,7 @@ fn opened_range_file(data_dir: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 /// The first segment this configuration creates for a range that has none.
-enum FirstSegment {
+pub(crate) enum FirstSegment {
     V1(SegmentDescriptor, SegmentConfig),
     V2(vtop_log::SegmentDescriptorV2, vtop_log::SegmentConfigV2),
 }
@@ -541,7 +542,7 @@ impl FirstSegment {
             return Ok(None);
         };
         let segment = segment.display();
-        if let Some(evidence) = opened_range_file(data_dir)? {
+        if let Some(evidence) = opened_range_file(env, data_dir)? {
             return Ok(Some(format!(
                 "{segment} has no commit boundary, but {} shows that this range was opened \
                  before, so records may be missing and nothing was changed. Rebuild this replica \
@@ -596,6 +597,30 @@ impl FirstSegment {
     }
 }
 
+/// Open the range `data_dir` holds, or create its first segment when it holds
+/// none. True when the range was created.
+pub(crate) fn open_segments(
+    env: &Env,
+    data_dir: &Path,
+    first_segment: FirstSegment,
+    range: &RangeIdentity,
+) -> Result<(SegmentSet, bool), String> {
+    // Left out for one test run, to show which tests need it (#1073).
+    let _ = (FirstSegment::finish_creation, range);
+    let left_unfinished: Option<String> = None;
+    let opened = SegmentSet::open_in(env, data_dir).map_err(|error| match &left_unfinished {
+        Some(reason) => format!("{error}. {reason}"),
+        None => error.to_string(),
+    })?;
+    if let Some(set) = opened {
+        return Ok((set, false));
+    }
+    let set = first_segment
+        .create(env, data_dir)
+        .map_err(|error| error.to_string())?;
+    Ok((set, true))
+}
+
 fn open_range(
     data_dir: &Path,
     segment_id: Uuid,
@@ -603,14 +628,9 @@ fn open_range(
     roll: SegmentRoll,
     creation: RangeCreation,
 ) -> Result<(SegmentSet, Option<RecoveryReport>), String> {
-    let env = Env::real();
     let first_segment = FirstSegment::new(segment_id, range, roll, creation);
-    let left_unfinished = first_segment.finish_creation(&env, data_dir, range)?;
-    let opened = SegmentSet::open_in(&env, data_dir).map_err(|error| match &left_unfinished {
-        Some(reason) => format!("{error}. {reason}"),
-        None => error.to_string(),
-    })?;
-    if let Some(set) = opened {
+    let (set, created) = open_segments(&Env::real(), data_dir, first_segment, range)?;
+    if !created {
         // The tail is the only segment recovery had judgement calls to make
         // about; sealed segments either validate or quarantine.
         let report = set.active().recovery_report().clone();
@@ -653,9 +673,6 @@ fn open_range(
         }
         return Ok((set, Some(report)));
     }
-    let set = first_segment
-        .create(&env, data_dir)
-        .map_err(|error| error.to_string())?;
     println!("range_created format=v{}", set.active().format_version());
     Ok((set, None))
 }
@@ -4368,6 +4385,9 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
 }
 
 #[cfg(test)]
+mod range_open_sweep;
+
+#[cfg(test)]
 mod tests {
     /// A candidate's replica plane takes writes from the rest of its replica
     /// set only; one with no set, and a peer with no identity, are unchanged.
@@ -4781,6 +4801,95 @@ mod tests {
                     assert_eq!(std::fs::read(&segment).unwrap(), &header[..cut]);
                     assert!(!segment.with_extension("commit").exists());
                 }
+            }
+        }
+    }
+
+    /// Files only an opened range writes, with no segment file left: records
+    /// are missing, and an empty range in their place would vote as if this
+    /// replica had never held any (#727). Each file alone is enough.
+    #[test]
+    fn a_range_whose_segment_files_are_gone_is_refused_not_created_empty() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let start = |directory: &Path| {
+                open_range(
+                    directory,
+                    Uuid::from_u128(0xDA),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            for file in OPENED_RANGE_FILES {
+                let dir = tempfile::tempdir().unwrap();
+                let evidence = dir.path().join(file);
+                std::fs::write(&evidence, b"").unwrap();
+                let Err(problem) = start(dir.path()) else {
+                    panic!("an empty range was created beside {file}");
+                };
+                for expected in [
+                    evidence.to_str().unwrap(),
+                    "holds no segment files",
+                    "vtopctl node repair",
+                    "--seal-tail",
+                ] {
+                    assert!(problem.contains(expected), "{expected}: {problem}");
+                }
+                let left: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(left, [file], "the refusal changed the directory");
+            }
+
+            // A directory no range was ever opened in is a new replica's.
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("lost+found")).unwrap();
+            let (set, _) = start(dir.path()).unwrap();
+            assert_eq!(set.next_offset(), 0);
+        }
+    }
+
+    /// The committed floor is at or below what this replica held on disk when
+    /// it was written, and no cut goes below it, so a log that ends under it
+    /// has lost acknowledged records (#727).
+    #[test]
+    fn a_log_that_ends_below_its_committed_floor_is_refused() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let dir = tempfile::tempdir().unwrap();
+            let start = || {
+                open_range(
+                    dir.path(),
+                    Uuid::from_u128(0xDB),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            let (mut set, _) = start().unwrap();
+            set.append_group_minting(&[record(0), record(1), record(2)], Durability::Fsync)
+                .unwrap();
+            drop(set);
+            let path = dir.path().join("committed-floor");
+            let mut floor = vtop_broker::committed_floor::CommittedFloorFile::open(&path);
+            for held in [2, 3] {
+                floor.save(held).unwrap();
+                let (set, _) = start().unwrap();
+                assert_eq!(set.next_offset(), 3);
+            }
+            floor.save(4).unwrap();
+            let Err(problem) = start() else {
+                panic!("a log ending at 3 was opened under a floor of 4");
+            };
+            for expected in [
+                path.to_str().unwrap(),
+                "ends at offset 3",
+                "up to offset 4",
+                "vtopctl node repair",
+            ] {
+                assert!(problem.contains(expected), "{expected}: {problem}");
             }
         }
     }

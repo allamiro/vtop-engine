@@ -1,0 +1,432 @@
+//! A data directory reopens after a crash at every point of what changes its
+//! segment files (#727).
+//!
+//! A node refuses a directory whose small files say that records were there
+//! and whose log does not hold them: no segment files beside a file only an
+//! opened range writes, or a log that ends below its own committed floor. That
+//! is right only if no crash leaves such a directory. Swept here, on both
+//! formats: creating a range and serving from it, cutting its log back to zero
+//! and back to the mark, retention, and `vtopctl node repair`. The creation is
+//! also cut short a second time, while the next start repairs it.
+//!
+//! Crash-recovery process on an honest disk that keeps what it synced. A fault
+//! is a power loss before an operation or inside a write, or a kill before an
+//! operation, after which the page cache survives.
+
+use super::*;
+use crate::config::SegmentFormatConfig;
+use vtop_broker::committed_floor::CommittedFloorFile;
+use vtop_broker::fencing_epochs::{
+    install_transferred_history, BreakMarker, EpochStart, FencingEpochJournal,
+};
+use vtop_log::sim::{FaultPlan, SimStorage, TraceEntry, TraceKind};
+use vtop_log::{
+    sealed_artifact_path, RetentionPolicy, SegmentPresence, SegmentReceiver, TransferArtifact,
+};
+use vtop_protocol::{CommittedHwmUpdate, ProduceRecord, ReplicaAppendRequest};
+
+const SEED: u64 = 0x5eed_0727;
+const DIR: &str = "/node";
+const EPOCH: u64 = 18;
+const FORMATS: [SegmentFormatConfig; 2] = [SegmentFormatConfig::V1, SegmentFormatConfig::V2];
+
+fn range() -> RangeIdentity {
+    RangeIdentity {
+        topic: "events.v1".to_owned(),
+        topic_epoch: 1,
+        range_id: Uuid::from_u128(0xC1),
+        range_generation: 0,
+    }
+}
+
+fn first_segment(format: SegmentFormatConfig) -> FirstSegment {
+    FirstSegment::new(
+        Uuid::from_u128(0xE1),
+        &range(),
+        SegmentRoll {
+            max_bytes: 4096,
+            // Small enough that every sweep crosses rolls.
+            max_records: 2,
+            max_group_bytes: 2048,
+            max_record_bytes: 1024,
+        },
+        RangeCreation {
+            format,
+            node_uuid: Uuid::from_u128(1),
+            fencing_epoch: EPOCH,
+        },
+    )
+}
+
+fn path(name: &str) -> PathBuf {
+    Path::new(DIR).join(name)
+}
+
+/// What a start of a data node opens.
+fn start(env: &Env, format: SegmentFormatConfig) -> Result<InProcessFollower, String> {
+    let (set, _) = open_segments(env, Path::new(DIR), first_segment(format), &range())?;
+    let floor = CommittedFloorFile::open_in(env, path("committed-floor"));
+    let node = InProcessFollower::new(
+        Uuid::from_u128(1),
+        set,
+        ProducerEpochJournal::open_in(env, path("epochs")).map_err(|error| error.to_string())?,
+        range(),
+        EPOCH,
+        MetaFencingEpoch::new(EPOCH),
+        ClusterCommittedOffset::new(floor.floor()),
+    )
+    .map_err(|error| error.to_string())?;
+    node.set_fencing_epoch_journal(
+        FencingEpochJournal::open_in(env, path("fencing-epochs"))
+            .map_err(|error| error.to_string())?,
+    );
+    node.set_committed_floor(floor);
+    Ok(node)
+}
+
+/// The record at `offset`, whose producer sequence is its offset too.
+fn append(node: &InProcessFollower, offset: u64) -> Result<(), String> {
+    node.apply_append(&ReplicaAppendRequest {
+        range: range(),
+        fencing_epoch: EPOCH,
+        leader_node_id: Uuid::from_u128(2),
+        expected_base_offset: offset,
+        producer_id: Uuid::from_u128(0xB1),
+        producer_epoch: 1,
+        first_sequence: offset,
+        records: vec![ProduceRecord {
+            timestamp_millis: 1_000,
+            key: b"k".to_vec(),
+            value: format!("record-{offset}").into_bytes(),
+        }],
+    })
+    .map(drop)
+    .map_err(|(code, reason)| format!("{code:?}: {reason}"))
+}
+
+fn mark(node: &InProcessFollower, offset: u64) -> Result<(), String> {
+    node.observe_hwm(&CommittedHwmUpdate {
+        range: range(),
+        fencing_epoch: EPOCH,
+        committed_high_watermark: offset,
+    })
+    .map_err(|(code, reason)| format!("{code:?}: {reason}"))
+}
+
+fn cut(node: &InProcessFollower, offset: u64) -> Result<(), String> {
+    node.truncate_to(offset)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+fn serve(node: &InProcessFollower) -> Result<(), String> {
+    for offset in 0..5 {
+        append(node, offset)?;
+    }
+    mark(node, 3)?;
+    append(node, 5)?;
+    mark(node, 6)?;
+    node.quiesce().map(drop).map_err(|error| error.to_string())
+}
+
+fn cut_to_zero(node: &InProcessFollower) -> Result<(), String> {
+    for offset in 0..5 {
+        append(node, offset)?;
+    }
+    cut(node, 0)?;
+    append(node, 0)?;
+    mark(node, 1)?;
+    append(node, 1)
+}
+
+fn cut_to_the_mark(node: &InProcessFollower) -> Result<(), String> {
+    for offset in 0..5 {
+        append(node, offset)?;
+    }
+    mark(node, 3)?;
+    append(node, 5)?;
+    cut(node, 3)?;
+    append(node, 3)
+}
+
+fn retain(node: &InProcessFollower) -> Result<(), String> {
+    node.set_retention(Some(RetentionPolicy {
+        max_total_bytes: 300,
+    }));
+    for offset in 0..9 {
+        append(node, offset)?;
+        mark(node, offset + 1)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    PowerLossBefore(u64),
+    PowerLossDuringWrite { op: u64, byte_cut: usize },
+    KilledBefore(u64),
+}
+
+fn faults_in(trace: &[TraceEntry]) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    for entry in trace {
+        faults.push(Fault::PowerLossBefore(entry.index));
+        faults.push(Fault::KilledBefore(entry.index));
+        if entry.kind == TraceKind::HandleWrite && entry.len > 1 {
+            let len = entry.len as usize;
+            let mut cuts = vec![1, len / 2, len - 1];
+            cuts.dedup();
+            faults.extend(
+                cuts.into_iter()
+                    .map(|byte_cut| Fault::PowerLossDuringWrite {
+                        op: entry.index,
+                        byte_cut,
+                    }),
+            );
+        }
+    }
+    faults
+}
+
+fn new_disk() -> (SimStorage, Env) {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(DIR));
+    let env = sim.env(SEED);
+    (sim, env)
+}
+
+/// Run `work` on a new disk under `fault`, leaving it as a restart finds it.
+/// How far the work got does not matter.
+fn interrupted(fault: Fault, work: impl FnOnce(&Env) -> Result<(), String>) -> (SimStorage, Env) {
+    let (sim, env) = new_disk();
+    sim.set_fault(match fault {
+        Fault::PowerLossBefore(op) => FaultPlan::CrashBefore(op),
+        Fault::PowerLossDuringWrite { op, byte_cut } => {
+            FaultPlan::CrashDuringWrite { op, byte_cut }
+        }
+        Fault::KilledBefore(op) => FaultPlan::FailOpsFrom {
+            op,
+            kind: std::io::ErrorKind::Other,
+        },
+    });
+    let _ = work(&env);
+    if matches!(fault, Fault::KilledBefore(_)) {
+        sim.set_fault(FaultPlan::None);
+    } else {
+        assert!(sim.has_crashed(), "{fault:?} did not trigger");
+        sim.reboot();
+    }
+    (sim, env)
+}
+
+fn assert_starts_and_serves(env: &Env, format: SegmentFormatConfig, context: &str) {
+    let node = start(env, format)
+        .unwrap_or_else(|error| panic!("the node must start again ({context}): {error}"));
+    let next = node.next_offset();
+    append(&node, next)
+        .unwrap_or_else(|error| panic!("nothing is accepted at {next} ({context}): {error}"));
+}
+
+type Life = fn(&InProcessFollower) -> Result<(), String>;
+
+/// Every crash point of a node that starts on an empty disk and does `life`.
+/// `twice` also loses power at every operation of the start after the crash.
+fn sweep(name: &str, life: Life, twice: bool, expect: impl Fn(&InProcessFollower)) {
+    for format in FORMATS {
+        let live = |env: &Env| start(env, format).and_then(|node| life(&node));
+        let (sim, env) = new_disk();
+        live(&env).unwrap_or_else(|error| panic!("{name}, {format:?}, no fault: {error}"));
+        let trace = sim.trace();
+        expect(&start(&env, format).unwrap());
+
+        for fault in faults_in(&trace) {
+            let context = format!("{name}, {format:?}, {fault:?}, seed {SEED:#x}");
+            let (_sim, env) = interrupted(fault, live);
+            assert_starts_and_serves(&env, format, &context);
+            if !twice {
+                continue;
+            }
+            for step in 0_u64.. {
+                let (sim, env) = interrupted(fault, live);
+                sim.set_fault(FaultPlan::CrashBefore(sim.op_count() + step));
+                drop(start(&env, format));
+                if !sim.has_crashed() {
+                    break;
+                }
+                sim.reboot();
+                let context = format!("{context}, then power loss at step {step} of the start");
+                assert_starts_and_serves(&env, format, &context);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crash_while_a_range_is_created_or_served_does_not_keep_the_node_down() {
+    sweep(
+        "first start",
+        |_| Ok(()),
+        true,
+        |node| {
+            assert_eq!(node.next_offset(), 0);
+        },
+    );
+    sweep("serving", serve, false, |node| {
+        assert_eq!(node.next_offset(), 6);
+        assert_eq!(node.cluster_committed().get(), 6);
+    });
+}
+
+#[test]
+fn a_crash_while_the_log_is_cut_does_not_keep_the_node_down() {
+    sweep("cut to zero", cut_to_zero, false, |node| {
+        assert_eq!(node.next_offset(), 2);
+    });
+    sweep("cut to the mark", cut_to_the_mark, false, |node| {
+        assert_eq!(node.next_offset(), 4);
+        assert_eq!(node.cluster_committed().get(), 3);
+    });
+}
+
+#[test]
+fn a_crash_during_retention_does_not_keep_the_node_down() {
+    sweep("retention", retain, false, |node| {
+        assert_eq!(node.next_offset(), 9);
+        assert!(node.sealed_prefix_end().is_some());
+    });
+    // The sweep is worth something only if segments were deleted.
+    for format in FORMATS {
+        let (_sim, env) = new_disk();
+        retain(&start(&env, format).unwrap()).unwrap();
+        let set = SegmentSet::open_in(&env, DIR).unwrap().unwrap();
+        assert!(
+            set.base_offset() > 0,
+            "{format:?}: retention deleted nothing"
+        );
+    }
+}
+
+/// One sealed segment as a leader serves it to a repair.
+struct Served {
+    base_offset: u64,
+    segment_id: Uuid,
+    artifacts: Vec<(TransferArtifact, Vec<u8>)>,
+}
+
+/// A leader's log of five records, its tail sealed for the repair.
+fn served(format: SegmentFormatConfig) -> Vec<Served> {
+    let (_sim, env) = new_disk();
+    let node = start(&env, format).unwrap();
+    for offset in 0..5 {
+        append(&node, offset).unwrap();
+    }
+    drop(node);
+    let mut set = SegmentSet::open_in(&env, DIR).unwrap().unwrap();
+    set.roll(Uuid::from_u128(0xE9)).unwrap();
+    set.sealed()
+        .iter()
+        .map(|segment| Served {
+            base_offset: segment.base_offset(),
+            segment_id: segment.segment_id(),
+            artifacts: [
+                TransferArtifact::Segment,
+                TransferArtifact::Manifest,
+                TransferArtifact::Producers,
+            ]
+            .into_iter()
+            .filter_map(|artifact| {
+                let path = sealed_artifact_path(segment.path(), artifact).unwrap();
+                let bytes = env.storage.read(&path).ok()?;
+                Some((artifact, bytes))
+            })
+            .collect(),
+        })
+        .collect()
+}
+
+/// The steps of `vtopctl node repair` that write the destination, in its
+/// order (`node_tools::repair`). Run again, it resumes, and it leaves a
+/// directory that already has a tail alone.
+fn repair(env: &Env, source: &[Served]) -> Result<(), String> {
+    let text = |error: vtop_log::LogError| error.to_string();
+    let entries = env
+        .storage
+        .read_dir(Path::new(DIR))
+        .map_err(|error| error.to_string())?;
+    if entries
+        .iter()
+        .any(|entry| entry.path.extension().is_some_and(|name| name == "active"))
+    {
+        return Ok(());
+    }
+    let receiver = SegmentReceiver::open(env, DIR).map_err(text)?;
+    for segment in source {
+        match receiver
+            .presence(segment.base_offset, segment.segment_id)
+            .map_err(text)?
+        {
+            SegmentPresence::Matching => continue,
+            SegmentPresence::Foreign => receiver.discard(segment.base_offset).map_err(text)?,
+            SegmentPresence::Absent => {}
+        }
+        let mut staged = receiver.begin(segment.base_offset).map_err(text)?;
+        for (artifact, bytes) in &segment.artifacts {
+            staged.append_artifact(*artifact, bytes).map_err(text)?;
+            staged.finish_artifact(*artifact).map_err(text)?;
+        }
+        staged.install().map_err(text)?;
+    }
+    let history = [EpochStart {
+        epoch: EPOCH,
+        start_offset: 0,
+    }];
+    let journal = path("fencing-epochs");
+    install_transferred_history(env, &journal, &history, 5).map_err(|error| error.to_string())?;
+    BreakMarker::beside(env, &journal)
+        .clear()
+        .map_err(|error| error.to_string())?;
+    SegmentSet::adopt_in(env, DIR, Uuid::from_u128(0xEA))
+        .map(drop)
+        .map_err(text)
+}
+
+/// A repair cut short anywhere is finished by running it again, and the node
+/// then starts with every record. A node started on the unfinished directory
+/// instead may be refused for having no tail, never for lost segment files.
+#[test]
+fn a_crash_during_a_repair_does_not_look_like_lost_segment_files() {
+    for format in FORMATS {
+        let source = served(format);
+        let work = |env: &Env| repair(env, &source);
+        let (sim, env) = new_disk();
+        work(&env).unwrap();
+        let trace = sim.trace();
+        assert_eq!(start(&env, format).unwrap().next_offset(), 5);
+
+        for fault in faults_in(&trace) {
+            let context = format!("{format:?}, {fault:?}, seed {SEED:#x}");
+            let (_sim, env) = interrupted(fault, work);
+            if let Err(refusal) = start(&env, format) {
+                assert!(
+                    !refusal.contains("holds no segment files"),
+                    "{context}: {refusal}"
+                );
+            }
+
+            let (_sim, env) = interrupted(fault, work);
+            let mut started = Err("never repaired".to_owned());
+            for _ in 0..2 {
+                repair(&env, &source)
+                    .unwrap_or_else(|error| panic!("the repair must resume ({context}): {error}"));
+                started = start(&env, format);
+                if started.is_ok() {
+                    break;
+                }
+            }
+            let node = started.unwrap_or_else(|error| {
+                panic!("the repaired node must start ({context}): {error}")
+            });
+            assert_eq!(node.next_offset(), 5, "{context}");
+        }
+    }
+}

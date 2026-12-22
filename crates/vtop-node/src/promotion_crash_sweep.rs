@@ -15,7 +15,7 @@
 //! Crash-recovery processes, honest (non-Byzantine) nodes, and a network that
 //! delivers or drops whole requests. Three replicas L, R and C, RF=3, each on
 //! its own simulated disk (`vtop_log::sim`), each opened through the same
-//! steps `data_node` runs at startup: `SegmentSet::open_in`, the producer epoch
+//! steps `data_node` runs at startup: its `open_segments`, the producer epoch
 //! journal, the fencing-epoch journal and the committed-floor file. A crash is
 //! a power loss on that disk (unsynced bytes vanish, a write in flight may be
 //! torn) together with the death of the process, so nothing held in memory
@@ -144,6 +144,7 @@
 // A node is an index into the cluster, `NAMES` and the trace arrays at once.
 #![allow(clippy::needless_range_loop)]
 
+use crate::data_node::{open_segments, FirstSegment};
 use crate::promotion::{establish, fenced_lineage, Promotion, ReplicaProbe};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -245,6 +246,13 @@ enum Fault {
         node: usize,
         plan: FaultPlan,
     },
+    /// The node stops when L dies, and its segment files are gone when it
+    /// starts again; the small files beside them are not. Someone cleared the
+    /// big files from a full disk. Not swept. The node must refuse to start,
+    /// so here a refusal is not a failure of the run.
+    SegmentFilesLost {
+        node: usize,
+    },
 }
 
 impl fmt::Display for Fault {
@@ -257,6 +265,9 @@ impl fmt::Display for Fault {
             }
             Fault::DiskLost { node, plan } => {
                 write!(f, "{} disk {plan:?}, then the disk is lost", NAMES[*node])
+            }
+            Fault::SegmentFilesLost { node } => {
+                write!(f, "{} loses its segment files", NAMES[*node])
             }
         }
     }
@@ -581,11 +592,8 @@ fn open_replica(
     env: &Env,
     meta: &MetaFencingEpoch,
 ) -> Result<Arc<InProcessFollower>, String> {
-    let set = match SegmentSet::open_in(env, DATA_DIR).map_err(|error| error.to_string())? {
-        Some(set) => set,
-        None => SegmentSet::create_in(env, DATA_DIR, descriptor(), SegmentConfig::default())
-            .map_err(|error| error.to_string())?,
-    };
+    let first_segment = FirstSegment::V1(descriptor(), SegmentConfig::default());
+    let (set, _) = open_segments(env, Path::new(DATA_DIR), first_segment, &range())?;
     let floor = CommittedFloorFile::open_in(env, COMMITTED_FLOOR);
     let replica = InProcessFollower::new(
         node_id(node),
@@ -807,10 +815,16 @@ impl Cluster {
                         "{} refuses to reopen and stays down: {error}",
                         NAMES[node]
                     ));
-                    self.violations.push(Violation::Liveness(format!(
-                        "{} refuses to reopen after the fault: {error}",
-                        NAMES[node]
-                    )));
+                    let lost_its_files = matches!(
+                        self.fault,
+                        Fault::SegmentFilesLost { node: lost } if lost == node
+                    );
+                    if !lost_its_files {
+                        self.violations.push(Violation::Liveness(format!(
+                            "{} refuses to reopen after the fault: {error}",
+                            NAMES[node]
+                        )));
+                    }
                     self.nodes[node].stays_out = Some(error);
                     return;
                 }
@@ -820,6 +834,22 @@ impl Cluster {
             "{} could not be restarted",
             NAMES[node]
         )));
+    }
+
+    /// Stop `node`, remove its segment files, and start it again.
+    fn lose_segment_files(&mut self, node: usize) {
+        self.note(format!("{} loses its segment files", NAMES[node]));
+        self.kill(node);
+        self.nodes[node].disk.reboot();
+        let storage = &self.nodes[node].env.storage;
+        for entry in storage.read_dir(Path::new(DATA_DIR)).expect("list") {
+            let name = entry.path.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| name.starts_with("range-")) {
+                storage.remove_file(&entry.path).expect("remove");
+            }
+        }
+        storage.sync_dir(Path::new(DATA_DIR)).expect("sync");
+        self.restart(node);
     }
 
     /// The sessions L held with R and C at epoch 18 before the sweep began.
@@ -1382,6 +1412,9 @@ impl Cluster {
         } else {
             self.restart(L);
         }
+        if let Fault::SegmentFilesLost { node } = self.fault {
+            self.lose_segment_files(node);
+        }
 
         // Steps 4-7.
         let mut final_leader = None;
@@ -1588,7 +1621,11 @@ fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
         fault: Fault::None,
         nodes,
         granted: OLD_EPOCH,
-        published: 0,
+        // L's own promotion published at most what every replica held.
+        published: match fault {
+            Fault::SegmentFilesLost { .. } => SHARED,
+            _ => 0,
+        },
         leader: None,
         steps: 0,
         elections: 0,
@@ -2034,6 +2071,41 @@ fn reproduction_a_returning_deposed_leader_keeps_its_unacknowledged_suffix_under
         "{}",
         outcome.report(Shape::AckedLeaderStaysDown, &fault)
     );
+}
+
+/// L and R acknowledged 5..10, C is behind at 5, and L is down when R comes
+/// back without its segment files (#727). An empty R agrees with everyone and
+/// outvotes nobody, so it used to make C the leader: 5..10 were hidden, C
+/// wrote its own records there, and L, back with its log intact, was fenced
+/// and cut them. R now refuses to start. C is short of a quorum until L is
+/// back, and L, which holds every acknowledged record, leads.
+#[test]
+fn a_replica_without_its_segment_files_does_not_elect_a_leader_that_lacks_its_records() {
+    let setup = setup_disks();
+    let shape = Shape::AckedLeaderStaysDown;
+    let fault = Fault::SegmentFilesLost { node: R };
+    let outcome = run(shape, fault, &setup);
+    let report = outcome.report(shape, &fault);
+    assert!(
+        DISPUTED
+            .clone()
+            .all(|offset| outcome.acknowledged.contains_key(&offset)),
+        "precondition: 5..10 were acknowledged\n{report}"
+    );
+    assert_eq!(
+        outcome.first_promotion,
+        Some((
+            C,
+            Promotion::QuorumUnavailable {
+                answered: 1,
+                required: 2,
+                unproven: 0,
+            }
+        )),
+        "C lacks acknowledged 5..10 and must not lead\n{report}"
+    );
+    assert!(outcome.violations.is_empty(), "{report}");
+    assert_eq!(outcome.final_leader, Some(L), "{report}");
 }
 
 /// The client history keeps every acknowledgement, a replaced one included:
