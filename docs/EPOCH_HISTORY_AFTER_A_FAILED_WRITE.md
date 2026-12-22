@@ -1,11 +1,11 @@
 # Epoch history after a failed journal write
 
-This is a design note from #881, a recommendation only: nothing here is
-implemented. It answers one question: once space returns, can a replica whose
-epoch-journal write failed safely retry that write, or rebuild its history,
-instead of waiting for `vtopctl node repair`?
+What a data node replica does when its disk refuses a write to its epoch
+journal, and why that leaves no hole in the history. Written for #881 as a
+recommendation; #727 implemented it, after a soak in which a disk that was full
+for a minute took a replica out of its range until an operator repaired it.
 
-## What happens today
+## The journal, and why a hole is dangerous
 
 Each replica keeps a fencing-epoch journal next to its log: the epoch
 that wrote each stretch of the log, as `(epoch, start_offset)` entries, plus
@@ -13,142 +13,136 @@ the leader lineage it is filing records under (#640). Promotion and fencing
 compare these histories, not offsets (#577). Two replicas both at offset 90
 need not hold the same records, and only a history can tell.
 
-When a write to the journal fails, the replica marks its history **broken**.
-A full disk is the case the cluster soak hit. The failed write may be an
-epoch adoption, a leader-lineage filing, a truncation, or the first entry at
-open. From then on, the replica:
-
-- answers every fence and promotion probe with an empty history ("unknown").
-  So no leader opens a replication session to it (#649), and no promotion
-  counts its offset (#577);
-- since #881, logs one ERROR line and exports
-  `vtop_broker_epoch_history_broken`, and the `VtopEpochHistoryBroken` alert
-  pages.
-
-The refusal is deliberate. After the failure the in-memory vector and the
-file may disagree, and the file may hold a torn entry (the journal is
-poisoned until reopened). Worse, the vector may have a **hole**: an epoch the
-replica adopted, or a stretch it was told to file under a leader's lineage,
-that is recorded nowhere.
-
-## Why a hole is dangerous
-
-The journal's job is to say which leadership wrote each record. Suppose the
-write that recorded epoch E+1 at offset X failed, and the replica then took
-records at and after X under E+1, for example over a session that was
-already open, since appends are not gated on the mark. On disk, those
-records are attributed to E, the last entry that was written. A history
-with that misattribution then answers fences as if it were proven:
+Suppose the write that records epoch E+1 at offset X fails, and the replica
+then takes records at and after X under E+1. On disk those records are
+attributed to E, the last entry that was written. That history answers fences
+as if it were proven:
 
 - **A promotion could count it** as agreeing with a candidate whose epoch-E
   records at X are different bytes. That is the #577 hole: an offset counted
-  for records that are not the same records, and a boundary established over
-  them. An acknowledged record held only by the replicas that are not
-  counted can then be overwritten.
-- **Reconciliation could cut the wrong suffix.** Against a leader's history,
-  the divergence point is computed from the misattributed entry. #611 keeps
-  a suffix the caller cannot prove unacknowledged, so the replica would not
-  discard acknowledged records on its own. But it could keep records under
-  an epoch that never wrote them and later show them under a mark (#261).
+  for records that are not the same records. An acknowledged record held only
+  by the replicas that are not counted can then be overwritten.
+- **Reconciliation could cut the wrong suffix**, since the divergence point is
+  computed from the misattributed entry.
 
-#315 is the same lesson from repair. A replica holding records whose lineage
-it cannot prove is not a replica whose offset may be counted. The answer
-there was to carry the history with the records, never to infer it.
+The hole is not the failed write. It is the records taken after it.
 
-## The mark is durable (v0.11.0)
+## The rule
 
-The first version of this change kept the broken mark in memory, so a
-restart cleared it: the node reopened the journal, dropped a torn tail, and
-offered whatever entries survived, with nothing to say a write was lost
-after them. That was an "auto-heal" already, and the unsafe one.
+**No record is appended while the journal owes a write.** When the disk
+refuses one:
 
-The mark is now written beside the journal, as `fencing-epochs.broken`. It
-holds the operator message, written the way the journal's sidecars are
-(staged, fsynced, renamed over, the directory fsynced). It is read back when
-the journal is attached at every open, and it refuses the history exactly as
-the in-memory mark does. Only `vtopctl node repair` clears it, because repair
-installs the source's history. A directory with no mark behaves exactly as
-before.
+1. The journal remembers what it owes, and where the log ended. What it owes
+   is the new state, never the one before it: the epoch it adopts, the cut, or
+   the history the new leader sent with its fence.
+2. The replica refuses appends and fences with a retryable error, gives no
+   vote, does not become leader, and answers that its history is unknown. A
+   leader refuses produce requests. A newer epoch still becomes visible, so an
+   older leader stays fenced.
+3. The write is retried when the next request, fence or lease poll comes, and
+   on a leader also by a timer, since a leader nobody writes to gets no
+   request: the first time at once, then at most once a second.
+4. When it succeeds, the replica takes part again. A fence is answered as done
+   only then, with everything it brought on disk. The log has not moved, so
+   the entry says what it would have said in time. If the log is not where it
+   was, the replica is marked broken instead.
 
-**The full disk that broke the history can refuse the mark too.** The mark
-then stays pending. It is retried whenever the history is consulted (every
-fence and promotion probe) and before every append, at most once a second,
-and a warning says it is pending until it lands. An append needs the space
-the mark needs, so in practice the mark is on disk before the replica can
-take a record after its break.
+A leader that waits also refuses to list its segments for
+`vtopctl node repair`. It cannot say yet which leader wrote its records, so a
+replica repaired from it would hold records whose history nobody can prove.
 
-**A crash before the mark lands leaves no mark, and that is safe.** The
-danger a mark guards against is records taken *after* the failed write,
-under a history that does not describe them. A process that died in the
-window took none. What it reopens is the pre-failure history over a log that
-ends where it ended at the failure: the state ordinary journal recovery after
-a crash mid-write already handles (#648). The test
-`a_crash_before_the_mark_lands_leaves_the_pre_failure_history_over_an_unchanged_log`
-pins this.
+It costs the append path two atomic loads while nothing is owed.
 
-**A residual case is not closed.** The mark's write fails, the process keeps
-running and takes records, and it then dies before a retry lands the mark.
-That needs an append to find space where the mark, written just before it,
-did not. Closing it fully means refusing appends until the mark is on disk.
-That is the append gate of option 1 below, a behaviour change left to its
-own decision.
+`vtop_broker_epoch_history_write_pending` is 1 meanwhile, and the
+[VtopEpochHistoryWritePending](operate/runbooks.md#vtopepochhistorywritepending)
+alert fires after five minutes. The action is to free space and wait.
 
-## Options once space returns
+### The write that comes after records
 
-### 1. Retry the failed write (narrow, recommended)
+One write follows the records it describes: a follower that is catching up
+files each batch under the entries of the leader that sent it. Those entries
+are on disk before the first of these records arrives, in the
+`fencing-epochs.leader` file that the fence writes. So when the filing fails,
+the batch stays and is acknowledged, and nothing further is appended until it
+is filed. A crash before then loses nothing: the node files the records from
+that same file when it opens the journal, as it always has.
 
-Retrying is safe exactly when the retried entry restores the history the
-replica would have had if the write had succeeded, and nothing happened in
-between that the entry would mis-describe. Three things must be proven:
+### The history a new leader sends
 
-1. **The file is the pre-failure history.** Reopen the journal (this
-   truncates a torn tail and revalidates every checksum) and require its
-   entries to equal the in-memory entries from before the failed write. Any
-   difference refuses the retry.
-2. **The log has not moved past the failed entry's start.** The intended
-   entry is `(E+1, X)`. Require the log's next offset to be X now, and to
-   have been X when the write failed, so no record exists at or after X
-   whose attribution is in question. That means a broken replica must refuse
-   appends from the moment of the mark, which it does not do today: an
-   already-open session can still append. **This gate is the prerequisite**,
-   and it is a behaviour change, so it needs its own decision.
-3. **The entry is the one that failed.** Store the failed operation and its
-   arguments with the mark: the adoption's epoch and offset, or the
-   lineage-filing epoch and tail. Retry exactly that operation, never a
-   recomputed one, since the replica's view may have moved on (a newer grant,
-   say).
+A fence brings the new leader's history, and the follower files what it
+catches up under it. If the disk refuses that history, memory keeps it, not
+the one from the leader before, and the retry writes it. Keeping the old one
+would be worse than a refusal: the retry would write the old one, succeed, and
+the next records would be filed under the wrong epoch with no mark and no
+alert. The leader does not send its history twice, so nothing would correct
+it.
 
-Only adoption at the tail and the first entry at open fit this narrowly.
-Lineage filing (#640) and truncation have more state to restore, so they
-should stay on repair until each has its own proof.
+A dispute, records a fence kept because it could not show that they were
+unacknowledged, is not retried this way. If its record cannot be written the
+fence is refused, and the leader's next fence starts that step again.
 
-### 2. Rebuild from the leader (not recommended yet)
+### The retry trusts nothing the failed write left
 
-Truncate the broken replica to the last offset its surviving history
-provably describes, the start of the failed entry, and let the leader catch
-it up from its log (#887). It then files the records under the leader's
-lineage. This discards records past the cut, which is safe only if the
-leader holds every one of them byte for byte. The #611 rule only lets a
-replica discard what the caller *proves* unacknowledged. Proving it means
-comparing content, chunk roots for example, not offsets, and a broken
-replica cannot answer the fence that would normally carry that proof. Too
-much new machinery for the benefit; repair already does this with a whole
-directory.
+A failed write can leave part of an entry. A failed fsync is worse: the bytes
+can still be read back although the disk does not have them, and the next fsync
+can report success without writing them. So the retry never continues the old
+file. It writes the whole journal to `fencing-epochs.rewrite`, fsyncs it,
+renames it into place and fsyncs the directory.
 
-### 3. Repair (today)
+The same is done once for each range when a node starts, because the process
+before it may have died after such a failure. It is one file of at most 64 KiB
+(4,096 entries), written and fsynced. A change of role in a running node skips
+it when the file is known to be whole, so a failover does not pay for it.
 
-`vtopctl node repair` rebuilds the range directory, history included, from
-a replica whose history is intact. It is always safe and needs an operator.
+A `fencing-epochs.rewrite` or `fencing-epochs.leader.rewrite` left by a crash
+is harmless. It is never read, and the next rewrite replaces it.
 
-## Recommendation
+### A disk that is full at start
 
-1. **Done (v0.10.4):** make the break loud, with a log line, a gauge, an
-   alert and a runbook, and leave the refusal as it is.
-2. **Done (v0.11.0):** persist the broken mark so a restart cannot silently
-   clear it.
-3. **Then, if a full disk proves common in the field:** gate appends on the
-   broken mark, then retry adoption and first-entry writes under the three
-   proofs above, with a crash and fault sweep over every storage operation of
-   the retry. Everything else stays on repair.
-4. **Not recommended:** rebuilding by truncation and catch-up (option 2),
-   until there is a content proof a broken replica can give.
+The node starts. What it could not write is owed as above, and the range heals
+when there is room. It neither exits nor restarts in a loop.
+
+### Two replicas waiting at once
+
+With two of three replicas waiting, no candidate can prove a majority's
+history, so the range has no leader until one of them has space. That is
+right: neither can yet show which leader wrote its records.
+
+## What still marks a history broken
+
+A replica is marked **broken**, and only `vtopctl node repair` brings it back,
+when no free space could make its history whole:
+
+- the journal refuses the entry itself: it holds its 4,096 entries, or the
+  entry contradicts an earlier one;
+- the log is not where it was when the disk refused the write;
+- **an earlier release marked it.** v0.12.1 and older marked a replica on any
+  failed journal write, and went on appending over sessions already open. This
+  release cannot tell which of those histories has a hole, so it refuses them
+  all, as before.
+
+The mark is a file beside the journal, `fencing-epochs.broken`. It holds the
+operator message and is read at every open, so a restart keeps refusing. A
+full disk can refuse the mark too. It is then retried, and the replica
+appends nothing until it is on disk, so a crash before that leaves a history
+that still describes every record in the log. The
+[VtopEpochHistoryBroken](operate/runbooks.md#vtopepochhistorybroken) alert means
+exactly this state: it needs a repair.
+
+## Compatibility
+
+No file format and no wire format changed. A journal, lineage or mark written
+by this release reads the same in v0.12.1. A node that goes back to v0.12.1
+while a write is owed opens a journal without the refused entry, over a log
+with no record that entry would have described, or with records it files from
+`fencing-epochs.leader` itself. Both are what it finds after a crash in the
+middle of the write.
+
+## What was not done
+
+**Rebuilding from the leader**: truncating a broken replica to the last offset
+its history describes and letting the leader catch it up. It discards records,
+which is safe only if the leader holds every one of them byte for byte, and
+the #611 rule lets a replica discard only what the caller proves
+unacknowledged. A broken replica cannot answer the fence that would carry that
+proof. Repair already does this with a whole directory.

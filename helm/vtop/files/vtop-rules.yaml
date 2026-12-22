@@ -351,12 +351,14 @@ groups:
           description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing"
 
-      # A data node's replica whose epoch history broke (#881): a write to its
-      # epoch journal failed, a full disk above all, so it answers every fence
-      # with no history and no leader gives it a session. The range runs a
-      # replica short until an operator repairs it; it never heals itself.
-      # Set once, when the write fails, and stays set until the replica is
-      # repaired, so a minute rides out nothing but a scrape race.
+      # A data node's replica whose epoch history broke (#881): its epoch
+      # journal refused an entry, or an earlier run (or release) marked it, so
+      # it answers every fence with no history and no leader gives it a
+      # session. The range runs a replica short until an operator repairs it;
+      # it never heals itself, and free space does not help. A write that only
+      # waits for the disk is VtopEpochHistoryWritePending, below. Set once and
+      # stays set until the replica is repaired, so a minute rides out nothing
+      # but a scrape race.
       - alert: VtopEpochHistoryBroken
         expr: |
           max by (job, instance, topic, range) (vtop_broker_epoch_history_broken) == 1
@@ -365,5 +367,20 @@ groups:
           severity: page
         annotations:
           summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) lost its epoch history"
-          description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+          description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+
+      # The disk refuses a write to a replica's epoch journal (#727). The
+      # replica takes nothing until the write succeeds and retries it by
+      # itself, so this clears without anyone touching the replica once its
+      # disk has room. Five minutes: a passing refusal is over in seconds.
+      - alert: VtopEpochHistoryWritePending
+        expr: |
+          max by (job, instance, topic, range) (vtop_broker_epoch_history_write_pending) == 1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) waits for its disk to take an epoch-history write"
+          description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"

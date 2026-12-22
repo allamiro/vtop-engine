@@ -23,6 +23,8 @@ mod promotion;
 mod promotion_crash_sweep;
 mod tls;
 mod version_report;
+#[cfg(test)]
+mod wedged_range;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;

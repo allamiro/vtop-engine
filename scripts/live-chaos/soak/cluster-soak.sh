@@ -775,9 +775,9 @@ await_recovery() {
 # --- bring-up -----------------------------------------------------------------------
 cat > "$RUN_DIR/nodes.json" <<EOF
 {
-  "meta-1": {"kind": "meta", "metrics": "$(meta_metrics_addr 1)"},
-  "meta-2": {"kind": "meta", "metrics": "$(meta_metrics_addr 2)"},
-  "meta-3": {"kind": "meta", "metrics": "$(meta_metrics_addr 3)"},
+  "meta-1": {"kind": "meta", "metrics": "$(meta_metrics_addr 1)", "data_dir": "$WORKDIR/meta-1"},
+  "meta-2": {"kind": "meta", "metrics": "$(meta_metrics_addr 2)", "data_dir": "$WORKDIR/meta-2"},
+  "meta-3": {"kind": "meta", "metrics": "$(meta_metrics_addr 3)", "data_dir": "$WORKDIR/meta-3"},
   "data-1": {"kind": "data", "metrics": "$(data_metrics_addr 11)", "data_dir": "$WORKDIR/disk-1/data", "disk": "$WORKDIR/disk-1"},
   "data-2": {"kind": "data", "metrics": "$(data_metrics_addr 12)", "data_dir": "$WORKDIR/disk-2/data", "disk": "$WORKDIR/disk-2"},
   "data-3": {"kind": "data", "metrics": "$(data_metrics_addr 13)", "data_dir": "$WORKDIR/disk-3/data", "disk": "$WORKDIR/disk-3"}

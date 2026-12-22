@@ -47,7 +47,90 @@ use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
-use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse};
+use vtop_meta::transport::{
+    AdminReadPromotionAttestationResponse, AdminReadRangeReplicaSetResponse,
+};
+use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
+
+/// What the agent asks of the metadata plane.
+///
+/// A trait so that a test can put the real state machine behind the real agent
+/// in one process, on a clock it controls (`wedged_range`, #727). Every node
+/// runs [`AdminClient`].
+#[async_trait::async_trait]
+pub trait LeaseMetadata: Send + Sync {
+    async fn propose(
+        &self,
+        command: MetadataCommand,
+    ) -> TransportResult<vtop_meta::AdminProposeResponse>;
+    async fn read_range_lease(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse>;
+    /// `None` when the metadata node answering predates the read.
+    async fn read_range_replica_set(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>>;
+    async fn read_promotion_attestation(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<AdminReadPromotionAttestationResponse>;
+    async fn read_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse>;
+}
+
+#[async_trait::async_trait]
+impl LeaseMetadata for AdminClient {
+    async fn propose(
+        &self,
+        command: MetadataCommand,
+    ) -> TransportResult<vtop_meta::AdminProposeResponse> {
+        AdminClient::propose(self, command).await
+    }
+
+    async fn read_range_lease(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
+        AdminClient::read_range_lease(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_range_replica_set(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>> {
+        AdminClient::read_range_replica_set(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_promotion_attestation(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+        AdminClient::read_promotion_attestation(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
+        AdminClient::read_range_transitions(self, topic_uuid, range_uuid, from_epoch, limit).await
+    }
+}
 
 /// Where the agent publishes what metadata decided.
 ///
@@ -118,6 +201,75 @@ pub trait QuorumProbe: Send + Sync {
     /// already had one; an error when it could not be written.
     fn adopt_attested_history(&self, _fencing_epoch: u64) -> Result<bool, String> {
         Err("this probe cannot write the candidate's epoch history".to_owned())
+    }
+    /// Whether the candidate can vouch for its own records right now, asked
+    /// without fencing anything: the same judgement [`Self::probe`] makes of
+    /// the candidate's own answer. `false` only when it holds records and has
+    /// no epoch history for them (none was ever written, or it is broken),
+    /// so every answer it could collect, its own included, is Unknown (#577).
+    /// A probe that cannot say answers `true`, which withholds no campaign.
+    fn candidate_history_is_provable(&self) -> bool {
+        true
+    }
+    /// What a verification would find now, as far as it can be told WITHOUT
+    /// fencing: this node first, then the other members as they answer. Only
+    /// for noticing that something changed since a refusal (#727); nothing
+    /// here is a vote. It stops at the first answer that is news to `known`,
+    /// which is all the caller needs, so a member whose host drops packets is
+    /// waited for only while there is none. One it did not wait for is
+    /// left out. A probe that cannot say answers with nothing.
+    async fn peek(
+        &self,
+        _budget: Option<Duration>,
+        _known: Option<&KnownReplicas>,
+    ) -> Vec<ReplicaPeek> {
+        Vec::new()
+    }
+}
+
+/// One replica as [`QuorumProbe::peek`] found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplicaPeek {
+    pub node_uuid: Uuid,
+    /// `None` when it did not answer.
+    pub answer: Option<PeekedReplica>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeekedReplica {
+    /// Whether the candidate can prove this replica's lineage.
+    pub provable: bool,
+    /// Where its log ends; `None` when the view cannot say.
+    pub next_offset: Option<u64>,
+}
+
+/// The replicas' answers that a wait already takes into account (#727).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownReplicas(std::collections::BTreeMap<Uuid, PeekedReplica>);
+
+impl KnownReplicas {
+    pub fn of<'a>(peeked: impl IntoIterator<Item = &'a ReplicaPeek>) -> Self {
+        let mut known = Self::default();
+        for peek in peeked {
+            known.note(peek);
+        }
+        known
+    }
+
+    /// Whether `peek` could make a refused promotion succeed: an answer that
+    /// would count toward the majority, and is not the one already known. A
+    /// replica that stopped answering, or whose lineage cannot be proven,
+    /// helps nobody, and one that comes back exactly as it was has been
+    /// accounted for.
+    pub fn is_news(&self, peek: &ReplicaPeek) -> bool {
+        peek.answer
+            .is_some_and(|answer| answer.provable && self.0.get(&peek.node_uuid) != Some(&answer))
+    }
+
+    fn note(&mut self, peek: &ReplicaPeek) {
+        if let Some(answer) = peek.answer {
+            self.0.insert(peek.node_uuid, answer);
+        }
     }
 }
 
@@ -342,9 +494,169 @@ impl QuorumProbe for ReplicaPlaneProbe {
     fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
         self.view.adopt_attested_history(fencing_epoch)
     }
+
+    fn candidate_history_is_provable(&self) -> bool {
+        !self.view.epoch_starts().is_empty() || self.view.local_committed_offset() == 0
+    }
+
+    async fn peek(
+        &self,
+        budget: Option<Duration>,
+        known: Option<&KnownReplicas>,
+    ) -> Vec<ReplicaPeek> {
+        self.peek_bounded(budget, known).await
+    }
 }
 
 impl ReplicaPlaneProbe {
+    /// See [`QuorumProbe::peek`]: a status and a history read of every
+    /// follower at once, neither of which fences it.
+    async fn peek_bounded(
+        &self,
+        budget: Option<Duration>,
+        known: Option<&KnownReplicas>,
+    ) -> Vec<ReplicaPeek> {
+        use futures::stream::StreamExt;
+        let is_news = |peek: &ReplicaPeek| known.is_some_and(|known| known.is_news(peek));
+        let own_history = &self.view.epoch_starts();
+        let own_next = self.view.local_next_offset();
+        let deadline = budget.map(|budget| tokio::time::Instant::now() + budget);
+        let own = ReplicaPeek {
+            node_uuid: self.node_uuid,
+            answer: Some(PeekedReplica {
+                provable: self.candidate_history_is_provable(),
+                next_offset: own_next,
+            }),
+        };
+        let mut peeked = vec![own];
+        if is_news(&own) {
+            return peeked;
+        }
+        let mut asking: futures::stream::FuturesUnordered<_> = self
+            .followers
+            .iter()
+            .map(|follower| async move {
+                let ask = async {
+                    let addr = self.follower_addr(follower, deadline).await;
+                    let (name, node) = (&follower.server_name, follower.node_uuid);
+                    let status = self
+                        .client
+                        .status(addr, name, node, &self.range)
+                        .await
+                        .ok()?;
+                    let history = self
+                        .client
+                        .epoch_history(addr, name, node, &self.range)
+                        .await
+                        .ok()?;
+                    let history: Vec<_> = history
+                        .iter()
+                        .map(|entry| vtop_broker::fencing_epochs::EpochStart {
+                            epoch: entry.epoch,
+                            start_offset: entry.start_offset,
+                        })
+                        .collect();
+                    // The judgement the probe makes of a fenced answer. The
+                    // log may be moving, so this one only says whether to
+                    // look again.
+                    let lineage = crate::promotion::fenced_lineage(
+                        own_history,
+                        &history,
+                        status.next_offset,
+                        0,
+                        own_next.unwrap_or(u64::MAX),
+                    );
+                    Some(PeekedReplica {
+                        provable: lineage.is_provable(),
+                        next_offset: Some(status.next_offset),
+                    })
+                };
+                ReplicaPeek {
+                    node_uuid: follower.node_uuid,
+                    answer: match deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(deadline, ask).await.ok().flatten()
+                        }
+                        None => ask.await,
+                    },
+                }
+            })
+            .collect();
+        while let Some(peek) = asking.next().await {
+            peeked.push(peek);
+            if is_news(&peek) {
+                break;
+            }
+        }
+        peeked
+    }
+
+    /// Where to dial `follower` now, resolved within `deadline`.
+    async fn follower_addr(
+        &self,
+        follower: &FollowerEndpoint,
+        deadline: Option<tokio::time::Instant>,
+    ) -> std::net::SocketAddr {
+        // The name, if we have one, outranks the address we last resolved
+        // it to (#367). Called inside each follower's own future, so one
+        // whose name is slow to answer does not delay the others.
+        // THE FALLBACK IS THE LAST ADDRESS THAT WORKED, not the one this
+        // process started with (review). A follower that moved and was
+        // found is found again on the next probe; falling back to the
+        // startup address would send the next transient resolver failure
+        // straight back to where the follower used to be, report a healthy
+        // replica absent, and lose the promotion quorum on it.
+        //
+        // Bounded by the same deadline the fence itself gets: a probe that
+        // waited out a stalled resolver would spend the round budget
+        // before asking a single replica anything.
+        let resolve_within = match deadline {
+            Some(deadline) => PROBE_RESOLVE_TIMEOUT
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+            None => PROBE_RESOLVE_TIMEOUT,
+        };
+        match &follower.host {
+            Some(host) => {
+                match vtop_broker::replication::address_now(host, resolve_within).await {
+                    // REMEMBERED ON RESOLUTION, and this reverses an
+                    // earlier revision that waited for a fence to prove it
+                    // (review, twice, in both directions — so here is the
+                    // argument that settles it).
+                    //
+                    // The two candidates for the fallback are "the last
+                    // address that answered a fence" and "the last address
+                    // the NAME gave us". They differ exactly when a
+                    // follower has moved and is not serving yet, and there
+                    // the second is right: the name is authoritative about
+                    // WHERE a peer is, while a fence only reports whether
+                    // it is READY. Preferring the proven address means
+                    // preferring one that is definitively dead — a
+                    // replaced pod's old address never comes back — over
+                    // one that is merely early, and a peer that is early
+                    // becomes correct on its own.
+                    //
+                    // The startup address survives only as the last
+                    // resort, for a peer no lookup has ever answered for.
+                    Some(addr) => {
+                        self.last_known
+                            .lock()
+                            .expect("resolved peers")
+                            .insert(follower.node_uuid, addr);
+                        addr
+                    }
+                    None => self
+                        .last_known
+                        .lock()
+                        .expect("resolved peers")
+                        .get(&follower.node_uuid)
+                        .copied()
+                        .unwrap_or(follower.addr),
+                }
+            }
+            None => follower.addr,
+        }
+    }
+
     /// Every follower is fenced concurrently; with a `budget`, each fence
     /// that has not answered when it runs out is counted absent.
     async fn probe_bounded(
@@ -367,6 +679,7 @@ impl ReplicaPlaneProbe {
         // refusal doctrine: `establish` needs the candidate's own probe to
         // cover the boundary, so an abstention refuses this round and the
         // next grant or retry re-probes.
+        let mut own_holds = None;
         let local_committed_offset = match self.view.fence_for_probe(fencing_epoch) {
             // The vote arrives FROM the fence — measured inside the same
             // critical section that stopped the log, because a rival
@@ -375,6 +688,7 @@ impl ReplicaPlaneProbe {
             // and it is allowed to queue behind an append.
             Ok(offset) => Some(offset),
             Err(reason) => {
+                own_holds = vtop_broker::replication::held_epoch_in(&reason);
                 tracing::warn!(
                     fencing_epoch,
                     %reason,
@@ -427,6 +741,7 @@ impl ReplicaPlaneProbe {
             } else {
                 vtop_meta::AnswerLineage::Agreed
             },
+            holds: own_holds,
         }];
         let leader_epoch_starts: Vec<vtop_protocol::ReplicaEpochStart> = candidate_lineage
             .iter()
@@ -459,64 +774,7 @@ impl ReplicaPlaneProbe {
         // Concurrent: a follower that has stopped answering must not add its
         // full deadline to every other follower's wait.
         let answers = futures::future::join_all(self.followers.iter().map(|follower| async move {
-            // The name, if we have one, outranks the address we last resolved
-            // it to (#367). Inside the concurrent block so one follower whose
-            // name is slow to answer does not delay the others.
-            // THE FALLBACK IS THE LAST ADDRESS THAT WORKED, not the one this
-            // process started with (review). A follower that moved and was
-            // found is found again on the next probe; falling back to the
-            // startup address would send the next transient resolver failure
-            // straight back to where the follower used to be, report a healthy
-            // replica absent, and lose the promotion quorum on it.
-            //
-            // Bounded by the same deadline the fence itself gets: a probe that
-            // waited out a stalled resolver would spend the round budget
-            // before asking a single replica anything.
-            let resolve_within = match deadline {
-                Some(deadline) => PROBE_RESOLVE_TIMEOUT
-                    .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
-                None => PROBE_RESOLVE_TIMEOUT,
-            };
-            let addr = match &follower.host {
-                Some(host) => {
-                    match vtop_broker::replication::address_now(host, resolve_within).await {
-                        // REMEMBERED ON RESOLUTION, and this reverses an
-                        // earlier revision that waited for a fence to prove it
-                        // (review, twice, in both directions — so here is the
-                        // argument that settles it).
-                        //
-                        // The two candidates for the fallback are "the last
-                        // address that answered a fence" and "the last address
-                        // the NAME gave us". They differ exactly when a
-                        // follower has moved and is not serving yet, and there
-                        // the second is right: the name is authoritative about
-                        // WHERE a peer is, while a fence only reports whether
-                        // it is READY. Preferring the proven address means
-                        // preferring one that is definitively dead — a
-                        // replaced pod's old address never comes back — over
-                        // one that is merely early, and a peer that is early
-                        // becomes correct on its own.
-                        //
-                        // The startup address survives only as the last
-                        // resort, for a peer no lookup has ever answered for.
-                        Some(addr) => {
-                            self.last_known
-                                .lock()
-                                .expect("resolved peers")
-                                .insert(follower.node_uuid, addr);
-                            addr
-                        }
-                        None => self
-                            .last_known
-                            .lock()
-                            .expect("resolved peers")
-                            .get(&follower.node_uuid)
-                            .copied()
-                            .unwrap_or(follower.addr),
-                    }
-                }
-                None => follower.addr,
-            };
+            let addr = self.follower_addr(follower, deadline).await;
             let fence = self.client.fence(
                 addr,
                 &follower.server_name,
@@ -538,6 +796,7 @@ impl ReplicaPlaneProbe {
             };
             // An absent replica counts for nothing, whatever its verdict.
             let mut lineage = vtop_meta::AnswerLineage::Unknown;
+            let mut holds = None;
             let local_committed_offset = match fenced {
                 Ok(response) => {
                     if response.truncated_records > 0 {
@@ -569,7 +828,11 @@ impl ReplicaPlaneProbe {
                         response.truncated_records,
                         candidate_tail,
                     );
-                    if lineage == vtop_meta::AnswerLineage::Unknown {
+                    // Rate-limited like the fence refusal below: a range with no
+                    // provable majority is probed on every poll (#727).
+                    if lineage == vtop_meta::AnswerLineage::Unknown
+                        && warn_due(&format!("promotion-probe-lineage-{}", follower.node_uuid))
+                    {
                         tracing::warn!(
                             follower = %follower.node_uuid,
                             fencing_epoch,
@@ -600,6 +863,7 @@ impl ReplicaPlaneProbe {
                     // replica that answers but refuses the fence is a reason
                     // the promotion keeps failing, and the soak's wedge
                     // could not be explained without it.
+                    holds = vtop_broker::replication::held_epoch_in(&error);
                     if warn_due(&format!("promotion-probe-fence-{}", follower.node_uuid)) {
                         tracing::warn!(
                             follower = %follower.node_uuid,
@@ -615,6 +879,7 @@ impl ReplicaPlaneProbe {
                 node_id: follower.node_uuid,
                 local_committed_offset,
                 lineage,
+                holds,
             }
         }))
         .await;
@@ -645,6 +910,265 @@ fn warn_due(key: &str) -> bool {
 /// spent (#881): each waits a poll interval, so every rival polling at the
 /// same interval reaches the lapse before it campaigns again.
 const QUORUM_MISS_STEP_BACK_ROUNDS: u32 = 3;
+
+/// How long a refused candidate that sees no reason to campaign waits before it
+/// campaigns all the same, the first time: see [`CampaignBackoff`] (#727).
+pub(crate) const BLIND_CAMPAIGN_FIRST: Duration = Duration::from_secs(300);
+
+/// And the longest, which that wait doubles to: 24 epochs a day, so a journal's
+/// [`vtop_protocol::MAX_REPLICA_EPOCH_STARTS`] entries last one waiting
+/// candidate 170 days and two of them 85.
+pub(crate) const BLIND_CAMPAIGN_CAP: Duration = Duration::from_secs(3600);
+
+/// The furthest above metadata's epoch a replica's may be for a candidate to
+/// campaign up to it, one epoch every [`BLIND_CAMPAIGN_FIRST`] (#727): a
+/// sixteenth of a journal, and 21 hours for one candidate. Further than that,
+/// metadata and the replicas do not belong together, which an operator has to
+/// put right.
+const EPOCH_CLIMB_LIMIT: u64 = 256;
+
+/// Lease lifetimes after which a rival that still holds one epoch has been
+/// promoted. A holder that was refused renews for one lifetime at most and its
+/// last renewal runs for another; the third leaves room for the round.
+const REFUSED_HOLD_LEASES: u32 = 3;
+
+/// What decides a verification, as far as a candidate can see it without
+/// minting an epoch or fencing anyone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Outlook {
+    replicas: Vec<ReplicaPeek>,
+    /// Whether the replicas that answered with a lineage this node can prove,
+    /// itself among them, are a majority it may count.
+    majority: bool,
+    /// Whether this node counts the set metadata recorded for the range (#553).
+    counts_recorded_set: bool,
+    /// The live attestation, when it names this node (#636).
+    attestation: Option<Uuid>,
+}
+
+/// The [`Outlook`] a wait already takes into account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Known {
+    replicas: KnownReplicas,
+    counts_recorded_set: bool,
+    attestation: Option<Uuid>,
+}
+
+/// Paces campaigns whose verification keeps being refused (#727).
+///
+/// Asking costs nothing, so a waiting node asks on every poll, for good, and
+/// campaigns as soon as it sees something that lets it promote. What it cannot
+/// see it can only find out by campaigning, which mints an epoch, so those
+/// campaigns become rare but never stop:
+///
+/// - Blind, where nothing visible changed: after [`BLIND_CAMPAIGN_FIRST`], then
+///   twice as long each time, up to [`BLIND_CAMPAIGN_CAP`].
+/// - Where the lapsed epoch is another node's, this one may not fence at it, so
+///   it knows less: it cannot tell yet that the refusal still stands. Until the
+///   first blind campaign its waits are shorter: none after the first refusal,
+///   so a failover that needs a second attempt is no slower, then one lease
+///   lifetime, and doubling.
+/// - Climbing, where a majority would accept but for a newer epoch some of it
+///   holds: every [`BLIND_CAMPAIGN_FIRST`], since each new epoch brings it
+///   nearer, up to [`EPOCH_CLIMB_LIMIT`] of them.
+/// - After an answer that promised a promotion and did not keep it, as from a
+///   replica that keeps crashing at start: the answers must hold for one lease
+///   lifetime, and twice as long each time, before they are believed again.
+/// - After a verification that metadata cut short, which says nothing about the
+///   replicas: no wait for the first three in a row, then one lease lifetime,
+///   and doubling to [`BLIND_CAMPAIGN_FIRST`]. No longer than that, because
+///   nothing ends this wait early: the node has no sign that metadata is back.
+///
+/// News that could let this node promote ([`CampaignBackoff::learn`]) starts
+/// the blind waits again. A change that cannot help does not, nor does one seen
+/// before. A majority seen before is a promise like any other: a replica that
+/// comes back as it was ends the wait once it has lasted, and one that keeps
+/// coming and going does not.
+#[derive(Debug, Default)]
+struct CampaignBackoff {
+    /// Consecutive refusals with no news between them.
+    refused: u32,
+    /// How many of them ended a blind campaign.
+    blind: u32,
+    /// Promotions the replicas' answers promised and the campaign did not get.
+    broken_promises: u32,
+    /// Verifications in a row that metadata cut short.
+    unrecorded: u32,
+    /// Whether the campaign being made is a blind one, and whether answers
+    /// promised it a promotion. One can be both.
+    is_blind: bool,
+    is_promised: bool,
+    /// The epoch last counted; a held epoch is refused on every round.
+    counted: Option<u64>,
+    /// The first poll since then that could have campaigned.
+    waiting_since: Option<tokio::time::Instant>,
+    /// The first of an unbroken run of polls whose answers promise a promotion.
+    promising_since: Option<tokio::time::Instant>,
+    /// Set by the first look; a node that never had to wait looks at nothing.
+    known: Option<Known>,
+}
+
+impl CampaignBackoff {
+    /// Count the epoch the last campaign won, unless it has been.
+    fn is_counted(&mut self, fencing_epoch: u64) -> bool {
+        if self.counted == Some(fencing_epoch) {
+            return true;
+        }
+        self.counted = Some(fencing_epoch);
+        self.waiting_since = None;
+        self.promising_since = None;
+        false
+    }
+
+    /// The replicas' answers, or the recorded set, refused `fencing_epoch`.
+    fn refused(&mut self, fencing_epoch: u64) {
+        if !self.is_counted(fencing_epoch) {
+            self.refused = self.refused.saturating_add(1);
+            self.blind = self.blind.saturating_add(u32::from(self.is_blind));
+            self.broken_promises = self
+                .broken_promises
+                .saturating_add(u32::from(self.is_promised));
+            self.unrecorded = 0;
+        }
+    }
+
+    /// Metadata could not be read or written while `fencing_epoch` was verified.
+    fn cut_short(&mut self, fencing_epoch: u64) {
+        if !self.is_counted(fencing_epoch) {
+            self.unrecorded = self.unrecorded.saturating_add(1);
+        }
+    }
+
+    /// `first`, doubled `times` times, up to [`BLIND_CAMPAIGN_CAP`].
+    fn doubled(first: Duration, times: u32) -> Duration {
+        first
+            .saturating_mul(2_u32.saturating_pow(times))
+            .min(BLIND_CAMPAIGN_CAP)
+    }
+
+    /// How long a refused node leaves the lease alone when nothing it can see
+    /// lets it promote. `foreseen`: the replicas answered, and would refuse it.
+    fn wait(&self, foreseen: bool, climbing: bool, lease: Duration) -> Duration {
+        let blind = if climbing {
+            BLIND_CAMPAIGN_FIRST
+        } else {
+            Self::doubled(BLIND_CAMPAIGN_FIRST, self.blind)
+        };
+        if foreseen || self.blind > 0 {
+            return blind;
+        }
+        match self.refused {
+            0 | 1 => Duration::ZERO,
+            refused => Self::doubled(lease, refused - 2).min(blind),
+        }
+    }
+
+    /// What is left at `now` before this node may campaign on `prospect`;
+    /// `None` when it may, which it is then taken to do. Waits run from the
+    /// first call after the last campaign.
+    fn hold(
+        &mut self,
+        prospect: Prospect,
+        climbing: bool,
+        lease: Duration,
+        now: tokio::time::Instant,
+    ) -> Option<Duration> {
+        let foreseen = prospect != Prospect::Unknown;
+        let wait = match prospect {
+            Prospect::CutShort => match self.unrecorded {
+                0..=3 => Duration::ZERO,
+                failed => Self::doubled(lease, failed - 4).min(BLIND_CAMPAIGN_FIRST),
+            },
+            _ => self.wait(foreseen, climbing, lease),
+        };
+        let since = *self.waiting_since.get_or_insert(now);
+        let waited_out = wait.saturating_sub(now.saturating_duration_since(since));
+        let mut left = waited_out;
+        match prospect {
+            Prospect::Promising => {
+                let since = *self.promising_since.get_or_insert(now);
+                let steady = match self.broken_promises {
+                    0 => Duration::ZERO,
+                    broken => Self::doubled(lease, broken - 1),
+                };
+                left = left.min(steady.saturating_sub(now.saturating_duration_since(since)));
+            }
+            Prospect::Refusal(_) | Prospect::CutShort => self.promising_since = None,
+            // A look decides that: see `look_ends_the_wait`.
+            Prospect::Unknown => {}
+        }
+        if !left.is_zero() {
+            return Some(left);
+        }
+        self.is_promised = prospect == Prospect::Promising;
+        self.is_blind = wait >= BLIND_CAMPAIGN_FIRST
+            && waited_out.is_zero()
+            && !climbing
+            && prospect != Prospect::CutShort;
+        None
+    }
+
+    /// Whether what a node saw, that could not ask, lets it campaign before its
+    /// wait has run out: news at once, and a majority it knows already on the
+    /// terms of any promise.
+    fn look_ends_the_wait(
+        &mut self,
+        outlook: &Outlook,
+        counted: Option<&[Uuid]>,
+        climbing: bool,
+        lease: Duration,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if self.learn(outlook, counted) {
+            return true;
+        }
+        if !outlook.majority {
+            self.promising_since = None;
+            return false;
+        }
+        self.hold(Prospect::Promising, climbing, lease, now)
+            .is_none()
+    }
+
+    /// Take `outlook` into account: whether it holds news that could let this
+    /// node promote, which starts the count of refusals again. `counted` are
+    /// the replicas whose answers counted when they were last asked, `None` if
+    /// they never were.
+    fn learn(&mut self, outlook: &Outlook, counted: Option<&[Uuid]>) -> bool {
+        let known =
+            self.known.get_or_insert_with(|| Known {
+                // What there was to see at the last refusal, as near as this can
+                // tell: a replica that did not count then and would now came back
+                // since. An attestation is always news once: it is an operator
+                // asking for a campaign.
+                replicas: KnownReplicas::of(outlook.replicas.iter().filter(|peek| {
+                    counted.is_none_or(|counted| counted.contains(&peek.node_uuid))
+                })),
+                counts_recorded_set: outlook.counts_recorded_set,
+                attestation: None,
+            });
+        let mut news = outlook.counts_recorded_set && !known.counts_recorded_set;
+        known.counts_recorded_set = outlook.counts_recorded_set;
+        if outlook.attestation.is_some() && outlook.attestation != known.attestation {
+            known.attestation = outlook.attestation;
+            news = true;
+        }
+        for peek in &outlook.replicas {
+            if known.replicas.is_news(peek) {
+                known.replicas.note(peek);
+                news = true;
+            }
+        }
+        if news {
+            self.refused = 0;
+            self.blind = 0;
+            self.is_blind = false;
+            self.is_promised = true;
+            self.waiting_since = None;
+        }
+        news
+    }
+}
 
 /// How often [`warn_due`] lets one key's warning through.
 const WARN_EVERY: Duration = Duration::from_secs(30);
@@ -1152,7 +1676,7 @@ struct UnansweredReport {
 /// times with backoff, that returns only once metadata answered
 /// `TransitionRecorded` — or the reason it did not.
 struct AdminTransitionReporter {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     node_uuid: Uuid,
@@ -1293,6 +1817,8 @@ impl TransitionReporter for AdminTransitionReporter {
 pub struct PromotionRefusals {
     by_reason: [std::sync::atomic::AtomicU64; 5],
     attested: std::sync::atomic::AtomicU64,
+    /// Whether the range's lease is free and this node is sitting out (#727).
+    withheld: std::sync::atomic::AtomicBool,
 }
 
 impl PromotionRefusals {
@@ -1334,6 +1860,17 @@ impl PromotionRefusals {
             .collect()
     }
 
+    pub fn set_campaign_withheld(&self, withheld: bool) {
+        self.withheld
+            .store(withheld, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the range's lease is free and this node is not campaigning for
+    /// it, because its last attempt to lead was refused or failed.
+    pub fn campaign_withheld(&self) -> bool {
+        self.withheld.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Promotions this node made under an operator's attestation.
     pub fn attested(&self) -> u64 {
         self.attested.load(std::sync::atomic::Ordering::Relaxed)
@@ -1364,7 +1901,7 @@ trait AttestationSource: Send + Sync {
 /// The attestation from metadata, over the admin plane, within the round's
 /// budget like every other call a promotion makes.
 struct AdminAttestationSource {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     round: RoundClock,
@@ -1455,9 +1992,239 @@ struct Promoter {
     attestations: Option<Arc<dyn AttestationSource>>,
     /// Refusals by reason and attested promotions, for the metrics (#636).
     refusals: Arc<PromotionRefusals>,
+    /// A verification refused because THIS node holds records it has no epoch
+    /// history for, and nothing it can wait for changes that. Read before
+    /// each campaign: see [`Promoter::prospect`] (#727).
+    own_history_unproven: bool,
+    /// The last epoch this node was granted and refused to serve because the
+    /// replicas' answers did not make a provable majority. While the range's
+    /// lapsed lease is still that one, the replicas are asked again at IT before
+    /// another is minted: see [`Promoter::prospect`] (#727).
+    refused_epoch: Option<u64>,
+    /// The epoch of the last verification, if what the replicas answered or
+    /// the recorded set refused it. Not set when metadata could not be read or
+    /// written: that says nothing about the replicas, and is no reason to
+    /// back off (#727).
+    refused_on_verdict: Option<u64>,
+    /// The epoch of the last verification, if it was that instead: metadata
+    /// could not be read or written.
+    cut_short: Option<u64>,
+    /// The reason for `refused_on_verdict`; `None` for a replica set that is
+    /// not the recorded one, which is not counted.
+    last_refusal: Option<vtop_meta::PromotionRefusal>,
+    /// The epoch the replicas last asked would need, when newer epochs they
+    /// hold are what refuses this node: see
+    /// [`crate::promotion::epoch_a_majority_would_accept`] (#727).
+    epoch_to_reach: Option<u64>,
+    /// The replicas whose answers counted then, `None` before the first asking
+    /// of a verification.
+    counted: Option<Vec<Uuid>>,
+}
+
+/// What [`Promoter::prospect`] can tell before a campaign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prospect {
+    /// The epoch it would mint could only be refused.
+    Refusal(vtop_meta::PromotionRefusal),
+    /// What refused it is gone: a majority answers now with a lineage this
+    /// node can prove, or it answers and what is left (an operator's
+    /// attestation, or an attested promotion to finish) is a verification's to
+    /// find, or this node has the history it lacked.
+    Promising,
+    /// Only a campaign can tell.
+    Unknown,
+    /// The last verification ended because metadata could not be read or
+    /// written, so there is nothing to ask the replicas.
+    CutShort,
 }
 
 impl Promoter {
+    /// What taking the lease now would come to, without taking it (#727).
+    /// `lapsed_epoch` is the epoch of the lease record metadata still holds
+    /// for the range, `None` when it was released.
+    ///
+    /// Campaigning is not free. Each grant is a transition record metadata
+    /// keeps for good, and an entry in the epoch journal of every replica
+    /// that observes it. That journal holds
+    /// [`vtop_protocol::MAX_REPLICA_EPOCH_STARTS`] entries, and the next one
+    /// marks the history broken. In the seven-day soak a range with no
+    /// electable leader minted 87,000 epochs in 6.5 days, and that loop is
+    /// what cost its last intact replica the history the range needed to
+    /// recover. So two questions are asked first, and neither mints:
+    ///
+    /// 1. Can this node vouch for its own records? One that holds records
+    ///    with no epoch history can prove no answer, its own included
+    ///    (#577), whichever replicas answer.
+    /// 2. If the lapsed lease is one this node was granted and refused, do
+    ///    the replicas answer any better NOW, at that same epoch? They were
+    ///    all asked to stop at it already: it is the re-probe a held epoch
+    ///    makes every round, made after the lapse, and it writes no history.
+    ///    Never at an epoch granted to another node, whose fence is not this
+    ///    node's to send.
+    ///
+    /// They are asked on every poll, and the node campaigns in the same round
+    /// as the answer that lets it promote: a history of its own, a returned
+    /// or repaired replica, or a live operator's attestation naming it
+    /// (#636). Meanwhile the lease is free for any replica that can lead. How
+    /// long a refusal foreseen here holds the campaign back is
+    /// [`CampaignBackoff`]'s to say.
+    async fn prospect(&mut self, lapsed_epoch: Option<u64>) -> Prospect {
+        let Some(probe) = self.probe.clone() else {
+            return Prospect::Unknown;
+        };
+        if self.own_history_unproven {
+            // Either way it is judged afresh by the campaign this allows. In
+            // particular an attested promotion whose answer is lost is looked
+            // for by the next refusal, which a flag left set would prevent.
+            if probe.candidate_history_is_provable() {
+                self.own_history_unproven = false;
+                return Prospect::Promising;
+            }
+            if self.attestation_here().await.is_some() {
+                self.own_history_unproven = false;
+                return Prospect::Unknown;
+            }
+            return Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven);
+        }
+        let Some(refused) = self
+            .refused_epoch
+            .filter(|refused| Some(*refused) == lapsed_epoch)
+        else {
+            return Prospect::Unknown;
+        };
+        if self.replica_set_mismatch().is_some() {
+            return Prospect::Unknown;
+        }
+        let answers = self.ask_replicas(&probe, refused).await;
+        match crate::promotion::establish(
+            &answers,
+            probe.replication_factor(),
+            self.node_uuid,
+            self.published_floor,
+        ) {
+            crate::promotion::Promotion::Established { .. } => Prospect::Promising,
+            crate::promotion::Promotion::QuorumUnavailable { .. } => {
+                Prospect::Refusal(vtop_meta::PromotionRefusal::QuorumUnavailable)
+            }
+            crate::promotion::Promotion::LineageUnproven { .. } => {
+                // A node that cannot prove its own answer still campaigns
+                // once a majority answers: only that verification looks for
+                // an attested promotion to finish, and then sets the flag
+                // above.
+                if !probe.candidate_history_is_provable() || self.attestation_here().await.is_some()
+                {
+                    return Prospect::Promising;
+                }
+                Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven)
+            }
+            // Among them the verdicts that name a better holder: the
+            // campaign, and what follows a refusal of it, are as they were.
+            _ => Prospect::Unknown,
+        }
+    }
+
+    /// What a verification would be decided by, for [`CampaignBackoff`]. A
+    /// standalone range has no other replica to look at, but a recorded set
+    /// and an attestation like any other.
+    ///
+    /// Asked only while the node is waiting, so what the asking takes delays
+    /// no campaign that is due, and within `left`, the rest of that wait.
+    async fn outlook(&self, known: Option<&KnownReplicas>, left: Duration) -> Outlook {
+        let replicas = match &self.probe {
+            Some(probe) => {
+                let budget = self
+                    .round
+                    .remaining()
+                    .map_or(left, |round| (round / 2).min(left));
+                self.within_round(probe.peek(Some(budget), known))
+                    .await
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let counts_recorded_set = self.replica_set_mismatch().is_none();
+        let provable = |peek: &ReplicaPeek| peek.answer.is_some_and(|answer| answer.provable);
+        let majority = self.probe.as_ref().is_some_and(|probe| {
+            replicas.iter().filter(|peek| provable(peek)).count()
+                >= crate::promotion::majority(probe.replication_factor())
+                && replicas
+                    .iter()
+                    .any(|peek| peek.node_uuid == self.node_uuid && provable(peek))
+        });
+        Outlook {
+            replicas,
+            majority: majority && counts_recorded_set,
+            counts_recorded_set,
+            attestation: self.attestation_here().await,
+        }
+    }
+
+    /// The live attestation, when it names this node (#636). One that cannot
+    /// be read counts as none for this round only: metadata that cannot
+    /// answer the read could not grant the lease either.
+    async fn attestation_here(&self) -> Option<Uuid> {
+        let source = self.attestations.clone()?;
+        match self.within_round(source.read()).await {
+            Some(Ok(Some(live))) if live.replica_node_uuid == self.node_uuid => {
+                Some(live.attestation_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Fence the replicas at `fencing_epoch` and collect their answers. A
+    /// probe the round could not wait for has none, the same verdict as a
+    /// quorum that did not answer.
+    ///
+    /// Half of what is left of the round, and per replica: a follower that
+    /// has not answered by then is absent and the others still count, and the
+    /// other half is the report's. Cancelling the whole probe at the round's
+    /// end threw away a quorum the candidate and one healthy follower had
+    /// already formed (review of #566).
+    async fn ask_replicas(
+        &mut self,
+        probe: &Arc<dyn QuorumProbe>,
+        fencing_epoch: u64,
+    ) -> Vec<crate::promotion::ReplicaProbe> {
+        let answers = match self.round.remaining() {
+            Some(left) => {
+                self.within_round(probe.probe_within(fencing_epoch, left / 2))
+                    .await
+            }
+            None => Some(probe.probe(fencing_epoch).await),
+        }
+        .unwrap_or_default();
+        self.epoch_to_reach = crate::promotion::epoch_a_majority_would_accept(
+            &answers,
+            probe.replication_factor(),
+            self.node_uuid,
+        );
+        self.counted = Some(
+            answers
+                .iter()
+                .filter(|answer| answer.counts())
+                .map(|answer| answer.node_id)
+                .collect(),
+        );
+        answers
+    }
+
+    /// The set this node is configured with (`Some(None)` when its probe
+    /// cannot say), if it is not the one metadata recorded for the range
+    /// (#553).
+    fn replica_set_mismatch(&self) -> Option<Option<Vec<Uuid>>> {
+        let recorded = self.recorded_replica_set.as_ref()?;
+        let configured = match &self.probe {
+            Some(probe) => probe.members().map(|mut members| {
+                members.sort_unstable();
+                members
+            }),
+            // A standalone range's set is this node alone.
+            None => Some(vec![self.node_uuid]),
+        };
+        (configured.as_ref() != Some(recorded)).then_some(configured)
+    }
+
     /// The range's live attestation (#636): `Mine` only when it names THIS
     /// node. Every failure to read is `None`: the override is the one thing
     /// here that must fail closed, since without it the Unknown answers
@@ -1538,12 +2305,15 @@ impl Promoter {
     /// answer was lost (#636 review): write the history it should have
     /// written then, and count the promotion if it was not counted. Counted
     /// only when a history is written, so a node that already wrote one is
-    /// not counted twice.
-    fn recover_attested_history(&self, epoch: u64) {
+    /// not counted twice. `false` when the write failed: a later verification
+    /// must be able to try it again.
+    fn recover_attested_history(&self, epoch: u64) -> bool {
         let Some(probe) = &self.probe else {
-            return;
+            return true;
         };
-        match probe.adopt_attested_history(epoch) {
+        let written = probe.adopt_attested_history(epoch);
+        let settled = written.is_ok();
+        match written {
             Ok(true) => {
                 self.refusals.record_attested();
                 tracing::warn!(
@@ -1564,6 +2334,7 @@ impl Promoter {
                  installs none"
             ),
         }
+        settled
     }
 
     /// Run `call` within what is left of the current round; `None` if the
@@ -1581,6 +2352,11 @@ impl Promoter {
         if self.verified_epoch == Some(fencing_epoch) {
             return true;
         }
+        self.refused_epoch = None;
+        self.refused_on_verdict = None;
+        self.cut_short = None;
+        self.epoch_to_reach = None;
+        self.counted = None;
         // A report sent for THIS epoch whose answer never came may have been
         // recorded. Probing afresh and reporting again would be refused once
         // it was - the outcome is already established - and the lease would
@@ -1625,6 +2401,7 @@ impl Promoter {
                             "the earlier promotion report is still unanswered; holding the epoch"
                         );
                         self.unanswered = Some(pending);
+                        self.cut_short = Some(fencing_epoch);
                         self.quorum_miss = true;
                         self.suspended(fencing_epoch);
                         return false;
@@ -1643,35 +2420,27 @@ impl Promoter {
         // one overwritten by the other. Checked before anything is fenced:
         // a candidate that may not count this quorum has no business
         // stopping the replicas' logs to count it.
-        if let Some(recorded) = &self.recorded_replica_set {
-            let configured = match &self.probe {
-                Some(probe) => probe.members().map(|mut members| {
-                    members.sort_unstable();
-                    members
-                }),
-                // A standalone range's set is this node alone.
-                None => Some(vec![self.node_uuid]),
-            };
-            if configured.as_ref() != Some(recorded) {
-                tracing::warn!(
-                    range = %self.range_uuid,
-                    fencing_epoch,
-                    ?recorded,
-                    ?configured,
-                    "refusing promotion: this node's configured replica set is not the one \
-                     metadata recorded for the range (#553), so a majority of it need not \
-                     intersect the majority that acknowledged the range's records; standing \
-                     aside for a replica configured with the recorded set. Configure this node \
-                     with the recorded set, or change the record with `vtopctl meta \
-                     set-replica-set`"
-                );
-                // An eligibility verdict, not a quorum miss: retrying will
-                // not change this node's configuration, and a replica whose
-                // configuration matches can take the range.
-                self.stand_aside = true;
-                self.suspended(fencing_epoch);
-                return false;
-            }
+        if let Some(configured) = self.replica_set_mismatch() {
+            tracing::warn!(
+                range = %self.range_uuid,
+                fencing_epoch,
+                recorded = ?self.recorded_replica_set,
+                ?configured,
+                "refusing promotion: this node's configured replica set is not the one \
+                 metadata recorded for the range (#553), so a majority of it need not \
+                 intersect the majority that acknowledged the range's records; standing \
+                 aside for a replica configured with the recorded set. Configure this node \
+                 with the recorded set, or change the record with `vtopctl meta \
+                 set-replica-set`"
+            );
+            // An eligibility verdict, not a quorum miss: retrying will
+            // not change this node's configuration, and a replica whose
+            // configuration matches can take the range.
+            self.stand_aside = true;
+            self.refused_on_verdict = Some(fencing_epoch);
+            self.last_refusal = None;
+            self.suspended(fencing_epoch);
+            return false;
         }
         let committed_offset = match self.probe.clone() {
             // A standalone range has no quorum to establish against and
@@ -1679,24 +2448,7 @@ impl Promoter {
             // form would make single-replica deployments unleadable.
             None => None,
             Some(probe) => {
-                // A probe the round could not wait for has no answers: the
-                // same verdict as a quorum that did not answer, retried next
-                // round.
-                //
-                // Half of what is left, and per replica: a follower that has
-                // not answered by then is absent and the others still count,
-                // and the other half is the report's. Cancelling the whole
-                // probe at the round's end threw away a quorum the candidate
-                // and one healthy follower had already formed (review of
-                // #566).
-                let probes = match self.round.remaining() {
-                    Some(left) => {
-                        self.within_round(probe.probe_within(fencing_epoch, left / 2))
-                            .await
-                    }
-                    None => Some(probe.probe(fencing_epoch).await),
-                }
-                .unwrap_or_default();
+                let probes = self.ask_replicas(&probe, fencing_epoch).await;
                 // THE FLOOR AFTER THE FENCE (review of #566; see `floor`):
                 // only once a majority answered the fence, so no earlier
                 // epoch can publish anything this read could miss. Without
@@ -1719,6 +2471,7 @@ impl Promoter {
                                  not be read from metadata, so the boundary cannot be held to \
                                  it (#449)"
                             );
+                            self.cut_short = Some(fencing_epoch);
                             self.quorum_miss = true;
                             self.suspended(fencing_epoch);
                             return false;
@@ -1786,6 +2539,7 @@ impl Promoter {
                 // leaves a history alone). Nothing more is counted toward
                 // this round's quorum: the others still cannot prove their
                 // lineage until they are repaired from this replica.
+                let mut recovery_settled = true;
                 if candidate_unproven && attestation.is_none() {
                     if let Some(recorded) = self
                         .floor
@@ -1796,10 +2550,13 @@ impl Promoter {
                             && recorded.holder == self.node_uuid
                             && recorded.epoch < fencing_epoch
                         {
-                            self.recover_attested_history(recorded.epoch);
+                            recovery_settled = self.recover_attested_history(recorded.epoch);
                         }
                     }
                 }
+                // Its own missing history, not the empty-log case below,
+                // which a rival's records settle.
+                let own_history_missing = candidate_unproven && recovery_settled;
                 let candidate_empty_behind_unproven = probes.iter().any(|answer| {
                     answer.node_id == self.node_uuid && answer.local_committed_offset == Some(0)
                 }) && probes.iter().any(|answer| {
@@ -1947,6 +2704,12 @@ impl Promoter {
                         } else {
                             self.quorum_miss = true;
                         }
+                        // Only on this verdict: it means a majority was
+                        // fenced, so the transition chain was read and an
+                        // attested promotion whose answer was lost has been
+                        // looked for above. After a shortfall it has not.
+                        self.own_history_unproven = own_history_missing;
+                        self.refused_epoch = Some(fencing_epoch);
                         self.report_refusal(fencing_epoch).await;
                         self.suspended(fencing_epoch);
                         return false;
@@ -1981,6 +2744,7 @@ impl Promoter {
                             "refusing promotion: too few replicas could confirm the committed \
                              boundary"
                         );
+                        self.refused_epoch = Some(fencing_epoch);
                         if candidate_unproven {
                             self.stand_aside = true;
                             self.evidence = Some(vtop_meta::PromotionOutcome::Refused {
@@ -2148,6 +2912,7 @@ impl Promoter {
                      not be written first, and a boundary metadata does not hold cannot floor \
                      the next promotion (#449)"
                 );
+                self.cut_short = Some(fencing_epoch);
                 self.quorum_miss = true;
                 self.suspended(fencing_epoch);
                 return false;
@@ -2167,6 +2932,8 @@ impl Promoter {
     async fn report_refusal(&mut self, fencing_epoch: u64) {
         if let Some(vtop_meta::PromotionOutcome::Refused { reason }) = &self.evidence {
             self.refusals.record(*reason);
+            self.refused_on_verdict = Some(fencing_epoch);
+            self.last_refusal = Some(*reason);
         }
         if let Some(outcome) = self.evidence.take() {
             let reported = self
@@ -2338,7 +3105,7 @@ struct EstablishedPromotion {
 /// boundary, so pages read in an earlier round of the same epoch cannot
 /// have missed one.
 struct AdminFloorSource {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     round: RoundClock,
@@ -2834,7 +3601,7 @@ impl StandDownSignal {
 
 /// Drives one range's lease against the metadata group.
 pub struct LeaseAgent {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     config: LeaseAgentConfig,
     node_uuid: Uuid,
     topic_uuid: Uuid,
@@ -2906,6 +3673,12 @@ pub struct LeaseAgent {
     /// because if the eligible replica is down someone must keep probing,
     /// and the refusal repeating is the honest unavailability signal.
     campaign_hold_off_rounds: u32,
+    campaign_backoff: CampaignBackoff,
+    /// Set by a round that found the lease free and left it (#727).
+    campaign_withheld: bool,
+    /// The epoch a rival holds the range at, and since when this node has
+    /// seen it do so.
+    rival_term: Option<(u64, tokio::time::Instant)>,
     /// How much of the current epoch's quorum-miss hold is left (#375).
     ///
     /// Per epoch, not per process: cleared on a successful promotion, and a
@@ -2961,8 +3734,28 @@ impl LeaseAgent {
         publisher: Arc<dyn LeasePublisher>,
         probe: Option<Arc<dyn QuorumProbe>>,
     ) -> Result<Self, String> {
+        Self::over(
+            Arc::new(admin),
+            config,
+            node_uuid,
+            topic_uuid,
+            range_uuid,
+            publisher,
+            probe,
+        )
+    }
+
+    /// [`Self::new`] over any metadata plane.
+    pub fn over(
+        admin: Arc<dyn LeaseMetadata>,
+        config: LeaseAgentConfig,
+        node_uuid: Uuid,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        publisher: Arc<dyn LeasePublisher>,
+        probe: Option<Arc<dyn QuorumProbe>>,
+    ) -> Result<Self, String> {
         config.validate()?;
-        let admin = Arc::new(admin);
         let round_clock = RoundClock::default();
         Ok(Self {
             admin: Arc::clone(&admin),
@@ -3008,6 +3801,13 @@ impl LeaseAgent {
                     rpc_deadline: config.renew_interval,
                 })),
                 refusals: Arc::new(PromotionRefusals::default()),
+                own_history_unproven: false,
+                refused_epoch: None,
+                refused_on_verdict: None,
+                cut_short: None,
+                last_refusal: None,
+                epoch_to_reach: None,
+                counted: None,
             },
             state: LeaseState::NotHeld,
             ready: None,
@@ -3020,6 +3820,9 @@ impl LeaseAgent {
             observed_rival: None,
             held_until_ms: None,
             campaign_hold_off_rounds: 0,
+            campaign_backoff: CampaignBackoff::default(),
+            campaign_withheld: false,
+            rival_term: None,
             quorum_miss_hold: None,
             holder: None,
         })
@@ -3532,7 +4335,14 @@ impl LeaseAgent {
     /// One round. Returns how long to wait before the next.
     async fn step(&mut self) -> Result<Duration, String> {
         let _round = self.round_clock.open(self.rpc_deadline());
-        self.step_round().await
+        self.campaign_withheld = false;
+        let delay = self.step_round().await?;
+        // A round metadata did not answer says nothing about the lease, so it
+        // leaves the last answer standing.
+        self.promoter
+            .refusals
+            .set_campaign_withheld(self.campaign_withheld);
+        Ok(delay)
     }
 
     async fn step_round(&mut self) -> Result<Duration, String> {
@@ -3638,12 +4448,52 @@ impl LeaseAgent {
                 // refusal named, hold it unserved, and lapse it again.
                 if self.campaign_hold_off_rounds > 0 {
                     self.campaign_hold_off_rounds -= 1;
+                    self.campaign_withheld = true;
                     tracing::debug!(
                         range = %self.range_uuid,
                         rounds_remaining = self.campaign_hold_off_rounds,
                         "standing aside from the lease race after an eligibility refusal"
                     );
                     return Ok(self.config.poll_interval);
+                }
+                // The epoch on the lapsed lease RECORD, not the highest one
+                // minted: a follower learns the epoch it may be fenced at
+                // from that record. Once an operator has released the lease
+                // there is none, a follower that starts then would refuse
+                // the old epoch for good, and only a new grant reaches it.
+                let lapsed_epoch = view.lease.as_ref().map(|lease| lease.fencing_epoch);
+                if let Some(refused) = self.promoter.refused_on_verdict {
+                    self.campaign_backoff.refused(refused);
+                    // As before any verification (#553): the replicas may be
+                    // asked only by a node that counts the recorded set, and
+                    // a new set is a reason to campaign again.
+                    self.promoter.recorded_replica_set = self.read_recorded_replica_set().await?;
+                }
+                let prospect = if let Some(cut_short) = self.promoter.cut_short {
+                    self.campaign_backoff.cut_short(cut_short);
+                    Prospect::CutShort
+                } else {
+                    self.promoter.prospect(lapsed_epoch).await
+                };
+                let ahead = self
+                    .promoter
+                    .epoch_to_reach
+                    .map_or(0, |held| held.saturating_sub(view.fencing_epoch));
+                let climbing = (1..=EPOCH_CLIMB_LIMIT).contains(&ahead);
+                let hold = self.campaign_backoff.hold(
+                    prospect,
+                    climbing,
+                    self.config.lease_duration,
+                    tokio::time::Instant::now(),
+                );
+                if let Some(left) = hold {
+                    // What the replicas said when asked is all a look would
+                    // tell, unless this node could not ask them.
+                    let look = prospect == Prospect::Unknown;
+                    if !(look && self.look_ends_the_wait(left, climbing).await) {
+                        self.withhold_campaign(view.fencing_epoch, prospect, left);
+                        return Ok(self.config.poll_interval);
+                    }
                 }
                 match self.acquire(expected_range_generation).await? {
                     Some(fencing_epoch) => {
@@ -3694,6 +4544,7 @@ impl LeaseAgent {
                 // free.
                 self.promoter.lost(fencing_epoch);
                 self.observed_rival = Some(fencing_epoch);
+                self.forget_refusals_under_a_leader(fencing_epoch);
                 // A rival holding the range is the stand-aside's purpose
                 // ACHIEVED: the replica this node's refusal made way for (or
                 // any other eligible one) has the lease. Clearing the
@@ -3726,6 +4577,163 @@ impl LeaseAgent {
                 }
                 Ok(self.config.poll_interval)
             }
+        }
+    }
+
+    /// Look at the replicas, `left` before this node would campaign anyway: see
+    /// [`CampaignBackoff::look_ends_the_wait`].
+    async fn look_ends_the_wait(&mut self, left: Duration, climbing: bool) -> bool {
+        let known = self
+            .campaign_backoff
+            .known
+            .as_ref()
+            .map(|known| &known.replicas);
+        let outlook = self.promoter.outlook(known, left).await;
+        self.campaign_backoff.look_ends_the_wait(
+            &outlook,
+            self.promoter.counted.as_deref(),
+            climbing,
+            self.config.lease_duration,
+            tokio::time::Instant::now(),
+        )
+    }
+
+    /// A rival that has held one epoch for longer than a refused holder can
+    /// was promoted, so the refusals from before its term are settled: when it
+    /// is lost, this node campaigns on its first poll, as one that was never
+    /// refused does (#727).
+    fn forget_refusals_under_a_leader(&mut self, fencing_epoch: u64) {
+        let now = tokio::time::Instant::now();
+        match self.rival_term {
+            Some((epoch, since)) if epoch == fencing_epoch => {
+                let led = now.saturating_duration_since(since);
+                if led > REFUSED_HOLD_LEASES * self.config.lease_duration {
+                    self.campaign_backoff = CampaignBackoff::default();
+                    self.promoter.refused_epoch = None;
+                    self.promoter.refused_on_verdict = None;
+                    self.promoter.cut_short = None;
+                }
+            }
+            _ => self.rival_term = Some((fencing_epoch, now)),
+        }
+    }
+
+    /// Leave the lease alone this round: see [`Promoter::prospect`] and
+    /// [`CampaignBackoff`] (#727). Counted as the refusal the campaign would
+    /// have ended in, so an alert on `vtop_broker_promotion_refusals_total`
+    /// keeps firing for as long as the range has no leader. A replica set that
+    /// is not the recorded one has no reason to count under; the gauge
+    /// `vtop_broker_campaign_withheld` shows that wait too.
+    fn withhold_campaign(&mut self, recorded_epoch: u64, prospect: Prospect, left: Duration) {
+        self.campaign_withheld = true;
+        let reason = match prospect {
+            Prospect::Refusal(reason) => Some(reason),
+            Prospect::Promising | Prospect::Unknown => self.promoter.last_refusal,
+            Prospect::CutShort => None,
+        };
+        if let Some(reason) = reason {
+            self.promoter.refusals.record(reason);
+        }
+        // What was seen this round, by asking or by looking.
+        let promising = self.campaign_backoff.promising_since.is_some();
+        let next_campaign_in_seconds = left.as_secs();
+        if !warn_due(&format!("lease-campaign-withheld-{}", self.range_uuid)) {
+            // Said within the last half minute.
+        } else if prospect == Prospect::CutShort {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = "metadata_unavailable",
+                consecutive_failures = self.campaign_backoff.unrecorded,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: metadata \
+                 granted it the lease several times in a row and then could not be read, or did \
+                 not record the promotion, and every such attempt uses up the replicas' epoch \
+                 history (#727). It campaigns again in next_campaign_in_seconds. Once metadata \
+                 answers, restarting this node makes it campaign at once"
+            );
+        } else if promising {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                broken_promises = self.campaign_backoff.broken_promises,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it yet. Enough \
+                 replicas answer for it to lead, but its last campaign on such answers failed, so \
+                 it waits to see that they last: a replica that keeps crashing would otherwise \
+                 cost an epoch each time (#727). It campaigns in next_campaign_in_seconds at the \
+                 latest. Check the replicas for one that keeps restarting"
+            );
+        } else {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = match reason {
+                    Some(reason) => reason.as_str(),
+                    None if self.promoter.replica_set_mismatch().is_some() => {
+                        "replica_set_mismatch"
+                    }
+                    None => "not_known",
+                },
+                own_history_unproven = self.promoter.own_history_unproven,
+                consecutive_refusals = self.campaign_backoff.refused,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: its last \
+                 promotion was refused and nothing that could change the answer has changed, so \
+                 it would most likely win another epoch it must refuse to serve, and every epoch \
+                 uses up the replicas' epoch history (#727). It looks again on every poll, \
+                 campaigns as soon as that changes, and in next_campaign_in_seconds even if it \
+                 does not. Bring the missing replicas back; a replica without epoch history \
+                 is repaired from one that has it (`vtopctl node repair`); if none has it, see \
+                 docs/PRODUCTION_HA.md"
+            );
+        }
+        self.warn_of_a_newer_epoch(recorded_epoch);
+    }
+
+    /// The one refusal that names its own remedy: the replicas this node is
+    /// short of hold a newer epoch than metadata has granted (#727).
+    fn warn_of_a_newer_epoch(&self, recorded_epoch: u64) {
+        let Some(held_epoch) = self
+            .promoter
+            .epoch_to_reach
+            .filter(|held| *held > recorded_epoch)
+        else {
+            return;
+        };
+        if !warn_due(&format!("lease-epoch-behind-replicas-{}", self.range_uuid)) {
+            return;
+        }
+        let epochs_behind = held_epoch - recorded_epoch;
+        if epochs_behind <= EPOCH_CLIMB_LIMIT {
+            tracing::warn!(
+                range = %self.range_uuid,
+                recorded_epoch,
+                held_epoch,
+                epochs_behind,
+                "replicas of this range hold a newer epoch than metadata has granted, so they \
+                 refuse every leader below it. This replica campaigns every 5 minutes, one epoch \
+                 each time, until metadata has reached held_epoch. To end it sooner, see \
+                 docs/PRODUCTION_HA.md"
+            );
+        } else {
+            tracing::error!(
+                range = %self.range_uuid,
+                recorded_epoch,
+                held_epoch,
+                epochs_behind,
+                limit = EPOCH_CLIMB_LIMIT,
+                "replicas of this range hold a much newer epoch than metadata has granted, so \
+                 they refuse every leader below it, and metadata is too far behind for this \
+                 replica to campaign up to it: that would use up the replicas' epoch histories. \
+                 An operator has to act. If fencing_epoch in a replica's configuration is above \
+                 recorded_epoch, lower it to recorded_epoch and restart that replica. If not, \
+                 metadata was replaced by an older or a new copy while the replicas ran: restore \
+                 the metadata they followed (docs/PRODUCTION_HA.md)"
+            );
         }
     }
 
@@ -3822,6 +4830,7 @@ impl LeaseAgent {
                          configured set is the one the quorum is counted over (#553)"
                     );
                     self.promoter.suspended(fencing_epoch);
+                    self.promoter.cut_short = Some(fencing_epoch);
                     self.state = LeaseState::NotHeld;
                     self.held_until_ms = None;
                     return Promoted::QuorumMissed;
@@ -3909,6 +4918,7 @@ impl LeaseAgent {
     fn clear_quorum_miss_hold(&mut self) {
         self.quorum_miss_hold = None;
         self.campaign_hold_off_rounds = 0;
+        self.campaign_backoff = CampaignBackoff::default();
     }
 
     /// How many poll rounds an eligibility refusal sits out: two lease
@@ -3937,6 +4947,10 @@ fn envelope() -> CommandEnvelope {
 }
 
 fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = virtual_clock::now_ms() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
@@ -3946,6 +4960,41 @@ fn now_ms() -> i64 {
 fn duration_ms(duration: Duration) -> Result<u64, String> {
     u64::try_from(duration.as_millis())
         .map_err(|_| format!("lease duration {duration:?} does not fit the wire format"))
+}
+
+/// Wall time for a test that runs on tokio's paused clock: leases then lapse
+/// when that clock says so, on the thread that asked for it.
+#[cfg(test)]
+pub(crate) mod virtual_clock {
+    use std::cell::Cell;
+    use tokio::time::Instant;
+
+    /// An arbitrary instant, far from zero as real ones are.
+    const START_MS: i64 = 1_700_000_000_000;
+
+    thread_local! {
+        static STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// Wall time follows tokio's clock on this thread until this is dropped.
+    pub(crate) struct Following;
+
+    pub(crate) fn follow() -> Following {
+        STARTED.set(Some(Instant::now()));
+        Following
+    }
+
+    impl Drop for Following {
+        fn drop(&mut self) {
+            STARTED.set(None);
+        }
+    }
+
+    pub(crate) fn now_ms() -> Option<i64> {
+        STARTED
+            .get()
+            .map(|started| START_MS + started.elapsed().as_millis() as i64)
+    }
 }
 
 #[cfg(test)]
@@ -5001,6 +6050,13 @@ mod tests {
             recorded_replica_set: None,
             attestations: None,
             refusals: Arc::new(PromotionRefusals::default()),
+            own_history_unproven: false,
+            refused_epoch: None,
+            refused_on_verdict: None,
+            cut_short: None,
+            last_refusal: None,
+            epoch_to_reach: None,
+            counted: None,
         }
     }
 
@@ -5910,6 +6966,9 @@ mod tests {
         fenced_at: std::sync::Mutex<Vec<u64>>,
         /// Every epoch an attested history was written at (#636).
         adopted: std::sync::Mutex<Vec<u64>>,
+        /// Whether the candidate has a history now, whatever `probes` says it
+        /// answered before (#727).
+        history: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -5927,7 +6986,29 @@ mod tests {
         }
         fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
             self.adopted.lock().unwrap().push(fencing_epoch);
+            self.history
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(true)
+        }
+        fn candidate_history_is_provable(&self) -> bool {
+            self.history.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn peek(
+            &self,
+            _budget: Option<Duration>,
+            _known: Option<&KnownReplicas>,
+        ) -> Vec<ReplicaPeek> {
+            let probes = self.probes.lock().unwrap();
+            probes
+                .iter()
+                .map(|probe| ReplicaPeek {
+                    node_uuid: probe.node_id,
+                    answer: probe.local_committed_offset.map(|offset| PeekedReplica {
+                        provable: probe.lineage.is_provable(),
+                        next_offset: Some(offset),
+                    }),
+                })
+                .collect()
         }
     }
 
@@ -5939,6 +7020,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
             fenced_at: std::sync::Mutex::new(Vec::new()),
             adopted: std::sync::Mutex::new(Vec::new()),
+            history: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -5954,6 +7036,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
             fenced_at: std::sync::Mutex::new(Vec::new()),
             adopted: std::sync::Mutex::new(Vec::new()),
+            history: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -6049,6 +7132,7 @@ mod tests {
             node_id: Uuid::from_u128(node),
             local_committed_offset: offset,
             lineage: vtop_meta::AnswerLineage::Agreed,
+            holds: None,
         }
     }
 
@@ -6061,6 +7145,7 @@ mod tests {
             node_id: Uuid::from_u128(node),
             local_committed_offset: Some(offset),
             lineage,
+            holds: None,
         }
     }
 
@@ -6756,6 +7841,98 @@ mod tests {
             lineage_range(),
         );
         (probe.probe(LINEAGE_NEW_EPOCH).await, stop)
+    }
+
+    /// #727 through the REAL peek: what wakes a waiting candidate. Replica 2
+    /// is served, replica 3's port is closed, and replica 4 accepts and never
+    /// says a word. The answers that come are told apart from the ones that
+    /// do not, within the budget; nothing is fenced; and once replica 2 has
+    /// the history it lacked, the peek says so without waiting for replica 4.
+    #[tokio::test]
+    async fn the_real_peek_finds_a_replica_that_became_provable_and_waits_for_no_other() {
+        let candidate_dir = tempfile::tempdir().unwrap();
+        let (candidate, _) = lineage_replica(candidate_dir.path(), Uuid::from_u128(1), 10);
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (follower, _) = lineage_replica(follower_dir.path(), Uuid::from_u128(2), 10);
+        let empty = tempfile::tempdir().unwrap();
+        let journal = |dir: &std::path::Path| {
+            vtop_broker::fencing_epochs::FencingEpochJournal::open(dir.join("fencing-epochs"))
+                .unwrap()
+        };
+        follower.set_fencing_epoch_journal(journal(empty.path()));
+
+        let (client_material, server_material) =
+            lineage_tls(Uuid::from_u128(1), follower.node_id());
+        let (served, _stop) = serve_replica(server_material, Arc::clone(&follower)).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wordless = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let endpoint = |node: u128, addr: std::net::SocketAddr| FollowerEndpoint {
+            node_uuid: Uuid::from_u128(node),
+            addr,
+            host: None,
+            server_name: "replica".to_owned(),
+        };
+        let probe = ReplicaPlaneProbe::new(
+            candidate as Arc<dyn CandidateLocalView>,
+            Uuid::from_u128(1),
+            vtop_broker::replication::ReplicaStatusClient::new(client_material)
+                .unwrap()
+                .with_timeout(Duration::from_secs(60)),
+            vec![
+                endpoint(2, served),
+                endpoint(3, "127.0.0.1:1".parse().unwrap()),
+                endpoint(4, wordless),
+            ],
+            lineage_range(),
+        );
+        let answer_of = |peeked: &[ReplicaPeek], node: u128| {
+            peeked
+                .iter()
+                .find(|peek| peek.node_uuid == Uuid::from_u128(node))
+                .unwrap_or_else(|| panic!("replica {node} is accounted for: {peeked:?}"))
+                .answer
+        };
+        let held = |provable: bool| {
+            Some(PeekedReplica {
+                provable,
+                next_offset: Some(10),
+            })
+        };
+
+        let budget = Duration::from_secs(3);
+        let first = probe.peek(Some(budget), None).await;
+        assert_eq!(answer_of(&first, 1), held(true), "this node itself");
+        assert_eq!(answer_of(&first, 2), held(false), "no history to compare");
+        assert_eq!(answer_of(&first, 3), None, "unreachable");
+        assert_eq!(answer_of(&first, 4), None, "it never answered");
+        let known = KnownReplicas::of(&first);
+        let again = probe.peek(Some(budget), Some(&known)).await;
+        assert!(!again.iter().any(|peek| known.is_news(peek)), "{again:?}");
+
+        // Repaired: its own journal again.
+        follower.set_fencing_epoch_journal(journal(follower_dir.path()));
+        let budget = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        let repaired = probe.peek(Some(budget), Some(&known)).await;
+        let took = started.elapsed();
+        assert_eq!(answer_of(&repaired, 2), held(true));
+        assert!(known.is_news(repaired.last().unwrap()), "{repaired:?}");
+        assert!(
+            took < budget / 4,
+            "the news was there, and the peek waited {took:?} for replica 4"
+        );
+        assert_eq!(
+            follower.held_fencing_epoch(),
+            LINEAGE_OLD_EPOCH,
+            "a peek fences nobody"
+        );
+        silent.abort();
     }
 
     /// #577 through the REAL probe and fence: replica 2 holds the same ten
@@ -7593,6 +8770,545 @@ mod tests {
         assert!(proven_self.adopted.lock().unwrap().is_empty());
     }
 
+    /// #727: a node that holds records with no epoch history can prove no
+    /// answer, whichever replicas give one, so after one refusal it takes no
+    /// further epoch. What ends that is exactly what lets it promote: a live
+    /// attestation naming IT, or a history.
+    #[tokio::test]
+    async fn a_candidate_without_history_campaigns_again_only_when_it_could_promote() {
+        let probe = history_less();
+        let mut candidate = promoter(
+            Arc::new(Recorder::default()),
+            Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
+        );
+        assert_eq!(
+            candidate.prospect(None).await,
+            Prospect::Unknown,
+            "nothing refused yet: the first campaign is what finds out"
+        );
+        assert!(!candidate.ensure(7).await);
+        let futile = Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven);
+        for (case, source) in [
+            ("no source", None),
+            (
+                "none recorded",
+                Some(Arc::new(FixedAttestation(Ok(None))) as Arc<dyn AttestationSource>),
+            ),
+            (
+                "another replica's",
+                Some(Arc::new(FixedAttestation(Ok(Some(attestation_naming(2))))) as _),
+            ),
+            (
+                "unreadable",
+                Some(Arc::new(FixedAttestation(Err("metadata unreachable".to_owned()))) as _),
+            ),
+        ] {
+            candidate.attestations = source;
+            // Whoever minted the epoch that lapsed.
+            assert_eq!(candidate.prospect(Some(7)).await, futile, "{case}");
+            assert_eq!(candidate.prospect(Some(9)).await, futile, "{case}");
+        }
+        assert_eq!(
+            *probe.fenced_at.lock().unwrap(),
+            vec![7],
+            "its own missing history is known without asking anyone"
+        );
+
+        candidate.attestations = Some(Arc::new(FixedAttestation(Ok(Some(attestation_naming(1))))));
+        assert_eq!(candidate.prospect(Some(9)).await, Prospect::Unknown);
+        // The attestation can be used up by a promotion whose answer is lost.
+        // The next refusal is what finds that out, so it must be reached.
+        candidate.attestations = Some(Arc::new(FixedAttestation(Ok(None))));
+        assert_eq!(candidate.prospect(Some(10)).await, Prospect::Unknown);
+
+        assert!(!candidate.ensure(11).await);
+        assert_eq!(candidate.prospect(Some(11)).await, futile);
+        probe
+            .history
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            candidate.prospect(Some(12)).await,
+            Prospect::Promising,
+            "a history arrived"
+        );
+    }
+
+    /// #727, the replica that CAN prove its lineage: refused for want of a
+    /// provable majority, it asks the replicas again at the epoch it was
+    /// refused at, and mints another only when they answer better. It never
+    /// asks at an epoch it was not granted, and never once the lease was
+    /// released, when a follower may no longer learn that epoch.
+    #[tokio::test]
+    async fn a_refused_candidate_asks_at_the_same_epoch_before_it_mints_another() {
+        use vtop_meta::{AnswerLineage::Unknown, PromotionRefusal};
+        for (case, answers, reason) in [
+            (
+                "nobody else answers",
+                vec![at(1, Some(100)), at(2, None), at(3, None)],
+                PromotionRefusal::QuorumUnavailable,
+            ),
+            (
+                "the only other answer is unproven",
+                vec![at(1, Some(100)), at_with(2, 100, Unknown), at(3, None)],
+                PromotionRefusal::LineageUnproven,
+            ),
+        ] {
+            let probe = fixed(answers, 3);
+            probe
+                .history
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut candidate = promoter(
+                Arc::new(Recorder::default()),
+                Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
+            );
+            assert!(!candidate.ensure(7).await, "{case}");
+            for _ in 0..3 {
+                assert_eq!(
+                    candidate.prospect(Some(7)).await,
+                    Prospect::Refusal(reason),
+                    "{case}"
+                );
+            }
+            assert_eq!(*probe.fenced_at.lock().unwrap(), vec![7; 4], "{case}");
+
+            assert_eq!(
+                candidate.prospect(Some(8)).await,
+                Prospect::Unknown,
+                "{case}"
+            );
+            assert_eq!(candidate.prospect(None).await, Prospect::Unknown, "{case}");
+            assert_eq!(
+                *probe.fenced_at.lock().unwrap(),
+                vec![7; 4],
+                "{case}: another node's epoch, or a released one, was fenced"
+            );
+
+            *probe.probes.lock().unwrap() =
+                vec![at(1, Some(100)), at_with(2, 100, Unknown), at(3, Some(100))];
+            assert_eq!(
+                candidate.prospect(Some(7)).await,
+                Prospect::Promising,
+                "{case}: a provable majority answers now"
+            );
+            assert!(candidate.ensure(8).await, "{case}");
+        }
+    }
+
+    /// #553 with #727: a node whose configured set is not the recorded one
+    /// may not ask the replicas at all, before a campaign either.
+    #[tokio::test]
+    async fn a_candidate_configured_off_the_recorded_set_does_not_ask_before_campaigning() {
+        let probe = configured(vec![at(1, Some(100)), at(2, None), at(3, None)], &[1, 2, 3]);
+        let mut candidate = promoter(
+            Arc::new(Recorder::default()),
+            Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
+        );
+        assert!(!candidate.ensure(7).await);
+        candidate.recorded_replica_set = Some(uuids(&[1, 2, 4]));
+        assert_eq!(candidate.prospect(Some(7)).await, Prospect::Unknown);
+        assert_eq!(*probe.fenced_at.lock().unwrap(), vec![7]);
+    }
+
+    /// A probe whose candidate cannot write its attested history yet (a full
+    /// disk, say).
+    struct CannotWriteHistory(Arc<FixedProbe>);
+
+    #[async_trait::async_trait]
+    impl QuorumProbe for CannotWriteHistory {
+        async fn probe(&self, fencing_epoch: u64) -> Vec<crate::promotion::ReplicaProbe> {
+            self.0.probe(fencing_epoch).await
+        }
+        fn replication_factor(&self) -> usize {
+            self.0.replication_factor()
+        }
+        fn adopt_attested_history(&self, _fencing_epoch: u64) -> Result<bool, String> {
+            Err("no space left on device".to_owned())
+        }
+        fn candidate_history_is_provable(&self) -> bool {
+            false
+        }
+    }
+
+    /// #656 with #727: the refusal is where an attested promotion's history
+    /// is written if its answer was lost. A write that failed can succeed
+    /// later, so the node must keep campaigning to reach it.
+    #[tokio::test]
+    async fn an_attested_history_that_could_not_be_written_does_not_end_the_campaigns() {
+        let mut candidate = promoter(
+            Arc::new(Recorder::default()),
+            Some(Arc::new(CannotWriteHistory(history_less()))),
+        );
+        candidate.attestations = Some(Arc::new(FixedAttestation(Ok(None))));
+        candidate.floor = Some(Arc::new(ChainFloor(Some(EstablishedPromotion {
+            epoch: 7,
+            holder: Uuid::from_u128(1),
+            attested: true,
+        }))));
+        assert!(!candidate.ensure(8).await);
+        assert_eq!(candidate.prospect(Some(8)).await, Prospect::Promising);
+        assert_eq!(candidate.prospect(Some(9)).await, Prospect::Unknown);
+    }
+
+    /// What there is to see of a range of three.
+    fn outlook(answers: &[(u128, Option<(bool, u64)>)]) -> Outlook {
+        let provable = |answer: &&(u128, Option<(bool, u64)>)| matches!(answer.1, Some((true, _)));
+        Outlook {
+            majority: answers.iter().filter(provable).count() >= 2,
+            replicas: answers
+                .iter()
+                .map(|(node, answer)| ReplicaPeek {
+                    node_uuid: Uuid::from_u128(*node),
+                    answer: answer.map(|(provable, next)| PeekedReplica {
+                        provable,
+                        next_offset: Some(next),
+                    }),
+                })
+                .collect(),
+            counts_recorded_set: true,
+            attestation: None,
+        }
+    }
+
+    /// What the Acquire arm makes of [`Prospect::Unknown`].
+    fn campaigns(
+        backoff: &mut CampaignBackoff,
+        outlook: &Outlook,
+        now: tokio::time::Instant,
+        lease: Duration,
+    ) -> bool {
+        backoff.hold(Prospect::Unknown, false, lease, now).is_none()
+            || backoff.look_ends_the_wait(outlook, None, false, lease, now)
+    }
+
+    /// The first `count` waits, in seconds, of a node that sees the same thing
+    /// on every poll and is refused each time it campaigns.
+    fn waits(count: u64, prospect: Prospect, climbing: bool, lease: Duration) -> Vec<u64> {
+        let mut backoff = CampaignBackoff::default();
+        let mut now = tokio::time::Instant::now();
+        (1..=count)
+            .map(|epoch| {
+                // A held epoch is refused on every round, and counts once.
+                backoff.refused(epoch);
+                backoff.refused(epoch);
+                let from = now;
+                while backoff.hold(prospect, climbing, lease, now).is_some() {
+                    now += Duration::from_millis(500);
+                }
+                (now - from).as_secs()
+            })
+            .collect()
+    }
+
+    /// #727: the waits of each kind. Asking goes on through all of them; these
+    /// are how long it takes to campaign with no answer that helps.
+    #[test]
+    fn a_blind_campaign_comes_after_five_minutes_and_then_ever_more_rarely() {
+        const FUTILE: Prospect = Prospect::Refusal(vtop_meta::PromotionRefusal::QuorumUnavailable);
+        let lease = Duration::from_secs(6);
+        assert_eq!(
+            waits(7, FUTILE, false, lease),
+            vec![300, 600, 1200, 2400, 3600, 3600, 3600],
+            "the replicas answer, and would refuse"
+        );
+        assert_eq!(
+            waits(13, Prospect::Unknown, false, lease),
+            vec![0, 6, 12, 24, 48, 96, 192, 300, 600, 1200, 2400, 3600, 3600],
+            "the lapsed epoch is another node's"
+        );
+        assert_eq!(
+            waits(7, FUTILE, true, lease),
+            vec![300; 7],
+            "each epoch brings it nearer the one the replicas hold"
+        );
+        assert_eq!(
+            waits(10, Prospect::Unknown, true, lease),
+            vec![0, 6, 12, 24, 48, 96, 192, 300, 300, 300],
+        );
+        // Answers that promise a promotion are believed at once, and once they
+        // have not kept it, only when they last.
+        assert_eq!(
+            waits(13, Prospect::Promising, false, lease),
+            vec![0, 6, 12, 24, 48, 96, 192, 300, 600, 1200, 2400, 3600, 3600],
+            "and never more often than a blind campaign comes"
+        );
+        let mut backoff = CampaignBackoff::default();
+        let mut now = tokio::time::Instant::now();
+        backoff.refused(1);
+        assert_eq!(backoff.hold(Prospect::Promising, false, lease, now), None);
+        backoff.refused(2);
+        for _ in 0..20 {
+            for prospect in [Prospect::Promising, FUTILE] {
+                now += lease / 2;
+                assert_ne!(backoff.hold(prospect, false, lease, now), None);
+            }
+        }
+    }
+
+    /// #727: a node that cannot ask sees a replica it knows come back as it was.
+    /// Once the two have been a majority for one lease lifetime without a gap
+    /// it campaigns, however long its blind wait has become.
+    #[test]
+    fn a_known_replica_that_stays_ends_the_wait_after_a_lease_lifetime() {
+        let lease = Duration::from_secs(6);
+        let back = outlook(&[(1, Some((true, 9))), (2, None), (3, Some((true, 9)))]);
+        let gone = outlook(&[(1, Some((true, 9))), (2, None), (3, None)]);
+        let mut now = tokio::time::Instant::now();
+        let mut backoff = CampaignBackoff::default();
+        backoff.refused(1);
+        assert!(!backoff.look_ends_the_wait(&gone, None, false, lease, now));
+        assert!(
+            backoff.look_ends_the_wait(&back, None, false, lease, now),
+            "news"
+        );
+        for epoch in 2..=14 {
+            backoff.refused(epoch);
+            while !campaigns(&mut backoff, &gone, now, lease) {
+                now += lease;
+            }
+        }
+        backoff.refused(15);
+        assert_eq!(backoff.wait(false, false, lease), BLIND_CAMPAIGN_CAP);
+        for (seen, ends) in [
+            (&back, false),
+            (&gone, false),
+            (&back, false),
+            (&back, false),
+            (&back, true),
+        ] {
+            assert_eq!(campaigns(&mut backoff, seen, now, lease), ends);
+            now += lease / 2;
+        }
+    }
+
+    /// #727: a verification that metadata cut short says nothing about the
+    /// replicas, so a short fault delays nobody. One that lasts is paced too.
+    #[test]
+    fn verifications_that_metadata_keeps_cutting_short_are_paced_after_the_third() {
+        let lease = Duration::from_secs(6);
+        let mut backoff = CampaignBackoff::default();
+        let mut now = tokio::time::Instant::now();
+        let mut waits = Vec::new();
+        for epoch in 1..=15 {
+            backoff.cut_short(epoch);
+            backoff.cut_short(epoch);
+            let from = now;
+            while backoff
+                .hold(Prospect::CutShort, false, lease, now)
+                .is_some()
+            {
+                now += Duration::from_secs(1);
+            }
+            waits.push((now - from).as_secs());
+        }
+        assert_eq!(
+            waits,
+            vec![0, 0, 0, 6, 12, 24, 48, 96, 192, 300, 300, 300, 300, 300, 300]
+        );
+    }
+
+    /// #727: the first look a node takes can already find the replica it was
+    /// short of, back while another candidate held the lease.
+    #[test]
+    fn a_replica_that_did_not_count_is_news_on_the_first_look() {
+        let seen = outlook(&[(1, Some((true, 9))), (2, Some((true, 9))), (3, None)]);
+        for (nodes, news) in [(vec![1], true), (vec![1, 2], false)] {
+            let mut backoff = CampaignBackoff::default();
+            let counted = uuids(&nodes);
+            assert_eq!(backoff.learn(&seen, Some(&counted)), news, "{nodes:?}");
+            assert!(!backoff.learn(&seen, Some(&counted)), "news once");
+        }
+    }
+
+    /// #727: news that could let this node promote ends the wait on the poll
+    /// that sees it, once. Nothing else does: a replica that stops answering,
+    /// or whose lineage cannot be proven, helps nobody.
+    #[test]
+    fn a_wait_ends_early_on_news_that_helps_and_on_nothing_else() {
+        let lease = Duration::from_secs(6);
+        let off_the_recorded_set = Outlook {
+            counts_recorded_set: false,
+            majority: false,
+            ..outlook(&[(1, Some((true, 9))), (2, None), (3, Some((false, 9)))])
+        };
+        let now = tokio::time::Instant::now();
+        let changed = |answers: &[(u128, Option<(bool, u64)>)]| Outlook {
+            counts_recorded_set: false,
+            majority: false,
+            ..outlook(answers)
+        };
+        for (case, seen, helps) in [
+            (
+                "a replica answers",
+                changed(&[
+                    (1, Some((true, 9))),
+                    (2, Some((true, 9))),
+                    (3, Some((false, 9))),
+                ]),
+                true,
+            ),
+            (
+                "a history is comparable",
+                changed(&[(1, Some((true, 9))), (2, None), (3, Some((true, 9)))]),
+                true,
+            ),
+            (
+                "this node's own log moved",
+                changed(&[(1, Some((true, 12))), (2, None), (3, Some((false, 9)))]),
+                true,
+            ),
+            (
+                "the recorded set is this node's",
+                Outlook {
+                    counts_recorded_set: true,
+                    ..off_the_recorded_set.clone()
+                },
+                true,
+            ),
+            (
+                "an operator attested this node",
+                Outlook {
+                    attestation: Some(Uuid::from_u128(0x636)),
+                    ..off_the_recorded_set.clone()
+                },
+                true,
+            ),
+            (
+                "a replica stopped answering",
+                changed(&[(1, Some((true, 9))), (2, None), (3, None)]),
+                false,
+            ),
+            (
+                "a replica answers that proves nothing",
+                changed(&[
+                    (1, Some((true, 9))),
+                    (2, Some((false, 9))),
+                    (3, Some((false, 9))),
+                ]),
+                false,
+            ),
+            ("no replica could be asked in time", changed(&[]), false),
+        ] {
+            let mut backoff = CampaignBackoff::default();
+            let wait_again = |backoff: &mut CampaignBackoff, from: u64| {
+                for epoch in from..from + 9 {
+                    backoff.refused(epoch);
+                }
+                campaigns(backoff, &off_the_recorded_set, now, lease)
+            };
+            assert!(!wait_again(&mut backoff, 1), "{case}: precondition");
+            assert_eq!(campaigns(&mut backoff, &seen, now, lease), helps, "{case}");
+            // Gone, and back as it was: accounted for already. Not a recorded
+            // set, which only an operator changes, nor this node's own log.
+            if helps
+                && !seen.counts_recorded_set
+                && seen.replicas[0] == off_the_recorded_set.replicas[0]
+            {
+                assert!(!wait_again(&mut backoff, 20), "{case}: waiting again");
+                assert!(!campaigns(&mut backoff, &seen, now, lease), "{case}: twice");
+            }
+        }
+    }
+
+    /// The third replica of a range nobody can lead.
+    #[derive(Clone, Copy, Debug)]
+    enum Third {
+        Down,
+        /// Answers reads on every other poll, and never counts for a promotion.
+        Flaps,
+        /// The same, for ten minutes at a time.
+        ComesAndGoes,
+        /// Answers the fence too on every other poll, and is gone when the
+        /// campaign that promised is verified.
+        CrashLoops,
+    }
+
+    /// The epochs a week adds to a range nobody can lead, at the soak's
+    /// pacing, with one or two candidates waiting. Every live replica records
+    /// every epoch it observes, so the range's total is what counts.
+    fn epochs_in_a_week_without_a_leader(waiting: usize, third: Third) -> u64 {
+        let lease = Duration::from_secs(6);
+        let poll = Duration::from_millis(500);
+        let week = Duration::from_secs(7 * 24 * 3_600);
+        let mut candidates: Vec<_> = (0..waiting).map(|_| CampaignBackoff::default()).collect();
+        let started = tokio::time::Instant::now();
+        let mut now = started;
+        let (mut epoch, mut holder, mut answers) = (0_u64, waiting - 1, false);
+        while now - started < week {
+            answers = match third {
+                Third::Down => false,
+                Third::Flaps | Third::CrashLoops => !answers,
+                Third::ComesAndGoes => (now - started).as_secs() % 1_200 < 600,
+            };
+            for turn in 1..=waiting {
+                let node = (holder + turn) % waiting;
+                let backoff = &mut candidates[node];
+                // The holder of the lapsed epoch asks at it; another looks.
+                let campaigns = if node == holder && epoch > 0 {
+                    let prospect = if answers && matches!(third, Third::CrashLoops) {
+                        Prospect::Promising
+                    } else {
+                        Prospect::Refusal(vtop_meta::PromotionRefusal::QuorumUnavailable)
+                    };
+                    backoff.hold(prospect, false, lease, now).is_none()
+                } else {
+                    let seen = outlook(&[
+                        (node as u128 + 1, Some((true, 9))),
+                        (2 - node as u128, None),
+                        (3, answers.then_some((true, 9))),
+                    ]);
+                    campaigns(backoff, &seen, now, lease)
+                };
+                if campaigns {
+                    epoch += 1;
+                    holder = node;
+                    backoff.refused(epoch);
+                    // Held for its budget of one lease lifetime, then lapses.
+                    now += 2 * lease;
+                    break;
+                }
+            }
+            now += poll;
+        }
+        epoch
+    }
+
+    /// #727: a range nobody can lead adds an epoch an hour for each candidate
+    /// that is waiting, once their waits have reached the cap, and a week of it
+    /// is a twentieth of a journal for one candidate and a tenth for two. The
+    /// soak's loop took under eight hours for the whole journal.
+    #[test]
+    fn a_week_without_a_leader_adds_an_epoch_an_hour_for_each_waiting_candidate() {
+        const HOURS: u64 = 7 * 24;
+        // The waits that grow to the cap: eight short ones from the first
+        // refusal on, then 5, 10, 20 and 40 minutes.
+        const CLIMB: u64 = 8 + 4;
+        for waiting in [1, 2] {
+            let still = epochs_in_a_week_without_a_leader(waiting, Third::Down);
+            let most = waiting as u64 * (HOURS + CLIMB);
+            assert!(
+                (most * 9 / 10..=most).contains(&still),
+                "{waiting} waiting: {still} epochs in a week, where {most} is the most"
+            );
+            for third in [Third::Flaps, Third::ComesAndGoes, Third::CrashLoops] {
+                let epochs = epochs_in_a_week_without_a_leader(waiting, third);
+                println!("{waiting} waiting: {still} epochs in a week, {epochs} if it {third:?}");
+                // At most one more climb for each candidate.
+                let most = most + waiting as u64 * CLIMB;
+                assert!(
+                    epochs <= most,
+                    "{waiting} waiting: {epochs} epochs in a week if the third replica \
+                     {third:?}, where {most} is the most"
+                );
+            }
+        }
+        let a_day_for_two = 2 * 24;
+        assert_eq!(
+            vtop_protocol::MAX_REPLICA_EPOCH_STARTS as u64 / a_day_for_two,
+            85,
+            "days, the figure in docs/PRODUCTION_HA.md"
+        );
+    }
+
     /// A reporter that refuses every Established report, as metadata does an
     /// attested one whose attestation is no longer live (#636).
     struct RefusesEstablished(Recorder);
@@ -8213,6 +9929,7 @@ mod tests {
             node_id: node,
             local_committed_offset: offset,
             lineage: vtop_meta::AnswerLineage::Agreed,
+            holds: None,
         }
     }
 
@@ -8249,13 +9966,16 @@ mod tests {
     ///
     /// Invariant: once its budget is spent, the candidate sits out the next
     /// few polls after the lapse, so any replica that can promote reaches the
-    /// lapse first - and it campaigns again after that, so a range it alone
-    /// can lead is delayed by a second or so, never abandoned.
+    /// lapse first - and after that it campaigns on the first poll whose
+    /// answers would let it promote, so a range it alone can lead is delayed
+    /// by a second or so, never abandoned (#727: not on every poll whatever
+    /// the answers, which mints an epoch it must refuse).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_candidate_whose_quorum_miss_budget_is_spent_sits_out_the_next_lease_race() {
         let h = LeaseRaceHarness::start().await;
         let config = race_config();
-        let (release, run) = h.agent(0, RACE_A, config, lagging_probe());
+        let probe = lagging_probe();
+        let (release, run) = h.agent(0, RACE_A, config, Arc::clone(&probe));
 
         // Epoch 1, held through the budget and then let go: its last deadline.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -8299,7 +10019,13 @@ mod tests {
              after its lapse) before a rival could: it must sit out the next race"
         );
 
-        // And it is not abandoned: alone, it campaigns again.
+        // And it is not abandoned: still the only candidate, it campaigns
+        // again once a second replica answers.
+        *probe.probes.lock().unwrap() = vec![
+            race_answer(RACE_A, Some(0)),
+            race_answer(RACE_B, Some(0)),
+            race_answer(RACE_C, None),
+        ];
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut campaigned_again = false;
         while std::time::Instant::now() < deadline {
@@ -8392,6 +10118,156 @@ mod tests {
                 .is_some_and(|(_, holder)| *holder == RACE_B || *holder == RACE_C),
             "a caught-up replica must end up holding the range; the holders seen, in order, \
              were {holders:?} (A={RACE_A}, B={RACE_B}, C={RACE_C})"
+        );
+    }
+
+    /// #727, the soak's wedge: three replicas, C without epoch history since
+    /// a full disk, A stopped. B can prove its own lineage, but B alone is no
+    /// majority of three and C's answer cannot be counted, so nobody can lead
+    /// until A is back. B and C took the lease in turn all that time, 87,000
+    /// epochs in 6.5 days. Every one is a transition record metadata keeps,
+    /// and an entry in B's epoch journal, whose 4,096 entries ran out: the
+    /// loop cost the range its last intact history.
+    ///
+    /// Invariant: a candidate mints no epoch it can already tell it must
+    /// refuse to serve, so the epoch stops moving while nothing changes. And
+    /// it is not a delay: once A answers, B takes the range on its next poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_range_nobody_can_lead_stops_minting_epochs_until_a_replica_returns() {
+        let h = LeaseRaceHarness::start().await;
+        let config = race_config();
+        let unproven = |node: Uuid| crate::promotion::ReplicaProbe {
+            lineage: vtop_meta::AnswerLineage::Unknown,
+            ..race_answer(node, Some(0))
+        };
+        let probe_b = fixed(
+            vec![
+                race_answer(RACE_B, Some(0)),
+                unproven(RACE_C),
+                race_answer(RACE_A, None),
+            ],
+            3,
+        );
+        probe_b
+            .history
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let probe_c = fixed(
+            vec![
+                unproven(RACE_C),
+                unproven(RACE_B),
+                race_answer(RACE_A, None),
+            ],
+            3,
+        );
+        let (release_b, run_b) = h.agent(1, RACE_B, config, Arc::clone(&probe_b));
+        let (release_c, run_c) = h.agent(2, RACE_C, config, probe_c);
+
+        // B, then C, then B again: C's epoch is not one B may ask at. Eight
+        // lease lifetimes; the loop needed five to go past this.
+        const MOST_EPOCHS: u64 = 3;
+        let mut newest = 0;
+        let watch_until = std::time::Instant::now() + 8 * config.lease_duration;
+        while std::time::Instant::now() < watch_until && newest <= MOST_EPOCHS {
+            if let Some(lease) = h.lease().await {
+                newest = lease.fencing_epoch;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            (1..=MOST_EPOCHS).contains(&newest),
+            "with nobody able to lead, the candidates reached epoch {newest}; at most \
+             {MOST_EPOCHS} can tell them anything new"
+        );
+
+        // A is back.
+        *probe_b.probes.lock().unwrap() = vec![
+            race_answer(RACE_B, Some(0)),
+            unproven(RACE_C),
+            race_answer(RACE_A, Some(0)),
+        ];
+        let returned = std::time::Instant::now();
+        let mut led = false;
+        while returned.elapsed() < Duration::from_secs(5) && !led {
+            led = h.lease().await.is_some_and(|lease| {
+                lease.holder_node_uuid == RACE_B && lease.fencing_epoch > newest
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for release in [release_b, release_c] {
+            let _ = release.send(true);
+        }
+        for run in [run_b, run_c] {
+            let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+        }
+        h.serving.abort();
+        assert!(
+            led,
+            "B must take the range as soon as a second provable replica answers"
+        );
+    }
+
+    /// #727's guard on the other side: a failover that can succeed is what it
+    /// was. The leader dies without a word, with a third replica already
+    /// down, and the caught-up one takes the range on its first poll after
+    /// the lapse, having asked nobody anything before its own epoch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ordinary_failover_asks_nothing_before_it_campaigns() {
+        let h = LeaseRaceHarness::start().await;
+        let config = race_config();
+        let two_of_three = |me: Uuid, other: Uuid| {
+            fixed(
+                vec![
+                    race_answer(me, Some(0)),
+                    race_answer(other, Some(0)),
+                    race_answer(RACE_A, None),
+                ],
+                3,
+            )
+        };
+        let (_release_b, run_b) = h.agent(1, RACE_B, config, two_of_three(RACE_B, RACE_C));
+        let held_by = |node: Uuid| {
+            let h = &h;
+            async move {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < until {
+                    if let Some(lease) = h.lease().await {
+                        if lease.holder_node_uuid == node {
+                            return Some(lease);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                None
+            }
+        };
+        assert!(held_by(RACE_B).await.is_some(), "precondition: B leads");
+        let probe_c = two_of_three(RACE_C, RACE_B);
+        let (release_c, run_c) = h.agent(2, RACE_C, config, Arc::clone(&probe_c));
+        tokio::time::sleep(config.lease_duration).await;
+        run_b.abort();
+        let _ = run_b.await;
+        let lapses_at = h
+            .lease()
+            .await
+            .and_then(|lease| lease.expires_at_ms)
+            .expect("B's lease has a deadline");
+        let taken = held_by(RACE_C).await;
+        let late_ms = now_ms() - lapses_at;
+        tokio::time::sleep(config.renew_interval).await;
+        let _ = release_c.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(10), run_c).await;
+        h.serving.abort();
+        assert_eq!(taken.map(|lease| lease.fencing_epoch), Some(2));
+        assert_eq!(
+            *probe_c.fenced_at.lock().unwrap(),
+            vec![2],
+            "C verified its own epoch once and asked nothing before it"
+        );
+        // One poll is 100 ms; the rest is room for a loaded test machine, and
+        // still less than the shortest wait a backoff can impose.
+        assert!(
+            late_ms < duration_ms(config.lease_duration).unwrap() as i64,
+            "C took the range {late_ms} ms after B's lease lapsed"
         );
     }
 }

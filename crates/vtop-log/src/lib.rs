@@ -30,7 +30,7 @@ pub use segment::{
 };
 pub use segment_set::{
     ReconfigureOutcome, RetentionBlocked, RetentionOutcome, RetentionPolicy, SegmentSet,
-    CONDEMNED_MARKER,
+    CONDEMNED_MARKER, REPAIR_LOCK_FILE, REPAIR_OWNER_MARKER,
 };
 pub use transfer::{
     sealed_artifact_path, SegmentPresence, SegmentReceiver, StagedSegment, TransferArtifact,

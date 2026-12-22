@@ -298,6 +298,17 @@ pub struct SegmentSet {
 /// directory is opened.
 pub const CONDEMNED_MARKER: &str = ".vtop-repair-diverged";
 
+/// Names the directories that `vtopctl node repair` fills. It is written, and
+/// synced, before the first byte is copied, and stays.
+///
+/// Here because a data node reads it too: beside no segment files it says that
+/// a repair stopped before it copied anything (#727).
+pub const REPAIR_OWNER_MARKER: &str = ".vtop-repair-owned";
+
+/// What a running `vtopctl node repair` locks. Created just before
+/// [`REPAIR_OWNER_MARKER`], and it stays too.
+pub const REPAIR_LOCK_FILE: &str = ".vtop-repair-lock";
+
 /// Refuse a range an earlier repair condemned.
 fn refuse_if_condemned(env: &Env, directory: &Path) -> VtopLogResult<()> {
     let marker = directory.join(CONDEMNED_MARKER);

@@ -623,94 +623,30 @@ fn a_refused_append_group_leaves_no_record_filed_outside_the_lineage() {
     );
 }
 
-/// #881: a full disk at an epoch-journal write breaks a replica's history
-/// for good, and that used to be silent: the soak's data-1 sat out every
-/// later epoch ("no epoch history this leader can compare") with nothing in
-/// its own log to say why. The refusal is deliberate and unchanged; the
-/// break is now reported.
-///
-/// Invariant: the first failed journal write marks the history broken, says
-/// what happened, what the replica now does and what to do (free space, then
-/// `vtopctl node repair`), and the replica still answers with no history -
-/// even once space is back.
-#[test]
-fn a_full_disk_at_an_epoch_journal_write_breaks_the_history_loudly_and_keeps_refusing() {
-    use vtop_log::sim::{FaultPlan, SimStorage};
+/// The newest epoch of a journal that holds as many as it may (see
+/// [`fill_journal`]).
+const LAST_THAT_FITS: u64 = vtop_protocol::MAX_REPLICA_EPOCH_STARTS as u64;
 
-    let dir = tempfile::tempdir().unwrap();
-    let meta = MetaFencingEpoch::new(OLD_EPOCH);
-    let node = InProcessFollower::new(
-        Uuid::from_u128(0xA1),
-        segment_at(dir.path()),
-        ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
-        range_identity(),
-        OLD_EPOCH,
-        meta.clone(),
-        ClusterCommittedOffset::new(0),
-    )
-    .unwrap();
-    // The journal on a disk the test can fill.
-    let sim = SimStorage::new();
-    sim.create_dir_all(Path::new("/journal"));
-    let env = sim.env(0x5eed_0881);
-    node.set_fencing_epoch_journal(
-        FencingEpochJournal::open_in(&env, "/journal/fencing-epochs").unwrap(),
-    );
-    // A record under the history, so the replica holds something a leader
-    // would need that history to judge.
-    node.apply_append(&ReplicaAppendRequest {
-        range: range_identity(),
-        fencing_epoch: OLD_EPOCH,
-        leader_node_id: Uuid::from_u128(0xA2),
-        expected_base_offset: 0,
-        producer_id: Uuid::from_u128(0xB1),
-        producer_epoch: 1,
-        first_sequence: 0,
-        records: vec![ProduceRecord {
-            timestamp_millis: 1,
-            key: b"k".to_vec(),
-            value: b"v0".to_vec(),
-        }],
-    })
-    .unwrap();
-    assert!(!node.epoch_history_broken());
-    assert!(!node.epoch_starts().is_empty(), "precondition: a history");
-
-    // The disk fills; the next grant's adoption cannot be recorded.
-    sim.set_fault(FaultPlan::FailOpsFrom {
-        op: sim.op_count(),
-        kind: std::io::ErrorKind::StorageFull,
-    });
-    meta.set(C_EPOCH);
-    node.adopt_fencing_epoch(C_EPOCH);
-
-    assert!(
-        node.epoch_history_broken(),
-        "the failed write must break the history"
-    );
-    let reason = node
-        .epoch_history_broken_reason()
-        .expect("a broken history says why");
-    for needed in [
-        "epoch history could not be written",
-        "recording an adopted epoch",
-        "no leader gives it a replication session",
-        "Free space",
-        "vtopctl node repair",
-    ] {
-        assert!(reason.contains(needed), "{needed:?} missing from: {reason}");
+/// A journal at its bound, on the simulated disk `env`: the next epoch
+/// breaks the history. A full disk no longer does (#727,
+/// `epoch_journal_full_disk.rs`), since the write can still be done later;
+/// this entry never can.
+fn fill_journal(env: &vtop_log::env::Env) {
+    use std::io::Write;
+    let mut bytes = b"VTOPFNC1\x00\x01".to_vec();
+    for epoch in 1..=LAST_THAT_FITS {
+        bytes.extend_from_slice(&epoch.to_be_bytes());
+        bytes.extend_from_slice(&0_u64.to_be_bytes());
     }
-
-    // The refusal itself is unchanged: no history to offer, so no leader
-    // can reconcile against it or count it.
-    assert!(node.epoch_starts().is_empty());
-
-    // Space back is not a repair: it stays broken until an operator acts.
-    sim.set_fault(FaultPlan::None);
-    meta.set(R_EPOCH);
-    node.adopt_fencing_epoch(R_EPOCH);
-    assert!(node.epoch_history_broken());
-    assert!(node.epoch_starts().is_empty());
+    let mut file = env
+        .storage
+        .open(
+            Path::new("/journal/fencing-epochs"),
+            vtop_log::env::OpenMode::CreateAppend,
+        )
+        .unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_data().unwrap();
 }
 
 /// A follower over a real segment directory, with its epoch journal on the
@@ -737,34 +673,95 @@ fn follower_on(
     (meta, node)
 }
 
-fn one_record(node: &InProcessFollower) {
+fn one_record(
+    node: &InProcessFollower,
+    epoch: u64,
+    offset: u64,
+) -> Result<(), (vtop_protocol::ErrorCode, String)> {
     node.apply_append(&ReplicaAppendRequest {
         range: range_identity(),
-        fencing_epoch: OLD_EPOCH,
+        fencing_epoch: epoch,
         leader_node_id: Uuid::from_u128(0xA2),
-        expected_base_offset: 0,
+        expected_base_offset: offset,
         producer_id: Uuid::from_u128(0xB1),
         producer_epoch: 1,
-        first_sequence: 0,
+        first_sequence: offset,
         records: vec![ProduceRecord {
             timestamp_millis: 1,
             key: b"k".to_vec(),
             value: b"v0".to_vec(),
         }],
     })
-    .unwrap();
+    .map(drop)
+}
+
+/// #881: an epoch the journal cannot take breaks a replica's history for
+/// good, and that used to be silent: the replica sat out every later epoch
+/// ("no epoch history this leader can compare") with nothing in its own log
+/// to say why.
+///
+/// Invariant: the entry the journal refuses marks the history broken, says
+/// what happened, what the replica now does and what to do
+/// (`vtopctl node repair`), and the replica still answers with no history.
+#[test]
+fn an_epoch_the_journal_cannot_take_breaks_the_history_loudly_and_keeps_refusing() {
+    use vtop_log::sim::SimStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new("/journal"));
+    let env = sim.env(0x5eed_0881);
+    fill_journal(&env);
+    let (meta, node) = follower_on(dir.path(), &env, LAST_THAT_FITS);
+    // A record under the history, so the replica holds something a leader
+    // would need that history to judge.
+    one_record(&node, LAST_THAT_FITS, 0).unwrap();
+    assert!(!node.epoch_history_broken());
+    assert!(!node.epoch_starts().is_empty(), "precondition: a history");
+
+    meta.set(LAST_THAT_FITS + 1);
+    node.adopt_fencing_epoch(LAST_THAT_FITS + 1);
+
+    assert!(
+        node.epoch_history_broken(),
+        "the refused entry must break the history"
+    );
+    assert!(
+        !node.epoch_history_write_pending(),
+        "nothing waits for the disk: no retry can write this entry"
+    );
+    let reason = node
+        .epoch_history_broken_reason()
+        .expect("a broken history says why");
+    for needed in [
+        "its epoch history is broken",
+        "recording an adopted epoch",
+        "no leader gives it a replication session",
+        "vtopctl node repair",
+    ] {
+        assert!(reason.contains(needed), "{needed:?} missing from: {reason}");
+    }
+
+    // No history to offer, so no leader can reconcile against it or count
+    // it, whatever is granted next.
+    assert!(node.epoch_starts().is_empty());
+    meta.set(LAST_THAT_FITS + 2);
+    node.adopt_fencing_epoch(LAST_THAT_FITS + 2);
+    assert!(node.epoch_history_broken());
+    assert!(node.epoch_starts().is_empty());
 }
 
 /// #881, approved follow-up: the broken mark is durable. Before this, it
-/// lived in memory, and a restart reopened the journal without the failed
-/// write and offered the surviving entries as if whole - the one way a
-/// history with a hole could be served again.
+/// lived in memory, and a restart reopened the journal without the refused
+/// entry and offered the surviving ones as if whole - the one way a history
+/// with a hole could be served again.
 ///
 /// Invariant: once broken, a replica keeps answering with no history across
 /// a restart, with the earlier reason; a mark a full disk refused is written
-/// as soon as space is back; and a repair (installing the source's history)
-/// clears it, after which the replica answers with a history again. A
-/// directory that never broke behaves exactly as before.
+/// as soon as space is back, and no record is taken before it is (#727); and
+/// a repair (installing the source's history) clears it, after which the
+/// replica answers with a history again. A directory that never broke
+/// behaves exactly as before.
 #[test]
 fn a_broken_epoch_history_stays_broken_across_a_restart_until_repair() {
     use vtop_log::sim::{FaultPlan, SimStorage};
@@ -773,22 +770,27 @@ fn a_broken_epoch_history_stays_broken_across_a_restart_until_repair() {
     let sim = SimStorage::new();
     sim.create_dir_all(Path::new("/journal"));
     let env = sim.env(0x5eed_0882);
+    fill_journal(&env);
 
-    let (meta, node) = follower_on(dir.path(), &env, OLD_EPOCH);
-    one_record(&node);
+    let (meta, node) = follower_on(dir.path(), &env, LAST_THAT_FITS);
+    one_record(&node, LAST_THAT_FITS, 0).unwrap();
     let healthy_history = node.epoch_starts();
     assert!(!healthy_history.is_empty());
     assert!(!sim_exists(&env, marker), "a healthy directory has no mark");
 
-    // The disk fills at the adoption: the journal write fails, and so does
-    // the mark's own write.
+    // The history breaks while the disk is full: the mark's own write fails.
     sim.set_fault(FaultPlan::FailOpsFrom {
         op: sim.op_count(),
         kind: std::io::ErrorKind::StorageFull,
     });
-    meta.set(C_EPOCH);
-    node.adopt_fencing_epoch(C_EPOCH);
+    let next = LAST_THAT_FITS + 1;
+    meta.set(next);
+    node.adopt_fencing_epoch(next);
     assert!(node.epoch_history_broken());
+    let (code, message) = one_record(&node, next, 1)
+        .expect_err("a record was taken over a break no restart would remember");
+    assert_eq!(code, vtop_protocol::ErrorCode::Storage, "{message}");
+    assert_eq!(node.next_offset(), 1);
 
     // Space is back: the next consultation of the history writes the mark.
     sim.set_fault(FaultPlan::None);
@@ -800,10 +802,10 @@ fn a_broken_epoch_history_stays_broken_across_a_restart_until_repair() {
         "the pending mark is written once space is back"
     );
 
-    // Restart. The journal reopens without the failed write - and the mark
+    // Restart. The journal reopens without the refused entry - and the mark
     // still refuses the history it holds.
     drop(node);
-    let (_meta, node) = follower_on(dir.path(), &env, C_EPOCH);
+    let (_meta, node) = follower_on(dir.path(), &env, next);
     assert!(
         node.epoch_history_broken(),
         "a restart must not clear the break"
@@ -823,29 +825,30 @@ fn a_broken_epoch_history_stays_broken_across_a_restart_until_repair() {
     )
     .unwrap();
     assert!(!sim_exists(&env, marker));
-    let (_meta, node) = follower_on(dir.path(), &env, C_EPOCH);
+    let (_meta, node) = follower_on(dir.path(), &env, next);
     assert!(!node.epoch_history_broken());
     assert_eq!(node.epoch_starts(), healthy_history);
 }
 
-/// The window the mark cannot close: the journal write fails and the
-/// process dies before the mark is on disk (here the full disk refuses it,
-/// and the crash follows). The restarted replica has no mark - and that is
-/// safe, because the hazard a mark guards against is records appended AFTER
-/// the failed write under a history that does not describe them, and a
-/// process that died in the window appended none. What the restart opens is
-/// the pre-failure history over a log that ends where it ended then: the
-/// state ordinary journal recovery after a crash mid-write already handles.
+/// The window the mark cannot close: the history breaks and the process
+/// dies before the mark is on disk (here the full disk refuses it, and the
+/// crash follows). The restarted replica has no mark - and that is safe,
+/// because the hazard a mark guards against is records appended AFTER the
+/// break under a history that does not describe them, and a replica takes
+/// none until the mark is on disk. What the restart opens is the history
+/// from before the break over a log that ends where it ended then: the state
+/// ordinary journal recovery after a crash mid-write already handles.
 #[test]
-fn a_crash_before_the_mark_lands_leaves_the_pre_failure_history_over_an_unchanged_log() {
+fn a_crash_before_the_mark_lands_leaves_the_earlier_history_over_an_unchanged_log() {
     use vtop_log::sim::{FaultPlan, SimStorage};
     let dir = tempfile::tempdir().unwrap();
     let sim = SimStorage::new();
     sim.create_dir_all(Path::new("/journal"));
     let env = sim.env(0x5eed_0883);
+    fill_journal(&env);
 
-    let (meta, node) = follower_on(dir.path(), &env, OLD_EPOCH);
-    one_record(&node);
+    let (meta, node) = follower_on(dir.path(), &env, LAST_THAT_FITS);
+    one_record(&node, LAST_THAT_FITS, 0).unwrap();
     let before = node.epoch_starts();
     let tail_before = node.next_offset();
 
@@ -853,16 +856,21 @@ fn a_crash_before_the_mark_lands_leaves_the_pre_failure_history_over_an_unchange
         op: sim.op_count(),
         kind: std::io::ErrorKind::StorageFull,
     });
-    meta.set(C_EPOCH);
-    node.adopt_fencing_epoch(C_EPOCH);
+    let next = LAST_THAT_FITS + 1;
+    meta.set(next);
+    node.adopt_fencing_epoch(next);
     assert!(node.epoch_history_broken());
+    assert!(
+        one_record(&node, next, tail_before).is_err(),
+        "a record was taken before the mark was on disk"
+    );
     // Dies in the window: nothing after the failure reaches the disk.
     sim.crash();
     drop(node);
     sim.reboot();
     sim.set_fault(FaultPlan::None);
 
-    let (_meta, node) = follower_on(dir.path(), &env, OLD_EPOCH);
+    let (_meta, node) = follower_on(dir.path(), &env, LAST_THAT_FITS);
     assert!(
         !node.epoch_history_broken(),
         "no mark landed, so nothing marks it"
@@ -870,12 +878,12 @@ fn a_crash_before_the_mark_lands_leaves_the_pre_failure_history_over_an_unchange
     assert_eq!(
         node.epoch_starts(),
         before,
-        "the history is the pre-failure one: the failed write left nothing behind"
+        "the history is the one from before the break"
     );
     assert_eq!(
         node.next_offset(),
         tail_before,
-        "and the log ends where it did: no record was taken after the failure"
+        "and the log ends where it did: no record was taken after the break"
     );
 }
 

@@ -90,10 +90,40 @@
 //!   history finds a divergence below both tails and judges that answer
 //!   Unknown, which #577/#607 never counts. That is the behaviour such a
 //!   replica already has; it is repaired the way any unprovable replica is
-//!   (`vtopctl node repair` from a replica whose history is right, #315), or
+//!   (`vtopctl node repair` from the range's leader, #315), or
 //!   by a truncation that cuts below the mislabel. Replicas mislabelled the
 //!   SAME way (each caught up from the same leader at the same offset) still
 //!   agree with each other.
+//!
+//! # A write the disk refuses (#727)
+//!
+//! A failed write is not a hole. The rule that keeps it from becoming one: NO
+//! RECORD IS APPENDED WHILE THE JOURNAL OWES A WRITE. The journal remembers
+//! what it owes and the log tail it owes it at ([`Owed`], whose invariant is
+//! the other half of this rule), and the replica takes no append, gives no
+//! vote and offers no history until [`FencingEpochJournal::catch_up`] has
+//! done it ([`EpochHistoryHealth`] is the gate and paces the retries). Since
+//! the log cannot move meanwhile, the write that is done late says exactly
+//! what it would have said in time.
+//!
+//! The one write that comes AFTER records is the filing of records a leader
+//! sent under its lineage. Those records are described before they arrive, by
+//! the lineage sidecar, which is durable before the fence that brought it is
+//! answered. A crash before the filing is what the replay at open is for.
+//!
+//! The retry never builds on what the failed write may have left. A torn
+//! entry would misalign the next one, and after a failed fsync the bytes can
+//! read back from the page cache while the disk does not have them, and a
+//! second fsync reports success without writing them. So a retry writes the
+//! whole journal anew and renames it into place. For the same reason a
+//! journal found on disk is written anew once when a replica attaches it,
+//! before anything is appended over it: the process that wrote it may have
+//! died after such a failure. A role change in one process skips that when
+//! the previous holder of the file left it whole ([`JournalHandle`]).
+//!
+//! Only a disk's refusal is retried. An entry the journal itself refuses (a
+//! conflicting start, the entry bound) and a log that is not where it stood
+//! when the write failed still mark the history broken.
 //!
 //! # Determinism
 //!
@@ -103,17 +133,30 @@
 use crate::{BrokerError, BrokerResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use vtop_log::env::{Env, OpenMode, StorageFile};
 
-/// Whether a replica's epoch history is broken, and why (#881).
+/// Whether a replica's epoch history can be used: whole, waiting for a write
+/// its disk refused (#727), or broken, and why (#881).
 ///
-/// Broken means a write to the epoch journal failed, so the vector this
-/// replica would offer may have a hole: it must not be reconciled against,
-/// and the replica answers every fence and promotion probe with no history
-/// at all. The first failure prints one ERROR line naming the replica, what
-/// failed, what the replica now does, and what an operator must do; the
-/// reason is kept for the exporter's `vtop_broker_epoch_history_broken`
-/// gauge and for anyone who asks.
+/// WAITING. The disk refused a journal write. The history has no hole, since
+/// the replica takes no record until the write is done, and it is done by
+/// itself: the next append, fence, watcher poll or read of the history
+/// retries it, the first at once and then at most one a second. Until then
+/// the replica refuses appends, fences and votes with a retryable error and
+/// answers that its history is unknown. One WARN says so when it starts, a
+/// reminder repeats while it lasts, and one line says when it is over.
+/// Exported as `vtop_broker_epoch_history_write_pending`.
+///
+/// BROKEN. The journal refused an entry for a reason no free space cures, so
+/// the vector this replica would offer may have a hole: it must not be
+/// reconciled against, and the replica answers every fence and promotion
+/// probe with no history at all. The first failure prints one ERROR line
+/// naming the replica, what failed, what the replica now does, and what an
+/// operator must do; the reason is kept for the exporter's
+/// `vtop_broker_epoch_history_broken` gauge and for anyone who asks.
 ///
 /// THE MARK IS DURABLE. It is written beside the journal
 /// ([`BreakMarker`], `fencing-epochs.broken`), atomically and fsynced as the
@@ -126,12 +169,10 @@ use vtop_log::env::{Env, OpenMode, StorageFile};
 ///
 /// A full disk can refuse the mark's own write. The mark then stays
 /// pending, and every later consultation of the history and every append
-/// tries again (at most once a second), so it is on disk before the replica
-/// can have appended anything after its break: an append needs the space the
-/// mark does. A crash before it lands leaves no mark - and no record
-/// appended after the failed write either, which is the state ordinary
-/// journal recovery already handles; see
-/// docs/EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md.
+/// tries again (at most once a second). No record is appended before it is on
+/// disk (#727), so a crash before it lands leaves no mark and no record
+/// appended after the failure either, which is the state ordinary journal
+/// recovery already handles; see docs/EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md.
 #[derive(Debug, Default)]
 pub struct EpochHistoryHealth {
     broken: std::sync::atomic::AtomicBool,
@@ -142,10 +183,31 @@ pub struct EpochHistoryHealth {
     durable: std::sync::atomic::AtomicBool,
     /// When a pending mark was last tried, so a full disk is not hammered.
     last_attempt: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The attached journal owes a write (#727). Kept by the journal itself
+    /// ([`FencingEpochJournal::refresh`]), read here without its lock: the
+    /// append path costs two atomic loads while all is well.
+    behind: Arc<AtomicBool>,
+    /// The episode being waited out, if any was reported.
+    waiting: Mutex<Option<WaitingWrite>>,
+    /// When the owed write was last tried; `None` if not yet.
+    last_catch_up: Mutex<Option<Instant>>,
+}
+
+#[derive(Debug)]
+struct WaitingWrite {
+    since: Instant,
+    /// What failed, and the error.
+    cause: String,
 }
 
 /// How often a pending mark is retried.
 const MARK_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a write the disk refused is retried, after the first retry.
+const CATCH_UP_RETRY: Duration = Duration::from_secs(1);
+
+/// How long a write is owed before the first line about it is repeated.
+const REMIND_AFTER: Duration = Duration::from_secs(10);
 
 impl EpochHistoryHealth {
     pub fn new() -> Self {
@@ -225,13 +287,13 @@ impl EpochHistoryHealth {
             None => what.to_owned(),
         };
         let message = format!(
-            "replica {} of range {}/{}: its epoch history could not be written ({cause}). \
-             The history may now have a hole, so this replica answers every fence and \
-             promotion probe with no history: no leader gives it a replication session and no \
-             promotion counts its offset, and it stays out of the range until it is repaired. \
-             The mark is kept beside the journal (fencing-epochs.broken), so a restart keeps \
-             refusing. Free space on its data directory (or fix the storage fault), then stop \
-             it and run `vtopctl node repair` against a replica whose history is intact (#881)",
+            "replica {} of range {}/{}: its epoch history is broken ({cause}). The history may \
+             have a hole, so this replica answers every fence and promotion probe with no \
+             history: no leader gives it a replication session and no promotion counts its \
+             offset, and it stays out of the range until it is repaired. The mark is kept \
+             beside the journal (fencing-epochs.broken), so a restart keeps refusing, and free \
+             space alone does not help. Stop it and rebuild it from the range's leader, the only \
+             replica that serves a repair, with `vtopctl node repair --seal-tail` (#881)",
             replica.node_id, replica.topic, replica.range_id
         );
         eprintln!("error: {message}");
@@ -240,6 +302,186 @@ impl EpochHistoryHealth {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
         self.persist_now();
+    }
+
+    /// Whether a journal write is owed (#727). Never while the history is
+    /// broken: then nothing waits for it.
+    pub fn write_pending(&self) -> bool {
+        self.behind.load(Ordering::SeqCst) && !self.broken.load(Ordering::SeqCst)
+    }
+
+    /// Whether a record may be appended: no write is owed, and a broken
+    /// history says so on disk already. Atomic loads only.
+    pub(crate) fn may_append(&self) -> bool {
+        if self.broken.load(Ordering::SeqCst) {
+            self.durable.load(Ordering::SeqCst)
+        } else {
+            !self.behind.load(Ordering::SeqCst)
+        }
+    }
+
+    /// What a request is refused with while [`Self::may_append`] says no.
+    pub(crate) fn refusal(&self) -> String {
+        if self.broken.load(Ordering::SeqCst) {
+            return "the epoch history of this replica is broken and the mark that says so is \
+                    not on disk yet; it takes no record until it is (#881)"
+                .to_owned();
+        }
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let cause = waiting
+            .as_ref()
+            .map_or("the epoch journal owes a write", |waiting| {
+                waiting.cause.as_str()
+            });
+        format!(
+            "this replica takes nothing until its epoch history is written ({cause}); it \
+             retries the write by itself. If its disk is full, free space (#727)"
+        )
+    }
+
+    /// Attach `journal` to the log it describes, before anything reads or
+    /// extends it: cut what a crash left claiming records past the tail, file
+    /// what a crash left unfiled, and record `first` as the epoch of an empty
+    /// log with no history. What the disk refuses stays owed.
+    pub(crate) fn open_journal(
+        &self,
+        journal: &mut FencingEpochJournal,
+        replica: &ReplicaName<'_>,
+        log: LogView,
+        first: Option<u64>,
+    ) {
+        journal.attach(Arc::clone(&self.behind));
+        journal.owe(Owed {
+            first,
+            ..Owed::at(log.tail)
+        });
+        if let Err(error) = journal.catch_up(log) {
+            self.failed(
+                journal,
+                replica,
+                "attaching the journal to the log",
+                &error,
+                None,
+            );
+        }
+    }
+
+    /// A journal write failed. One the disk refused is owed, as `owed` says,
+    /// and retried; anything else marks the history broken.
+    pub(crate) fn failed(
+        &self,
+        journal: &mut FencingEpochJournal,
+        replica: &ReplicaName<'_>,
+        what: &str,
+        error: &BrokerError,
+        owed: Option<Owed>,
+    ) {
+        let refused_by_the_disk = matches!(
+            error,
+            BrokerError::Io { .. } | BrokerError::EpochHistoryBehind(_)
+        );
+        if !refused_by_the_disk || self.broken.load(Ordering::SeqCst) {
+            self.mark(replica, what, Some(error));
+            return;
+        }
+        if let Some(owed) = owed {
+            journal.owe(owed);
+        }
+        self.report_waiting(replica, what, error);
+    }
+
+    /// Do what the journal owes, if it owes anything and a try is due.
+    /// Returns whether nothing is owed any more. The caller holds the lock
+    /// that keeps the log where `log` says it stands.
+    pub(crate) fn catch_up(
+        &self,
+        journal: &mut FencingEpochJournal,
+        replica: &ReplicaName<'_>,
+        log: LogView,
+    ) -> bool {
+        if self.broken.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !self.behind.load(Ordering::SeqCst) {
+            return true;
+        }
+        {
+            let mut last = self
+                .last_catch_up
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if last.is_some_and(|at| now.saturating_duration_since(at) < CATCH_UP_RETRY) {
+                return false;
+            }
+            *last = Some(now);
+        }
+        match journal.catch_up(log) {
+            Ok(()) => {
+                *self
+                    .last_catch_up
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                let waited = self
+                    .waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(waited) = waited {
+                    eprintln!(
+                        "replica {} of range {}/{}: its epoch history is written, {} s after the \
+                         disk first refused it. No record was taken meanwhile, so it has no hole; \
+                         the replica takes part in the range again, with nothing to do (#727)",
+                        replica.node_id,
+                        replica.topic,
+                        replica.range_id,
+                        waited.since.elapsed().as_secs()
+                    );
+                }
+                true
+            }
+            Err(error) => {
+                self.failed(journal, replica, "writing the history again", &error, None);
+                false
+            }
+        }
+    }
+
+    fn report_waiting(&self, replica: &ReplicaName<'_>, what: &str, error: &BrokerError) {
+        let cause = format!("{what}: {error}");
+        let message = format!(
+            "replica {} of range {}/{}: its epoch history could not be written ({cause}). Nothing \
+             is lost and the history has no hole: the replica takes no record, gives no vote and \
+             leads nothing until the write succeeds, and retries it by itself about once a \
+             second. If the disk is full, free space on its data directory, then wait; do not \
+             repair it (#727)",
+            replica.node_id, replica.topic, replica.range_id
+        );
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = format!(
+            "epoch-history-write-{}-{}",
+            replica.node_id, replica.range_id
+        );
+        match waiting.as_mut() {
+            None => {
+                *waiting = Some(WaitingWrite {
+                    since: Instant::now(),
+                    cause,
+                });
+                drop(waiting);
+                eprintln!("warning: {message}");
+            }
+            Some(waiting) => {
+                let since = waiting.since.elapsed().as_secs();
+                waiting.cause = cause;
+                if since >= REMIND_AFTER.as_secs() {
+                    let _ = vtop_meta::transport::warn_rate_limited(
+                        &key,
+                        &format!("{message}. It has waited {since} s"),
+                    );
+                }
+            }
+        }
     }
 
     /// Persist a pending mark, at most once per [`MARK_RETRY`]. Cheap when
@@ -509,6 +751,88 @@ pub enum LineageFollow {
     Following { complete: bool },
 }
 
+/// Where the log a journal describes stands, for
+/// [`FencingEpochJournal::catch_up`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogView {
+    pub(crate) tail: u64,
+    pub(crate) base: u64,
+    /// Take a lineage that waited for a dispute, unless the dispute kept at
+    /// this epoch is still open. `None` leaves it waiting: a leader's broker
+    /// follows nobody.
+    pub(crate) take_waiting_unless: Option<Option<u64>>,
+}
+
+/// What the journal owes since the disk refused a write (#727).
+///
+/// # Invariant
+///
+/// WHAT IS OWED IS THE NEW STATE, NEVER THE ONE BEFORE IT. A step whose write
+/// was refused has been decided: the epoch is adopted, the log is cut, the
+/// fence brought its leader's history. So the retry must end where the write
+/// would have, and nobody is told the step is done before it does:
+///
+/// * The leader's lineage, held, followed or dropped, is the decided one in
+///   memory from the moment it is decided, whatever the disk said
+///   ([`FencingEpochJournal::set_lineage`], the one place that writes it).
+///   The retry writes what memory holds. Memory kept at the state before
+///   would make the retry write THAT, succeed, and open the gate with the
+///   new leader's history gone; what it sent would then be filed under the
+///   wrong epoch, with nothing to show for it.
+/// * The entries in memory are those the disk last acknowledged, and every
+///   change to them that was refused is named here (`adopt`, `first`), or
+///   follows from the log's tail (a cut) or from the lineage (a filing).
+/// * A kept dispute is not owed. Its write returns the error, which refuses
+///   the fence or the append that asked for it, and the next one starts that
+///   step again.
+/// * [`FencingEpochJournal::catch_up`] succeeds only when all of it is on
+///   disk, and a fence, a vote, an append and a listing for a repair are
+///   answered only then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Owed {
+    /// Where the log stood. Nothing is appended while a write is owed, so it
+    /// stands there still; a log that does not is one this journal can no
+    /// longer vouch for.
+    pub(crate) tail: u64,
+    /// Record this epoch at the tail, as an adoption does.
+    pub(crate) adopt: Option<u64>,
+    /// Record this epoch from offset 0 if there is no history: the first
+    /// epoch of an empty log, or an operator's attestation (#636).
+    pub(crate) first: Option<u64>,
+}
+
+impl Owed {
+    /// Only what the log itself says: entries past `tail` go, and records up
+    /// to it are filed under the lineage they came with.
+    pub(crate) fn at(tail: u64) -> Self {
+        Self {
+            tail,
+            adopt: None,
+            first: None,
+        }
+    }
+}
+
+/// One attached journal, as the other handles of its file see it.
+///
+/// A role change reopens the journal in the same process, and a call still
+/// running can keep the previous object alive. Two things follow (#727):
+/// the new handle must know whether the old one left the file whole, or it
+/// has to write it anew; and the old one must never write again, or a retry
+/// it still owed would rename an older history over the current one. A write
+/// holds `superseded` to its end, and the new handle reads the file again
+/// once it has set it, so a write that was under way is seen, not lost.
+struct JournalHandle {
+    /// The journal owes a write; shared with [`EpochHistoryHealth`].
+    behind: Arc<AtomicBool>,
+    /// A later handle attached this file.
+    superseded: Mutex<bool>,
+}
+
+/// The newest attached handle of each journal on the real filesystem.
+static ATTACHED: Mutex<std::collections::BTreeMap<PathBuf, Arc<JournalHandle>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// Durable `(epoch → start offset)` vector for one range replica.
 pub struct FencingEpochJournal {
     env: Env,
@@ -518,11 +842,25 @@ pub struct FencingEpochJournal {
     /// See [`LeaderLineage`]; `None` when there is none, or its sidecar did
     /// not read back.
     lineage: Option<LeaderLineage>,
-    /// Set once a write or fsync fails. The file may hold a partial record
-    /// from that attempt, and appending after it would land the next entry at
-    /// a misaligned offset — so no further append is allowed until the journal
-    /// is reopened and revalidated.
-    poisoned: bool,
+    /// The file may not say what `entries` and `dispute_gate` say, or may say
+    /// it only in the page cache: a write or fsync failed, or another process
+    /// wrote it and may have died after one that did. The next write is then
+    /// the whole journal, to a new file ([`Self::replace_entries`]); nothing
+    /// is appended to this one.
+    unsettled: bool,
+    /// The same for the lineage sidecar and `lineage`.
+    lineage_unsettled: bool,
+    /// What a refused write left to do, while a replica holds the journal.
+    owed: Option<Owed>,
+    /// Set while a replica holds the journal.
+    handle: Option<Arc<JournalHandle>>,
+    /// An earlier handle could still write between this one's open and its
+    /// attachment: read the file again first.
+    reread: bool,
+    /// This handle created the file and made it durable.
+    created: bool,
+    /// On the real filesystem, where a path names one file for the process.
+    tracked: bool,
     /// The header says [`VERSION_DISPUTE_PENDING`] (#635).
     dispute_gate: bool,
     /// The kept-dispute record beside this journal (#635).
@@ -531,9 +869,17 @@ pub struct FencingEpochJournal {
 
 impl FencingEpochJournal {
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
-        Self::open_in(&Env::real(), path)
+        let mut journal = Self::open_in(&Env::real(), path)?;
+        journal.tracked = true;
+        Ok(journal)
     }
 
+    /// Open the journal at `path`, creating it if it is missing.
+    ///
+    /// A full disk does not keep a node down (#727): where the open has
+    /// something to write (a header, a cut) and the disk refuses, the journal
+    /// opens with what the file is known to hold and the write is owed, so a
+    /// replica that attaches it takes nothing until it is done.
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
         let mut file = env
@@ -561,15 +907,10 @@ impl FencingEpochJournal {
                      they are not the start of one"
                 )));
             }
-            file.set_len(0)
-                .and_then(|()| file.sync_data())
-                .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
-                .map_err(|source| Self::io(&path, source))?;
-            Self::sync_parent(env, &path)?;
             eprintln!(
                 "warning: fencing-epoch journal {} held only {len} of its {HEADER_BYTES} header \
                  bytes, left by a creation that a crash or a full disk cut short. It never held \
-                 an epoch, so the node wrote the header again and is starting with an empty \
+                 an epoch, so the node writes the header again and is starting with an empty \
                  history, as a new replica does; nothing is lost. Nothing to do, unless the \
                  disk is still full: then free space (#727)",
                 path.display()
@@ -577,15 +918,27 @@ impl FencingEpochJournal {
             len = 0;
         }
         if len == 0 {
-            file.write_all(MAGIC)
-                .and_then(|()| file.write_all(&VERSION.to_be_bytes()))
-                .and_then(|()| file.sync_data())
-                .map_err(|source| Self::io(&path, source))?;
+            // Cut first: a short header found above is written over whole.
             // fsync of the file is not enough: without syncing the directory,
             // a power loss can lose the directory entry itself and take the
             // whole history with it, putting this replica back to "unknown"
             // after a crash — the one moment the vector exists for.
-            Self::sync_parent(env, &path)?;
+            let created = file
+                .set_len(0)
+                .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
+                .and_then(|()| file.write_all(MAGIC))
+                .and_then(|()| file.write_all(&VERSION.to_be_bytes()))
+                .and_then(|()| file.sync_data())
+                .map_err(|source| Self::io(&path, source))
+                .and_then(|()| Self::sync_parent(env, &path));
+            if let Err(problem) = &created {
+                eprintln!(
+                    "warning: the header of fencing-epoch journal {} could not be written \
+                     ({problem}); the node starts, and takes no record for this range until it \
+                     is. If the disk is full, free space, then wait (#727)",
+                    path.display()
+                );
+            }
             // Two sidecars, each with its own name and magic: the leader
             // lineage (#640) and the kept dispute (#635).
             let lineage = read_lineage(env, &lineage_path(&path));
@@ -599,7 +952,13 @@ impl FencingEpochJournal {
                 file,
                 entries: Vec::new(),
                 lineage,
-                poisoned: false,
+                unsettled: created.is_err(),
+                lineage_unsettled: false,
+                owed: None,
+                handle: None,
+                reread: false,
+                created: created.is_ok(),
+                tracked: false,
                 dispute_gate: false,
                 kept_dispute,
             });
@@ -672,16 +1031,20 @@ impl FencingEpochJournal {
         // history this code had already recovered once, or silently yields
         // wrong offsets. Same rule the segment recovery path applies.
         let valid_bytes = HEADER_BYTES + (whole as u64) * (ENTRY_BYTES as u64);
+        let mut unsettled = false;
         if valid_bytes != len {
-            file.set_len(valid_bytes)
+            // A cut the disk refuses is made by the next write, which is the
+            // whole journal: nothing is appended after the fragment.
+            unsettled = file
+                .set_len(valid_bytes)
                 .and_then(|()| file.sync_data())
-                .map_err(|source| Self::io(&path, source))?;
+                .is_err();
             // Said, not done silently (#727): the same cut on the producer
             // epoch journal prints the same kind of line.
             eprintln!(
                 "warning: fencing-epoch journal {} ended in a partial entry ({} bytes at byte \
                  {valid_bytes}), left by an append that a crash or a full disk cut short. That \
-                 append never completed, so the node removed the bytes, kept the {whole} whole \
+                 append never completed, so the node removes the bytes, keeps the {whole} whole \
                  {} before them, and is starting normally. Nothing to do, unless the disk is \
                  still full: then free space (#727)",
                 path.display(),
@@ -702,7 +1065,13 @@ impl FencingEpochJournal {
             file,
             entries,
             lineage,
-            poisoned: false,
+            unsettled,
+            lineage_unsettled: false,
+            owed: None,
+            handle: None,
+            reread: false,
+            created: false,
+            tracked: false,
             dispute_gate,
             kept_dispute,
         };
@@ -722,6 +1091,204 @@ impl FencingEpochJournal {
             }
         }
         Ok(journal)
+    }
+
+    /// Hand the journal to a replica, whose [`EpochHistoryHealth`] reads
+    /// `behind`. A file this handle did not create, and that no handle of
+    /// this process left whole, is written anew by the next catch-up: what it
+    /// reads back may not be on disk (see the module docs).
+    ///
+    /// That costs one file of at most 64 KiB written and fsynced, a rename
+    /// and a directory fsync, once per process start and range. A role change
+    /// finds the file whole and pays nothing.
+    fn attach(&mut self, behind: Arc<AtomicBool>) {
+        let handle = Arc::new(JournalHandle {
+            behind,
+            superseded: Mutex::new(false),
+        });
+        let previous = self
+            .tracked
+            .then(|| {
+                ATTACHED
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(self.path.clone(), Arc::clone(&handle))
+            })
+            .flatten();
+        let left_whole = previous.is_some_and(|previous| {
+            *previous
+                .superseded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = true;
+            self.reread = true;
+            !previous.behind.load(Ordering::SeqCst)
+        });
+        if !self.created && !left_whole {
+            self.unsettled = true;
+        }
+        self.handle = Some(handle);
+        self.refresh();
+    }
+
+    fn is_behind(&self) -> bool {
+        self.unsettled || self.lineage_unsettled || self.reread || self.owed.is_some()
+    }
+
+    /// Publish whether a write is owed. Called after every change to what
+    /// says so.
+    fn refresh(&self) {
+        if let Some(handle) = &self.handle {
+            handle.behind.store(self.is_behind(), Ordering::SeqCst);
+        }
+    }
+
+    /// Refuse to write through a handle another one has replaced.
+    fn writable(&self) -> BrokerResult<()> {
+        Self::hold(self.handle.as_ref(), &self.path).map(drop)
+    }
+
+    /// [`Self::writable`] for the length of one write: until the guard is
+    /// dropped no other handle takes the file over.
+    fn hold<'a>(
+        handle: Option<&'a Arc<JournalHandle>>,
+        path: &Path,
+    ) -> BrokerResult<Option<MutexGuard<'a, bool>>> {
+        let Some(handle) = handle else {
+            return Ok(None);
+        };
+        let superseded = handle
+            .superseded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *superseded {
+            return Err(BrokerError::EpochHistoryBehind(format!(
+                "{} was opened again since, after a role change; this copy no longer writes it",
+                path.display()
+            )));
+        }
+        Ok(Some(superseded))
+    }
+
+    /// Take the file as it is now, after an earlier handle's last write.
+    fn read_again(&mut self) -> BrokerResult<()> {
+        let now = Self::open_in(&self.env, &self.path)?;
+        self.file = now.file;
+        self.entries = now.entries;
+        self.lineage = now.lineage;
+        self.kept_dispute = now.kept_dispute;
+        self.dispute_gate = now.dispute_gate;
+        self.unsettled |= now.unsettled;
+        self.reread = false;
+        Ok(())
+    }
+
+    /// The file may no longer say what memory does.
+    fn unsettle(&mut self) {
+        self.unsettled = true;
+        self.refresh();
+    }
+
+    /// Add `owed` to what [`Self::catch_up`] does. The first refusal says
+    /// where the log stood; a newer epoch replaces an older one, which owns
+    /// no record.
+    pub(crate) fn owe(&mut self, owed: Owed) {
+        self.owed = Some(match self.owed {
+            None => owed,
+            Some(before) => Owed {
+                tail: before.tail,
+                adopt: before.adopt.max(owed.adopt),
+                first: before.first.or(owed.first),
+            },
+        });
+        self.refresh();
+    }
+
+    /// Do everything a refused write left undone (#727). Every step is one
+    /// the journal takes anyway, in the order the open takes them, and each
+    /// is a no-op once done, so a failure anywhere is retried from the top.
+    ///
+    /// A log that is not where it stood when the write failed is refused:
+    /// records came or went that this journal was never told about, and that
+    /// is a hole.
+    pub(crate) fn catch_up(&mut self, log: LogView) -> BrokerResult<()> {
+        if !self.is_behind() {
+            return Ok(());
+        }
+        self.writable()?;
+        if self.reread {
+            self.read_again()?;
+        }
+        if let Some(owed) = self.owed.filter(|owed| owed.tail != log.tail) {
+            return Err(Self::corrupt(format!(
+                "a write was refused with the log at {} and the log is at {} now; the records \
+                 between them were never described",
+                owed.tail, log.tail
+            )));
+        }
+        if self.lineage_unsettled {
+            let lineage = self.lineage.clone();
+            self.set_lineage(lineage)?;
+        }
+        if self.owed.is_some() {
+            // Entries past the tail claim records the log does not hold: a
+            // truncation shortened the log first (#240). One AT the tail is
+            // an epoch adopted and not yet written under, and stays. The
+            // anchor comes down before the entries, as in `truncate_to`.
+            self.lower_lineage_anchor(log.tail)?;
+            let keep = self
+                .entries
+                .iter()
+                .take_while(|entry| entry.start_offset <= log.tail)
+                .count();
+            self.truncate_entries(keep)?;
+        }
+        if self.unsettled {
+            let entries = self.entries.clone();
+            self.replace_entries(&entries)?;
+        }
+        if let Some(owed) = self.owed {
+            if let Some(epoch) = owed.first.filter(|_| self.entries.is_empty()) {
+                self.record(epoch, 0)?;
+            }
+            // A history held while its fence's dispute was open, whose
+            // dispute is gone: a settlement a crash or a refused write cut
+            // short, or a record judged stale. Taken at the tail, as the
+            // settlement would have: the agreement check below the tail
+            // refuses it while any record held is still this replica's own.
+            if let Some((epoch, disputed)) = self
+                .waiting_leader_lineage_epoch()
+                .zip(log.take_waiting_unless)
+            {
+                if disputed != Some(epoch) {
+                    let leader = self.waiting_leader_lineage(epoch).unwrap_or_default();
+                    self.take_leader_lineage(epoch, &leader, log.tail, log.base)?;
+                }
+            }
+            match owed.adopt {
+                Some(epoch) => self.adopt(epoch, log.tail).map(drop)?,
+                None => self.follow_held_leader_lineage(log.tail).map(drop)?,
+            }
+            self.owed = None;
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// Adopt `epoch` with the log at `tail`: by the lineage of its leader if
+    /// this replica holds it, or else at the tail, after the records already
+    /// in the log are filed under the lineage it does hold. An append group
+    /// refused after its earlier members were applied returned before
+    /// following it, and the newer epoch recorded at the tail would seal them
+    /// under whatever the journal said (#648 review).
+    ///
+    /// Returns whether the lineage still has entries the log has not reached.
+    pub(crate) fn adopt(&mut self, epoch: u64, tail: u64) -> BrokerResult<bool> {
+        if let LineageFollow::Following { complete } = self.follow_leader_lineage(epoch, tail)? {
+            return Ok(!complete);
+        }
+        self.follow_held_leader_lineage(tail)?;
+        self.record_adoption(epoch, tail)?;
+        Ok(false)
     }
 
     /// Record an epoch adoption, honoring what the journal already knows.
@@ -783,8 +1350,8 @@ impl FencingEpochJournal {
     /// [`Self::seed_attested_history`] on the journal a replica holds, with
     /// the guards every holder needs (#636): a broken history refuses (a
     /// seed over a vector with a hole would hide the hole), a replica with no
-    /// journal refuses (there is nowhere to write), and a failed write marks
-    /// the history broken. One body for [`crate::LocalBroker`] and
+    /// journal refuses (there is nowhere to write), and a write the disk
+    /// refuses is an error now and is owed (#727). One body for [`crate::LocalBroker`] and
     /// [`crate::replication::InProcessFollower`], so the guards cannot drift.
     ///
     /// PRECONDITION, on every caller: metadata has recorded a promotion of
@@ -795,6 +1362,7 @@ impl FencingEpochJournal {
         broken: &EpochHistoryHealth,
         replica: &ReplicaName<'_>,
         epoch: u64,
+        log: LogView,
     ) -> BrokerResult<bool> {
         let mut guard = journal
             .lock()
@@ -811,8 +1379,26 @@ impl FencingEpochJournal {
                 "no epoch journal is attached to this replica".to_owned(),
             ));
         };
+        let owed = Owed {
+            first: Some(epoch),
+            ..Owed::at(log.tail)
+        };
+        if broken.write_pending() {
+            let was_empty = journal.entries.is_empty();
+            journal.owe(owed);
+            if !broken.catch_up(journal, replica, log) {
+                return Err(BrokerError::EpochHistoryBehind(broken.refusal()));
+            }
+            return Ok(was_empty && !journal.entries.is_empty());
+        }
         journal.seed_attested_history(epoch).inspect_err(|error| {
-            broken.mark(replica, "writing an attested history", Some(error));
+            broken.failed(
+                journal,
+                replica,
+                "writing an attested history",
+                error,
+                Some(owed),
+            );
         })
     }
 
@@ -825,13 +1411,6 @@ impl FencingEpochJournal {
     /// one epoch from two different positions, which cannot happen, and
     /// accepting it would corrupt every later comparison.
     pub fn record(&mut self, epoch: u64, start_offset: u64) -> BrokerResult<()> {
-        if self.poisoned {
-            return Err(Self::corrupt(
-                "a previous append failed; this journal may hold a partial record and must be \
-                 reopened before it is written again"
-                    .to_owned(),
-            ));
-        }
         if let Some(last) = self.entries.last().copied() {
             if epoch == last.epoch {
                 if start_offset != last.start_offset {
@@ -862,6 +1441,16 @@ impl FencingEpochJournal {
                  needs an operator, not a larger file"
             )));
         }
+        if self.unsettled {
+            let mut target = self.entries.clone();
+            target.push(EpochStart {
+                epoch,
+                start_offset,
+            });
+            return self.replace_entries(&target);
+        }
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
         let mut record = [0_u8; ENTRY_BYTES];
         record[0..8].copy_from_slice(&epoch.to_be_bytes());
         record[8..16].copy_from_slice(&start_offset.to_be_bytes());
@@ -874,9 +1463,9 @@ impl FencingEpochJournal {
             .and_then(|()| self.file.sync_data())
         {
             // The file may now hold a partial record. Appending after it would
-            // misalign every later entry, so refuse further writes rather than
-            // retry onto uncertain bytes.
-            self.poisoned = true;
+            // misalign every later entry, so the next write is a new file
+            // rather than a retry onto uncertain bytes.
+            self.unsettle();
             return Err(Self::io(&self.path, source));
         }
         self.entries.push(EpochStart {
@@ -909,13 +1498,6 @@ impl FencingEpochJournal {
     /// pre-truncation vector: stale, but never a partial entry, because the
     /// length only ever moves between entry boundaries.
     pub fn truncate_to(&mut self, offset: u64) -> BrokerResult<usize> {
-        if self.poisoned {
-            return Err(Self::corrupt(
-                "a previous append failed; this journal may hold a partial record and must be \
-                 reopened before it is rewritten"
-                    .to_owned(),
-            ));
-        }
         // A leader lineage anchored above the cut now starts at it (#640):
         // the records the replica takes from here on come from the leader of
         // the epoch it holds, and below the cut it agreed with that leader
@@ -938,17 +1520,23 @@ impl FencingEpochJournal {
         if dropped == 0 {
             return Ok(0);
         }
+        if self.unsettled {
+            let target = self.entries[..keep].to_vec();
+            return self.replace_entries(&target).map(|()| dropped);
+        }
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
         let new_len = HEADER_BYTES + (keep as u64) * ENTRY_BYTES as u64;
         if let Err(source) = self
             .file
             .set_len(new_len)
             .and_then(|()| self.file.sync_data())
         {
-            self.poisoned = true;
+            self.unsettle();
             return Err(Self::io(&self.path, source));
         }
         if let Err(source) = self.file.seek(SeekFrom::Start(new_len)) {
-            self.poisoned = true;
+            self.unsettle();
             return Err(Self::io(&self.path, source));
         }
         self.entries.truncate(keep);
@@ -991,8 +1579,8 @@ impl FencingEpochJournal {
     /// the leader SENDS it, and is no evidence about the ones it already has.
     ///
     /// Persisted before anything is re-derived from it, so a crash after this
-    /// call finds the lineage again at the next open. A replica that cannot
-    /// persist it does not take it. The caller re-derives with
+    /// call finds the lineage again at the next open. One the disk refuses is
+    /// owed (#727, the invariant at [`Owed`]). The caller re-derives with
     /// [`Self::follow_leader_lineage`].
     pub fn take_leader_lineage(
         &mut self,
@@ -1001,13 +1589,6 @@ impl FencingEpochJournal {
         anchor: u64,
         base: u64,
     ) -> BrokerResult<bool> {
-        if self.poisoned {
-            return Err(Self::corrupt(
-                "a previous append failed; this journal may hold a partial record and must be \
-                 reopened before it is written again"
-                    .to_owned(),
-            ));
-        }
         // The leader's vector must be one this file could hold: the same
         // bound and the same ordering `open` enforces. Anything else is not
         // a history and is ignored, never half-applied.
@@ -1043,9 +1624,8 @@ impl FencingEpochJournal {
             waiting_on_dispute: false,
             entries: leader.to_vec(),
         };
-        if self.lineage.as_ref() != Some(&lineage) {
-            self.write_lineage(Some(&lineage))?;
-            self.lineage = Some(lineage);
+        if self.lineage_unsettled || self.lineage.as_ref() != Some(&lineage) {
+            self.set_lineage(Some(lineage))?;
         }
         Ok(true)
     }
@@ -1083,9 +1663,8 @@ impl FencingEpochJournal {
             waiting_on_dispute: true,
             entries: leader.to_vec(),
         };
-        if self.lineage.as_ref() != Some(&lineage) {
-            self.write_lineage(Some(&lineage))?;
-            self.lineage = Some(lineage);
+        if self.lineage_unsettled || self.lineage.as_ref() != Some(&lineage) {
+            self.set_lineage(Some(lineage))?;
         }
         Ok(true)
     }
@@ -1121,8 +1700,7 @@ impl FencingEpochJournal {
             .as_ref()
             .is_some_and(|held| held.epoch == epoch)
         {
-            self.write_lineage(None)?;
-            self.lineage = None;
+            self.set_lineage(None)?;
         }
         Ok(())
     }
@@ -1309,16 +1887,14 @@ impl FencingEpochJournal {
     ///
     /// `target` must be a valid vector (epochs strictly increasing, starts
     /// non-decreasing); its callers build it that way, and it is checked
-    /// before anything is written. A failure poisons the journal: past the
-    /// rename the open handle names the replaced file, and appending through
-    /// it would write nowhere the next open looks.
+    /// before anything is written. A failure leaves the journal unsettled:
+    /// past the rename the open handle names the replaced file, and appending
+    /// through it would write nowhere the next open looks. So this is also
+    /// what settles an unsettled journal: it reads nothing back from the file
+    /// it replaces.
     fn replace_entries(&mut self, target: &[EpochStart]) -> BrokerResult<()> {
-        if self.poisoned {
-            return Err(Self::corrupt(
-                "a previous write failed; this journal must be reopened before it is rewritten"
-                    .to_owned(),
-            ));
-        }
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
         if target.len() > MAX_ENTRIES
             || !target.windows(2).all(|pair| {
                 pair[1].epoch > pair[0].epoch && pair[1].start_offset >= pair[0].start_offset
@@ -1369,10 +1945,12 @@ impl FencingEpochJournal {
             Ok(file) => {
                 self.file = file;
                 self.entries = target.to_vec();
+                self.unsettled = false;
+                self.refresh();
                 Ok(())
             }
             Err(problem) => {
-                self.poisoned = true;
+                self.unsettle();
                 Err(problem)
             }
         }
@@ -1399,19 +1977,36 @@ impl FencingEpochJournal {
             anchor: to,
             ..lineage.clone()
         };
-        self.write_lineage(Some(&lowered))?;
-        self.lineage = Some(lowered);
-        Ok(())
+        self.set_lineage(Some(lowered))
     }
 
-    /// Replace the lineage sidecar with `lineage`, or with nothing,
-    /// atomically (#648 review): written in full to `<sidecar>.rewrite`,
-    /// fsynced, renamed over the sidecar, and the directory fsynced, so a
-    /// crash at any point leaves the old record or the new one. An
-    /// overwrite in place could tear and lose the record whole, and the
-    /// lineage is now relied on across crashes (the anchor, a waiting
-    /// history), not only as a best effort.
-    fn write_lineage(&mut self, lineage: Option<&LeaderLineage>) -> BrokerResult<()> {
+    /// Make `lineage`, or none, the lineage this replica holds, in memory
+    /// and in the sidecar.
+    ///
+    /// The sidecar is replaced atomically (#648 review): written in full to
+    /// `<sidecar>.rewrite`, fsynced, renamed over the sidecar, and the
+    /// directory fsynced, so a crash at any point leaves the old record or
+    /// the new one. An overwrite in place could tear and lose the record
+    /// whole, and the lineage is now relied on across crashes (the anchor, a
+    /// waiting history), not only as a best effort.
+    ///
+    /// Memory takes it also when the disk refuses it: that is what makes the
+    /// retry write this state and not the one before it (the invariant at
+    /// [`Owed`]). The sidecar is then unsettled, it may say either, and
+    /// nothing is answered or appended before [`Self::catch_up`] has written
+    /// it. A crash before that finds one or the other, over a log that holds
+    /// no record either of them describes wrongly.
+    fn set_lineage(&mut self, lineage: Option<LeaderLineage>) -> BrokerResult<()> {
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
+        let written = self.stage_lineage(lineage.as_ref());
+        self.lineage = lineage;
+        self.lineage_unsettled = written.is_err();
+        self.refresh();
+        written
+    }
+
+    fn stage_lineage(&self, lineage: Option<&LeaderLineage>) -> BrokerResult<()> {
         let path = lineage_path(&self.path);
         let bytes = lineage.map(encode_lineage).unwrap_or_default();
         if bytes.is_empty()
@@ -1461,6 +2056,7 @@ impl FencingEpochJournal {
         &mut self,
         record: crate::kept_dispute::KeptDisputeRecord,
     ) -> BrokerResult<()> {
+        self.writable()?;
         self.set_dispute_gate(true)?;
         self.kept_dispute.record(record)
     }
@@ -1469,6 +2065,7 @@ impl FencingEpochJournal {
     /// first and the gate comes down last, so the gate is up whenever a
     /// record may be on disk. A no-op when neither is.
     pub fn clear_kept_dispute(&mut self) -> BrokerResult<()> {
+        self.writable()?;
         self.kept_dispute.clear()?;
         self.set_dispute_gate(false)
     }
@@ -1482,13 +2079,15 @@ impl FencingEpochJournal {
         if self.dispute_gate == raised {
             return Ok(());
         }
-        if self.poisoned {
-            return Err(Self::corrupt(
-                "a previous write failed; this journal must be reopened before its header is \
-                 rewritten"
-                    .to_owned(),
-            ));
+        if self.unsettled {
+            self.dispute_gate = raised;
+            let entries = self.entries.clone();
+            return self.replace_entries(&entries).inspect_err(|_| {
+                self.dispute_gate = !raised;
+            });
         }
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
         let version = if raised {
             VERSION_DISPUTE_PENDING
         } else {
@@ -1504,7 +2103,7 @@ impl FencingEpochJournal {
         if let Err(source) = written {
             // The handle's position is unknown now; an append through it
             // could land anywhere.
-            self.poisoned = true;
+            self.unsettle();
             return Err(Self::io(&self.path, source));
         }
         self.dispute_gate = raised;
@@ -2094,11 +2693,17 @@ mod tests {
             topic: "events.v1",
             range_id: uuid::Uuid::from_u128(2),
         };
+        let log = LogView {
+            tail: 5,
+            base: 0,
+            take_waiting_unless: None,
+        };
         let dir = TempDir::new().unwrap();
         let attached = Mutex::new(Some(journal(&dir)));
         let healthy = EpochHistoryHealth::new();
         assert!(
-            FencingEpochJournal::seed_attested_history_in(&attached, &healthy, &name, 9).unwrap()
+            FencingEpochJournal::seed_attested_history_in(&attached, &healthy, &name, 9, log)
+                .unwrap()
         );
         assert_eq!(
             attached.lock().unwrap().as_ref().unwrap().entries(),
@@ -2110,7 +2715,7 @@ mod tests {
         let broken = EpochHistoryHealth::new();
         broken.mark(&name, "a test", None);
         assert!(matches!(
-            FencingEpochJournal::seed_attested_history_in(&broken_journal, &broken, &name, 9),
+            FencingEpochJournal::seed_attested_history_in(&broken_journal, &broken, &name, 9, log),
             Err(BrokerError::EpochJournalCorrupt(_))
         ));
         assert!(broken_journal
@@ -2128,7 +2733,8 @@ mod tests {
                 &none,
                 &EpochHistoryHealth::new(),
                 &name,
-                9
+                9,
+                log
             ),
             Err(BrokerError::EpochJournalCorrupt(_))
         ));
@@ -3413,5 +4019,59 @@ mod tests {
                 "{plan:?}"
             );
         }
+    }
+
+    /// A role change opens the journal again while a call may still hold the
+    /// previous handle (#727). What that handle wrote before the new one took
+    /// over is seen, it writes nothing after, and the new one writes the file
+    /// anew only when the old one left a write undone.
+    #[test]
+    fn a_new_handle_takes_the_file_over_from_the_previous_one() {
+        let dir = TempDir::new().unwrap();
+        let log = LogView {
+            tail: 0,
+            base: 0,
+            take_waiting_unless: None,
+        };
+        let attached = || {
+            let behind = Arc::new(AtomicBool::new(false));
+            let mut j = journal(&dir);
+            j.attach(Arc::clone(&behind));
+            (j, behind)
+        };
+        let (mut first, behind) = attached();
+        assert!(!behind.load(Ordering::SeqCst), "it created the file whole");
+        first.record(1, 0).unwrap();
+
+        // Opened, not attached yet: the previous handle still writes.
+        let mut second = journal(&dir);
+        first.record(2, 0).unwrap();
+        let behind = Arc::new(AtomicBool::new(false));
+        second.attach(Arc::clone(&behind));
+        assert!(behind.load(Ordering::SeqCst), "it has to read the file");
+        assert!(!second.unsettled, "the file was left whole");
+        assert!(matches!(
+            first.record(3, 0),
+            Err(BrokerError::EpochHistoryBehind(_))
+        ));
+        second.catch_up(log).unwrap();
+        assert!(!behind.load(Ordering::SeqCst));
+        assert_eq!(second.entries(), starts(&[(1, 0), (2, 0)]).as_slice());
+        second.record(4, 0).unwrap();
+
+        // Left with a write undone: the next handle writes the file anew, and
+        // a late retry through the old one does not touch it.
+        second.unsettle();
+        let (mut third, behind) = attached();
+        assert!(third.unsettled && behind.load(Ordering::SeqCst));
+        third.catch_up(log).unwrap();
+        third.record(5, 0).unwrap();
+        assert!(matches!(
+            second.catch_up(log),
+            Err(BrokerError::EpochHistoryBehind(_))
+        ));
+        let whole = starts(&[(1, 0), (2, 0), (4, 0), (5, 0)]);
+        assert_eq!(third.entries(), whole.as_slice());
+        assert_eq!(journal(&dir).entries(), whole.as_slice());
     }
 }
