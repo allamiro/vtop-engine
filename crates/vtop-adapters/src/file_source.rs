@@ -7386,14 +7386,42 @@ mod tests {
             .collect()
     }
 
+    /// How long a test lets one read pass run. A pass over a few small files
+    /// takes milliseconds. A bounded pass in which a job waits for a turn no
+    /// job passes, or for a slot no read gives back, waits for ever: such a
+    /// test fails here, at the deadline, rather than running until the
+    /// harness kills it (the nightly mutation run timed out at 300 s on each
+    /// such fault in the pass budget, which pushed its leg past its job
+    /// limit).
+    const PASS_DEADLINE: Duration = Duration::from_secs(20);
+
+    /// One read pass over `sources`, which fails the test if it has not
+    /// finished by [`PASS_DEADLINE`].
+    async fn read_pass(
+        fs: &mut FileSource,
+        sources: &[DiscoveredSource],
+        max_records: usize,
+    ) -> AdapterReadReport {
+        tokio::time::timeout(
+            PASS_DEADLINE,
+            fs.read_all_batch_candidates(sources, max_records, 1 << 20, Duration::ZERO),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "a read pass over {} file(s) had not finished after {PASS_DEADLINE:?}: \
+                 a job of a bounded pass waited for a turn or a slot that never came",
+                sources.len()
+            )
+        })
+        .unwrap()
+    }
+
     /// One bounded pass over `paths`: the indexes of the files it read.
     async fn bounded_pass(fs: &mut FileSource, paths: &[String], bound: PassLimit) -> Vec<usize> {
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
         fs.limit_next_pass(Some(bound), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(fs, &sources, 100).await;
         sources_read(&report)
     }
 
@@ -7436,10 +7464,7 @@ mod tests {
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
 
         fs.limit_next_pass(Some(limit(4)), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(
             report.outcomes.len(),
             10,
@@ -7480,10 +7505,7 @@ mod tests {
                 writeln!(f, "more-{pass}").unwrap();
             }
             fs.limit_next_pass(Some(limit(4)), Default::default());
-            let report = fs
-                .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-                .await
-                .unwrap();
+            let report = read_pass(&mut fs, &sources, 100).await;
             let this = sources_read(&report);
             assert!(
                 this.len() <= 4,
@@ -7499,10 +7521,7 @@ mod tests {
             let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
             writeln!(f, "last").unwrap();
         }
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(sources_read(&report).len(), 10);
         assert!(!fs.left_files_unread(), "an unbounded pass leaves nothing");
     }
@@ -7593,10 +7612,7 @@ mod tests {
             bytes: 250,
         };
         fs.limit_next_pass(Some(room), held);
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(
             sources_read(&report),
             vec![0, 1],
@@ -7677,10 +7693,7 @@ mod tests {
             .collect();
         let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(sources_read(&report).len(), 8);
         // Each file is replaced by a new one (a new inode) of the same length.
         for (n, path) in paths.iter().enumerate() {
@@ -7689,10 +7702,7 @@ mod tests {
             std::fs::rename(&next, path).unwrap();
         }
         fs.limit_next_pass(Some(limit(4)), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         let read = sources_read(&report);
         assert_eq!(
             read.len(),
@@ -7702,10 +7712,7 @@ mod tests {
         // The 4 read are at their end and not counted: the next pass, with
         // the same bound, reads the 4 left.
         fs.limit_next_pass(Some(limit(4)), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(sources_read(&report).len(), 4, "the other 4 replacements");
     }
 
@@ -7728,10 +7735,7 @@ mod tests {
             .collect();
         let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(sources_read(&report).len(), 8);
         // Past a coarse filesystem clock's tick, so every rewrite moves the
         // mtime and no file is skipped as unchanged.
@@ -7746,10 +7750,7 @@ mod tests {
             );
         }
         fs.limit_next_pass(Some(limit(4)), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         let read = sources_read(&report);
         assert_eq!(
             read.len(),
@@ -7767,10 +7768,7 @@ mod tests {
         // The files left were not applied: the next pass reads their new
         // bytes from byte 0.
         fs.limit_next_pass(Some(limit(4)), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(sources_read(&report).len(), 4, "the other 4 rewrites");
     }
 
@@ -7797,10 +7795,7 @@ mod tests {
         let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
         // Read both to their ends (max_records covers every line).
-        let report = fs
-            .read_all_batch_candidates(&sources, 100_000, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100_000).await;
         assert_eq!(sources_read(&report), vec![0, 1]);
         tokio::time::sleep(Duration::from_millis(50)).await;
         let inode = std::fs::metadata(&rewritten).unwrap().ino();
@@ -7810,10 +7805,7 @@ mod tests {
         // Room for one read only: the first decided takes it by the floor.
         let one = PassLimit { files: 4, bytes: 1 };
         fs.limit_next_pass(Some(one), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(
             sources_read(&report),
             vec![0],
@@ -7823,11 +7815,158 @@ mod tests {
         // The growing file was left untouched, and the next pass starts
         // with it.
         fs.limit_next_pass(Some(one), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         assert_eq!(sources_read(&report), vec![1], "then the growing file");
+    }
+
+    /// #736: a pass that leaves files for a later one counts them, and says
+    /// so once at debug; a pass that leaves none counts none and says
+    /// nothing.
+    #[tokio::test]
+    async fn a_pass_counts_the_files_it_left_and_says_so_only_when_it_left_some() {
+        let deferred = "file_cycle_deferred";
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 3, |i| format!("file-{i}\n"));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        let (events, _guard) = Events::capture();
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(1)).await, vec![0]);
+        assert_eq!(
+            fs.files_left_last_pass(),
+            2,
+            "three files with new data and a bound of one"
+        );
+        assert_eq!(events.levels(deferred), [tracing::Level::DEBUG]);
+        // Unbounded: the two left are read, and none is left.
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        let report = read_pass(&mut fs, &sources, 100).await;
+        assert_eq!(sources_read(&report), vec![1, 2]);
+        assert_eq!(fs.files_left_last_pass(), 0);
+        assert_eq!(
+            events.levels(deferred),
+            [tracing::Level::DEBUG],
+            "a pass that left no file said it left some"
+        );
+    }
+
+    /// #736: only a read that can return records takes from a pass's bound.
+    /// A file at its end (the file the cursor last saw, as long as where the
+    /// cursor reads, but with a new mtime, so the stat cannot skip it and it
+    /// is opened) and an empty file are read without a slot. A pass with no
+    /// room for new files, as the shutdown flush is, leaves neither of them
+    /// for a later pass.
+    #[tokio::test]
+    async fn files_at_their_end_and_empty_files_take_nothing_from_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = files_in(dir.path(), 2, |i| format!("file-{i}\n"));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(4)).await, vec![0, 1]);
+        for path in &paths {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+                )
+                .unwrap();
+        }
+        let empty = dir.path().join("g00.log");
+        std::fs::write(&empty, "").unwrap();
+        paths.push(empty.to_string_lossy().into_owned());
+        let shut = PassLimit {
+            files: 0,
+            bytes: usize::MAX,
+        };
+        assert_eq!(
+            bounded_pass(&mut fs, &paths, shut).await,
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            fs.files_left_last_pass(),
+            0,
+            "files with nothing to read were left for a later pass"
+        );
+        assert!(!fs.left_files_unread());
+    }
+
+    /// #736: a read of the file the cursor last saw holds a slot of the
+    /// bytes above its cursor while it runs, and keeps the bytes of the
+    /// records it returned. Two appends of 5 bytes fit a room of 12
+    /// together. An append of a 5-byte line and 20 unterminated bytes holds
+    /// 25 while it is read, so after a read that kept 5 it does not fit,
+    /// though it would return only 5.
+    #[tokio::test]
+    async fn a_read_holds_the_bytes_above_its_cursor_until_it_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 2, |i| format!("seed{i}\n"));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(4)).await, vec![0, 1]);
+        let room = PassLimit {
+            files: 4,
+            bytes: 12,
+        };
+        append(&paths[0], "aaaa");
+        append(&paths[1], "bbbb");
+        assert_eq!(
+            bounded_pass(&mut fs, &paths, room).await,
+            vec![0, 1],
+            "5 bytes and 5 more fit 12"
+        );
+        append(&paths[0], "cccc");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths[1])
+            .unwrap()
+            .write_all(format!("dddd\n{}", "x".repeat(20)).as_bytes())
+            .unwrap();
+        assert_eq!(
+            bounded_pass(&mut fs, &paths, room).await,
+            vec![0],
+            "25 bytes held after 5 kept do not fit 12"
+        );
+        assert_eq!(fs.pass_resume.as_deref(), Some(paths[1].as_str()));
+    }
+
+    /// Review of #1046: a file replaced by another of the same length is not
+    /// the file the cursor last saw at its end, and its read starts again
+    /// from byte 0. It takes a slot before it is read, sized at the whole
+    /// new file, rather than reading first and keeping the bytes it
+    /// returned: two such files of 28 bytes, of which only the first 7 are a
+    /// whole line, do not both fit a room of 14.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_same_length_replacement_holds_its_whole_length_while_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // 28 bytes each: "file-N\n", then 20 bytes and a newline.
+        let paths = files_in(dir.path(), 2, |i| format!("file-{i}\n{}\n", "a".repeat(20)));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(4)).await, vec![0, 1]);
+        for (n, path) in paths.iter().enumerate() {
+            // A new file of the same 28 bytes: a 7-byte line, then 21
+            // unterminated bytes.
+            let next = dir.path().join(format!("next-{n:02}"));
+            std::fs::write(&next, format!("FILE-{n}\n{}", "z".repeat(21))).unwrap();
+            std::fs::rename(&next, path).unwrap();
+        }
+        let room = PassLimit {
+            files: 4,
+            bytes: 14,
+        };
+        assert_eq!(bounded_pass(&mut fs, &paths, room).await, vec![0]);
+    }
+
+    /// #736: a job whose file is skipped as unchanged passes its turn
+    /// without taking a slot, so the jobs after it still get theirs. Were the
+    /// turn kept, the next file would wait for it for ever (here, until the
+    /// pass's deadline).
+    #[tokio::test]
+    async fn a_file_skipped_as_unchanged_passes_its_turn_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 2, |i| format!("file-{i}\n"));
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(4)).await, vec![0, 1]);
+        append(&paths[1], "more");
+        assert_eq!(bounded_pass(&mut fs, &paths, limit(4)).await, vec![1]);
     }
 
     // ---- rotation and truncation (#558) -------------------------------------
@@ -14209,10 +14348,7 @@ mod tests {
             .collect();
         let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
         let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
-        let first = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let first = read_pass(&mut fs, &sources, 100).await;
         let mut ranges = Vec::new();
         for (f, outcome) in files.iter_mut().zip(&first.outcomes) {
             let read = &outcome.result.as_ref().unwrap()[0];
@@ -14234,10 +14370,7 @@ mod tests {
             bytes: 30,
         };
         fs.limit_next_pass(Some(room), Default::default());
-        let report = fs
-            .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
+        let report = read_pass(&mut fs, &sources, 100).await;
         let lines_of = |i: usize| -> Vec<String> {
             report.outcomes[i]
                 .result
