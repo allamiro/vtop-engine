@@ -38,10 +38,16 @@ struct CommitBoundary {
 /// v1 decision.
 type ProducerKey = (Uuid, u64);
 
+/// Ordered, so one producer's epochs are one range of keys, oldest first
+/// ([`bound_producer_window`]).
+type ProducerStates = BTreeMap<ProducerKey, ProducerState>;
+
 /// `seen` is bounded: it holds only the most recent
 /// `PRODUCER_SEQUENCE_WINDOW` accepted sequences, keyed sequences are dense
 /// (in-order accepts, no gaps), and a `BTreeMap` lets eviction split off
-/// everything below the window floor in one operation.
+/// everything below the window floor in one operation. The bound is the
+/// producer's, shared by its epochs, so an older epoch's `seen` shrinks, and
+/// empties, as newer epochs append ([`bound_producer_window`]).
 #[derive(Clone)]
 struct ProducerState {
     latest_sequence: u64,
@@ -241,7 +247,7 @@ struct ScanResult {
     valid_end: u64,
     truncated_bytes: u64,
     next_offset: u64,
-    producer_states: HashMap<ProducerKey, ProducerState>,
+    producer_states: ProducerStates,
     producer_epochs: HashMap<Uuid, u64>,
     index: Vec<IndexEntry>,
     accumulator: ContentAccumulator,
@@ -289,7 +295,7 @@ pub struct ActiveSegment {
     committed_offset: u64,
     record_count: u64,
     content_bytes: u64,
-    producer_states: HashMap<ProducerKey, ProducerState>,
+    producer_states: ProducerStates,
     producer_epochs: HashMap<Uuid, u64>,
     index: Vec<IndexEntry>,
     accumulator: ContentAccumulator,
@@ -387,7 +393,7 @@ impl ActiveSegment {
             committed_offset: base_offset,
             record_count: 0,
             content_bytes: 0,
-            producer_states: HashMap::new(),
+            producer_states: BTreeMap::new(),
             producer_epochs: HashMap::new(),
             index: Vec::new(),
             accumulator,
@@ -899,7 +905,7 @@ impl ActiveSegment {
     pub fn below_retry_window(&self, record: &LogRecord) -> bool {
         self.producer_states
             .get(&(record.producer_id, record.producer_epoch))
-            .is_some_and(|state| record.sequence < sequence_window_floor(state.latest_sequence))
+            .is_some_and(|state| sequence_forgotten(record, state).is_some())
     }
 
     /// Fetch records visible at or below `high_watermark`.
@@ -1663,6 +1669,76 @@ fn evict_below_window(seen: &mut BTreeMap<u64, SeenRecord>, latest_sequence: u64
     }
 }
 
+/// Keep only a producer's newest [`PRODUCER_SEQUENCE_WINDOW`] remembered
+/// records, counted across its epochs (#727).
+///
+/// Bounded per epoch alone, the window of every epoch a producer ever used
+/// stayed, in memory and in the `.producers` sidecar of every segment after
+/// it, so a producer that reconnects under a new epoch each hour made a
+/// retained range grow without end. An older epoch cannot append again, and
+/// the records it can still be asked about are those a retransmission reaches
+/// back to, which the window counts the same way whichever epoch wrote them.
+///
+/// An epoch's summary (first and latest sequence, record count) stays: every
+/// sealed manifest restates it. What is kept depends on the producer's records
+/// alone, never on where a segment or a group began, so every replica and
+/// every restart answers a retry alike.
+fn bound_producer_window(states: &mut ProducerStates, producer_id: Uuid) {
+    let mut room = PRODUCER_SEQUENCE_WINDOW as usize;
+    // Newest epoch first. Epochs only rise in a log, so that is newest record
+    // first as well.
+    for state in states
+        .range_mut((producer_id, 0)..=(producer_id, u64::MAX))
+        .rev()
+        .map(|(_, state)| state)
+    {
+        if room == 0 && state.seen.is_empty() {
+            // Emptied by an earlier pass, and everything older with it.
+            break;
+        }
+        while state.seen.len() > room {
+            state.seen.pop_first();
+        }
+        room -= state.seen.len();
+    }
+}
+
+/// The error for a record whose idempotency can no longer be checked: its
+/// producer and epoch are known, and its sequence is older than what is
+/// remembered of them.
+fn sequence_forgotten(record: &LogRecord, state: &ProducerState) -> Option<LogError> {
+    let window_floor = match state.seen.first_key_value() {
+        Some((oldest, _)) => *oldest,
+        None => state.latest_sequence.saturating_add(1),
+    };
+    (record.sequence < window_floor).then_some(LogError::SequenceBelowWindow {
+        producer_id: record.producer_id,
+        producer_epoch: record.producer_epoch,
+        sequence: record.sequence,
+        window_floor,
+    })
+}
+
+/// What is remembered of a record's sequence under its producer and epoch:
+/// a duplicate, a conflict, or that it is too old to tell, which is refused
+/// rather than guessed at. `None` for a sequence not reached yet.
+fn recall_sequence(
+    state: &ProducerState,
+    record: &LogRecord,
+    hash: blake3::Hash,
+) -> Option<VtopLogResult<SequenceDecision>> {
+    match state.seen.get(&record.sequence) {
+        Some(seen) if hash == seen.content_hash => {
+            Some(Ok(SequenceDecision::Duplicate(seen.offset)))
+        }
+        Some(_) => Some(Err(LogError::SequenceConflict {
+            producer_id: record.producer_id,
+            sequence: record.sequence,
+        })),
+        None => sequence_forgotten(record, state).map(Err),
+    }
+}
+
 fn sequence_below_window(record: &LogRecord, latest_sequence: u64) -> Option<LogError> {
     let window_floor = sequence_window_floor(latest_sequence);
     (record.sequence < window_floor).then_some(LogError::SequenceBelowWindow {
@@ -1674,24 +1750,17 @@ fn sequence_below_window(record: &LogRecord, latest_sequence: u64) -> Option<Log
 }
 
 fn validate_sequence(
-    states: &HashMap<ProducerKey, ProducerState>,
+    states: &ProducerStates,
     epochs: &HashMap<Uuid, u64>,
     record: &LogRecord,
     hash: blake3::Hash,
 ) -> VtopLogResult<SequenceDecision> {
     let key = (record.producer_id, record.producer_epoch);
-    if let Some(seen) = states
+    if let Some(decision) = states
         .get(&key)
-        .and_then(|state| state.seen.get(&record.sequence))
+        .and_then(|state| recall_sequence(state, record, hash))
     {
-        return if hash == seen.content_hash {
-            Ok(SequenceDecision::Duplicate(seen.offset))
-        } else {
-            Err(LogError::SequenceConflict {
-                producer_id: record.producer_id,
-                sequence: record.sequence,
-            })
-        };
+        return decision;
     }
     validate_epoch_not_fenced(epochs.get(&record.producer_id).copied(), record)?;
     let Some(state) = states.get(&key) else {
@@ -1704,11 +1773,6 @@ fn validate_sequence(
             })
         };
     };
-    // The `seen` lookup above missed, so a sequence this old fell out of the
-    // retry window; reject fail-closed rather than guess its idempotency.
-    if let Some(error) = sequence_below_window(record, state.latest_sequence) {
-        return Err(error);
-    }
     let expected = state
         .latest_sequence
         .checked_add(1)
@@ -1728,7 +1792,7 @@ fn validate_sequence(
 }
 
 fn validate_sequence_with_delta(
-    states: &HashMap<ProducerKey, ProducerState>,
+    states: &ProducerStates,
     epochs: &HashMap<Uuid, u64>,
     deltas: &HashMap<ProducerKey, ProducerDelta>,
     epoch_deltas: &HashMap<Uuid, u64>,
@@ -1759,18 +1823,11 @@ fn validate_sequence_with_delta(
             return Err(error);
         }
     }
-    if let Some(seen) = states
+    if let Some(decision) = states
         .get(&key)
-        .and_then(|state| state.seen.get(&record.sequence))
+        .and_then(|state| recall_sequence(state, record, hash))
     {
-        return if hash == seen.content_hash {
-            Ok(SequenceDecision::Duplicate(seen.offset))
-        } else {
-            Err(LogError::SequenceConflict {
-                producer_id: record.producer_id,
-                sequence: record.sequence,
-            })
-        };
+        return decision;
     }
 
     validate_epoch_not_fenced(
@@ -1794,11 +1851,6 @@ fn validate_sequence_with_delta(
             })
         };
     };
-    // Same fail-closed rule as `validate_sequence`, against the group's
-    // prospective frontier so a large group cannot widen the window.
-    if let Some(error) = sequence_below_window(record, latest) {
-        return Err(error);
-    }
     let expected = latest.checked_add(1).ok_or(LogError::SequenceGap {
         producer_id: record.producer_id,
         expected: u64::MAX,
@@ -1854,14 +1906,14 @@ fn remember_pending_sequence(
 }
 
 fn merge_producer_deltas(
-    states: &mut HashMap<ProducerKey, ProducerState>,
+    states: &mut ProducerStates,
     epochs: &mut HashMap<Uuid, u64>,
     deltas: HashMap<ProducerKey, ProducerDelta>,
     epoch_deltas: HashMap<Uuid, u64>,
 ) {
-    for (producer_id, epoch) in epoch_deltas {
-        let latest = epochs.entry(producer_id).or_insert(epoch);
-        *latest = (*latest).max(epoch);
+    for (producer_id, epoch) in &epoch_deltas {
+        let latest = epochs.entry(*producer_id).or_insert(*epoch);
+        *latest = (*latest).max(*epoch);
     }
     for (key, delta) in deltas {
         let ProducerDelta {
@@ -1887,6 +1939,9 @@ fn merge_producer_deltas(
                 },
             );
         }
+    }
+    for producer_id in epoch_deltas.into_keys() {
+        bound_producer_window(states, producer_id);
     }
 }
 
@@ -2932,7 +2987,7 @@ pub(crate) fn rebuild_empty_successor_commit(
         let Ok(found) = crate::producer_snapshot::ProducerSnapshot::decode(&sidecar_bytes) else {
             return Ok(false);
         };
-        if found != expected_frontier {
+        if bounded_snapshot(&found) != expected_frontier {
             return Ok(false);
         }
     } else if !expected_frontier.is_empty() {
@@ -3080,9 +3135,7 @@ pub(crate) fn open_successor_in(
 }
 
 /// Rehydrate in-memory producer state from an inherited frontier.
-fn inherited_states(
-    inherited: &crate::producer_snapshot::ProducerSnapshot,
-) -> HashMap<ProducerKey, ProducerState> {
+fn inherited_states(inherited: &crate::producer_snapshot::ProducerSnapshot) -> ProducerStates {
     inherited
         .producers
         .iter()
@@ -3112,9 +3165,22 @@ fn inherited_states(
         .collect()
 }
 
+/// A frontier as this release writes it. One an earlier release wrote can
+/// remember more ([`bound_producer_window`]) and still be the same frontier.
+fn bounded_snapshot(
+    snapshot: &crate::producer_snapshot::ProducerSnapshot,
+) -> crate::producer_snapshot::ProducerSnapshot {
+    let mut states = inherited_states(snapshot);
+    for producer_id in snapshot.epochs.keys() {
+        bound_producer_window(&mut states, *producer_id);
+    }
+    let epochs = snapshot.epochs.clone().into_iter().collect();
+    snapshot_of(&states, &epochs)
+}
+
 /// The frontier a successor segment must inherit, taken from a live segment.
 fn snapshot_of(
-    states: &HashMap<ProducerKey, ProducerState>,
+    states: &ProducerStates,
     epochs: &HashMap<Uuid, u64>,
 ) -> crate::producer_snapshot::ProducerSnapshot {
     crate::producer_snapshot::ProducerSnapshot {
@@ -3274,6 +3340,12 @@ fn scan_records(
                 records += 1;
             }
         }
+    }
+    // Once at the end rather than per record: no record consults an epoch but
+    // its own, and what is kept is the same. This is also what brings a
+    // sidecar written before the epochs shared one window down to the bound.
+    for producer_id in producer_epochs.keys() {
+        bound_producer_window(&mut producer_states, *producer_id);
     }
     Ok(ScanResult {
         records,
@@ -3442,7 +3514,7 @@ fn fetch_from_file(
 }
 
 fn remember_sequence(
-    states: &mut HashMap<ProducerKey, ProducerState>,
+    states: &mut ProducerStates,
     epochs: &mut HashMap<Uuid, u64>,
     record: &LogRecord,
     offset: u64,
@@ -3585,9 +3657,7 @@ fn validate_manifest_v2(
 /// Built from the full-run aggregates, never the bounded retry window: a run
 /// longer than `PRODUCER_SEQUENCE_WINDOW` must still summarize every accepted
 /// sequence, or reopening a valid segment would reject its own manifest.
-fn producer_summary_from_states(
-    states: &HashMap<ProducerKey, ProducerState>,
-) -> Vec<ProducerSummaryEntry> {
+fn producer_summary_from_states(states: &ProducerStates) -> Vec<ProducerSummaryEntry> {
     let mut summary: Vec<ProducerSummaryEntry> = states
         .iter()
         .map(
@@ -3962,6 +4032,7 @@ impl SegmentPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::producer_snapshot::ProducerSnapshot;
     use std::fs::{self, OpenOptions};
     use std::io::Seek;
     use tempfile::tempdir;
@@ -5356,6 +5427,130 @@ mod tests {
         ));
         assert_eq!(fs::metadata(&path).unwrap().len(), length);
         assert_eq!(segment.next_offset(), 44);
+    }
+
+    /// Limits wide enough for tests that fill a whole retry window.
+    fn window_config_v2() -> SegmentConfigV2 {
+        SegmentConfigV2 {
+            max_record_bytes: 1024,
+            max_group_bytes: 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
+            max_segment_records: 1_000_000,
+            index_stride: 1024,
+            chunk_size: 64 * 1024,
+        }
+    }
+
+    fn session_record(producer: Uuid, epoch: u64, sequence: u64) -> LogRecord {
+        record_v2(producer, epoch, sequence, &sequence.to_be_bytes())
+    }
+
+    fn append_session(segment: &mut ActiveSegment, producer: Uuid, epoch: u64, count: u64) {
+        for start in (0..count).step_by(500) {
+            let group: Vec<_> = (start..(start + 500).min(count))
+                .map(|sequence| session_record(producer, epoch, sequence))
+                .collect();
+            segment.append_group(&group, Durability::Buffered).unwrap();
+        }
+        segment.commit().unwrap();
+    }
+
+    fn frontier(segment: &ActiveSegment) -> ProducerSnapshot {
+        snapshot_of(&segment.producer_states, &segment.producer_epochs)
+    }
+
+    fn remembered(snapshot: &ProducerSnapshot) -> u64 {
+        let entries = snapshot.producers.values();
+        entries.map(|entry| entry.seen.len() as u64).sum()
+    }
+
+    /// The producer state a restart rebuilds from the segments is the state
+    /// the running writer holds, entry for entry, at every point: while the
+    /// window fills, after epochs push older ones out of it, across a roll,
+    /// and with a second producer interleaved. So a restarted replica and a
+    /// running one answer every retry alike (#727).
+    #[test]
+    fn producer_windows_rebuilt_at_recovery_equal_the_ones_kept_live() {
+        let directory = tempdir().unwrap();
+        let (one, two) = (Uuid::from_u128(33), Uuid::from_u128(34));
+        let path = |base| {
+            let name = format!("{}.active", segment_stem(base));
+            directory.path().join(name)
+        };
+        let base = descriptor_v2().base_offset;
+        let mut live =
+            ActiveSegment::create_v2(path(base), descriptor_v2(), window_config_v2()).unwrap();
+        for epoch in 1..=6 {
+            append_session(&mut live, one, epoch, 17_000);
+            append_session(&mut live, two, epoch, 1_300);
+            let recovered = ActiveSegment::recover(live.path()).unwrap();
+            assert!(
+                frontier(&recovered) == frontier(&live),
+                "recovery rebuilt another window after epoch {epoch}"
+            );
+            if epoch == 3 {
+                let successor_id = Uuid::from_u128(9);
+                live = roll_in(&Env::real(), live, successor_id).unwrap().1;
+                let recovered = ActiveSegment::recover(live.path()).unwrap();
+                assert!(frontier(&recovered) == frontier(&live), "after a roll");
+            }
+        }
+        let kept = remembered(&frontier(&live));
+        assert_eq!(kept, PRODUCER_SEQUENCE_WINDOW + 6 * 1_300);
+    }
+
+    /// A sidecar written before a producer's epochs shared one window
+    /// remembers more than this release keeps. It opens, an interrupted roll
+    /// of the earlier release is still repaired with it, it is left as it is
+    /// until its segment goes, and the next one written is within the bound.
+    #[test]
+    fn a_sidecar_that_remembers_every_epoch_in_full_opens_and_the_next_one_is_bounded() {
+        const OLD: u64 = 1_000;
+        const KEPT: u64 = 500;
+        const NEW: u64 = PRODUCER_SEQUENCE_WINDOW - KEPT;
+        let directory = tempdir().unwrap();
+        let producer = Uuid::from_u128(33);
+        let base = descriptor_v2().base_offset;
+        let name = format!("{}.active", segment_stem(base));
+        let path = directory.path().join(name);
+        let mut first =
+            ActiveSegment::create_v2(path, descriptor_v2(), window_config_v2()).unwrap();
+        append_session(&mut first, producer, 1, OLD);
+        append_session(&mut first, producer, 2, NEW);
+        let (_, successor) = roll_in(&Env::real(), first, Uuid::from_u128(9)).unwrap();
+        let paths = SegmentPaths::from_active(successor.path()).unwrap();
+        drop(successor);
+
+        let mut earlier = ProducerSnapshot::decode(&fs::read(&paths.producers).unwrap()).unwrap();
+        let old_epoch = earlier.producers.get_mut(&(producer, 1)).unwrap();
+        assert_eq!(old_epoch.seen.len() as u64, KEPT);
+        assert_eq!(old_epoch.record_count, OLD);
+        let forgotten = (0..OLD - KEPT).map(|sequence| {
+            let record = session_record(producer, 1, sequence);
+            crate::producer_snapshot::SnapshotSeen {
+                sequence,
+                offset: base + sequence,
+                content_hash: *record_content_hash(&record).as_bytes(),
+            }
+        });
+        old_epoch.seen = forgotten.chain(old_epoch.seen.clone()).collect();
+        let earlier = earlier.encode().unwrap();
+        fs::write(&paths.producers, &earlier).unwrap();
+        fs::remove_file(&paths.commit).unwrap();
+
+        let mut set = crate::SegmentSet::open_in(&Env::real(), directory.path())
+            .expect("the interrupted roll is repaired")
+            .expect("the range exists");
+        assert_eq!(set.next_offset(), base + OLD + NEW);
+        let next = session_record(producer, 2, NEW);
+        set.append_group_minting(&[next], Durability::Fsync)
+            .unwrap();
+        set.roll(Uuid::from_u128(10)).unwrap();
+
+        assert!(fs::read(&paths.producers).unwrap() == earlier);
+        let bounded = SegmentPaths::from_active(set.active().path()).unwrap();
+        let bounded = ProducerSnapshot::decode(&fs::read(bounded.producers).unwrap()).unwrap();
+        assert_eq!(remembered(&bounded), PRODUCER_SEQUENCE_WINDOW);
     }
 
     #[test]

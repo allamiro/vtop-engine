@@ -403,6 +403,21 @@ impl ProducerEpochJournal {
         Ok(())
     }
 
+    /// Record the epoch of a record a leader replicated, when it is the
+    /// producer's newest here. An older one is no stale session: the leader
+    /// refused those before they reached its log ([`Self::accept`]), and its
+    /// log is what a follower copies, in order. A follower that refills part
+    /// of its log, after a cut or when it is behind, meets a producer's
+    /// earlier epochs again with the newest already in this journal, and
+    /// refusing them would leave it behind for good (#727). What it admits
+    /// when it leads is unchanged, since the journal never goes back.
+    pub(crate) fn follow(&mut self, producer_id: Uuid, epoch: u64) -> BrokerResult<()> {
+        match self.accept(producer_id, epoch) {
+            Err(BrokerError::ProducerFenced { .. }) => Ok(()),
+            answer => answer,
+        }
+    }
+
     /// Whether an admission this journal gave `producer_id` at `epoch`
     /// earlier in the same flush still stands: the journal is writable and
     /// still at `left_at`, the epoch the flush's first pass left it at, which
