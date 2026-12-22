@@ -44,6 +44,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Callable
@@ -402,23 +403,37 @@ class ApiError(Exception):
     """The GitHub API could not be asked."""
 
 
+# Seconds to wait before each new attempt when GitHub fails to answer.
+RETRY_WAITS_S = (2, 5, 15)
+
+
 def github_fetch(path: str) -> dict | None:
-    """GET api.github.com/<path>; None on a 404. Other failures raise ApiError."""
+    """GET api.github.com/<path>; None on a 404. Other failures raise ApiError.
+
+    A server error or a failed connection is asked again after each of
+    RETRY_WAITS_S; an answer of 4xx is not, since it would not change."""
     req = urllib.request.Request(f"https://api.github.com/{path}",
                                  headers={"Accept": "application/vnd.github+json",
                                           "User-Agent": "check-component-status"})
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None
-        raise ApiError(f"GitHub API {path}: HTTP {e.code}") from None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-        raise ApiError(f"GitHub API {path}: {e}") from None
+    failure = ""
+    for wait in (*RETRY_WAITS_S, None):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            failure = f"HTTP {e.code}"
+            if e.code < 500:
+                break
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            failure = str(e)
+        if wait is not None:
+            time.sleep(wait)
+    raise ApiError(f"GitHub API {path}: {failure}")
 
 
 def open_criteria_refs(text: str) -> list[tuple[str, int, bool, int]]:

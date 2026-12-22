@@ -16,7 +16,9 @@ import pathlib
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "check-component-status.py"
 REPO = SCRIPT.parent.parent
@@ -398,6 +400,44 @@ class OpenCriteriaTests(unittest.TestCase):
         code, out = self.run_main(self.repo("#727."), "--onlin")
         self.assertEqual(code, 2, out)
         self.assertIn("usage", out)
+
+
+class GitHubFetch(unittest.TestCase):
+    """How github_fetch treats a GitHub that fails to answer."""
+
+    def fetch(self, *answers):
+        calls = []
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            answer = answers[len(calls) - 1]
+            if isinstance(answer, int):
+                raise urllib.error.HTTPError(req.full_url, answer, "x", None, None)
+            return io.BytesIO(answer)
+
+        with mock.patch.object(MOD.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(MOD.time, "sleep") as sleep:
+            try:
+                result = MOD.github_fetch("repos/a/b/issues/1")
+            except MOD.ApiError as e:
+                result = str(e)
+        return result, len(calls), [c.args[0] for c in sleep.call_args_list]
+
+    def test_a_server_error_is_asked_again(self):
+        self.assertEqual(self.fetch(503, b'{"state": "open"}'), ({"state": "open"}, 2, [2]))
+
+    def test_a_lasting_server_error_fails(self):
+        result, calls, waits = self.fetch(503, 502, 503, 503)
+        self.assertIn("HTTP 503", result)
+        self.assertEqual((calls, waits), (4, [2, 5, 15]))
+
+    def test_a_refusal_is_not_asked_again(self):
+        result, calls, waits = self.fetch(403)
+        self.assertIn("HTTP 403", result)
+        self.assertEqual((calls, waits), (1, []))
+
+    def test_a_missing_item_is_none(self):
+        self.assertEqual(self.fetch(404), (None, 1, []))
 
 
 if __name__ == "__main__":
