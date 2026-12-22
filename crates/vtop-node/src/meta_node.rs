@@ -305,6 +305,16 @@ pub(crate) async fn serve_on(
         result = admin_server.serve(admin_listener) => {
             Err(format!("admin server exited: {result:?}"))
         }
+        // A voter whose Raft core has stopped can do nothing until it is
+        // started again, and must not stay up (#727): it answered every read
+        // with an error that names no other node, and a client that was
+        // asking it kept asking it. A closed port makes that client move on.
+        cause = node.consensus.stopped() => {
+            let stopped = raft_stopped(config.node_id, &config.data_dir, &cause);
+            // For as long as a co-located data role takes to drain.
+            observability.gate.mark_not_ready(stopped.clone());
+            Err(stopped)
+        }
         () = wait_for_shutdown(shutdown) => {
             // An orderly stop (#280). Raft state is durable on every apply,
             // so there is nothing to flush: dropping the listeners is the
@@ -313,6 +323,19 @@ pub(crate) async fn serve_on(
             Ok(())
         }
     }
+}
+
+/// What a metadata node says when it ends because its Raft core stopped: the
+/// cause, and what to do about it.
+fn raft_stopped(node_id: u64, data_dir: &std::path::Path, cause: &str) -> String {
+    format!(
+        "metadata node {node_id} stops: its Raft core ended on an error it cannot continue from \
+         ({cause}). The other voters go on without it while they have a quorum. If the disk of {} \
+         is full, free space; the supervisor restarts the node, and without one, start it by hand. \
+         For any other cause, and when it stops again after a restart, follow the runbook of the \
+         alert VtopMetaRaftStopped",
+        data_dir.display()
+    )
 }
 
 /// Resolve only when the process-wide shutdown flag flips (#280); a dropped

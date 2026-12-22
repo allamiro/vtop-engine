@@ -167,7 +167,8 @@ pub async fn run(
     .await
 }
 
-/// Run both roles until one stops, and end with it.
+/// Run both roles until one stops, then stop the other in order and end with
+/// the first one's result.
 ///
 /// `shutdown` is the process's own stop signal. It reaches the data role as
 /// `data_shutdown`; `meta_shutdown` follows once the data role has drained,
@@ -191,6 +192,25 @@ async fn share_fate(
         result = &mut meta_role => {
             // The metadata role can only exit on a fault now — its shutdown
             // channel has not fired — so this is the shared-fate arm.
+            //
+            // The data role is stopped in order rather than dropped (#727):
+            // it hands its leases back through the metadata peers it is
+            // configured with, so the ranges move without waiting for a
+            // deadline. Where it cannot — no `admin_peers`, or the voters
+            // are still electing the leader this node was — the leases lapse
+            // as they do after a kill. Nothing here may keep the process up:
+            // the wait is bounded and its outcome is only reported.
+            let _ = data_shutdown.send(true);
+            match tokio::time::timeout(drain, data_role).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("the data role did not stop cleanly with the metadata role: {error}");
+                }
+                Err(_) => eprintln!(
+                    "the data role did not stop within {drain:?} of the metadata role; its leases \
+                     lapse on their deadline"
+                ),
+            }
             result.map_err(|error| format!("metadata role exited: {error}"))?;
             Err("metadata role exited unexpectedly without an error".to_owned())
         }
