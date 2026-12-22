@@ -1423,7 +1423,9 @@ Short procedures now; expand into a full ops runbook before go-live.
   ordinal at a time (`kubectl patch statefulset <meta> -p
   '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":N}}}}'`), and
   before each step check with `vtopctl meta status` against the replaced
-  voter that its `last_applied` index has reached the leader's. Upgrade from
+  voter that its `last_applied` index has reached the leader's (use a client
+  configuration without `peers`, or compare `node_id`: another voter can
+  answer for one that does not). Upgrade from
   the immediately preceding release only, and never downgrade. Mixed releases are safe while they run: the leader refuses any
   command kind above the cluster's metadata feature level, so nothing an
   older voter cannot decode enters the log. Once EVERY voter runs the new

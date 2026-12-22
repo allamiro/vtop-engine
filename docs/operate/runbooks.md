@@ -465,7 +465,8 @@ metadata node 1 stops: its Raft core ended on an error it cannot continue from (
 ```
 
 Then the free space on that directory, and `vtopctl meta status` against
-another voter: is there a leader, and how many voters answer?
+another voter: is there a leader, and how many voters answer? Ask each one with a
+client configuration without `peers`, or compare the `node_id` in the answer.
 
 **What to do.**
 

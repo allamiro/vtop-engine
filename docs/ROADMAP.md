@@ -2121,6 +2121,25 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     Before, it appended the change and waited.
   - No config key, schema marker or wire frame changes.
 
+- **A data node leaves a metadata voter that does not serve it (#727).** A
+  metadata client kept asking the voter that answered it last, and only a
+  refused connection or a redirect made it move. A metadata leader that hung,
+  whose Raft core had stopped or that had lost its quorum could so keep the
+  lease agents of healthy nodes from renewing, although the other voters had
+  elected a new leader. v0.12.3 made a voter whose core stops end its process;
+  now the client also goes on by itself: at once after an error, and after a
+  fifth of `renew_interval_ms`, at most one second, without an answer, while
+  it still takes a late one. It needs `lease.admin_peers` to name the other
+  voters. When no voter has served a node for a whole lease duration, it pauses
+  up to 3 seconds between requests. `vtopctl` gives up on a voter after 10
+  seconds instead of never, except for bootstrap and membership changes, and
+  says so when a change may or may not have been applied. With `peers`
+  configured, `vtopctl meta status` can be answered by another voter than
+  `endpoint`: compare `node_id` when you check one in particular
+  ([Cluster plane](deploy/cluster-plane.md)). New metric:
+  `vtop_meta_client_voter_changes_total{reason}`. No config key, stored format
+  or wire frame changes.
+
 - **A range nobody can lead stops growing the metadata state, from feature
   level 11 (#727).** Every new leader epoch leaves a transition record in every
   metadata node's memory and in every snapshot, and none was ever removed: a

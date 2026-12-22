@@ -3178,6 +3178,11 @@ impl Promoter {
     }
 }
 
+/// How often in one call a lease request that waited too long on its way is
+/// made again. Each time costs one more voter that hangs, and with four such
+/// voters nobody has a majority; the call's budget ends it earlier.
+const LEASE_REQUESTS_MADE_AGAIN: usize = 4;
+
 /// The least the agent waits between rounds, however long the last one took, so
 /// a run of slow rounds cannot spin.
 const MIN_ROUND_PAUSE: Duration = Duration::from_millis(50);
@@ -4568,6 +4573,32 @@ impl LeaseAgent {
         }
     }
 
+    /// Propose a lease request, made by `request` with its own time and id.
+    ///
+    /// The leader refuses a request that is too old, and waiting for a voter
+    /// that hangs makes it so; then a new one is made at once, within the same
+    /// budget (#727). The first may still be applied later, and changes
+    /// nothing then: a renewal never moves a deadline back or an epoch
+    /// forward, and of two grants for one range generation metadata takes one.
+    /// If that is the first, this returns the refusal of the second, and the
+    /// next round reads this node as the holder.
+    async fn propose_lease(
+        &self,
+        what: &str,
+        request: impl Fn(CommandEnvelope) -> MetadataCommand,
+    ) -> Result<vtop_meta::AdminProposeResponse, String> {
+        self.bounded(what, async {
+            for _ in 0..LEASE_REQUESTS_MADE_AGAIN {
+                match self.admin.propose(request(envelope())).await {
+                    Err(vtop_meta::transport::TransportError::TooLate(_)) => {}
+                    answer => return answer,
+                }
+            }
+            self.admin.propose(request(envelope())).await
+        })
+        .await
+    }
+
     /// One round. Returns how long to wait before the next.
     async fn step(&mut self) -> Result<Duration, String> {
         let _round = self.round_clock.open(self.rpc_deadline());
@@ -5002,18 +5033,18 @@ impl LeaseAgent {
     }
 
     async fn acquire(&self, expected_range_generation: u64) -> Result<Option<u64>, String> {
+        let lease_duration_ms = duration_ms(self.config.lease_duration)?;
         let response = self
-            .bounded(
-                "propose acquire",
-                self.admin.propose(MetadataCommand::AcquireRangeLease {
-                    env: envelope(),
+            .propose_lease("propose acquire", |env| {
+                MetadataCommand::AcquireRangeLease {
+                    env,
                     topic_uuid: self.topic_uuid,
                     range_uuid: self.range_uuid,
                     holder_node_uuid: self.node_uuid,
                     expected_range_generation,
-                    lease_duration_ms: duration_ms(self.config.lease_duration)?,
-                }),
-            )
+                    lease_duration_ms,
+                }
+            })
             .await?;
         Ok(match response.response {
             MetadataResponse::LeaseGranted { fencing_epoch } => Some(fencing_epoch),
@@ -5040,18 +5071,16 @@ impl LeaseAgent {
     }
 
     async fn renew(&self, fencing_epoch: u64) -> Result<bool, String> {
+        let lease_duration_ms = duration_ms(self.config.lease_duration)?;
         let response = self
-            .bounded(
-                "propose renew",
-                self.admin.propose(MetadataCommand::RenewRangeLease {
-                    env: envelope(),
-                    topic_uuid: self.topic_uuid,
-                    range_uuid: self.range_uuid,
-                    holder_node_uuid: self.node_uuid,
-                    expected_fencing_epoch: fencing_epoch,
-                    lease_duration_ms: duration_ms(self.config.lease_duration)?,
-                }),
-            )
+            .propose_lease("propose renew", |env| MetadataCommand::RenewRangeLease {
+                env,
+                topic_uuid: self.topic_uuid,
+                range_uuid: self.range_uuid,
+                holder_node_uuid: self.node_uuid,
+                expected_fencing_epoch: fencing_epoch,
+                lease_duration_ms,
+            })
             .await?;
         Ok(matches!(
             response.response,

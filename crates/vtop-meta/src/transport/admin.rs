@@ -8,6 +8,10 @@ use super::authz::{AdminAuthorizer, AdminIdentity, Refusal};
 use super::limit::{ConnectionLimit, DEFAULT_MAX_ADMIN_CONNECTIONS};
 use super::maybe_tls::{judge_dialect, tls_handshake_hint, DialectVerdict, MaybeTls};
 use super::tls::{server_name, TlsMaterial};
+use super::voters::{
+    self, voter_cannot_serve, PassedOver, Repeat, VoterChange, VoterChangeHook, VoterPace, Voters,
+    ANSWER_DEADLINE,
+};
 use super::wire::{
     read_frame, write_frame, AdminAddLearnerRequest, AdminChangeMembershipRequest,
     AdminClusterChange, AdminClusterChangeRequest, AdminError, AdminInitRequest,
@@ -1185,10 +1189,13 @@ pub struct AdminClient {
     /// use, or plaintext would still need a certificate to start.
     connector: Option<TlsConnector>,
     candidates: Vec<AdminCandidate>,
-    /// Index of the candidate that last answered as leader. Steady state is
-    /// therefore one round trip, not a scan: leadership changes rarely, so
-    /// remembering the answer is what keeps this from taxing every request.
-    preferred: std::sync::atomic::AtomicUsize,
+    /// Which candidate is asked first, and what is known about the others.
+    /// Steady state is one round trip, not a scan: leadership changes rarely,
+    /// so remembering who answered is what keeps this from taxing every
+    /// request.
+    voters: Mutex<Voters>,
+    /// Told when another candidate becomes the one asked first (#727).
+    on_voter_change: Option<VoterChangeHook>,
     /// How many redirects this client has actually followed.
     ///
     /// Observable on purpose. A caller that wants to know its configured
@@ -1197,6 +1204,9 @@ pub struct AdminClient {
     /// leadership can invalidate between the snapshot and the request. A test
     /// asserting redirect support needs the same thing, for the same reason.
     redirects: std::sync::atomic::AtomicUsize,
+    /// Whether the first candidate, the configured endpoint, itself said that
+    /// it does not lead.
+    first_redirected: std::sync::atomic::AtomicBool,
     /// Where each candidate is now, and whether that is still believed.
     ///
     /// Index-aligned with `candidates`, and it is where a refreshed address
@@ -1204,6 +1214,191 @@ pub struct AdminClient {
     /// forget it — the next request would dial the configured address again
     /// and pay the connect timeout to rediscover the same thing (review).
     resolutions: Mutex<Vec<Resolution>>,
+    /// Answers in place of the network, in the test that needs a clock of its
+    /// own.
+    #[cfg(test)]
+    answers: Option<Answers>,
+}
+
+/// What [`AdminClient::attempt`] comes to for a candidate and a request.
+#[cfg(test)]
+type Answers = Box<
+    dyn Fn(
+            usize,
+            &VtpmFrame,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<VtpmFrame, NoFrame>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// An attempt at one candidate that brought no frame.
+struct NoFrame {
+    /// Whether the request had been handed to the connection by then, so that
+    /// the candidate may have acted on it.
+    sent: bool,
+    error: TransportError,
+}
+
+/// What asking one candidate comes to; `None` when [`ANSWER_DEADLINE`]
+/// passed first.
+type Answer = Option<Result<VtpmFrame, NoFrame>>;
+
+/// One candidate that was sent the request and has not answered yet.
+///
+/// Dropping it before it answered - the caller's deadline cancelled the
+/// request, or another candidate was faster - tells the client how long it
+/// was waited for. Only a drop sees a cancellation: code after the await does
+/// not run (#727).
+struct Asked<'a> {
+    client: &'a AdminClient,
+    index: usize,
+    since: tokio::time::Instant,
+    /// Whether another candidate, or a pause, came before this one, so that
+    /// the request is older than it would otherwise be.
+    late: bool,
+    answered: bool,
+    answer: std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        if let Ok(mut voters) = self.client.voters.lock() {
+            voters.went_unanswered(self.index, self.since.elapsed());
+        }
+    }
+}
+
+/// The first of `asked` to finish, taken out of the list: which candidate it
+/// is, whether it was asked late, and what it said. Waits forever on an empty
+/// list.
+async fn first_answer(asked: &mut Vec<Asked<'_>>) -> (usize, bool, Answer) {
+    std::future::poll_fn(|cx| {
+        for slot in 0..asked.len() {
+            let polled = std::future::Future::poll(asked[slot].answer.as_mut(), cx);
+            if let std::task::Poll::Ready(answer) = polled {
+                let mut done = asked.remove(slot);
+                done.answered = answer.is_some();
+                return std::task::Poll::Ready((done.index, done.late, answer));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Which candidates one request was put to, by index into the candidate list.
+///
+/// A record of WHO, not a counter. Counting attempts bounds the work but does
+/// not guarantee coverage, and the difference is a real failure: during an
+/// election two followers can hold stale views of each other, so A names B and
+/// B names A, and a counted walk spends its whole budget bouncing between them
+/// — never asking the third candidate that IS the leader and configured in the
+/// same list. The request then fails for want of trying, which is the very
+/// outage this exists to prevent.
+struct Walk {
+    /// Was asked itself.
+    asked: Vec<bool>,
+    /// Another entry that seems to be the same voter was asked, and no redirect
+    /// has named this one since. An address is no proof of who is there, so an
+    /// entry that is named is asked after all.
+    covered: Vec<bool>,
+    /// Has redirected, so its first answer is in.
+    redirected: Vec<bool>,
+    /// Has redirected, and was not put up to be asked again since.
+    waits: Vec<bool>,
+    /// Is to be asked again.
+    again: Vec<bool>,
+}
+
+impl Walk {
+    fn over(candidates: usize) -> Self {
+        Self {
+            asked: vec![false; candidates],
+            covered: vec![false; candidates],
+            redirected: vec![false; candidates],
+            waits: vec![false; candidates],
+            again: vec![false; candidates],
+        }
+    }
+
+    /// `index` redirected, to `named` if that is a candidate.
+    fn note_redirect(&mut self, index: usize, named: Option<usize>) {
+        self.redirected[index] = true;
+        self.waits[index] = true;
+        if let Some(named) = named {
+            self.covered[named] = false;
+        }
+    }
+
+    fn ask_all_again(&mut self) {
+        for (again, waits) in self.again.iter_mut().zip(&mut self.waits) {
+            *again |= std::mem::take(waits);
+        }
+    }
+
+    /// Whether anybody may be asked again: only while a first answer is
+    /// pending. It is what ends a request.
+    fn may_ask_again(&self, pending: &[Asked<'_>]) -> bool {
+        pending.iter().any(|asked| !self.redirected[asked.index])
+    }
+}
+
+/// What a request that no candidate served is answered with: the failure that
+/// says most, and the later one of two that say as much.
+#[derive(Default)]
+struct Failure(Option<(u8, TransportResult<(usize, VtpmFrame)>)>);
+
+impl Failure {
+    const UNREACHABLE: u8 = 0;
+    const NOT_LEADER: u8 = 1;
+    const ERROR_ANSWER: u8 = 2;
+    /// A proposal that may have been applied: the one thing its caller must
+    /// not be told otherwise.
+    const FATE_UNKNOWN: u8 = 3;
+
+    fn fate_is_known(&self) -> bool {
+        !matches!(&self.0, Some((Self::FATE_UNKNOWN, _)))
+    }
+
+    fn note(&mut self, says: u8, result: TransportResult<(usize, VtpmFrame)>) {
+        if self.0.as_ref().is_none_or(|(said, _)| *said <= says) {
+            self.0 = Some((says, result));
+        }
+    }
+
+    /// `endpoint` refused a proposal: every voter would, and nothing was
+    /// proposed there. That is the answer, unless another candidate had the
+    /// same proposal and its fate is unknown: then both are said.
+    fn refused(&mut self, endpoint: SocketAddr, message: &str, answer: (usize, VtpmFrame)) {
+        match &mut self.0 {
+            Some((Self::FATE_UNKNOWN, Err(TransportError::Protocol(unknown)))) => {
+                unknown.push_str(&format!("; {endpoint} refused it: {message}"));
+            }
+            _ => self.note(Self::ERROR_ANSWER, Ok(answer)),
+        }
+    }
+}
+
+/// Counts a request that ended without having been served, however it ended:
+/// a caller's deadline cancels it, and only a drop sees that.
+struct Unserved<'a> {
+    client: &'a AdminClient,
+    served: bool,
+}
+
+impl Drop for Unserved<'_> {
+    fn drop(&mut self) {
+        if self.served {
+            return;
+        }
+        if let Ok(mut voters) = self.client.voters.lock() {
+            voters.went_unserved();
+        }
+    }
 }
 
 /// Clears a candidate's in-flight lookup flag however the lookup ends.
@@ -1294,6 +1489,11 @@ const RERESOLVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 /// so a resolver that stalls must not be able to consume it (review).
 const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long one candidate may take to answer a question put to it alone: the
+/// walks past a node that predates a request, which only a tier of mixed
+/// releases needs.
+const SIDE_QUESTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl AdminClient {
     pub fn new(
         material: TlsMaterial,
@@ -1383,11 +1583,32 @@ impl AdminClient {
             .collect();
         Ok(Self {
             connector,
+            voters: Mutex::new(Voters::new(
+                candidates.len(),
+                VoterPace::default(),
+                tokio::time::Instant::now(),
+            )),
+            on_voter_change: None,
             candidates,
-            preferred: std::sync::atomic::AtomicUsize::new(0),
             redirects: std::sync::atomic::AtomicUsize::new(0),
+            first_redirected: std::sync::atomic::AtomicBool::new(false),
             resolutions: Mutex::new(resolutions),
+            #[cfg(test)]
+            answers: None,
         })
+    }
+
+    /// Call `hook` each time this client starts asking another voter first,
+    /// with the reason it left the one before (#727).
+    pub fn on_voter_change(mut self, hook: VoterChangeHook) -> Self {
+        self.on_voter_change = Some(hook);
+        self
+    }
+
+    /// Be as patient as `pace` says instead of [`VoterPace::default`].
+    pub fn paced(self, pace: VoterPace) -> Self {
+        self.voters.lock().expect("voters").set_pace(pace);
+        self
     }
 
     pub async fn status(&self) -> TransportResult<AdminStatusResponse> {
@@ -1534,19 +1755,15 @@ impl AdminClient {
         }
     }
 
-    /// Start the next request at the candidate after the preferred one.
+    /// Start the next request at the candidate after the one that served last,
+    /// unless this client has left that one already, because it was silent.
     ///
     /// For a caller whose request was CANCELLED at its own deadline (#634
-    /// review): the preferred candidate moves only on an answer, so an
-    /// endpoint that accepts and then never answers would be asked first by
-    /// every later request, and a caller that always times out there would
-    /// never reach the healthy members listed after it.
+    /// review), which can be too short for this client to call the candidate
+    /// silent, and for one that got an answer it cannot use, as from a node
+    /// that predates the request.
     pub fn prefer_next_candidate(&self) {
-        use std::sync::atomic::Ordering;
-        let candidates = self.candidates.len();
-        let current = self.preferred.load(Ordering::Relaxed);
-        self.preferred
-            .store((current % candidates + 1) % candidates, Ordering::Relaxed);
+        self.voters.lock().expect("voters").prefer_next();
     }
 
     /// Linearizable read of the cluster's feature level and, with
@@ -1636,6 +1853,10 @@ impl AdminClient {
         if !matches!(&refusal, Err(error) if predates(error)) {
             return refusal;
         }
+        if let Err(error) = &refusal {
+            // Not the voter for this request, if another one serves it.
+            self.pass_over(first, PassedOver::Error, error.to_string());
+        }
         let candidates = self.candidates.len();
         let mut asked = vec![false; candidates];
         asked[first] = true;
@@ -1643,7 +1864,7 @@ impl AdminClient {
         let mut unanswered: Option<TransportError> = None;
         while let Some(index) = next {
             asked[index] = true;
-            match self.attempt(index, &request).await {
+            match self.ask_alone(index, &request).await {
                 Ok(frame) => match redirect_of(&frame) {
                     Some(hint) => {
                         let named = hint
@@ -1663,7 +1884,7 @@ impl AdminClient {
                             if answer.is_ok() {
                                 // Prefer the member that could answer, not
                                 // the one that refused.
-                                self.preferred.store(index, Ordering::Relaxed);
+                                self.served(index);
                                 self.answered(index);
                             }
                             return answer;
@@ -1737,7 +1958,7 @@ impl AdminClient {
                         }));
                     };
                     asked[index] = true;
-                    match self.attempt(index, &request).await {
+                    match self.ask_alone(index, &request).await {
                         Ok(frame) => (index, frame),
                         Err(error) => {
                             unresolved = Some(error);
@@ -1758,7 +1979,7 @@ impl AdminClient {
                     self.redirects
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     asked[leader] = true;
-                    match self.attempt(leader, &request).await {
+                    match self.ask_alone(leader, &request).await {
                         Ok(frame) => next = Some((leader, frame)),
                         Err(error) => unresolved = Some(error),
                     }
@@ -1797,7 +2018,7 @@ impl AdminClient {
                             )));
                             if let Some(leader) = follow(status.current_leader, &asked) {
                                 asked[leader] = true;
-                                match self.attempt(leader, &request).await {
+                                match self.ask_alone(leader, &request).await {
                                     Ok(frame) => next = Some((leader, frame)),
                                     Err(error) => unresolved = Some(error),
                                 }
@@ -1829,7 +2050,7 @@ impl AdminClient {
         range_uuid: uuid::Uuid,
     ) -> TransportResult<()> {
         let frame = self
-            .attempt(
+            .ask_alone(
                 index,
                 &VtpmFrame {
                     kind: KIND_ADMIN_READ_RANGE_LEASE_REQ,
@@ -1856,7 +2077,7 @@ impl AdminClient {
     /// The status of ONE candidate, not whichever answers first.
     async fn status_of(&self, index: usize) -> TransportResult<AdminStatusResponse> {
         let frame = self
-            .attempt(
+            .ask_alone(
                 index,
                 &VtpmFrame {
                     kind: KIND_ADMIN_STATUS_REQ,
@@ -2027,11 +2248,25 @@ impl AdminClient {
     /// and chasing a leader that does not exist yet would be worse than asking
     /// around.
     ///
-    /// Bounded by the number of candidates, so a cluster mid-election cannot
-    /// turn one request into an unbounded chase. The last redirect is what gets
-    /// returned if they all refuse, because "none of these is the leader" is the
-    /// useful message — not a connection error from whichever one happened to
-    /// be tried last.
+    /// The same goes for a candidate that cannot be reached, one that answers
+    /// that it cannot serve (its Raft core stopped, or it leads without a
+    /// quorum), and one that says nothing for [`VoterPace::silent_after`]: that
+    /// one is still listened to, and the next is asked beside it (#727). Until then
+    /// any answer that was not a redirect was final and made its sender the
+    /// first to be asked next time, so a client stayed with a leader whose
+    /// core had stopped; and one that never answered took the whole budget of
+    /// every request. [`Repeat`] says which requests may be sent twice.
+    ///
+    /// Neither a cluster mid-election nor voters that name each other can turn
+    /// one request into an unbounded chase: every candidate is asked once, and
+    /// those that redirected are asked again only while another one's first
+    /// answer is pending, at intervals of `silent_after` or more. The loop says
+    /// what that comes to. After a long time in which nobody could serve, the
+    /// next request waits a little first ([`super::voters`]).
+    ///
+    /// When nobody serves it, the failure that says most is returned: "none of
+    /// these is the leader" rather than a connection error from whichever one
+    /// happened to be tried last.
     async fn round_trip(&self, request: VtpmFrame) -> TransportResult<VtpmFrame> {
         self.round_trip_indexed(request)
             .await
@@ -2040,97 +2275,391 @@ impl AdminClient {
 
     /// [`Self::round_trip`], also naming WHICH candidate gave the answer.
     async fn round_trip_indexed(&self, request: VtpmFrame) -> TransportResult<(usize, VtpmFrame)> {
-        use std::sync::atomic::Ordering;
+        let repeat = if request.kind == KIND_ADMIN_PROPOSE_REQ {
+            Repeat::Proposal
+        } else if is_write(request.kind) {
+            Repeat::Once
+        } else {
+            Repeat::Read
+        };
+        let pace = self.voters.lock().expect("voters").pace();
+        let (mut current, failed_before, mut late) = self.wait_out_pause().await;
+        let mut unserved = Unserved {
+            client: self,
+            served: false,
+        };
+        let mut walk = Walk::over(self.candidates.len());
+        let mut asked: Vec<Asked<'_>> = Vec::new();
+        let mut failure = Failure::default();
+        let mut next = Some(current);
+        // Who refused a proposal: then no further voter gets it, and only
+        // those that already have it are waited for.
+        let mut refused_by: Option<usize> = None;
+        let mut ask_beside_at = tokio::time::Instant::now();
+        let mut ask_again_at = ask_beside_at;
 
-        let mut index = self.preferred.load(Ordering::Relaxed) % self.candidates.len();
-        // VISITED, not a counter. Counting attempts bounds the work but does not
-        // guarantee coverage, and the difference is a real failure: during an
-        // election two followers can hold stale views of each other, so A names
-        // B and B names A. Following those hints alternates A→B→A and burns the
-        // whole budget without ever contacting C — which may be the leader,
-        // configured in the same list. The request then fails for want of
-        // trying, which is the very outage this exists to prevent.
-        let mut visited = vec![false; self.candidates.len()];
-        let mut last_error: Option<TransportError> = None;
-
-        while let Some(current) = self.next_unvisited(index, &visited) {
-            index = current;
-            visited[index] = true;
-            let candidate = &self.candidates[index];
-            match self.attempt(index, &request).await {
-                Ok(frame) => {
-                    // A frame is not automatically success: a non-leader
-                    // answers with KIND_ADMIN_ERROR, and the redirect inside it
-                    // is the whole point of this loop.
-                    if let Some(hint) = redirect_of(&frame) {
-                        // Remember nothing on a redirect — this candidate just
-                        // told us it is the wrong one. Steer to the node it
-                        // named only if that node is still unvisited; otherwise
-                        // fall through to the next one that is, so a bouncing
-                        // pair cannot trap the walk.
-                        let named = hint
-                            .leader
-                            .and_then(|leader| self.index_of(leader))
-                            .filter(|found| !visited[*found]);
-                        last_error = Some(TransportError::NotLeader {
-                            message: format!(
-                                "{} is not the metadata leader{}",
-                                candidate.endpoint,
-                                match hint.leader {
-                                    Some(id) => format!("; it named node {id}"),
-                                    None => "; and knows of no leader".to_owned(),
-                                }
-                            ),
-                            leader: hint.leader,
-                        });
-                        self.redirects.fetch_add(1, Ordering::Relaxed);
-                        index = named.unwrap_or(index);
-                        continue;
-                    }
-                    self.preferred.store(index, Ordering::Relaxed);
-                    // A NON-REDIRECT ANSWER CLEARS THE STALENESS; A REDIRECT
-                    // DOES NOT. Review has moved this line three times, so
-                    // here is the invariant rather than another preference.
-                    //
-                    // A redirect is structurally the one response that carries
-                    // no information about WHO answered: it names the leader,
-                    // not the responder. So an address that has been reassigned
-                    // to a different member — plaintext, or a shared SAN —
-                    // answers a redirect perfectly well, and treating that as
-                    // proof freezes the wrong address in place forever. Every
-                    // other answer came back from the endpoint we selected, for
-                    // the operation we asked it.
-                    //
-                    // The cost is real and bounded: a candidate that keeps
-                    // redirecting is looked up again once per throttle
-                    // interval. In steady state `preferred` is the leader and
-                    // answers directly, so this is paid during a leadership
-                    // change, which is when being right about addresses
-                    // matters most.
-                    if let Some(resolution) =
-                        self.resolutions.lock().expect("resolutions").get_mut(index)
-                    {
-                        resolution.stale = false;
-                    }
-                    return Ok((index, frame));
+        // WHAT ENDS THIS LOOP. Every entry is asked for the first time once.
+        // One that redirected is asked again only while the first answer of
+        // another is pending ([`Self::next_to_ask`]), and no answer is waited
+        // for longer than ANSWER_DEADLINE. Two voters that are slow to redirect
+        // could otherwise keep each other's request going for ever, for a
+        // caller that has no deadline of its own.
+        //
+        // The longest it takes, with n entries: the first answers are over
+        // after (n - 1) * silent_after + ANSWER_DEADLINE, and what was asked
+        // again until then within another ANSWER_DEADLINE: 22 s for three
+        // voters at the default pace. A voter that is listed twice can be in
+        // the way of its second entry for all of that time, and that one's
+        // answer and what is asked beside it come on top: at most
+        // (n - 1) * silent_after + 4 * ANSWER_DEADLINE, 43 s for three voters
+        // and the second entry. [`Repeat::Once`] has no such bound: it is sent
+        // to no voter twice, and waits for its answer.
+        loop {
+            if refused_by.is_some() {
+                next = None;
+            }
+            if let Some(index) = next.take() {
+                current = index;
+                self.note_asked(&mut walk, index);
+                asked.push(self.ask(index, &request, repeat, late));
+                late = true;
+                let now = tokio::time::Instant::now();
+                let voters = self.voters.lock().expect("voters");
+                ask_beside_at = now + pace.silent_after;
+                ask_again_at = now + voters.ask_again_after(voters::random());
+            }
+            if asked.is_empty() {
+                break;
+            }
+            let ask_more = if refused_by.is_some() || repeat == Repeat::Once {
+                None
+            } else if self.next_to_ask(&walk, &asked, current, None).is_some() {
+                Some(ask_beside_at)
+            } else if walk.may_ask_again(&asked) && walk.waits.contains(&true) {
+                Some(ask_again_at)
+            } else {
+                None
+            };
+            let answered = tokio::select! {
+                biased;
+                answered = first_answer(&mut asked) => Some(answered),
+                () = tokio::time::sleep_until(ask_more.unwrap_or(ask_beside_at)),
+                    if ask_more.is_some() => None,
+            };
+            let Some((index, was_late, answer)) = answered else {
+                for silent in &asked {
+                    let detail = format!("no answer in {:.1?}", silent.since.elapsed());
+                    self.pass_over(silent.index, PassedOver::NoAnswer, detail);
                 }
+                next = self.next_to_ask(&walk, &asked, current, None).or_else(|| {
+                    // Everybody else redirected: one may lead by now.
+                    walk.ask_all_again();
+                    self.next_to_ask(&walk, &asked, current, None)
+                });
+                continue;
+            };
+            let endpoint = self.endpoint_of(index);
+            let frame = match answer {
+                Some(Ok(frame)) => frame,
                 // An unreachable candidate is worth moving past for the same
                 // reason as a redirect: one node being down must not make the
                 // cluster unusable when the others can answer.
-                Err(error) => last_error = Some(error),
+                Some(Err(NoFrame { sent, error })) => {
+                    self.heard_from(index);
+                    self.pass_over(index, PassedOver::Unreachable, error.to_string());
+                    // A connection that broke with the request on it says
+                    // nothing about what became of the request.
+                    let broke =
+                        sent && matches!(error, TransportError::Io(_) | TransportError::Closed);
+                    match repeat {
+                        // No second voter could tell that it has it already.
+                        Repeat::Once if broke => {
+                            return Err(TransportError::Protocol(format!(
+                                "the connection to {endpoint} broke after the request was sent \
+                                 ({error}); the change may have started. Look at `vtopctl meta \
+                                 status` before you ask for it again"
+                            )));
+                        }
+                        Repeat::Proposal if broke => {
+                            let broke = format!("the connection to {endpoint} broke ({error})");
+                            failure.note(Failure::FATE_UNKNOWN, Err(fate_unknown(&broke)));
+                        }
+                        _ => failure.note(Failure::UNREACHABLE, Err(error)),
+                    }
+                    next = self.next_to_ask(&walk, &asked, current, None);
+                    continue;
+                }
+                None => {
+                    let silent = format!("{endpoint} gave no answer within {ANSWER_DEADLINE:?}");
+                    self.pass_over(index, PassedOver::NoAnswer, silent.clone());
+                    if repeat == Repeat::Proposal {
+                        failure.note(Failure::FATE_UNKNOWN, Err(fate_unknown(&silent)));
+                    } else {
+                        let error = TransportError::Protocol(silent);
+                        failure.note(Failure::UNREACHABLE, Err(error));
+                    }
+                    next = self.next_to_ask(&walk, &asked, current, None);
+                    continue;
+                }
+            };
+            self.heard_from(index);
+            // A frame is not automatically success: a non-leader answers with
+            // KIND_ADMIN_ERROR, and the redirect inside it is the whole point
+            // of this loop.
+            if let Some(hint) = redirect_of(&frame) {
+                // Remember nothing on a redirect — this candidate just told us
+                // it is the wrong one. Steer to the node it named if that one
+                // may be asked; otherwise go on to the next one that may, so a
+                // bouncing pair cannot trap the walk.
+                let named = hint.leader.and_then(|leader| self.index_of(leader));
+                walk.note_redirect(index, named);
+                next = self.next_to_ask(&walk, &asked, current, named);
+                if index == 0 {
+                    self.first_redirected
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let message = format!(
+                    "{endpoint} is not the metadata leader{}",
+                    match hint.leader {
+                        Some(id) => format!("; it named node {id}"),
+                        None => "; and knows of no leader".to_owned(),
+                    }
+                );
+                self.pass_over(index, PassedOver::NotLeader, message.clone());
+                failure.note(
+                    Failure::NOT_LEADER,
+                    Err(TransportError::NotLeader {
+                        message,
+                        leader: hint.leader,
+                    }),
+                );
+                self.redirects
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
             }
+            // A NON-REDIRECT ANSWER CLEARS THE STALENESS; A REDIRECT DOES NOT.
+            // Review has moved this line three times, so here is the invariant
+            // rather than another preference.
+            //
+            // A redirect is structurally the one response that carries no
+            // information about WHO answered: it names the leader, not the
+            // responder. So an address that has been reassigned to a different
+            // member — plaintext, or a shared SAN — answers a redirect
+            // perfectly well, and treating that as proof freezes the wrong
+            // address in place forever. Every other answer came back from the
+            // endpoint we selected, for the operation we asked it.
+            //
+            // The cost is real and bounded: a candidate that keeps redirecting
+            // is looked up again once per throttle interval. In steady state
+            // the first one asked is the leader and answers directly, so this
+            // is paid during a leadership change, which is when being right
+            // about addresses matters most.
+            self.answered(index);
+            if let Some(message) = error_of(&frame) {
+                if voter_cannot_serve(repeat, &message) {
+                    self.pass_over(index, PassedOver::Error, message.clone());
+                    if repeat == Repeat::Proposal {
+                        // It may have been written before the core stopped or
+                        // the quorum was lost.
+                        let said = format!("{endpoint} answered \"{message}\"");
+                        failure.note(Failure::FATE_UNKNOWN, Err(fate_unknown(&said)));
+                    } else {
+                        failure.note(Failure::ERROR_ANSWER, Ok((index, frame)));
+                    }
+                    next = self.next_to_ask(&walk, &asked, current, None);
+                    continue;
+                }
+                // The leader refused a lease request for its age, and the age
+                // comes from waiting for somebody else. The caller can make a
+                // new one now; the silent voter's answer is not worth the rest
+                // of the caller's time. This voter judged it as the leader.
+                if was_late
+                    && repeat == Repeat::Proposal
+                    && crate::raft::consensus::refused_as_behind(&message)
+                {
+                    unserved.served = true;
+                    self.served(index);
+                    return Err(TransportError::TooLate(format!(
+                        "another metadata voter was asked first, and {endpoint} refused the \
+                         request for its age; it has to be made again ({message})"
+                    )));
+                }
+                // A refusal says "nothing was proposed", and that is not so
+                // while a slower voter, the leader perhaps, still has the same
+                // proposal, or had it and never answered. The slower voter's
+                // answer decides, or that its fate is unknown.
+                if repeat == Repeat::Proposal && !(asked.is_empty() && failure.fate_is_known()) {
+                    failure.refused(endpoint, &message, (index, frame));
+                    refused_by = Some(index);
+                    continue;
+                }
+            }
+            unserved.served = true;
+            self.served(index);
+            return Ok((index, frame));
         }
-        Err(last_error.unwrap_or_else(|| {
-            TransportError::Protocol("no metadata endpoint could be reached".to_owned())
-        }))
+        if let Some(index) = refused_by {
+            // It judged the proposal, as the leader does, so it is the one to
+            // ask next, also when what is said here is that a voter before it
+            // may have applied the proposal: asked by itself it says no more
+            // than its refusal, which some callers act on.
+            unserved.served = true;
+            self.served(index);
+            return failure.0.expect("a refusal was noted").1;
+        }
+        self.voters.lock().expect("voters").nobody_served(
+            failed_before,
+            tokio::time::Instant::now(),
+            voters::random(),
+        );
+        failure.0.map_or_else(
+            || {
+                Err(TransportError::Protocol(
+                    "no metadata endpoint could be reached".to_owned(),
+                ))
+            },
+            |(_, result)| result,
+        )
     }
 
-    /// `from` if it has not been tried, else the next unvisited candidate in
-    /// ring order, else `None` once every candidate has been asked exactly once.
-    fn next_unvisited(&self, from: usize, visited: &[bool]) -> Option<usize> {
-        (0..self.candidates.len())
-            .map(|offset| (from + offset) % self.candidates.len())
-            .find(|index| !visited[*index])
+    /// Wait until a request may go out: at once, unless no candidate could
+    /// serve the last one. Returns who is asked first, the count
+    /// [`Voters::nobody_served`] wants back, and whether there was a wait.
+    async fn wait_out_pause(&self) -> (usize, u32, bool) {
+        let mut waited = false;
+        loop {
+            let begun = self
+                .voters
+                .lock()
+                .expect("voters")
+                .begin(tokio::time::Instant::now());
+            match begun {
+                Ok((start, failed)) => return (start, failed, waited),
+                Err(wait) => {
+                    waited = true;
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+
+    /// Send candidate `index` the request, without waiting for the answer.
+    fn ask<'a>(
+        &'a self,
+        index: usize,
+        request: &'a VtpmFrame,
+        repeat: Repeat,
+        late: bool,
+    ) -> Asked<'a> {
+        Asked {
+            client: self,
+            index,
+            since: tokio::time::Instant::now(),
+            late,
+            answered: false,
+            answer: Box::pin(async move {
+                let attempt = self.attempt(index, request);
+                if repeat == Repeat::Once {
+                    return Some(attempt.await);
+                }
+                tokio::time::timeout(ANSWER_DEADLINE, attempt).await.ok()
+            }),
+        }
+    }
+
+    /// `index` is asked now. Every other entry that seems to be the same voter
+    /// is covered by it: the configured endpoint has no node id and is usually
+    /// listed again among the peers. Asked under both names, one voter that
+    /// hangs would cost the wait for it twice.
+    fn note_asked(&self, walk: &mut Walk, index: usize) {
+        if !walk.asked[index] {
+            for (other, covered) in walk.covered.iter_mut().enumerate() {
+                *covered |= other != index && self.seems_the_same_voter(index, other);
+            }
+        }
+        walk.asked[index] = true;
+        walk.again[index] = false;
+    }
+
+    /// Who is asked next, if anybody may be: `named` by a redirect, else the
+    /// next entry in ring order from `from` that was not asked yet, else one
+    /// that is asked again.
+    ///
+    /// Never an entry that seems to be a voter which still has the request: a
+    /// slow leader that is also listed without its id would get it twice.
+    fn next_to_ask(
+        &self,
+        walk: &Walk,
+        pending: &[Asked<'_>],
+        from: usize,
+        named: Option<usize>,
+    ) -> Option<usize> {
+        let count = self.candidates.len();
+        let ring = || (0..count).map(move |offset| (from + offset) % count);
+        let free = |index: &usize| {
+            !pending.iter().any(|asked| {
+                asked.index == *index || self.seems_the_same_voter(asked.index, *index)
+            })
+        };
+        let may_ask_again = walk.may_ask_again(pending);
+        let again = |index: &usize| walk.again[*index] && may_ask_again;
+        named
+            .filter(|index| free(index) && (!walk.asked[*index] || again(index)))
+            .or_else(|| {
+                ring().find(|index| !walk.asked[*index] && !walk.covered[*index] && free(index))
+            })
+            .or_else(|| ring().find(|index| again(index) && free(index)))
+    }
+
+    /// Two entries with node ids are told apart by them, whatever their
+    /// addresses: a restarted voter can have the address another one had, and
+    /// under one server name the certificate does not tell. Only where an id
+    /// is not known does the address have to do.
+    fn seems_the_same_voter(&self, one: usize, other: usize) -> bool {
+        let endpoint = self.endpoint_of(one);
+        let (one, other_entry) = (&self.candidates[one], &self.candidates[other]);
+        if let (Some(id), Some(other_id)) = (one.node_id, other_entry.node_id) {
+            return id == other_id;
+        }
+        // Port 0 stands for a name that has not resolved yet.
+        endpoint.port() != 0
+            && endpoint == self.endpoint_of(other)
+            && one.plaintext == other_entry.plaintext
+            && one.server_name == other_entry.server_name
+    }
+
+    /// Where candidate `index` is, as far as this client knows by now.
+    fn endpoint_of(&self, index: usize) -> SocketAddr {
+        self.resolutions.lock().expect("resolutions")[index].endpoint
+    }
+
+    fn heard_from(&self, index: usize) {
+        self.voters.lock().expect("voters").heard_from(index);
+    }
+
+    fn pass_over(&self, index: usize, reason: PassedOver, detail: String) {
+        self.voters
+            .lock()
+            .expect("voters")
+            .pass_over(index, reason, detail);
+    }
+
+    /// Candidate `index` served a request: it is asked first from now on, and
+    /// if another one was, the change is reported.
+    fn served(&self, index: usize) {
+        let now = tokio::time::Instant::now();
+        let change = self.voters.lock().expect("voters").served(index, now);
+        let (Some((left, reason, detail)), Some(hook)) = (change, &self.on_voter_change) else {
+            return;
+        };
+        if !self.seems_the_same_voter(left, index) {
+            hook(&VoterChange {
+                from: self.endpoint_of(left),
+                to: self.endpoint_of(index),
+                reason,
+                detail,
+            });
+        }
     }
 
     /// How many redirects this client has followed since it was built.
@@ -2142,10 +2671,30 @@ impl AdminClient {
         self.redirects.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether the first candidate, the endpoint this client was configured
+    /// with, itself said that it does not lead. A redirect from another voter,
+    /// asked because the first was slow, says nothing about it.
+    pub fn configured_endpoint_redirected(&self) -> bool {
+        self.first_redirected
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn index_of(&self, leader: MetaNodeId) -> Option<usize> {
         self.candidates
             .iter()
             .position(|candidate| candidate.node_id == Some(leader))
+    }
+
+    /// [`Self::attempt`] under [`SIDE_QUESTION_TIMEOUT`], for a question to
+    /// this candidate and no other.
+    async fn ask_alone(&self, index: usize, request: &VtpmFrame) -> TransportResult<VtpmFrame> {
+        match tokio::time::timeout(SIDE_QUESTION_TIMEOUT, self.attempt(index, request)).await {
+            Ok(answer) => answer.map_err(|none| none.error),
+            Err(_) => Err(TransportError::Protocol(format!(
+                "{} gave no answer within {SIDE_QUESTION_TIMEOUT:?}",
+                self.endpoint_of(index)
+            ))),
+        }
     }
 
     /// `attempt`, but it gives up on one candidate instead of on the request.
@@ -2162,7 +2711,12 @@ impl AdminClient {
     /// if it becomes the leader, every other candidate names it and the walk
     /// visits an address that answers nothing, with two healthy members in the
     /// list who both know exactly where the leader is.
-    async fn attempt(&self, index: usize, request: &VtpmFrame) -> TransportResult<VtpmFrame> {
+    async fn attempt(&self, index: usize, request: &VtpmFrame) -> Result<VtpmFrame, NoFrame> {
+        #[cfg(test)]
+        if let Some(answers) = &self.answers {
+            return answers(index, request).await;
+        }
+        let unsent = |error| NoFrame { sent: false, error };
         // ONE BUDGET PER CANDIDATE, COVERING THE LOOKUP TOO (review). Bounding
         // only the connection let a stalled resolver add its own half second
         // on top, so a candidate could cost 2.5 s of the caller's 5 s and two
@@ -2211,17 +2765,16 @@ impl AdminClient {
             .unwrap_or(self.candidates[index].endpoint);
         let mut stream = match reached {
             Ok(Ok((stream, _))) => stream,
-            Ok(Err(error)) => return Err(error),
+            Ok(Err(error)) => return Err(unsent(error)),
             Err(_) => {
-                return Err(TransportError::Protocol(format!(
+                return Err(unsent(TransportError::Protocol(format!(
                     "{attempted} could not be reached within {CANDIDATE_CONNECT_TIMEOUT:?}"
-                )));
+                ))));
             }
         };
-        // Beyond the connection the caller's budget is the bound, because it
-        // is the thing that knows how long this operation is worth waiting
-        // for. A server-side deadline imposed here would report a completed
-        // mutation as a failure.
+        // Beyond the connection the caller of this function sets the bound
+        // ([`Self::ask`]): what to do about a slow answer depends on whether
+        // the request may be sent to somebody else as well.
         //
         // A FAILURE HERE IS ALSO A REASON TO DOUBT THE ADDRESS (review). An
         // address something else has taken over accepts the connection and
@@ -2234,7 +2787,7 @@ impl AdminClient {
         .await
         {
             Ok(frame) => Ok(frame),
-            Err(error) => Err(error),
+            Err(error) => Err(NoFrame { sent: true, error }),
         }
     }
 
@@ -2342,6 +2895,23 @@ fn redirect_of(frame: &VtpmFrame) -> Option<NotLeaderHint> {
     AdminError::decode(&frame.payload).ok()?.not_leader
 }
 
+/// What a caller is told about a proposal that reached a voter and brought no
+/// result: "could not find out", which is not "no".
+fn fate_unknown(what_happened: &str) -> TransportError {
+    TransportError::Protocol(format!(
+        "{what_happened}; the command may or may not have been applied"
+    ))
+}
+
+/// The text of an error frame; `None` for any other frame, and for one that
+/// does not decode, which the callers report themselves.
+fn error_of(frame: &VtpmFrame) -> Option<String> {
+    if frame.kind != KIND_ADMIN_ERROR {
+        return None;
+    }
+    Some(AdminError::decode(&frame.payload).ok()?.message)
+}
+
 /// Convenience: build a static status response for tests / stubs.
 pub fn stub_status(node_id: MetaNodeId) -> AdminStatusResponse {
     use crate::storage::hardstate::HardState;
@@ -2356,6 +2926,9 @@ pub fn stub_status(node_id: MetaNodeId) -> AdminStatusResponse {
         membership: MetaMembership::default(),
     }
 }
+
+#[cfg(test)]
+mod walk_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5093,5 +5666,804 @@ mod tests {
     fn resolve_endpoint_accepts_localhost_name() {
         let addr = resolve_endpoint("localhost:0").expect("localhost resolves");
         assert_eq!(addr.port(), 0);
+    }
+
+    // --- voters that do not serve (#727) -----------------------------------
+
+    /// How one stub voter treats every request it is sent.
+    enum Treats {
+        /// Serves it.
+        Serves,
+        /// Serves it, but only after this long.
+        ServesAfter(Duration),
+        /// Answers with this error, which is not a redirect.
+        Fails(&'static str),
+        /// Refuses it for good, as a node does before it proposes anything.
+        Refuses,
+        /// Says it does not lead, and names this node.
+        Names(Option<u64>),
+        /// The same, but only after this long.
+        NamesAfter(Duration, Option<u64>),
+        /// Takes it and never answers.
+        Hangs,
+        /// Leads, and judges the age of a lease request as a metadata leader
+        /// does: with the same function and the same words.
+        JudgesAge,
+        /// Wins an election at that time. Until then it redirects to node 1.
+        LeadsFrom(tokio::time::Instant),
+    }
+
+    struct StubVoter {
+        treats: Treats,
+        reads: AtomicUsize,
+        memberships: AtomicUsize,
+        proposed: std::sync::Mutex<Vec<Uuid>>,
+    }
+
+    impl StubVoter {
+        async fn treat<T>(&self, served: T) -> TransportResult<T> {
+            match &self.treats {
+                Treats::Serves => Ok(served),
+                Treats::ServesAfter(wait) => {
+                    tokio::time::sleep(*wait).await;
+                    Ok(served)
+                }
+                Treats::Fails(why) => Err(TransportError::Protocol((*why).to_owned())),
+                Treats::Refuses => Err(TransportError::Refused(
+                    "refused; nothing was proposed".to_owned(),
+                )),
+                Treats::Names(leader) => Err(TransportError::NotLeader {
+                    message: "not the metadata leader".to_owned(),
+                    leader: leader.map(MetaNodeId),
+                }),
+                Treats::NamesAfter(wait, leader) => {
+                    tokio::time::sleep(*wait).await;
+                    Err(TransportError::NotLeader {
+                        message: "not the metadata leader".to_owned(),
+                        leader: leader.map(MetaNodeId),
+                    })
+                }
+                Treats::Hangs => std::future::pending().await,
+                Treats::JudgesAge => Ok(served),
+                Treats::LeadsFrom(at) if tokio::time::Instant::now() >= *at => Ok(served),
+                Treats::LeadsFrom(_) => Err(TransportError::NotLeader {
+                    message: "not the metadata leader".to_owned(),
+                    leader: Some(MetaNodeId(1)),
+                }),
+            }
+        }
+
+        fn proposed(&self) -> Vec<Uuid> {
+            self.proposed.lock().unwrap().clone()
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
+        }
+
+        async fn membership(&self) -> TransportResult<AdminMembershipResponse> {
+            self.memberships.fetch_add(1, Ordering::SeqCst);
+            self.treat(AdminMembershipResponse {
+                membership: Default::default(),
+            })
+            .await
+        }
+    }
+
+    #[async_trait]
+    impl AdminHandler for StubVoter {
+        async fn status(&self) -> TransportResult<AdminStatusResponse> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.treat(stub_status(MetaNodeId(1))).await
+        }
+        async fn propose(&self, command: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+            self.proposed
+                .lock()
+                .unwrap()
+                .push(command.envelope().request_id);
+            if matches!(self.treats, Treats::JudgesAge) {
+                let skew = command
+                    .lease_clock_skew(wall_ms())
+                    .expect("a lease request");
+                if !skew.is_within_bound() {
+                    let refusal = crate::raft::ConsensusError::ClockSkew {
+                        skew_ms: skew.skew_ms,
+                        bound_ms: skew.bound_ms,
+                    };
+                    return Err(TransportError::Protocol(refusal.to_string()));
+                }
+            }
+            self.treat(AdminProposeResponse {
+                log_id: WireLogId { term: 1, index: 1 },
+                response: MetadataResponse::LeaseGranted { fencing_epoch: 7 },
+            })
+            .await
+        }
+        async fn init(&self, _: Vec<u64>) -> TransportResult<AdminMembershipResponse> {
+            self.membership().await
+        }
+        async fn add_learner(&self, _: u64) -> TransportResult<AdminMembershipResponse> {
+            self.membership().await
+        }
+        async fn change_membership(
+            &self,
+            _: Vec<u64>,
+            _: bool,
+        ) -> TransportResult<AdminMembershipResponse> {
+            self.membership().await
+        }
+        async fn read_range_lease(
+            &self,
+            _: AdminReadRangeLeaseRequest,
+        ) -> TransportResult<AdminReadRangeLeaseResponse> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.treat(AdminReadRangeLeaseResponse {
+                found: true,
+                range_generation: 0,
+                fencing_epoch: 7,
+                lease: None,
+                read_at_applied_index: 1,
+            })
+            .await
+        }
+        async fn read_segment_placement(
+            &self,
+            _: AdminReadSegmentPlacementRequest,
+        ) -> TransportResult<AdminReadSegmentPlacementResponse> {
+            unreachable!("no test here reads a placement")
+        }
+    }
+
+    /// Plaintext stub voters with node ids 1, 2, ..., and a client that lists
+    /// them in that order.
+    struct StubTier {
+        voters: Vec<Arc<StubVoter>>,
+        addresses: Vec<(u64, SocketAddr)>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl StubTier {
+        async fn of(treatments: Vec<Treats>) -> Self {
+            let mut tier = Self {
+                voters: Vec::new(),
+                addresses: Vec::new(),
+                tasks: Vec::new(),
+            };
+            for (id, treats) in (1..).zip(treatments) {
+                let voter = Arc::new(StubVoter {
+                    treats,
+                    reads: AtomicUsize::new(0),
+                    memberships: AtomicUsize::new(0),
+                    proposed: Default::default(),
+                });
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tier.addresses.push((id, listener.local_addr().unwrap()));
+                let server = AdminServer::plaintext(
+                    Arc::clone(&voter) as Arc<dyn AdminHandler>,
+                    AdminAuthorizer::permissive(),
+                )
+                .unwrap();
+                tier.tasks.push(tokio::spawn(async move {
+                    let _ = server.serve(listener).await;
+                }));
+                tier.voters.push(voter);
+            }
+            tier
+        }
+
+        fn client(&self) -> AdminClient {
+            candidates(&self.addresses)
+        }
+
+        fn reads(&self) -> Vec<usize> {
+            self.voters.iter().map(|voter| voter.reads()).collect()
+        }
+    }
+
+    impl Drop for StubTier {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    /// An address that refuses connections for as long as the socket is held:
+    /// it is bound, so nobody else gets the port, and does not listen.
+    fn closed_address() -> (SocketAddr, tokio::net::TcpSocket) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        (socket.local_addr().unwrap(), socket)
+    }
+
+    /// An address where every connection breaks once a request is on it.
+    async fn breaking_address() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut taken, _)) = listener.accept().await {
+                let _ = read_frame(&mut taken).await;
+            }
+        });
+        (address, task)
+    }
+
+    /// How long a client with the default pace waits before it asks another
+    /// voter beside a silent one.
+    const S: Duration = Duration::from_secs(1);
+
+    /// Far more than any request here needs, so that only a client that never
+    /// gets there reaches it.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    async fn lease_read(client: &AdminClient) -> TransportResult<AdminReadRangeLeaseResponse> {
+        tokio::time::timeout(
+            PATIENCE,
+            client.read_range_lease(Uuid::from_u128(7), Uuid::from_u128(8)),
+        )
+        .await
+        .expect("the client stayed with a voter that does not serve it")
+    }
+
+    async fn lease_proposal(client: &AdminClient) -> TransportResult<AdminProposeResponse> {
+        tokio::time::timeout(PATIENCE, client.propose(acquire(NODE_A)))
+            .await
+            .expect("the client stayed with a voter that does not serve it")
+    }
+
+    /// The voter a client asks first accepts the connection and never
+    /// answers, and the follower asked next names that very voter. The leader
+    /// is reached all the same, and the next request goes straight to it.
+    #[tokio::test]
+    async fn a_voter_that_never_answers_is_passed_over_although_a_hint_names_it() {
+        let tier = StubTier::of(vec![Treats::Hangs, Treats::Names(Some(1)), Treats::Serves]).await;
+        let client = tier.client();
+        assert_eq!(lease_read(&client).await.unwrap().fencing_epoch, 7);
+        assert_eq!(tier.reads(), [1, 1, 1]);
+        lease_proposal(&client).await.unwrap();
+        lease_read(&client).await.unwrap();
+        assert_eq!(tier.reads(), [1, 1, 2], "the leader is asked first now");
+    }
+
+    /// The voter answers, but only with what a stopped Raft core or a leader
+    /// without a quorum says. That is not an answer to stay with.
+    #[tokio::test]
+    async fn a_voter_that_answers_only_errors_is_passed_over() {
+        for error in [
+            "raft stopped",
+            "panicked",
+            "when Write Logs: no space left on device",
+            "not enough for a quorum, cluster: voters:[{1,2,3}], got: {1}",
+        ] {
+            let tier = StubTier::of(vec![
+                Treats::Fails(error),
+                Treats::Names(Some(1)),
+                Treats::Serves,
+            ])
+            .await;
+            let client = tier.client();
+            lease_proposal(&client).await.unwrap();
+            lease_read(&client).await.unwrap();
+            assert_eq!(tier.reads(), [0, 0, 1], "{error}: the leader is known");
+            let client = tier.client();
+            lease_read(&client).await.unwrap();
+            assert_eq!(tier.reads(), [1, 1, 2], "{error}");
+        }
+    }
+
+    /// Nobody leads and the hints go round in circles: each voter is asked
+    /// once per request, the request ends, and the error is the one that says
+    /// something, not the last redirect.
+    #[tokio::test]
+    async fn a_hint_loop_ends_with_every_voter_asked_once() {
+        let tier = StubTier::of(vec![
+            Treats::Fails("raft stopped"),
+            Treats::Names(Some(3)),
+            Treats::Names(Some(2)),
+        ])
+        .await;
+        let error = lease_read(&tier.client()).await.unwrap_err();
+        assert!(error.to_string().contains("raft stopped"), "{error}");
+        assert_eq!(tier.reads(), [1, 1, 1]);
+        // And with nobody else to ask, one that names itself.
+        let tier = StubTier::of(vec![Treats::Names(Some(1))]).await;
+        let error = lease_read(&tier.client()).await.unwrap_err();
+        assert!(matches!(error, TransportError::NotLeader { .. }), "{error}");
+        assert_eq!(tier.reads(), [1]);
+    }
+
+    /// The endpoint a node is configured with has no id and is listed again
+    /// among the peers. A voter that hangs is asked once, not under each name.
+    #[tokio::test]
+    async fn a_voter_listed_twice_is_asked_once() {
+        let tier = StubTier::of(vec![Treats::Hangs, Treats::Serves]).await;
+        let mut listed = vec![(1, tier.addresses[0].1)];
+        listed.extend(&tier.addresses);
+        let mut client = candidates(&listed);
+        client.candidates[0].node_id = None;
+        lease_read(&client).await.unwrap();
+        assert_eq!(tier.reads(), [1, 1]);
+    }
+
+    /// A leader that is slow is still the leader. The voters asked beside it
+    /// only redirect or refuse, and its answer is the one that counts: it may
+    /// have committed what another voter says was never proposed.
+    #[tokio::test]
+    async fn a_slow_leader_keeps_its_request() {
+        let slow = || Treats::ServesAfter(S * 2 + S / 2);
+        for beside in [Treats::Names(Some(1)), Treats::Refuses] {
+            let tier = StubTier::of(vec![slow(), beside]).await;
+            let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&changes);
+            let client = tier.client().on_voter_change(Arc::new(move |change| {
+                seen.lock().unwrap().push(change.clone());
+            }));
+            let granted = lease_proposal(&client).await.unwrap();
+            assert_eq!(
+                granted.response,
+                MetadataResponse::LeaseGranted { fencing_epoch: 7 }
+            );
+            assert_eq!(tier.voters[0].proposed().len(), 1);
+            // A second time only to see whether it leads by now.
+            let beside = tier.voters[1].proposed().len();
+            assert!((1..=2).contains(&beside), "asked {beside} times");
+            let changes = changes.lock().unwrap();
+            assert!(changes.is_empty(), "the leader did not change: {changes:?}");
+        }
+    }
+
+    /// A proposal that is sent to a second voter carries the request id it
+    /// had at the first, which is what keeps it from being applied twice.
+    #[tokio::test]
+    async fn a_proposal_goes_to_the_next_voter_under_the_same_request_id() {
+        let tier = StubTier::of(vec![Treats::Hangs, Treats::Serves]).await;
+        lease_proposal(&tier.client()).await.unwrap();
+        let first = tier.voters[0].proposed.lock().unwrap().clone();
+        assert_eq!(first, [Uuid::from_u128(1)]);
+        assert_eq!(first, *tier.voters[1].proposed.lock().unwrap());
+    }
+
+    /// Bootstrap and membership changes are outside the request-id table: an
+    /// error, or a long wait, does not send them to a second voter.
+    #[tokio::test]
+    async fn a_membership_change_is_not_sent_to_a_second_voter() {
+        let tier = StubTier::of(vec![Treats::Fails("raft stopped"), Treats::Serves]).await;
+        let client = tier.client();
+        client.init(vec![1, 2]).await.unwrap_err();
+        client.add_learner(3).await.unwrap_err();
+        client
+            .change_membership(vec![1, 2], false)
+            .await
+            .unwrap_err();
+        assert_eq!(tier.voters[0].memberships.load(Ordering::SeqCst), 3);
+        assert_eq!(tier.voters[1].memberships.load(Ordering::SeqCst), 0);
+
+        let slow = Treats::ServesAfter(S * 2);
+        let tier = StubTier::of(vec![slow, Treats::Serves]).await;
+        tier.client().add_learner(3).await.unwrap();
+        assert_eq!(tier.voters[1].memberships.load(Ordering::SeqCst), 0);
+    }
+
+    /// A caller whose own deadline is shorter than the client's patience
+    /// cancels every request. It still gets past the voter that hangs.
+    #[tokio::test]
+    async fn requests_cancelled_early_still_get_past_a_silent_voter() {
+        let tier = StubTier::of(vec![Treats::Hangs, Treats::Serves]).await;
+        let client = tier.client();
+        let budget = S * 2 / 5;
+        let mut rounds = 0;
+        while tokio::time::timeout(
+            budget,
+            client.read_range_lease(Uuid::from_u128(7), Uuid::from_u128(8)),
+        )
+        .await
+        .is_err()
+        {
+            rounds += 1;
+            assert!(rounds < 50, "every round asked the silent voter again");
+        }
+        assert!(tier.voters[1].reads() > 0);
+    }
+
+    /// Each change of voter is told once, with the reason and both addresses.
+    #[tokio::test]
+    async fn a_change_of_voter_is_reported_once_with_its_reason() {
+        for (treats, reason) in [
+            (Treats::Hangs, PassedOver::NoAnswer),
+            (Treats::Fails("raft stopped"), PassedOver::Error),
+            (Treats::Names(Some(2)), PassedOver::NotLeader),
+        ] {
+            let tier = StubTier::of(vec![treats, Treats::Serves]).await;
+            let changes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&changes);
+            let client = tier.client().on_voter_change(Arc::new(move |change| {
+                seen.lock().unwrap().push(change.clone());
+            }));
+            for _ in 0..3 {
+                lease_read(&client).await.unwrap();
+            }
+            let changes = changes.lock().unwrap();
+            assert_eq!(changes.len(), 1, "{changes:?}");
+            assert_eq!(changes[0].reason, reason);
+            assert_eq!(changes[0].from, tier.addresses[0].1);
+            assert_eq!(changes[0].to, tier.addresses[1].1);
+            assert!(!changes[0].detail.is_empty());
+        }
+    }
+
+    /// Without a leader, a caller that asks again at once is slowed down. The
+    /// bound holds however slow the machine is: the pauses are lower bounds.
+    #[tokio::test]
+    async fn a_cluster_without_a_leader_is_not_hammered() {
+        let tier = StubTier::of(vec![
+            Treats::Names(None),
+            Treats::Names(None),
+            Treats::Names(None),
+        ])
+        .await;
+        let client = tier.client();
+        let began = tokio::time::Instant::now();
+        for _ in 0..4 {
+            lease_read(&client).await.unwrap_err();
+        }
+        // 125 + 250 + 500 ms, the shortest first three pauses.
+        assert!(began.elapsed() >= Duration::from_millis(875));
+        assert_eq!(tier.reads(), [4, 4, 4]);
+    }
+
+    fn wall_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    /// A request for the default lease, made `ahead_ms` from now.
+    fn lease_request(ahead_ms: i64) -> MetadataCommand {
+        MetadataCommand::RenewRangeLease {
+            env: CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: wall_ms() + ahead_ms,
+            },
+            topic_uuid: Uuid::from_u128(7),
+            range_uuid: Uuid::from_u128(8),
+            holder_node_uuid: NODE_A,
+            expected_fencing_epoch: 7,
+            lease_duration_ms: 15_000,
+        }
+    }
+
+    async fn proposal(
+        client: &AdminClient,
+        command: MetadataCommand,
+    ) -> TransportResult<AdminProposeResponse> {
+        tokio::time::timeout(PATIENCE, client.propose(command))
+            .await
+            .expect("the client stayed with a voter that does not serve it")
+    }
+
+    /// The copy of a lease request that goes to the next voter is as old as the
+    /// wait for the first one, which at the default lease is all the age the
+    /// leader takes. The client says so at once instead of waiting on for the
+    /// silent voter, and a new request is granted by the first voter asked.
+    #[tokio::test]
+    async fn a_lease_request_that_got_too_old_on_the_way_is_handed_back_to_be_made_again() {
+        let tier = StubTier::of(vec![Treats::Hangs, Treats::JudgesAge]).await;
+        let client = tier.client();
+        let began = tokio::time::Instant::now();
+        let error = proposal(&client, lease_request(0)).await.unwrap_err();
+        assert!(matches!(error, TransportError::TooLate(_)), "{error:?}");
+        assert!(
+            began.elapsed() < ANSWER_DEADLINE / 2,
+            "it waited for the silent voter: {:?}",
+            began.elapsed()
+        );
+        proposal(&client, lease_request(0)).await.unwrap();
+        assert_eq!(tier.voters[0].proposed().len(), 1, "the silent one is left");
+        assert_eq!(tier.voters[1].proposed().len(), 2);
+    }
+
+    /// Only age that the client caused is handed back. A clock that is wrong,
+    /// a request too far ahead, and a server that words its refusal another
+    /// way are what the caller hears about, in the server's words.
+    #[tokio::test]
+    async fn no_other_refusal_of_a_lease_request_is_taken_for_its_age() {
+        const HOUR_MS: i64 = 3_600_000;
+        let other_words = "lease request refused: it is 1200 ms old";
+        let tier = |leader| StubTier::of(vec![Treats::Names(Some(2)), leader]);
+        // Asked late, after the redirect of the first voter.
+        for (tier, request, says) in [
+            (
+                tier(Treats::JudgesAge).await,
+                lease_request(HOUR_MS),
+                "ahead of",
+            ),
+            (
+                tier(Treats::Fails(other_words)).await,
+                lease_request(0),
+                other_words,
+            ),
+        ] {
+            let error = proposal(&tier.client(), request).await.unwrap_err();
+            let TransportError::Protocol(message) = error else {
+                panic!("{error:?}");
+            };
+            assert!(message.contains(says), "{message}");
+            assert!(message.starts_with("lease request refused"), "{message}");
+        }
+        // Asked first: this age is the clock's, and making it again is no help.
+        let tier = StubTier::of(vec![Treats::JudgesAge]).await;
+        let error = proposal(&tier.client(), lease_request(-HOUR_MS))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::Protocol(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("fix the node's clock"),
+            "{error}"
+        );
+    }
+
+    /// Node 2 was restarted at the address node 1 had, and the client has not
+    /// looked node 1 up since. Node 2 answers there and names node 1: that
+    /// entry must not count as asked, or nobody ever looks it up again.
+    #[tokio::test]
+    async fn a_leader_whose_old_address_another_voter_has_is_found_again() {
+        for first_id in [Some(MetaNodeId(2)), None] {
+            let tier = StubTier::of(vec![Treats::Serves, Treats::Names(Some(1))]).await;
+            let (leader_at, other_at) = (tier.addresses[0].1, tier.addresses[1].1);
+            let mut client = candidates(&[(2, other_at), (1, other_at)]);
+            client.candidates[0].node_id = first_id;
+            client.candidates[1].host = Some(leader_at.to_string());
+            let mut requests = 0;
+            while lease_read(&client).await.is_err() {
+                requests += 1;
+                assert!(
+                    requests < 5,
+                    "node 1 leads and was never looked up again (first entry: {first_id:?})"
+                );
+            }
+        }
+    }
+
+    /// The leader hangs, and the others still name it when they are first
+    /// asked: they notice a little later. The request that is waiting finds the
+    /// new leader, without the caller having to start again. `leader` and
+    /// `hangs` are places in the client's list.
+    async fn elected_while_a_request_waits(leader: usize, hangs: usize) {
+        for (elected_after, most) in [(S * 3 / 2, 3), (S * 4, 6)] {
+            let elected = tokio::time::Instant::now() + elected_after;
+            let treats = (0..3).map(|voter| match voter {
+                _ if voter == leader => Treats::LeadsFrom(elected),
+                _ if voter == hangs => Treats::Hangs,
+                _ => Treats::Names(Some(1)),
+            });
+            let tier = StubTier::of(treats.collect()).await;
+            lease_read(&tier.client()).await.unwrap();
+            // One at a time, and not over and over.
+            let mut reads = tier.reads();
+            assert_eq!(reads.remove(hangs), 1);
+            assert!(reads.iter().all(|reads| *reads <= most), "{reads:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_election_that_ends_while_a_request_waits_serves_that_request() {
+        elected_while_a_request_waits(1, 0).await;
+    }
+
+    /// After a request that was lost, the next one starts at a follower, and
+    /// that one can be the next leader.
+    #[tokio::test]
+    async fn an_election_won_by_the_voter_asked_first_serves_that_request() {
+        tokio::join!(
+            elected_while_a_request_waits(0, 1),
+            elected_while_a_request_waits(0, 2)
+        );
+    }
+
+    /// Nobody leads, the first voter is down, and the others are slow to say
+    /// that they do not lead. Each answers while another is being asked again,
+    /// so they could go on for ever; a caller without a deadline must hear that
+    /// nobody leads. The bound is the one the loop states.
+    async fn slow_redirects_end(voters: u32) {
+        let slow = |id: u32| {
+            let next = u64::from(id % voters + 1);
+            Treats::NamesAfter(S * 8 / 5, Some(next))
+        };
+        let mut tier = StubTier::of((1..=voters).map(slow).collect()).await;
+        let (closed, _held) = closed_address();
+        tier.addresses[0].1 = closed;
+        let began = tokio::time::Instant::now();
+        let error = lease_read(&tier.client()).await.unwrap_err();
+        assert!(matches!(error, TransportError::NotLeader { .. }), "{error}");
+        let (took, longest) = (began.elapsed(), walk_tests::longest(voters as usize, false));
+        assert!(took < longest, "{took:?}, and {longest:?} is the longest");
+        let reads = tier.reads();
+        assert!(reads.iter().all(|reads| *reads <= 3), "{reads:?}");
+    }
+
+    #[tokio::test]
+    async fn slow_redirects_of_three_voters_end() {
+        slow_redirects_end(3).await;
+    }
+
+    #[tokio::test]
+    async fn slow_redirects_of_five_voters_end() {
+        slow_redirects_end(5).await;
+    }
+
+    /// One voter never answers and nobody leads: the others are asked again
+    /// while there is hope for its answer, and then the request ends.
+    #[tokio::test]
+    async fn a_request_ends_when_the_silent_voter_is_given_up() {
+        let tier = StubTier::of(vec![
+            Treats::Hangs,
+            Treats::Names(Some(3)),
+            Treats::Names(Some(2)),
+        ])
+        .await;
+        let began = tokio::time::Instant::now();
+        let error = lease_read(&tier.client()).await.unwrap_err();
+        assert!(matches!(error, TransportError::NotLeader { .. }), "{error}");
+        let took = began.elapsed();
+        assert!(took >= ANSWER_DEADLINE && took < walk_tests::longest(3, false));
+        let reads = tier.reads();
+        assert_eq!(reads[0], 1, "{reads:?}");
+        assert!(reads[1] <= 11 && reads[2] <= 11, "{reads:?}");
+    }
+
+    /// The configured endpoint has no id and is listed again among the peers,
+    /// as the chart does it, and that voter leads but is slow. The follower
+    /// asked beside it names it by its id: it has the request already. The same
+    /// when it hangs and the third voter leads by now.
+    #[tokio::test]
+    async fn a_slow_leader_that_is_listed_twice_gets_one_copy() {
+        for (first, third) in [
+            (Treats::ServesAfter(S * 5 / 2), Treats::Names(Some(1))),
+            (Treats::Hangs, Treats::Serves),
+        ] {
+            let tier = StubTier::of(vec![first, Treats::Names(Some(1)), third]).await;
+            let mut listed = vec![(1, tier.addresses[0].1)];
+            listed.extend(&tier.addresses);
+            let mut client = candidates(&listed);
+            client.candidates[0].node_id = None;
+            lease_proposal(&client).await.unwrap();
+            assert_eq!(tier.voters[0].proposed().len(), 1);
+        }
+    }
+
+    /// The entry a follower names seems to be the voter that is still pending,
+    /// and is held back. The pending one fails, so that was a guess: the named
+    /// one is asked after all, in the same request.
+    #[tokio::test]
+    async fn a_named_voter_is_asked_when_the_one_it_was_taken_for_fails() {
+        let tier = StubTier::of(vec![Treats::Serves, Treats::Names(Some(1))]).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shared = listener.local_addr().unwrap();
+        let leader = tier.addresses[0].1;
+        let first_breaks = tokio::spawn(async move {
+            let (mut taken, _) = listener.accept().await.unwrap();
+            let _ = read_frame(&mut taken).await;
+            tokio::time::sleep(S * 3 / 2).await;
+            drop(taken);
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut leader = tokio::net::TcpStream::connect(leader).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut leader).await;
+            }
+        });
+        let mut client = candidates(&[(1, shared), (1, shared), (2, tier.addresses[1].1)]);
+        client.candidates[0].node_id = None;
+        lease_read(&client).await.unwrap();
+        assert_eq!(tier.voters[0].reads(), 1);
+        first_breaks.abort();
+    }
+
+    /// A membership change whose connection broke may have started, and a second
+    /// voter could not tell. One whose voter was never reached goes on.
+    #[tokio::test]
+    async fn a_membership_change_stops_at_a_broken_connection() {
+        let mut tier = StubTier::of(vec![Treats::Serves, Treats::Serves]).await;
+        let (breaks, task) = breaking_address().await;
+        tier.tasks.push(task);
+        tier.addresses[0].1 = breaks;
+        let changed = tier.client().change_membership(vec![1, 2], false).await;
+        let error = changed.unwrap_err().to_string();
+        assert!(error.contains("the change may have started"), "{error}");
+        assert_eq!(tier.voters[1].memberships.load(Ordering::SeqCst), 0);
+
+        let (closed, _held) = closed_address();
+        tier.addresses[0].1 = closed;
+        let changed = tier.client().change_membership(vec![1, 2], false).await;
+        changed.unwrap();
+        assert_eq!(tier.voters[1].memberships.load(Ordering::SeqCst), 1);
+    }
+
+    /// One attempt to report a promotion has a quarter of the renew interval,
+    /// and the first voter hangs. The attempt reaches the next one.
+    #[tokio::test]
+    async fn a_quarter_of_a_round_reaches_the_second_voter() {
+        let tier = StubTier::of(vec![Treats::Hangs, Treats::Serves]).await;
+        let renew = Duration::from_secs(4);
+        let pace = VoterPace::of_lease(renew * 3, renew, renew / 4);
+        let client = tier.client().paced(pace);
+        tokio::time::timeout(renew / 4, client.propose(acquire(NODE_A)))
+            .await
+            .expect("the attempt ended just as the next voter was asked")
+            .unwrap();
+    }
+
+    /// The first voter may have applied the proposal: its connection broke
+    /// with the request on it, or its core stopped. A second voter's refusal is
+    /// then not the whole answer, and "nothing was done" would be wrong. The
+    /// next proposal goes to the voter that judged this one.
+    #[tokio::test]
+    async fn a_refusal_after_a_lost_answer_says_that_the_outcome_is_unknown() {
+        for breaks in [true, false] {
+            let mut tier = StubTier::of(vec![Treats::Fails("raft stopped"), Treats::Refuses]).await;
+            if breaks {
+                let (breaking, task) = breaking_address().await;
+                tier.addresses[0].1 = breaking;
+                tier.tasks.push(task);
+            }
+            let client = tier.client();
+            let error = lease_proposal(&client).await.unwrap_err().to_string();
+            for said in [
+                "may or may not have been applied",
+                "refused; nothing was proposed",
+            ] {
+                assert!(error.contains(said), "breaks: {breaks}: {error}");
+            }
+            let error = lease_proposal(&client).await.unwrap_err().to_string();
+            assert_eq!(error, "refused; nothing was proposed");
+        }
+        // A voter that only redirected applied nothing.
+        let tier = StubTier::of(vec![Treats::Names(Some(2)), Treats::Refuses]).await;
+        let error = lease_proposal(&tier.client())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "refused; nothing was proposed");
+    }
+
+    /// A healthy leader on a link slower than the client's patience: every
+    /// answer is late, and every one is taken. It stays the first to be asked,
+    /// nothing calls it silent, nothing waits, and the other voter is asked
+    /// no more than the waiting explains.
+    #[tokio::test]
+    async fn a_leader_on_a_slow_link_costs_only_redirects() {
+        const REQUESTS: usize = 6;
+        let ms = Duration::from_millis;
+        let pace = VoterPace::of_lease(ms(1_000), ms(300), ms(50));
+        let tier = StubTier::of(vec![
+            Treats::ServesAfter(pace.silent_after * 2),
+            Treats::Names(Some(1)),
+        ])
+        .await;
+        let changes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&changes);
+        let client = tier
+            .client()
+            .paced(pace)
+            .on_voter_change(Arc::new(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }));
+        for request in 0..REQUESTS {
+            lease_read(&client).await.unwrap();
+            assert_eq!(
+                client
+                    .voters
+                    .lock()
+                    .unwrap()
+                    .begin(tokio::time::Instant::now()),
+                Ok((0, 0)),
+                "after request {request} the leader is asked first, and at once"
+            );
+        }
+        assert_eq!(changes.load(Ordering::SeqCst), 0);
+        assert_eq!(tier.voters[0].reads(), REQUESTS);
+        assert!(
+            tier.voters[1].reads() >= REQUESTS / 2,
+            "it was asked beside"
+        );
     }
 }

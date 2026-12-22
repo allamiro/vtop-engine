@@ -178,6 +178,30 @@ pub(crate) fn classify_read_error(
     }
 }
 
+/// Whether an error is openraft's way to say that the node cannot serve
+/// anything: its core has stopped (a storage error, a panic, a shutdown), or it
+/// leads and cannot reach a quorum. The two functions above pass both on as
+/// text, and the admin wire carries nothing else, also from servers already
+/// released, so a client can tell only by the words (#727). A test here holds
+/// them to what openraft really says.
+pub(crate) fn stopped_or_without_quorum(message: &str) -> bool {
+    matches!(message, "panicked" | "raft stopped")
+        || message.starts_with("not enough for a quorum")
+        || message.contains("' violates: '")
+        || ["when Read ", "when Write ", "when Seek ", "when Delete "]
+            .iter()
+            .any(|verb| message.starts_with(verb))
+}
+
+/// Whether an error is [`ConsensusError::ClockSkew`] for a request that is too
+/// OLD: the only kind that waiting on the way can cause. By its text, the same
+/// since v0.10.4. A server that words it differently is taken at its word, and
+/// the caller gets its refusal.
+pub(crate) fn refused_as_behind(message: &str) -> bool {
+    message.starts_with("lease request refused: this node's clock is ")
+        && message.contains(" ms behind the metadata leader's")
+}
+
 /// The id, deliberately, and not `leader_node`: this type config uses
 /// `EmptyNode`, so Raft holds no address for a peer and reporting one would be
 /// an invention. Resolving the id to an endpoint belongs to the caller, which
@@ -2198,6 +2222,85 @@ mod tests {
             classify_write_error(error),
             ConsensusError::Message(_)
         ));
+    }
+
+    /// A client goes to another voter when this one's core has stopped or has
+    /// no quorum, and can tell only by the text (#727): openraft's words, as
+    /// they leave this node. A refusal that every voter would give is not
+    /// one of them.
+    #[test]
+    fn a_node_that_cannot_serve_is_recognized_by_what_it_says() {
+        use openraft::error::{CheckIsLeaderError, Fatal, QuorumNotEnough, RaftError};
+        use openraft::{AnyError, StorageError, StorageIOError};
+
+        type ReadError = RaftError<NodeId, CheckIsLeaderError<NodeId, openraft::EmptyNode>>;
+        let disk = || AnyError::error("no space left on device");
+        let storage = [
+            StorageIOError::write_logs(disk()),
+            StorageIOError::write_vote(disk()),
+            StorageIOError::read_logs(disk()),
+            StorageIOError::write_snapshot(None, disk()),
+        ]
+        .map(|source| Fatal::StorageError(StorageError::IO { source }));
+        let mut unable: Vec<ReadError> = storage.map(RaftError::Fatal).into();
+        unable.push(RaftError::Fatal(Fatal::Panicked));
+        unable.push(RaftError::Fatal(Fatal::Stopped));
+        unable.push(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(
+            QuorumNotEnough {
+                cluster: "voters:[{1,2,3}]".to_owned(),
+                got: [1].into(),
+            },
+        )));
+        for error in unable {
+            let said = to_transport_error(classify_read_error(error)).to_string();
+            assert!(stopped_or_without_quorum(&said), "{said}");
+        }
+        for refusal in [
+            ConsensusError::FeatureNotEnabled {
+                needed: 9,
+                enabled: 8,
+            },
+            ConsensusError::ClockSkew {
+                skew_ms: 9_000,
+                bound_ms: 1_000,
+            },
+            ConsensusError::Refused("the lease is too long".to_owned()),
+        ] {
+            let said = to_transport_error(refusal).to_string();
+            assert!(!stopped_or_without_quorum(&said), "{said}");
+        }
+    }
+
+    /// #727: only a request that is too old may be made again by itself. A
+    /// clock that is ahead does not come right by waiting, and no other refusal
+    /// may be taken for age, also not one worded differently by another
+    /// release: the caller then gets the refusal, as it did before.
+    #[test]
+    fn only_a_request_from_the_past_is_told_apart_as_too_old() {
+        let skewed = |skew_ms| ConsensusError::ClockSkew {
+            skew_ms,
+            bound_ms: 1_000,
+        };
+        let said = |refusal| to_transport_error(refusal).to_string();
+        assert!(refused_as_behind(&said(skewed(-1_001))));
+        // What v0.10.4 to v0.12.5 send, word for word.
+        assert!(refused_as_behind(
+            "lease request refused: this node's clock is 1001 ms behind the metadata leader's, \
+             more than the 1000 ms tolerated for this lease; fix the node's clock (NTP) before \
+             it can hold a range"
+        ));
+        for other in [
+            said(skewed(1_001)),
+            said(ConsensusError::Refused("the lease is too long".to_owned())),
+            said(ConsensusError::FeatureNotEnabled {
+                needed: 9,
+                enabled: 8,
+            }),
+            "refused: the clock of this node is 1001 ms behind the metadata leader's".to_owned(),
+            String::new(),
+        ] {
+            assert!(!refused_as_behind(&other), "{other}");
+        }
     }
 
     /// The redirect survives the hop into the transport layer.

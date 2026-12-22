@@ -318,8 +318,10 @@ kubectl -n <ns> port-forward pod/<sts>-<i> 9200:9200 &
 vtopctl meta status --config admin.yaml      # admin.yaml names that pod's FQDN as server_name
 ```
 
-Forward a specific pod, not the Service, as the chart's README says. Every
-other voter must answer, and one must be the leader. It is **not safe** to stop
+Forward a specific pod, not the Service, as the chart's README says, and leave
+`peers` out of `admin.yaml`: with it, another voter can answer for one that does
+not. The `node_id` in the answer must be that pod's. Every other voter must
+answer, and one must be the leader. It is **not safe** to stop
 the pod when:
 
 - another voter is down or far behind: the group has no majority, and the

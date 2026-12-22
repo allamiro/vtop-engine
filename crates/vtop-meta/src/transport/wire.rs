@@ -186,6 +186,12 @@ pub enum TransportError {
     /// edge audit record says "refused" rather than "outcome unknown".
     #[error("{0}")]
     Refused(String),
+    /// The leader refused a lease request for its age, and the age came from
+    /// the client: it had asked another voter first. Made by the client, never
+    /// sent. The caller makes a NEW request, with its own time and request id;
+    /// the first one may still be applied, and is harmless then (#727).
+    #[error("{0}")]
+    TooLate(String),
     /// The peer refused because it does not lead; ask `leader` instead.
     ///
     /// Its own variant rather than a [`TransportError::Protocol`] carrying the

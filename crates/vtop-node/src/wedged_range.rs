@@ -47,8 +47,8 @@ use vtop_meta::transport::{
 use vtop_meta::{
     AdminLeaseView, AdminProposeResponse, AdminReadRangeLeaseResponse,
     AdminReadRangeTransitionsResponse, AdminTransitionView, AnswerLineage, MetaKey,
-    MetaStateMachine, MetaValue, MetadataCommand, MetadataResponse, RangeRecord, TransportResult,
-    WireLogId, SUPPORTED_FEATURE_LEVEL,
+    MetaStateMachine, MetaValue, MetadataCommand, MetadataResponse, PromotionOutcome, RangeRecord,
+    TransitionOutcome, TransportResult, WireLogId, SUPPORTED_FEATURE_LEVEL,
 };
 use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPLICA_EPOCH_STARTS};
 
@@ -100,6 +100,11 @@ pub(crate) struct Metadata {
     cut_off: AtomicBool,
     /// Whether promotions cannot be recorded, though leases are granted.
     records_nothing: AtomicBool,
+    /// Whether the next grant is applied and its answer lost, and the client
+    /// tells the agent to make the request again.
+    loses_a_grant: AtomicBool,
+    /// Every request for a grant: its id, and when it was made.
+    grants_asked: Mutex<Vec<(Uuid, i64)>>,
 }
 
 #[derive(Default)]
@@ -115,6 +120,8 @@ impl Metadata {
             applied: Mutex::default(),
             cut_off: AtomicBool::default(),
             records_nothing: AtomicBool::default(),
+            loses_a_grant: AtomicBool::default(),
+            grants_asked: Mutex::default(),
         });
         let env = |request| CommandEnvelope {
             request_id: Uuid::from_u128(request),
@@ -214,6 +221,15 @@ impl LeaseMetadata for Metadata {
             return Err(TransportError::Closed);
         }
         let (index, response) = self.apply(&command);
+        if let MetadataCommand::AcquireRangeLease { env, .. } = &command {
+            let asked = (env.request_id, env.issued_at_ms);
+            self.grants_asked.lock().unwrap().push(asked);
+            if self.loses_a_grant.swap(false, Ordering::SeqCst) {
+                // What waiting for the voter that hangs costs.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return Err(TransportError::TooLate("make it again".to_owned()));
+            }
+        }
         Ok(AdminProposeResponse {
             log_id: WireLogId { term: 1, index },
             response,
@@ -1162,6 +1178,62 @@ async fn promotions_that_metadata_does_not_record_do_not_mint_epochs_without_end
         .expect("a leader within the longest wait, once promotions are recorded");
     println!("led {:?} after the fault", healed.elapsed());
     assert_eq!(led.node, HEALTHY);
+}
+
+/// #727: metadata applied a grant after the node had given up on that copy of
+/// the request and made another. The other copy is refused, so the node learns
+/// from its next read that it holds the range, and must then do all that its
+/// own answered grant asks of it: fence the replicas at that epoch, have the
+/// promotion recorded with the quorum that proved it, and lead.
+#[tokio::test(start_paused = true)]
+async fn a_node_whose_first_request_won_after_all_is_promoted_at_that_epoch() {
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    cluster.metadata.loses_a_grant.store(true, Ordering::SeqCst);
+    cluster.start_follower(LOST, 0);
+    cluster.start_follower(BROKEN, 0);
+    cluster.start(HEALTHY);
+    let led = cluster
+        .leader_after(0, CONFIG.renew_interval)
+        .await
+        .expect("the holder leads within a round");
+    assert_eq!((led.node, led.fencing_epoch), (HEALTHY, 1));
+
+    let asked = cluster.metadata.grants_asked.lock().unwrap().clone();
+    let [(first, first_ms), (second, second_ms)] = asked[..] else {
+        panic!("one request, made again once: {asked:?}");
+    };
+    assert_ne!(first, second, "a new request has an id of its own");
+    assert!(second_ms >= first_ms + 200, "and its own time: {asked:?}");
+
+    let recorded = cluster
+        .metadata
+        .read(|state, _| state.range_transitions(TOPIC, RANGE, 0, 16));
+    let [transition] = &recorded[..] else {
+        panic!("one epoch was minted: {recorded:?}");
+    };
+    match &transition.outcome {
+        TransitionOutcome::Reported {
+            outcome:
+                PromotionOutcome::Established {
+                    votes, required, ..
+                },
+            ..
+        } => assert!(votes >= required && *required == 2, "{transition:?}"),
+        other => panic!("the promotion is on record: {other:?}"),
+    }
+    // It leads: the replicas take its records at that epoch.
+    for node in [LOST, HEALTHY, BROKEN] {
+        cluster.send(led, node, 0..RECORDS);
+    }
+    // And it goes on holding the range as any leader does.
+    tokio::time::sleep(4 * CONFIG.lease_duration).await;
+    let range = cluster.metadata.range();
+    assert_eq!(range.fencing_epoch, 1);
+    assert!(range
+        .lease
+        .is_some_and(|lease| lease.expires_at_ms.is_some_and(|at| at > wall_ms())));
+    assert_eq!(cluster.led.lock().unwrap().len(), 1, "promoted once");
 }
 
 /// How long after the leader's lease lapsed the other candidate took it, the

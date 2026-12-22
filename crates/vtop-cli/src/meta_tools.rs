@@ -881,7 +881,9 @@ pub(crate) fn load_admin_config(path: &Path) -> Result<MetaAdminConfig, String> 
 /// nothing else would tell them.
 fn note_redirects(client: &AdminClient) {
     let followed = client.redirects_followed();
-    if followed > 0 {
+    // Not when it was only slow, or another voter answered in its place: then
+    // the redirects came from others (#727).
+    if followed > 0 && client.configured_endpoint_redirected() {
         eprintln!(
             "note: followed {followed} leader redirect(s); the configured endpoint is not the \
              metadata leader"
@@ -951,7 +953,21 @@ pub(crate) fn connect(config: &MetaAdminConfig) -> Result<AdminClient, String> {
         Some(material) => AdminClient::with_candidates(material, candidates),
         None => AdminClient::plaintext(candidates),
     }
+    .map(|client| client.on_voter_change(std::sync::Arc::new(note_voter_change)))
     .map_err(|error| error.to_string())
+}
+
+/// Say on stderr when a metadata voter did not serve the command and another
+/// one did (#727): the operator may have named the one that is ill. A redirect
+/// to the leader is [`note_redirects`]' to report.
+fn note_voter_change(change: &vtop_meta::transport::VoterChange) {
+    if change.reason != vtop_meta::transport::PassedOver::NotLeader {
+        eprintln!(
+            "note: metadata voter {} did not serve this command ({}); {} did. Look at the first \
+             one's process, disk and log",
+            change.from, change.detail, change.to
+        );
+    }
 }
 
 /// Dispatch `vtopctl meta` and return a process exit code.

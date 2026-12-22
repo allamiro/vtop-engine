@@ -161,6 +161,9 @@ impl NodeObservability {
                 &connection_limits,
             ))?))
             .map_err(|error| format!("register listener connection limits: {error}"))?;
+        registry
+            .register(Box::new(VoterChangeCollector::new()?))
+            .map_err(|error| format!("register metadata voter changes: {error}"))?;
         Ok(Self {
             registry,
             gate: ReadinessGate::starting("node is still starting"),
@@ -2402,6 +2405,44 @@ impl Collector for ConnectionLimitCollector {
                 ),
             ]
         }))]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata clients: changes of voter (#727)
+// ---------------------------------------------------------------------------
+
+/// Times a metadata client of this process went to another voter, by why it
+/// left the one before ([`crate::meta_voters`]).
+pub struct VoterChangeCollector {
+    changes: CounterFamily,
+}
+
+impl VoterChangeCollector {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            changes: CounterFamily::new(
+                "meta_client_voter_changes_total",
+                "Times a metadata client of this process went to another voter, by why it left \
+                 the one before: unreachable, no_answer, error (it said that it cannot serve, \
+                 as when its Raft core stopped or it has no quorum) or not_leader (normal after an election)",
+                &["reason"],
+            )?,
+        })
+    }
+}
+
+impl Collector for VoterChangeCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.changes.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        vec![self.changes.family(
+            crate::meta_voters::VOTER_CHANGES
+                .snapshot()
+                .map(|(reason, count)| (vec![reason], count)),
+        )]
     }
 }
 
