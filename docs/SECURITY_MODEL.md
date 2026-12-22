@@ -916,9 +916,10 @@ the MAC or `require` catches that, as it catches a removed signature.
 - **Recovery never looks.** The engine's read-back and recovery rely on the
   MAC, the self-hash and the ledger. A missing, rotated or wrong public key
   can therefore never hold back or fail a batch.
-- **Bounds.** An `alg` or `key_id` over 16 or 64 bytes and a `sig` over 6256
-  characters are refused before anything is decoded. A malformed signature
-  never stops the manifest itself from being read.
+- **Bounds.** A `key_id` over 64 bytes or a `sig` over 6256 characters is
+  invalid, and refused before anything is decoded. An `alg` this build does
+  not know is `unsupported` at any length, and reported cut at 16 characters.
+  A malformed signature never stops the manifest itself from being read.
 - **Public key files** are not secret and are not permission-checked, but
   whoever can write one decides whose signatures verify: keep them writable
   by the administrator only. One that is missing, or is not an ML-DSA public
