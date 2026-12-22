@@ -157,6 +157,23 @@ class Recorder(unittest.TestCase):
         self.assertEqual((row["kind"], row["id"], row["ok"], row["detail"]), ("fault_end", 3, True, "cut off"))
         self.assertGreaterEqual(row["elapsed_s"], 12.5)
 
+    def test_a_sample_says_since_when_a_node_is_down_and_what_was_acknowledged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, work = Path(tmp), Path(tmp) / "work"
+            (work / "nodes").mkdir(parents=True)
+            (work / "acked-1").write_text("40\n")
+            (work / "acked-2").write_text("2\n")
+            (work / "acked-2.tmp").write_text("900\n")  # a count being replaced, not another session
+            (run / "origin").write_text(repr(cs.time.monotonic() - 100))
+            down = {}
+            layout = {"data-1": {"kind": "data", "metrics": "127.0.0.1:1"}}
+            first = cs.sample_once(run, work, layout, down)
+            (run / "origin").write_text(repr(cs.time.monotonic() - 200))
+            second = cs.sample_once(run, work, layout, down)
+        self.assertEqual(first["acked"], 42)
+        self.assertEqual(first["nodes"]["data-1"]["node_down_since"], first["elapsed_s"])
+        self.assertEqual(second["nodes"]["data-1"]["node_down_since"], first["elapsed_s"])
+
 
 class Evaluator(unittest.TestCase):
     def setUp(self):
@@ -733,6 +750,296 @@ class HarnessCommands(unittest.TestCase):
         code, err = self.check(node, ctl)
         self.assertEqual(code, 1)
         self.assertIn("vtopctl meta range-lease (its --help failed)", err)
+
+
+def ev(at, kind, **fields):
+    return {"elapsed_s": float(at), "kind": kind, **fields}
+
+
+def acked_samples(until, acked_at, step=30):
+    """Samples every `step` s to `until`, carrying what the producer had acknowledged by then."""
+    return [{"elapsed_s": float(t), "nodes": {}, "acked": acked_at(t)} for t in range(0, int(until) + 1, step)]
+
+
+class EarlyAbort(unittest.TestCase):
+    """When the driver stops a run that can no longer pass (#727): the first
+    seven-day soak of v0.12.0-rc.4 ran six and a half days, and 158 of its 167
+    faults, after a data node stopped starting."""
+
+    def setUp(self):
+        self.profile = cs.load("7d")
+        self.up = [ev(5, "node_start", node=name) for name in NODES] + [ev(20, "load_start")]
+
+    def decide(self, events, now, samples=None, profile=None):
+        if samples is None:
+            samples = acked_samples(now, lambda t: t * 5)
+        return cs.abort_decision(self.up + events, samples, now, profile or self.profile)
+
+    def test_a_node_down_past_the_limit_aborts(self):
+        # Shaped like that run: data-1 exits at 39,608 s and no restart works.
+        down = [ev(39608, "node_exit", node="data-1", planned=False)]
+        down += [ev(t, "node_restart_failed", node="data-1") for t in range(39609, 43000, 30)]
+        for now in (39609, 40000, 39608 + 1799):
+            self.assertIsNone(self.decide([e for e in down if e["elapsed_s"] <= now], now), now)
+        found = self.decide([e for e in down if e["elapsed_s"] <= 41408], 39608 + 1800)
+        self.assertEqual((found["rule"], found["node"], found["since_s"]), ("node_down", "data-1", 39608.0))
+        self.assertIn("data-1", found["reason"])
+        self.assertIn("39608", found["reason"])
+
+    def test_a_node_that_came_back_does_not_abort(self):
+        events = [ev(1000, "node_exit", node="data-1", planned=False), ev(1040, "node_start", node="data-1")]
+        self.assertIsNone(self.decide(events, 90000))
+
+    def test_a_restart_loop_aborts(self):
+        # Up for a while each time, so it is never down for long.
+        loop = []
+        for t in (5000, 5400, 5800):
+            loop += [ev(t, "node_exit", node="data-3", planned=False), ev(t + 30, "node_start", node="data-3")]
+        self.assertIsNone(self.decide(loop[:4], 5500))
+        found = self.decide(loop, 5840)
+        self.assertEqual((found["rule"], found["node"], found["since_s"]), ("restart_loop", "data-3", 5000.0))
+        # Three exits of three nodes, or three over days, are not a loop.
+        apart = [ev(t, "node_exit", node=n, planned=False) for t, n in ((5000, "data-1"), (5010, "data-2"), (5020, "data-3"))]
+        self.assertIsNone(self.decide(apart, 5030))
+        slow = []
+        for t in (5000, 7000, 9000):
+            slow += [ev(t, "node_exit", node="data-3", planned=False), ev(t + 30, "node_start", node="data-3")]
+        self.assertIsNone(self.decide(slow, 9040))
+
+    def test_three_failed_recoveries_in_a_row_abort_and_a_success_resets_the_count(self):
+        def recovered(*outcomes):
+            return [ev(3600 * (i + 1), "recovered", id=i + 1, ok=ok) for i, ok in enumerate(outcomes)]
+
+        self.assertIsNone(self.decide(recovered(False, False), 9000))
+        found = self.decide(recovered(True, False, False, False), 15000)
+        self.assertEqual((found["rule"], found["since_s"]), ("failed_recoveries", 7200.0))
+        self.assertIsNone(self.decide(recovered(False, False, True, False, False), 20000))
+        self.assertIsNone(self.decide(recovered(False, False, False, True), 15000))
+
+    def test_a_planned_down_node_never_aborts(self):
+        fault = [ev(3600, "fault_start", id=1, fault="range_leader_kill"),
+                 ev(3601, "node_exit", node="data-1", planned=True)]
+        self.assertIsNone(self.decide(fault, 3601 + 7200))
+        # Until the fault ends without bringing it back: down from there on.
+        ended = fault + [ev(3700, "fault_end", id=1, ok=False)]
+        self.assertIsNone(self.decide(ended, 3700 + 1799))
+        found = self.decide(ended, 3700 + 1800)
+        self.assertEqual((found["rule"], found["node"], found["since_s"]), ("node_down", "data-1", 3700.0))
+
+    def test_planned_restarts_are_not_a_restart_loop(self):
+        events = []
+        for i, t in enumerate((3600, 4000, 4400, 4800)):
+            events += [ev(t, "fault_start", id=i), ev(t, "node_exit", node="meta-1", planned=True),
+                       ev(t + 30, "node_start", node="meta-1"), ev(t + 31, "fault_end", id=i, ok=True)]
+        self.assertIsNone(self.decide(events, 4900))
+
+    def test_a_node_already_down_stays_counted_through_another_nodes_fault(self):
+        events = [ev(3000, "node_exit", node="data-1", planned=False),
+                  ev(3600, "fault_start", id=1, fault="partition")]
+        self.assertEqual(self.decide(events, 4800)["node"], "data-1")
+
+    def test_a_producer_that_acknowledges_nothing_aborts(self):
+        samples = acked_samples(20000, lambda t: min(t, 6000) * 5)
+        for now in (6000, 9570):
+            self.assertIsNone(self.decide([], now, [s for s in samples if s["elapsed_s"] <= now]), now)
+        found = self.decide([], 9605, [s for s in samples if s["elapsed_s"] <= 9605])
+        self.assertEqual((found["rule"], found["node"], found["since_s"]), ("no_acknowledgement", None, 6000.0))
+
+    def test_a_producer_that_never_acknowledged_is_counted_from_the_start_of_the_load(self):
+        samples = acked_samples(5000, lambda t: 0)
+        self.assertIsNone(self.decide([], 3600, [s for s in samples if s["elapsed_s"] <= 3600]))
+        self.assertEqual(self.decide([], 3635, [s for s in samples if s["elapsed_s"] <= 3635])["since_s"], 20.0)
+
+    def test_samples_that_do_not_say_what_was_acknowledged_decide_nothing(self):
+        samples = [{"elapsed_s": float(t), "nodes": {}} for t in range(0, 50000, 30)]
+        self.assertIsNone(self.decide([], 50000, samples))
+
+    def test_a_healthy_run_is_never_aborted(self):
+        for name in ("smoke", "7d"):
+            profile = cs.load(name)
+            run = healthy_run(profile)
+            for sample in run["samples"]:
+                sample["acked"] = int(sample["elapsed_s"]) * profile["rate_records_per_s"]
+            times = range(0, profile["duration_s"], profile["duration_s"] // 24)
+            for now in times:
+                events = [e for e in run["events"] if e["elapsed_s"] <= now]
+                samples = [s for s in run["samples"] if s["elapsed_s"] <= now]
+                self.assertIsNone(cs.abort_decision(events, samples, now, profile), (name, now))
+
+    def test_the_profiles_validate_with_the_new_keys(self):
+        want = {"7d": (1800, 3, 3600), "smoke": (300, 2, 300)}
+        for name, limits in want.items():
+            profile = cs.load(name)
+            self.assertEqual(tuple(profile[k] for k in cs.ABORT_KEYS), limits)
+
+    def test_a_profile_missing_a_key_is_refused(self):
+        for key in ("node_down_abort_s", "failed_recoveries_abort", "no_ack_abort_s"):
+            profile = copy.deepcopy(self.profile)
+            del profile[key]
+            with self.assertRaisesRegex(cs.ProfileError, key):
+                cs.validate(profile)
+            for bad in (0, -1, 1.5, True, "1800"):
+                profile[key] = bad
+                with self.assertRaisesRegex(cs.ProfileError, key):
+                    cs.validate(profile)
+
+    def test_a_limit_that_would_cut_off_an_allowed_recovery_is_refused(self):
+        for key in ("node_down_abort_s", "no_ack_abort_s"):
+            profile = copy.deepcopy(self.profile)
+            profile[key] = 899  # the longest hold, 300 s, and the 600 s to recover
+            with self.assertRaisesRegex(cs.ProfileError, key):
+                cs.validate(profile)
+
+
+class AbortCheckCommand(unittest.TestCase):
+    """`cluster_soak.py abort-check`, as the driver calls it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run_dir = Path(tmp.name)
+        (self.run_dir / "origin").write_text(repr(cs.time.monotonic() - 1000))
+        self.write([ev(5, "node_start", node="data-1"), ev(20, "load_start")])
+
+    def write(self, events):
+        (self.run_dir / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    def check(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cs.main(["abort-check", "smoke", str(self.run_dir)])
+        return code, out.getvalue()
+
+    def test_a_run_that_may_go_on_leaves_nothing_behind(self):
+        self.assertEqual(self.check(), (0, ""))
+        self.assertFalse((self.run_dir / "aborted.json").exists())
+
+    def test_an_abort_is_written_down_and_said_out_loud(self):
+        self.write([ev(5, "node_start", node="data-1"), ev(20, "load_start"),
+                    ev(600, "node_exit", node="data-1", planned=False)])
+        code, out = self.check()
+        self.assertEqual(code, cs.ABORT_EXIT)
+        self.assertRegex(out, r"^=== SOAK ABORTED EARLY: data-1 .* ===\n$")
+        saved = json.loads((self.run_dir / "aborted.json").read_text())
+        self.assertEqual((saved["rule"], saved["node"], saved["since_s"]), ("node_down", "data-1", 600.0))
+        self.assertGreaterEqual(saved["elapsed_s"], 1000)
+        last = json.loads((self.run_dir / "events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((last["kind"], last["node"]), ("soak_aborted", "data-1"))
+
+    def test_a_line_being_written_is_not_an_error(self):
+        with open(self.run_dir / "events.jsonl", "a") as handle:
+            handle.write('{"elapsed_s": 900.0, "kind": "node_ex')
+        self.assertEqual(self.check(), (0, ""))
+
+
+class AbortedRunsVerdict(unittest.TestCase):
+    """An aborted run is never a pass, whatever else it recorded."""
+
+    ABORTED = {"rule": "node_down", "node": "data-1", "since_s": 300.0, "elapsed_s": 600.0,
+               "reason": "data-1 has been down since 300 s (300 s; the limit is 300 s)"}
+
+    def setUp(self):
+        self.profile = cs.load("smoke")
+        self.run = healthy_run(self.profile)
+
+    def judge(self, aborted=None, events=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            rows = {**self.run, "events": self.run["events"] + list(events)}
+            for name in ("samples", "events", "leaders"):
+                (run_dir / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows[name]))
+            (run_dir / "finals.json").write_text(json.dumps(self.run["finals"]))
+            (run_dir / "history-check.json").write_text(json.dumps(self.run["history"]))
+            if aborted is not None:
+                (run_dir / "aborted.json").write_text(aborted)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = ce.main(["--profile", "smoke", "--run-dir", str(run_dir)])
+            return code, out.getvalue(), json.loads((run_dir / "verdict.json").read_text())
+
+    def test_an_aborted_run_fails_the_ran_to_completion_criterion(self):
+        # Everything else about the run is healthy, to the last sample.
+        code, text, saved = self.judge(json.dumps(self.ABORTED))
+        self.assertEqual(code, 1)
+        self.assertEqual(failed(saved), {"ran_to_completion"})
+        criterion = next(c for c in saved["criteria"] if c["id"] == "ran_to_completion")
+        self.assertIn("data-1", criterion["observed"])
+        self.assertIn("600 s", criterion["observed"])
+        self.assertTrue(text.startswith("SOAK ABORTED EARLY at 600 s: data-1 has been down since 300 s"), text)
+        self.assertEqual(saved["aborted"]["node"], "data-1")
+        self.assertIn("aborted.json", saved["inputs"])
+
+    def test_the_event_alone_is_enough(self):
+        code, text, saved = self.judge(events=[ev(600, "soak_aborted", **{
+            k: v for k, v in self.ABORTED.items() if k != "elapsed_s"})])
+        self.assertEqual((code, failed(saved)), (1, {"ran_to_completion"}))
+        self.assertTrue(text.startswith("SOAK ABORTED EARLY at 600 s"), text)
+
+    def test_a_damaged_abort_record_is_still_an_abort(self):
+        for damaged in ("", "{", "[]", "{}"):
+            code, text, saved = self.judge(damaged)
+            self.assertEqual((code, failed(saved)), (1, {"ran_to_completion"}), damaged)
+            self.assertTrue(text.startswith("SOAK ABORTED EARLY"), text)
+
+    def test_a_run_nobody_aborted_says_so(self):
+        code, text, saved = self.judge()
+        self.assertEqual(code, 0)
+        self.assertIsNone(saved["aborted"])
+        self.assertTrue(text.startswith("cluster soak verdict"), text)
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class DriverStopsEarly(unittest.TestCase):
+    """The driver's own waits and its fault loop, run with stand-ins for the
+    nodes and the cluster: an abort ends the wait it lands in, no later fault
+    starts, and the script goes on to the end stage."""
+
+    STUBS = """
+set -euo pipefail
+RUN_DIR="$1" PROFILE=smoke DURATION=9999 RECOVERY_TIMEOUT=60 ABORT_CHECK_INTERVAL=0
+WORKDIR="$RUN_DIR/work"; mkdir -p "$WORKDIR/nodes"
+ALL_NODES=(meta-1 data-1)
+log() { echo "log $*"; }
+event() { echo "event $*"; }
+json_string() { echo "\"$1\""; }
+elapsed() { echo "${NOW:-0}"; }
+node_pid() { [[ "$1" == data-1 && -e "$RUN_DIR/dead" ]] || echo $$; }
+start_node_named() { return 1; }
+acked_total() { echo 1; }
+range_leader() { return 1; }
+abort_after() { # stands in for cluster_soak.py: aborts on the N-th check
+  local n; n=$(( $(cat "$RUN_DIR/checks" 2> /dev/null || echo 0) + 1 )); echo "$n" > "$RUN_DIR/checks"
+  (( n < ABORT_ON )) || { echo "=== SOAK ABORTED EARLY: stand-in ==="; return "${ABORT_CODE:-3}"; }
+}
+SOAK_PY=(abort_after)
+said() { FAULT_TARGET="$1" FAULT_DETAIL="$2"; }
+"""
+
+    def drive(self, body, abort_on, **env):
+        script = HARNESS.read_text()
+        functions = "".join(shell_function(script, n) for n in ("check_abort", "watch_nodes", "soak_sleep", "await_recovery", "run_faults"))
+        with tempfile.TemporaryDirectory() as tmp:
+            done = subprocess.run(["bash", "-c", self.STUBS + functions + body, "drive", tmp],
+                                  capture_output=True, text=True, timeout=60, check=False,
+                                  env={"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "ABORT_ON": str(abort_on), **env})
+        return done
+
+    def test_an_abort_ends_the_wait_and_starts_no_other_fault(self):
+        done = self.drive(
+            'fault_pause() { echo "fault $2"; soak_sleep 50; echo "undone $2"; said data-1 paused; }\n'
+            'PLAN=("1 0 pause 50" "2 0 pause 50")\nrun_faults\necho "end stage, aborted=$SOAK_ABORTED"\n', 3)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count("fault_start"), 1, done.stdout)
+        self.assertIn("undone 0", done.stdout)
+        self.assertIn("event recovered id=1 ok=false", done.stdout)
+        self.assertEqual(done.stdout.count("=== SOAK ABORTED EARLY"), 1, done.stdout)
+        self.assertTrue(done.stdout.rstrip().endswith("end stage, aborted=true"), done.stdout)
+
+    def test_a_check_that_breaks_is_reported_and_does_not_end_the_run(self):
+        done = self.drive('soak_sleep 2\necho "aborted=$SOAK_ABORTED"\n', 1, ABORT_CODE="2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("event abort_check_failed exit_code=2", done.stdout)
+        self.assertTrue(done.stdout.rstrip().endswith("aborted=false"), done.stdout)
 
 
 if __name__ == "__main__":
