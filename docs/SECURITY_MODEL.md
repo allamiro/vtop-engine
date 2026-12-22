@@ -135,6 +135,7 @@ order is set in VTOP and pinned by tests (§16.2).
 ### TLS for PostgreSQL state stores
 
 - PostgreSQL over a Unix socket or loopback address **MAY** use plaintext for local development and CI.
+- Which of the two a connection is follows the address the client dials, not only the host the URL names. `hostaddr` in the connection string, or `PGHOSTADDR` in the environment, replaces the host, so a loopback host with a `hostaddr` that is not loopback is refused without `sslmode=verify-full`. Releases up to v0.12.1 looked only at the host and allowed that combination, in plaintext if `sslmode` said so. `localhost` is taken as loopback without resolving it (`crates/vtop-state/tests/pg_tls_policy.rs`).
 - Every non-loopback PostgreSQL connection **MUST** use `sslmode=verify-full`, which verifies both the issuing CA and the database hostname.
 - A private database CA **MUST** be supplied with `sslrootcert` when it is not in the bundled public trust roots. `sslmode=require` and `verify-ca` are rejected for remote databases because they do not provide the required hostname verification.
 - Key exchange. The PostgreSQL client is sqlx with its `tls-rustls-aws-lc-rs`
