@@ -41,6 +41,8 @@ vtop_server_side_encryption_mode gauge mode,tenant
 vtop_source_read_errors_total counter source_type,tenant
 vtop_source_replay_refused_total counter source_type,tenant
 vtop_stage_duration_seconds histogram format,source_type,stage,tenant
+vtop_tls_handshakes_total counter group,peer,tls_version
+vtop_tls_pq_refused_total counter peer
 vtop_upload_egress_bytes_total counter
 vtop_upload_throttled_total counter format,source_type,stage,tenant
 vtop_upload_width gauge

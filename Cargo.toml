@@ -9,6 +9,7 @@ members = [
   "crates/vtop-meta",
   "crates/vtop-observe",
   "crates/vtop-surface",
+  "crates/vtop-tls",
   "crates/vtop-adapters",
   "crates/vtop-upload",
   "crates/vtop-state",
@@ -122,15 +123,16 @@ futures = "0.3"
 regex = "1"
 rustix = { version = "1", features = ["fs"] }
 # Every first-party TLS endpoint uses rustls's aws-lc-rs provider, named
-# explicitly at each construction site through one helper per dependency
-# island (`vtop_meta::transport::tls::crypto_provider` and vtop-observe's
-# `tls::crypto_provider`): it offers the hybrid post-quantum group
-# X25519MLKEM768, which ring does not, and rustls 0.23.48 deprecates ring's
+# explicitly at each construction site through one helper,
+# `vtop_tls::crypto_provider` (vtop-meta and vtop-observe re-export it): it
+# offers the hybrid post-quantum group X25519MLKEM768, which ring does not, and rustls 0.23.48 deprecates ring's
 # `default_provider` for that reason. aws-lc-sys is already compiled into
 # every release build through the AWS SDK. ring stays in the tree only through
 # the opt-in Postgres client (sqlx) and rcgen in tests, so two backends can be
 # compiled in at once and nothing may rely on rustls choosing one implicitly.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# At least 0.23.49: vtop-tls names SecP384r1MLKEM1024, first in that release,
+# and its key-exchange list is set for that release's server-side ranking.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 x509-parser = "0.18"
 rcgen = "0.14"
@@ -152,6 +154,7 @@ vtop-broker = { path = "crates/vtop-broker", version = "0.12.0-rc.4" }
 vtop-meta = { path = "crates/vtop-meta", version = "0.12.0-rc.4" }
 vtop-observe = { path = "crates/vtop-observe", version = "0.12.0-rc.4" }
 vtop-surface = { path = "crates/vtop-surface", version = "0.12.0-rc.4" }
+vtop-tls = { path = "crates/vtop-tls", version = "0.12.0-rc.4" }
 vtop-kafka = { path = "crates/vtop-kafka", version = "0.12.0-rc.4" }
 vtop-adapters = { path = "crates/vtop-adapters", version = "0.12.0-rc.4", default-features = false }
 vtop-upload = { path = "crates/vtop-upload", version = "0.12.0-rc.4" }

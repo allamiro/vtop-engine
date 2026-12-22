@@ -1,0 +1,32 @@
+[package]
+name = "vtop-tls"
+description = "The TLS settings every VTOP endpoint and client shares: the rustls provider and its key-exchange order, bounded names for what a handshake negotiated, the vtop_tls_* metrics, and (feature `testkit`) a recording TLS server and a ServerHello sniffer for tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+# Test support for other crates' tests: a TLS server that records what each
+# handshake negotiated, a TCP proxy that reads the negotiated group off the
+# wire, and a throwaway certificate authority. Enable it from
+# [dev-dependencies] only; no binary turns it on.
+testkit = ["dep:rcgen", "dep:tokio", "dep:tokio-rustls"]
+
+[dependencies]
+prometheus = { workspace = true }
+rustls = { workspace = true }
+vtop-surface = { workspace = true }
+rcgen = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+# `tls12` for the tests that negotiate TLS 1.2 through the sniffer. The
+# release builds already have it (hyper-rustls turns it on); this crate does
+# not rely on that for its own tests.
+rustls = { workspace = true, features = ["tls12"] }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
