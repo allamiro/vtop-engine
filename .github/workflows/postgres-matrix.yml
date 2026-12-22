@@ -179,6 +179,16 @@ jobs:
       # vtop-state depends only on vtop-core (no librdkafka), so no system deps.
       - name: Run the Postgres StateStore battery
         run: cargo test -p vtop-state --features postgres,test-support --test pg_battery
+      # No database involved: which connections may be plaintext, judged by the
+      # address sqlx dials. The unit tests in pg_store.rs need the postgres
+      # feature too, so no other job runs them; the count is checked because a
+      # renamed module must not pass as zero tests run.
+      - name: PostgreSQL TLS policy
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres --lib pg_store:: 2>&1 | tee pg-store-unit.log
+          if grep -q 'test result: ok. 0 passed' pg-store-unit.log; then echo "::error::no pg_store unit test ran"; exit 1; fi
+          cargo test -p vtop-state --features postgres --test pg_tls_policy
       # No database involved: a socket that accepts and never answers must fail
       # the connect within its bound instead of hanging startup (#556).
       - name: Postgres connect is bounded
