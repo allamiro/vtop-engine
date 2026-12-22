@@ -3728,26 +3728,32 @@ fn log_end(node: &NodeHandle) -> Option<u64> {
         .with_storage(|storage| storage.log().last_index())
 }
 
+/// How many turns [`settled`] gives a change, each of them 1 ms of the paused
+/// clock. The slowest one here is refused when the leader's 5 s of patience
+/// for a quorum are over, which takes 4,950 turns, the same on every run: the
+/// clock counts them, not the machine. The others take 1. This is twice the
+/// slowest. A turn without a quorum costs a few real milliseconds, so a change
+/// that is never answered fails within a minute.
+const SETTLED_TURNS: u32 = 10_000;
+
 /// `work`'s output, with `leader` sending a heartbeat now and then, or a
-/// panic when it is still waiting after a bounded number of turns: a change
-/// with no quorum waits for one forever. The paused clock does not move on
-/// its own while a replication stream retries, so it is moved here.
+/// panic when it is still waiting after [`SETTLED_TURNS`]: a change with no
+/// quorum waits for one forever. The paused clock does not move on its own
+/// while a replication stream retries, so it is moved here.
 async fn settled<F: std::future::Future>(label: &str, leader: &MemRaft, work: F) -> F::Output {
     tokio::pin!(work);
-    for turn in 0..500_000u32 {
+    for turn in 0..SETTLED_TURNS {
         if turn % 1_000 == 999 {
             let _ = leader.trigger().heartbeat().await;
         }
-        if turn < 10_000 {
-            tokio::time::advance(Duration::from_millis(1)).await;
-        }
+        tokio::time::advance(Duration::from_millis(1)).await;
         tokio::select! {
             biased;
             output = &mut work => return output,
             () = tokio::task::yield_now() => {}
         }
     }
-    panic!("{label}: no answer");
+    panic!("{label}: no answer in {SETTLED_TURNS} turns");
 }
 
 /// Review of #1014: a used request id starts a membership change only when
