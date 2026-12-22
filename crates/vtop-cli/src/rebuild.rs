@@ -358,6 +358,11 @@ impl RecordedWindows {
         Some(w.clone())
     }
 
+    /// Whether every window handed back has been read again, or given up.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         debug_assert_eq!(
