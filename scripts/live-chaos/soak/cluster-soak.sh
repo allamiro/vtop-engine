@@ -39,8 +39,13 @@
 # What the run records, in RUN_DIR:
 #   profile.json      the profile the run used
 #   events.jsonl      run_start, node_start, node_exit, fault_start, fault_end,
-#                     recovered, produce_session, read, producer_stopped,
-#                     run_end (cluster_soak.py event)
+#                     recovered, produce_session, read, soak_aborted,
+#                     producer_stopped, run_end (cluster_soak.py event)
+#   aborted.json      only when the driver stopped the run early, because it
+#                     could no longer pass (cluster_soak.py abort-check): why,
+#                     which node, since when. The end of the run is the same
+#                     (final read, segment verify, history check, verdict),
+#                     and the verdict is a failure that begins with the abort.
 #   samples.jsonl     every `sample_interval_s`, per node: up, lifetime, memory,
 #                     open files, data directory size, and its gauges
 #   history/          the operation history (#728): every produced batch and
@@ -282,7 +287,19 @@ CHAOS_MAX_GROUP_BYTES=$((CHAOS_MAX_SEGMENT_BYTES / 4))
 CHAOS_MAX_RECORD_BYTES=$((CHAOS_MAX_GROUP_BYTES / 4))
 
 python3 -c 'import time; print(repr(time.monotonic()))' > "$RUN_DIR/origin"
-event() { "${SOAK_PY[@]}" event "$RUN_DIR" "$@" || true; }
+# event <kind> [key=value...]: record it. An event that cannot be recorded is
+# tried once more and then said out loud, never dropped in silence: the abort
+# check and the verdict go by them. events-lost.txt keeps it for callers whose
+# stderr goes elsewhere, and check_abort says when there is more in it.
+event() {
+  local problem
+  problem="$("${SOAK_PY[@]}" event "$RUN_DIR" "$@" 2>&1)" && return 0
+  sleep 1
+  problem="$("${SOAK_PY[@]}" event "$RUN_DIR" "$@" 2>&1)" && return 0
+  problem="${problem##*$'\n'}"
+  { echo "$*: $problem" >> "$RUN_DIR/events-lost.txt"; } 2> /dev/null || true
+  log "WARNING: the event '$*' could not be recorded: $problem" >&2
+}
 json_string() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 elapsed() { python3 -c "import time; print(int(time.monotonic() - $(cat "$RUN_DIR/origin")))"; }
 
@@ -340,6 +357,26 @@ node_started() { # <name> <pid> <life>
   event node_start "node=$1" "pid=$2" "lifetime=$3"
 }
 
+# kill_leftover_nodes [last]: SIGKILL every node process this run started that
+# is still there (with `last`, only the newest one), and say so. A node that
+# never got ready has no pid file, so nothing else would stop it: the next
+# start would share its data directory and ports, and the segment verification
+# would seal a log it still has open.
+kill_leftover_nodes() {
+  local pid pids tries
+  pids="$(cat "$WORKDIR/pids")"
+  [[ "${1:-}" != last ]] || pids="$(tail -n 1 "$WORKDIR/pids")"
+  for pid in $pids; do
+    [[ "$(ps -o args= -p "$pid" 2> /dev/null)" =~ vtop-node\ (meta|data)\  ]] || continue
+    kill -KILL "$pid" 2> /dev/null || continue
+    for (( tries = 0; tries < 100; tries++ )); do
+      kill -0 "$pid" 2> /dev/null && [[ "$(ps -o stat= -p "$pid" 2> /dev/null)" != Z* ]] || break
+      sleep 0.1
+    done
+    log "killed a node that was still running without having got ready (pid $pid)"
+  done
+}
+
 start_soak_meta() { # <id> [env assignments...]
   local id="$1" life pid peers=() p; shift
   for p in 1 2 3; do [[ "$p" != "$id" ]] && peers+=("$p"); done
@@ -349,7 +386,7 @@ start_soak_meta() { # <id> [env assignments...]
   # when the node cannot load it (review of #881).
   pid="$(start_command "meta-$id-$life" "meta_node_ready" \
     ip netns exec "vtop-meta-$id" env "$@" "$VTOP_NODE" meta --config "$(emit_meta_config "$id" "${peers[@]}")")" \
-    || return 1
+    || { kill_leftover_nodes last; return 1; }
   node_started "meta-$id" "$pid" "$life"
 }
 
@@ -367,7 +404,7 @@ start_soak_candidate() { # <n> [env assignments...]
   life="$(next_life "data-$n")"
   pid="$(start_command "data-candidate-$n-$life" "data_node_ready" \
     ip netns exec "vtop-data-$n" env "$@" "$VTOP_NODE" data --config "$(emit_soak_candidate_config "$n")")" \
-    || return 1
+    || { kill_leftover_nodes last; return 1; }
   node_started "data-$n" "$pid" "$life"
 }
 
@@ -400,7 +437,7 @@ ALL_NODES=(meta-1 meta-2 meta-3 data-1 data-2 data-3)
 # watch_nodes — a node that is not down on purpose and has gone is an
 # unplanned exit: record it and start it again (every 30 s until it starts),
 # so one finding does not end the run. Called once a second while the run
-# waits.
+# waits, and with it the check that the run can still pass.
 watch_nodes() {
   local name pid retry
   for name in "${ALL_NODES[@]}"; do
@@ -417,12 +454,42 @@ watch_nodes() {
     echo $((SECONDS + 30)) > "$WORKDIR/nodes/$name.retry"
     start_node_named "$name" 2> /dev/null || event node_restart_failed "node=$name"
   done
+  (( SECONDS < ABORT_CHECK_AT )) || check_abort
 }
 
-# soak_sleep <seconds> — wait, watching the nodes.
+# check_abort — ask cluster_soak.py whether the run can still pass; when it
+# cannot, SOAK_ABORTED ends every wait and the fault schedule, and the run goes
+# to its end stage with its evidence. The answer is given once. A check that
+# breaks is recorded and does not end the run.
+ABORT_CHECK_INTERVAL=30
+ABORT_CHECK_AT=0
+SOAK_ABORTED=false
+EVENTS_LOST=0
+check_abort() {
+  local code=0 lost=0
+  [[ "$SOAK_ABORTED" == false ]] || return 0
+  ABORT_CHECK_AT=$((SECONDS + ABORT_CHECK_INTERVAL))
+  [[ ! -e "$RUN_DIR/events-lost.txt" ]] || lost=$(($(wc -l < "$RUN_DIR/events-lost.txt")))
+  if (( lost > EVENTS_LOST )); then
+    log "WARNING: $lost event(s) could not be recorded so far; see events-lost.txt"
+    EVENTS_LOST=$lost
+  fi
+  "${SOAK_PY[@]}" abort-check "$PROFILE" "$RUN_DIR" || code=$?
+  case "$code" in
+    0) ;;
+    3)
+      SOAK_ABORTED=true
+      log "stopping the faults and the load; the final evidence and the verdict follow" ;;
+    *)
+      event abort_check_failed "exit_code=$code"
+      log "the check that the run can still pass failed (exit $code); the run goes on without it" ;;
+  esac
+}
+
+# soak_sleep <seconds> — wait, watching the nodes; an abort ends it early.
 soak_sleep() {
   local until=$((SECONDS + $1))
-  while (( SECONDS < until )); do watch_nodes; sleep 1; done
+  while (( SECONDS < until )) && [[ "$SOAK_ABORTED" == false ]]; do watch_nodes; sleep 1; done
 }
 
 # --- who leads -------------------------------------------------------------------
@@ -683,9 +750,10 @@ fault_clock_step() { # <hold> <occurrence>: the range leader, then the metadata 
 }
 
 # --- recovery: every node up and the producer acknowledging again ---------------
-await_recovery() { # <fault-id> <since-acked>
-  local deadline=$((SECONDS + RECOVERY_TIMEOUT)) started=$SECONDS name down
-  while (( SECONDS < deadline )); do
+# await_recovery <fault-id> <since-acked>
+await_recovery() {
+  local deadline=$((SECONDS + RECOVERY_TIMEOUT)) started=$SECONDS name down="" why
+  while (( SECONDS < deadline )) && [[ "$SOAK_ABORTED" == false ]]; do
     watch_nodes
     down=""
     for name in "${ALL_NODES[@]}"; do
@@ -697,8 +765,10 @@ await_recovery() { # <fault-id> <since-acked>
     fi
     sleep 1
   done
+  why="no acknowledgement within ${RECOVERY_TIMEOUT} s of the fault's end"
+  [[ "$SOAK_ABORTED" == false ]] || why="the run was aborted while it waited"
   event recovered "id=$1" ok=false "recovery_s=$((SECONDS - started))" \
-    "detail=\"no acknowledgement within ${RECOVERY_TIMEOUT} s of the fault's end${down:+; down:$down}\""
+    "detail=\"$why${down:+; down:$down}\""
   return 1
 }
 
@@ -759,29 +829,40 @@ reader_loop &
 echo $! >> "$WORKDIR/pids"
 
 # --- the fault schedule ---------------------------------------------------------------
-declare -A OCCURRENCE=()
-mapfile -t PLAN < <("${SOAK_PY[@]}" plan "$PROFILE")
-for line in "${PLAN[@]}"; do
-  read -r id at kind hold <<< "$line"
-  while (( $(elapsed) < at )); do watch_nodes; sleep 1; done
-  occurrence="${OCCURRENCE[$kind]:-0}"
-  OCCURRENCE[$kind]=$((occurrence + 1))
-  event fault_start "id=$id" "fault=\"$kind\"" "occurrence=$occurrence" "hold_s=$hold"
-  log "fault #$id: $kind (hold $hold s)"
-  ok=true
-  said "" ""
-  "fault_$kind" "$hold" "$occurrence" || ok=false
-  event fault_end "id=$id" "ok=$ok" "target=$(json_string "$FAULT_TARGET")" \
-    "detail=$(json_string "$FAULT_DETAIL")"
-  log "fault #$id: $FAULT_TARGET: $FAULT_DETAIL (landed: $ok)"
-  # A node the fault took down and could not bring back is the watcher's now.
-  for name in "${ALL_NODES[@]}"; do
-    [[ -n "$(node_pid "$name")" ]] || rm -f "$WORKDIR/nodes/$name.down"
+# run_faults — every fault in PLAN at its time, until an abort.
+run_faults() {
+  local line id at kind hold occurrence ok name
+  local -A OCCURRENCE=()
+  for line in "${PLAN[@]}"; do
+    read -r id at kind hold <<< "$line"
+    while (( $(elapsed) < at )) && [[ "$SOAK_ABORTED" == false ]]; do watch_nodes; sleep 1; done
+    [[ "$SOAK_ABORTED" == false ]] || return 0
+    occurrence="${OCCURRENCE[$kind]:-0}"
+    OCCURRENCE[$kind]=$((occurrence + 1))
+    event fault_start "id=$id" "fault=\"$kind\"" "occurrence=$occurrence" "hold_s=$hold"
+    log "fault #$id: $kind (hold $hold s)"
+    ok=true
+    said "" ""
+    "fault_$kind" "$hold" "$occurrence" || ok=false
+    event fault_end "id=$id" "ok=$ok" "target=$(json_string "$FAULT_TARGET")" \
+      "detail=$(json_string "$FAULT_DETAIL")"
+    log "fault #$id: $FAULT_TARGET: $FAULT_DETAIL (landed: $ok)"
+    # A node the fault took down and could not bring back is the watcher's now.
+    for name in "${ALL_NODES[@]}"; do
+      [[ -n "$(node_pid "$name")" ]] || rm -f "$WORKDIR/nodes/$name.down"
+    done
+    await_recovery "$id" "$(acked_total)" || log "fault #$id: no recovery"
+    check_abort
   done
-  await_recovery "$id" "$(acked_total)" || log "fault #$id: no recovery within ${RECOVERY_TIMEOUT} s"
-done
+}
+mapfile -t PLAN < <("${SOAK_PY[@]}" plan "$PROFILE")
+run_faults
 
-while (( $(elapsed) < DURATION )); do watch_nodes; sleep 1; done
+while (( $(elapsed) < DURATION )) && [[ "$SOAK_ABORTED" == false ]]; do watch_nodes; sleep 1; done
+# How far the samples must reach before the sampler stops: the profile's
+# duration, or for an aborted run the moment it was aborted.
+SAMPLED_TO="$DURATION"
+[[ "$SOAK_ABORTED" == false ]] || SAMPLED_TO="$(elapsed)"
 
 # --- the end: stop the load, read once more, verify every replica --------------------
 # stop_producer LOOP_PID — ask the producer loop to stop, end the producer it
@@ -808,9 +889,17 @@ if stop_producer "$PRODUCER_LOOP_PID"; then producer_exited=true; else producer_
 wait_for_loops() { local deadline=$((SECONDS + 60)); while (( SECONDS < deadline )) && pgrep -f "vtop-node (produce|verify)" > /dev/null; do sleep 1; done; }
 wait_for_loops
 event producer_stopped "acked=$(acked_total)" "exited=$producer_exited"
-[[ "$producer_exited" == true ]] || fail "the producer did not exit within 60 s of the stop; the final read would overlap production"
-final_ok=false
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+# An aborted run has failed already, and it is run for its evidence from here
+# on: it goes without the final read rather than stopping short of the segment
+# verification.
+[[ "$producer_exited" == true || "$SOAK_ABORTED" == true ]] \
+  || fail "the producer did not exit within 60 s of the stop; the final read would overlap production"
+# Ten attempts, two when the run was aborted, and none begun after ten minutes:
+# one against a node that accepts and never answers takes READ_TIMEOUT.
+final_ok=false attempts=10 deadline=$((SECONDS + 600))
+[[ "$SOAK_ABORTED" == false ]] || attempts=2
+for (( attempt = 0; attempt < attempts && SECONDS < deadline; attempt++ )); do
+  [[ "$producer_exited" == true ]] || break
   if read_once; then final_ok=true; break; fi
   sleep 5
 done
@@ -829,18 +918,19 @@ if [[ -n "$leader" ]]; then
     done
   done
 fi
-# One sample past the duration before the sampler stops: the run is judged
+# One sample past the duration (or the abort) before the sampler stops: the run is judged
 # complete only when it was observed to the end (review of #881).
 deadline=$((SECONDS + 3 * SAMPLE_INTERVAL + 30))
 until python3 -c "
 import json, sys
 rows = open(sys.argv[1]).read().splitlines()
 sys.exit(0 if rows and json.loads(rows[-1])['elapsed_s'] >= float(sys.argv[2]) else 1)
-" "$RUN_DIR/samples.jsonl" "$DURATION" 2> /dev/null || (( SECONDS >= deadline )); do
+" "$RUN_DIR/samples.jsonl" "$SAMPLED_TO" 2> /dev/null || (( SECONDS >= deadline )); do
   sleep 1
 done
 touch "$RUN_DIR/stop-sampler"
 for name in data-1 data-2 data-3 meta-1 meta-2 meta-3; do stop_node_named "$name" TERM; done
+kill_leftover_nodes
 
 # vtopctl segment verify on every segment of every replica; the active tail is
 # sealed first (seal_and_verify_active's method, recorded instead of failing).
@@ -848,6 +938,22 @@ python3 - "$RUN_DIR/finals.json" > /dev/null <<'EOF'
 import json, sys
 json.dump({"replicas": {}}, open(sys.argv[1], "w"))
 EOF
+# Bounded, each command and the whole: a segment takes well under a second, and
+# a damaged directory is what an aborted run is likely to have. What ran out of
+# time is a failed segment, by name.
+SEGMENT_TIMEOUT="${CHAOS_SOAK_SEGMENT_TIMEOUT_SECONDS:-120}"
+VERIFY_DEADLINE=$((SECONDS + 1800))
+# segment_step <log> <command...>: run it within SEGMENT_TIMEOUT.
+segment_step() {
+  local vlog="$1" code=0; shift
+  if (( SECONDS >= VERIFY_DEADLINE )); then
+    echo "not run, the segment verification is out of time: $*" >> "$vlog"
+    return 1
+  fi
+  timeout --kill-after=5 "$SEGMENT_TIMEOUT" "$@" >> "$vlog" 2>&1 || code=$?
+  [[ "$code" != 124 && "$code" != 137 ]] || echo "no answer within $SEGMENT_TIMEOUT s: $*" >> "$vlog"
+  return "$code"
+}
 for n in 1 2 3; do
   dir="$WORKDIR/disk-$n/data" vlog="$WORKDIR/logs/segment-verify-data-$n.log"
   : > "$vlog"
@@ -855,12 +961,12 @@ for n in 1 2 3; do
   for active in "$dir"/*.active; do
     [[ -f "$active" ]] || continue
     actives=$((actives + 1))
-    "$VTOP_NODE" seal-active --path "$active" >> "$vlog" 2>&1 || failed+=("seal:$(basename "$active")")
+    segment_step "$vlog" "$VTOP_NODE" seal-active --path "$active" || failed+=("seal:$(basename "$active")")
   done
   for segment in "$dir"/*.segment; do
     [[ -f "$segment" ]] || continue
     segments=$((segments + 1))
-    "$VTOPCTL" segment verify "$segment" --require self >> "$vlog" 2>&1 \
+    segment_step "$vlog" "$VTOPCTL" segment verify "$segment" --require self \
       || failed+=("$(basename "$segment")")
   done
   python3 - "$RUN_DIR/finals.json" "data-$n" "$segments" "$actives" ${failed[@]+"${failed[@]}"} <<'EOF'
@@ -871,5 +977,10 @@ finals["replicas"][node] = {"segments": int(segments), "active_tails": int(activ
 json.dump(finals, open(path, "w"), indent=2, sort_keys=True)
 EOF
 done
-event run_end
-log "run complete"
+if [[ "$SOAK_ABORTED" == true ]]; then
+  event run_end "aborted=\"stopped early by the driver; see aborted.json\""
+  log "run aborted early; its evidence is complete"
+else
+  event run_end
+  log "run complete"
+fi
