@@ -1354,6 +1354,15 @@ mod tests {
         let some = Some(100);
         let empty = Some(0);
         for (case, set, chain, offsets, leaders) in [
+            // 1 and 3 answered, then 2 came back, and 1 and 2 acknowledged up
+            // to 100. 4 was added and got 5 records. 2 lost its disk, 1 is down.
+            (
+                "3 to 4, and an old one lost its disk",
+                set(4, &[1, 2, 3, 4], 5),
+                before(&[(1, 50), (3, 50)], 2),
+                vec![None, empty, Some(50), Some(5)],
+                vec![],
+            ),
             // Grown by an empty replica.
             (
                 "1 to 2",
@@ -1401,16 +1410,7 @@ mod tests {
                 vec![None, some, some, empty],
                 vec![],
             ),
-            // 1 and 3 answered, then 2 came back, and 1 and 2 acknowledged up
-            // to 100. 4 was added and got 5 records. 2 lost its disk, 1 is down.
-            (
-                "3 to 4, and an old one lost its disk",
-                set(4, &[1, 2, 3, 4], 5),
-                before(&[(1, 50), (3, 50)], 2),
-                vec![None, empty, Some(50), Some(5)],
-                vec![],
-            ),
-            // The same with 1 up: it holds everything, and 3 and 4 vote for it.
+            // The first case with 1 up: it holds everything, and 3 and 4 vote for it.
             (
                 "3 to 4, an old one lost its disk and the leader is up",
                 set(4, &[1, 2, 3, 4], 5),
