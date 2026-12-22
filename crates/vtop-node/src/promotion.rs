@@ -391,7 +391,7 @@ impl EmptyReplicas {
     }
 
     /// Whether an empty `node` counts in any election at all.
-    pub fn may_count(&self, node: Uuid) -> bool {
+    fn may_count(&self, node: Uuid) -> bool {
         match self {
             Self::Counted | Self::OneCounted => true,
             Self::NotCounted => false,

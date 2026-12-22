@@ -1646,7 +1646,11 @@ Short procedures now; expand into a full ops runbook before go-live.
      the new leader with `vtopctl node repair ... --seal-tail`, as on that
      page. **If no new leader appears within a few lease lifetimes of the
      record, restart the old leader with the new set at once** and do not wait
-     for D. It has every acknowledged record, so it leads and fills D. From two
+     for D. It has every acknowledged record. It leads and fills D if enough of
+     the others are up: from two replicas to three, its follower from before
+     the change; from three to four, one other replica that answered the last
+     promotion before the record (`vtopctl meta transitions` lists them) and
+     any third one, which may be D. If they are not up, bring them back. From two
      replicas to three this is likely under load: the old leader then holds
      records the follower has not received, the follower cannot win without
      D's vote, and an empty D has none there. From three to four it can happen

@@ -368,9 +368,11 @@ impl QuorumProbe for Plane {
                 }),
             });
         }
-        let news = known.is_some_and(|known| peeked.iter().any(|peek| known.is_news(peek)));
-        if !news {
-            self.wait_for_the_lost(budget.unwrap_or_default()).await;
+        // The first answer that is news ends the look, this node's own first,
+        // and what comes after it is not seen: as in the real probe.
+        match known.and_then(|known| peeked.iter().position(|peek| known.is_news(peek))) {
+            Some(news) => peeked.truncate(news + 1),
+            None => self.wait_for_the_lost(budget.unwrap_or_default()).await,
         }
         peeked
     }
@@ -1278,6 +1280,49 @@ async fn a_replaced_disk_does_not_elect_a_replica_that_is_behind() {
         .expect("B holds records again, so it and C are a majority");
     assert_eq!(cluster.replica(next.node).next_offset(), RECORDS);
     assert_eq!(next.committed_offset, Some(RECORDS));
+}
+
+/// #727: C holds every acknowledged record and is alone, so it is refused, and
+/// after a while it campaigns only every quarter of an hour. The last epoch was
+/// another node's, so meanwhile it may only look at the replicas. A follower
+/// that comes back is what it waits for: C leads soon after. What C itself holds
+/// must not pass for news, or it would look no further than itself.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_candidate_with_records_leads_soon_after_a_follower_is_back() {
+    const A: usize = LOST;
+    const B: usize = BROKEN;
+    const C: usize = HEALTHY;
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    cluster.start(A);
+    tokio::time::sleep(CONFIG.poll_interval / 2).await;
+    cluster.start(B);
+    cluster.start(C);
+    let first = cluster.leader_after(0, 2 * lease).await.expect("a leader");
+    assert_eq!(first.node, A, "precondition");
+    for node in [A, B, C] {
+        cluster.send(first, node, 0..RECORDS);
+    }
+    cluster.replica(C).cluster_committed().advance_to(RECORDS);
+    cluster.kill(A).await;
+    cluster.kill(B).await;
+    tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+    cluster.lapsed_above(first.fencing_epoch, C).await;
+    let epoch = cluster.grant_to_the_unreachable(A);
+    tokio::time::sleep(2 * lease).await;
+    assert_eq!(
+        cluster.metadata.range().fencing_epoch,
+        epoch,
+        "precondition: C waits"
+    );
+
+    cluster.start_follower(B, 0);
+    let led = cluster
+        .leader_after(epoch, 4 * lease)
+        .await
+        .expect("C and B are a majority, and both hold every record");
+    assert_eq!((led.node, led.committed_offset), (C, Some(RECORDS)));
 }
 
 /// #727: what the rule must not stop. In a recorded pair one replica's disk is

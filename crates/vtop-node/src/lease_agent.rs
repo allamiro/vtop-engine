@@ -254,7 +254,11 @@ pub struct PeekedReplica {
 
 /// The replicas' answers that a wait already takes into account (#727).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KnownReplicas(std::collections::BTreeMap<Uuid, PeekedReplica>);
+pub struct KnownReplicas {
+    answers: std::collections::BTreeMap<Uuid, PeekedReplica>,
+    /// Whether an answer from a replica that holds nothing is no news.
+    empty_is_no_news: bool,
+}
 
 impl KnownReplicas {
     pub fn of<'a>(peeked: impl IntoIterator<Item = &'a ReplicaPeek>) -> Self {
@@ -271,28 +275,27 @@ impl KnownReplicas {
     /// helps nobody, and one that comes back exactly as it was has been
     /// accounted for.
     pub fn is_news(&self, peek: &ReplicaPeek) -> bool {
-        peek.answer
-            .is_some_and(|answer| answer.provable && self.0.get(&peek.node_uuid) != Some(&answer))
+        peek.answer.is_some_and(|answer| {
+            answer.provable
+                && !(self.empty_is_no_news && answer.next_offset == Some(0))
+                && self.answers.get(&peek.node_uuid) != Some(&answer)
+        })
     }
 
     fn note(&mut self, peek: &ReplicaPeek) {
         if let Some(answer) = peek.answer {
-            self.0.insert(peek.node_uuid, answer);
+            self.answers.insert(peek.node_uuid, answer);
         }
     }
 
-    /// These, and that `empty` replicas hold nothing: a look that finds them
-    /// so has found no news, and goes on to ask the others.
-    fn with_empty(&self, empty: impl IntoIterator<Item = Uuid>) -> Self {
-        let mut known = self.clone();
-        let nothing = PeekedReplica {
-            provable: true,
-            next_offset: Some(0),
-        };
-        known
-            .0
-            .extend(empty.into_iter().map(|node| (node, nothing)));
-        known
+    /// The same for a look in a range that has records (#727). Whether an empty
+    /// replica counts there depends on what the others hold, so its answer does
+    /// not end the look: they are asked too.
+    fn past_empty_answers(&self) -> Self {
+        Self {
+            empty_is_no_news: true,
+            ..self.clone()
+        }
     }
 }
 
@@ -2191,12 +2194,10 @@ impl Promoter {
                     .round
                     .remaining()
                     .map_or(left, |round| (round / 2).min(left));
-                let mut empty = probe.members().unwrap_or_default();
-                empty.retain(|node| {
-                    !rule.may_count(*node) || (*node == self.node_uuid && !own_may_count)
+                let known = known.map(|known| match rule {
+                    EmptyReplicas::Counted => known.clone(),
+                    _ => known.past_empty_answers(),
                 });
-                empty.extend(&self.without_records);
-                let known = known.map(|known| known.with_empty(empty));
                 self.within_round(probe.peek(Some(budget), known.as_ref()))
                     .await
                     .unwrap_or_default()
@@ -7237,19 +7238,25 @@ mod tests {
         async fn peek(
             &self,
             _budget: Option<Duration>,
-            _known: Option<&KnownReplicas>,
+            known: Option<&KnownReplicas>,
         ) -> Vec<ReplicaPeek> {
-            let probes = self.probes.lock().unwrap();
-            probes
-                .iter()
-                .map(|probe| ReplicaPeek {
+            // The replicas answer in the order they are given, and the first
+            // answer that is news ends the look, as in the real probe.
+            let mut peeked = Vec::new();
+            for probe in self.probes.lock().unwrap().iter() {
+                let peek = ReplicaPeek {
                     node_uuid: probe.node_id,
                     answer: probe.local_committed_offset.map(|offset| PeekedReplica {
                         provable: probe.lineage.is_provable(),
                         next_offset: Some(offset),
                     }),
-                })
-                .collect()
+                };
+                peeked.push(peek);
+                if known.is_some_and(|known| known.is_news(&peek)) {
+                    break;
+                }
+            }
+            peeked
         }
     }
 
@@ -8131,6 +8138,11 @@ mod tests {
         );
         let outlook = agent.outlook(None, WARN_EVERY).await;
         assert!(!outlook.majority, "{outlook:?}");
+        // A later look, which knows these answers, still asks everyone. What
+        // this node itself holds is not news to it.
+        let known = KnownReplicas::of(&outlook.replicas);
+        let again = agent.outlook(Some(&known), WARN_EVERY).await;
+        assert_eq!(again.replicas.len(), 3, "{again:?}");
     }
 
     /// #727 through the REAL peek: what wakes a waiting candidate. Replica 2
@@ -9281,6 +9293,60 @@ mod tests {
         let (_, mut candidate) = refused();
         candidate.attestations = Some(Arc::new(FixedAttestation(Ok(Some(attestation_naming(1))))));
         assert!(candidate.ensure(5).await, "the operator's last resort");
+    }
+
+    /// #727: a set of three that grew to four. This node was refused while the
+    /// new replica 4 was down, because replica 3 holds more. Its lease lapsed
+    /// and another node's did after it, so it may only look. Replica 4 starts,
+    /// empty, and answers before replica 2. This node can lead now, which only
+    /// the answer of replica 2 as well can show.
+    #[tokio::test]
+    async fn an_empty_replica_that_answers_first_does_not_hide_the_others() {
+        let mut set = recorded(&[1, 2, 3, 4]);
+        set.generation = 2;
+        let listed: Vec<_> = uuids(&[1, 2, 3])
+            .into_iter()
+            .map(|node_uuid| vtop_meta::QuorumAnswer {
+                node_uuid,
+                offset: 50,
+                lineage: Some(vtop_meta::AnswerLineage::Agreed),
+            })
+            .collect();
+        let mut history = SetHistory::new(&set);
+        history.note(&set, set.recorded_at_epoch, Uuid::from_u128(3), &listed, 2);
+        let probe = configured(
+            vec![
+                at(1, Some(50)),
+                at(4, None),
+                at(2, Some(50)),
+                at(3, Some(60)),
+            ],
+            &[1, 2, 3, 4],
+        );
+        let mut candidate = promoter(
+            Arc::new(Recorder::default()),
+            Some(Arc::clone(&probe) as Arc<dyn QuorumProbe>),
+        );
+        candidate.recorded_replica_set = Some(set);
+        candidate.set_history = Some(history);
+        candidate.published_floor = Some(10);
+        assert!(!candidate.ensure(5).await, "replica 3 holds more");
+        let mut backoff = CampaignBackoff::default();
+        let outlook = candidate.outlook(None, WARN_EVERY).await;
+        backoff.learn(&outlook, candidate.counted.as_deref());
+
+        *probe.probes.lock().unwrap() = vec![
+            at(1, Some(50)),
+            at(4, Some(0)),
+            at(2, Some(50)),
+            at(3, Some(60)),
+        ];
+        let known = backoff.known.as_ref().map(|known| &known.replicas);
+        let outlook = candidate.outlook(known, WARN_EVERY).await;
+        assert_eq!(outlook.replicas.len(), 4, "everyone was asked: {outlook:?}");
+        assert!(outlook.majority);
+        assert!(backoff.learn(&outlook, candidate.counted.as_deref()));
+        assert!(candidate.ensure(6).await, "with replica 4 it leads");
     }
 
     /// #727: this node is the one whose disk is new. It cannot lead a range

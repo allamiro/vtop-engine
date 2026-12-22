@@ -579,7 +579,17 @@ A range that has just grown can wait too, because the new replica is empty:
   hold no more than the candidate. A replica can be missing there because it was
   down or because its disk was full.
 
-In both cases [restart the old leader with the new set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures).
+In both cases [restart the old leader with the new
+set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). It holds every
+acknowledged record, but it leads only if these are up as well:
+
+- from two replicas to three: its follower from before the change. The new
+  replica does not count.
+- from three to four: one other replica that answered the last promotion before
+  the change, and any third one. That may be the new replica.
+
+If they are not, the range waits until they are back, and nothing is lost
+meanwhile.
 
 ## What not to do
 
