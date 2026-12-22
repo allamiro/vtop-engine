@@ -147,6 +147,10 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
             ),
         ),
         (
+            "ReplicaSetCollector",
+            Box::new(ReplicaSetCollector::new(Arc::default(), &range()).unwrap()),
+        ),
+        (
             "PromotionRefusalCollector",
             Box::new(PromotionRefusalCollector::new(Arc::default(), &range()).unwrap()),
         ),

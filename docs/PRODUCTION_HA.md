@@ -1721,7 +1721,9 @@ Short procedures now; expand into a full ops runbook before go-live.
      promotion proves it, and retry.
   Never jump two members at once - the command refuses it - and never
   change node configs without recording the change: a config that differs
-  from the record leaves that node unable to lead.
+  from the record leaves that node unable to lead. The node reports it as
+  `vtop_broker_replica_set_mismatch` 1, which is normal while you work through
+  these steps ([VtopReplicaSetMismatch](operate/runbooks.md#vtopreplicasetmismatch)).
 - **Restore from DB backup:** restore Postgres PITR → verify object store →
   start the engine (recovery scan re-reconciles) → run the divergence checker.
 - **Promote a range whose lineage cannot be proven (#636) - LAST RESORT,

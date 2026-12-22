@@ -45,6 +45,7 @@ vtop_broker_produced_bytes_total counter
 vtop_broker_produced_records_total counter
 vtop_broker_promotion_refusals_total counter range,reason,topic
 vtop_broker_promotions_attested_total counter range,topic
+vtop_broker_replica_set_mismatch gauge range,topic
 vtop_broker_replica_writes_refused_total counter range,reason,topic
 vtop_broker_request_duration_seconds histogram kind
 vtop_broker_requests_total counter kind,outcome

@@ -3770,6 +3770,192 @@ tests:
   - eval_time: 35m
     alertname: VtopEpochHistoryBroken
     exp_alerts: []
+- name: "VtopReplicaSetMismatch: fires for a follower with another set while the leader and every stream are fine, and clears once it has the recorded one"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x120'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x120'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x120'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '5 3 0 7 2 0x115'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '_x4 1x85 0x30'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '_x4 0x116'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 70m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-2:9612 of range r1 (telemetry) is configured with another replica set than the recorded one"
+        description: "This node's configured replica set has differed for an hour from the one metadata records for the range, so it cannot lead the range, and the range has fewer replicas that can take over than it seems. The node's WARN line \"configured replica set has differed\" lists the members that are only in one of the two. If the set is being changed: record it now if it is not recorded yet, and restart the old leader only after the new member has caught up. If not, compare the node's configuration with vtopctl meta replica-set, give it the recorded set and restart it on the disk it has. A node that was removed from the set is stopped. Do not record a set only to make this go away: writes are counted over it."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicasetmismatch"
+  - eval_time: 89m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-2:9612 of range r1 (telemetry) is configured with another replica set than the recorded one"
+        description: "This node's configured replica set has differed for an hour from the one metadata records for the range, so it cannot lead the range, and the range has fewer replicas that can take over than it seems. The node's WARN line \"configured replica set has differed\" lists the members that are only in one of the two. If the set is being changed: record it now if it is not recorded yet, and restart the old leader only after the new member has caught up. If not, compare the node's configuration with vtopctl meta replica-set, give it the recorded set and restart it on the disk it has. A node that was removed from the set is stopped. Do not record a set only to make this go away: writes are counted over it."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicasetmismatch"
+  - eval_time: 95m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+- name: "VtopReplicaSetMismatch: quiet through a change of the set whose new member takes five hours to fill, and fires if the old leader is then forgotten"
+  interval: 1m
+  input_series:
+  # Three replicas become four. data-4 starts with the new set at minute 5, data-2 and
+  # data-3 restart with it at minutes 10 and 15, and the set is recorded at minute 25: until
+  # then they differ, from then on data-1 does. data-2 leads and fills data-4 until minute 330.
+  # In r2, data-1 gets the new set 20 minutes after that; in r1 nobody restarts it.
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r1-data-1:9611",topic="telemetry",range="r1"}
+    values: '0x24 1x455'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="r1-data-1:9611",topic="telemetry",range="r1"}
+    values: '1x24 0x455'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r1-data-2:9612",topic="telemetry",range="r1"}
+    values: '0x9 stale 1x13 0x455'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="r1-data-2:9612",topic="telemetry",range="r1"}
+    values: '0x9 stale 0x13 1x455'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r1-data-3:9613",topic="telemetry",range="r1"}
+    values: '0x14 stale 1x8 0x455'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r1-data-4:9614",topic="telemetry",range="r1"}
+    values: '_x5 1x19 0x455'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="r1-data-2:9612",follower="r1-node-3"}
+    values: '_x25 1x455'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="r1-data-2:9612",follower="r1-node-4"}
+    values: '_x25 0x304 1x150'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="r1-data-2:9612",follower="r1-node-4"}
+    values: '_x25 304000-1000x304 0x150'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r2-data-1:9611",topic="telemetry",range="r2"}
+    values: '0x24 1x324 0x130'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="r2-data-1:9611",topic="telemetry",range="r2"}
+    values: '1x24 0x455'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r2-data-2:9612",topic="telemetry",range="r2"}
+    values: '0x9 stale 1x13 0x455'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="r2-data-2:9612",topic="telemetry",range="r2"}
+    values: '0x9 stale 0x13 1x455'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r2-data-3:9613",topic="telemetry",range="r2"}
+    values: '0x14 stale 1x8 0x455'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="r2-data-4:9614",topic="telemetry",range="r2"}
+    values: '_x5 1x19 0x455'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="r2-data-2:9612",follower="r2-node-3"}
+    values: '_x25 1x455'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="r2-data-2:9612",follower="r2-node-4"}
+    values: '_x25 0x304 1x150'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="r2-data-2:9612",follower="r2-node-4"}
+    values: '_x25 304000-1000x304 0x150'
+  alert_rule_test:
+  - eval_time: 24m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 90m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 200m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 330m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 385m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 400m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: r1-data-1:9611
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica r1-data-1:9611 of range r1 (telemetry) is configured with another replica set than the recorded one"
+        description: "This node's configured replica set has differed for an hour from the one metadata records for the range, so it cannot lead the range, and the range has fewer replicas that can take over than it seems. The node's WARN line \"configured replica set has differed\" lists the members that are only in one of the two. If the set is being changed: record it now if it is not recorded yet, and restart the old leader only after the new member has caught up. If not, compare the node's configuration with vtopctl meta replica-set, give it the recorded set and restart it on the disk it has. A node that was removed from the set is stopped. Do not record a set only to make this go away: writes are counted over it."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicasetmismatch"
+- name: "VtopReplicaSetMismatch: a fill that has stopped does not keep it quiet"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x200'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x200'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '1x200'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-4"}
+    values: '0x200'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-2:9612",follower="node-4"}
+    values: '90000-1000x60 30000x139'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 120m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 130m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-1:9611 of range r1 (telemetry) is configured with another replica set than the recorded one"
+        description: "This node's configured replica set has differed for an hour from the one metadata records for the range, so it cannot lead the range, and the range has fewer replicas that can take over than it seems. The node's WARN line \"configured replica set has differed\" lists the members that are only in one of the two. If the set is being changed: record it now if it is not recorded yet, and restart the old leader only after the new member has caught up. If not, compare the node's configuration with vtopctl meta replica-set, give it the recorded set and restart it on the disk it has. A node that was removed from the set is stopped. Do not record a set only to make this go away: writes are counted over it."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicasetmismatch"
+- name: "VtopReplicaSetMismatch: quiet through a rolling restart, and where no node has read metadata"
+  interval: 30s
+  input_series:
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x9 stale _x2 0x237'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x19 stale _x2 0x227'
+  - series: vtop_broker_replica_set_mismatch{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x29 stale _x2 0x217'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x9 stale _x2 0x237'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x11 1x7 stale _x2 0x227'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x21 1x7 stale _x2 1x217'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="other-1:9611",topic="telemetry",range="r9"}
+    values: '1x250'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 70m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
+  - eval_time: 120m
+    alertname: VtopReplicaSetMismatch
+    exp_alerts: []
 - name: "The lab's Grafana 'Follower disconnected' expression answers for a leading candidate"
   interval: 1m
   input_series:
