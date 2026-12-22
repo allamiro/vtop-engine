@@ -4658,11 +4658,12 @@ impl LeaseAgent {
                 node = %self.node_uuid,
                 recorded_epoch,
                 broken_promises = self.campaign_backoff.broken_promises,
-                next_campaign_at_the_latest_in_seconds = next_campaign_in_seconds,
-                "the range has no leader. Enough replicas answer for this one to lead, but its \
-                 last campaign on such answers failed, so it waits to see that they last: a \
-                 replica that keeps crashing would otherwise cost an epoch each time (#727). \
-                 Check the replicas for one that keeps restarting"
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it yet. Enough \
+                 replicas answer for it to lead, but its last campaign on such answers failed, so \
+                 it waits to see that they last: a replica that keeps crashing would otherwise \
+                 cost an epoch each time (#727). It campaigns in next_campaign_in_seconds at the \
+                 latest. Check the replicas for one that keeps restarting"
             );
         } else {
             tracing::warn!(
