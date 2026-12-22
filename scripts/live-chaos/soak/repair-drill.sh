@@ -15,7 +15,9 @@
 #      directory, with the replica stopped and the range serving. The copy
 #      reaches every record acknowledged before the command, which is what
 #      `--seal-tail` is for, and carries the leader's epoch history, two
-#      epochs here;
+#      epochs here. It is held to what metadata records (`--meta-config`): from
+#      a node that does not lead, or at an epoch that has passed, it is refused
+#      and copies nothing;
 #   3. started on that directory, the replica is caught up to the leader;
 #   4. with the old leader stopped, it takes the range over, accepts new
 #      records, and serves every record that was ever acknowledged (the
@@ -194,13 +196,29 @@ read -r NOW_HOLDER NOW_EPOCH <<< "$(await_any_lease_holder "$META_LEADER")"
 [[ "$NOW_HOLDER $NOW_EPOCH" == "$HOLDER $EPOCH" ]] \
   || fail "the range moved to $NOW_HOLDER at epoch $NOW_EPOCH while one follower was out; the leader was not disturbed"
 NEW_DIR="$WORKDIR/data-candidate-$BROKEN-repaired"
+# repair_from <source> <epoch> <log>
+repair_from() {
+  "$VTOPCTL" node repair --config "$NODE_CLIENT" \
+    --from "$1" \
+    --into "$NEW_DIR" \
+    --fencing-epoch "$2" --seal-tail \
+    --meta-config "$(emit_admin_config "$META_LEADER")" --topic "$TOPIC_UUID" > "$WORKDIR/logs/$3" 2>&1
+}
+# What an operator can get wrong: a follower, and the leader's epoch before
+# this one. Metadata says so before the leader is asked for anything.
+for wrong in "$(candidate_identity "$OTHER" | cut -d' ' -f1) $NOW_EPOCH" "$HOLDER $((NOW_EPOCH - 1))"; do
+  read -r source epoch <<< "$wrong"
+  code=0
+  repair_from "$source" "$epoch" repair-refused.log || code=$?
+  if (( code != 1 )) || ! grep -q -- "Repair with --from $HOLDER --fencing-epoch $NOW_EPOCH" "$WORKDIR/logs/repair-refused.log"; then
+    fail "a repair from $source at epoch $epoch exited $code and was not refused with the recorded leader: $(tail -5 "$WORKDIR/logs/repair-refused.log")"
+  fi
+  [[ ! -e "$NEW_DIR" ]] || fail "a refused repair left $NEW_DIR behind"
+done
 # Every record acknowledged by now is on the leader when it seals its tail.
 MUST_HOLD=$((BEFORE_LOAD + $(cat "$LOAD_ACKED")))
 code=0
-"$VTOPCTL" node repair --config "$NODE_CLIENT" \
-  --from "$HOLDER" \
-  --into "$NEW_DIR" \
-  --fencing-epoch "$NOW_EPOCH" --seal-tail > "$WORKDIR/logs/repair.log" 2>&1 || code=$?
+repair_from "$HOLDER" "$NOW_EPOCH" repair.log || code=$?
 # 1 is the measured gap the command reports under load: what arrived after the
 # seal. The replica gets it from the leader when it starts.
 if (( code > 1 )) || ! grep -q "remaining gap" "$WORKDIR/logs/repair.log"; then

@@ -590,7 +590,8 @@ range's leader, which must have an intact history:
 vtopctl node repair --config node-client.yaml \
   --from <node uuid of the range's leader> \
   --into <a new, empty directory on the replica's host> \
-  --fencing-epoch <the range's current epoch> --seal-tail
+  --fencing-epoch <the range's current epoch> --seal-tail \
+  --meta-config <meta client yaml> --topic <topic uuid>
 ```
 
 `node-client.yaml` is the node client config of
@@ -603,7 +604,14 @@ yaml> --topic-uuid ... --range-uuid ...` lists the range's replicas, and
 `vtopctl meta transitions --config <meta client yaml> --topic-uuid ...
 --range-uuid ...` lists the range's epochs (the example under "What it can
 lose" in [`PRODUCTION_HA.md`](../PRODUCTION_HA.md) reads it from the last
-`ATTESTED` line). `--into` must be a new, empty directory: `repair` refuses
+`ATTESTED` line). With `--meta-config` and `--topic` the repair asks metadata
+itself. It refuses, and names the leader and the epoch to give, if either is
+not the recorded one. It also refuses a copy whose epoch history does not fit
+the recorded epochs and boundaries; if that is the leader's own history, see
+[the leader's epoch history is refused](lost-replica-disk.md#the-leaders-epoch-history-is-refused).
+Without them it only warns that nothing was
+checked, and a leader that was just deposed can still serve a copy at its old
+epoch. `--into` must be a new, empty directory: `repair` refuses
 one that holds data it did not write, and the stopped replica's own directory
 still holds its segments and the mark. Set the data node config's `data_dir`
 to the repaired directory and start the node again. It carries the source's
@@ -725,7 +733,8 @@ from the leader into a new, empty directory:
 vtopctl node repair --config node-client.yaml \
   --from <node uuid of the leader> \
   --into <a new, empty directory on the follower's host> \
-  --fencing-epoch <the range's current epoch> --seal-tail
+  --fencing-epoch <the range's current epoch> --seal-tail \
+  --meta-config <meta client yaml> --topic <topic uuid>
 ```
 
 [VtopEpochHistoryBroken](#vtopepochhistorybroken) says where each value comes

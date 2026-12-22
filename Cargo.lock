@@ -4093,6 +4093,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
+ "rcgen",
  "rdkafka",
  "rustix",
  "serde",

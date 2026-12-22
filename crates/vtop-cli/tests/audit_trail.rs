@@ -524,6 +524,11 @@ async fn node_commands_record_the_local_actor_and_a_failure() {
     assert_eq!(file[0]["actor"]["kind"], "os");
     assert_eq!(file[0]["params"]["side"], "client");
     assert_eq!(file[0]["params"]["fencing_epoch"], "7");
+    // #727: whether the source was held to what metadata records.
+    assert_eq!(
+        file[0]["params"]["checked_against_metadata"],
+        "not_requested"
+    );
     assert!(file[0]["reason"].is_string());
     assert_eq!(file[1]["action"], "node.reconfigure_range");
     assert_eq!(file[1]["outcome"], "failure");

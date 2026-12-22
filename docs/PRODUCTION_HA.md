@@ -1781,7 +1781,8 @@ Short procedures now; expand into a full ops runbook before go-live.
   # stop the replica's data node first; repair refuses a live range
   vtopctl node repair --config node-client.yaml \
     --from <promoted replica> --into <a new, empty directory> \
-    --fencing-epoch <the range's current epoch> --seal-tail
+    --fencing-epoch <the range's current epoch> --seal-tail \
+    --meta-config meta-admin.yaml --topic <topic-uuid>
   # repair refuses a directory holding data it did not write, so point the
   # data node's data_dir at the new directory, then start the replica again
   ```
@@ -1842,9 +1843,14 @@ Short procedures now; expand into a full ops runbook before go-live.
   # the node is already stopped; --into must be new and empty
   vtopctl node repair --config node-client.yaml \
     --from <the range's leader> --into <a new, empty directory> \
-    --fencing-epoch <the range's current epoch> --seal-tail
+    --fencing-epoch <the range's current epoch> --seal-tail \
+    --meta-config meta-admin.yaml --topic <topic-uuid>
   # then point the data node's data_dir at the new directory and start it
   ```
+
+  With `--meta-config` and `--topic` the repair is refused if metadata does not
+  record `--from` as the leader at that epoch, or if the epoch history it would
+  install does not fit the recorded epochs and boundaries.
 
   Only the leader serves a repair; any other replica refuses it. The leader
   holds every acknowledged record. `--seal-tail` makes the copy reach the
