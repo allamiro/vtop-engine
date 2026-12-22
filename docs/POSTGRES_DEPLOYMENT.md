@@ -176,6 +176,12 @@ engine:
    to the runtime role's URL. Do not mount the migration secret into the engine
    container.
 
+`hostaddr` in the URL, or `PGHOSTADDR` in the environment, replaces the host
+as the address the engine and `vtopctl` dial. A URL that names `localhost` but
+carries a `hostaddr` on another machine is therefore a remote connection, and
+from the release after v0.12.1 it is refused without `sslmode=verify-full`.
+Check for a stray `PGHOSTADDR` if a local URL is refused after an upgrade.
+
 For remote PostgreSQL, both URLs must use `sslmode=verify-full`; supply
 `sslrootcert` when the database CA is private. Passing URLs through the secret
 reference keeps credentials out of config serialization and command arguments.
