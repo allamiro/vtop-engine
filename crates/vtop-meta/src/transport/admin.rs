@@ -3278,6 +3278,9 @@ mod tests {
         task.abort();
     }
 
+    /// Makes the error a stubbed change answers with.
+    type Fault = fn() -> TransportError;
+
     /// A handler that records a membership intent at log index 56 before
     /// the change at 57 (#706, level 10), and remembers who it was told
     /// asked, with which request id.
@@ -3286,7 +3289,7 @@ mod tests {
         asked: Mutex<Vec<(Option<Uuid>, ProposalCaller)>>,
         /// What the change answers once the intent is committed; `None`
         /// makes it.
-        fails: Option<fn() -> TransportError>,
+        fails: Option<Fault>,
     }
 
     #[async_trait]
@@ -3409,7 +3412,7 @@ mod tests {
     #[tokio::test]
     async fn a_membership_change_that_fails_after_its_intent_names_the_intent() {
         let audit = crate::audit::Recording::installed();
-        let cases: [(fn() -> TransportError, &str); 2] = [
+        let cases: [(Fault, &str); 2] = [
             (
                 || TransportError::Protocol("node 9 is no learner".to_owned()),
                 "node 9 is no learner",
