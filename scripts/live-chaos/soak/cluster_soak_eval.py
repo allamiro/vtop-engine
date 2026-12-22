@@ -10,8 +10,8 @@ three data nodes under continuous produce with a fault every hour, and
   * one leader per epoch: no fencing epoch was ever led by two data nodes,
     and no Raft term by two metadata nodes;
   * bounded memory and disk: no growth trend in any node's memory or open
-    files, nor in a data node's directory, and that directory stays under
-    the ceiling retention promises;
+    files, nor in a data node's directory, which stays under the ceiling
+    its retention settings give and has levelled off by the end;
   * `vtopctl segment verify` clean on every replica at the end.
 
 It is built on the engine soak's evaluator (benchmarks/soak/soak_eval.py,
@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import statistics
 import sys
 from pathlib import Path
 
@@ -45,7 +46,7 @@ import soak_eval  # noqa: E402
 import soak_profile  # noqa: E402
 from soak_eval import Criterion, InputError, _coverage, _duration, _fit, _fmt, read_jsonl, sha256_of  # noqa: E402
 
-EVALUATOR_VERSION = 3
+EVALUATOR_VERSION = 4
 
 
 def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
@@ -347,9 +348,10 @@ def check_trends(profile: dict, samples: list[dict]) -> list[Criterion]:
 
 def check_ceilings(profile: dict, samples: list[dict]) -> list[Criterion]:
     criteria = profile["criteria"]
+    ceiling = cluster_soak.data_dir_ceiling(profile)
     out = []
     for series, limit, kind, title in (
-        ("data_dir_bytes", criteria["max_data_dir_bytes"], "data", "every data directory stayed under its ceiling"),
+        ("data_dir_bytes", ceiling, "data", "every data directory stayed under its ceiling"),
         ("rss_bytes", criteria["max_rss_bytes"], None, "every node's memory stayed under its ceiling"),
     ):
         peaks = {}
@@ -369,6 +371,52 @@ def check_ceilings(profile: dict, samples: list[dict]) -> list[Criterion]:
             )
         )
     return out
+
+
+# The end of the run a data directory must have levelled off in.
+LEVEL_FRACTION = 0.25
+
+
+def check_data_dir_levels(profile: dict, samples: list[dict]) -> Criterion:
+    """No data directory is still growing at the end of the run.
+
+    A ceiling says nothing about a directory on its way to it, and the trend
+    allows 16 MiB over most of the run. This compares the median size in the
+    two halves of the last LEVEL_FRACTION. A directory under retention rises
+    and falls by one segment and its sidecar, so that is what the median may
+    move by. A run too short to fill the producer's retry window is still
+    filling it in every retained segment, at a known rate, which is allowed
+    on top; a run that filled it is allowed nothing."""
+    duration = float(profile["duration_s"])
+    start = duration * (1 - LEVEL_FRACTION)
+    middle = (start + duration) / 2
+    window = cluster_soak.producer_window_bytes
+    filling = cluster_soak.retained_segments(profile) * (window(profile, duration) - window(profile, middle))
+    limit = profile["max_segment_bytes"] + window(profile, duration) + filling
+    said, failed = [], []
+    nodes = _nodes(samples, "data")
+    for name in nodes:
+        points = [(t, v) for t, v, _ in series_points(samples, name, "data_dir_bytes") if t >= start]
+        before = [v for t, v in points if t < middle]
+        after = [v for t, v in points if t >= middle]
+        if not before or not after:
+            failed.append(f"{name}: not measured in both halves of the last {_duration(duration - start)}")
+            continue
+        grew = statistics.median(after) - statistics.median(before)
+        sign = "+" if grew >= 0 else "-"
+        text = f"{name} {sign}{_fmt(abs(grew), 'bytes')} to {_fmt(statistics.median(after), 'bytes')}"
+        said.append(text)
+        if grew > limit:
+            failed.append(text)
+    return Criterion(
+        "level_data_dir_bytes",
+        "every data directory had levelled off by the end",
+        bool(nodes) and not failed,
+        "; ".join(said) or "nothing measured",
+        f"the median of the last {_duration(duration - middle)} at most {_fmt(limit, 'bytes')} over the "
+        f"{_duration(middle - start)} before",
+        "; ".join(failed),
+    )
 
 
 def check_segments(finals: dict) -> Criterion:
@@ -427,6 +475,7 @@ def evaluate(
         check_meta_leaders(samples),
         *check_trends(profile, samples),
         *check_ceilings(profile, samples),
+        check_data_dir_levels(profile, samples),
         check_segments(finals),
     ]
     return {

@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import subprocess
@@ -128,13 +129,48 @@ CRITERIA_KEYS = (
     "trend_window_fraction",
     "trend_min_pairs",
     "trend",
-    "max_data_dir_bytes",
     "max_rss_bytes",
     "min_samples_fraction",
     "max_sample_gap_s",
     "min_acked_fraction",
     "max_read_gap_s",
 )
+
+
+# What the log keeps beside the records of every segment after the first: the
+# producer's retry window, up to this many records of 48 bytes each
+# (`PRODUCER_SEQUENCE_WINDOW` and the `.producers` encoding in vtop-log). The
+# load is one producer, whose epochs share one window (#727).
+PRODUCER_WINDOW_RECORDS = 65_536
+PRODUCER_WINDOW_RECORD_BYTES = 48
+
+# Room over the calculated size for what it leaves out: each segment's index,
+# chunk index and manifest, an old epoch's 52 bytes, the node's journals, and
+# the filesystem's block rounding.
+DATA_DIR_MARGIN = 0.2
+
+
+def producer_window_bytes(profile: dict, elapsed_s: float) -> float:
+    """What one segment's producer sidecar holds after `elapsed_s` of load."""
+    records = min(PRODUCER_WINDOW_RECORDS, profile["rate_records_per_s"] * elapsed_s)
+    return records * PRODUCER_WINDOW_RECORD_BYTES
+
+
+def retained_segments(profile: dict) -> int:
+    """The most segments retention leaves: a bound's worth, and the one being
+    written."""
+    return math.ceil(profile["retention_bytes"] / profile["max_segment_bytes"]) + 1
+
+
+def data_dir_ceiling(profile: dict) -> int:
+    """The most a data directory may hold: the retention bound in records and a
+    producer sidecar for every retained segment, plus DATA_DIR_MARGIN.
+
+    Calculated, not a profile key: a number written down went stale when the
+    sidecars were not in it, and one raised to fit a run hides the next leak.
+    The bound counts records only, up to and including v0.12."""
+    sidecars = retained_segments(profile) * producer_window_bytes(profile, profile["duration_s"])
+    return math.ceil((profile["retention_bytes"] + sidecars) * (1 + DATA_DIR_MARGIN))
 
 
 def _positive_int(profile: dict, key: str) -> int:
@@ -224,8 +260,12 @@ def validate(profile: dict, judging: bool = False) -> dict:
     # comparable processes memory and open files are compared across.
     if "trend_min_lifetimes" in criteria:
         soak_profile._positive_int(criteria, "trend_min_lifetimes", minimum=2)
-    if criteria["max_data_dir_bytes"] < profile["retention_bytes"]:
-        raise ProfileError("criteria.max_data_dir_bytes must be at least retention_bytes")
+    ceiling = data_dir_ceiling(profile)
+    if profile["data_tmpfs_mib"] * 2**20 <= ceiling:
+        raise ProfileError(
+            f"data_tmpfs_mib must be over {ceiling / 2**20:.0f} MiB, what a data directory may hold: "
+            "retention's records and a producer sidecar for each segment"
+        )
     plan = build_plan(profile)
     if not plan:
         raise ProfileError("the profile schedules no fault: duration_s is too short")

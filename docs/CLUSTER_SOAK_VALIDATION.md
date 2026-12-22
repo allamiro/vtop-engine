@@ -152,8 +152,18 @@ It runs nightly, after the smoke.
 | The range was read throughout | reads at least half as often as scheduled, no gap over an hour, and the final read |
 | No read found the leader serving what the log forbids | no read stopped on a record served at or above the committed high watermark, offsets going backwards, or the watermark going back mid-read (`verify` gives up before it records such a read, so the driver marks it) |
 | **One leader per epoch** | no fencing epoch led by two data nodes (every `role=leader` the nodes logged, and every sample in which one said it leads), and no Raft term led by two metadata nodes (sampled) |
-| **Bounded memory and disk** | no growth trend in any node's memory or open files, or in a data directory, over the last 80% of the run (the engine soak's fit, [How a trend is judged](SOAK_VALIDATION.md#how-a-trend-is-judged): memory and open files by comparing the peaks of a node's processes, or, with fewer comparable processes than the profile's `trend_min_lifetimes` (default 8), within each process and projected over the longest; the data directory, which outlives a process, across that window, restarts included; growth over both 5% and 32 MiB for memory, 5% and 16 files, 10% and 16 MiB for the data directory), and every data directory under 96 MiB and every node under 2 GiB |
+| **Bounded memory and disk** | no growth trend in any node's memory or open files, or in a data directory, over the last 80% of the run (the engine soak's fit, [How a trend is judged](SOAK_VALIDATION.md#how-a-trend-is-judged): memory and open files by comparing the peaks of a node's processes, or, with fewer comparable processes than the profile's `trend_min_lifetimes` (default 8), within each process and projected over the longest; the data directory, which outlives a process, across that window, restarts included; growth over both 5% and 32 MiB for memory, 5% and 16 files, 10% and 16 MiB for the data directory), and every node under 2 GiB |
+| **Bounded data directories** | every data directory stayed under the ceiling its settings give (below), 138 MiB here, and had levelled off by the end: the median size of the last 21 hours at most one segment and its producer sidecar, 7 MiB, over that of the 21 hours before |
 | **`vtopctl segment verify` clean on every replica** | every segment of all three data nodes verifies |
+
+A data directory holds more than retention's 64 MiB of records. Every segment
+after the first also carries a producer sidecar, up to 3 MiB for the one
+producer of this load
+([what a range takes on disk](NATIVE_BROKER_ARCHITECTURE.md)). The harness
+calculates the ceiling from the profile: the retention bound, plus a full
+sidecar for each of the 17 segments that bound can leave, plus a fifth for the
+indexes, manifests, journals and block rounding it leaves out. An earlier fixed
+96 MiB left the sidecars out, and the first soak went over it (#727).
 
 The history check is the one #728 built for the live-chaos scenarios, run over
 the whole week. Under retention a read starts at the leader's log start
