@@ -1519,6 +1519,14 @@ impl LocalBroker {
         self.cluster_committed.as_ref()
     }
 
+    /// Each follower's replication stream, for the metrics endpoint; empty
+    /// for a broker without followers. Atomic loads only.
+    pub fn follower_links(&self) -> Vec<replication::FollowerLink> {
+        self.replicas
+            .as_ref()
+            .map_or_else(Vec::new, |replicas| replicas.follower_links())
+    }
+
     /// Whether a promotion's boundary is established but not yet proven by
     /// this epoch's quorum-acked marker; fetch refuses while it is.
     pub fn boundary_pending(&self) -> bool {

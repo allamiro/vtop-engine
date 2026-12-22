@@ -191,6 +191,26 @@ pub trait ReplicaSet: Send + Sync {
     ) -> ReplicaQuorumResult;
 
     fn propagate_committed_hwm(&self, update: &CommittedHwmUpdate);
+
+    /// Each follower's replication stream, for the metrics endpoint. Never
+    /// takes a lock the append or replication path holds. Empty for a set
+    /// with no streams to report (one in process, say).
+    fn follower_links(&self) -> Vec<FollowerLink> {
+        Vec::new()
+    }
+}
+
+/// One follower's replication stream as its leader sees it: independent
+/// atomic loads, so the fields may be an instant apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowerLink {
+    pub node_id: Uuid,
+    /// Highest offset the follower acknowledged as durable.
+    pub durable_offset: u64,
+    /// Whether a live stream to it exists.
+    pub connected: bool,
+    /// Durable only below the leader's log start (#881).
+    pub below_catch_up_horizon: bool,
 }
 
 struct FollowerState {

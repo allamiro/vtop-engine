@@ -81,6 +81,16 @@ impl GroupCursorSource for NoCursors {
     }
 }
 
+struct NoState;
+impl MetaStateSizeSource for NoState {
+    fn state_size(&self) -> Option<MetaStateSize> {
+        Some(MetaStateSize {
+            records: 0,
+            newest_snapshot_bytes: None,
+        })
+    }
+}
+
 /// Every collector type the node registers, by type name, each over a
 /// stand-in for the live state it reads. The names are what
 /// `every_collector_type_is_in_the_snapshot` compares with the sources.
@@ -145,6 +155,10 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
         (
             "MetaGroupCursorCollector",
             Box::new(MetaGroupCursorCollector::new(Arc::new(NoCursors)).unwrap()),
+        ),
+        (
+            "MetaStateCollector",
+            Box::new(MetaStateCollector::new(Arc::new(NoState)).unwrap()),
         ),
         // MetaRaftCollector needs a running Raft core; what it describes and
         // emits is exactly its MetaRaftGauges', so the gauges stand in for it.

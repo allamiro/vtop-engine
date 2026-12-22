@@ -40,6 +40,17 @@
 #   state_write_slow_share       0.05     VtopStateStoreWritesSlow (more than 5% of batches over it...)
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
+#   replicas_short_hold          5m       VtopRangeShortOfReplicas
+#   refusals_window              5m       VtopPromotionsRefused (a refusal in this window...)
+#   refusals_hold                10m      VtopPromotionsRefused (...at every check for this long)
+#   epoch_churn_window           1h       VtopFencingEpochChurn
+#   epoch_churn_epochs           30       VtopFencingEpochChurn (more than this many new epochs in it...)
+#   epoch_churn_hold             5m       VtopFencingEpochChurn (...held this long)
+#   meta_records_window          6h       VtopMetaStateGrowing
+#   meta_records_growth          1000     VtopMetaStateGrowing (more than this many new records in it...)
+#   meta_records_recent          100/1h   VtopMetaStateGrowing (...and still growing: this many in the last hour)
+#   meta_snapshot_bytes          64 MiB   VtopMetaStateGrowing (a quarter of the 256 MiB a snapshot may hold)
+#   meta_growth_hold             2h       VtopMetaStateGrowing
 #
 # Severity: `page` wakes someone (data is missing, at risk, or not being
 # archived); `ticket` is for working hours (degraded, or a setting to fix).
@@ -314,3 +325,104 @@ groups:
           summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) lost its epoch history"
           description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
+
+      # The cluster plane before its second failure (#727). A seven-day soak
+      # lost one replica's epoch history at hour 5 and a second node at hour
+      # 11; no replica could prove a quorum after that, and the two survivors
+      # minted 565 epochs an hour for six days. These rules name each step.
+
+      # A leader with no follower to spare: losing one more stops the range.
+      # A write needs a majority of the replica set, the leader included, so
+      # with F followers configured and C connected the range survives another
+      # loss only while C > (F + 1) / 2. Three replicas: fires with one
+      # follower gone; five: with two gone. A set of two never has one to
+      # spare, so it fires only when its follower is gone. The follower series
+      # carry no topic or range (one node serves one range); the join takes
+      # them from vtop_broker_lease_active, which also leaves out a fenced
+      # leader's view of followers that now serve another. Not per instance,
+      # so it is one alert whichever replica leads. It goes quiet when the
+      # range has no leader at all, and VtopPromotionsRefused takes over. Five
+      # minutes rides out a restart; a failover starts the hold again.
+      - alert: VtopRangeShortOfReplicas
+        expr: |
+          max by (job, topic, range) (
+            (vtop_broker_lease_active == 1)
+            * on (job, instance) group_left ()
+            (
+              count by (job, instance) (vtop_broker_follower_connected)
+              - sum by (job, instance) (vtop_broker_follower_connected)
+            )
+            and on (job, instance)
+            (
+              2 * sum by (job, instance) (vtop_broker_follower_connected)
+              <= count by (job, instance) (vtop_broker_follower_connected) + 1
+            )
+          ) > 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Range {{ $labels.range }} ({{ $labels.topic }}) is one failure from losing its write quorum"
+          description: "The range's leader has had no replication stream to {{ $value }} of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+
+      # Replicas refusing promotion after promotion: the range has no leader.
+      # An ordinary failover refuses a few times in its first seconds and then
+      # stops, so the window is shorter than the hold: a refusal has to be
+      # there at every check for ten minutes. Summed over instances, since
+      # candidates take turns. A replica that holds its campaigns back after a
+      # refusal must keep counting on this series (#727), or this goes quiet
+      # while the range still has no leader.
+      - alert: VtopPromotionsRefused
+        expr: |
+          sum by (job, topic, range, reason) (increase(vtop_broker_promotion_refusals_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "No replica can take over range {{ $labels.range }} ({{ $labels.topic }}): promotions refused for 10 minutes ({{ $labels.reason }})"
+          description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so one must be repaired. For the other reasons, bring the missing replicas back. The refusing nodes' WARN lines say which replica answered what."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+
+      # New fencing epochs for one range. Each is a change of leader or a
+      # promotion that was refused after it took the lease; it adds a record to
+      # the metadata state and an entry to each live replica's epoch history,
+      # which holds 4,096 and is marked broken by the next one. The soak minted
+      # about 4 an hour while healthy (planned faults included) and 565 an hour
+      # once it was not. The highest epoch any replica knew, so a restarted
+      # replica hides nothing. Zero is a replica that has not read metadata yet.
+      - alert: VtopFencingEpochChurn
+        expr: |
+          max by (job, topic, range) (vtop_broker_meta_fencing_epoch)
+          - max by (job, topic, range) ((vtop_broker_meta_fencing_epoch offset 1h) > 0)
+          > 30
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Range {{ $labels.range }} ({{ $labels.topic }}) went through more than 30 fencing epochs in an hour"
+          description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
+
+      # The metadata state growing without an end in sight. Every metadata node
+      # holds all of it in memory and in each snapshot. The soak's healthy
+      # hours added about 26 records in 6 hours, its failing ones about 3,400.
+      # Growth over 6 hours AND in the last one, held for 2: creating many
+      # topics or groups at once stops and clears itself. The snapshot bound is
+      # for a state that is already large, however slowly it grew.
+      - alert: VtopMetaStateGrowing
+        expr: |
+          (
+            (vtop_meta_state_records - vtop_meta_state_records offset 6h) > 1000
+            and
+            (vtop_meta_state_records - vtop_meta_state_records offset 1h) > 100
+          )
+          or
+          vtop_meta_snapshot_bytes > 67108864
+        for: 2h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The metadata state on {{ $labels.instance }} keeps growing, or its snapshot is over 64 MiB"
+          description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"

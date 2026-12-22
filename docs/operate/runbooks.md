@@ -443,6 +443,11 @@ as space is back. Do not restart it before that warning stops.
 **What to check.** The ERROR line on that node (`its epoch history could not
 be written`), its free disk space, and `vtop_broker_follower_connected` on the
 leader, which shows the replica without a session.
+[VtopRangeShortOfReplicas](#vtoprangeshortofreplicas) fires beside this alert
+while the range still has a leader. If
+[VtopPromotionsRefused](#vtoppromotionsrefused) is firing as well, the range
+has already lost its leader: bring back the replica whose history is intact
+first, since a repair needs one to copy from.
 
 **What to do.** Free space on the replica's data directory, or fix the storage
 fault. Then stop the data node (`repair` refuses a live range) and rebuild its
@@ -476,3 +481,132 @@ beside it may have the hole the mark is there to refuse.
 **When it is safe to ignore.** Never while the range is meant to run at its
 full replication factor. Why the node does not repair itself once space is
 back is in [the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
+
+## VtopRangeShortOfReplicas
+
+**What it means.** The range has a leader, but the leader has had no
+replication stream to so many followers for 5 minutes that no replica is left
+to spare. A write needs a majority of the replica set, the leader included.
+With three replicas this fires when one follower is gone; with five, when two
+are. The next replica to fail stops writes. If that replica is the leader, the
+range may be left without one.
+
+**What the node already did.** The leader keeps serving, and keeps dialing the
+missing follower. It catches the follower up from its own log when the
+follower answers.
+
+**What to check.** `vtop_broker_follower_connected` on the leader (the node
+where `vtop_broker_lease_active` is 1) names the follower by node UUID.
+`vtopctl meta replica-set` maps the UUID to a node. Then, on that follower:
+
+| What you find | What it is | What to do |
+|---|---|---|
+| The process is down, or restarting in a loop | A node that cannot start | Read its last log lines, fix the cause, start it |
+| [VtopEpochHistoryBroken](#vtopepochhistorybroken) names it | It answers without a history, so no leader connects it | Free its disk, then repair it. It never recovers by itself |
+| `vtop_broker_follower_below_catch_up_horizon` is 1 for it | Retention reclaimed the records it lacks | Rebuild it with `vtopctl node repair` ([Replication health](../../observability/README.md#replication-health)) |
+| None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
+
+**When it is safe to ignore.** During planned work on one replica, for as long
+as you intend it to be down. Do not take a second replica of the range down
+until this alert has cleared.
+
+**When it clears by itself.** When the follower reconnects. It also clears when
+the range loses its leader, because no leader is left to report it. Check that
+[VtopPromotionsRefused](#vtoppromotionsrefused) is not firing before you treat
+a cleared alert as good news.
+
+## VtopPromotionsRefused
+
+**What it means.** The replicas that try to lead this range have refused to
+be promoted, at every check for 10 minutes. The range has no leader: it accepts
+no writes and serves no reads. An ordinary failover refuses a few times and
+settles within seconds.
+
+**What the node already did.** It refused rather than expose a range that might
+be missing acknowledged records. Nothing is lost by the refusal. It keeps
+looking and takes the range as soon as it can prove a majority.
+
+**What to check.** The `reason` label, and the WARN lines on the refusing
+nodes, which say what each replica answered:
+
+| `reason` | What it means | What to do |
+|---|---|---|
+| `quorum_unavailable` | Too few replicas answered | Bring the missing nodes back |
+| `lineage_unproven` | Enough answered, but too few have an epoch history the others can check. Waiting does not clear it | Bring back any replica with an intact history first. Then repair the broken ones from it ([VtopEpochHistoryBroken](#vtopepochhistorybroken)) |
+| `candidate_behind_voters`, `leader_behind`, `below_published` | This replica is missing records that another one, or the metadata, says were committed | Bring back the replica that holds them; it will lead |
+
+If no replica is left with an intact history, read "Promote a range whose
+lineage cannot be proven" in [`PRODUCTION_HA.md`](../PRODUCTION_HA.md) before
+doing anything else. That path can lose acknowledged records.
+
+Do not delete a replica's data to make it answer. The refusal protects the
+records that data may be the last copy of.
+
+**When it is safe to ignore.** Never, while the range is meant to serve.
+
+## VtopFencingEpochChurn
+
+**What it means.** The range went through more than 30 fencing epochs in an
+hour. Each one is a change of leader, or a replica that took the lease and then
+refused to be promoted. A healthy range changes epoch only when its leader
+does: in the seven-day soak that was about 4 an hour with a fault injected
+every hour, and 565 an hour once no replica could lead.
+
+**Why it cannot wait.** Every epoch adds an entry to the epoch history of each
+live replica, which holds 4,096. The next one marks the history broken, and that
+replica is shut out until it is repaired. At the soak's rate a healthy
+replica lasts about 7 hours. Every epoch also adds a record to the metadata
+state ([VtopMetaStateGrowing](#vtopmetastategrowing)).
+
+**What the node already did.** A refused epoch serves nothing, and each new
+leader fences the one before it. No acknowledged record is at risk from the
+churn itself.
+
+**What to check.**
+
+1. Is [VtopPromotionsRefused](#vtoppromotionsrefused) firing? Then that is the
+   cause; follow it.
+2. Otherwise the lease keeps moving between replicas that can lead. Look at
+   `vtop_broker_lease_active` per node, at lease renewal WARN lines, at clock
+   skew between the nodes, and at the metadata tier's commit latency
+   (`vtop_meta_raft_millis_since_quorum_ack`). A lease shorter than the slowest
+   renewal lapses again and again.
+3. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
+
+If you cannot fix the cause at once, stop the data node whose promotions keep
+being refused. That stops the epochs, and its epoch history stays intact.
+Start it again when the missing replica is back.
+
+**When it is safe to ignore.** After a planned exercise that moved leadership
+on purpose. It clears within an hour of the last change.
+
+## VtopMetaStateGrowing
+
+**What it means.** One of two things, on the metadata node in `instance`:
+
+- the replicated metadata state gained more than 1,000 records in 6 hours, is
+  still gaining more than 100 an hour, and has done so for 2 hours; or
+- its newest snapshot is over 64 MiB. A snapshot may hold at most 256 MiB, and a
+  node that cannot write one cannot compact its log.
+
+Every metadata node keeps the whole state in memory and copies it again for each
+snapshot, so a growing state is growing memory on all of them.
+
+**What the node already did.** Nothing: it applies what the cluster commits.
+It never drops a record to save space.
+
+**What to check.** `vtop_meta_state_records` and `vtop_meta_snapshot_bytes` over
+the last days, for when the growth began.
+[VtopFencingEpochChurn](#vtopfencingepochchurn) firing for a range is the usual
+cause: each epoch leaves one transition record, and those records are not
+removed. If no range is churning, look for a client that creates
+topics, consumer groups or cursors under new names. The rule is not scaled to
+the size of the cluster: with hundreds of ranges, ordinary failovers alone can
+pass 1,000 records in 6 hours, and the number should be raised.
+
+**What to do.** Stop the cause; the growth stops with it. The records already
+written stay. Give the metadata nodes memory for about three times the
+snapshot's size on top of what they use, until the cause is fixed.
+
+**When it is safe to ignore.** After you created that many topics or groups on
+purpose, over several hours. A bulk creation that has ended does not raise it.

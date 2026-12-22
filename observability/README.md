@@ -164,7 +164,9 @@ after each append, so on an idle range one failure is enough).
 
 ### Replication health
 
-Rules on metrics the nodes already exported, which nothing watched:
+Rules on metrics the nodes already exported, which nothing watched. The
+follower series come from the node that leads the range, a rendered leader or a
+candidate that holds the lease:
 
 | Rule | Fires when | For |
 |---|---|---|

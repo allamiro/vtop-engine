@@ -4021,6 +4021,7 @@ impl crate::observe::ReplicaObservation for SwitchingLocalView {
             // this with `leading`, and a transition between two separate
             // reads could hand it one role's leading and another's pending.
             boundary_pending: view.boundary_pending(),
+            followers: view.follower_links(),
         })
     }
 }

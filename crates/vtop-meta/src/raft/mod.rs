@@ -60,7 +60,7 @@ pub use election_jitter::spawn_election_jitter;
 pub use log_store::MetaRaftLogStore;
 pub use network::{PeerDirectory, PeerEndpoint, RaftPeerHandler, TlsRaftNetworkFactory};
 pub use node::{start_meta_node, MetaNode, MetaNodeTimers};
-pub use observation::{RaftObservation, RaftServerState};
+pub use observation::{MetaStateSize, RaftObservation, RaftServerState};
 pub use state_machine::MetaRaftStateMachine;
 pub use store::MetaRaftStore;
 pub use type_config::{MetaRaftTypeConfig, NodeId};

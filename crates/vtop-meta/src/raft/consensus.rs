@@ -10,7 +10,7 @@ use crate::command::{MetadataCommand, MetadataResponse};
 use crate::keys::MetaKey;
 use crate::keys::MetaNodeId;
 use crate::raft::convert::{membership_to_meta, to_meta_index, vote_to_hard_state};
-use crate::raft::observation::{RaftObservation, RaftServerState};
+use crate::raft::observation::{MetaStateSize, RaftObservation, RaftServerState};
 use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use crate::state::MetaValue;
@@ -574,6 +574,18 @@ impl OpenraftConsensus {
             return Some((Vec::new(), false));
         }
         store.try_with_storage(|storage| storage.state().group_cursor_positions(limit))
+    }
+
+    /// How big this node's applied state is (#727), without waiting: `None`
+    /// while the state machine is busy, or on a node built without applied
+    /// state.
+    pub fn state_size(&self) -> Option<MetaStateSize> {
+        self.store
+            .as_ref()?
+            .try_with_storage(|storage| MetaStateSize {
+                records: storage.state().record_count() as u64,
+                newest_snapshot_bytes: storage.snapshots().newest().map(|meta| meta.bytes),
+            })
     }
 
     /// Non-blocking snapshot of this node's Raft state for the operational

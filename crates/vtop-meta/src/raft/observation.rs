@@ -89,6 +89,16 @@ pub struct RaftObservation {
     pub peer_matched_index: BTreeMap<MetaNodeId, Option<u64>>,
 }
 
+/// How big a metadata node's applied state is (#727). Every node holds all
+/// of it in memory and writes all of it into every snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaStateSize {
+    /// Records in the applied state, all kinds together.
+    pub records: u64,
+    /// Size of the newest published snapshot file; `None` before the first.
+    pub newest_snapshot_bytes: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
