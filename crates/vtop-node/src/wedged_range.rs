@@ -227,6 +227,8 @@ fn up(replicas: &Replicas, node: usize) -> Option<Arc<InProcessFollower>> {
 /// judged as it judges it.
 struct Plane {
     me: usize,
+    /// The replica set this node is configured with.
+    members: Vec<usize>,
     replicas: Replicas,
     /// Whether the host of a replica that is down drops packets, so asking
     /// it takes all the time there is, instead of refusing the connection.
@@ -234,9 +236,9 @@ struct Plane {
 }
 
 impl Plane {
-    fn peers(&self) -> impl Iterator<Item = usize> {
-        let me = self.me;
-        (0..3).filter(move |node| *node != me)
+    fn peers(&self) -> impl Iterator<Item = usize> + '_ {
+        let members = self.members.iter().copied();
+        members.filter(move |node| *node != self.me)
     }
 
     /// What asking a replica that is down costs.
@@ -258,7 +260,11 @@ impl QuorumProbe for Plane {
             holds,
         };
         let Some(own) = up(&self.replicas, self.me) else {
-            return (0..3).map(|node| absent(node, None)).collect();
+            return self
+                .members
+                .iter()
+                .map(|node| absent(*node, None))
+                .collect();
         };
         let stopped = own.fence_for_probe(fencing_epoch);
         let own_holds = stopped
@@ -311,16 +317,20 @@ impl QuorumProbe for Plane {
     }
 
     fn replication_factor(&self) -> usize {
-        3
+        self.members.len()
     }
 
     fn members(&self) -> Option<Vec<Uuid>> {
-        Some((0..3).map(node_id).collect())
+        Some(self.members.iter().copied().map(node_id).collect())
     }
 
     fn candidate_history_is_provable(&self) -> bool {
         up(&self.replicas, self.me)
             .is_some_and(|own| !own.epoch_starts().is_empty() || own.local_committed_offset() == 0)
+    }
+
+    fn candidate_mark(&self) -> Option<u64> {
+        up(&self.replicas, self.me).and_then(|own| own.seen_mark())
     }
 
     async fn peek(
@@ -358,9 +368,11 @@ impl QuorumProbe for Plane {
                 }),
             });
         }
-        let news = known.is_some_and(|known| peeked.iter().any(|peek| known.is_news(peek)));
-        if !news {
-            self.wait_for_the_lost(budget.unwrap_or_default()).await;
+        // The first answer that is news ends the look, this node's own first,
+        // and what comes after it is not seen: as in the real probe.
+        match known.and_then(|known| peeked.iter().position(|peek| known.is_news(peek))) {
+            Some(news) => peeked.truncate(news + 1),
+            None => self.wait_for_the_lost(budget.unwrap_or_default()).await,
         }
         peeked
     }
@@ -410,6 +422,8 @@ impl LeasePublisher for Publisher {
 
 struct Cluster {
     config: LeaseAgentConfig,
+    /// The replica set a node is configured with when it starts.
+    members: Vec<usize>,
     metadata: Arc<Metadata>,
     disks: [SimStorage; 3],
     replicas: Replicas,
@@ -470,6 +484,7 @@ impl Cluster {
         });
         Self {
             config,
+            members: (0..3).collect(),
             metadata,
             disks,
             replicas: Arc::default(),
@@ -529,6 +544,7 @@ impl Cluster {
     fn start(&mut self, node: usize) {
         let probe = Plane {
             me: node,
+            members: self.members.clone(),
             replicas: Arc::clone(&self.replicas),
             hosts_drop: Arc::clone(&self.hosts_drop),
         };
@@ -649,6 +665,53 @@ impl Cluster {
         self.replicas.lock().unwrap()[node] = None;
         self.disks[node].crash();
         self.disks[node].reboot();
+    }
+
+    /// [`Self::kill`], and its disk is lost with it.
+    async fn kill_and_replace_the_disk(&mut self, node: usize) {
+        self.kill(node).await;
+        self.disks[node] = SimStorage::new();
+        self.disks[node].create_dir_all(std::path::Path::new(DATA_DIR));
+    }
+
+    /// `leader`'s records at `offsets`, sent to `node`.
+    fn send(&self, leader: Led, node: usize, offsets: std::ops::Range<u64>) {
+        for offset in offsets {
+            self.replica(node)
+                .apply_append(&append(leader.fencing_epoch, leader.node, offset))
+                .unwrap_or_else(|refusal| panic!("record {offset} at {node}: {refusal:?}"));
+        }
+    }
+
+    /// Record `members` as the range's replica set and configure every node
+    /// that starts from now on with it.
+    fn record_set(&mut self, members: std::ops::Range<usize>, expected_generation: u64) {
+        self.members = members.collect();
+        let (_, answer) = self.metadata.apply(&MetadataCommand::SetRangeReplicaSet {
+            env: CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: wall_ms(),
+            },
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            members: self.members.iter().copied().map(node_id).collect(),
+            expected_generation,
+        });
+        assert!(
+            !matches!(answer, MetadataResponse::Rejected(_)),
+            "{answer:?}"
+        );
+    }
+
+    /// Stop the leader until its lease has lapsed, start it again, and wait for
+    /// a leader.
+    async fn restart_the_leader(&mut self, led: Led) -> Led {
+        self.kill(led.node).await;
+        tokio::time::sleep(2 * self.config.lease_duration).await;
+        self.start(led.node);
+        self.leader_after(led.fencing_epoch, 4 * self.config.lease_duration)
+            .await
+            .expect("a leader soon after the last one is back")
     }
 
     fn replica(&self, node: usize) -> Arc<InProcessFollower> {
@@ -1157,4 +1220,230 @@ async fn a_standalone_node_off_the_recorded_set_waits_between_campaigns() {
     assert!(cluster.led.lock().unwrap().is_empty());
     assert_eq!(cluster.refused(), 0, "a mismatch has no reason to count");
     assert!(cluster.says_it_waits(LOST).await, "the gauge shows it");
+}
+
+/// #727: A leads, and A and B acknowledged every record while C is behind. B's
+/// disk is replaced, and A goes down. B says it holds nothing, which agrees with
+/// any candidate, so C and B were a majority and C led without the records it
+/// lacks. Now nobody leads: the refusals go on being counted, C says it waits,
+/// and the epochs do not run away. When A returns it leads with every record.
+/// Once it has filled B again, B counts: A can go down and a replica with every
+/// record leads.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_disk_does_not_elect_a_replica_that_is_behind() {
+    const A: usize = LOST;
+    const B: usize = BROKEN;
+    const C: usize = HEALTHY;
+    const HAS: u64 = 3;
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    cluster.start(A);
+    tokio::time::sleep(CONFIG.poll_interval / 2).await;
+    cluster.start(B);
+    cluster.start(C);
+    let first = cluster.leader_after(0, 2 * lease).await.expect("a leader");
+    assert_eq!(first.node, A, "precondition");
+    cluster.send(first, A, 0..RECORDS);
+    cluster.send(first, B, 0..RECORDS);
+    cluster.send(first, C, 0..HAS);
+    cluster.replica(C).cluster_committed().advance_to(HAS);
+
+    cluster.kill_and_replace_the_disk(B).await;
+    cluster.start(B);
+    cluster.kill(A).await;
+    tokio::time::sleep(150 * lease).await;
+    let refused_by_half = cluster.refused();
+    tokio::time::sleep(150 * lease).await;
+    let epoch = cluster.metadata.range().fencing_epoch;
+    println!("300 lease lifetimes took the range to epoch {epoch}");
+    assert_eq!(cluster.led.lock().unwrap().last(), Some(&first));
+    assert!(cluster.refused() > refused_by_half);
+    assert!(cluster.says_it_waits(C).await);
+    assert!(epoch <= 24, "epoch {epoch} with nobody able to lead");
+
+    cluster.start(A);
+    let back = cluster
+        .leader_after(epoch, 4 * lease)
+        .await
+        .expect("a leader soon after a replica with every record is back");
+    assert_eq!(back.node, A);
+    assert_eq!(cluster.replica(A).next_offset(), RECORDS);
+
+    tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    cluster.send(back, B, 0..RECORDS);
+    cluster.send(back, C, HAS..RECORDS);
+    cluster.kill(A).await;
+    let next = cluster
+        .leader_after(back.fencing_epoch, 4 * lease)
+        .await
+        .expect("B holds records again, so it and C are a majority");
+    assert_eq!(cluster.replica(next.node).next_offset(), RECORDS);
+    assert_eq!(next.committed_offset, Some(RECORDS));
+}
+
+/// #727: C holds every acknowledged record and is alone, so it is refused, and
+/// after a while it campaigns only every quarter of an hour. The last epoch was
+/// another node's, so meanwhile it may only look at the replicas. A follower
+/// that comes back is what it waits for: C leads soon after. What C itself holds
+/// must not pass for news, or it would look no further than itself.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_candidate_with_records_leads_soon_after_a_follower_is_back() {
+    const A: usize = LOST;
+    const B: usize = BROKEN;
+    const C: usize = HEALTHY;
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    cluster.start(A);
+    tokio::time::sleep(CONFIG.poll_interval / 2).await;
+    cluster.start(B);
+    cluster.start(C);
+    let first = cluster.leader_after(0, 2 * lease).await.expect("a leader");
+    assert_eq!(first.node, A, "precondition");
+    for node in [A, B, C] {
+        cluster.send(first, node, 0..RECORDS);
+    }
+    cluster.replica(C).cluster_committed().advance_to(RECORDS);
+    cluster.kill(A).await;
+    cluster.kill(B).await;
+    tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+    cluster.lapsed_above(first.fencing_epoch, C).await;
+    let epoch = cluster.grant_to_the_unreachable(A);
+    tokio::time::sleep(2 * lease).await;
+    assert_eq!(
+        cluster.metadata.range().fencing_epoch,
+        epoch,
+        "precondition: C waits"
+    );
+
+    cluster.start_follower(B, 0);
+    let led = cluster
+        .leader_after(epoch, 4 * lease)
+        .await
+        .expect("C and B are a majority, and both hold every record");
+    assert_eq!((led.node, led.committed_offset), (C, Some(RECORDS)));
+}
+
+/// #727: what the rule must not stop. In a recorded pair one replica's disk is
+/// replaced and the other restarts: it holds every acknowledged record, and
+/// leads again.
+#[tokio::test(start_paused = true)]
+async fn a_recorded_pair_outlives_a_replaced_disk() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    cluster.record_set(0..2, 0);
+    cluster.start(0);
+    cluster.start(1);
+    let first = cluster.leader_after(0, 2 * lease).await.expect("a leader");
+    cluster.send(first, 0, 0..RECORDS);
+    cluster.send(first, 1, 0..RECORDS);
+    // Led once more, so that metadata knows of the records.
+    let led = cluster.restart_the_leader(first).await;
+    assert_eq!(led.committed_offset, Some(RECORDS), "precondition");
+
+    let (kept, replaced) = (led.node, 1 - led.node);
+    cluster.kill_and_replace_the_disk(replaced).await;
+    cluster.start(replaced);
+    let led = cluster.restart_the_leader(led).await;
+    assert_eq!((led.node, led.committed_offset), (kept, Some(RECORDS)));
+}
+
+/// #727: a range grows from one replica to two and to three, step by step as
+/// docs/PRODUCTION_HA.md has it: record the set it runs with, start the new
+/// replica, restart the followers, record the new set, restart the old leader.
+/// The new replica is empty each time. The range has a leader after each step
+/// that lets it have one, and that leader has every record.
+#[tokio::test(start_paused = true)]
+async fn a_range_grows_from_one_replica_to_two_and_to_three_as_documented() {
+    grow_to_three(false).await;
+}
+
+/// The same under load: when the third replica is added, the leader of the two
+/// holds a record its follower has not received, so nobody acknowledged it. The
+/// follower has one vote of the two it needs, the empty replica's does not
+/// count, and the old leader is not configured with the new set. Restarting the
+/// old leader with it, the step the documentation gives, ends that.
+#[tokio::test(start_paused = true)]
+async fn a_pair_that_grows_under_load_waits_for_its_old_leader_and_loses_nothing() {
+    grow_to_three(true).await;
+}
+
+async fn grow_to_three(under_load: bool) {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    // One replica, and no set recorded.
+    cluster.start_agent(0, None);
+    let alone = cluster.leader_after(0, lease).await.expect("it is alone");
+    cluster.send(alone, 0, 0..RECORDS);
+
+    // 1. The set it runs with.
+    cluster.record_set(0..1, 0);
+    let alone = cluster
+        .leader_after(alone.fencing_epoch, lease)
+        .await
+        .expect("re-won under the record");
+
+    // 2. One more, which cannot lead: it is empty, and says so.
+    cluster.members = vec![0, 1];
+    cluster.start(1);
+    cluster.record_set(0..2, 1);
+    let nobody = cluster.leader_after(alone.fencing_epoch, 3 * lease).await;
+    assert_eq!(nobody, None, "the old leader is still configured alone");
+    cluster.kill(0).await;
+    cluster.start(0);
+    // It has seen that the range has records, so the empty one counts only
+    // because the chain shows that it was added.
+    cluster.replica(0).cluster_committed().advance_to(RECORDS);
+    let two = cluster
+        .leader_after(alone.fencing_epoch, 4 * lease)
+        .await
+        .expect("the old leader, configured with the new set");
+    assert_eq!(two.node, 0);
+    assert_eq!(cluster.replica(0).next_offset(), RECORDS);
+
+    // The next change waits until the leader's whole log is on both.
+    tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    cluster.send(two, 1, 0..RECORDS);
+    let two = cluster.restart_the_leader(two).await;
+    assert_eq!(two.committed_offset, Some(RECORDS));
+
+    // 3. And one more: the follower is restarted first, and takes over.
+    let follower = 1 - two.node;
+    cluster.members = vec![0, 1, 2];
+    cluster.start(2);
+    cluster.kill(follower).await;
+    cluster.start(follower);
+    if under_load {
+        cluster.send(two, two.node, RECORDS..RECORDS + 1);
+    }
+    cluster.record_set(0..3, 2);
+    if under_load {
+        let refused = cluster.refused();
+        let nobody = cluster.leader_after(two.fencing_epoch, 20 * lease).await;
+        assert_eq!(
+            nobody, None,
+            "the follower lacks a record of the old leader"
+        );
+        assert!(cluster.refused() > refused, "and says so");
+        cluster.kill(two.node).await;
+        cluster.start(two.node);
+        let three = cluster
+            .leader_after(two.fencing_epoch, 4 * lease)
+            .await
+            .expect("the old leader, configured with the new set");
+        assert_eq!(three.node, two.node);
+        assert_eq!(cluster.replica(two.node).next_offset(), RECORDS + 1);
+        assert_eq!(three.committed_offset, Some(RECORDS));
+        return;
+    }
+    let three = cluster
+        .leader_after(two.fencing_epoch, 4 * lease)
+        .await
+        .expect("the follower, with the old leader's answer");
+    assert_eq!(three.node, follower);
+    assert_eq!(cluster.replica(follower).next_offset(), RECORDS);
+    assert_eq!(three.committed_offset, Some(RECORDS));
 }
