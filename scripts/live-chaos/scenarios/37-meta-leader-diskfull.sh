@@ -29,7 +29,9 @@ require_integer_in_range CHAOS_META_DISKFULL_TMPFS_MIB "$TMPFS_MIB" 1 1024
 chaos_extra_cleanup() {
   local id
   for id in 1 2 3; do
-    umount "$WORKDIR/meta-$id" 2>/dev/null || true
+    # Lazy: a node that was just killed may still hold the mount, and a busy
+    # one would make the removal of the workdir fail after a pass.
+    umount -l "$WORKDIR/meta-$id" 2>/dev/null || true
   done
 }
 for id in 1 2 3; do

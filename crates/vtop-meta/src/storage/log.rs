@@ -16,7 +16,13 @@
 //!
 //! What an open log holds is on the disk (#727): the open syncs the tail
 //! chunk and the directory, and an append that fails cuts its entries back
-//! out.
+//! out. One case is left. When an fsync fails (an I/O error, or space that a
+//! network or thin-provisioned volume promised and does not have) and the
+//! entries are not cut out either - the cut fails too, or the process that
+//! wrote them is v0.12.1 or older - a restart without a reboot reads them
+//! from the page cache, and its fsync can succeed without writing them. A
+//! power loss after that takes them away. A disk that is simply full refuses
+//! the write itself and is not affected.
 
 use super::{corrupt, io_error, MetaStoreError, MetaStoreResult};
 use crate::command::MetadataCommand;
@@ -510,8 +516,10 @@ impl MetaLog {
     /// the rename of a file `write_atomic` published beside it, may not be on
     /// the disk yet either.
     ///
-    /// Two fsyncs per start, of at most one chunk, and nothing to write after
-    /// an orderly stop.
+    /// Two fsyncs per open, of at most one chunk, and nothing to write after
+    /// an orderly stop. A snapshot install opens the log again, so it pays
+    /// them too. Entries a failed fsync left behind are the exception the
+    /// module comment describes.
     fn make_durable(&self) -> MetaStoreResult<()> {
         if let Some(tail) = self.chunks.last() {
             self.env
@@ -812,8 +820,8 @@ impl MetaLog {
             // Take the refused entries back out (#727). After a failed fsync
             // they read back without being on the disk, and a later fsync can
             // succeed without writing them, so the next open could not tell.
-            // Best effort: nobody was told they are held, and an open that
-            // finds them still syncs what it can.
+            // Best effort: nobody was told they are held. If the cut fails
+            // as well, the next open can count them (see the module comment).
             let _ = self
                 .env
                 .storage

@@ -311,8 +311,9 @@ pub(crate) async fn serve_on(
         // asking it kept asking it. A closed port makes that client move on.
         cause = node.consensus.stopped() => {
             let stopped = raft_stopped(config.node_id, &config.data_dir, &cause);
-            // For as long as a co-located data role takes to drain.
-            observability.gate.mark_not_ready(stopped.clone());
+            // For as long as a co-located data role takes to drain, and also
+            // when that role is still starting and has marks to give.
+            observability.gate.close(stopped.clone());
             Err(stopped)
         }
         () = wait_for_shutdown(shutdown) => {

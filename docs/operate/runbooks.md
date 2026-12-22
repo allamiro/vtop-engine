@@ -433,11 +433,19 @@ co-located node (`vtop-node node`) stops its data role as well: it hands its
 range back first if it can reach a metadata leader, and otherwise the lease
 runs out. The entry it could not write was not acknowledged.
 
+**On a co-located node a full metadata volume now stops the data replica too**,
+even when the replica's own volume has room, and the node ends again after each
+restart until there is room. A range with a `lease` moves to another replica. A
+co-located range without one has nowhere to move, and is down until the node
+stays up; v0.12.1 kept serving it.
+
 **A node of v0.12.1 or older does not end by itself.** It stays up, `/healthz`
 stays green, and it answers every read with an error. A data node that was
 asking it keeps asking it and cannot renew its lease, so a range can stop even
-though the other voters are healthy. Restart that node by hand once its disk
-has room.
+though the other voters are healthy. **Stop that node now.** Its core cannot
+vote or serve any more, so stopping it costs nothing, and the data nodes move on
+to the other voters at once. Start it again when its disk has room. If the node
+is co-located, stopping it stops its data replica as well.
 
 **What to check.** The last line of the node's log names the cause and the
 directory:
@@ -452,12 +460,15 @@ another voter: is there a leader, and how many voters answer?
 **What to do.**
 
 - **The disk is full.** Free space, or grow the volume. Delete nothing inside
-  the metadata directory: its files are the node's votes and log. The
+  the metadata directory: its files are the node's votes and log. On a
+  co-located node, delete nothing inside the data directory either. The
   supervisor starts the node again; without one, start it by hand. It needs no
   repair, it catches up from the leader.
 - **It restarts again and again.** The cause is still there: a node whose disk
   is still full starts, fails at its next write and ends. This alert may not
-  see that, since the process can be gone before it is scraped. Alert on the
+  see that, since the process can be gone before it is scraped, and
+  [VtopMetaVoterMissing](#vtopmetavotermissing) starts its 10 minutes again
+  each time a scrape finds the node up. Alert on the
   process as well: `up == 0`, the restart counter of the pod, or the unit's
   failed state. Read the last line of each run, and free space first. A unit
   that systemd has given up on needs `systemctl reset-failed` and a start.
@@ -469,6 +480,13 @@ another voter: is there a leader, and how many voters answer?
   `vtopctl meta status`, then name the new set with
   `vtopctl meta change-membership --voters ...`, without the old node.
   Live-chaos scenario 03 does exactly this.
+- **The failed disk held a co-located node's data replica too.** Do not start
+  the node on a new, empty data directory, under the old id or a new one: the
+  empty replica counts in the elections of its range, and acknowledged records
+  can be lost. Rebuild the replica first, from the range's live leader, with
+  `vtopctl node repair --seal-tail`:
+  [A replica's disk was lost](lost-replica-disk.md) has the steps. Until then
+  the metadata voter can be replaced by a node that runs only that role.
 - **Two of three voters are down.** Bring back one that still has its data
   first. The group has no leader until a majority is up.
 
@@ -477,6 +495,38 @@ another voter: is there a leader, and how many voters answer?
 **When it clears by itself.** Within 10 minutes of the last scrape that saw the
 stopped core. It then says nothing about whether the node came back: check that
 its `vtop_meta_raft_running` is 1.
+
+## VtopMetaVoterMissing
+
+**What it means.** For 10 minutes fewer metadata voters were running than the
+group's membership has. While a majority is up, nothing stops. The next failure
+can take the majority: then no lease can be renewed, and every range stops
+taking writes as its lease runs out.
+
+**What the node already did.** Most likely it ended its process because its Raft
+core stopped, a full disk above all, and nothing started it again or it ends
+after each start. [VtopMetaRaftStopped](#vtopmetaraftstopped) says what that is;
+it fires as well only if a scrape met the node on its way out.
+
+**What to check.** Which of the group's nodes is not among the scrape targets
+that are up, and the last line of its log. `vtopctl meta status` against
+another voter shows whether there is a leader. If every voter is up, compare
+the scrape configuration with the group: all its voters must be scraped under
+one `job`, and two groups under two. A node that was removed from the group
+while it was unreachable can still report the old, larger membership: stop it.
+
+**What to do.** Start the node on the same data directory, after you removed the
+cause: [VtopMetaRaftStopped](#vtopmetaraftstopped) has the steps for a full disk,
+a restart loop and a failed disk. If the node is not to come back, take it out
+of the group with `vtopctl meta change-membership --voters ...`, or the group
+stays one failure closer to losing its majority.
+
+**When it is safe to ignore.** During planned work that keeps one voter down for
+longer than 10 minutes.
+
+**What it does not see.** A node in a restart loop that a scrape now and then
+finds up, and a group with no voter left to scrape. Alert on restarts and on
+`up` for those.
 
 ## VtopEpochHistoryBroken
 

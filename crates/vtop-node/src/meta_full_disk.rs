@@ -177,6 +177,8 @@ struct Voter {
     yaml: String,
     admin: SocketAddr,
     disk: Arc<FullDisk>,
+    /// What `/readyz` of the current process answers from.
+    gate: vtop_observe::ReadinessGate,
     process: Option<Process>,
     _dir: tempfile::TempDir,
 }
@@ -191,6 +193,8 @@ impl Voter {
         };
         let yaml = self.yaml.clone();
         let id = self.id;
+        self.gate = vtop_observe::ReadinessGate::default();
+        let gate = self.gate.clone();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -199,7 +203,8 @@ impl Voter {
                 .unwrap();
             let ended = runtime.block_on(async move {
                 let config: MetaNodeConfig = serde_yaml::from_str(&yaml).unwrap();
-                let observability = NodeObservability::new("meta", &id.to_string()).unwrap();
+                let mut observability = NodeObservability::new("meta", &id.to_string()).unwrap();
+                observability.gate = gate;
                 let role = crate::meta_node::serve_on(&env, config, &observability, None, stopping);
                 tokio::select! {
                     returned = role => Ended::Returned(returned),
@@ -319,6 +324,7 @@ impl Cluster {
                     yaml,
                     admin: *admin,
                     disk: Arc::default(),
+                    gate: vtop_observe::ReadinessGate::default(),
                     process: None,
                     _dir: dir,
                 }
@@ -700,6 +706,7 @@ async fn a_full_disk_on_the_metadata_leader_does_not_leave_the_range_without_a_h
 async fn a_full_disk_ends_the_metadata_process_with_an_error_that_says_what_to_do() {
     let mut cluster = Cluster::start(1).await;
     let voter = &mut cluster.voters[0];
+    assert!(voter.gate.is_ready(), "precondition: a healthy voter");
     voter.disk.fill();
     let refused = within(voter.client().propose(some_write())).await;
     assert!(refused.is_none(), "a full disk took a write: {refused:?}");
@@ -727,6 +734,11 @@ async fn a_full_disk_ends_the_metadata_process_with_an_error_that_says_what_to_d
             "the error must say {needed:?}: {error}"
         );
     }
+    // Not ready from the stop on, also for a co-located data role that has
+    // yet to finish starting.
+    voter.gate.mark_ready();
+    let answer = voter.gate.get().describe();
+    assert!(answer.contains("its Raft core ended"), "/readyz: {answer}");
 }
 
 /// The client half: one that has been reading from the leader reaches the new
