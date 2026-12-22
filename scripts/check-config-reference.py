@@ -20,7 +20,7 @@ STRUCTS = [
     "FileSourceConfig", "SyslogSpoolConfig", "UploadConfig", "EgressTuning",
     "PartitioningConfig", "ManifestConfig", "ManifestMacConfig",
     "ManifestKeyConfig", "ObjectLockConfig", "ServerSideEncryptionConfig",
-    "SecurityConfig",
+    "SecurityConfig", "ManifestSignatureConfig", "PqVerifyKeyConfig",
 ]
 
 

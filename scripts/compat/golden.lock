@@ -5,8 +5,8 @@
 # and the diff of this file is what review reads.
 1990d6aa639191befde351eeb6d02c83eb21950a04a65ab3cbceb0bc8e6ea82a  crates/vtop-cli/tests/fixtures/audit/audit-v1-attributed.jsonl
 7675a7d8bba1e8b71c8d38053ca97c5cceba502fc0c47401d0078abe1e0757de  crates/vtop-cli/tests/fixtures/audit/audit-v1.jsonl
-5a769eaf675cf1dae62df4f3dc0f06f20d06730aec53b39d812e25ee983acc75  crates/vtop-cli/tests/fixtures/effective.json
-52f81794e263dbcab618886b8c35d82b7cc83ec1a59a3dce16de57ddccb2c7cc  crates/vtop-cli/tests/fixtures/effective.txt
+5344265f3bc45400cd1d3d486bd31c5d5be9dc2d328e4cab9464000e09ff9b46  crates/vtop-cli/tests/fixtures/effective.json
+e2828869f8d62e712beece0adc78c2a1ceb0e72d43c0b3afc22f4b340357222a  crates/vtop-cli/tests/fixtures/effective.txt
 a8dcc0103dc5520a080e4f16722157690d2682cab381dd351e23f2be25dcd9a7  crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/PROVENANCE
 8a4462a4d0a7ef8bd48cc19e663acbfbe9115114dea3e0c1c61c28214d41a53f  crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/app.log
 dd3cc6c445a40d84555c23d88b960e4616a147c3790bf1f55b64655927eab1e7  crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/ledger-digests/ledger-digest-24363bc6ac0b4bbdf2119de89a684399.jsonl
@@ -32,6 +32,9 @@ ba537e1f56754c999c130ba6fb12f431ffab0d61c3b1b54edab1906abbed41e9  crates/vtop-cl
 2adbc9bbc282e784b21adad852461af1595d14bfad4efda39027ab297ed79283  crates/vtop-cli/tests/fixtures/ledger-v0.9.0/state.db
 25bd5d2811dbc0c226ad5b87827b8255c4e277b702b5ebf87b45c2c40a6bd99b  crates/vtop-core/tests/fixtures/manifests/keyring-0.4-q3.json
 9004d8634efe01f6f01a80d7569951d1a41ad2c62271bf3063d786e89960a2c3  crates/vtop-core/tests/fixtures/manifests/keyring-0.4-q4.json
+9d873d87b434bf43b429e8613cc8dd34f77e07919ff051b46cb6e5ff22686272  crates/vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.json
+afe867d761af3efed41bd9c99ef357978f57bf16701a8cfc1fba95595faa99c2  crates/vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.pub
+71a9492bb3997d74f59a45fdd15f38ecd31921e475745e6f2d794f4f445b9535  crates/vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.signed-input.hex
 e3ccda779af5e8b9cf5bf3d160da4a22750102059c7bca93f8d94d9d99793e4f  crates/vtop-core/tests/fixtures/manifests/release-b-0.4-signed.json
 ad7c5f7ea57d3f6f34ddfe65e351fed029597c96db6fa07d0758641ebf403b67  crates/vtop-core/tests/fixtures/manifests/release-b-0.4-unsigned.json
 d3c60efdee85ded2ab0176216d7a499c647d1fd7e68afdd787c9dcdf0bd0e1f7  crates/vtop-core/tests/fixtures/manifests/release-b-receipt-signed.json
@@ -340,10 +343,10 @@ aa15df0a32b8f9fa095c2971791aa07bdeda1728504be91781d4abb2bdbd3788  crates/vtop-me
 9653b8b877575266817bb1f532821a7aacff7592cafb762c3c4461fe864a5fcc  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.hardstate
 485d4290af140a9a6c283c1536e2c5778345a466547612c1093d61aeca7d0445  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.membership_log_id
 bb478aa0a60c2994202cef006faff1f68e3d55aeec43ee3c79df07b14cde3e3a  crates/vtop-upload/tests/fixtures/multipart-session-v0.8.0.json
-a690f83567825c8bec63cde897ba690ab4d43ce25e97488dacdbe921a0dcf451  docs/surface/metrics-engine.txt
+0caf4d04c999c40e850504f5eec106b01caeb929500956c322d92c7f93fa6a4a  docs/surface/metrics-engine.txt
 4ef774901d93eae8287bcf5ba9f3bd06b30c7ca34b4e0ed38d0375c5f65e847a  docs/surface/metrics-node.txt
 78be6fdc9a8a8aad5f813cddeef6bd99027328c148a0e154430e79c637ba7af1  docs/surface/vtop-node.txt
-4e2ccd6fbbf3b0da82b30c10d7088bc69681776def9ed9eea9ece26bcc562cd1  docs/surface/vtopctl.txt
+44b90bee7e820b7b674dc48db8e36b6d71926ac85a72103dc8690754e152409b  docs/surface/vtopctl.txt
 153cfd3c2aa9c4be64ad058d6c3cbe591c9d47bd4fa042ea055eac051776faf1  fuzz/corpus/meta_decode/golden-command-attest-unproven-promotion.seed
 ac10a20655efde99543dfde14d0712c348c497388383ea5ecc9e3bce0958fab5  fuzz/corpus/meta_decode/golden-command-attributed-named.seed
 cc3b3bffa6f950d89d5450d4075d5486106d74783f2f249439d9ced28dd9d3b1  fuzz/corpus/meta_decode/golden-command-attributed-node-v4.seed

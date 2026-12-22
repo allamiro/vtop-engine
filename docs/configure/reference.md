@@ -197,7 +197,36 @@ file, the SQLite ledger (with its `-wal` and `-shm` files) and the
 
 Unknown keys inside `security` are refused, so a misspelt override fails at
 load rather than leaving the check in a state you did not mean. Engines
-before this release ignore the whole section.
+before the release that added the section ignore all of it; one that has the
+section and not a key in it refuses the config.
+
+### `security.manifest_signature`
+
+The public keys that ML-DSA signatures in version 0.4 manifests are checked
+with, and whether one is required. `vtopctl scrub` and `vtopctl
+verify-manifest` use them. The engine writes no signature yet, and its
+recovery never asks about one. What a signature proves, and every outcome, is
+in the [security model](../SECURITY_MODEL.md#86-ml-dsa-manifest-signatures).
+
+```yaml
+security:
+  manifest_signature:
+    verify_keys:
+      - {id: archive-2026, file: /etc/vtop/pq/archive-2026.pub}
+    require: false
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `manifest_signature` | - | The section. An engine from before this key refuses a config that has it. |
+| `manifest_signature.verify_keys` | `[]` | Public keys, each checking the manifests that name its id. |
+| `manifest_signature.verify_keys[].id` | **Required** | The key id a manifest names: 1 to 64 characters from `[A-Za-z0-9._-]`. `none` and `other` are reserved. Ids must differ. |
+| `manifest_signature.verify_keys[].file` | **Required** | Path of the public key: PEM (`BEGIN PUBLIC KEY`, as `openssl pkey -pubout` writes it) or the raw key, for ML-DSA-44, ML-DSA-65 or ML-DSA-87, at most 8 KiB. Read once at startup. Not a secret, but keep it writable by the administrator only: whoever can change it decides whose signatures verify. |
+| `manifest_signature.require` | `false` | Fail every manifest whose signature is not verified, including one that has none. Off, only an invalid signature fails. Nothing writes signatures yet, so turning it on fails every manifest an engine wrote. Refused with no `verify_keys`. |
+
+A key file that is missing, or is not an ML-DSA public key, stops the engine,
+the scrub and `verify-manifest`, naming the id and the path. `vtopctl
+validate` checks the section and reads no key file.
 
 ## `sources`
 

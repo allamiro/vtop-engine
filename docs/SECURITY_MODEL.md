@@ -839,6 +839,101 @@ What is bound, by manifest version:
   manifest that way (`vtopctl tier` writes `<object>.manifest.json`), and
   under the MAC the name the manifest carries is already authenticated.
 
+### 8.6 ML-DSA manifest signatures
+
+A version 0.4 manifest may carry an ML-DSA signature (FIPS 204) in
+`manifest.pq_signature`. This release **reads and checks** one; nothing in it
+writes one yet. In this section **signature** means ML-DSA and **MAC** means
+the keyed BLAKE3 of the sections above, which other pages also call signing.
+
+```json
+"pq_signature": {"alg": "ML-DSA-65", "key_id": "archive-2026", "sig": "<base64url, no padding>"}
+```
+
+**What is signed.** Pure ML-DSA with an empty context, over
+
+```text
+"vtop-engine manifest signature v1" and a zero byte
+|| length of alg (one byte)    || alg       "ML-DSA-44", "ML-DSA-65" or "ML-DSA-87"
+|| length of key_id (one byte) || key_id    1 to 64 bytes
+|| C
+```
+
+where `C` is the stored document without `pq_signature`, with
+`manifest.sha256` set to `""` (and `manifest.mac` too, where it is present),
+keys sorted at every depth, as compact JSON. Members this build does not know
+are in it. The algorithm and the key id are signed too, so a signature cannot
+be presented under another name. The self-hash and the MAC cover the document
+**with** the signature in it, so v0.8.0 and later readers, which do not know
+the member, authenticate it like any other field.
+`scripts/compat/pq_manifest_oracle.py` builds these bytes from this text, and
+the `pq-interop` workflow checks it, OpenSSL and VTOP against each other.
+
+**What it adds.** The MAC needs the engine's secret to check, and whoever can
+check it can also forge it. A signature needs only the public key: an auditor
+who holds no secret of the engine's can check who wrote a manifest
+(`vtopctl verify-signature`), and cannot make one. The signature algorithm
+ML-DSA (FIPS 204) resists attacks by a quantum computer. The MAC is a
+symmetric key and unchanged.
+
+**What it does not add:**
+
+- **Nothing against a holder of the private key**, stolen or not. There is no
+  revocation list and no trusted time: a signature says which key signed, not
+  when. Take a key's entry out of `verify_keys` to stop accepting it.
+- **No freshness.** An older manifest with a good signature put back in place
+  still verifies. The ledger, version pinning and Object Lock catch that (§8.1).
+- **Nothing about the object by itself.** The manifest names the object's
+  digest; `verify-manifest` and the scrub read the object.
+- **Nothing for the transport, the ledger, receipts or the audit trail.** A
+  verification receipt carries no signature, and `vtopctl audit-coverage`
+  does not check a manifest's.
+- **Removing it is not an invalid signature.** A tamperer who can rewrite a
+  manifest can also drop the member, which reads as "absent". With a MAC key
+  configured the MAC catches it. With none, only
+  `security.manifest_signature.require` (or `--require-pq-signature`) does.
+
+**What a check says.** Only the first row is ever reported as verified, in
+text, in JSON, in the metric and as an exit status:
+
+| Outcome | Meaning | Scrub, `verify-manifest` | With `require` | `verify-signature` exits |
+|---|---|---|---|---|
+| `verified` | checked with a key the verifier holds | pass | pass | 0 |
+| `absent` | no signature, or a version 0.1 to 0.3 manifest, which cannot carry one | pass | **fail** | 3 |
+| `not_checked` | a signature, and no public key given (or a build without ML-DSA) | pass | **fail** | 3 |
+| `unsupported` | an algorithm or a member this build does not know: a newer writer, perhaps | pass | **fail** | 3 |
+| `unknown_key` | no public key by the id the manifest names | pass | **fail** | 3 |
+| `invalid` | malformed, the wrong length, a key of another parameter set, or it does not verify | **fail** | **fail** | 2 |
+
+"Could not be checked" and "checked, and wrong" are different outcomes
+everywhere. A tamperer can turn `invalid` into `unsupported` by editing `alg`;
+the MAC or `require` catches that, as it catches a removed signature.
+
+- **The key the manifest names checks it, never a search**, as for the MAC. A
+  key given with `--pq-public-key` or `--public-key` has no id and is used
+  whatever the manifest names; the report prints the id and the key's
+  fingerprint (the first 16 hex digits of the raw public key's SHA-256).
+- **Recovery never looks.** The engine's read-back and recovery rely on the
+  MAC, the self-hash and the ledger. A missing, rotated or wrong public key
+  can therefore never hold back or fail a batch.
+- **Bounds.** An `alg` or `key_id` over 16 or 64 bytes and a `sig` over 6256
+  characters are refused before anything is decoded. A malformed signature
+  never stops the manifest itself from being read.
+- **Public key files** are not secret and are not permission-checked, but
+  whoever can write one decides whose signatures verify: keep them writable
+  by the administrator only. One that is missing, or is not an ML-DSA public
+  key, stops the engine, the scrub and `verify-manifest`, naming the id and
+  the path.
+- **Metric labels** are configured ids, `none` or `other`, as for the MAC
+  (§8.3), in `vtop_manifest_pq_signatures_total`.
+
+OpenSSL 3.5 or later makes a key pair and shows what one is:
+
+```bash
+openssl genpkey -algorithm ML-DSA-65 -out archive-2026.pem
+openssl pkey -in archive-2026.pem -pubout -out archive-2026.pub
+```
+
 ## 9. Resource exhaustion controls
 
 Resource exhaustion controls are part of the security boundary:
@@ -963,7 +1058,7 @@ Removing an ignore removes it from both files and this table together.
 | Data-at-rest encryption | Yes, with `upload.server_side_encryption` on `s3_native` (SSE-S3 or SSE-KMS); otherwise not by VTOP | The store encrypts every object, manifest and receipt; VTOP asks for it on every write and fails a batch whose stored object is not reported as encrypted the way it was asked for (§7.1). Keys and key policy are the store's and KMS's. SSE-C, client-side encryption and an encrypted ledger or work directory are not provided; without the setting, encryption is delegated to the storage layer (bucket default). |
 | Object immutability (WORM) | Yes, with `upload.object_lock` on `s3_native` | Objects and manifests written under an S3 Object Lock retention, the bucket's Object Lock checked first, and the stored retention of the exact versions verified before `VERIFIED` (§7, #684). The bucket's Object Lock and its default retention are created by the operator. `vtopctl tier copy` writes cold-tier copies under the same profile and checks their retention before it proposes the tier evidence. |
 | MAC key rotation | Yes | Key ids in version 0.4 manifests and a keyring (§8.3). |
-| Public-key manifest signing | Not yet | MAC keys are shared secrets: an auditor needs the key to verify. |
+| Public-key manifest signing | Checking only | An ML-DSA signature in a 0.4 manifest is checked with the public key (§8.6). Nothing writes one yet, so an auditor of a VTOP archive still needs the MAC key, a shared secret. |
 | Multipart upload integrity for very large objects | Yes, on `s3_native` | Above `upload.multipart_threshold_bytes` the engine uploads in parts (#482); a failed part is retried alone and the replay of the same bytes resumes the session (#668). Part ETags are never evidence: the whole stored object is verified before `VERIFIED`, as for a single-part upload. The command backends (`awscli`, `s3cmd`, `minio`) hand the whole object to their tool, which may split it internally but cannot resume a failed upload; `localfs` writes one file. |
 | Authorization / multi-tenant isolation | Not by VTOP | Relies on storage-side IAM and least-privilege credentials. |
 | Refusing secret files other local users can reach | Yes, on Unix (#733) | Manifest key files, the state-store secret file, the SQLite ledger and the audit file; not yet TLS keys or `vtop-node`'s files (§3). |
@@ -995,6 +1090,8 @@ engine host, a leaked MAC key, encryption at rest).
 | Configured manifest MAC verifies without downgrade | **MUST** |
 | A manifest is verified with the key it names (or the legacy key), never by trying every key | **MUST** |
 | Every reader runs the keyring release before the active manifest key changes | **MUST** (operator) |
+| An ML-DSA manifest signature is reported as verified only when it was checked and is good; "could not check" is never reported as "wrong", nor the reverse | **MUST** |
+| Recovery decides on the self-hash, the MAC and the ledger, never on an ML-DSA signature | **MUST** |
 | Pinned manifest version unreadable → fail closed (`FAILED` → `REPLAY_REQUIRED`) | **MUST** |
 | Hardened profile: versioned bucket preflight + version on every manifest upload | **MUST** (when `require_object_versioning`) |
 | Object Lock retention on versioned manifest buckets | **SHOULD** |
@@ -1048,6 +1145,7 @@ flagged and collected below the tables.
 | S3 upload transport + signing | AWS SDK: hyper 1 + hyper-rustls + rustls 0.23 with the SDK's **aws-lc-rs** provider, system roots; key exchange is rustls's aws-lc-rs default (0.23.48 and 0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is first by default, set by the SDK and rustls rather than VTOP, and the negotiated group is not recorded (the SDK exposes no TLS state, §2); SigV4 HMAC-SHA-256 (SigV4a/P-256 available, never explicitly invoked) | endpoint TLS (scheme floor via `verify_tls`; cert verification not disableable) and per-request authentication | security function |
 | OpenTelemetry export (off until configured, #683) | opentelemetry-otlp (traces) and opentelemetry-proto (metrics), HTTP/protobuf over the hyper 1 + hyper-rustls client already in the tree; rustls 0.23 with **aws-lc-rs pinned** at its one construction site (`crates/vtop-observe/src/otel/http.rs`, provider from `crates/vtop-observe/src/tls.rs`, which the `/metrics` TLS endpoint uses too), X25519MLKEM768 offered first, system roots | collector TLS for `https://` endpoints (verification not disableable); authentication only as the operator's `OTEL_EXPORTER_OTLP_HEADERS` | security function |
 | Postgres state store (`--features postgres`) | sqlx with `tls-rustls-aws-lc-rs` (the one place the workspace picks the stack), so rustls on **aws-lc-rs** with sqlx's own `aws_lc_rs::default_provider()` and webpki-roots; key exchange is rustls's aws-lc-rs default (0.23.49: X25519MLKEM768, P-384, X25519, P-256), so the hybrid group is offered first, but the server chooses: PostgreSQL 15 to 17 complete on P-256, 18 on X25519 unless `ssl_groups` names the hybrid group and its OpenSSL is 3.5 or newer; the negotiated group is not recorded (sqlx exposes no TLS state, §2); SCRAM-SHA-256 auth with ChaCha CSPRNG nonces — but the **server** chooses the method: sqlx also answers legacy `md5` (and cleartext) password requests, with no client-side way to refuse | verify-full floor for remote hosts (§2, MUST); database authentication | security function |
+| ML-DSA manifest signatures (§8.6) | **aws-lc-rs** 1.18 (`aws_lc_rs::signature`, pure ML-DSA, empty context), behind `vtop-core`'s `pq-signatures` feature, which `vtopctl` is built with; `vtop-core/manifest/pq.rs` builds the signed bytes and never computes ML-DSA itself | manifest authorship that anyone with the public key can check; ML-DSA-44, -65 and -87 (FIPS 204). Checked by the scrub, `verify-manifest` and `verify-signature`; nothing signs outside the tests yet. Not FIPS-validated: the default aws-lc-rs build is not the FIPS module | security function |
 | Release supply chain | cosign keyless (Sigstore), SPDX SBOM, provenance, SHA256SUMS | image + artifact authenticity; SHA256SUMS alone is integrity only, and the release notes say so | security function |
 | Test-only material | `rcgen` (dev-deps), ECDSA P-256 + SHA-256 cert minting in `gen-certs.sh` / `k8s-smoke.sh`, PEM key loading (`TlsMaterial::from_pem_files`) as the production ingestion boundary | throwaway harness PKI; production operators bring their own PEM | security function (test scope) |
 
@@ -1186,6 +1284,8 @@ the rows in §17.7 that say "every plane" apply to all four.
 | A23 | A workflow action is swapped behind a mutable tag | Every action from another repository is pinned to a full lowercase commit SHA with a non-empty trailing comment (by convention its version; the check requires only that the comment is there), for example `.github/workflows/ci.yml::actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`; a local action (`uses: ./path`) is pinned by the checkout and a `docker://` action by digest. `scripts/check-action-pins.py::check_file` finds every `uses` key by parsing the YAML, reads the comment from the line the parsed value sits on, and refuses a tag, a branch, a short SHA, a docker image by tag, a SHA with no comment and a form it cannot read the comment from; `scripts/check-action-pins.py::check` reads every workflow, every composite action under .github/actions and every local action a workflow names, and refuses a local reference to nothing | `scripts/tests/test_check_action_pins.py::test_a_tag_a_branch_or_a_short_sha_is_refused`, `scripts/tests/test_check_action_pins.py::test_a_new_workflow_with_a_tag_fails_the_check`, `scripts/tests/test_check_action_pins.py::test_a_flow_mapping_or_a_quoted_key_is_read_not_skipped`, `scripts/tests/test_check_action_pins.py::test_a_comment_is_read_from_the_value_s_own_line_not_borrowed`, `scripts/tests/test_check_action_pins.py::test_a_local_reference_to_nothing_is_refused`, `scripts/tests/test_check_action_pins.py::test_a_local_action_is_read_wherever_it_lives`, `.github/workflows/ci.yml::every workflow action is pinned to a commit SHA` (the `claims` job, on every pull request) | A pin is only as good as the commit reviewed when it was pinned; a bump is a reviewed pull request. Actions that a pinned action calls in turn are pinned by their author, not here. |
 | A24 | A compromised container runs as root, with a writable root filesystem and all capabilities | `docker/Dockerfile::USER vtop`; the chart sets `helm/vtop/values.yaml::readOnlyRootFilesystem`, `runAsNonRoot` and drops all capabilities | `scripts/check-chart-security.py::check_pod` over every rendered shape in `.github/workflows/ci.yml::Every rendered pod runs non-root, read-only, with every capability dropped`, which also shows a writable override is refused; its rules in `scripts/tests/test_check_chart_security.py::test_a_writable_root_filesystem_is_refused`, `scripts/tests/test_check_chart_security.py::test_runasnonroot_removed_from_the_pod_is_refused`, `scripts/tests/test_check_chart_security.py::test_capabilities_kept_or_added_are_refused`, `scripts/tests/test_check_chart_security.py::test_a_new_container_without_a_security_context_is_refused`; the image's user in `.github/workflows/ci.yml::The image runs as a non-root user` | A chart edit fails CI; an operator's own values override can still turn the settings off at install. Pod Security Standards `restricted` enforces non-root, no privilege escalation and dropping `ALL`, but permits adding `NET_BIND_SERVICE` and does not require a read-only root filesystem; those two need an admission policy of the cluster's own. |
 | A25 | An adversary records state-store traffic now, to decrypt it once a quantum computer can break its classical key exchange | The PostgreSQL client offers the hybrid group X25519MLKEM768 first, with a key share for it on a pool's first connection: sqlx's aws-lc-rs stack, chosen by `crates/vtop-state/Cargo.toml::tls-rustls-aws-lc-rs` | `crates/vtop-state/tests/pg_tls_group.rs::rustls_aws_lc_rs_default_groups_are_what_sqlx_offers`, `crates/vtop-state/tests/pg_tls_group.rs::the_client_offers_the_hybrid_group_first_and_takes_it_from_a_server_that_has_it`, and against each real PostgreSQL major in the `postgres backend (battery)` legs, `crates/vtop-state/tests/pg_tls_live.rs::a_real_server_negotiates_the_expected_group_with_the_hybrid_group_offered_first` | The server chooses. PostgreSQL 15 to 17 cannot choose the hybrid group; PostgreSQL 18 does only with OpenSSL 3.5 or newer and `ssl_groups` naming it (§2), and an engine connected before that change can stay classical until it restarts. Otherwise the connection is classical, the engine cannot tell (sqlx exposes no TLS state), and nothing refuses it. |
+| A26 | A storage tamperer changes a field of a manifest that carries an ML-DSA signature, or moves the signature to another key id or algorithm, and may hold the MAC key | `crates/vtop-core/src/manifest/pq.rs::pub fn signature_input` covers every other member of the document, known or not, and the algorithm and key id; the scrub and `verify-manifest` fail an invalid signature whatever `require` says | `crates/vtop-core/tests/manifest_signatures.rs::a_change_to_any_field_is_an_invalid_signature`, `crates/vtop-core/tests/manifest_signatures.rs::a_signature_does_not_move_to_another_key_id`, `crates/vtop-cli/tests/manifest_signatures.rs::the_scrub_checks_the_signature`, `crates/vtop-cli/tests/manifest_signatures.rs::verify_manifest_reports_the_signature_and_fails_when_it_must` | Nothing writes a signature yet. A holder of the private key can sign anything, there is no revocation, and an older signed manifest put back still verifies (§8.6). |
+| A27 | A tamperer removes the ML-DSA signature, or renames its algorithm, so that the check has nothing to refuse | Neither is ever reported as verified. The MAC covers the member; without a MAC key, `security.manifest_signature.require` or `--require-pq-signature` fails everything not verified: `crates/vtop-core/src/manifest/pq.rs::pub fn fails` | `crates/vtop-core/tests/manifest_signatures.rs::removing_the_signature_is_absent_and_breaks_the_hash_and_the_mac`, `crates/vtop-cli/tests/manifest_signatures.rs::verify_manifest_reports_the_signature_and_fails_when_it_must`, `crates/vtop-core/tests/manifest_signatures.rs::only_verified_counts_as_verified` | With no MAC key and `require` off (the default), a removed signature passes as `absent`, and the scrub's count of each outcome is the only trace. |
 
 ### 17.2 Audit trail
 

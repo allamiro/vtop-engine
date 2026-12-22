@@ -1,0 +1,90 @@
+name: pq-interop
+
+# ML-DSA manifest signatures against a second implementation. OpenSSL signs a
+# manifest and `vtopctl verify-signature` checks it, vtop-core signs one and
+# OpenSSL checks it, and scripts/compat/pq_manifest_oracle.py, which shares no
+# code with either, builds the signed bytes. It runs when the format, its
+# readers or the cryptography underneath may have moved. The path filter
+# holds Cargo.lock for that last reason, so a dependency update runs it too.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pq-interop.yml'
+      - 'Cargo.lock'
+      - 'crates/vtop-cli/src/pq_tools.rs'
+      - 'crates/vtop-core/Cargo.toml'
+      - 'crates/vtop-core/examples/pq_sign_manifest.rs'
+      - 'crates/vtop-core/src/manifest.rs'
+      - 'crates/vtop-core/src/manifest/**'
+      - 'crates/vtop-core/tests/fixtures/manifests/pq-*'
+      - 'crates/vtop-core/tests/manifest_signatures.rs'
+      - 'scripts/compat/pq_manifest_oracle.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pq-interop.yml'
+      - 'Cargo.lock'
+      - 'crates/vtop-cli/src/pq_tools.rs'
+      - 'crates/vtop-core/Cargo.toml'
+      - 'crates/vtop-core/examples/pq_sign_manifest.rs'
+      - 'crates/vtop-core/src/manifest.rs'
+      - 'crates/vtop-core/src/manifest/**'
+      - 'crates/vtop-core/tests/fixtures/manifests/pq-*'
+      - 'crates/vtop-core/tests/manifest_signatures.rs'
+      - 'scripts/compat/pq_manifest_oracle.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pq-interop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Debian 13 has OpenSSL 3.5, the first release with ML-DSA; the runner's
+  # Ubuntu 24.04 has 3.0. Pinned by digest, resolved on 2026-12-22 from the
+  # tag in the comment.
+  OPENSSL_IMAGE: python@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 # 3.13-slim-trixie
+
+jobs:
+  interop:
+    name: OpenSSL both ways, and the build without ML-DSA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+
+      # `cargo test --workspace` in ci.yml has the feature on, because vtop-cli
+      # turns it on. Without it a signature must read as not checked, and
+      # nothing else may change.
+      - name: vtop-core without the pq-signatures feature
+        run: |
+          cargo clippy -p vtop-core --all-targets --locked -- -D warnings
+          cargo test -p vtop-core --locked
+
+      # Without librdkafka, so the binary needs only the C library and runs in
+      # the image below.
+      - name: Build vtopctl and the signer
+        run: |
+          cargo build --locked -p vtop-cli --no-default-features --bin vtopctl
+          cargo build --locked -p vtop-core --features pq-signatures --example pq_sign_manifest
+
+      - name: The committed fixture is what the script and OpenSSL make of it
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src "$OPENSSL_IMAGE" \
+            python3 scripts/compat/pq_manifest_oracle.py check
+
+      - name: OpenSSL signs and vtopctl verifies, then the reverse
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src "$OPENSSL_IMAGE" \
+            python3 scripts/compat/pq_manifest_oracle.py interop \
+              --vtopctl target/debug/vtopctl \
+              --signer target/debug/examples/pq_sign_manifest

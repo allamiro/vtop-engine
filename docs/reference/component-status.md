@@ -200,7 +200,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`, `production` at 1.0: the default writer from v0.12.0 (#985), a one-way step for readers before v0.8.0.
 - **Tests and CI:** `manifest_keyring.rs`, `manifest_write_version.rs`; the `manifest compat` job writes 0.4 and verifies it with released readers.
-- **Open criteria:** a mixed fleet must run the keyring release everywhere before a key changes; public-key signatures are not built (MAC only, so an auditor needs the secret); #743.
+- **Open criteria:** a mixed fleet must run the keyring release everywhere before a key changes; public-key signatures are read and not yet written (so an auditor still needs the MAC secret); #743.
 - **Docs:** `operate/manifest-key-rotation.md`; `limitations.md`.
 
 ### Verification, scrub and coverage audit
@@ -284,7 +284,7 @@ IDs (A1, B1 and so on) are those of #714.
 | Opt-in datagram egress transport | Nothing in the tree; `SECURITY_MODEL.md` says it is planned, and the measured TCP path was kept (#483). | Take it out of the 1.0 scope, D9 |
 | Several engines sharing a ledger (fleet mode) | Not started (Production HA Phase 5); the engine refuses a second writer. | A stated limit, not a labelled component |
 | An engine Helm chart | Not started (Production HA Phase 7). | As above |
-| Public-key manifest signatures | Not built (#714 section 6). | As above |
+| Public-key manifest signatures | The reader is present (`vtopctl verify-signature`, `verify-manifest`, the scrub); the writer is not built (#714 section 6). | As above |
 
 ## How this page is kept honest
 

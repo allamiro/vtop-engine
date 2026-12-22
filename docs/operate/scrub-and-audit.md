@@ -163,6 +163,14 @@ that it binds to the ledger row, verifies the object's stored content against
 the manifest, and checks that the manifest's current key still holds the
 pinned version.
 
+With `security.manifest_signature.verify_keys` set it also checks each
+manifest's ML-DSA signature, after the MAC. An invalid one is a finding
+(`unauthenticated`), and with `require` so is every manifest whose signature
+is not verified. The report counts every outcome (`ML-DSA signatures:
+verified=2 absent=4 ...`, `pq_signatures` with `--json`), so manifests without
+a signature are visible when nothing requires one. See the
+[security model](../SECURITY_MODEL.md#86-ml-dsa-manifest-signatures).
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--config` | Required | The engine's config. |

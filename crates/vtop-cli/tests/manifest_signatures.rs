@@ -195,6 +195,9 @@ fn verify_signature_has_an_exit_status_for_every_kind_of_answer() {
         assert!(!ran.out.contains("VERIFIED"), "{args:?}: {}", ran.out);
     }
     assert_eq!(vtopctl(&["verify-signature", "--help"]).code, 0);
+    // The flags `verify-manifest` gained left its description alone.
+    let help = vtopctl(&["verify-manifest", "--help"]).out;
+    assert!(help.starts_with("Verify a manifest object in storage"), "{help}");
     // Every other command keeps clap's.
     assert_eq!(vtopctl(&["verify-manifest", "--no-such"]).code, 2);
 }
@@ -462,9 +465,9 @@ fn sign_as(key: &PqSigningKey, id: &str, doc: &mut Value) {
     doc["manifest"]["pq_signature"] = key.sign(id, doc).unwrap();
 }
 
+type Edit = fn(&PqSigningKey, &mut Value);
 /// Each state a signature can be in, with a right self-hash and MAC, and its
 /// outcome's name.
-type Edit = fn(&PqSigningKey, &mut Value);
 const STATES: [(&str, Edit); 6] = [
     ("verified", |key, doc| {
         sign_as(key, "archive", doc);

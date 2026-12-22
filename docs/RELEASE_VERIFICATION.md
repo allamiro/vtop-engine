@@ -102,7 +102,9 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 `SHA256SUMS` detects a corrupted or swapped download; the Sigstore bundle and
 the attestation are what establish it came from this project's release
-workflow. They answer different questions, so check both.
+workflow. They answer different questions, so check both. Neither uses a
+post-quantum algorithm: release artifacts are not ML-DSA signed, because
+Sigstore has no stable support for it.
 
 ## SBOM
 

@@ -42,6 +42,11 @@ cargo run -p vtop-cli -- verify-manifest \
   --manifest s3://telemetry-data/.../batch.manifest.json \
   --config examples/config.yaml
 
+# An ML-DSA signature in a manifest file, with the signer's public key and
+# nothing else: no config, store, network or MAC key.
+cargo run -p vtop-cli -- verify-signature batch.manifest.json \
+  --public-key archive-2026.pub
+
 # PostgreSQL only: run once with the privileged migration secret before the
 # engine starts with its DML-only runtime secret.
 cargo run -p vtop-cli --features postgres -- migrate \
@@ -56,6 +61,32 @@ Common CLI behavior:
 | `--log-level` | runtime log level |
 | non-zero exit | command failure |
 | secret-safe output | commands should not print credentials |
+
+## ML-DSA manifest signatures
+
+What a signature covers, and what each outcome means, is in the
+[security model](../SECURITY_MODEL.md#86-ml-dsa-manifest-signatures). Nothing
+writes one yet.
+
+`vtopctl verify-signature <manifest.json | -> --public-key <file>` checks one
+manifest file, or standard input. It does not check the self-hash, the MAC or
+the object: that is `verify-manifest`.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | `VERIFIED`: the signature is good for this manifest and key. |
+| 2 | `INVALID`: the signature is malformed, or does not match this manifest and key. |
+| 3 | Not verified, and not shown to be wrong: the manifest carries no signature, or one this build is too old to check. |
+| 1 | No answer: a mistyped command, a file that cannot be read, or one that is not a manifest or a public key. |
+
+`vtopctl verify-manifest` reports the signature on its `pq-signature` line,
+and in `pq_signature` with `--json`. An invalid one fails the report; the rest
+do not, unless one is required.
+
+| Flag | Meaning |
+|---|---|
+| `--pq-public-key <file>` | Check with this public key, whichever key id the manifest names, in place of the keys in [`security.manifest_signature`](../configure/reference.md#securitymanifest_signature). |
+| `--require-pq-signature` | Fail unless the signature is verified, so also when there is none. |
 
 ## Stopping `vtopctl run`
 

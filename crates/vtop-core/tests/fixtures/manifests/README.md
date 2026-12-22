@@ -100,6 +100,27 @@ back). localfs gives no object versions, so neither carries a `version_id`.
 its stored bytes and checks it binds the manifest beside it; the receipts
 also seed the fuzz corpus (`receipt-release-b-*.seed`).
 
+## An ML-DSA signature (`pq-0.4-ml-dsa-65.*`)
+
+A `0.4` manifest with a `manifest.pq_signature`, made by
+`python3 scripts/compat/pq_manifest_oracle.py fixture` with OpenSSL 3.5 and
+not by any VTOP code, so a test on it does not only show that the code agrees
+with itself. The script builds the signed bytes from the description in
+`docs/SECURITY_MODEL.md` section 8.6.
+
+- `.json`: `release-b-0.4-signed.json` with `mac_key_id: q3`, a member no
+  release writes (`x_annotations`: text outside ASCII, escapes, large
+  integers), and the signature, by key id `archive-2026`. The self-hash and
+  the MAC (the fixture key `11` x 32) cover all of it.
+- `.pub`: the public key, as `openssl pkey -pubout` wrote it. It is a
+  throwaway, made for this file; the private key was not kept.
+- `.signed-input.hex`: the exact bytes the signature covers, wrapped.
+
+`crates/vtop-core/tests/manifest_signatures.rs` reads all three, the
+`pq-interop` workflow recomputes them with the script and OpenSSL, and the
+manifest seeds the fuzz corpus (`v04-pq-*.seed`). Running `fixture` again
+makes a new key, so all three files and the fingerprint in the tests change.
+
 ## Released-binary directories (`<tag>/`)
 
 Each `v*` directory holds what that release's **published** Linux x86_64

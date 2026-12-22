@@ -10,10 +10,16 @@
 //! still exercised on anything that decodes into a `VtopManifest`. The same bytes go
 //! through the verification receipt parser (#671 release B), which shares the strict
 //! 0.4 parser and canonical form and is read from the same store.
+//! The ML-DSA signature a manifest may carry is read, bounded, decoded and checked
+//! with a fixed key: it is the part a party without any key can fill in freely.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vtop_core::manifest::{ParsedManifest, VtopManifest};
+use vtop_core::manifest::{ParsedManifest, PqPublicKey, PqVerifier, VtopManifest};
+
+/// The key `v04-pq-ml-dsa-65.seed` is signed with.
+const PQ_PUBLIC_KEY: &str =
+    include_str!("../../crates/vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.pub");
 
 fuzz_target!(|data: &[u8]| {
     // Read on a newer-version claim, before anything is authenticated.
@@ -63,6 +69,21 @@ fuzz_target!(|data: &[u8]| {
             .authenticate(&keyring)
             .result
             .map_err(|e| e.to_string());
+        // With no key, with one for whatever the manifest names, and with one
+        // that must be named. A fuzzer cannot make a signature, so nothing but
+        // the seed's own document verifies.
+        let _ = stored.pq_field().named_alg();
+        let _ = stored.pq_field().named_key_id();
+        let key = PqPublicKey::from_pem(PQ_PUBLIC_KEY).unwrap();
+        for keys in [
+            vec![],
+            vec![key.clone()],
+            vec![key.with_id("archive-2026").unwrap()],
+        ] {
+            let _ = stored
+                .verify_pq(&PqVerifier::new(keys, true).unwrap())
+                .to_string();
+        }
     }
     if let Ok(manifest) = serde_json::from_slice::<VtopManifest>(data) {
         // A parsed-but-hostile manifest still flows through these on the verify

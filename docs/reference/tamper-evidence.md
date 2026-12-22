@@ -70,6 +70,19 @@ describes it with its self-hash recomputed the way the engine does it.
   link `vtopctl audit verify` prints somewhere the ledger's writer cannot
   reach, and compare them at the next verification.
 
+## ML-DSA signatures
+
+A manifest can also carry an ML-DSA signature, which anyone with the public key
+can check and only the holder of the private key can make
+([what it covers and what it does not](../SECURITY_MODEL.md#86-ml-dsa-manifest-signatures)).
+Nothing writes one yet, so no case above has one. The cases that put a
+signature into a manifest are in `crates/vtop-core/tests/manifest_signatures.rs`
+and `crates/vtop-cli/tests/manifest_signatures.rs`: a manifest changed by
+someone who holds the **MAC key** authenticates and fails its signature, in
+the scrub and in `verify-manifest`; the same person can take the signature
+off, which is **not caught** unless `security.manifest_signature.require` is
+set.
+
 ## Not protected
 
 These are outside what VTOP's tamper evidence promises, and the suite does not

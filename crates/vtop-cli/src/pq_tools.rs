@@ -174,10 +174,14 @@ fn print_outcome(file: &Path, manifest: &ParsedManifest, outcome: &PqOutcome, js
         return;
     }
     println!("{}: {outcome}", file.display());
-    // Which file to look at when it says the wrong key.
-    if let PqOutcome::Invalid(PqInvalid::WrongSignature | PqInvalid::AlgKeyMismatch { .. }) = outcome
+    // Which key to look for, when this was not it.
+    if let (
+        PqOutcome::Invalid(PqInvalid::WrongSignature | PqInvalid::AlgKeyMismatch { .. }),
+        Some(id),
+    ) = (outcome, manifest.pq_field().named_key_id())
     {
-        println!("the manifest names key id {}", report["key_id"]);
+        // Escaped: it comes from the file.
+        println!("the manifest names key id {id:?}");
     }
     println!("{NOT_CHECKED_HERE}");
 }

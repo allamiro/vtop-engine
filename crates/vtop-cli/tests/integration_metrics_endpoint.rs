@@ -387,6 +387,8 @@ fn every_exported_label_is_from_a_bounded_set() {
     // "key_id" is a key id the operator configured in `manifest.mac`, or
     // `none` or `other`, never an id read from a manifest (#685): bounded by
     // the config, and pinned by `a_hostile_manifest_key_id_never_becomes_a_label`.
+    // The same for the ids of `security.manifest_signature.verify_keys`
+    // (`a_hostile_signature_key_id_never_becomes_a_label`).
     // "mode" is the Object Lock mode of `vtop_object_lock_mode` (#684): off,
     // governance or compliance (and strong or size_only on
     // `vtop_verification_mode`).
@@ -997,7 +999,7 @@ fn a_hostile_manifest_key_id_never_becomes_a_label() {
 #[test]
 fn a_hostile_signature_key_id_never_becomes_a_label() {
     use serde_json::{json, Value};
-    use vtop_core::manifest::{ParsedManifest, PqOutcome, PqPublicKey, PqVerifier};
+    use vtop_core::manifest::{ParsedManifest, PqPublicKey, PqVerifier};
     let m = telemetry::init().expect("registry must initialize");
     let fixture: &[u8] =
         include_bytes!("../../vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.json");
@@ -1028,7 +1030,6 @@ fn a_hostile_signature_key_id_never_becomes_a_label() {
         }
         assert_eq!(counter.get(), before + 2, "every check is counted");
     }
-    assert!(PqOutcome::RESULTS.contains(&"invalid"));
     let text = m.encode().expect("encode must succeed");
     assert!(
         text.contains("# TYPE vtop_manifest_pq_signatures_total counter"),

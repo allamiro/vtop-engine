@@ -30,6 +30,7 @@ stream /data/input/auth.cef.log:
   retention_class: standard (stream)
   s3_source_name: auth (stream)
   security.allow_loose_secret_permissions: false (built-in default)
+  security.manifest_signature.require: false (built-in default)
   source_name: /data/input/auth.cef.log (stream)
   source_type: file (stream)
   tenant: default (stream)
@@ -57,6 +58,7 @@ as JSON, with `effective_version: 1`, `status` and `warnings` beside it.
 | `manifest.write_version` | The manifest version new batches are written in, `0.3` or `0.4`; see [`manifest`](reference.md#manifest). |
 | `manifest.verification_receipts` | Whether a verification receipt is written beside each manifest; see [Verification receipts](../operate/verification-receipts.md). |
 | `security.allow_loose_secret_permissions` | Whether key, state-store, ledger and audit files other local users can read are accepted (each announced and audited) instead of refused; see [Secret files](../operate/secrets.md). |
+| `security.manifest_signature.require` | Whether `vtopctl scrub` and `vtopctl verify-manifest` fail a manifest whose ML-DSA signature is not verified; see [`security.manifest_signature`](reference.md#securitymanifest_signature). |
 
 The output is an allowlist: it never includes a secret, a secret reference's
 value, or a setting outside the list.
