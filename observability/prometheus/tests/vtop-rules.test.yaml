@@ -740,7 +740,7 @@ tests:
         range: r1
       exp_annotations:
         summary: Replica data-1:9611 of range r1 (telemetry) lost its epoch history
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken
 - name: 'VtopEpochHistoryBroken: quiet while every history is intact'
   interval: 1m
@@ -822,7 +822,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
   - eval_time: 303m
     alertname: VtopFollowerDisconnected
@@ -939,7 +939,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
   - eval_time: 884m
     alertname: VtopMetaStateGrowing
@@ -1002,7 +1002,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, then run vtopctl node repair against a replica whose history is intact."
+        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
 - name: "A healthy cluster with a planned fault every hour: 47 epochs in 11 hours, and none of the five alerts"
   interval: 1m

@@ -447,24 +447,25 @@ leader, which shows the replica without a session.
 while the range still has a leader. If
 [VtopPromotionsRefused](#vtoppromotionsrefused) is firing as well, the range
 has already lost its leader: bring back the replica whose history is intact
-first, since a repair needs one to copy from.
+first, since a repair copies from the range's leader.
 
 **What to do.** Free space on the replica's data directory, or fix the storage
 fault. Then stop the data node (`repair` refuses a live range) and rebuild its
-range from a replica whose history is intact:
+range from the range's leader, which must have an intact history:
 
 ```bash
 vtopctl node repair --config node-client.yaml \
-  --from <node uuid of the leader or another intact replica> \
+  --from <node uuid of the range's leader> \
   --into <a new, empty directory on the replica's host> \
   --fencing-epoch <the range's current epoch> --seal-tail
 ```
 
 `node-client.yaml` is the node client config of
 [`vtopctl node status`](../NODE_OBSERVABILITY.md#vtopctl-node-status). `--from`
-is a registered node UUID, not a path (`vtopctl meta replica-set --config
-<meta client yaml> --topic-uuid ... --range-uuid ...` lists the range's
-replicas, and `vtopctl node status` shows how far each has got).
+is a registered node UUID, not a path, and only the leader serves a repair;
+any other replica refuses it. (`vtopctl meta replica-set --config <meta client
+yaml> --topic-uuid ... --range-uuid ...` lists the range's replicas, and
+`vtopctl node status` shows how far each has got.)
 `--fencing-epoch` is the epoch metadata granted the range's current leader:
 `vtopctl meta transitions --config <meta client yaml> --topic-uuid ...
 --range-uuid ...` lists the range's epochs (the example under "What it can
@@ -493,7 +494,9 @@ serves, with one replica fewer than configured. When none is left to spare,
 A follower counts as connected only once it has been caught up. One whose
 process is up and answers can therefore be reported here. One that is still
 being caught up is not reported while its lag falls, however long that takes
-(this needs at least two scrapes a minute).
+(this needs at least two scrapes a minute). Until it finishes, the range is
+one copy short all the same: `vtop_broker_follower_lag_records` on the leader,
+falling for that follower, shows it.
 
 **What the node already did.** The leader keeps dialing the follower and
 retries the catch-up every time.
@@ -551,11 +554,16 @@ range has no leader left to report it.
 **What it means.** The range has a leader, but the leader has had no lasting
 replication stream to so many followers for 5 minutes that no replica is left
 to spare. A follower that connects and is dropped again and again counts as
-missing. One that is gaining on the leader does not, although the range is
-short of it until it has caught up. A write needs a majority of the replica set, the leader included.
+missing. A write needs a majority of the replica set, the leader included.
 With three replicas this fires when one follower is gone; with five, when two
 are. The next replica to fail stops writes. If that replica is the leader, the
 range may be left without one.
+
+**What it does not report.** A follower that is gaining on the leader does not
+count as missing, however slow the catch-up is. The range is one copy short
+until it finishes, and no alert says so. `vtop_broker_follower_connected` is 0
+for that follower on the leader, and `vtop_broker_follower_lag_records` falls:
+those two show it, and how far it still has to go.
 
 **What the node already did.** The leader keeps serving, and keeps dialing the
 missing follower. It catches the follower up from its own log when the
