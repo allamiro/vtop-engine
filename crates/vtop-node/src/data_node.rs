@@ -4577,6 +4577,47 @@ mod tests {
         );
     }
 
+    /// A first start that died while creating the range's first segment held
+    /// no record, so the next start finishes the job instead of refusing until
+    /// someone clears the directory (#727).
+    #[test]
+    fn a_first_start_interrupted_while_creating_the_segment_starts_again() {
+        use crate::config::SegmentFormatConfig;
+        for format in [SegmentFormatConfig::V1, SegmentFormatConfig::V2] {
+            let start = |directory: &Path| {
+                open_range(
+                    directory,
+                    Uuid::from_u128(0xD7),
+                    &test_range(),
+                    test_roll(),
+                    creation_in(format),
+                )
+            };
+            let whole = tempfile::tempdir().unwrap();
+            drop(start(whole.path()).unwrap());
+            let name = "range-00000000000000000000.active";
+            let header = std::fs::read(whole.path().join(name)).unwrap();
+
+            for cut in [0, 1, header.len() / 2, header.len() - 1, header.len()] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join(name), &header[..cut]).unwrap();
+                let (mut set, _) = start(dir.path()).unwrap_or_else(|error| {
+                    panic!(
+                        "a first segment cut at byte {cut} of {} must not keep the node down: \
+                         {error}",
+                        header.len()
+                    )
+                });
+                assert_eq!(set.next_offset(), 0);
+                set.append_group_minting(&[record(0)], Durability::Fsync)
+                    .unwrap();
+                drop(set);
+                let (reopened, _) = start(dir.path()).unwrap();
+                assert_eq!(reopened.next_offset(), 1, "cut at byte {cut}");
+            }
+        }
+    }
+
     /// A data directory from before the broker opened through the catalog —
     /// one legacy `range.active`, nothing else — opens as a set of one with
     /// its records intact. This is the compatibility contract: no migration
