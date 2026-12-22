@@ -12,6 +12,10 @@ right in Python than in shell, and that the evaluator must agree with:
                 from the same file and cannot drift apart.
   event         append one event to events.jsonl
   sampler       sample every node until the run's stop file appears
+  abort-check   decide whether the run can still pass; when it cannot (a node
+                stays down or keeps exiting, recovery after recovery fails,
+                nothing is acknowledged any more, or the sampler has stopped),
+                write aborted.json and say so
   leaders       every leadership a data node logged, as leaders.jsonl
   shim-source   the clock-skew shim's C source, read out of live-chaos
                 scenario 07 the way the engine soak reads it
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -85,6 +90,9 @@ REQUIRED_KEYS = (
     "fault_hold_s",
     "clock_step_seconds",
     "recovery_timeout_s",
+    "node_down_abort_s",
+    "failed_recoveries_abort",
+    "no_ack_abort_s",
     "rate_records_per_s",
     "batch",
     "value_bytes",
@@ -96,12 +104,16 @@ REQUIRED_KEYS = (
     "criteria",
 )
 
+# When the driver stops a run that can no longer pass (abort_decision).
+ABORT_KEYS = ("node_down_abort_s", "failed_recoveries_abort", "no_ack_abort_s")
+
 INTEGER_KEYS = (
     "duration_s",
     "first_fault_after_s",
     "fault_interval_s",
     "quiet_tail_s",
     "recovery_timeout_s",
+    *ABORT_KEYS,
     "rate_records_per_s",
     "batch",
     "value_bytes",
@@ -132,10 +144,14 @@ def _positive_int(profile: dict, key: str) -> int:
     return value
 
 
-def validate(profile: dict) -> dict:
-    """Return the profile when it can be run; raise ProfileError naming the key."""
+def validate(profile: dict, judging: bool = False) -> dict:
+    """Return the profile when it can be run; raise ProfileError naming the key.
+    `judging` accepts the profile of a run archived before ABORT_KEYS existed:
+    the driver needs them, the evaluator does not."""
     if not isinstance(profile, dict):
         raise ProfileError("a profile is a JSON object")
+    if judging and not any(key in profile for key in ABORT_KEYS):
+        profile = {**profile, **dict.fromkeys(ABORT_KEYS, sys.maxsize)}
     missing = [key for key in REQUIRED_KEYS if key not in profile]
     if missing:
         raise ProfileError(f"profile is missing keys: {', '.join(missing)}")
@@ -158,6 +174,15 @@ def validate(profile: dict) -> dict:
         raise ProfileError("clock_step_seconds must be a list of non-zero integers")
     if "clock_step" in cycle and not steps:
         raise ProfileError("clock_step is in fault_cycle but clock_step_seconds is empty")
+    # A fault may hold a node down and then take the whole recovery timeout, and
+    # that run may still pass: neither time limit may be shorter than that.
+    allowed_s = max(hold[kind] for kind in cycle) + profile["recovery_timeout_s"]
+    for key in ("node_down_abort_s", "no_ack_abort_s"):
+        if profile[key] < allowed_s:
+            raise ProfileError(
+                f"{key} is {profile[key]} s; it must be at least {allowed_s} s, the longest fault hold "
+                "and recovery_timeout_s, or it would abort a run whose recovery is still in time"
+            )
     if profile["quiet_tail_s"] >= profile["duration_s"]:
         raise ProfileError("quiet_tail_s must be shorter than duration_s")
     if profile["retention_bytes"] < 2 * profile["max_segment_bytes"]:
@@ -221,7 +246,7 @@ def clock_step_for(profile: dict, occurrence: int) -> int:
     return soak_profile.clock_step_for(profile, occurrence)
 
 
-def load(name_or_path: str) -> dict:
+def load(name_or_path: str, judging: bool = False) -> dict:
     """A profile by name (`7d`) or by path, validated."""
     path = Path(name_or_path)
     if not path.suffix:
@@ -233,7 +258,7 @@ def load(name_or_path: str) -> dict:
         raise ProfileError(f"no profile at {path} (known: {known})") from None
     except json.JSONDecodeError as error:
         raise ProfileError(f"{path} is not valid JSON: {error}") from None
-    return validate(profile)
+    return validate(profile, judging)
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +347,9 @@ def scrape(addr: str, wanted: tuple[str, ...], timeout: float = 3.0) -> dict | N
     try:
         with urllib.request.urlopen(f"http://{addr}/metrics", timeout=timeout) as response:
             return parse_metrics(response.read().decode(errors="replace"), wanted)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        # HTTPException: a node killed in the middle of its answer
+        # (IncompleteRead). No scrape may end the sampler.
         return None
 
 
@@ -369,16 +396,36 @@ def node_state(workdir: Path, name: str) -> tuple[int | None, int]:
     return pid, life
 
 
-def sample_once(run_dir: Path, workdir: Path, layout: dict) -> dict:
-    """One record per node: up, lifetime, the process's memory and open files,
-    the data directory's size and the gauges the evaluator reads."""
-    row: dict = {"elapsed_s": elapsed(run_dir), "ts": _stamp(), "nodes": {}}
+def acked_total(workdir: Path) -> int:
+    """Records acknowledged so far, over every producer session (`acked-<n>`;
+    `acked-<n>.tmp` is a count about to replace it, not another session)."""
+    total = 0
+    for path in workdir.glob("acked-*"):
+        if path.suffix == ".tmp":
+            continue
+        try:
+            total += int(path.read_text().strip() or 0)
+        except (OSError, ValueError):
+            pass
+    return total
+
+
+def sample_once(run_dir: Path, workdir: Path, layout: dict, down_since: dict | None = None) -> dict:
+    """What the producer had acknowledged, and one record per node: up,
+    lifetime, the process's memory and open files, the data directory's size
+    and the gauges the evaluator reads. A node that is down says since when it
+    was first sampled down (`down_since` carries that between samples)."""
+    down_since = {} if down_since is None else down_since
+    row: dict = {"elapsed_s": elapsed(run_dir), "ts": _stamp(), "acked": acked_total(workdir), "nodes": {}}
     for name, node in layout.items():
         pid, life = node_state(workdir, name)
         stats = proc_stats(pid) if pid else None
         entry: dict = {"kind": node["kind"], "lifetime": life, "up": stats is not None}
         if stats:
             entry.update(stats)
+            down_since.pop(name, None)
+        else:
+            entry["node_down_since"] = down_since.setdefault(name, row["elapsed_s"])
         wanted = META_METRICS if node["kind"] == "meta" else DATA_METRICS
         metrics = scrape(node["metrics"], wanted) if stats else None
         if metrics is not None:
@@ -399,14 +446,206 @@ def sample_once(run_dir: Path, workdir: Path, layout: dict) -> dict:
 def sampler(run_dir: Path, workdir: Path, interval: float) -> int:
     layout = json.loads((run_dir / "nodes.json").read_text())
     stop = run_dir / "stop-sampler"
+    down_since: dict = {}
     while not stop.exists():
         started = time.monotonic()
-        sample_once(run_dir, workdir, layout)
+        sample_once(run_dir, workdir, layout, down_since)
         remaining = interval - (time.monotonic() - started)
         while remaining > 0 and not stop.exists():
             time.sleep(min(remaining, 1.0))
             remaining -= 1.0
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Stopping a run that can no longer pass (#727)
+# ---------------------------------------------------------------------------
+
+# This many unplanned exits of one node inside `node_down_abort_s` are a
+# restart loop: it comes back each time, so it is never down for long.
+RESTART_LOOP_EXITS = 3
+# `abort-check` exits with this when the run is to stop. Not 1 or 2, which a
+# check that broke would give, and a broken check must not end a run.
+ABORT_EXIT = 3
+# The sampler is taken for dead when its last sample is older than this many
+# `criteria.max_sample_gap_s`: one gap over that limit has failed the verdict.
+SAMPLER_STOPPED_GAPS = 2
+# How much of samples.jsonl's end the check reads: at about 2 KB a sample, a
+# week's file is some 40 MB, and the no-acknowledgement limit needs its last
+# hour or so.
+SAMPLES_TAIL_BYTES = 8 << 20
+
+
+def abort_decision(events: list[dict], samples: list[dict], now_s: float, profile: dict) -> dict | None:
+    """Why the run should stop now, or None while it may go on.
+
+    `events` are the run's events in the order they were recorded, `samples`
+    the latest ones. The answer names the `rule` that fired, the `node` it is
+    about (None for the cluster), `since_s`, when that began, and the `reason`
+    in words; `harness_fault` marks the one that says nothing about the
+    cluster. A node a fault holds down is down on purpose: it counts from the
+    fault's end, if the fault did not bring it back.
+
+    The events say why a node is down, the samples that it is. An event can be
+    lost (a host too short of memory to start the recorder, say), and a node
+    whose start went unrecorded must not end a healthy run (review of #1076):
+    a node counts as down only while the samples find it down too, from the
+    later of the two. One whose exit went unrecorded counts from the first
+    sample that found it down, or from the end of the fault that ran then."""
+    window = profile["node_down_abort_s"]
+    down: dict[str, tuple[bool, float]] = {}  # node -> (planned, since)
+    exits: dict[str, list[float]] = {}
+    failed: list[float] = []
+    faults: list[list] = []  # [start, end or None while it runs]
+    fault_running = False
+    load_start = None
+    for event in events:
+        kind, at, node = event.get("kind"), event["elapsed_s"], event.get("node")
+        if kind == "node_exit":
+            down[node] = (bool(event.get("planned")), at)
+            if not event.get("planned"):
+                exits.setdefault(node, []).append(at)
+        elif kind == "node_start":
+            down.pop(node, None)
+        elif kind == "fault_start":
+            fault_running = True
+            faults.append([at, None])
+        elif kind == "fault_end":
+            fault_running = False
+            if faults:
+                faults[-1][1] = at
+            down = {name: (False, at if planned else since) for name, (planned, since) in down.items()}
+        elif kind == "recovered":
+            failed = [] if event.get("ok") else [*failed, at]
+        elif kind == "load_start":
+            load_start = at
+
+    # What the last sample found, and whether it is recent enough to go by.
+    last_s = samples[-1]["elapsed_s"] if samples else load_start
+    sampler_limit = SAMPLER_STOPPED_GAPS * profile["criteria"]["max_sample_gap_s"]
+    sampled = last_s is not None and now_s - last_s < sampler_limit
+    found = (samples[-1].get("nodes") or {}) if samples and sampled else {}
+    for node, entry in found.items():
+        sampled_since = entry.get("node_down_since")
+        if node not in down and sampled_since is not None:
+            during = [end for start, end in faults if start <= sampled_since and (end is None or sampled_since < end)]
+            since = during[-1] if during else sampled_since
+            down[node] = (since is None, sampled_since if since is None else since)
+    for node, (planned, since) in sorted(down.items(), key=lambda item: item[1][1]):
+        sampled_since = (found.get(node) or {}).get("node_down_since")
+        if (planned and fault_running) or sampled_since is None:
+            continue
+        if now_s - max(since, sampled_since) >= window:
+            return _abort("node_down", node, since, f"{node} has been down since {since:.0f} s", now_s - since, window)
+    for node, times in sorted(exits.items()):
+        recent = [at for at in times if now_s - at <= window]
+        if len(recent) >= RESTART_LOOP_EXITS:
+            return {
+                "rule": "restart_loop",
+                "node": node,
+                "since_s": recent[0],
+                "reason": f"{node} exited {len(recent)} times on its own since {recent[0]:.0f} s "
+                f"(the limit is {RESTART_LOOP_EXITS} within {window} s)",
+            }
+    if len(failed) >= profile["failed_recoveries_abort"]:
+        return {
+            "rule": "failed_recoveries",
+            "node": None,
+            "since_s": failed[0],
+            "reason": f"the cluster did not recover from the last {len(failed)} faults, since {failed[0]:.0f} s "
+            f"(the limit is {profile['failed_recoveries_abort']} in a row)",
+        }
+    if last_s is not None and not sampled:
+        what = f"the sampler has recorded nothing since {last_s:.0f} s, a fault of this harness and not of the cluster"
+        return {
+            **_abort("sampler_stopped", None, last_s, what, now_s - last_s, sampler_limit),
+            "harness_fault": True,
+        }
+    counts = [(s["elapsed_s"], s["acked"]) for s in samples if isinstance(s.get("acked"), int)]
+    if load_start is not None and counts:
+        # When the count last moved, as far back as these samples go.
+        since = max(load_start, counts[0][0])
+        for (_, before), (at, after) in zip(counts, counts[1:]):
+            if after > before:
+                since = max(load_start, at)
+        # Up to the last sample, not to now: what came after it is unknown.
+        idle = counts[-1][0] - since
+        if idle >= profile["no_ack_abort_s"]:
+            what = f"the producer has had nothing acknowledged since {since:.0f} s"
+            return _abort("no_acknowledgement", None, since, what, idle, profile["no_ack_abort_s"])
+    return None
+
+
+def _abort(rule: str, node: str | None, since: float, what: str, lasted: float, limit: int) -> dict:
+    return {"rule": rule, "node": node, "since_s": since, "reason": f"{what} ({lasted:.0f} s; the limit is {limit} s)"}
+
+
+def _complete_rows(path: Path, tail_bytes: int | None = None) -> tuple[list[dict], int]:
+    """The records of a file others are appending to (the whole file, or what
+    its last `tail_bytes` hold), and how many lines were damaged. The line
+    still being written, and the one the tail cuts into, are left out. A
+    damaged line is skipped: one of them must not blind every later check."""
+    try:
+        with open(path, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - tail_bytes) if tail_bytes else 0
+            handle.seek(start)
+            lines = handle.read().split(b"\n")
+    except FileNotFoundError:
+        return [], 0
+    rows, damaged = [], 0
+    for line in lines[1 if start else 0 : -1]:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if isinstance(row, dict) and isinstance(row.get("elapsed_s"), (int, float)):
+            rows.append(row)
+        else:
+            damaged += 1
+    return rows, damaged
+
+
+def _said_before(path: Path, count: int) -> bool:
+    """Whether this count was reported already, and note it if not: the check
+    runs every 30 s, and a week of one warning would bury the rest of the log."""
+    try:
+        if path.exists() and path.read_text().strip() == str(count):
+            return True
+        path.write_text(f"{count}\n")
+    except OSError:
+        pass
+    return False
+
+
+def abort_check(profile: dict, run_dir: Path) -> int:
+    """Decide from what the run has recorded; 0 to go on, ABORT_EXIT to stop.
+    An abort is said on stdout, where the operator's terminal or log has it,
+    written to aborted.json and recorded as `soak_aborted`. The exit status is
+    what stops the run, so a disk too full for either record does not keep a
+    failed run going."""
+    now_s = elapsed(run_dir)
+    events, damaged_events = _complete_rows(run_dir / "events.jsonl")
+    samples, damaged_samples = _complete_rows(run_dir / "samples.jsonl", SAMPLES_TAIL_BYTES)
+    for name, damaged in (("events", damaged_events), ("samples", damaged_samples)):
+        if damaged and not _said_before(run_dir / f"{name}-damaged.txt", damaged):
+            print(f"WARNING: {damaged} damaged line(s) in {name}.jsonl left out of the check", flush=True)
+    found = abort_decision(events, samples, now_s, profile)
+    if found is None:
+        return 0
+    print(f"=== SOAK ABORTED EARLY: {found['reason']} ===", flush=True)
+    text = json.dumps({**found, "elapsed_s": now_s, "ts": _stamp()}, indent=2, sort_keys=True) + "\n"
+    for what, write in (
+        ("aborted.json", lambda: (run_dir / "aborted.json").write_text(text)),
+        ("the soak_aborted event", lambda: record_event(run_dir, "soak_aborted", found)),
+    ):
+        try:
+            write()
+        except OSError as error:
+            print(f"WARNING: could not write {what} ({error}); the run stops all the same", flush=True)
+    return ABORT_EXIT
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +852,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("run_dir", type=Path)
     p.add_argument("workdir", type=Path)
     p.add_argument("interval", type=float)
+    p = sub.add_parser("abort-check", help=f"exit {ABORT_EXIT}, having said why, when the run is to stop now")
+    p.add_argument("profile")
+    p.add_argument("run_dir", type=Path)
     p = sub.add_parser("leaders")
     p.add_argument("log_dir", type=Path)
     sub.add_parser("shim-source")
@@ -668,6 +910,8 @@ def main(argv: list[str] | None = None) -> int:
             record_event(args.run_dir, args.kind, fields)
         elif args.command == "sampler":
             return sampler(args.run_dir, args.workdir, args.interval)
+        elif args.command == "abort-check":
+            return abort_check(load(args.profile), args.run_dir)
         elif args.command == "leaders":
             for row in leaders(args.log_dir):
                 print(json.dumps(row, sort_keys=True))

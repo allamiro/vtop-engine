@@ -42,6 +42,13 @@ design is the [native broker architecture](../NATIVE_BROKER_ARCHITECTURE.md).
    (`create-topic`, `register-node`, and the rest; `vtopctl meta --help` lists
    them).
 
+!!! warning "A replica must keep its disk"
+    The cluster's promise about acknowledged records assumes each replica comes
+    back with the storage it had synced. A replica started on a new, empty or
+    restored disk counts in elections from the moment it runs, and can let a
+    shorter replica win. If a disk is lost or replaced, do not start the node
+    on it: follow [A replica's disk was lost](../operate/lost-replica-disk.md).
+
 The ports the Helm chart uses for each plane:
 
 | Port (chart default) | Plane |
