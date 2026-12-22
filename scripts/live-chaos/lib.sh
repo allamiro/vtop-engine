@@ -2227,12 +2227,12 @@ stop is a crash stop again, which is #280 reopened"
 # tail: a sealed prefix that fails verification is a finding the tail's
 # freshly minted artifacts must not bury.
 #
-# Exactly one *.active tail is the quiesced norm. ZERO is also survivable —
-# a SIGKILL can land between sealing the old tail and creating its successor
-# — and the durable sealed prefix is still assessable then, so it is
-# verified and reported rather than failing before any evidence is looked
-# at. More than one active is a real anomaly (discovery would quarantine it)
-# and fails.
+# Exactly one *.active tail is the quiesced norm. ZERO is survivable only when
+# the SIGKILL landed inside a roll, between sealing the old tail and creating
+# its successor. The roll's marker says so, and is what lets the node start
+# again and create that successor; without it the node would stay down, so its
+# absence fails here (#727). More than one active is a real anomaly (discovery
+# would quarantine it) and fails.
 seal_and_verify_active() {
   local label="$1" target="$2" active
   : > "$WORKDIR/logs/verify-$label.log"
@@ -2253,7 +2253,9 @@ seal_and_verify_active() {
   if [[ ${#matches[@]} -eq 0 ]]; then
     [[ "$sealed_count" -gt 0 ]] \
       || fail "$label found neither an active tail nor sealed segments in $target"
-    log "$label has no active tail (kill landed mid-roll); sealed prefix verified"
+    [[ -f "$target/range.roll-intent" ]] \
+      || fail "$label has no active tail and no marker of a roll in $target: the node would not start again"
+    log "$label has no active tail (kill landed mid-roll, and the next start finishes it); sealed prefix verified"
     return 0
   fi
   active="${matches[0]}"

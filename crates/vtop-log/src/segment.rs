@@ -8,6 +8,7 @@ use crate::codec_v2::{
 };
 use crate::env::{Env, OpenMode, Storage, StorageFile};
 use crate::proof;
+use crate::roll_intent::{RollIntent, ROLL_INTENT_FILE};
 use crate::types::{
     AppendOutcome, CommitStatementV1, Durability, FetchBatch, FetchedRecord, LogError, LogRecord,
     ProducerSummaryEntry, RecoveryReport, SegmentCommitKey, SegmentConfig, SegmentConfigV2,
@@ -2131,6 +2132,8 @@ pub(crate) fn roll_in_with(
     let states = active.producer_states.clone();
     let epochs = active.producer_epochs.clone();
 
+    let intent = directory.join(ROLL_INTENT_FILE);
+    write_roll_intent(env, &intent, active.header.segment_id(), base_offset)?;
     let sealed = active.seal_in_place()?;
     if !frontier.is_empty() {
         write_atomic(env, &successor_paths.producers, &frontier.encode()?)?;
@@ -2149,7 +2152,44 @@ pub(crate) fn roll_in_with(
     successor.producer_states = states;
     successor.producer_epochs = epochs;
     successor.inherited = inherited;
+    remove_roll_intent(env, &intent)?;
     Ok((sealed, successor))
+}
+
+/// Say, before the tail is sealed, that a successor is about to follow it.
+fn write_roll_intent(
+    env: &Env,
+    intent: &Path,
+    sealing: Uuid,
+    successor_base: u64,
+) -> VtopLogResult<()> {
+    write_atomic(
+        env,
+        intent,
+        &RollIntent {
+            sealing,
+            successor_base,
+        }
+        .encode(),
+    )
+}
+
+/// Take the marker away once the successor can hold records.
+///
+/// The directory is not synced for it. The first append the successor commits
+/// syncs it, so no acknowledged record ever exists beside a marker that a
+/// power loss can bring back.
+pub(crate) fn remove_roll_intent(env: &Env, intent: &Path) -> VtopLogResult<()> {
+    if env
+        .storage
+        .exists(intent)
+        .map_err(|source| io_error(intent, source))?
+    {
+        env.storage
+            .remove_file(intent)
+            .map_err(|source| io_error(intent, source))?;
+    }
+    Ok(())
 }
 
 /// The placeholder id the torn-classification template is encoded with —
@@ -2697,6 +2737,136 @@ fn continuation_range(prefix: u128, ceiling: u128) -> Option<(u128, u128)> {
     Some((prefix, (lowest + (scale - 1)).min(ceiling)))
 }
 
+/// Encoded headers a successor of the sealed segment could have, with its
+/// range's descriptor and `successor_base`: the narrowest shape, the smallest
+/// valid one and the longest valid one.
+///
+/// TWO reference encodings per format (review): the NARROWEST
+/// template gives the shape walk its byte layout and the floor
+/// its lower bound, while the smallest config the validator
+/// actually ACCEPTS gives the length claim its true minimum —
+/// the all-ones config is deliberately invalid (a group of one
+/// byte cannot fit any record frame), so a claim that only
+/// clears the narrowest shape can still name a json no real
+/// successor ever encoded.
+fn successor_header_templates(
+    sealed_header: &AnyHeader,
+    successor_base: u64,
+) -> VtopLogResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    match sealed_header {
+        AnyHeader::V1(sealed) => {
+            let mut expected = sealed.descriptor.clone();
+            expected.segment_id = TORN_TEMPLATE_ID;
+            expected.base_offset = successor_base;
+            let narrowest = SegmentConfig {
+                max_record_bytes: 1,
+                max_group_bytes: 1,
+                max_segment_bytes: 1,
+                max_segment_records: 1,
+                index_stride: 1,
+            };
+            let smallest_valid = SegmentConfig {
+                max_record_bytes: 1,
+                max_group_bytes: 1 + crate::types::RECORD_FRAME_OVERHEAD_BYTES,
+                max_segment_bytes: 1 + crate::types::RECORD_FRAME_OVERHEAD_BYTES,
+                max_segment_records: 1,
+                index_stride: 1,
+            }
+            .validate();
+            let widest_valid = SegmentConfig {
+                max_record_bytes: crate::types::MAX_RECORD_BYTES,
+                max_group_bytes: crate::types::MAX_GROUP_BYTES,
+                max_segment_bytes: crate::types::MAX_SEGMENT_BYTES,
+                max_segment_records: crate::types::MAX_SEGMENT_RECORDS,
+                index_stride: u32::MAX,
+            }
+            .validate();
+            smallest_valid.and_then(|smallest_valid| {
+                let widest_valid = widest_valid?;
+                Ok((
+                    encode_header(&SegmentHeader::new(expected.clone(), narrowest))?,
+                    encode_header(&SegmentHeader::new(expected.clone(), smallest_valid))?,
+                    encode_header(&SegmentHeader::new(expected, widest_valid))?,
+                ))
+            })
+        }
+        AnyHeader::V2(sealed) => {
+            let mut expected = sealed.descriptor.clone();
+            expected.segment_id = TORN_TEMPLATE_ID;
+            expected.base_offset = successor_base;
+            let narrowest = SegmentConfigV2 {
+                max_record_bytes: 1,
+                max_group_bytes: 1,
+                max_segment_bytes: 1,
+                max_segment_records: 1,
+                index_stride: 1,
+                chunk_size: 1,
+            };
+            let smallest_valid = SegmentConfigV2 {
+                max_record_bytes: 1,
+                max_group_bytes: 1 + crate::codec_v2::RECORD_FRAME_OVERHEAD_BYTES_V2,
+                max_segment_bytes: 1 + crate::codec_v2::RECORD_FRAME_OVERHEAD_BYTES_V2,
+                max_segment_records: 1,
+                index_stride: 1,
+                chunk_size: crate::types::MIN_CHUNK_SIZE_BYTES,
+            }
+            .validate();
+            let widest_valid = SegmentConfigV2 {
+                max_record_bytes: crate::types::MAX_RECORD_BYTES,
+                max_group_bytes: crate::types::MAX_GROUP_BYTES,
+                max_segment_bytes: crate::types::MAX_SEGMENT_BYTES,
+                max_segment_records: crate::types::MAX_SEGMENT_RECORDS,
+                index_stride: u32::MAX,
+                chunk_size: crate::types::MAX_CHUNK_SIZE_BYTES,
+            }
+            .validate();
+            smallest_valid.and_then(|smallest_valid| {
+                let widest_valid = widest_valid?;
+                Ok((
+                    encode_header_v2(&SegmentHeaderV2::new(expected.clone(), narrowest))?,
+                    encode_header_v2(&SegmentHeaderV2::new(expected.clone(), smallest_valid))?,
+                    encode_header_v2(&SegmentHeaderV2::new(expected, widest_valid))?,
+                ))
+            })
+        }
+    }
+}
+
+/// Whether the file at `active_path` can be no more than the header of a
+/// successor to the segment at `sealed_path`, cut short or damaged.
+///
+/// False for a header that reads back whole, for a file longer than the
+/// longest header such a successor can have, and for one that does not begin
+/// as a format this build knows. A record adds more bytes than the longest
+/// header has over the shortest, so a file with a record in it is never taken
+/// for a bare header, even if its own header is damaged.
+pub(crate) fn is_only_a_broken_successor_header(
+    env: &Env,
+    active_path: &Path,
+    sealed_path: &Path,
+    successor_base: u64,
+) -> VtopLogResult<bool> {
+    let bytes = env
+        .storage
+        .read(active_path)
+        .map_err(|source| io_error(active_path, source))?;
+    let magic = &bytes[..bytes.len().min(HEADER_MAGIC.len())];
+    if !HEADER_MAGIC.starts_with(magic) && !HEADER_MAGIC_V2.starts_with(magic) {
+        return Ok(false);
+    }
+    match read_header(&mut std::io::Cursor::new(bytes.as_slice())) {
+        Ok(_) | Err(LogError::UnsupportedVersion(_)) => return Ok(false),
+        Err(_) => {}
+    }
+    let mut sealed_file = env
+        .storage
+        .open(sealed_path, OpenMode::Read)
+        .map_err(|source| io_error(sealed_path, source))?;
+    let (sealed_header, _) = read_header_with_path(sealed_file.as_mut(), sealed_path)?;
+    let (_, _, longest) = successor_header_templates(&sealed_header, successor_base)?;
+    Ok(bytes.len() <= longest.len())
+}
+
 /// Rebuild the commit boundary of an EMPTY successor whose creation was
 /// interrupted between its primary file and its commit sidecar (#314
 /// review — the roll's LAST window), or discard one whose header write was
@@ -2813,94 +2983,7 @@ pub(crate) fn rebuild_empty_successor_commit(
             // span (the successor's own choice, fixed-width) excluded. A
             // foreign header diverges at its topic or lineage; a genuine
             // torn prefix cannot.
-            // TWO reference encodings per format (review): the NARROWEST
-            // template gives the shape walk its byte layout and the floor
-            // its lower bound, while the smallest config the validator
-            // actually ACCEPTS gives the length claim its true minimum —
-            // the all-ones config is deliberately invalid (a group of one
-            // byte cannot fit any record frame), so a claim that only
-            // clears the narrowest shape can still name a json no real
-            // successor ever encoded.
-            let templates = match &inspection.header {
-                AnyHeader::V1(sealed) => {
-                    let mut expected = sealed.descriptor.clone();
-                    expected.segment_id = TORN_TEMPLATE_ID;
-                    expected.base_offset = expected_base;
-                    let narrowest = SegmentConfig {
-                        max_record_bytes: 1,
-                        max_group_bytes: 1,
-                        max_segment_bytes: 1,
-                        max_segment_records: 1,
-                        index_stride: 1,
-                    };
-                    let smallest_valid = SegmentConfig {
-                        max_record_bytes: 1,
-                        max_group_bytes: 1 + crate::types::RECORD_FRAME_OVERHEAD_BYTES,
-                        max_segment_bytes: 1 + crate::types::RECORD_FRAME_OVERHEAD_BYTES,
-                        max_segment_records: 1,
-                        index_stride: 1,
-                    }
-                    .validate();
-                    let widest_valid = SegmentConfig {
-                        max_record_bytes: crate::types::MAX_RECORD_BYTES,
-                        max_group_bytes: crate::types::MAX_GROUP_BYTES,
-                        max_segment_bytes: crate::types::MAX_SEGMENT_BYTES,
-                        max_segment_records: crate::types::MAX_SEGMENT_RECORDS,
-                        index_stride: u32::MAX,
-                    }
-                    .validate();
-                    smallest_valid.and_then(|smallest_valid| {
-                        let widest_valid = widest_valid?;
-                        Ok((
-                            encode_header(&SegmentHeader::new(expected.clone(), narrowest))?,
-                            encode_header(&SegmentHeader::new(expected.clone(), smallest_valid))?,
-                            encode_header(&SegmentHeader::new(expected, widest_valid))?,
-                        ))
-                    })
-                }
-                AnyHeader::V2(sealed) => {
-                    let mut expected = sealed.descriptor.clone();
-                    expected.segment_id = TORN_TEMPLATE_ID;
-                    expected.base_offset = expected_base;
-                    let narrowest = SegmentConfigV2 {
-                        max_record_bytes: 1,
-                        max_group_bytes: 1,
-                        max_segment_bytes: 1,
-                        max_segment_records: 1,
-                        index_stride: 1,
-                        chunk_size: 1,
-                    };
-                    let smallest_valid = SegmentConfigV2 {
-                        max_record_bytes: 1,
-                        max_group_bytes: 1 + crate::codec_v2::RECORD_FRAME_OVERHEAD_BYTES_V2,
-                        max_segment_bytes: 1 + crate::codec_v2::RECORD_FRAME_OVERHEAD_BYTES_V2,
-                        max_segment_records: 1,
-                        index_stride: 1,
-                        chunk_size: crate::types::MIN_CHUNK_SIZE_BYTES,
-                    }
-                    .validate();
-                    let widest_valid = SegmentConfigV2 {
-                        max_record_bytes: crate::types::MAX_RECORD_BYTES,
-                        max_group_bytes: crate::types::MAX_GROUP_BYTES,
-                        max_segment_bytes: crate::types::MAX_SEGMENT_BYTES,
-                        max_segment_records: crate::types::MAX_SEGMENT_RECORDS,
-                        index_stride: u32::MAX,
-                        chunk_size: crate::types::MAX_CHUNK_SIZE_BYTES,
-                    }
-                    .validate();
-                    smallest_valid.and_then(|smallest_valid| {
-                        let widest_valid = widest_valid?;
-                        Ok((
-                            encode_header_v2(&SegmentHeaderV2::new(expected.clone(), narrowest))?,
-                            encode_header_v2(&SegmentHeaderV2::new(
-                                expected.clone(),
-                                smallest_valid,
-                            ))?,
-                            encode_header_v2(&SegmentHeaderV2::new(expected, widest_valid))?,
-                        ))
-                    })
-                }
-            };
+            let templates = successor_header_templates(&inspection.header, expected_base);
             let provably_torn = match templates {
                 Ok((template, smallest_valid, widest_valid)) => {
                     let bounds = TornClaimBounds {
@@ -3248,6 +3331,11 @@ pub(crate) fn open_successor_in(
     let states = inspection.scan.producer_states.clone();
     let epochs = inspection.scan.producer_epochs.clone();
 
+    // This is the second half of a roll, and an interruption here leaves what
+    // one there does.
+    let intent = directory.join(ROLL_INTENT_FILE);
+    write_roll_intent(env, &intent, inspection.header.segment_id(), base_offset)?;
+
     // Frontier BEFORE the tail exists, matching `roll_in`: a tail that is
     // visible without the sidecar that makes its sequences readable is a range
     // that cannot be reopened.
@@ -3278,6 +3366,7 @@ pub(crate) fn open_successor_in(
     successor.producer_states = states;
     successor.producer_epochs = epochs;
     successor.inherited = frontier;
+    remove_roll_intent(env, &intent)?;
     Ok(successor)
 }
 

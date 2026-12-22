@@ -207,9 +207,9 @@ formats:
     cells: [segments]
 
   - id: 11
-    name: Retention and truncate intents, producer snapshot
+    name: Retention, truncate and roll intents, producer snapshot
     class: B
-    marker: "`VTOPRIN1`, `VTOPTIN1`, `VTOPPRD1`"
+    marker: "`VTOPRIN1`, `VTOPTIN1`, `VTOPLIN1`, `VTOPPRD1`"
     status: evolving
     at_1_0: classified at the freeze
     state: unfrozen
@@ -219,6 +219,8 @@ formats:
       - {file: crates/vtop-log/src/truncate_intent.rs, name: MAGIC, value: 'b"VTOPTIN1"'}
       - {file: crates/vtop-log/src/truncate_intent.rs, name: VERSION, value: '1'}
       - {file: crates/vtop-log/src/truncate_intent.rs, name: VERSION_V2, value: '2'}
+      - {file: crates/vtop-log/src/roll_intent.rs, name: MAGIC, value: 'b"VTOPLIN1"'}
+      - {file: crates/vtop-log/src/roll_intent.rs, name: VERSION, value: '1'}
       - {file: crates/vtop-log/src/producer_snapshot.rs, name: MAGIC, value: 'b"VTOPPRD1"'}
       - {file: crates/vtop-log/src/producer_snapshot.rs, name: VERSION, value: '1'}
     fixtures: [crates/vtop-log/tests/fixtures/segments]
