@@ -33,9 +33,12 @@
 //! spanning a roll could not be answered — it would be neither confirmed as a
 //! duplicate nor safely re-appended.
 //!
-//! It costs nothing new, though, because the window is already bounded at
-//! [`PRODUCER_SEQUENCE_WINDOW`] entries in memory. Persisting it is the same
-//! order of magnitude as holding it.
+//! The window is bounded at [`PRODUCER_SEQUENCE_WINDOW`] entries per producer,
+//! shared by its epochs, which is 3 MiB here. Every retained segment has its
+//! own copy, so that is a cost per producer AND per segment: on a range of
+//! small segments the sidecars can outweigh the records (#727). A sidecar an
+//! earlier release wrote can hold a full window for each epoch. It reads the
+//! same, and the scan that uses it brings the state it seeds to the bound.
 //!
 //! # Which segment owns it
 //!
