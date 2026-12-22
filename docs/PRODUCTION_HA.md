@@ -1564,9 +1564,11 @@ Short procedures now; expand into a full ops runbook before go-live.
       went away and came back as it was is believed on the same terms.
     - If metadata grants the lease and then cannot be read, or does not record
       the promotion, the first three campaigns are followed by no wait. After
-      that it waits one lease lifetime, doubling to an hour. So after a long
-      fault of that kind the range can stay without a leader for up to as long
-      again, and at most an hour.
+      that it waits one lease lifetime, doubling to 5 minutes, which is also the
+      longest the range stays without a leader once metadata works again. A
+      fault of this kind that lasts takes up to 288 epochs a day for each
+      replica that is waiting: 4,096 last 14 days with one of them, and 7 days
+      with two.
     - Restarting the waiting node ends any of these waits: it campaigns as soon
       as the lease is free. That costs one epoch, so do it once the cause is
       gone, not in a loop.

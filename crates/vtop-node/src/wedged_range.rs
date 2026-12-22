@@ -1026,8 +1026,8 @@ async fn a_replica_that_crashed_several_times_and_stays_up_gives_the_range_a_lea
 
 /// #727: metadata grants the lease and then does not record the promotion, for
 /// an hour. The first campaigns are not held back, since the replicas are fine;
-/// after them the epochs are paced as any others are. The range has a leader
-/// again no later after the fault than the fault had lasted.
+/// after them the waits grow to five minutes. They stop there because nothing
+/// ends them early, so the range has a leader that soon after the fault.
 #[tokio::test(start_paused = true)]
 async fn promotions_that_metadata_does_not_record_do_not_mint_epochs_without_end() {
     let _clock = virtual_clock::follow();
@@ -1042,8 +1042,9 @@ async fn promotions_that_metadata_does_not_record_do_not_mint_epochs_without_end
     tokio::time::sleep(hour).await;
     let epoch = cluster.metadata.range().fencing_epoch;
     println!("an hour of unrecorded promotions took the range to epoch {epoch}");
-    // Three at once, and then after 3, 6, 12 seconds and so on for an hour.
-    assert!((8..=16).contains(&epoch), "epoch {epoch} after an hour");
+    // Three at once, then after 3, 6, 12 seconds and so on to 192, and then
+    // every five minutes.
+    assert!((16..=24).contains(&epoch), "epoch {epoch} after an hour");
     assert!(cluster.led.lock().unwrap().is_empty());
     assert!(cluster.says_it_waits(HEALTHY).await);
 
@@ -1053,9 +1054,9 @@ async fn promotions_that_metadata_does_not_record_do_not_mint_epochs_without_end
         .store(false, Ordering::SeqCst);
     let healed = Instant::now();
     let led = cluster
-        .leader_after(0, hour)
+        .leader_after(0, BLIND_CAMPAIGN_FIRST + CONFIG.lease_duration)
         .await
-        .expect("a leader once promotions are recorded");
+        .expect("a leader within the longest wait, once promotions are recorded");
     println!("led {:?} after the fault", healed.elapsed());
     assert_eq!(led.node, HEALTHY);
 }

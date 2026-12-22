@@ -976,7 +976,8 @@ struct Known {
 ///   lifetime, and twice as long each time, before they are believed again.
 /// - After a verification that metadata cut short, which says nothing about the
 ///   replicas: no wait for the first three in a row, then one lease lifetime,
-///   and doubling to [`BLIND_CAMPAIGN_CAP`].
+///   and doubling to [`BLIND_CAMPAIGN_FIRST`]. No longer than that, because
+///   nothing ends this wait early: the node has no sign that metadata is back.
 ///
 /// News that could let this node promote ([`CampaignBackoff::learn`]) starts
 /// the blind waits again. A change that cannot help does not, nor does one seen
@@ -1076,7 +1077,7 @@ impl CampaignBackoff {
         let wait = match prospect {
             Prospect::CutShort => match self.unrecorded {
                 0..=3 => Duration::ZERO,
-                failed => Self::doubled(lease, failed - 4),
+                failed => Self::doubled(lease, failed - 4).min(BLIND_CAMPAIGN_FIRST),
             },
             _ => self.wait(foreseen, climbing, lease),
         };
@@ -9101,7 +9102,7 @@ mod tests {
         }
         assert_eq!(
             waits,
-            vec![0, 0, 0, 6, 12, 24, 48, 96, 192, 384, 768, 1536, 3072, 3600, 3600]
+            vec![0, 0, 0, 6, 12, 24, 48, 96, 192, 300, 300, 300, 300, 300, 300]
         );
     }
 
