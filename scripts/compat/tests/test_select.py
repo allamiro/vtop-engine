@@ -374,7 +374,7 @@ class TheCommittedFile(unittest.TestCase):
                 self.assertEqual(forward[tag]["expect"], "refuse")
                 self.assertIn("downgrade is not supported", forward[tag]["message"])
         # A release at the attributed level but below this build's highest
-        # (v0.11.x and v0.12.x at 9, this build at 10) stops at the raise.
+        # (v0.11.x and v0.12.x at 9, this build at 11) stops at the raise.
         if attributed < supported:
             for tag in at_attributed:
                 with self.subTest(tag=tag, release_level=attributed, supported=supported):
