@@ -7,7 +7,7 @@
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -201,16 +201,30 @@ impl ReplicaPeerHandler for SlowFollower {
 /// answer with a refusal instead of its ack, once: the follower holds the
 /// records durably and the leader never hears so, as when a connection drops
 /// between the append and its response (review of #957).
+///
+/// `fencing`, while its flag is set, answers every append `Fenced` and counts
+/// it, with fences and status probes still answered: a follower whose producer
+/// epochs are ahead of the records it is missing.
 struct GatedFollower {
     inner: Arc<InProcessFollower>,
     down: Arc<AtomicBool>,
     lose_ack: Arc<AtomicBool>,
+    fencing: Arc<(AtomicBool, AtomicU64)>,
 }
 
 impl GatedFollower {
     fn refuse(&self) -> Result<(), (ErrorCode, String)> {
         if self.down.load(Ordering::SeqCst) {
             return Err((ErrorCode::Overloaded, "gated down by the test".to_owned()));
+        }
+        Ok(())
+    }
+
+    fn refuse_append(&self) -> Result<(), (ErrorCode, String)> {
+        self.refuse()?;
+        if self.fencing.0.load(Ordering::SeqCst) {
+            self.fencing.1.fetch_add(1, Ordering::SeqCst);
+            return Err((ErrorCode::Fenced, "fenced by the test".to_owned()));
         }
         Ok(())
     }
@@ -238,7 +252,7 @@ impl ReplicaPeerHandler for GatedFollower {
         &self,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        self.refuse()?;
+        self.refuse_append()?;
         self.answer(self.inner.apply_append(request))
     }
 
@@ -246,7 +260,7 @@ impl ReplicaPeerHandler for GatedFollower {
         &self,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        self.refuse()?;
+        self.refuse_append()?;
         self.answer(self.inner.apply_append_batch(requests))
     }
 
@@ -304,6 +318,8 @@ struct NetworkHarness {
     follower_certs: Vec<CertBundle>,
     /// Follower 1's [`GatedFollower::lose_ack`]; only a gated harness reads it.
     follower1_lose_ack: Arc<AtomicBool>,
+    /// Follower 1's [`GatedFollower::fencing`]; only a gated harness reads it.
+    follower1_fencing: Arc<(AtomicBool, AtomicU64)>,
 }
 
 fn spawn_follower_server(
@@ -435,6 +451,7 @@ fn harness_in_format(
     let mut server_abort = Vec::new();
     let mut follower_configs = Vec::new();
     let follower1_lose_ack = Arc::new(AtomicBool::new(false));
+    let follower1_fencing = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
 
     for (index, (node_id, cert)) in [(FOLLOWER_1, &f1_cert), (FOLLOWER_2, &f2_cert)]
         .into_iter()
@@ -470,6 +487,7 @@ fn harness_in_format(
                 inner: Arc::clone(&follower),
                 down,
                 lose_ack: Arc::clone(&follower1_lose_ack),
+                fencing: Arc::clone(&follower1_fencing),
             })
         } else {
             Arc::clone(&follower) as Arc<dyn ReplicaPeerHandler>
@@ -575,6 +593,7 @@ fn harness_in_format(
         leader_cert,
         follower_certs: vec![f1_cert, f2_cert],
         follower1_lose_ack,
+        follower1_fencing,
     }
 }
 
@@ -1817,6 +1836,7 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         leader_cert,
         follower_certs,
         follower1_lose_ack: _,
+        follower1_fencing: fencing,
     } = h;
     drop(leader);
     drop(replica_set);
@@ -1877,9 +1897,28 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         Arc::downgrade(&new_leader) as std::sync::Weak<dyn LeaderLineage>
     ));
 
-    // Follower 1 returns, having adopted the new grant as a watcher would.
+    // Follower 1 returns, having adopted the new grant as a watcher would. At
+    // first it takes the leader's fence and refuses every record it is
+    // missing: however often the session is retried, it is never reported
+    // connected, not even between two attempts, so the alert on
+    // `vtop_broker_follower_connected` can hold (#727).
+    fencing.0.store(true, Ordering::SeqCst);
     returning.adopt_fencing_epoch(epoch);
     down.store(false, Ordering::SeqCst);
+    let mut seen_connected = false;
+    assert!(
+        await_within(Duration::from_secs(10), || {
+            seen_connected |= new_set.follower_connected(FOLLOWER_1) != Some(false);
+            fencing.1.load(Ordering::SeqCst) >= 5
+        }),
+        "the leader must keep retrying the catch-up"
+    );
+    assert!(
+        !seen_connected,
+        "a follower that refuses its catch-up must not be reported connected"
+    );
+    assert_eq!(returning.local_committed_offset(), 5);
+    fencing.0.store(false, Ordering::SeqCst);
 
     produce_at(&new_leader, range.clone(), epoch, 10);
     let expected: Vec<String> = (0..11).map(|sequence| format!("v{sequence}")).collect();
@@ -1955,6 +1994,7 @@ fn a_follower_below_the_leaders_log_start_is_flagged_behind_the_catch_up_horizon
         leader_cert,
         follower_certs,
         follower1_lose_ack: _,
+        follower1_fencing: _,
     } = h;
     drop(leader);
     drop(replica_set);

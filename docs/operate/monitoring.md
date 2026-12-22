@@ -88,6 +88,7 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopMultipartSessionsPiling](runbooks.md#vtopmultipartsessionspiling) | ticket | A session kept 30 to 36 hours ago (past the 24 h abandon window and the 6 h sweep interval), and none resumed or swept for 36 hours |
 | [VtopStateStoreWritesSlow](runbooks.md#vtopstatestorewritesslow) | ticket | More than 5% of the batches committed in 15 minutes spent over a second in their ledger writes (`vtop_stage_duration_seconds{stage="state_write"}`), held for 15 minutes |
 | [VtopEpochHistoryBroken](runbooks.md#vtopepochhistorybroken) | page | A data node replica's epoch history is broken (`vtop_broker_epoch_history_broken` is 1) for a minute: a journal write failed, so it gets no replication session until it is repaired |
+| [VtopFollowerDisconnected](runbooks.md#vtopfollowerdisconnected) | ticket | Any one follower without a replication stream for 2 minutes (`vtop_broker_follower_connected` is 0), whatever the replica count |
 | [VtopRangeShortOfReplicas](runbooks.md#vtoprangeshortofreplicas) | page | The range's leader has had no replication stream to so many followers for 5 minutes that one more loss stops writes: one of two for three replicas, two of four for five (`vtop_broker_follower_connected`) |
 | [VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) | page | `vtop_broker_promotion_refusals_total` still rising after 10 minutes: no replica can take the range over, so it has no leader |
 | [VtopFencingEpochChurn](runbooks.md#vtopfencingepochchurn) | page | More than 30 new fencing epochs for a range in an hour (`vtop_broker_meta_fencing_epoch`), held for 5 minutes |
@@ -116,7 +117,7 @@ holds the Grafana rules the optional observability stack loads:
 | Records lost to retention | Any increase of `vtop_retention_lost_records_total` |
 | Range retention blocked | `vtop_broker_retention_blocked` for 15 minutes |
 | Range retention failing | `vtop_broker_retention_last_pass_failed` for 10 minutes |
-| Follower disconnected | `vtop_broker_follower_connected` at 0 for 2 minutes. Any one follower, unlike `VtopRangeShortOfReplicas` |
+| Follower disconnected | `vtop_broker_follower_connected` at 0 for 2 minutes. The same condition and wait as `VtopFollowerDisconnected` |
 | Follower lag growing | Rising `vtop_broker_follower_lag_records` for 15 minutes |
 | Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` at 1 for 5 minutes |
 | Fencing epoch churn | A range's fencing epoch rising by more than 3 within 30 minutes: an earlier, lower-severity sign than `VtopFencingEpochChurn` |

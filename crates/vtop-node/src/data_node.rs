@@ -5288,6 +5288,22 @@ mod stream_wait_tests {
             cases.contains(&format!("- expr: {expr} < 1\n")),
             "vtop-rules.test.yaml no longer evaluates the alert's expression: {expr}"
         );
+        // The Prometheus rule set asks the same question for as long.
+        let rules: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(root.join("prometheus/vtop-rules.yaml")).unwrap(),
+        )
+        .unwrap();
+        let shipped = rules["groups"][0]["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["alert"] == "VtopFollowerDisconnected")
+            .expect("the Prometheus rules ship the alert");
+        assert_eq!(
+            shipped["expr"].as_str().unwrap().trim(),
+            format!("{expr} < 1")
+        );
+        assert_eq!(shipped["for"], rule["for"]);
     }
 
     /// Logs written while `run` executes on this thread, as JSON lines at

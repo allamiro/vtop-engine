@@ -193,9 +193,14 @@ The range runs one replica short until the follower is rebuilt:
 3. If this recurs, retention is shorter than the longest outage a follower is
    expected to ride out: raise the range's retention bound.
 
-The follower series come from a leader's collector; a candidate deployment
-exports the range and retention gauges but not per-follower ones, so those two
-rules stay silent (no data is not an alert) there. The thresholds are starting
+A follower that is up can be reported as disconnected: it counts as connected
+only once it has been caught up. If it refuses the records it is missing, the
+leader's log says so ("refused a catch-up append from this leader's log") and
+the follower needs a rebuild; see
+[VtopFollowerDisconnected](../docs/operate/runbooks.md#vtopfollowerdisconnected).
+
+A node that does not lead exports no follower series, and no data is not an
+alert. The thresholds are starting
 points for the lab's pacing, not tuned values.
 
 ### Group eviction

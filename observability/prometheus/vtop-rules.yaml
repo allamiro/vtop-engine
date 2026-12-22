@@ -40,6 +40,7 @@
 #   state_write_slow_share       0.05     VtopStateStoreWritesSlow (more than 5% of batches over it...)
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
+#   follower_disconnected_hold   2m       VtopFollowerDisconnected (as the lab's Grafana rule)
 #   replicas_short_hold          5m       VtopRangeShortOfReplicas
 #   refusals_window              5m       VtopPromotionsRefused (a refusal in this window...)
 #   refusals_hold                10m      VtopPromotionsRefused (...at every check for this long)
@@ -330,6 +331,23 @@ groups:
       # lost one replica's epoch history at hour 5 and a second node at hour
       # 11; no replica could prove a quorum after that, and the two survivors
       # minted 565 epochs an hour for six days. These rules name each step.
+
+      # Any one follower without a replication stream, whatever the replica
+      # count: the same expression and hold as the lab's Grafana rule "Follower
+      # disconnected". The gauge turns 1 only once a session has caught the
+      # follower up, so a follower that answers, is fenced and then refuses
+      # every catch-up append holds it at 0 and does not flap. The next rule
+      # pages when that leaves the range without a replica to spare.
+      - alert: VtopFollowerDisconnected
+        expr: |
+          min by (follower) (vtop_broker_follower_connected) < 1
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Follower {{ $labels.follower }} is disconnected from its leader"
+          description: "The leader has had no replication stream to follower {{ $labels.follower }} for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
 
       # A leader with no follower to spare: losing one more stops the range.
       # A write needs a majority of the replica set, the leader included, so

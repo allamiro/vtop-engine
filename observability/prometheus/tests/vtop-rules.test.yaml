@@ -1523,6 +1523,153 @@ tests:
   - eval_time: 900m
     alertname: VtopMetaStateGrowing
     exp_alerts: []
+- name: "VtopFollowerDisconnected: fires for a follower that refuses every catch-up append, under a healthy leader"
+  interval: 1m
+  input_series:
+  # data-1 leads and has node-2. node-3 answers and is fenced, but refuses every
+  # record it is missing, so no session ever marks it connected. The broker's
+  # networked_replication.rs shows a real follower holding the gauge at 0 this way.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x240'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x240'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x9 0x230'
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '0x9 0+300x230'
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 60m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 240m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has had no replication stream to follower node-3 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 240m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+- name: "VtopFollowerDisconnected: fires with replicas to spare, when VtopRangeShortOfReplicas does not"
+  interval: 1m
+  input_series:
+  # Five replicas, one follower gone.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x60'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '0x60'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x60'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-4"}
+    values: '1x60'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-5"}
+    values: '1x60'
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-2
+      exp_annotations:
+        summary: "Follower node-2 is disconnected from its leader"
+        description: "The leader has had no replication stream to follower node-2 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 30m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-2
+      exp_annotations:
+        summary: "Follower node-2 is disconnected from its leader"
+        description: "The leader has had no replication stream to follower node-2 for 2 minutes, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\": a follower that refuses every one stays behind until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 30m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+- name: "VtopFollowerDisconnected: quiet for a restart within two minutes, and when no leader is left to report"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x30 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x9 0x1 1x17 0x0 stale'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x30 stale'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
 - name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
   interval: 1m
   input_series:

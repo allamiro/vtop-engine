@@ -482,6 +482,55 @@ beside it may have the hole the mark is there to refuse.
 full replication factor. Why the node does not repair itself once space is
 back is in [the design note](../EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md).
 
+## VtopFollowerDisconnected
+
+**What it means.** The leader has had no working replication stream to one
+follower for 2 minutes. The follower is named by node UUID. The range still
+serves, with one replica fewer than configured. When none is left to spare,
+[VtopRangeShortOfReplicas](#vtoprangeshortofreplicas) pages as well.
+
+A follower counts as connected only once it has been caught up. One whose
+process is up and answers can therefore be reported here.
+
+**What the node already did.** The leader keeps dialing the follower and
+retries the catch-up every time.
+
+**What to check.** `vtopctl meta replica-set` maps the UUID to a node. If its
+process is down or restarting, or
+[VtopEpochHistoryBroken](#vtopepochhistorybroken) names it, start there. If it
+is up, read the leader's log for a WARN line with this text:
+
+```text
+refused a catch-up append from this leader's log (Fenced: ...); the session is retried
+```
+
+A follower that logs this again and again under the same leader refuses the
+records it is missing, and it stays behind for good. Restarting it does not
+help, and neither does waiting.
+
+**What to do.** For that follower, stop its data node and rebuild the replica
+from the leader into a new, empty directory:
+
+```bash
+vtopctl node repair --config node-client.yaml \
+  --from <node uuid of the leader> \
+  --into <a new, empty directory on the follower's host> \
+  --fencing-epoch <the range's current epoch> --seal-tail
+```
+
+[VtopEpochHistoryBroken](#vtopepochhistorybroken) says where each value comes
+from. Then set the data node's `data_dir` to the new directory and start it.
+Keep the old directory until the follower has caught up.
+
+Do not delete `epochs` in the old directory by hand to get past the refusal. It
+is the replica's record of which producer epochs are fenced; without it, the
+replica may accept writes from a producer that has been replaced.
+
+**When it is safe to ignore.** During planned work on that replica.
+
+**When it clears by itself.** When the follower is caught up and connected, or
+when the range has no leader left to report it.
+
 ## VtopRangeShortOfReplicas
 
 **What it means.** The range has a leader, but the leader has had no
@@ -503,6 +552,7 @@ where `vtop_broker_lease_active` is 1) names the follower by node UUID.
 |---|---|---|
 | The process is down, or restarting in a loop | A node that cannot start | Read its last log lines, fix the cause, start it |
 | [VtopEpochHistoryBroken](#vtopepochhistorybroken) names it | It answers without a history, so no leader connects it | Free its disk, then repair it. It never recovers by itself |
+| The leader logs that it `refused a catch-up append`, again and again | It refuses the records it is missing, and stays behind | Rebuild it ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
 | `vtop_broker_follower_below_catch_up_horizon` is 1 for it | Retention reclaimed the records it lacks | Rebuild it with `vtopctl node repair` ([Replication health](../../observability/README.md#replication-health)) |
 | None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
 
