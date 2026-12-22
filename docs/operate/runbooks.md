@@ -448,7 +448,8 @@ the replica's data directory, so neither freeing space nor a restart clears
 it: a restarted node logs the ERROR again ("marked broken in an earlier run")
 and keeps refusing. If the disk was too full to take the mark either, the node
 says so in a warning, retries on every fence and append, and writes it as soon
-as space is back. Do not restart it before that warning stops.
+as space is back. Until that warning stops, the directory does not show that its
+history is broken: do not start a node on it.
 
 **What to check.** The ERROR line on that node (`its epoch history could not
 be written`), its free disk space, and `vtop_broker_follower_connected` on the
@@ -460,9 +461,12 @@ has already lost its leader: bring back the replica whose history is intact
 first, since a repair copies from the range's leader. Bring it back only on the
 disk it had ([a lost disk](lost-replica-disk.md) is another case).
 
-**What to do.** Free space on the replica's data directory, or fix the storage
-fault. Then stop the data node (`repair` refuses a live range) and rebuild its
-range from the range's leader, which must have an intact history:
+**What to do.** Stop the data node first, and do not start it on this data
+directory again. Then free space, or fix the storage fault. If that takes a new
+or replaced disk, or a copy of the old one, go on with
+[a replica's disk was lost](lost-replica-disk.md) instead. Otherwise rebuild the
+replica from the range's leader, which must have an intact history (`repair`
+refuses a live range, so the node stays stopped):
 
 ```bash
 vtopctl node repair --config node-client.yaml \
@@ -570,7 +574,7 @@ range has no leader left to report it.
 ## VtopRangeShortOfReplicas
 
 **What it means.** The range has a leader, but the leader has had no lasting
-replication stream to so many followers for 5 minutes that no replica is left
+replication stream to so many followers for 10 minutes that no replica is left
 to spare. A follower that connects and is dropped again and again counts as
 missing. A write needs a majority of the replica set, the leader included.
 With three replicas this fires when one follower is gone; with five, when two
@@ -602,7 +606,13 @@ where `vtop_broker_lease_active` is 1) names the follower by node UUID.
 | None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
 
 **When it is safe to ignore.** During planned work on one replica, for as long
-as you intend it to be down.
+as you intend it to be down. A rolling restart leaves the range short from the
+first replica to the last, because the next one stops as soon as the last is
+back. With three replicas that take 2 minutes each it stays quiet; from about 3
+minutes each it pages. Silence it for an upgrade that is slower than
+that, for as long as the upgrade runs, and look at `vtopctl node status` when it
+ends. [VtopFollowerDisconnected](#vtopfollowerdisconnected) reports a missing
+follower after 2 minutes.
 
 **Before you take a second replica of the range down**, `vtopctl node status
 --config node-client.yaml` has to show the first one at the leader's committed
@@ -642,8 +652,8 @@ serve. `vtopctl meta range-lease --config <meta client yaml> --topic-uuid ...
 | Replicas of the range are down | Too few are left to lead | Start those that still have the disk they had, the last leader first. One whose disk was lost, replaced or restored from a copy stays stopped: follow [a replica's disk was lost](lost-replica-disk.md) |
 
 Do not delete a replica's data, or start one on an empty directory, to get a
-leader: it can win with records missing
-([a replica's disk is lost](lost-replica-disk.md)).
+leader: its vote can elect a replica that lacks acknowledged records
+([a replica's disk was lost](lost-replica-disk.md)).
 
 **What it does not report.** A range whose replicas are all down: nothing is
 left to export the series, so watch `up` for the data nodes. Nor a range whose
@@ -720,11 +730,14 @@ churn itself.
    renewal lapses again and again.
 3. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
 
-If you cannot fix the cause at once, stop the data node whose promotions keep
-being refused. That stops the epochs, and its epoch history stays intact.
-Start it again when the missing replica is back. A missing replica whose disk was
-lost is not brought back by starting it: follow
+**What to do.** Fix the cause. If it is a missing replica, bring it back on the
+disk it had, or repair it. One whose disk was lost is not started: follow
 [a replica's disk was lost](lost-replica-disk.md).
+
+Leave the data node whose promotions are refused running. After a refusal it
+holds its campaigns back by itself (`vtop_broker_campaign_withheld` is 1), which
+is what saves epochs. Stopping it can take away the range's majority, and
+without a leader no replica can be repaired.
 
 **When it is safe to ignore.** After a planned exercise that moved leadership
 on purpose. It clears within an hour of the last change.

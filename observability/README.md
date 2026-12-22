@@ -187,8 +187,9 @@ The range runs one replica short until the follower is rebuilt:
 
 1. Confirm it: the leader's WARN line names the follower, its durable offset
    and the leader's log start (`vtop_broker_log_start_offset`).
-2. Stop the follower and rebuild its range directory from the leader with
-   `vtopctl node repair` (docs/PRODUCTION_HA.md), then start it.
+2. Stop the follower and rebuild its range directory from the leader, into a
+   new, empty directory, with `vtopctl node repair --seal-tail`
+   (docs/PRODUCTION_HA.md), then start it.
    It rejoins through the ordinary session and catches up from the log.
 3. If this recurs, retention is shorter than the longest outage a follower is
    expected to ride out: raise the range's retention bound.

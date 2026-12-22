@@ -837,10 +837,10 @@ tests:
         summary: "Follower node-3 is disconnected from its leader"
         description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
-  - eval_time: 304m
+  - eval_time: 309m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
-  - eval_time: 306m
+  - eval_time: 311m
     alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
@@ -850,7 +850,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 478m
     alertname: VtopRangeShortOfReplicas
@@ -862,7 +862,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 490m
     alertname: VtopRangeShortOfReplicas
@@ -874,7 +874,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
     alertname: VtopRangeShortOfReplicas
@@ -886,7 +886,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
     alertname: VtopRangeWithoutLeader
@@ -904,7 +904,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 655m
     alertname: VtopPromotionsRefused
@@ -944,7 +944,7 @@ tests:
         reason: lineage_unproven
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 672m
     alertname: VtopRangeShortOfReplicas
@@ -986,7 +986,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 960m
     alertname: VtopPromotionsRefused
@@ -999,7 +999,7 @@ tests:
         reason: lineage_unproven
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 960m
     alertname: VtopFencingEpochChurn
@@ -1462,10 +1462,10 @@ tests:
   - series: vtop_broker_follower_connected{job="vtop-node",instance="fenced:1",follower="n1"}
     values: '0x30'
   alert_rule_test:
-  - eval_time: 4m
+  - eval_time: 9m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
-  - eval_time: 10m
+  - eval_time: 11m
     alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
@@ -1475,7 +1475,7 @@ tests:
         range: r5b
       exp_annotations:
         summary: "Range r5b (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 2 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 2 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
     - exp_labels:
         severity: page
@@ -1484,7 +1484,7 @@ tests:
         range: r2b
       exp_annotations:
         summary: "Range r2b (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopRangeWithoutLeader: fires when no replica campaigns and no refusal is counted, where no other alert does"
   interval: 1m
@@ -1526,7 +1526,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 120m
     alertname: VtopRangeWithoutLeader
@@ -1538,7 +1538,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 13m
     alertname: VtopRangeShortOfReplicas
@@ -1609,7 +1609,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 40m
     alertname: VtopRangeWithoutLeader
@@ -1621,7 +1621,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 42m
     alertname: VtopRangeWithoutLeader
@@ -1686,7 +1686,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 20m
     alertname: VtopRangeWithoutLeader
@@ -1698,7 +1698,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 21m
     alertname: VtopRangeWithoutLeader
@@ -1710,7 +1710,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 22m
     alertname: VtopRangeWithoutLeader
@@ -1722,7 +1722,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 23m
     alertname: VtopRangeWithoutLeader
@@ -1734,7 +1734,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 60m
     alertname: VtopRangeWithoutLeader
@@ -1746,7 +1746,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
 - name: "VtopRangeWithoutLeader: quiet through a rolling restart where each takeover ends within 2 minutes"
   interval: 30s
@@ -1826,7 +1826,7 @@ tests:
         range: absent
       exp_annotations:
         summary: "Range absent (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 5m
     alertname: VtopRangeWithoutLeader
@@ -1838,7 +1838,7 @@ tests:
         range: absent
       exp_annotations:
         summary: "Range absent (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 30m
     alertname: VtopRangeWithoutLeader
@@ -1850,7 +1850,7 @@ tests:
         range: absent
       exp_annotations:
         summary: "Range absent (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
 - name: "VtopRangeWithoutLeader: silent when every replica of the range is down, which is for `up` to report"
   interval: 1m
@@ -1897,20 +1897,11 @@ tests:
   - eval_time: 6m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
-  - eval_time: 12m
-    alertname: VtopRangeShortOfReplicas
-    exp_alerts:
-    - exp_labels:
-        severity: page
-        job: vtop-node
-        topic: telemetry
-        range: r1
-      exp_annotations:
-        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
-        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 14m
     alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
         severity: page
@@ -1919,7 +1910,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 20m
     alertname: VtopRangeShortOfReplicas
@@ -1931,7 +1922,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 33m
     alertname: VtopRangeShortOfReplicas
@@ -1943,7 +1934,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopRangeShortOfReplicas
@@ -1955,7 +1946,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 100m
     alertname: VtopRangeShortOfReplicas
@@ -1967,7 +1958,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopFencingEpochChurn
@@ -2019,6 +2010,170 @@ tests:
   - eval_time: 40m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
+- name: "VtopRangeShortOfReplicas: quiet for a rolling restart of three replicas, 2 minutes each"
+  interval: 30s
+  input_series:
+  # Each stops as the one before it is back, the leader last.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 stale _ _ _ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 stale _ _ _ 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0 0 0 0 0 0 0 0 0 0 stale _ _ _ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1 1 1 1 1 1 1 1 1 1 0 0 0 0 1 1 1 1 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-1"}
+    values: '_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-3"}
+    values: '_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+- name: "VtopRangeShortOfReplicas: a rolling restart of 3.5 minutes a replica fires, near its end"
+  interval: 30s
+  input_series:
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 stale _ _ _ _ _ _ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 stale _ _ _ _ _ _ 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0 0 0 0 0 0 0 0 0 0 stale _ _ _ _ _ _ 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 1 1 1 1 1 1 1 stale _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-1"}
+    values: '_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-2:9612",follower="node-3"}
+    values: '_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 8m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-3
+      exp_annotations:
+        summary: "Follower node-3 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
 - name: "One Prometheus, two namespaces: the same release in staging does not hide what is wrong in production"
   interval: 1m
   input_series:
@@ -2052,7 +2207,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 100m
     alertname: VtopRangeWithoutLeader
@@ -2065,7 +2220,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 100m
     alertname: VtopPromotionsRefused
@@ -2079,7 +2234,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 100m
     alertname: VtopFencingEpochChurn
@@ -2116,7 +2271,7 @@ tests:
   - series: vtop_broker_follower_connected{job="vtop-node",instance="10.0.2.1:9464",namespace="production",follower="node-3"}
     values: '0x60'
   alert_rule_test:
-  - eval_time: 10m
+  - eval_time: 12m
     alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
@@ -2127,7 +2282,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 10m
     alertname: VtopFollowerDisconnected
@@ -2166,7 +2321,7 @@ tests:
         reason: quorum_unavailable
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 30m
     alertname: VtopPromotionsRefused
@@ -2179,7 +2334,7 @@ tests:
         reason: quorum_unavailable
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 50m
     alertname: VtopPromotionsRefused
@@ -2192,7 +2347,7 @@ tests:
         reason: quorum_unavailable
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
 - name: "VtopPromotionsRefused: quiet when the refusals stop"
   interval: 1m
@@ -2311,10 +2466,10 @@ tests:
         summary: "Follower node-3 is disconnected from its leader"
         description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
-  - eval_time: 14m
+  - eval_time: 19m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
-  - eval_time: 16m
+  - eval_time: 21m
     alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
@@ -2324,7 +2479,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopFollowerDisconnected
@@ -2356,7 +2511,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopFollowerDisconnected: fires with replicas to spare, when VtopRangeShortOfReplicas does not"
   interval: 1m
@@ -2559,7 +2714,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 26m
     alertname: VtopRangeShortOfReplicas
@@ -2571,7 +2726,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 27m
     alertname: VtopRangeShortOfReplicas
@@ -2583,7 +2738,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 28m
     alertname: VtopRangeShortOfReplicas
@@ -2595,7 +2750,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 39m
     alertname: VtopRangeShortOfReplicas
@@ -2607,7 +2762,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 42m
     alertname: VtopRangeShortOfReplicas
@@ -3053,7 +3208,7 @@ tests:
   - eval_time: 19m
     alertname: VtopRangeShortOfReplicas
     exp_alerts: []
-  - eval_time: 23m
+  - eval_time: 27m
     alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
@@ -3063,9 +3218,9 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
-  - eval_time: 24m
+  - eval_time: 28m
     alertname: VtopRangeShortOfReplicas
     exp_alerts:
     - exp_labels:
@@ -3075,7 +3230,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 30m
     alertname: VtopRangeShortOfReplicas
@@ -3087,7 +3242,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 40m
     alertname: VtopRangeShortOfReplicas
@@ -3099,7 +3254,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 59m
     alertname: VtopRangeShortOfReplicas
@@ -3111,7 +3266,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
   interval: 1m

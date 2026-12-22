@@ -401,8 +401,11 @@ groups:
       # them from vtop_broker_lease_active, which also leaves out a fenced
       # leader's view of followers that now serve another. Not per instance,
       # so it is one alert whichever replica leads. It goes quiet when the
-      # range has no leader at all, and VtopRangeWithoutLeader takes over. Five
-      # minutes rides out a restart. `namespace` is the label the Prometheus
+      # range has no leader at all, and VtopRangeWithoutLeader takes over. Ten
+      # minutes, because a rolling restart looks the same: the next replica
+      # stops as the last one comes back, so the range is short from the first
+      # to the last. Three replicas of 2 minutes each stay quiet, from
+      # about 3 minutes each they do not. VtopFollowerDisconnected has the first minutes. `namespace` is the label the Prometheus
       # Operator adds: the same release in two namespaces has the same job, and
       # often the same node UUIDs, and one cluster must not answer for the
       # other. Where nothing sets it, it changes nothing.
@@ -446,12 +449,12 @@ groups:
             unless on (job, namespace, topic, range)
             vtop_broker_lease_active == 1
           )
-        for: 5m
+        for: 10m
         labels:
           severity: page
         annotations:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) is one failure from losing its write quorum"
-          description: "The range's leader has had no lasting replication stream to {{ $value }} of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+          description: "The range's leader has had no lasting replication stream to {{ $value }} of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 
       # A range nobody leads, whatever the reason. The rules below it read a
@@ -465,7 +468,9 @@ groups:
       # down there is no series and no alert, which is a scrape target's `up`
       # to report. A node with the fixed role `follower` exports no such series
       # either, so the alert is for candidates. A leader that only the scraper
-      # cannot reach looks the same as none, so that fires as well.
+      # cannot reach looks the same as none, so that fires as well. So would a
+      # range with its replicas in more than one namespace: the part without
+      # the leader reports none. The chart keeps them in one.
       - alert: VtopRangeWithoutLeader
         expr: |
           max by (job, namespace, topic, range) (vtop_broker_lease_active) == 0
@@ -474,7 +479,7 @@ groups:
           severity: page
         annotations:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) has no leader"
-          description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead."
+          description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
 
       # Replicas refusing promotion after promotion: the range has no leader.
@@ -492,7 +497,7 @@ groups:
           severity: page
         annotations:
           summary: "No replica can take over range {{ $labels.range }} ({{ $labels.topic }}): promotions refused for 10 minutes ({{ $labels.reason }})"
-          description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: a replica that comes back without its records can win an election and lose acknowledged ones. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+          description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
 
       # New fencing epochs for one range. Each is a change of leader or a
