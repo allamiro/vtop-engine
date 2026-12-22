@@ -219,6 +219,15 @@ impl KeptDisputeFile {
         self.change(None)
     }
 
+    /// Make what this handle holds durable if a write of it failed. Read back
+    /// instead, the failed write would look done. A no-op otherwise.
+    pub(crate) fn confirm(&mut self) -> BrokerResult<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.change(self.current)
+    }
+
     fn change(&mut self, record: Option<KeptDisputeRecord>) -> BrokerResult<()> {
         let (slot, sequence) = match self.newest {
             Some((slot, sequence)) => (1 - slot, sequence + 1),

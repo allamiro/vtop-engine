@@ -1587,10 +1587,18 @@ Short procedures now; expand into a full ops runbook before go-live.
     is Unknown. With one replica of three down, that replica is needed for
     the majority, and promotion waits until it is repaired or the other
     replica returns.
-  - **A candidate holding no records stands aside** only when a replica
-    holding records answers Unknown to it (a wiped disk at epoch 0, for
-    example). The replica with history wins the range instead. Facing
-    replicas that hold nothing either, it promotes as before.
+  - **A candidate holding no records stands aside** when a replica holding
+    records answers Unknown to it (a wiped disk at epoch 0, for example), or
+    when the range is known to have acknowledged records. The replica with
+    history wins the range instead. In a new range, facing replicas that hold
+    nothing either, it promotes as before.
+  - **A replica that holds nothing does not count once the range is known to
+    have acknowledged records (#727).** It may have lost its disk, and with it
+    records the candidate lacks too. The refusal is `lineage_unproven` as well,
+    but here a returning replica does clear it: the log names the empty
+    replicas in `without_records` and says what to do, and
+    [A replica's disk was lost](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-after-v0122)
+    has the steps, what it costs and what it does not cover.
 
   Recording the verdicts needs
   `vtopctl meta enable-features --level 6` once every metadata voter runs
@@ -1636,13 +1644,32 @@ Short procedures now; expand into a full ops runbook before go-live.
      answer can count in an election. If D's offset does not move, because
      retention has removed the start of the log, stop D and rebuild it from
      the new leader with `vtopctl node repair ... --seal-tail`, as on that
-     page. Restarting it before
-     the record would leave no node matching the record, and the range
+     page. **If no new leader appears within a few lease lifetimes of the
+     record, restart the old leader with the new set at once** and do not wait
+     for D. It has every acknowledged record. It leads and fills D if enough of
+     the others are up: from two replicas to three, its follower from before
+     the change; from three to four, one other replica that answered the last
+     promotion before the record (`vtopctl meta transitions` lists them) and
+     any third one, which may be D. If they are not up, bring them back. From two
+     replicas to three this is likely under load: the old leader then holds
+     records the follower has not received, the follower cannot win without
+     D's vote, and an empty D has none there. From three to four it can happen
+     if a replica did not answer the last promotion before the record, because
+     it was down or its disk was full. **To replace a member that is down or lost its disk, remove it
+     first and add D after that.** The change starts an election, and an empty
+     D may not count in it: never when the new set has an odd size, and in an
+     even one only beside enough old members that are up and hold records. If
+     too few are, the range has no leader, and the change cannot be undone
+     until it has one. If the old member has to stay in the set, repair D from
+     the leader before you start D for the first time. Restarting the old
+     leader before the record would leave no node matching the record, and the range
      without a leader until it is made. **Between the follower restarts and
      the record, only the old leader matches the record**: if it fails in
      that window, nothing can take over until it returns or the record is
      made. Keep the window short - restart the followers and record the set
-     in one sitting.
+     in one sitting. **From one replica to two there is no follower yet**, and
+     D, being empty, cannot win: restart the old leader with the new set as
+     soon as the record is made. It leads again and fills D.
   3. The next change is refused until the range has been led under the
      current set with its leader's whole log on a majority of it - checked
      from the promotion's recorded quorum. If a promotion happened while its
@@ -1660,7 +1687,12 @@ Short procedures now; expand into a full ops runbook before go-live.
   `lineage_unproven` (see the #577 costs above), by design: an answer whose
   history cannot be compared is a count of records whatever wrote them, and
   counting it could expose another leadership's records or drop
-  acknowledged ones. The override is an explicit, audited, single-use
+  acknowledged ones. A range whose only other replicas are empty is refused
+  the same way (#727); first try to bring back a replica that holds records
+  ([the steps](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-after-v0122)).
+  For a range of two replicas, where this usually loses nothing, see
+  [a pair with one empty replica](operate/lost-replica-disk.md#a-pair-with-one-empty-replica).
+  The override is an explicit, audited, single-use
   statement by an operator - the spirit of an unclean leader election, but
   never automatic, never a configuration default, and never more than one
   promotion:
@@ -1857,15 +1889,19 @@ Short procedures now; expand into a full ops runbook before go-live.
   too (v0.10.0); one whose boundaries or bytes differ still writes a second
   object (no loss), and manifests stay per attempt. This narrows the gap against protocol
   §15.1 without closing it (ARCHITECTURE.md §13 item 3).
-- **A replica's lost disk is not covered (cluster plane).** The guarantee for
+- **A replica's lost disk is covered only in part (cluster plane).** The guarantee for
   acknowledged records assumes each replica comes back with the storage it
   had synced. A replica started on a new, empty or restored disk, or a new
   member of a replica set, counts in an election at its own (low) offset and
   can let a shorter replica win, hiding acknowledged records. Found by reading
   the code and reproduced in a simulated-disk test on the unfixed code
   (#1078), not seen on real processes. Every release to v0.12.2
-  is affected; the steps that avoid it are in
-  [A replica's disk was lost](operate/lost-replica-disk.md). A fix is planned.
+  is affected. After v0.12.2 a replica that holds nothing no longer counts
+  once the range is known to have acknowledged records; one that holds some of
+  its records again (being refilled, repaired short, or restored from an older
+  copy) still does. The steps that avoid it are in
+  [A replica's disk was lost](operate/lost-replica-disk.md). A fix for the rest
+  is planned.
 - **Engine loop is single-process** — no horizontal scale until Kafka
   consumer-group fleet mode lands (Phase 5).
 - **File/syslog HA is not solved without leases** — single-owner only.

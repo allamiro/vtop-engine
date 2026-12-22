@@ -11,6 +11,7 @@ vtop_broker_campaign_withheld gauge range,topic
 vtop_broker_candidate_leading gauge range,topic
 vtop_broker_cluster_committed_offset gauge range,topic
 vtop_broker_epoch_history_broken gauge range,topic
+vtop_broker_epoch_history_write_pending gauge range,topic
 vtop_broker_fetched_bytes_total counter
 vtop_broker_fetched_records_total counter
 vtop_broker_follower_below_catch_up_horizon gauge follower
@@ -75,6 +76,8 @@ vtop_meta_raft_snapshot_index gauge
 vtop_meta_raft_state gauge state
 vtop_meta_raft_term gauge
 vtop_meta_raft_voters gauge
+vtop_meta_snapshot_bytes gauge
+vtop_meta_state_records gauge
 vtop_node_info gauge node_id,role
 vtop_otel_export_failures_total counter signal
 vtop_otel_export_queue_length gauge

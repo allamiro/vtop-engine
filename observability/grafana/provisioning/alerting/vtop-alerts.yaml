@@ -205,7 +205,9 @@ groups:
 
       # The leader holds no replication stream to a follower. Two minutes rides out
       # a rolling restart; past that the range runs on fewer replicas than it was
-      # sized for, and a quorum produce may already be failing (#561).
+      # sized for, and a quorum produce may already be failing (#561). The
+      # expression is VtopFollowerDisconnected's in prometheus/vtop-rules.yaml,
+      # which says why it is more than the gauge's last value (#727).
       - uid: vtop-follower-disconnected
         title: Follower disconnected
         condition: C
@@ -218,7 +220,22 @@ groups:
             model:
               refId: A
               instant: true
-              expr: min by (follower) (vtop_broker_follower_connected)
+              expr: |
+                min by (namespace, follower) (
+                  clamp_max(
+                    vtop_broker_follower_connected
+                    * (
+                      min_over_time(vtop_broker_follower_connected[90s])
+                      + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5)
+                      > bool 0
+                    )
+                    + (
+                      (delta(vtop_broker_follower_lag_records[1m]) < bool 0)
+                      or vtop_broker_follower_connected * 0
+                    ),
+                    1
+                  )
+                )
               intervalMs: 1000
               maxDataPoints: 43200
           - refId: C
@@ -254,8 +271,9 @@ groups:
         annotations:
           summary: "A follower is disconnected from its leader"
           description: >-
-            The leader has had no replication stream to follower {{ $labels.follower }} for two
-            minutes. The range is running with less redundancy than configured.
+            The leader has not kept a replication stream to follower {{ $labels.follower }} for two
+            minutes, or loses each one it opens, and the follower is not catching up. The range is
+            running with less redundancy than configured.
           runbook_url: "https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#replication-health"
 
       # A follower durable only below its leader's log start (#881): retention

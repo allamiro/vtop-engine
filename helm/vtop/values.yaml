@@ -532,11 +532,11 @@ metrics:
     # reference (`ca.secret`) and `serverName`, or insecureSkipVerify for a
     # lab. Empty means Prometheus verifies against its own roots.
     tlsConfig: {}
-  # The engine's alert rules (observability/prometheus/vtop-rules.yaml) as a
-  # Prometheus Operator PrometheusRule. Requires the CRD, like the
-  # ServiceMonitor. This chart runs the cluster plane, not the engine: the
-  # rules fire for engines the same Prometheus scrapes. Each alert's
-  # runbook_url links a section of docs/operate/runbooks.md on the docs site.
+  # The alert rules (observability/prometheus/vtop-rules.yaml) as a Prometheus
+  # Operator PrometheusRule. Requires the CRD, like the ServiceMonitor. They
+  # cover the data and metadata nodes this chart runs (a replica missing, a
+  # range without a leader, epochs or metadata growing), and archive engines
+  # if the same Prometheus scrapes any. Each alert's runbook_url links a section of docs/operate/runbooks.md on the docs site.
   prometheusRule:
     enabled: false
     # Extra labels for the PrometheusRule (e.g. release: prometheus) so your

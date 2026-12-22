@@ -53,6 +53,8 @@ pub struct ReadinessGate {
     /// (see [`Self::require_marks`]). Distinct from the level itself: once
     /// the gate has opened, later flips are ordinary level writes.
     pending_marks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set by [`Self::close`], under the write lock: the process is ending.
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ReadinessGate {
@@ -61,6 +63,7 @@ impl ReadinessGate {
         Self {
             state: Arc::new(RwLock::new(Readiness::not_ready(reason))),
             pending_marks: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            closed: Arc::default(),
         }
     }
 
@@ -69,6 +72,7 @@ impl ReadinessGate {
         Self {
             state: Arc::new(RwLock::new(Readiness::Ready)),
             pending_marks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            closed: Arc::default(),
         }
     }
 
@@ -128,6 +132,14 @@ impl ReadinessGate {
         self.set(Readiness::not_ready(reason));
     }
 
+    /// Not ready, and never again: the process is on its way out (#727).
+    /// Another component of the same process may still be starting, and its
+    /// marks must not send traffic to a process that ends in a moment. The
+    /// first reason stays.
+    pub fn close(&self, reason: impl Into<String>) {
+        self.write(Readiness::not_ready(reason), true);
+    }
+
     pub fn get(&self) -> Readiness {
         match self.state.read() {
             Ok(guard) => guard.clone(),
@@ -147,17 +159,24 @@ impl ReadinessGate {
     }
 
     fn set(&self, next: Readiness) {
-        match self.state.write() {
-            Ok(mut guard) => *guard = next,
-            Err(mut poisoned) => {
-                // Recover deliberately rather than propagating a panic out of a
-                // telemetry path: the gate holds no invariant beyond "latest
-                // level wins", so the newest write is always the correct value.
-                **poisoned.get_mut() = next;
-                drop(poisoned);
-                self.state.clear_poison();
-            }
+        self.write(next, false);
+    }
+
+    fn write(&self, next: Readiness, close: bool) {
+        use std::sync::atomic::Ordering;
+        let mut guard = self.state.write().unwrap_or_else(|poisoned| {
+            // Recover deliberately rather than propagating a panic out of a
+            // telemetry path: the gate holds no invariant beyond "latest
+            // level wins, until it is closed", so the newest write is always
+            // the correct value.
+            self.state.clear_poison();
+            poisoned.into_inner()
+        });
+        if self.closed.load(Ordering::SeqCst) {
+            return;
         }
+        self.closed.store(close, Ordering::SeqCst);
+        *guard = next;
     }
 }
 
@@ -230,6 +249,25 @@ mod tests {
         assert!(!gate.is_ready());
         gate.mark_ready();
         assert!(gate.is_ready());
+    }
+
+    /// A co-located node whose metadata role ends while its data role is still
+    /// starting (#727): the marks the data role still owes arrive after the
+    /// gate was closed.
+    #[test]
+    fn a_closed_gate_stays_closed_whatever_is_marked_later() {
+        let gate = ReadinessGate::starting("boot");
+        gate.require_marks(2);
+        gate.mark_ready();
+        gate.close("the metadata role stopped");
+        gate.mark_ready();
+        gate.mark_ready();
+        gate.mark_not_ready("lost quorum");
+        gate.close("and the data role after it");
+        assert_eq!(
+            gate.clone().get().describe(),
+            "not ready: the metadata role stopped"
+        );
     }
 
     #[test]

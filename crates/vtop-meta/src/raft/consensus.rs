@@ -10,7 +10,7 @@ use crate::command::{MetadataCommand, MetadataResponse};
 use crate::keys::MetaKey;
 use crate::keys::MetaNodeId;
 use crate::raft::convert::{membership_to_meta, to_meta_index, vote_to_hard_state};
-use crate::raft::observation::{RaftObservation, RaftServerState};
+use crate::raft::observation::{MetaStateSize, RaftObservation, RaftServerState};
 use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use crate::state::MetaValue;
@@ -574,6 +574,47 @@ impl OpenraftConsensus {
             return Some((Vec::new(), false));
         }
         store.try_with_storage(|storage| storage.state().group_cursor_positions(limit))
+    }
+
+    /// How big this node's applied state is (#727), without waiting: `None`
+    /// while the state machine is busy, or on a node built without applied
+    /// state.
+    pub fn state_size(&self) -> Option<MetaStateSize> {
+        self.store
+            .as_ref()?
+            .try_with_storage(|storage| MetaStateSize {
+                records: storage.state().record_count() as u64,
+                newest_snapshot_bytes: storage.snapshots().newest().map(|meta| meta.bytes),
+            })
+    }
+
+    /// Resolves once this node's Raft core has stopped, with why (#727).
+    ///
+    /// openraft ends the core on the first storage error it is given - a full
+    /// disk, a failed fsync - and nothing restarts it: every later call on
+    /// this node returns the same fatal error. Only a stopped core counts. A
+    /// node that is not initialised yet, one that has no quorum and one that
+    /// was removed from the membership all keep a running core.
+    pub async fn stopped(&self) -> String {
+        let mut metrics = self.raft.metrics();
+        loop {
+            let stopped = metrics
+                .borrow_and_update()
+                .running_state
+                .as_ref()
+                .err()
+                .map(ToString::to_string);
+            if let Some(why) = stopped {
+                return why;
+            }
+            // The core's task owns the sender: it reports how it stopped
+            // before it ends, unless it panicked.
+            if metrics.changed().await.is_err() {
+                return "the Raft task ended without giving a reason; its panic message is in \
+                        this node's log"
+                    .to_owned();
+            }
+        }
     }
 
     /// Non-blocking snapshot of this node's Raft state for the operational

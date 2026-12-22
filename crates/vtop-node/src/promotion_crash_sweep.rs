@@ -145,7 +145,10 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::data_node::{open_segments, FirstSegment};
-use crate::promotion::{establish, fenced_lineage, Promotion, ReplicaProbe};
+use crate::promotion::{
+    establish, fenced_lineage, records_are_known, set_aside_empty, EmptyReplicas, Promotion,
+    ReplicaProbe,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -253,6 +256,12 @@ enum Fault {
     SegmentFilesLost {
         node: usize,
     },
+    /// The node stops when L dies, and starts again on an empty directory: its
+    /// disk was replaced. Nothing is left to tell it so, and it opens an empty
+    /// range. Not swept.
+    DirectoryEmptied {
+        node: usize,
+    },
 }
 
 impl fmt::Display for Fault {
@@ -268,6 +277,9 @@ impl fmt::Display for Fault {
             }
             Fault::SegmentFilesLost { node } => {
                 write!(f, "{} loses its segment files", NAMES[*node])
+            }
+            Fault::DirectoryEmptied { node } => {
+                write!(f, "{} starts again on an empty disk", NAMES[*node])
             }
         }
     }
@@ -836,15 +848,16 @@ impl Cluster {
         )));
     }
 
-    /// Stop `node`, remove its segment files, and start it again.
-    fn lose_segment_files(&mut self, node: usize) {
-        self.note(format!("{} loses its segment files", NAMES[node]));
+    /// Stop `node`, remove its files whose name starts with `prefix`, and
+    /// start it again.
+    fn lose_files(&mut self, node: usize, prefix: &str) {
+        self.note(format!("{} loses its files {prefix}*", NAMES[node]));
         self.kill(node);
         self.nodes[node].disk.reboot();
         let storage = &self.nodes[node].env.storage;
         for entry in storage.read_dir(Path::new(DATA_DIR)).expect("list") {
             let name = entry.path.file_name().and_then(|name| name.to_str());
-            if name.is_some_and(|name| name.starts_with("range-")) {
+            if name.is_some_and(|name| name.starts_with(prefix)) {
                 storage.remove_file(&entry.path).expect("remove");
             }
         }
@@ -1260,6 +1273,14 @@ impl Cluster {
         if !self.still_the_same(candidate, &own) {
             return None;
         }
+        // What a candidate knows of acknowledged records (#727): the floor
+        // metadata has, and the marks it has seen. No set is recorded here.
+        let mark = own.cluster_committed().get();
+        let known = records_are_known(Some(self.published), Some(mark));
+        let rule = EmptyReplicas::rule(known, None, None);
+        for node in set_aside_empty(&mut probes, node_id(candidate), &rule) {
+            self.note(format!("{node} holds nothing, so it does not count"));
+        }
         let promotion = establish(
             &probes,
             REPLICATION_FACTOR,
@@ -1423,8 +1444,10 @@ impl Cluster {
         } else {
             self.restart(L);
         }
-        if let Fault::SegmentFilesLost { node } = self.fault {
-            self.lose_segment_files(node);
+        match self.fault {
+            Fault::SegmentFilesLost { node } => self.lose_files(node, "range-"),
+            Fault::DirectoryEmptied { node } => self.lose_files(node, ""),
+            _ => {}
         }
 
         // Steps 4-7.
@@ -2199,6 +2222,41 @@ fn asking_again_at_a_refused_epoch_spends_no_history_and_the_range_recovers() {
     );
     assert_eq!(r.epoch_starts().len(), history.len() + 1);
     assert!(cluster.violations.is_empty(), "{:?}", cluster.violations);
+}
+
+/// The same loss with nothing left on R's disk (#727), so R cannot know and
+/// opens an empty range. R acknowledged 5..10 with L and has forgotten it. C
+/// knows that records up to 5 were acknowledged, so it does not count an R that
+/// holds none of them. Counted, R completed C's majority: C led, wrote over
+/// 5..10, and L discarded its copy, the last one, when it returned. Now C waits.
+/// L returns and leads with every record, and R is refilled from it.
+#[test]
+fn a_replica_on_an_empty_disk_does_not_elect_a_leader_that_lacks_its_records() {
+    let setup = setup_disks();
+    let shape = Shape::AckedLeaderStaysDown;
+    let fault = Fault::DirectoryEmptied { node: R };
+    let outcome = run(shape, fault, &setup);
+    let report = outcome.report(shape, &fault);
+    assert!(
+        DISPUTED
+            .clone()
+            .all(|offset| outcome.acknowledged.contains_key(&offset)),
+        "precondition: 5..10 were acknowledged\n{report}"
+    );
+    assert!(outcome.violations.is_empty(), "{report}");
+    assert_eq!(
+        outcome.first_promotion,
+        Some((
+            C,
+            Promotion::LineageUnproven {
+                answered: 1,
+                required: 2,
+                unproven: 1,
+            }
+        )),
+        "C lacks acknowledged 5..10 and must not lead\n{report}"
+    );
+    assert_eq!(outcome.final_leader, Some(L), "{report}");
 }
 
 /// The client history keeps every acknowledgement, a replaced one included:
