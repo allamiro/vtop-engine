@@ -396,18 +396,13 @@ else:
     || fail "a fresh member of group $group read $(grep -c . "$fresh") record(s) past the committed end: $(head -2 "$fresh" | tr '\n' ' ')"
   log "a fresh member of group $group starts at the committed end and reads nothing"
 
-  local pid
-  for n in 1 2 3; do
-    kill9_pid "${CAND_PIDS[$n]}"
-  done
-  while read -r pid; do
-    kill -9 "$pid" 2>/dev/null || true
-  done < "$WORKDIR/pids"
-  wait 2>/dev/null || true
+  # The next client's cluster takes the same ports.
+  teardown_cluster "$WORKDIR/pids" "${CLUSTER_ADDRS[@]}"
 }
 
 : > "$BASE_WORKDIR/group-failover-results.txt"
 FAILED_CLIENTS=()
+mapfile -t CLUSTER_ADDRS < <(kafka_candidate_addrs)
 for client in $CLIENTS; do
   if [[ "$client" == "jvm" ]]; then
     if [[ -z "${CHAOS_KAFKA_HOME:-}" && -z "${CHAOS_KAFKA_IMAGE:-}" ]]; then
@@ -421,17 +416,15 @@ for client in $CLIENTS; do
   # the other from being run and reported: two clients' evidence from one
   # run. errexit is set again inside, since a subshell tested by `if` or
   # `||` would run with it off. The EXIT trap is not inherited, so what a
-  # failed client left running is stopped here.
+  # failed client left running is stopped here. If it does not go away the
+  # scenario ends with that: the next client's cluster could not start.
   set +e
   ( set -e; run_client "$client" )
   code=$?
   set -e
   if [[ $code -ne 0 ]]; then
     FAILED_CLIENTS+=("$client")
-    while read -r pid; do
-      kill -9 "$pid" 2>/dev/null || true
-    done < "$BASE_WORKDIR/$client/pids"
-    wait 2>/dev/null || true
+    teardown_cluster "$BASE_WORKDIR/$client/pids" "${CLUSTER_ADDRS[@]}"
   fi
 done
 WORKDIR="$BASE_WORKDIR"

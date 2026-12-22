@@ -2043,6 +2043,12 @@ jobs:
       - name: Test the history checker
         run: python3 -m unittest discover -s scripts/live-chaos/history -p 'test_*.py'
 
+      # The teardown between two clusters of one scenario (28, 31, 33): it has
+      # to wait for the nodes to exit and the ports to be free, and to fail on
+      # one that stays. Plain processes and ports; seconds.
+      - name: Test the harness's cluster teardown
+        run: python3 -m unittest discover -s scripts/live-chaos -p 'test_teardown.py' -v
+
       # The cluster soak's profiles and evaluator (#727): its 7-day run is a
       # maintainer's, on a host; the rules that judge it are pinned here
       # against fabricated runs. Pure Python; seconds.

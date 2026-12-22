@@ -220,15 +220,10 @@ if [offset for offset, _ in read] != sorted(offset for offset, _ in read):
     || fail "the acknowledged records and the readback disagree (see $readback and $out)"
   log "all $RECORDS acknowledged records read back at the offsets they were acknowledged at, once each, in order"
 
-  local n
-  for n in 1 2 3; do
-    kill9_pid "${CAND_PIDS[$n]}"
-  done
-  local pid
-  while read -r pid; do
-    kill -9 "$pid" 2>/dev/null || true
-  done < "$WORKDIR/pids"
-  wait 2> /dev/null || true
+  # The next strategy's cluster takes the same ports.
+  local addrs
+  mapfile -t addrs < <(kafka_candidate_addrs)
+  teardown_cluster "$WORKDIR/pids" "${addrs[@]}"
 }
 
 : > "$BASE_WORKDIR/failover-results.txt"

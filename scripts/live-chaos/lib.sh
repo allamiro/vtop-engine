@@ -2195,6 +2195,102 @@ stop_node_now() { # <pid>
   done
 }
 
+# addresses_in_use <host:port>... — echo each address a node could not bind
+# now. The probe binds and listens as the nodes do (SO_REUSEADDR set), so a
+# connection left in TIME_WAIT does not count and a listener that is still
+# open does.
+addresses_in_use() {
+  python3 -c '
+import errno, socket, sys
+for address in sys.argv[1:]:
+    host, _, port = address.rpartition(":")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((host, int(port)))
+            probe.listen(1)
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            print(address)
+' "$@"
+}
+
+# kafka_candidate_addrs — every address the cluster of
+# bring_up_kafka_candidates listens on, in the shape KAFKA_SHAPE names.
+kafka_candidate_addrs() {
+  local n
+  for n in 1 2 3; do
+    echo "$(meta_host "$n"):$(meta_peer_port "$n")"
+    echo "$(meta_host "$n"):$(meta_admin_port "$n")"
+    [[ "$KAFKA_SHAPE" == "colocated" ]] || meta_metrics_addr "$n"
+    candidate_native_addr "$n"
+    replica_addr "$((n - 1))"
+    echo "127.0.0.1:$(candidate_kafka_port "$n")"
+    data_metrics_addr "$((n + 10))"
+  done
+}
+
+# teardown_cluster <pids-file> <host:port>... — SIGKILL every process in the
+# file, and REQUIRE that they are gone and the addresses free before returning.
+# For a scenario that brings up a second cluster on the same ports.
+#
+# `wait` does not do that. The nodes are started inside $(...), so they are not
+# children of this shell, and `wait` returns at once while the kernel is still
+# taking them down. The next cluster's first node then meets a listener that is
+# still open: "Address already in use".
+#
+# The deadline is an assertion, as in stop_node_gracefully: a process that
+# outlives SIGKILL, or an address something else holds, fails the scenario
+# here, by name, and not as a bind error in the next cluster. A wait that was
+# needed is logged with what it was for.
+teardown_cluster() {
+  local pids_file="$1" pid started waited_for="" left
+  shift
+  while read -r pid; do
+    kill -9 "$pid" 2>/dev/null || true
+  done < "$pids_file"
+  started="$(wall_ms)"
+  while :; do
+    left="$(teardown_remains "$pids_file" "$@")" \
+      || fail "could not check that the cluster is gone (see the error above)"
+    [[ -n "$left" ]] || break
+    [[ -n "$waited_for" ]] || waited_for="$left"
+    (($(wall_ms) - started < STOP_TIMEOUT_SECONDS * 1000)) \
+      || fail "the cluster is not gone ${STOP_TIMEOUT_SECONDS}s after SIGKILL, and the next one needs its ports: $left$(listening_sockets)"
+    sleep 0.05
+  done
+  # Reaps this shell's own children (the clients); none of them runs any more.
+  wait 2>/dev/null || true
+  [[ -z "$waited_for" ]] \
+    || log "the cluster was gone $(($(wall_ms) - started)) ms after SIGKILL; still there at first: $waited_for"
+}
+
+# teardown_remains <pids-file> <host:port>... — what is left of a cluster, on
+# one line; nothing when it is gone. A zombie has exited: only its parent has
+# not collected it yet, and its sockets are what the addresses answer for.
+teardown_remains() {
+  local pids_file="$1" pid state busy sep=""
+  shift
+  while read -r pid; do
+    state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+    [[ -n "$state" && "$state" != Z* ]] || continue
+    printf '%spid %s (%s) is running' "$sep" "$pid" "$(ps -o comm= -p "$pid" 2>/dev/null || true)"
+    sep=", "
+  done < "$pids_file"
+  busy="$(addresses_in_use "$@")" || return 1
+  for pid in $busy; do
+    printf '%s%s is in use' "$sep" "$pid"
+    sep=", "
+  done
+}
+
+# listening_sockets — who listens, for a failure's message, where ss can say.
+listening_sockets() {
+  command -v ss > /dev/null 2>&1 || return 0
+  printf '\nlistening sockets:\n%s' "$(ss -ltnp 2>/dev/null || true)"
+}
+
 # stop_node_gracefully <label> <pid> — SIGTERM and REQUIRE the drain (#280).
 #
 # The deadline is the assertion, not a courtesy: a node that ignores SIGTERM
