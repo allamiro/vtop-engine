@@ -294,6 +294,16 @@ pub const EMPTY_REPLICA_REMEDY: &str =
      `vtopctl node promote-unproven`, which loses every record the replica it names does not \
      hold (docs/operate/lost-replica-disk.md)";
 
+/// The same in a range of two replicas, where nobody else can come back. Every
+/// record a pair acknowledged is on both, so the one that kept its disk usually
+/// has them all.
+pub const EMPTY_PAIR_REMEDY: &str =
+    "The range has two replicas, so no other can take the empty one's place. If this node was \
+     the range's last leader, or the range has always been these two, this node holds every \
+     acknowledged record, and `vtopctl node promote-unproven` naming it loses none, while both \
+     replicas run. If neither is certain, do not run it before you have read \
+     docs/operate/lost-replica-disk.md, \"A pair with one empty replica\"";
+
 /// Whether the range is known to have acknowledged records: an earlier
 /// promotion published a boundary above 0, or the candidate has seen a
 /// quorum mark above 0 (#727). `false` means only that nothing says so.
@@ -978,14 +988,16 @@ mod tests {
     /// whoever asks, a candidate that lacks the record is not promoted.
     ///
     /// The same search finds the loss where the rule is not the right one: with
-    /// empty replicas counted, and with the exception for even sets applied to
-    /// odd ones.
+    /// empty replicas counted, with the exception for even sets applied to odd
+    /// ones, without the vote restriction, and with the exception given to a
+    /// member that was there before the last change.
     #[test]
     fn no_candidate_leads_without_a_record_that_a_majority_may_have_acknowledged() {
-        /// Elections won, and those won without an acknowledged record, when
-        /// the first `voters` of `size` replicas acknowledged it.
-        fn search(size: usize, voters: usize, rule: &EmptyReplicas) -> (usize, usize) {
-            let (mut won, mut lost) = (0, 0);
+        /// Elections won, those won without an acknowledged record, and those
+        /// only the vote restriction kept from being that, when the first
+        /// `voters` of `size` replicas acknowledged it.
+        fn search(size: usize, voters: usize, rule: &EmptyReplicas) -> (usize, usize, usize) {
+            let (mut won, mut lost, mut stopped) = (0, 0, 0);
             for combination in 0..3_usize.pow(size as u32) {
                 let held: Vec<u64> = (0..size)
                     .map(|node| (combination / 3_usize.pow(node as u32) % 3) as u64)
@@ -1009,34 +1021,45 @@ mod tests {
                             // The lowest floor there can be: the higher it is,
                             // the more it refuses.
                             for floor in [None, Some(1)] {
-                                if leads(&verdict(&probes, size, candidate as u128, floor, rule)) {
-                                    won += 1;
-                                    lost += usize::from(held[candidate] < record);
+                                let lacks = usize::from(held[candidate] < record);
+                                match verdict(&probes, size, candidate as u128, floor, rule) {
+                                    Promotion::Established { .. } => {
+                                        won += 1;
+                                        lost += lacks;
+                                    }
+                                    Promotion::CandidateBehindVoters { .. } => stopped += lacks,
+                                    _ => {}
                                 }
                             }
                         }
                     }
                 }
             }
-            (won, lost)
+            (won, lost, stopped)
         }
         let one = |but_not: Vec<Uuid>| EmptyReplicas::OneCounted { but_not };
         for size in 2..=5 {
-            let (won, lost) = search(size, size, &EmptyReplicas::NotCounted);
+            let (won, lost, _) = search(size, size, &EmptyReplicas::NotCounted);
             assert!(won > 0 && lost == 0, "{size}: {lost} of {won}");
-            let (_, lost) = search(size, size, &EmptyReplicas::Counted);
+            let (_, lost, _) = search(size, size, &EmptyReplicas::Counted);
             assert!(lost > 0, "{size}: the search finds the loss it is for");
 
-            let (won, lost) = search(size, size, &one(Vec::new()));
+            let (won, lost, stopped) = search(size, size, &one(Vec::new()));
             assert_eq!(lost == 0, size % 2 == 0, "{size}: {lost} of {won}");
+            assert!(
+                stopped > 0,
+                "{size}: nothing is left to the vote restriction"
+            );
         }
         // The last member was added, and only the others can have acknowledged
         // the record. They answered before the change, so none of them counts
-        // when it is empty.
+        // when it is empty. If one could, the record could be lost.
         for size in [2, 4] {
             let others = (0..size as u128 - 1).map(Uuid::from_u128).collect();
-            let (won, lost) = search(size, size - 1, &one(others));
+            let (won, lost, _) = search(size, size - 1, &one(others));
             assert!(won > 0 && lost == 0, "{size}: {lost} of {won}");
+            let (_, lost, _) = search(size, size - 1, &one(Vec::new()));
+            assert!(lost > 0, "{size}: the condition is not needed");
         }
     }
 

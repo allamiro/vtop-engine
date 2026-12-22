@@ -701,6 +701,17 @@ impl Cluster {
         );
     }
 
+    /// Stop the leader until its lease has lapsed, start it again, and wait for
+    /// a leader.
+    async fn restart_the_leader(&mut self, led: Led) -> Led {
+        self.kill(led.node).await;
+        tokio::time::sleep(2 * self.config.lease_duration).await;
+        self.start(led.node);
+        self.leader_after(led.fencing_epoch, 4 * self.config.lease_duration)
+            .await
+            .expect("a leader soon after the last one is back")
+    }
+
     fn replica(&self, node: usize) -> Arc<InProcessFollower> {
         up(&self.replicas, node).expect("the replica is up")
     }
@@ -1271,10 +1282,9 @@ async fn a_replaced_disk_does_not_elect_a_replica_that_is_behind() {
 
 /// #727: what the rule must not stop. In a recorded pair one replica's disk is
 /// replaced and the other restarts: it holds every acknowledged record, and
-/// leads again. The pair then grows by a third replica, which is empty, and has
-/// a leader at once.
+/// leads again.
 #[tokio::test(start_paused = true)]
-async fn a_pair_outlives_a_replaced_disk_and_grows() {
+async fn a_recorded_pair_outlives_a_replaced_disk() {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
@@ -1285,39 +1295,74 @@ async fn a_pair_outlives_a_replaced_disk_and_grows() {
     cluster.send(first, 0, 0..RECORDS);
     cluster.send(first, 1, 0..RECORDS);
     // Led once more, so that metadata knows of the records.
-    cluster.kill(first.node).await;
-    tokio::time::sleep(2 * lease).await;
-    cluster.start(first.node);
-    let led = cluster
-        .leader_after(first.fencing_epoch, 4 * lease)
-        .await
-        .expect("both are up");
+    let led = cluster.restart_the_leader(first).await;
     assert_eq!(led.committed_offset, Some(RECORDS), "precondition");
 
     let (kept, replaced) = (led.node, 1 - led.node);
     cluster.kill_and_replace_the_disk(replaced).await;
     cluster.start(replaced);
-    cluster.kill(kept).await;
-    tokio::time::sleep(2 * lease).await;
-    cluster.start(kept);
-    let led = cluster
-        .leader_after(led.fencing_epoch, 4 * lease)
-        .await
-        .expect("the replica that kept its disk leads");
+    let led = cluster.restart_the_leader(led).await;
     assert_eq!((led.node, led.committed_offset), (kept, Some(RECORDS)));
+}
 
-    tokio::time::sleep(2 * CONFIG.poll_interval).await;
-    cluster.send(led, replaced, 0..RECORDS);
-    cluster.kill(kept).await;
-    cluster.kill(replaced).await;
-    cluster.record_set(0..3, 1);
-    for node in 0..3 {
-        cluster.start(node);
-    }
-    let led = cluster
-        .leader_after(led.fencing_epoch, 2 * lease)
+/// #727: a range grows from one replica to two and to three, step by step as
+/// docs/PRODUCTION_HA.md has it: record the set it runs with, start the new
+/// replica, restart the followers, record the new set, restart the old leader.
+/// The new replica is empty each time. The range has a leader after each step
+/// that lets it have one, and that leader has every record.
+#[tokio::test(start_paused = true)]
+async fn a_range_grows_from_one_replica_to_two_and_to_three_as_documented() {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    // One replica, and no set recorded.
+    cluster.start_agent(0, None);
+    let alone = cluster.leader_after(0, lease).await.expect("it is alone");
+    cluster.send(alone, 0, 0..RECORDS);
+
+    // 1. The set it runs with.
+    cluster.record_set(0..1, 0);
+    let alone = cluster
+        .leader_after(alone.fencing_epoch, lease)
         .await
-        .expect("the two old replicas are a majority of three");
-    assert_ne!(led.node, 2);
-    assert_eq!(cluster.replica(led.node).next_offset(), RECORDS);
+        .expect("re-won under the record");
+
+    // 2. One more, which cannot lead: it is empty, and says so.
+    cluster.members = vec![0, 1];
+    cluster.start(1);
+    cluster.record_set(0..2, 1);
+    let nobody = cluster.leader_after(alone.fencing_epoch, 3 * lease).await;
+    assert_eq!(nobody, None, "the old leader is still configured alone");
+    cluster.kill(0).await;
+    cluster.start(0);
+    // It has seen that the range has records, so the empty one counts only
+    // because the chain shows that it was added.
+    cluster.replica(0).cluster_committed().advance_to(RECORDS);
+    let two = cluster
+        .leader_after(alone.fencing_epoch, 4 * lease)
+        .await
+        .expect("the old leader, configured with the new set");
+    assert_eq!(two.node, 0);
+    assert_eq!(cluster.replica(0).next_offset(), RECORDS);
+
+    // The next change waits until the leader's whole log is on both.
+    tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    cluster.send(two, 1, 0..RECORDS);
+    let two = cluster.restart_the_leader(two).await;
+    assert_eq!(two.committed_offset, Some(RECORDS));
+
+    // 3. And one more: the follower is restarted first, and takes over.
+    let follower = 1 - two.node;
+    cluster.members = vec![0, 1, 2];
+    cluster.start(2);
+    cluster.kill(follower).await;
+    cluster.start(follower);
+    cluster.record_set(0..3, 2);
+    let three = cluster
+        .leader_after(two.fencing_epoch, 4 * lease)
+        .await
+        .expect("the follower, with the old leader's answer");
+    assert_eq!(three.node, follower);
+    assert_eq!(cluster.replica(follower).next_offset(), RECORDS);
+    assert_eq!(three.committed_offset, Some(RECORDS));
 }

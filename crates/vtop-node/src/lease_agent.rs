@@ -42,7 +42,7 @@
 //! instant a rival could legally acquire. Administrative grants have no
 //! deadline and are exempt: an operator's pin outlives any partition.
 
-use crate::promotion::{EmptyReplicas, SetHistory, EMPTY_REPLICA_REMEDY};
+use crate::promotion::{EmptyReplicas, SetHistory, EMPTY_PAIR_REMEDY, EMPTY_REPLICA_REMEDY};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -2302,6 +2302,14 @@ impl Promoter {
         self.empty_replicas()
     }
 
+    /// What an operator can do about the empty replicas, for the log.
+    fn empty_replica_remedy(&self) -> &'static str {
+        match &self.probe {
+            Some(probe) if probe.replication_factor() == 2 => EMPTY_PAIR_REMEDY,
+            _ => EMPTY_REPLICA_REMEDY,
+        }
+    }
+
     /// The replicas' answers with the empty ones left out as `rule` says, and
     /// what follows from them for the next campaign.
     fn weigh(
@@ -2847,7 +2855,8 @@ impl Promoter {
                                  replicas in without_records hold none. They may have lost their \
                                  disks, and with them records this node does not have either, so \
                                  they are not counted, and too few others answered (#727). \
-                                 {EMPTY_REPLICA_REMEDY}"
+                                 {}",
+                                self.empty_replica_remedy()
                             );
                         }
                         self.evidence = Some(vtop_meta::PromotionOutcome::Refused {
@@ -4876,7 +4885,8 @@ impl LeaseAgent {
                  has acknowledged records, the replicas in without_records hold none, and \
                  without them too few replicas answer (#727). This replica looks again on every \
                  poll, campaigns as soon as that changes, and in next_campaign_in_seconds even \
-                 if it does not. {EMPTY_REPLICA_REMEDY}"
+                 if it does not. {}",
+                self.promoter.empty_replica_remedy()
             );
         } else {
             tracing::warn!(

@@ -506,7 +506,34 @@ and `vtop_broker_campaign_withheld` is 1.
    makes one replica you name lead. Every acknowledged record it does not hold
    is lost.
 
-**What is still not covered:**
+### A pair with one empty replica
+
+In a range of two replicas nobody else can come back. If the pair is recorded in
+metadata (`vtopctl meta set-replica-set`) and has been led since, the replica that
+kept its disk leads again by itself. If it is not recorded, the range waits, where
+v0.12.1 elected that replica.
+
+A pair acknowledges a record only when both replicas have it on disk. So the
+replica that kept its disk holds every acknowledged record, and `vtopctl node
+promote-unproven` naming it loses none of them, if **one** of these is true:
+
+- it was the range's last leader (the last promotion `vtopctl meta transitions`
+  lists as established);
+- the range has always been these two replicas.
+
+If neither is, the other replica may have held records this one never received.
+That happens when a range of one or three replicas was changed to a pair, and this
+replica had not caught up before the other lost its disk. Restore the lost disk
+or a backup if you can, before you accept the loss. The same holds if the replica
+you name was itself restored from an older copy.
+
+Both replicas must run, the empty one too: the override counts its answer, it does
+not do without it. It needs metadata feature level 8. Afterwards wait until the
+empty replica has caught up, record the pair with `set-replica-set`, and restart
+the leader once so that the range has been led under it: the next lost disk then
+needs no override.
+
+### What is still not covered
 
 - A replica that holds some records again: one that is being refilled, a
   repaired copy that stopped short of the leader's last record, or a restored
@@ -523,7 +550,9 @@ and `vtop_broker_campaign_withheld` is 1.
   applies the rule. The protection is complete once every data node of the
   range is upgraded.
 
-**What it costs.** A replica that is empty because it never received a record is
+### What it costs
+
+A replica that is empty because it never received a record is
 treated the same, since it cannot tell. So with three replicas, one down and one
 empty, the third does not lead, even if it was the last leader. In a set of two
 or four replicas that is [recorded in metadata](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)

@@ -1656,7 +1656,9 @@ Short procedures now; expand into a full ops runbook before go-live.
      the record, only the old leader matches the record**: if it fails in
      that window, nothing can take over until it returns or the record is
      made. Keep the window short - restart the followers and record the set
-     in one sitting.
+     in one sitting. **From one replica to two there is no follower yet**, and
+     D, being empty, cannot win: restart the old leader with the new set as
+     soon as the record is made. It leads again and fills D.
   3. The next change is refused until the range has been led under the
      current set with its leader's whole log on a majority of it - checked
      from the promotion's recorded quorum. If a promotion happened while its
@@ -1677,6 +1679,8 @@ Short procedures now; expand into a full ops runbook before go-live.
   acknowledged ones. A range whose only other replicas are empty is refused
   the same way (#727); first try to bring back a replica that holds records
   ([the steps](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-after-v0121)).
+  For a range of two replicas, where this usually loses nothing, see
+  [a pair with one empty replica](operate/lost-replica-disk.md#a-pair-with-one-empty-replica).
   The override is an explicit, audited, single-use
   statement by an operator - the spirit of an unclean leader election, but
   never automatic, never a configuration default, and never more than one
