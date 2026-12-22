@@ -36,6 +36,18 @@ pub async fn serve(
     metrics_addr: Option<std::net::SocketAddr>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    serve_on(&Env::real(), config, observability, metrics_addr, shutdown).await
+}
+
+/// [`serve`] with the metadata store on `env`'s storage, so a test can give
+/// one voter a disk that fills up (#727).
+pub(crate) async fn serve_on(
+    env: &Env,
+    config: MetaNodeConfig,
+    observability: &NodeObservability,
+    metrics_addr: Option<std::net::SocketAddr>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|error| format!("create {}: {error}", config.data_dir.display()))?;
     // The metadata plane's audit records (#694) are written by this node.
@@ -128,9 +140,8 @@ pub async fn serve(
     )?;
     crate::config::check_connection_cap("max_peer_connections", config.max_peer_connections)?;
     crate::config::check_connection_cap("max_admin_connections", config.max_admin_connections)?;
-    let env = Env::real();
     let node = start_meta_node(
-        &env,
+        env,
         &config.data_dir,
         config.cluster_id,
         config.node_id,
@@ -306,7 +317,7 @@ pub async fn serve(
 
 /// Resolve only when the process-wide shutdown flag flips (#280); a dropped
 /// sender parks forever rather than reading as an implicit shutdown.
-async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+pub(crate) async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     while !*shutdown.borrow() {
         if shutdown.changed().await.is_err() {
             std::future::pending::<()>().await;

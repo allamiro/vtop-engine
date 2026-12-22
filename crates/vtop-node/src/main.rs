@@ -13,6 +13,8 @@ mod data_node;
 mod kafka_candidate;
 mod lease_agent;
 mod lease_watcher;
+#[cfg(test)]
+mod meta_full_disk;
 mod meta_node;
 mod native_auth;
 mod observe;
