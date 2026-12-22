@@ -843,6 +843,10 @@ impl Bridge for NativeBridge {
         let (floor, high_watermark) = self.broker.retained_bounds();
         Ok((floor as i64, high_watermark as i64))
     }
+
+    fn mark_waits(&self, _topic: &str) -> bool {
+        self.broker.mark_waits()
+    }
 }
 
 #[cfg(test)]

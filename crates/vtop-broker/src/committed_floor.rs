@@ -22,9 +22,11 @@
 //! no floor at all — it would turn legitimate divergence reconciliation into
 //! a refused fence and could exclude a valid replica from every promotion.
 //! What prevents too-high is an invariant, not vigilance: only values of the
-//! in-memory cell are ever written here, and the cell advances only through
-//! `observe_hwm`, which epoch-checks the update and clamps it to this
-//! replica's own durability (`update.min(local_committed_offset)`). Every
+//! in-memory cell are ever written here. A follower's cell advances only
+//! through `observe_hwm`, which epoch-checks the update and clamps it to this
+//! replica's own durability (`update.min(local_committed_offset)`). A
+//! leader's cell is the mark it committed itself, and is clamped to its log
+//! in the same way when it is written. Every
 //! persisted floor is therefore at or below what this replica durably held
 //! at persist time, and the offset recovered at the next open is at or above
 //! it. A fence the recovered floor refuses is a genuine attempt to discard
@@ -71,10 +73,12 @@
 //! shutdown; a lagging floor only weakens the guard toward yesterday's
 //! behaviour, never blocks legitimate work.
 //!
-//! Follower-side only, deliberately. The leader's committed cell is not
-//! persisted here: when a LEADER may publish a floor is bound up with the
-//! §5.4.2 leadership-transition record design — #240's remaining
-//! conversation — and must not be prejudged by follower persistence.
+//! A leader stores its mark once, when it stops in order (its broker's
+//! `quiesce`, #727), so that the role that opens the directory next starts
+//! from it: a leader that may not vouch yet for what it inherited serves
+//! reads up to the mark it has (`crate::inherited`). Not while it leads,
+//! which would add a sync to the produce path: a leader that is killed leaves
+//! what it had stored as a follower, and that is only too low.
 //!
 //! # Layout (104 bytes exactly: two 52-byte frames)
 //!

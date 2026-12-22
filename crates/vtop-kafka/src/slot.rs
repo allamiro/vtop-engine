@@ -175,6 +175,11 @@ impl Bridge for BridgeSlot {
             None => Err(self.refusal(topic)),
         }
     }
+
+    fn mark_waits(&self, topic: &str) -> bool {
+        self.current()
+            .is_some_and(|bridge| bridge.mark_waits(topic))
+    }
 }
 
 /// An [`OffsetStore`] that may be empty, for the same reason a

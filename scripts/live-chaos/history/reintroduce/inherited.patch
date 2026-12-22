@@ -1,0 +1,18 @@
+diff --git a/crates/vtop-broker/src/inherited.rs b/crates/vtop-broker/src/inherited.rs
+--- a/crates/vtop-broker/src/inherited.rs
++++ b/crates/vtop-broker/src/inherited.rs
+@@ -242,6 +242,14 @@ impl LocalBroker {
+ 
+     /// Whether the mark may move to `offset`: see the module's rule.
+     pub(crate) fn may_commit(&self, offset: u64) -> Result<(), InheritedWait> {
++        // RE-INTRODUCED "inherited" (#727, test build only,
++        // scripts/live-chaos/history/reintroduce): a record an older epoch
++        // wrote is acknowledged and shown as soon as a quorum stores it,
++        // although a later leader may hold another one there and cut it.
++        let as_before = true;
++        if as_before {
++            return Ok(());
++        }
+         let mark = self.cluster_committed.as_ref().map_or(0, |mark| mark.get());
+         let mut guard = self.lock_inherited();
+         let Some(inherited) = guard.as_mut() else {

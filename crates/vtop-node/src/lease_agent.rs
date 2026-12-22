@@ -45,9 +45,11 @@
 use crate::promotion::{
     EmptyReplicas, HeldBy, SetHistory, EMPTY_PAIR_REMEDY, EMPTY_REPLICA_REMEDY,
 };
+use crate::rivals::{rivals, CountedSet, GrantHistory};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::transport::{
@@ -145,7 +147,11 @@ pub trait LeasePublisher: Send + Sync {
     /// This node now holds the range at `fencing_epoch`, with `committed_offset`
     /// the boundary a quorum proved (`None` for a standalone range, which has
     /// no quorum to prove anything).
-    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>);
+    ///
+    /// `rivals` are the older epochs that may have written a record this node
+    /// does not hold (#727): a leader acknowledges and shows an inherited
+    /// record only as far as they allow. Of no meaning to a follower.
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]);
     /// This node no longer holds the range at `fencing_epoch` — metadata has
     /// moved on (a rival grant, a refused renewal, a released lease). The
     /// epoch is finished for this process.
@@ -193,6 +199,11 @@ pub trait QuorumProbe: Send + Sync {
         let _ = budget;
         self.probe(fencing_epoch).await
     }
+    /// The epoch histories the last probe brought back from a fence at
+    /// `fencing_epoch`, this node's own included (#727). One it does not
+    /// return is unknown, which only makes the new leader more careful. No
+    /// default: an implementation that forgot it would make every leader wait.
+    fn histories(&self, fencing_epoch: u64) -> Vec<FencedHistory>;
     /// The CONFIGURED replica-set size, not the number that answered.
     fn replication_factor(&self) -> usize;
     /// The configured replica set, this node included, sorted: what the
@@ -459,6 +470,8 @@ pub struct ReplicaPlaneProbe {
     /// found, so the next resolver hiccup does not send the probe back to
     /// where the follower used to be and report a healthy replica absent.
     last_known: std::sync::Mutex<std::collections::HashMap<Uuid, std::net::SocketAddr>>,
+    /// See [`QuorumProbe::histories`].
+    histories: std::sync::Mutex<Vec<FencedHistory>>,
 }
 
 /// How long a probe will wait for one follower's name.
@@ -503,6 +516,7 @@ impl ReplicaPlaneProbe {
             followers,
             range,
             last_known: std::sync::Mutex::new(std::collections::HashMap::new()),
+            histories: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -532,6 +546,12 @@ impl QuorumProbe for ReplicaPlaneProbe {
             .collect();
         members.sort_unstable();
         Some(members)
+    }
+
+    fn histories(&self, fencing_epoch: u64) -> Vec<FencedHistory> {
+        let mut histories = self.lock_histories().clone();
+        histories.retain(|history| history.fencing_epoch == fencing_epoch);
+        histories
     }
 
     fn sealed_prefix_end(&self) -> Option<u64> {
@@ -708,6 +728,12 @@ impl ReplicaPlaneProbe {
         }
     }
 
+    fn lock_histories(&self) -> std::sync::MutexGuard<'_, Vec<FencedHistory>> {
+        self.histories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Every follower is fenced concurrently; with a `budget`, each fence
     /// that has not answered when it runs out is counted absent.
     async fn probe_bounded(
@@ -730,6 +756,7 @@ impl ReplicaPlaneProbe {
         // refusal doctrine: `establish` needs the candidate's own probe to
         // cover the boundary, so an abstention refuses this round and the
         // next grant or retry re-probes.
+        self.lock_histories().clear();
         let mut own_holds = None;
         let local_committed_offset = match self.view.fence_for_probe(fencing_epoch) {
             // The vote arrives FROM the fence — measured inside the same
@@ -801,6 +828,16 @@ impl ReplicaPlaneProbe {
                 start_offset: entry.start_offset,
             })
             .collect();
+        if let (Some(_), Some(next_offset)) =
+            (local_committed_offset, self.view.local_next_offset())
+        {
+            self.lock_histories().push(FencedHistory {
+                node_id: self.node_uuid,
+                fencing_epoch,
+                epoch_starts: candidate_lineage.clone(),
+                next_offset,
+            });
+        }
         let leader_epoch_starts = &leader_epoch_starts;
         let candidate_lineage = &candidate_lineage;
         // What the candidate HOLDS, for judging which disputes concern its
@@ -900,6 +937,14 @@ impl ReplicaPlaneProbe {
                              (#612)"
                         );
                     }
+                    // Whatever the verdict (#727): it was fenced, so what its
+                    // history does not show of an older epoch cannot come.
+                    self.lock_histories().push(FencedHistory {
+                        node_id: follower.node_uuid,
+                        fencing_epoch,
+                        epoch_starts: answered,
+                        next_offset: response.next_offset,
+                    });
                     Some(response.local_committed_offset)
                 }
                 Err(error) => {
@@ -1474,19 +1519,8 @@ impl BrokerLeasePublisher {
 }
 
 impl LeasePublisher for BrokerLeasePublisher {
-    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
         let gated = self.gates_on_marker();
-        if !gated {
-            // The pre-marker publication path, kept ONLY where no marker can
-            // exist: a v1 range cannot shield consumers from one, and a
-            // standalone range (no cluster cell) has nothing to prove and
-            // nothing to publish here either.
-            if let (Some(offset), Some(cluster)) =
-                (committed_offset, self.broker.cluster_committed())
-            {
-                cluster.advance_to(offset);
-            }
-        }
         if gated {
             // THE GATE GOES UP BEFORE THE LEASE GOES LIVE (review): a fetch
             // that takes the metadata lock between activation and the gate
@@ -1500,7 +1534,33 @@ impl LeasePublisher for BrokerLeasePublisher {
         // The order is not a safety question — produce checks equality, so any
         // window between the two writes fails closed — but both must happen.
         self.broker.adopt_fencing_epoch(fencing_epoch);
+        // What this leader may vouch for of what it inherited (#727), in force
+        // before the lease is live: nothing is acknowledged or shown without.
+        self.broker.begin_tenure(fencing_epoch, rivals);
+        if !gated {
+            // The pre-marker publication path, kept ONLY where no marker can
+            // exist: a v1 range cannot shield consumers from one, and a
+            // standalone range (no cluster cell) has nothing to prove and
+            // nothing to publish here either.
+            if self.broker.held_fencing_epoch() != fencing_epoch {
+                tracing::debug!(
+                    range = %self.broker.range().range_id,
+                    fencing_epoch,
+                    held = self.broker.held_fencing_epoch(),
+                    "stale promotion round; the newer epoch's boundary stands"
+                );
+                return;
+            }
+            if let Some(boundary) = committed_offset {
+                self.broker.offer_boundary(boundary);
+            }
+        }
         self.broker.meta_fencing_epoch().set(fencing_epoch);
+        if !gated {
+            // Always, also when the mark did not move: the followers may not
+            // have it, and no round tells them on a range nobody writes to.
+            self.broker.announce_mark();
+        }
         if gated {
             // AFTER the epoch is adopted, so the driver's first attempt finds
             // a broker that holds the epoch rather than one that refuses it
@@ -1540,6 +1600,7 @@ impl LeasePublisher for BrokerLeasePublisher {
         // Deactivated first, it is refused as fenced, which is the truth.
         self.broker.meta_fencing_epoch().clear_lease(fencing_epoch);
         self.retire_marker(fencing_epoch);
+        self.broker.retire_inherited_wait();
     }
 
     fn suspend(&self, fencing_epoch: u64) {
@@ -1553,6 +1614,7 @@ impl LeasePublisher for BrokerLeasePublisher {
         // FIRST, then retired, for the reason `demote` gives.
         self.broker.meta_fencing_epoch().suspend(fencing_epoch);
         self.retire_marker(fencing_epoch);
+        self.broker.retire_inherited_wait();
     }
 }
 
@@ -1720,6 +1782,9 @@ struct UnansweredReport {
     fencing_epoch: u64,
     outcome: vtop_meta::PromotionOutcome,
     committed_offset: Option<u64>,
+    /// As the probe behind `committed_offset` found them (#727). They still
+    /// stand: the replicas it fenced stay fenced at this epoch.
+    rivals: Vec<Rival>,
     request_id: Uuid,
 }
 
@@ -2293,6 +2358,29 @@ impl Promoter {
         .unwrap_or_default()
     }
 
+    /// The older epochs that may have written a record this node does not hold,
+    /// from the probe and the chain this round read (#727). A standalone range
+    /// has no other replica that could.
+    fn rivals(&self, fencing_epoch: u64) -> Vec<Rival> {
+        let Some(probe) = &self.probe else {
+            return Vec::new();
+        };
+        let chain = self
+            .floor
+            .as_ref()
+            .and_then(|source| source.grants(fencing_epoch));
+        rivals(
+            self.node_uuid,
+            fencing_epoch,
+            CountedSet {
+                configured_size: probe.replication_factor(),
+                recorded: self.recorded_replica_set.as_ref(),
+            },
+            chain.as_ref(),
+            &probe.histories(fencing_epoch),
+        )
+    }
+
     /// Whether the range is known to have acknowledged records (#727).
     fn has_records(&self) -> bool {
         let mark = self.probe.as_ref().and_then(|probe| probe.candidate_mark());
@@ -2535,8 +2623,11 @@ impl Promoter {
                         if pending.outcome.attestation().is_some() {
                             self.after_attested_promotion(fencing_epoch);
                         }
-                        self.publisher
-                            .promote(fencing_epoch, pending.committed_offset);
+                        self.publisher.promote(
+                            fencing_epoch,
+                            pending.committed_offset,
+                            &pending.rivals,
+                        );
                         self.verified_epoch = Some(fencing_epoch);
                         tracing::info!(
                             range = %self.range_uuid,
@@ -2614,7 +2705,9 @@ impl Promoter {
                     .count();
                 if let Some(source) = self.floor.clone().filter(|_| fenced >= majority) {
                     let set = self.recorded_replica_set.as_ref();
-                    let read = source.read(fencing_epoch, set).await;
+                    // Before the chain is read (#727): see `GrantHistory`.
+                    let answered = self.counted.clone().unwrap_or_default();
+                    let read = source.read(fencing_epoch, set, &answered).await;
                     match read {
                         // The same read says whether the range is known to have
                         // records, so the answers are weighed again (#727).
@@ -3063,6 +3156,7 @@ impl Promoter {
                 attestation: None,
             });
         }
+        let rivals = self.rivals(fencing_epoch);
         // PERSIST BEFORE EXPOSE (#449, review): the boundary goes into the
         // transition record — where the next promotion reads its floor —
         // before any client can observe it. A report that does not land is
@@ -3089,6 +3183,7 @@ impl Promoter {
                         fencing_epoch,
                         outcome,
                         committed_offset,
+                        rivals,
                         request_id,
                     });
                 }
@@ -3110,7 +3205,8 @@ impl Promoter {
         if attested {
             self.after_attested_promotion(fencing_epoch);
         }
-        self.publisher.promote(fencing_epoch, committed_offset);
+        self.publisher
+            .promote(fencing_epoch, committed_offset, &rivals);
         self.verified_epoch = Some(fencing_epoch);
         tracing::info!(range = %self.range_uuid, fencing_epoch, "range lease held");
         true
@@ -3259,6 +3355,8 @@ struct FloorScan {
     newest: Option<EstablishedPromotion>,
     /// What those pages say about the recorded replica set, if there is one.
     set: Option<SetHistory>,
+    /// Who was granted the epochs in them (#727).
+    grants: GrantHistory,
     complete: bool,
     /// The round its last page was read in; a completed scan is reused in
     /// that round and the next, no later.
@@ -3270,12 +3368,21 @@ struct FloorScan {
 trait FloorSource: Send + Sync {
     /// The highest boundary any earlier promotion of the range published;
     /// `None` when none has. `set` is the range's recorded replica set, for
-    /// [`Self::set_history`].
+    /// [`Self::set_history`], and `answered` the replicas whose answer to the
+    /// fence at `fencing_epoch` counted, for [`Self::grants`].
     async fn read(
         &self,
         fencing_epoch: u64,
         set: Option<&AdminRangeReplicaSetView>,
+        answered: &[Uuid],
     ) -> Result<Option<u64>, String>;
+
+    /// Who was granted the epochs before `fencing_epoch`, from the chain the
+    /// last successful `read` for it scanned (#727); `None` when no such read
+    /// completed, or this source does not say.
+    fn grants(&self, _fencing_epoch: u64) -> Option<GrantHistory> {
+        None
+    }
 
     /// What the chain the last successful `read` for `fencing_epoch` scanned
     /// says about the set it was given (#727); `None` when it was given none,
@@ -3327,6 +3434,7 @@ impl FloorSource for AdminFloorSource {
         &self,
         fencing_epoch: u64,
         set: Option<&AdminRangeReplicaSetView>,
+        answered: &[Uuid],
     ) -> Result<Option<u64>, String> {
         const PAGE: u16 = 256;
         let taken = self
@@ -3351,6 +3459,7 @@ impl FloorSource for AdminFloorSource {
                 floor: None,
                 newest: None,
                 set: set.map(SetHistory::new),
+                grants: GrantHistory::new(answered),
                 complete: false,
                 completed_in_round: None,
             },
@@ -3397,6 +3506,18 @@ impl FloorSource for AdminFloorSource {
                 break;
             }
             for view in &page.transitions {
+                // A newer grant ends this candidacy (#727). Its boundary is
+                // not one an earlier promotion published: taken for the floor,
+                // it would lift this candidate's own boundary to records no
+                // quorum was shown to hold.
+                if view.epoch_to > fencing_epoch {
+                    return Err(format!(
+                        "metadata has granted epoch {}; this candidate's epoch {fencing_epoch} \
+                         is over",
+                        view.epoch_to
+                    ));
+                }
+                scan.grants.note(view);
                 if let vtop_meta::TransitionOutcome::Reported {
                     outcome:
                         vtop_meta::PromotionOutcome::Established {
@@ -3443,6 +3564,15 @@ impl FloorSource for AdminFloorSource {
         let floor = scan.floor;
         keep(scan);
         Ok(floor)
+    }
+
+    fn grants(&self, fencing_epoch: u64) -> Option<GrantHistory> {
+        self.scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
+            .map(|scan| scan.grants.clone())
     }
 
     fn newest_established(&self, fencing_epoch: u64) -> Option<EstablishedPromotion> {
@@ -5583,7 +5713,7 @@ mod tests {
         let broker = Arc::new(test_broker(dir.path(), 4));
         let publisher = BrokerLeasePublisher::new(Arc::clone(&broker));
 
-        publisher.promote(5, None);
+        publisher.promote(5, None, &[]);
         assert_eq!(broker.held_fencing_epoch(), 5);
         let (epoch, live) = broker.meta_fencing_epoch().try_snapshot().unwrap();
         assert_eq!(epoch, 5);
@@ -5598,7 +5728,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let broker = Arc::new(test_broker(dir.path(), 4));
         let publisher = BrokerLeasePublisher::new(Arc::clone(&broker));
-        publisher.promote(5, None);
+        publisher.promote(5, None, &[]);
     }
 
     /// A stale promotion arriving late must not rewind the broker onto an
@@ -5609,8 +5739,8 @@ mod tests {
         let broker = Arc::new(test_broker(dir.path(), 4));
         let publisher = BrokerLeasePublisher::new(Arc::clone(&broker));
 
-        publisher.promote(7, None);
-        publisher.promote(5, None);
+        publisher.promote(7, None, &[]);
+        publisher.promote(5, None, &[]);
         assert_eq!(
             broker.held_fencing_epoch(),
             7,
@@ -5626,7 +5756,7 @@ mod tests {
         let broker = Arc::new(test_broker(dir.path(), 4));
         let publisher = BrokerLeasePublisher::new(Arc::clone(&broker));
 
-        publisher.promote(5, None);
+        publisher.promote(5, None, &[]);
         publisher.demote(5);
         let (_, live) = broker.meta_fencing_epoch().try_snapshot().unwrap();
         assert!(!live, "a demoted broker must not hold a live lease");
@@ -5648,7 +5778,7 @@ mod tests {
         let h = replicated_v2_harness();
         let publisher = BrokerLeasePublisher::new(Arc::clone(&h.leader));
 
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         assert_eq!(h.leader.held_fencing_epoch(), FENCING_EPOCH);
         assert_eq!(
             h.cluster_committed.get(),
@@ -5690,7 +5820,7 @@ mod tests {
         h.followers[0].set_online(false);
         h.followers[1].set_online(false);
 
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         let refused = publisher
             .try_publish_pending_boundary()
             .expect_err("no majority holds the marker, so nothing may publish");
@@ -5735,7 +5865,7 @@ mod tests {
         // Refused first: the driver must not give up.
         h.followers[0].set_online(false);
         h.followers[1].set_online(false);
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert_eq!(
             h.cluster_committed.get(),
@@ -5764,7 +5894,7 @@ mod tests {
         for follower in &h.followers {
             follower.adopt_fencing_epoch(FENCING_EPOCH + 1);
         }
-        publisher.promote(FENCING_EPOCH + 1, Some(1));
+        publisher.promote(FENCING_EPOCH + 1, Some(1), &[]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while publisher.pending_marker_epoch().is_some() && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -5791,11 +5921,11 @@ mod tests {
         let h = replicated_v2_harness();
         let publisher = BrokerLeasePublisher::new(Arc::clone(&h.leader));
 
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         assert_eq!(publisher.pending_marker_epoch(), Some(FENCING_EPOCH));
         publisher.suspend(FENCING_EPOCH);
         assert_eq!(publisher.pending_marker_epoch(), None);
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         assert_eq!(
             publisher.pending_marker_epoch(),
             Some(FENCING_EPOCH),
@@ -5832,7 +5962,7 @@ mod tests {
             )
         };
         assert!(!h.leader.boundary_pending());
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         assert!(h.leader.boundary_pending(), "the promotion raised the gate");
         match fetch(0).message {
             vtop_protocol::Message::Error(error) => assert_eq!(
@@ -5857,7 +5987,7 @@ mod tests {
         for follower in &h.followers {
             follower.adopt_fencing_epoch(FENCING_EPOCH + 1);
         }
-        publisher.promote(FENCING_EPOCH + 1, Some(1));
+        publisher.promote(FENCING_EPOCH + 1, Some(1), &[]);
         assert!(h.leader.boundary_pending());
         publisher.demote(FENCING_EPOCH + 1);
         assert!(!h.leader.boundary_pending());
@@ -5871,12 +6001,12 @@ mod tests {
         let h = replicated_v2_harness();
         let publisher = BrokerLeasePublisher::new(Arc::clone(&h.leader));
         h.meta.set(FENCING_EPOCH + 1);
-        publisher.promote(FENCING_EPOCH + 1, Some(0));
+        publisher.promote(FENCING_EPOCH + 1, Some(0), &[]);
         assert_eq!(publisher.pending_marker_epoch(), Some(FENCING_EPOCH + 1));
 
         // A reordered promotion at the older epoch: adoption is monotonic,
         // so the broker stays at the newer epoch and so does the marker.
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         assert_eq!(h.leader.held_fencing_epoch(), FENCING_EPOCH + 1);
         assert_eq!(
             publisher.pending_marker_epoch(),
@@ -5901,7 +6031,7 @@ mod tests {
             !h.leader.boundary_pending(),
             "a stale round must not leave the gate up once nothing is pending"
         );
-        publisher.promote(FENCING_EPOCH, Some(0));
+        publisher.promote(FENCING_EPOCH, Some(0), &[]);
         assert!(
             !h.leader.boundary_pending(),
             "a stale round after retirement restores the gate to nothing-pending"
@@ -5915,7 +6045,7 @@ mod tests {
     fn a_v1_range_keeps_the_pre_marker_publication_path() {
         let h = replicated_harness(false);
         let publisher = BrokerLeasePublisher::new(Arc::clone(&h.leader));
-        publisher.promote(FENCING_EPOCH, Some(3));
+        publisher.promote(FENCING_EPOCH, Some(3), &[]);
         assert_eq!(
             h.cluster_committed.get(),
             3,
@@ -5943,8 +6073,20 @@ mod tests {
     /// two in-process followers, a shared metadata view, starting fenced at
     /// an epoch below the one the tests promote to.
     fn replicated_harness(v2: bool) -> ReplicatedHarness {
+        replicated_harness_over(v2, |replicas, _| replicas)
+    }
+
+    /// The same with the leader's replica set, and its lease view, handed to
+    /// `wrap` first.
+    fn replicated_harness_over(
+        v2: bool,
+        wrap: impl FnOnce(
+            Arc<dyn vtop_broker::replication::ReplicaSet>,
+            vtop_broker::MetaFencingEpoch,
+        ) -> Arc<dyn vtop_broker::replication::ReplicaSet>,
+    ) -> ReplicatedHarness {
         use vtop_broker::replication::{
-            ClusterCommittedOffset, InProcessFollower, InProcessReplicaSet, ReplicaSet,
+            ClusterCommittedOffset, InProcessFollower, InProcessReplicaSet,
         };
         let range = vtop_protocol::RangeIdentity {
             topic: "events.v1".to_owned(),
@@ -6023,7 +6165,10 @@ mod tests {
             ));
             dirs.push(dir);
         }
-        let replica_set = Arc::new(InProcessReplicaSet::new(followers.clone()));
+        let replica_set = wrap(
+            Arc::new(InProcessReplicaSet::new(followers.clone())),
+            meta.clone(),
+        );
         let leader = Arc::new(
             LocalBroker::with_replication(
                 leader_segment,
@@ -6033,7 +6178,7 @@ mod tests {
                 meta.clone(),
                 leader_id,
                 Some(cluster_committed.clone()),
-                Some(replica_set as Arc<dyn ReplicaSet>),
+                Some(replica_set),
             )
             .unwrap(),
         );
@@ -7156,7 +7301,7 @@ mod tests {
 
         let first = {
             let _round = round.open(deadline);
-            source.read(9, None).await
+            source.read(700, None, &[]).await
         };
         assert!(
             first.is_err(),
@@ -7164,14 +7309,14 @@ mod tests {
         );
         let after_first = handler.asked.lock().unwrap().len();
         assert_eq!(
-            source.newest_established(9),
+            source.newest_established(700),
             None,
             "an unfinished scan names no newest promotion (#636 review)"
         );
 
         let second = {
             let _round = round.open(deadline);
-            source.read(9, None).await
+            source.read(700, None, &[]).await
         };
         assert_eq!(
             second,
@@ -7186,7 +7331,7 @@ mod tests {
         );
         assert!(!resumed.contains(&1), "{resumed:?}");
         assert_eq!(
-            source.newest_established(9),
+            source.newest_established(700),
             Some(EstablishedPromotion {
                 epoch: 600,
                 holder: Uuid::from_u128(1),
@@ -7195,7 +7340,7 @@ mod tests {
             "the finished scan names epoch 600's promotion, the newest established"
         );
         assert_eq!(
-            source.newest_established(10),
+            source.newest_established(701),
             None,
             "a scan read for another epoch says nothing about this one"
         );
@@ -7203,19 +7348,19 @@ mod tests {
         // Complete: reused within one round, so a scan that took the whole
         // round can still be verified in the next...
         let asked = handler.asked.lock().unwrap().len();
-        assert_eq!(source.read(9, None).await, Ok(Some(77)));
+        assert_eq!(source.read(700, None, &[]).await, Ok(Some(77)));
         assert_eq!(handler.asked.lock().unwrap().len(), asked);
         // ...and in the round right after it, the attempt it was read for...
         {
             let _round = round.open(deadline);
-            assert_eq!(source.read(9, None).await, Ok(Some(77)));
+            assert_eq!(source.read(700, None, &[]).await, Ok(Some(77)));
         }
         assert_eq!(handler.asked.lock().unwrap().len(), asked);
         // ...but not by a later retry, however soon: it is read again, since a
         // Pending or Refused record can still become Established (review).
         let _ = {
             let _round = round.open(deadline);
-            source.read(9, None).await
+            source.read(700, None, &[]).await
         };
         assert_eq!(
             handler.asked.lock().unwrap().get(asked),
@@ -7227,7 +7372,7 @@ mod tests {
         // A new epoch reads the chain afresh.
         let _ = {
             let _round = round.open(deadline);
-            source.read(10, None).await
+            source.read(701, None, &[]).await
         };
         assert_eq!(handler.asked.lock().unwrap()[asked], 1);
         serving.abort();
@@ -7248,72 +7393,89 @@ mod tests {
         const RANGE: Uuid = Uuid::from_u128(21);
         const LED: u64 = 7;
 
-        /// A range at `epochs` epochs under feature level `level`, all held by
-        /// `NODE`. It established a promotion under `LED`, and reported nothing
-        /// for any other.
-        fn led_once(level: u32, epochs: u64) -> Self {
+        /// A range nobody was granted yet, under feature level `level`.
+        fn new(level: u32, nodes: &[Uuid]) -> Self {
             let metadata = Self {
                 state: std::sync::Mutex::new(vtop_meta::MetaStateMachine::new()),
                 applied: std::sync::atomic::AtomicU64::new(0),
                 proposals: std::sync::atomic::AtomicUsize::new(0),
                 pages: std::sync::atomic::AtomicUsize::new(0),
             };
-            let mut request = 0x727_0000;
-            let mut apply = |command: &dyn Fn(CommandEnvelope) -> MetadataCommand| {
-                request += 1;
-                let response = metadata.apply(&command(CommandEnvelope {
-                    request_id: Uuid::from_u128(request),
-                    issued_at_ms: 0,
-                }));
-                assert!(
-                    !matches!(response, MetadataResponse::Rejected(_)),
-                    "request {request:#x}: {response:?}"
-                );
-            };
-            apply(&|env| MetadataCommand::RegisterNode {
-                env,
-                node_uuid: Self::NODE,
-                addr: "n1:9200".to_owned(),
-                expected_generation: None,
-            });
-            apply(&|env| MetadataCommand::CreateTopic {
+            for (index, node_uuid) in nodes.iter().copied().enumerate() {
+                metadata.accept(|env| MetadataCommand::RegisterNode {
+                    env,
+                    node_uuid,
+                    addr: format!("n{}:9200", index + 1),
+                    expected_generation: None,
+                });
+            }
+            metadata.accept(|env| MetadataCommand::CreateTopic {
                 env,
                 name: "events.v1".to_owned(),
                 topic_uuid: Self::TOPIC,
                 root_range_uuid: Self::RANGE,
             });
             // Nobody holds the range yet, so no data node has to report first.
-            apply(&|env| MetadataCommand::SetFeatureLevel {
+            metadata.accept(|env| MetadataCommand::SetFeatureLevel {
                 env,
                 feature_level: level,
             });
+            metadata
+        }
+
+        /// A range at `epochs` epochs under feature level `level`, all held by
+        /// `NODE`. It established a promotion under `LED`, and reported nothing
+        /// for any other.
+        fn led_once(level: u32, epochs: u64) -> Self {
+            let metadata = Self::new(level, &[Self::NODE]);
             for epoch in 1..=epochs {
-                apply(&|env| MetadataCommand::GrantRangeLease {
-                    env,
-                    topic_uuid: Self::TOPIC,
-                    range_uuid: Self::RANGE,
-                    holder_node_uuid: Self::NODE,
-                    expected_range_generation: epoch - 1,
-                });
+                metadata.grant(epoch, Self::NODE);
                 if epoch == Self::LED {
-                    apply(&|env| MetadataCommand::ReportPromotionOutcome {
-                        env,
-                        topic_uuid: Self::TOPIC,
-                        range_uuid: Self::RANGE,
-                        holder_node_uuid: Self::NODE,
-                        fencing_epoch: Self::LED,
-                        outcome: vtop_meta::PromotionOutcome::Established {
-                            boundary_offset: Some(77),
-                            sealed_prefix_end: None,
-                            quorum: Vec::new(),
-                            votes: 0,
-                            required: 0,
-                            attestation: None,
-                        },
-                    });
+                    metadata.establish(epoch, Self::NODE, 77);
                 }
             }
             metadata
+        }
+
+        fn grant(&self, epoch: u64, holder_node_uuid: Uuid) {
+            self.accept(|env| MetadataCommand::GrantRangeLease {
+                env,
+                topic_uuid: Self::TOPIC,
+                range_uuid: Self::RANGE,
+                holder_node_uuid,
+                expected_range_generation: epoch - 1,
+            });
+        }
+
+        fn establish(&self, fencing_epoch: u64, holder_node_uuid: Uuid, boundary: u64) {
+            self.accept(|env| MetadataCommand::ReportPromotionOutcome {
+                env,
+                topic_uuid: Self::TOPIC,
+                range_uuid: Self::RANGE,
+                holder_node_uuid,
+                fencing_epoch,
+                outcome: vtop_meta::PromotionOutcome::Established {
+                    boundary_offset: Some(boundary),
+                    sealed_prefix_end: None,
+                    quorum: Vec::new(),
+                    votes: 0,
+                    required: 0,
+                    attestation: None,
+                },
+            });
+        }
+
+        fn accept(&self, command: impl FnOnce(CommandEnvelope) -> MetadataCommand) {
+            let request =
+                0x727_0001 + self.applied.load(std::sync::atomic::Ordering::Relaxed) as u128;
+            let response = self.apply(&command(CommandEnvelope {
+                request_id: Uuid::from_u128(request),
+                issued_at_ms: 0,
+            }));
+            assert!(
+                !matches!(response, MetadataResponse::Rejected(_)),
+                "request {request:#x}: {response:?}"
+            );
         }
 
         fn apply(&self, command: &MetadataCommand) -> MetadataResponse {
@@ -7405,7 +7567,7 @@ mod tests {
                 rpc_deadline: Duration::from_secs(60),
                 scan: std::sync::Mutex::new(None),
             };
-            let floor = source.read(EPOCHS, None).await.unwrap();
+            let floor = source.read(EPOCHS, None, &[]).await.unwrap();
             let newest = source.newest_established(EPOCHS);
             let pages = admin.pages.load(std::sync::atomic::Ordering::Relaxed);
             (floor, newest, pages)
@@ -7473,6 +7635,7 @@ mod tests {
             &self,
             _fencing_epoch: u64,
             _set: Option<&AdminRangeReplicaSetView>,
+            _answered: &[Uuid],
         ) -> Result<Option<u64>, String> {
             self.read_after_probes
                 .lock()
@@ -7523,6 +7686,8 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         promoted: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
+        /// The rivals of each promotion, in the same order (#727).
+        rivals: std::sync::Mutex<Vec<Vec<Rival>>>,
         demoted: std::sync::Mutex<Vec<u64>>,
         suspended: std::sync::Mutex<Vec<u64>>,
         /// Every call that changes what a follower takes writes under, in
@@ -7578,8 +7743,9 @@ mod tests {
         fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
             self.called("holder", fencing_epoch, Some(holder));
         }
-        fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+        fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
             self.called("promote", fencing_epoch, None);
+            self.rivals.lock().unwrap().push(rivals.to_vec());
             self.promoted
                 .lock()
                 .unwrap()
@@ -7619,6 +7785,9 @@ mod tests {
         }
         fn replication_factor(&self) -> usize {
             self.factor
+        }
+        fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
+            Vec::new()
         }
         fn members(&self) -> Option<Vec<Uuid>> {
             self.members.clone()
@@ -7914,6 +8083,9 @@ mod tests {
                 *self.budget.lock().unwrap() = Some(budget);
                 tokio::time::sleep(budget).await;
                 vec![at(1, Some(10)), at(2, Some(10)), at(3, None)]
+            }
+            fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
+                Vec::new()
             }
             fn replication_factor(&self) -> usize {
                 3
@@ -8336,6 +8508,18 @@ mod tests {
         Arc<vtop_broker::replication::InProcessFollower>,
         vtop_broker::MetaFencingEpoch,
     ) {
+        lineage_replica_at(dir, node, LINEAGE_OLD_EPOCH, records)
+    }
+
+    fn lineage_replica_at(
+        dir: &std::path::Path,
+        node: Uuid,
+        epoch: u64,
+        records: u64,
+    ) -> (
+        Arc<vtop_broker::replication::InProcessFollower>,
+        vtop_broker::MetaFencingEpoch,
+    ) {
         let range = lineage_range();
         let segment = vtop_log::ActiveSegment::create(
             dir.join("range.active"),
@@ -8354,14 +8538,14 @@ mod tests {
             vtop_log::SegmentConfig::default(),
         )
         .unwrap();
-        let meta = vtop_broker::MetaFencingEpoch::new(LINEAGE_OLD_EPOCH);
+        let meta = vtop_broker::MetaFencingEpoch::new(epoch);
         let replica = Arc::new(
             vtop_broker::replication::InProcessFollower::new(
                 node,
                 segment,
                 vtop_broker::ProducerEpochJournal::open(dir.join("epochs")).unwrap(),
                 range.clone(),
-                LINEAGE_OLD_EPOCH,
+                epoch,
                 meta.clone(),
                 vtop_broker::replication::ClusterCommittedOffset::new(0),
             )
@@ -8371,7 +8555,7 @@ mod tests {
             vtop_broker::fencing_epochs::FencingEpochJournal::open(dir.join("fencing-epochs"))
                 .unwrap(),
         );
-        append_lineage_records(&replica, LINEAGE_OLD_EPOCH, 0..records);
+        append_lineage_records(&replica, epoch, 0..records);
         (replica, meta)
     }
 
@@ -8439,16 +8623,13 @@ mod tests {
     /// Serve `replica` on the replica plane; the address it listens on.
     async fn serve_replica(
         material: vtop_broker::replication::ReplicaTlsMaterial,
-        replica: Arc<vtop_broker::replication::InProcessFollower>,
+        replica: Arc<dyn vtop_broker::replication::ReplicaPeerHandler>,
     ) -> (std::net::SocketAddr, tokio::sync::oneshot::Sender<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = vtop_broker::replication::ReplicaPeerServer::new(
-            material,
-            replica.node_id(),
-            replica as Arc<dyn vtop_broker::replication::ReplicaPeerHandler>,
-        )
-        .unwrap();
+        let node_id = replica.node_id();
+        let server =
+            vtop_broker::replication::ReplicaPeerServer::new(material, node_id, replica).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _ = server.serve(listener, stopped).await;
@@ -8542,6 +8723,43 @@ mod tests {
         assert_eq!(again.replicas.len(), 3, "{again:?}");
     }
 
+    /// #727 through the REAL probe: a promotion is told the history of every
+    /// replica it fenced, its own included, and of no other round. Without them
+    /// no epoch could be ruled out, and every new leader would wait.
+    #[tokio::test]
+    async fn the_real_probe_returns_the_histories_its_fences_brought() {
+        let candidate_dir = tempfile::tempdir().unwrap();
+        let (candidate, _) = lineage_replica(candidate_dir.path(), Uuid::from_u128(1), 10);
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (follower, meta) = lineage_replica(follower_dir.path(), Uuid::from_u128(2), 7);
+        meta.set(LINEAGE_NEW_EPOCH);
+        let view = Arc::clone(&candidate) as Arc<dyn CandidateLocalView>;
+        let (probe, _stop) = one_reachable_follower(view, follower).await;
+        assert_eq!(probe.histories(LINEAGE_NEW_EPOCH), [], "nobody was asked");
+        probe.probe(LINEAGE_NEW_EPOCH).await;
+        let brought: Vec<_> = probe
+            .histories(LINEAGE_NEW_EPOCH)
+            .iter()
+            .map(|history| {
+                (
+                    history.node_id.as_u128(),
+                    history.next_offset,
+                    history.owns_a_record_of(LINEAGE_OLD_EPOCH),
+                )
+            })
+            .collect();
+        assert_eq!(
+            brought,
+            [(1, 10, true), (2, 7, true)],
+            "replica 3 was not reached"
+        );
+        assert_eq!(
+            probe.histories(LINEAGE_NEW_EPOCH + 1),
+            [],
+            "they speak for the epoch they were fenced at"
+        );
+    }
+
     /// #727 through the REAL peek: what wakes a waiting candidate. Replica 2
     /// is served, replica 3's port is closed, and replica 4 accepts and never
     /// says a word. The answers that come are told apart from the ones that
@@ -8562,7 +8780,7 @@ mod tests {
 
         let (client_material, server_material) =
             lineage_tls(Uuid::from_u128(1), follower.node_id());
-        let (served, _stop) = serve_replica(server_material, Arc::clone(&follower)).await;
+        let (served, _stop) = serve_replica(server_material, follower.clone()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let wordless = listener.local_addr().unwrap();
         let silent = tokio::spawn(async move {
@@ -9381,6 +9599,7 @@ mod tests {
             &self,
             _fencing_epoch: u64,
             _set: Option<&AdminRangeReplicaSetView>,
+            _answered: &[Uuid],
         ) -> Result<Option<u64>, String> {
             Ok(None)
         }
@@ -9624,6 +9843,9 @@ mod tests {
         fn replication_factor(&self) -> usize {
             self.0.replication_factor()
         }
+        fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
+            Vec::new()
+        }
         fn adopt_attested_history(&self, _fencing_epoch: u64) -> Result<bool, String> {
             Err("no space left on device".to_owned())
         }
@@ -9775,6 +9997,7 @@ mod tests {
             &self,
             _fencing_epoch: u64,
             _set: Option<&AdminRangeReplicaSetView>,
+            _answered: &[Uuid],
         ) -> Result<Option<u64>, String> {
             Ok(Some(10))
         }
@@ -10698,19 +10921,9 @@ mod tests {
             AdminHandler::init(consensus.as_ref(), vec![1])
                 .await
                 .unwrap();
-            let harness = |listener: tokio::net::TcpListener| {
-                let server = vtop_meta::AdminServer::plaintext(
-                    Arc::clone(&consensus) as Arc<dyn vtop_meta::AdminHandler>,
-                    vtop_meta::transport::AdminAuthorizer::permissive(),
-                )
-                .unwrap();
-                tokio::spawn(async move {
-                    let _ = server.serve(listener).await;
-                })
-            };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = listener.local_addr().unwrap();
-            let serving = harness(listener);
+            let serving = Self::serve(&consensus, listener);
             let this = Self {
                 _meta_dir: meta_dir,
                 consensus,
@@ -10747,6 +10960,31 @@ mod tests {
                 "{created:?}"
             );
             this
+        }
+
+        fn serve(
+            consensus: &Arc<vtop_meta::OpenraftConsensus>,
+            listener: tokio::net::TcpListener,
+        ) -> tokio::task::JoinHandle<()> {
+            let server = vtop_meta::AdminServer::plaintext(
+                Arc::clone(consensus) as Arc<dyn vtop_meta::AdminHandler>,
+                vtop_meta::transport::AdminAuthorizer::permissive(),
+            )
+            .unwrap();
+            tokio::spawn(async move {
+                let _ = server.serve(listener).await;
+            })
+        }
+
+        fn admin(&self) -> AdminClient {
+            AdminClient::plaintext(vec![vtop_meta::AdminCandidate {
+                node_id: Some(vtop_meta::MetaNodeId(1)),
+                endpoint: self.endpoint,
+                host: None,
+                server_name: String::new(),
+                plaintext: true,
+            }])
+            .unwrap()
         }
 
         /// Propose through the leader, retrying while it is elected.
@@ -10793,16 +11031,8 @@ mod tests {
         ) {
             let broker = Arc::new(test_broker(self.dirs[index].path(), 0));
             broker.meta_fencing_epoch().suspend(0);
-            let admin = AdminClient::plaintext(vec![vtop_meta::AdminCandidate {
-                node_id: Some(vtop_meta::MetaNodeId(1)),
-                endpoint: self.endpoint,
-                host: None,
-                server_name: String::new(),
-                plaintext: true,
-            }])
-            .unwrap();
             let agent = LeaseAgent::new(
-                admin,
+                self.admin(),
                 config,
                 node_uuid,
                 self.topic_uuid,
@@ -11161,5 +11391,608 @@ mod tests {
             late_ms < duration_ms(config.lease_duration).unwrap() as i64,
             "C took the range {late_ms} ms after B's lease lapsed"
         );
+    }
+
+    /// What a leader inherits (#727): which older epochs may hold a record it
+    /// does not know of, from metadata's own state machine to the broker.
+    mod inherited {
+        use super::*;
+        use vtop_broker::fencing_epochs::EpochStart;
+        use vtop_broker::replication::{ReplicaQuorumResult, ReplicaSet};
+
+        const A: Uuid = Uuid::from_u128(1);
+        const B: Uuid = Uuid::from_u128(2);
+        const C: Uuid = Uuid::from_u128(3);
+        const D: Uuid = Uuid::from_u128(4);
+
+        fn granted(holders: &[Uuid]) -> Arc<MetadataOf> {
+            let metadata = MetadataOf::new(vtop_meta::SUPPORTED_FEATURE_LEVEL, &[A, B, C, D]);
+            for (epoch, holder) in (1..).zip(holders) {
+                metadata.grant(epoch, *holder);
+            }
+            Arc::new(metadata)
+        }
+
+        fn chain_of(metadata: &Arc<MetadataOf>, round: &RoundClock) -> Arc<AdminFloorSource> {
+            Arc::new(AdminFloorSource {
+                admin: Arc::clone(metadata) as Arc<dyn LeaseMetadata>,
+                topic_uuid: MetadataOf::TOPIC,
+                range_uuid: MetadataOf::RANGE,
+                round: round.clone(),
+                rpc_deadline: Duration::from_secs(5),
+                scan: std::sync::Mutex::new(None),
+            })
+        }
+
+        /// A replica whose log is epoch 1's from offset 0 on.
+        fn of_epoch_1(node_id: Uuid, fencing_epoch: u64) -> FencedHistory {
+            FencedHistory {
+                node_id,
+                fencing_epoch,
+                epoch_starts: vec![EpochStart {
+                    epoch: 1,
+                    start_offset: 0,
+                }],
+                next_offset: 5,
+            }
+        }
+
+        /// The fixed answers, with the histories that came with them.
+        struct WithHistories(Arc<FixedProbe>, Vec<FencedHistory>);
+
+        #[async_trait::async_trait]
+        impl QuorumProbe for WithHistories {
+            async fn probe(&self, fencing_epoch: u64) -> Vec<crate::promotion::ReplicaProbe> {
+                self.0.probe(fencing_epoch).await
+            }
+            fn replication_factor(&self) -> usize {
+                self.0.replication_factor()
+            }
+            fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
+                self.1.clone()
+            }
+        }
+
+        /// Safety, with four members. A finished scan is used again in the next
+        /// round. B answered only then, so what it established after the scan
+        /// is not in it, and "never established" proves nothing about it.
+        #[tokio::test]
+        async fn a_replica_that_answers_after_the_chain_was_read_is_a_rival() {
+            let metadata = granted(&[A, B, A]);
+            let round = RoundClock::default();
+            let source = chain_of(&metadata, &round);
+            {
+                let _round = round.open(Duration::from_secs(5));
+                source.read(3, None, &[A, C, D]).await.unwrap();
+            }
+            metadata.establish(2, B, 5);
+            {
+                let _round = round.open(Duration::from_secs(5));
+                source.read(3, None, &[A, B, C, D]).await.unwrap();
+            }
+            assert_eq!(
+                metadata.pages.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "the case is gone: the second round read the chain again"
+            );
+            let four = CountedSet {
+                configured_size: 4,
+                recorded: None,
+            };
+            let histories = [A, B, C, D].map(|node| of_epoch_1(node, 3));
+            let of_scan = |source: &AdminFloorSource| {
+                rivals(A, 3, four, source.grants(3).as_ref(), &histories)
+            };
+            assert_eq!(
+                of_scan(&source),
+                vec![Rival {
+                    epoch: 2,
+                    holder: Some(B),
+                    history_rules_out: false,
+                }],
+                "B's epoch was ruled out by a chain read before B answered"
+            );
+
+            // Had B answered first, and not been established, nothing waits.
+            let metadata = granted(&[A, B, A]);
+            let source = chain_of(&metadata, &round);
+            source.read(3, None, &[A, B, C, D]).await.unwrap();
+            assert_eq!(of_scan(&source), vec![]);
+        }
+
+        /// Safety: a chain that already holds a newer grant ends the round. The
+        /// newer leader's boundary, 9, is no floor of this one: B and C were
+        /// shown to hold 5 records, and lifting the boundary to 9 would show
+        /// four that are on A alone.
+        #[tokio::test]
+        async fn a_newer_grant_ends_the_round() {
+            let metadata = granted(&[A, B, A, B]);
+            metadata.establish(4, B, 9);
+            let recorder = Arc::new(Recorder::default());
+            let mut verifier = promoter(
+                recorder.clone(),
+                Some(fixed(
+                    vec![at(1, Some(9)), at(2, Some(5)), at(3, Some(5))],
+                    3,
+                )),
+            );
+            verifier.floor = Some(chain_of(&metadata, &RoundClock::default()));
+            let held = verifier.ensure(3).await;
+            assert_eq!(
+                recorder.promoted.lock().unwrap().as_slice(),
+                &[],
+                "epoch 3 was over"
+            );
+            assert!(!held);
+            assert_eq!(recorder.reported_count(), 0);
+
+            // The same candidate at the newest epoch is promoted.
+            metadata.grant(5, A);
+            assert!(verifier.ensure(5).await);
+        }
+
+        /// Safety: a report whose answer was lost is sent again next round, and
+        /// the promotion it then allows still names the rivals of the round
+        /// that verified it. No other round looks for them.
+        #[tokio::test]
+        async fn an_unanswered_report_keeps_its_rivals() {
+            let metadata = granted(&[A, B, A]);
+            let recorder = Arc::new(Recorder::default());
+            let refuse = |refused| {
+                recorder
+                    .refuse_reports
+                    .store(refused, std::sync::atomic::Ordering::SeqCst);
+            };
+            let answers = fixed(vec![at(1, Some(5)), at(2, None), at(3, Some(5))], 3);
+            let mut verifier = promoter(
+                recorder.clone(),
+                Some(Arc::new(WithHistories(
+                    answers.clone(),
+                    vec![of_epoch_1(A, 3), of_epoch_1(C, 3)],
+                ))),
+            );
+            verifier.floor = Some(chain_of(&metadata, &RoundClock::default()));
+            refuse(true);
+            assert!(!verifier.ensure(3).await, "the report was not answered");
+            refuse(false);
+            assert!(verifier.ensure(3).await);
+            assert_eq!(
+                answers.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the case is gone: the second round verified afresh"
+            );
+            assert_eq!(
+                recorder.rivals.lock().unwrap().as_slice(),
+                &[vec![Rival {
+                    epoch: 2,
+                    holder: Some(B),
+                    history_rules_out: true,
+                }]]
+            );
+        }
+
+        /// Followers that acknowledge nothing. Notes how the lease view stands
+        /// each time the rule asks for histories.
+        struct Asked {
+            meta: vtop_broker::MetaFencingEpoch,
+            views: Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
+        }
+
+        impl ReplicaSet for Asked {
+            fn replication_factor(&self) -> usize {
+                3
+            }
+            fn replicate_append_batch(
+                &self,
+                _requests: &[vtop_protocol::ReplicaAppendRequest],
+                _leader_committed_offset: u64,
+            ) -> ReplicaQuorumResult {
+                ReplicaQuorumResult {
+                    follower_acks: 0,
+                    replication_factor: 3,
+                }
+            }
+            fn propagate_committed_hwm(&self, _update: &vtop_protocol::CommittedHwmUpdate) {}
+            fn follower_histories(&self) -> Vec<FencedHistory> {
+                self.views.lock().unwrap().push(self.meta.published());
+                Vec::new()
+            }
+        }
+
+        /// A v1 promotion that may not show the boundary it counted. Safety: the
+        /// mark stays, and reads are stopped before the lease is live, or one in
+        /// between would be answered as if the log ended at the mark. Liveness:
+        /// the node stays ready (readiness looks at `boundary_pending`), since
+        /// the write that ends the wait has to reach it, and the gauge is 1.
+        #[test]
+        fn a_v1_promotion_stops_reads_before_the_lease_is_live() {
+            let views = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let h = replicated_harness_over(false, |_, meta| {
+                Arc::new(Asked {
+                    meta,
+                    views: Arc::clone(&views),
+                })
+            });
+            // One record of the epoch before, on this leader's disk.
+            h.leader.handle(
+                vtop_protocol::Role::Producer,
+                vtop_protocol::WireFrame {
+                    request_id: 1,
+                    stream_id: 1,
+                    message: vtop_protocol::Message::ProduceRequest(
+                        vtop_protocol::ProduceRequest {
+                            range: h.leader.range().clone(),
+                            fencing_epoch: FENCING_EPOCH - 1,
+                            producer_id: Uuid::from_u128(0xBB),
+                            producer_epoch: 1,
+                            first_sequence: 0,
+                            durability: vtop_protocol::Durability::Quorum,
+                            records: vec![vtop_protocol::ProduceRecord {
+                                timestamp_millis: 1_000,
+                                key: b"k".to_vec(),
+                                value: b"r".to_vec(),
+                            }],
+                        },
+                    ),
+                },
+            );
+            assert_eq!(h.leader.local_offsets(), (1, 1));
+            let publisher = BrokerLeasePublisher::new(Arc::clone(&h.leader));
+            let rival = Rival {
+                epoch: FENCING_EPOCH - 1,
+                holder: Some(Uuid::from_u128(0xA2)),
+                history_rules_out: true,
+            };
+            publisher.promote(FENCING_EPOCH, Some(1), &[rival]);
+            assert_eq!(
+                views.lock().unwrap().as_slice(),
+                &[(FENCING_EPOCH - 1, true)],
+                "the boundary was judged with the lease live"
+            );
+            assert_eq!(h.meta.published(), (FENCING_EPOCH, true));
+            assert_eq!(h.cluster_committed.get(), 0, "the boundary was shown");
+            assert!(h.leader.inherited_unproven());
+            assert!(!h.leader.boundary_pending(), "the node reports not ready");
+            let gauge =
+                |broker: &LocalBroker| crate::observe::ReplicaObservation::boundary_pending(broker);
+            assert!(gauge(&h.leader), "vtop_broker_boundary_pending is 0");
+
+            publisher.demote(FENCING_EPOCH);
+            assert!(!gauge(&h.leader), "a follower waits for nothing");
+        }
+    }
+
+    /// The mark a promotion sends on a range nobody writes to (#727), with the
+    /// follower's lease watcher, the metadata node, the replica plane and its
+    /// TLS sessions all real. A mark has no answer, so the follower's refusals
+    /// are read where it gives them.
+    mod quiet_range {
+        use super::*;
+        use crate::lease_watcher::{FollowerLeasePublisher, LeaseWatcher, LeaseWatcherConfig};
+        use vtop_broker::replication::{
+            FlowControlConfig, InProcessFollower, LeaderLineage, NetworkFollowerConfig,
+            NetworkedReplicaSet, ReplicaPeerHandler,
+        };
+        use vtop_protocol::{
+            CommittedHwmUpdate, ErrorCode, RangeIdentity, ReplicaAppendRequest,
+            ReplicaAppendResponse, ReplicaEpochStart, ReplicaFenceResponse, ReplicaStatusResponse,
+        };
+
+        type Refusal = (ErrorCode, String);
+
+        const RECORDS: u64 = 3;
+        /// More than two repeats of a mark that was not taken.
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        /// The follower's plane, and what it answered.
+        struct Follower {
+            inner: Arc<InProcessFollower>,
+            fences: std::sync::Mutex<Vec<Result<u64, String>>>,
+            marks: std::sync::Mutex<Vec<Result<u64, String>>>,
+        }
+
+        impl Follower {
+            fn fences(&self) -> Vec<Result<u64, String>> {
+                self.fences.lock().unwrap().clone()
+            }
+            fn marks(&self) -> Vec<Result<u64, String>> {
+                self.marks.lock().unwrap().clone()
+            }
+            fn mark(&self) -> u64 {
+                self.inner.cluster_committed().get()
+            }
+        }
+
+        impl ReplicaPeerHandler for Follower {
+            fn node_id(&self) -> Uuid {
+                self.inner.node_id()
+            }
+            fn apply_append(
+                &self,
+                peer: Option<Uuid>,
+                request: &ReplicaAppendRequest,
+            ) -> Result<ReplicaAppendResponse, Refusal> {
+                ReplicaPeerHandler::apply_append(self.inner.as_ref(), peer, request)
+            }
+            fn apply_append_batch(
+                &self,
+                peer: Option<Uuid>,
+                requests: &[ReplicaAppendRequest],
+            ) -> Result<ReplicaAppendResponse, Refusal> {
+                ReplicaPeerHandler::apply_append_batch(self.inner.as_ref(), peer, requests)
+            }
+            fn observe_hwm(
+                &self,
+                peer: Option<Uuid>,
+                update: &CommittedHwmUpdate,
+            ) -> Result<(), Refusal> {
+                let answer = ReplicaPeerHandler::observe_hwm(self.inner.as_ref(), peer, update);
+                self.marks.lock().unwrap().push(match &answer {
+                    Ok(()) => Ok(update.committed_high_watermark),
+                    Err((_, message)) => Err(message.clone()),
+                });
+                answer
+            }
+            fn status(&self, range: &RangeIdentity) -> Result<ReplicaStatusResponse, Refusal> {
+                ReplicaPeerHandler::status(self.inner.as_ref(), range)
+            }
+            fn epoch_history(
+                &self,
+                range: &RangeIdentity,
+            ) -> Result<Vec<ReplicaEpochStart>, Refusal> {
+                ReplicaPeerHandler::epoch_history(self.inner.as_ref(), range)
+            }
+            fn fence(
+                &self,
+                peer: Option<Uuid>,
+                range: &RangeIdentity,
+                epoch: u64,
+                leader: &[vtop_broker::fencing_epochs::EpochStart],
+            ) -> Result<ReplicaFenceResponse, Refusal> {
+                let answer =
+                    ReplicaPeerHandler::fence(self.inner.as_ref(), peer, range, epoch, leader);
+                self.fences.lock().unwrap().push(match &answer {
+                    Ok(_) => Ok(epoch),
+                    Err((_, message)) => Err(message.clone()),
+                });
+                answer
+            }
+        }
+
+        async fn within(limit: Duration, holds: impl Fn() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + limit;
+            while !holds() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            true
+        }
+
+        /// Two replicas hold the same three records of epoch 1. Node A has just
+        /// been granted epoch 2, no mark ever reached node B, and nobody writes.
+        struct QuietRange {
+            metadata: LeaseRaceHarness,
+            leader: Arc<LocalBroker>,
+            _replicas: Arc<NetworkedReplicaSet>,
+            follower: Arc<Follower>,
+            /// B's view of the lease, which only its watcher moves.
+            view: vtop_broker::MetaFencingEpoch,
+            stop_watching: tokio::sync::watch::Sender<bool>,
+            _serving: tokio::sync::oneshot::Sender<()>,
+        }
+
+        impl QuietRange {
+            async fn start() -> Self {
+                let metadata = LeaseRaceHarness::start().await;
+                for epoch in 1..=2 {
+                    if epoch > 1 {
+                        metadata
+                            .propose(MetadataCommand::ReleaseRangeLease {
+                                env: envelope(),
+                                topic_uuid: metadata.topic_uuid,
+                                range_uuid: metadata.range_uuid,
+                                expected_fencing_epoch: epoch - 1,
+                            })
+                            .await;
+                    }
+                    let granted = metadata
+                        .propose(MetadataCommand::AcquireRangeLease {
+                            env: envelope(),
+                            topic_uuid: metadata.topic_uuid,
+                            range_uuid: metadata.range_uuid,
+                            holder_node_uuid: RACE_A,
+                            // A grant and a release each move it on.
+                            expected_range_generation: 2 * (epoch - 1),
+                            lease_duration_ms: 120_000,
+                        })
+                        .await;
+                    assert!(
+                        matches!(granted, MetadataResponse::LeaseGranted { fencing_epoch }
+                            if fencing_epoch == epoch),
+                        "{granted:?}"
+                    );
+                }
+
+                let (replica, view) =
+                    lineage_replica_at(metadata.dirs[1].path(), RACE_B, 1, RECORDS);
+                let follower = Arc::new(Follower {
+                    inner: replica,
+                    fences: std::sync::Mutex::default(),
+                    marks: std::sync::Mutex::default(),
+                });
+                let (ours, theirs) = lineage_tls(RACE_A, RACE_B);
+                let plane = Arc::clone(&follower) as Arc<dyn ReplicaPeerHandler>;
+                let (addr, serving) = serve_replica(theirs, plane).await;
+
+                let dir = metadata.dirs[0].path();
+                drop(lineage_replica_at(dir, RACE_A, 1, RECORDS));
+                let replicas = Arc::new(
+                    NetworkedReplicaSet::start_on_handle(
+                        tokio::runtime::Handle::current(),
+                        vec![NetworkFollowerConfig {
+                            node_id: RACE_B,
+                            addr,
+                            host: None,
+                            server_name: "replica".to_owned(),
+                        }],
+                        ours,
+                        FlowControlConfig {
+                            reconnect_backoff: Duration::from_millis(20),
+                            ..FlowControlConfig::default()
+                        },
+                    )
+                    .unwrap(),
+                );
+                let leader =
+                    Arc::new(
+                        LocalBroker::with_replication(
+                            vtop_log::ActiveSegment::recover(dir.join("range.active")).unwrap(),
+                            vtop_broker::ProducerEpochJournal::open(dir.join("epochs")).unwrap(),
+                            lineage_range(),
+                            1,
+                            vtop_broker::MetaFencingEpoch::new(1),
+                            RACE_A,
+                            Some(vtop_broker::replication::ClusterCommittedOffset::new(0)),
+                            Some(Arc::clone(&replicas)
+                                as Arc<dyn vtop_broker::replication::ReplicaSet>),
+                        )
+                        .unwrap(),
+                    );
+                leader.set_fencing_epoch_journal(
+                    vtop_broker::fencing_epochs::FencingEpochJournal::open(
+                        dir.join("fencing-epochs"),
+                    )
+                    .unwrap(),
+                );
+                leader.meta_fencing_epoch().clear_lease(1);
+                assert!(leader.adopt_fencing_epoch(2));
+                assert!(replicas.reconcile_followers_against(
+                    Arc::downgrade(&leader) as std::sync::Weak<dyn LeaderLineage>
+                ));
+                Self {
+                    metadata,
+                    leader,
+                    _replicas: replicas,
+                    follower,
+                    view,
+                    stop_watching: tokio::sync::watch::channel(false).0,
+                    _serving: serving,
+                }
+            }
+
+            /// Start B's lease watcher.
+            fn watch(&self) {
+                let watcher = LeaseWatcher::new(
+                    self.metadata.admin(),
+                    self.metadata.topic_uuid,
+                    self.metadata.range_uuid,
+                    LeaseWatcherConfig {
+                        poll_interval: Duration::from_millis(50),
+                        request_timeout: Duration::from_secs(5),
+                    },
+                    Arc::new(FollowerLeasePublisher::new(Arc::clone(
+                        &self.follower.inner,
+                    ))),
+                    None,
+                )
+                .unwrap();
+                tokio::spawn(watcher.run(self.stop_watching.subscribe()));
+            }
+
+            fn promote(&self) {
+                BrokerLeasePublisher::new(Arc::clone(&self.leader)).promote(2, Some(RECORDS), &[]);
+                assert_eq!(self.leader.cluster_committed().unwrap().get(), RECORDS);
+            }
+        }
+
+        /// Liveness: the leader is promoted before the follower has read the
+        /// grant. The follower refuses its fence, so there is no session, and
+        /// the first one after the watcher's read brings the mark.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_that_reads_the_grant_after_the_promotion_gets_the_mark() {
+            let range = QuietRange::start().await;
+            range.promote();
+            let follower = &range.follower;
+            assert!(
+                within(PATIENCE, || follower.fences().iter().any(Result::is_err)).await,
+                "the case is gone, the follower refused no fence: {:?}",
+                follower.fences()
+            );
+            assert_eq!(follower.marks(), [], "a mark went out over no session");
+
+            range.watch();
+            assert!(
+                within(PATIENCE, || follower.mark() == RECORDS).await,
+                "mark {} instead of {RECORDS} after {PATIENCE:?}; fences {:?}, marks {:?}",
+                follower.mark(),
+                follower.fences(),
+                follower.marks()
+            );
+            let _ = range.stop_watching.send(true);
+        }
+
+        /// Liveness: the follower is fenced at the epoch and then loses sight
+        /// of the metadata tier, so it refuses the mark. Once its watcher reads
+        /// again the mark is sent again, over the session it has.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_follower_that_lost_sight_of_metadata_gets_the_mark_it_refused() {
+            let mut range = QuietRange::start().await;
+            range.watch();
+            let follower = Arc::clone(&range.follower);
+            // The sessions open once the lease is live, which is before the
+            // mark is announced. Hold the promotion there. A replica set that
+            // is given its leader drops the first session once, so wait until
+            // there is a session and no new one opens.
+            range.leader.meta_fencing_epoch().set(2);
+            let mut fences = 0;
+            let deadline = std::time::Instant::now() + PATIENCE;
+            loop {
+                let now = follower.fences().iter().filter(|f| f == &&Ok(2)).count();
+                if now > 0 && now == fences {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no settled session: {:?}",
+                    follower.fences()
+                );
+                fences = now;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+
+            range.metadata.serving.abort();
+            assert!(
+                within(PATIENCE, || range.view.published() == (2, false)).await,
+                "the watcher still reads: {:?}",
+                range.view.published()
+            );
+            range.promote();
+            assert!(
+                within(PATIENCE, || follower.marks().iter().any(Result::is_err)).await,
+                "the case is gone, no mark was refused: {:?}",
+                follower.marks()
+            );
+            assert_eq!(follower.mark(), 0);
+
+            let listener = tokio::net::TcpListener::bind(range.metadata.endpoint)
+                .await
+                .unwrap();
+            range.metadata.serving = LeaseRaceHarness::serve(&range.metadata.consensus, listener);
+            assert!(
+                within(PATIENCE, || follower.mark() == RECORDS).await,
+                "mark {} instead of {RECORDS}, refused once and never sent again: {:?}",
+                follower.mark(),
+                follower.marks()
+            );
+            let after = follower.fences();
+            assert_eq!(
+                after.iter().filter(|fence| fence == &&Ok(2)).count(),
+                fences,
+                "the session was reopened for it: {after:?}"
+            );
+            let _ = range.stop_watching.send(true);
+        }
     }
 }

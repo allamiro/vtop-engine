@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use uuid::Uuid;
+use vtop_broker::inherited::{InheritedNews, InheritedWait, Rival};
 use vtop_broker::replication::{
     ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderSegmentTransferHandler,
     NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler, ReplicaPeerServer, ReplicaSet,
@@ -431,10 +432,13 @@ impl RangeCreation {
 /// repaired, #402's stated residual — still starts at zero, because a floor
 /// nobody recorded cannot be invented.
 fn leader_cluster_cell(data_dir: &Path) -> ClusterCommittedOffset {
-    ClusterCommittedOffset::new(
-        vtop_broker::committed_floor::CommittedFloorFile::open(data_dir.join("committed-floor"))
-            .floor(),
-    )
+    ClusterCommittedOffset::new(committed_floor(data_dir).floor())
+}
+
+/// The file a replica keeps the mark in, as a follower and, when it stops, as
+/// a leader (#727).
+fn committed_floor(data_dir: &Path) -> vtop_broker::committed_floor::CommittedFloorFile {
+    vtop_broker::committed_floor::CommittedFloorFile::open(data_dir.join("committed-floor"))
 }
 
 /// The broker-side name of the format a set's tail is in.
@@ -1831,7 +1835,10 @@ async fn run_leader(
         )
         .map_err(|error| error.to_string())?,
     );
-    retry_history_writes(&broker);
+    if replicated {
+        broker.set_committed_floor(committed_floor(&config.data_dir));
+    }
+    tend_leader(&broker);
     // Every follower session opens reconciled against this leader's history
     // (#641), so a deposed leader that missed the election discards what it
     // wrote under its old epoch before it acks anything. After the journal:
@@ -2814,13 +2821,11 @@ async fn run_candidate(
     let build_follower =
         |set: SegmentSet, epochs: ProducerEpochJournal| -> Result<Arc<InProcessFollower>, String> {
             // Reopened on every role flip, deliberately: the leading phase's
-            // broker holds its own committed cell — untouched by #240's
-            // floor, see `vtop_broker::committed_floor` — so this file is
-            // the only continuity the truncation guard has across a
-            // demotion. Reopening is one read of a 52-byte file.
-            let committed_floor = vtop_broker::committed_floor::CommittedFloorFile::open(
-                config.data_dir.join("committed-floor"),
-            );
+            // broker holds its own committed cell, and stored it here when it
+            // was quiesced (#727), so this file is the only continuity the
+            // truncation guard has across a demotion. Reopening is one read
+            // of a 104-byte file.
+            let committed_floor = committed_floor(&config.data_dir);
             let follower = Arc::new(
                 InProcessFollower::new(
                     config.node_uuid,
@@ -2956,9 +2961,9 @@ async fn run_candidate(
                 if changed.is_err() {
                     break;
                 }
-                let verdict = *verdict_rx.borrow();
+                let verdict = verdict_rx.borrow().clone();
                 match (&phase, verdict) {
-                    (Phase::Following(_), RoleVerdict::Lead { fencing_epoch, committed_offset }) => {
+                    (Phase::Following(_), RoleVerdict::Lead { fencing_epoch, committed_offset, rivals }) => {
                         role_flag.store(2, std::sync::atomic::Ordering::Relaxed);
                         switching.transitioning();
                         // The cached probe verdict belongs to the role that
@@ -3158,6 +3163,7 @@ async fn run_candidate(
                                 as Arc<dyn crate::lease_agent::LeasePublisher>,
                             fencing_epoch,
                             committed_offset,
+                            &rivals,
                         ) {
                             if let Err(error) = built.broker.quiesce() {
                                 eprintln!(
@@ -3229,7 +3235,7 @@ async fn run_candidate(
                         };
                     }
                     (Phase::Leading { broker, publisher: leader_publisher, .. },
-                     RoleVerdict::Lead { fencing_epoch, committed_offset }) => {
+                     RoleVerdict::Lead { fencing_epoch, committed_offset, rivals }) => {
                         // Re-promotion at a new epoch (a re-grant after a
                         // suspension) completes against the standing leader —
                         // through the SAME atomic handoff as a fresh build
@@ -3248,6 +3254,7 @@ async fn run_candidate(
                                 as Arc<dyn crate::lease_agent::LeasePublisher>,
                             fencing_epoch,
                             committed_offset,
+                            &rivals,
                         );
                     }
                     (Phase::Leading { .. }, RoleVerdict::Follow) => {
@@ -3750,31 +3757,97 @@ enum Phase {
     Transitioning,
 }
 
-/// How often a leader looks whether its epoch history waits for the disk.
-const HISTORY_RETRY: Duration = Duration::from_secs(1);
+/// How often a leader looks after what a range nobody writes to leaves undone.
+const TEND_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Retry an epoch-history write the disk refused for as long as `broker`
-/// lives (#727). Every produce retries it too, and so does a follower's lease
-/// watcher. A leader nobody writes to has neither, and would stay refused,
-/// with its alert firing, long after there is room again. One atomic load a
-/// second while nothing is owed. It holds the broker only for the try, so it
-/// keeps no demoted leader alive.
-pub(crate) fn retry_history_writes(broker: &Arc<LocalBroker>) {
+/// Look after what a write would settle, for as long as `broker` lives (#727):
+/// an epoch-history write the disk refused, and a boundary a v1 promotion may
+/// not show yet. A leader nobody writes to would stay refused, with its alert
+/// firing, long after there is room again or the other node is back. Two
+/// atomic loads and an uncontended lock a second while nothing is owed. It
+/// holds the broker only for the try, so it keeps no demoted leader alive.
+pub(crate) fn tend_leader(broker: &Arc<LocalBroker>) {
     let broker = Arc::downgrade(broker);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(HISTORY_RETRY).await;
+            tokio::time::sleep(TEND_INTERVAL).await;
             let Some(broker) = broker.upgrade() else {
                 return;
             };
+            let waits = broker.inherited_unproven();
             if broker.epoch_history_write_pending() {
-                let retry = tokio::task::spawn_blocking(move || broker.retry_epoch_history_write());
+                let owed = Arc::clone(&broker);
+                let retry = tokio::task::spawn_blocking(move || owed.retry_epoch_history_write());
                 // Still waiting, or the runtime is going down: either way the
                 // next round, if there is one, finds out.
                 let _ = retry.await;
             }
+            let range = broker.range().clone();
+            let tend = move || broker.tend_inherited(std::time::Instant::now());
+            // While a boundary waits this takes the lease view, which an
+            // append holds through its fsync: off the runtime then.
+            let news = if waits {
+                tokio::task::spawn_blocking(tend).await.ok().flatten()
+            } else {
+                tend()
+            };
+            if let Some(news) = news {
+                report_inherited(&range, news);
+            }
         }
     });
+}
+
+fn report_inherited(range: &RangeIdentity, news: InheritedNews) {
+    match news {
+        InheritedNews::Settled {
+            fencing_epoch,
+            mark,
+        } => tracing::info!(
+            range = %range.range_id,
+            topic = %range.topic,
+            fencing_epoch,
+            mark,
+            "the records this leader inherited are committed; reads go on to the end of the log \
+             again"
+        ),
+        InheritedNews::Waiting(wait) => {
+            let inherited_epoch = named_or_unknown(wait.inherited_epoch);
+            let rival_epoch = named_or_unknown(wait.rival.map(|rival| rival.epoch));
+            let rival_node = named_or_unknown(wait.rival.and_then(|rival| rival.holder));
+            tracing::warn!(
+                range = %range.range_id,
+                topic = %range.topic,
+                fencing_epoch = wait.fencing_epoch,
+                mark = wait.mark,
+                offset = wait.offset,
+                reads_wait = wait.reads_wait,
+                %inherited_epoch,
+                %rival_epoch,
+                %rival_node,
+                "records an older epoch wrote are on a quorum, but another leader may have \
+                 written others at the same offsets, so they are not acknowledged yet, and not \
+                 shown if reads_wait is true. No record is lost. Any new record on this range \
+                 ends the wait. {} If nobody writes to the topic, produce one record to it \
+                 (runbook: Promotion boundary stuck)",
+                what_a_return_does(&wait)
+            );
+        }
+    }
+}
+
+/// What the operator may expect from starting `rival_node` again.
+fn what_a_return_does(wait: &InheritedWait) -> &'static str {
+    if wait.a_return_can_end_it {
+        "So does the return of rival_node, if it wrote nothing there, unless this line then \
+         names another node."
+    } else {
+        "Nothing else does, the return of a node included."
+    }
+}
+
+fn named_or_unknown<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
 }
 
 /// A task that must not outlive its owner: aborted on drop, so a driver
@@ -3929,7 +4002,8 @@ async fn build_leader_phase(
         )
         .map_err(|error| error.to_string())?,
     );
-    retry_history_writes(&broker);
+    broker.set_committed_floor(committed_floor(&config.data_dir));
+    tend_leader(&broker);
     // As in `run_leader` (#641): sessions open reconciled against this
     // leader. Until the supervisor adopts the granted epoch the broker holds
     // none, and its sessions wait for it rather than fence at nothing.
@@ -4435,8 +4509,8 @@ struct FollowerObservationAdapter {
 }
 
 impl crate::lease_agent::LeasePublisher for FollowerObservationAdapter {
-    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
-        self.inner.promote(fencing_epoch, committed_offset);
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
+        self.inner.promote(fencing_epoch, committed_offset, rivals);
     }
 
     fn demote(&self, fencing_epoch: u64) {
@@ -4444,7 +4518,7 @@ impl crate::lease_agent::LeasePublisher for FollowerObservationAdapter {
         // grant to serve under. It can also be this node's own last epoch,
         // given back after a leader build that failed. The view knows its
         // holder too, so nobody may write under it (R8).
-        self.inner.promote(fencing_epoch, None);
+        self.inner.promote(fencing_epoch, None, &[]);
     }
 
     fn suspend(&self, fencing_epoch: u64) {
@@ -4453,7 +4527,7 @@ impl crate::lease_agent::LeasePublisher for FollowerObservationAdapter {
 }
 
 /// What the lease agent decided, as the supervisor consumes it (#284).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RoleVerdict {
     /// Startup: no verdict yet; the candidate begins as a follower.
     Undecided,
@@ -4462,6 +4536,7 @@ enum RoleVerdict {
     Lead {
         fencing_epoch: u64,
         committed_offset: Option<u64>,
+        rivals: Vec<Rival>,
     },
     /// The agent does not hold the range.
     Follow,
@@ -4484,11 +4559,12 @@ struct LeadingDemoteAdapter {
 }
 
 impl crate::lease_agent::LeasePublisher for LeadingDemoteAdapter {
-    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
         crate::lease_agent::LeasePublisher::promote(
             self.inner.as_ref(),
             fencing_epoch,
             committed_offset,
+            rivals,
         );
     }
 
@@ -4574,6 +4650,7 @@ impl CandidateLeasePublisher {
         target: Arc<dyn crate::lease_agent::LeasePublisher>,
         fencing_epoch: u64,
         committed_offset: Option<u64>,
+        rivals: &[Rival],
     ) -> bool {
         let mut guard = self
             .target
@@ -4590,14 +4667,14 @@ impl CandidateLeasePublisher {
         {
             return false;
         }
-        target.promote(fencing_epoch, committed_offset);
+        target.promote(fencing_epoch, committed_offset, rivals);
         *guard = Some(target);
         true
     }
 }
 
 impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
-    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
         // Under the SAME lock `complete_promotion` holds (review): recorded
         // outside it, a newer grant's watermark could land between an older
         // completion's check and its install, and the stale build would
@@ -4615,6 +4692,7 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         let _ = self.verdicts.send(RoleVerdict::Lead {
             fencing_epoch,
             committed_offset,
+            rivals: rivals.to_vec(),
         });
     }
 
@@ -4671,6 +4749,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
     }
 }
 
+#[cfg(test)]
+mod inherited_report_tests;
 #[cfg(test)]
 mod lease_holder_tests;
 #[cfg(test)]
@@ -5647,7 +5727,7 @@ mod tests {
             promoted: std::sync::Mutex<Vec<u64>>,
         }
         impl LeasePublisher for Target {
-            fn promote(&self, fencing_epoch: u64, _committed_offset: Option<u64>) {
+            fn promote(&self, fencing_epoch: u64, _: Option<u64>, _: &[Rival]) {
                 self.promoted.lock().unwrap().push(fencing_epoch);
             }
             fn demote(&self, fencing_epoch: u64) {
@@ -5662,12 +5742,18 @@ mod tests {
             std::sync::Arc::clone(&target) as std::sync::Arc<dyn LeasePublisher>
         ));
 
-        publisher.promote(7, Some(41));
+        let rival = Rival {
+            epoch: 5,
+            holder: Some(Uuid::from_u128(2)),
+            history_rules_out: true,
+        };
+        publisher.promote(7, Some(41), &[rival]);
         assert_eq!(
             *verdict_rx.borrow(),
             RoleVerdict::Lead {
                 fencing_epoch: 7,
-                committed_offset: Some(41)
+                committed_offset: Some(41),
+                rivals: vec![rival],
             },
             "a promotion is recorded for the supervisor to complete"
         );
@@ -5694,7 +5780,8 @@ mod tests {
             !publisher.complete_promotion(
                 std::sync::Arc::clone(&stale) as std::sync::Arc<dyn LeasePublisher>,
                 7,
-                Some(41)
+                Some(41),
+                &[]
             ),
             "a completion at or below the demoted ceiling must be refused"
         );
@@ -5710,7 +5797,8 @@ mod tests {
             publisher.complete_promotion(
                 std::sync::Arc::clone(&fresh) as std::sync::Arc<dyn LeasePublisher>,
                 8,
-                Some(41)
+                Some(41),
+                &[]
             ),
             "a grant above the ceiling completes"
         );
@@ -5729,14 +5817,15 @@ mod tests {
         // Suspend-then-regrant never raises the finished ceiling, so the
         // recorded watermark must refuse a build for a superseded grant:
         // epoch 10 was recorded while the build for 9 was still in flight.
-        publisher.promote(9, Some(41));
-        publisher.promote(10, Some(41));
+        publisher.promote(9, Some(41), &[]);
+        publisher.promote(10, Some(41), &[]);
         let superseded = std::sync::Arc::new(Target::default());
         assert!(
             !publisher.complete_promotion(
                 std::sync::Arc::clone(&superseded) as std::sync::Arc<dyn LeasePublisher>,
                 9,
-                Some(41)
+                Some(41),
+                &[]
             ),
             "a completion below the recorded watermark is superseded and must be refused"
         );
@@ -5749,7 +5838,8 @@ mod tests {
             publisher.complete_promotion(
                 std::sync::Arc::clone(&latest) as std::sync::Arc<dyn LeasePublisher>,
                 10,
-                Some(41)
+                Some(41),
+                &[]
             ),
             "the latest recorded grant completes"
         );
@@ -5785,7 +5875,7 @@ mod tests {
                 &broker,
             ))),
         };
-        adapter.promote(1, None);
+        adapter.promote(1, None, &[]);
         assert_eq!(
             meta.try_snapshot(),
             Some((1, true)),

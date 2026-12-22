@@ -34,7 +34,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
-use vtop_broker::fencing_epochs::FencingEpochJournal;
+use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
+use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::replication::{held_epoch_in, ClusterCommittedOffset, InProcessFollower};
 use vtop_broker::{MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::{Env, OpenMode};
@@ -51,6 +52,8 @@ use vtop_meta::{
     TransitionOutcome, TransportResult, WireLogId, SUPPORTED_FEATURE_LEVEL,
 };
 use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPLICA_EPOCH_STARTS};
+
+mod inherited_records;
 
 const SEED: u64 = 0x5eed_0727;
 const DATA_DIR: &str = "/node";
@@ -324,6 +327,8 @@ struct Plane {
     /// Whether the host of a replica that is down drops packets, so asking
     /// it takes all the time there is, instead of refusing the connection.
     hosts_drop: Arc<AtomicBool>,
+    /// What the last probe's fences brought back.
+    histories: Mutex<Vec<FencedHistory>>,
 }
 
 impl Plane {
@@ -368,6 +373,16 @@ impl QuorumProbe for Plane {
             Some(committed) => own.next_offset().max(committed),
             None => u64::MAX,
         };
+        let brought = |node: usize, epoch_starts: &[EpochStart], next_offset: u64| FencedHistory {
+            node_id: node_id(node),
+            fencing_epoch,
+            epoch_starts: epoch_starts.to_vec(),
+            next_offset,
+        };
+        let mut histories = Vec::new();
+        if vote.is_some() {
+            histories.push(brought(self.me, &history, own.next_offset()));
+        }
         let mut answers = vec![ReplicaProbe {
             node_id: node_id(self.me),
             local_committed_offset: vote,
@@ -382,6 +397,9 @@ impl QuorumProbe for Plane {
             let fenced = up(&self.replicas, node).map(|replica| {
                 replica.fence_sent_by(Some(node_id(self.me)), fencing_epoch, &history)
             });
+            if let Some(Ok(outcome)) = &fenced {
+                histories.push(brought(node, &outcome.epoch_starts, outcome.next_offset));
+            }
             answers.push(match fenced {
                 Some(Ok(outcome)) => ReplicaProbe {
                     node_id: node_id(node),
@@ -399,7 +417,12 @@ impl QuorumProbe for Plane {
                 None => absent(node, None),
             });
         }
+        *self.histories.lock().unwrap() = histories;
         answers
+    }
+
+    fn histories(&self, _fencing_epoch: u64) -> Vec<FencedHistory> {
+        self.histories.lock().unwrap().clone()
     }
 
     async fn probe_within(&self, fencing_epoch: u64, budget: Duration) -> Vec<ReplicaProbe> {
@@ -494,7 +517,7 @@ impl Publisher {
 }
 
 impl LeasePublisher for Publisher {
-    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, _: &[Rival]) {
         self.follow(fencing_epoch);
         self.led.lock().unwrap().push(Led {
             node: self.node,
@@ -611,6 +634,7 @@ impl Cluster {
             members: self.members.clone(),
             replicas: Arc::clone(&self.replicas),
             hosts_drop: Arc::clone(&self.hosts_drop),
+            histories: Mutex::default(),
         };
         self.start_agent(node, Some(Arc::new(probe)));
     }
