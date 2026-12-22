@@ -548,9 +548,11 @@ range has no leader left to report it.
 
 ## VtopRangeShortOfReplicas
 
-**What it means.** The range has a leader, but the leader has had no
+**What it means.** The range has a leader, but the leader has had no lasting
 replication stream to so many followers for 5 minutes that no replica is left
-to spare. A write needs a majority of the replica set, the leader included.
+to spare. A follower that connects and is dropped again and again counts as
+missing. One that is gaining on the leader does not, although the range is
+short of it until it has caught up. A write needs a majority of the replica set, the leader included.
 With three replicas this fires when one follower is gone; with five, when two
 are. The next replica to fail stops writes. If that replica is the leader, the
 range may be left without one.
@@ -569,13 +571,15 @@ where `vtop_broker_lease_active` is 1) names the follower by node UUID.
 | [VtopEpochHistoryBroken](#vtopepochhistorybroken) names it | It answers without a history, so no leader connects it | Free its disk, then repair it. It never recovers by itself |
 | The leader logs that it `refused a catch-up append`, again and again | It refuses the records it is missing, and stays behind | Rebuild it ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
 | `vtop_broker_follower_below_catch_up_horizon` is 1 for it | Retention reclaimed the records it lacks | Rebuild it with `vtopctl node repair` ([Replication health](../../observability/README.md#replication-health)) |
+| `vtop_broker_follower_connected` goes back and forth between 0 and 1 for it | It is dropped at each append, and stays behind | See [VtopFollowerDisconnected](#vtopfollowerdisconnected) before you rebuild it |
 | None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
 
 **When it is safe to ignore.** During planned work on one replica, for as long
 as you intend it to be down. Do not take a second replica of the range down
 until this alert has cleared.
 
-**When it clears by itself.** When the follower reconnects. It also clears when
+**When it clears by itself.** When the follower stays connected, or starts to
+gain on the leader. It also clears when
 the range loses its leader, because no leader is left to report it. Check that
 [VtopPromotionsRefused](#vtoppromotionsrefused) is not firing before you treat
 a cleared alert as good news.

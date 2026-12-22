@@ -358,8 +358,8 @@ groups:
       #     fewer the alert fires during a catch-up of over 2 minutes;
       #   - the 90 seconds, shorter than the hold, clear a follower soon after
       #     such a catch-up, when its share of the 10 minutes is still low.
-      # The next rule pages when no replica is left to spare. It reads the
-      # gauge's last value, so a follower that flaps can keep it quiet.
+      # The next rule pages, on the same condition, when no replica is left to
+      # spare.
       - alert: VtopFollowerDisconnected
         expr: |
           min by (follower) (
@@ -387,8 +387,12 @@ groups:
 
       # A leader with no follower to spare: losing one more stops the range.
       # A write needs a majority of the replica set, the leader included, so
-      # with F followers configured and C connected the range survives another
-      # loss only while C > (F + 1) / 2. Three replicas: fires with one
+      # with F followers configured and M of them missing the range survives
+      # another loss only while M < (F - 1) / 2. A follower is missing when
+      # VtopFollowerDisconnected would name it (the same expression: a follower
+      # that flaps is missing, one that is gaining on the leader is not, or a
+      # range could stay short for days behind a scrape that met it connected).
+      # Three replicas: fires with one
       # follower gone; five: with two gone. A set of two never has one to
       # spare, so it fires only when its follower is gone. The follower series
       # carry no topic or range (one node serves one range); the join takes
@@ -403,13 +407,23 @@ groups:
             (vtop_broker_lease_active == 1)
             * on (job, instance) group_left ()
             (
-              count by (job, instance) (vtop_broker_follower_connected)
-              - sum by (job, instance) (vtop_broker_follower_connected)
-            )
-            and on (job, instance)
-            (
-              2 * sum by (job, instance) (vtop_broker_follower_connected)
-              <= count by (job, instance) (vtop_broker_follower_connected) + 1
+              sum by (job, instance) (
+                1 - clamp_max(
+                  vtop_broker_follower_connected
+                  * (
+                    min_over_time(vtop_broker_follower_connected[90s])
+                    + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5)
+                    > bool 0
+                  )
+                  + (
+                    (delta(vtop_broker_follower_lag_records[1m]) < bool 0)
+                    or vtop_broker_follower_connected * 0
+                  ),
+                  1
+                )
+              )
+              >= on (job, instance)
+              (count by (job, instance) (vtop_broker_follower_connected) - 1) / 2
             )
           ) > 0
         for: 5m
@@ -417,7 +431,7 @@ groups:
           severity: page
         annotations:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) is one failure from losing its write quorum"
-          description: "The range's leader has had no replication stream to {{ $value }} of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+          description: "The range's leader has had no lasting replication stream to {{ $value }} of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 
       # Replicas refusing promotion after promotion: the range has no leader.

@@ -847,7 +847,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 478m
     alertname: VtopRangeShortOfReplicas
@@ -859,7 +859,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 490m
     alertname: VtopRangeShortOfReplicas
@@ -871,7 +871,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
     alertname: VtopRangeShortOfReplicas
@@ -883,7 +883,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
     alertname: VtopPromotionsRefused
@@ -1385,7 +1385,7 @@ tests:
         range: r5b
       exp_annotations:
         summary: "Range r5b (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 2 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 2 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
     - exp_labels:
         severity: page
@@ -1394,7 +1394,7 @@ tests:
         range: r2b
       exp_annotations:
         summary: "Range r2b (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopPromotionsRefused: fires for want of replicas too, across scrape gaps and a restart of the refusing node"
   interval: 1m
@@ -1577,7 +1577,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopFollowerDisconnected
@@ -1609,7 +1609,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no replication stream to 1 of its followers for 5 minutes. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopFollowerDisconnected: fires with replicas to spare, when VtopRangeShortOfReplicas does not"
   interval: 1m
@@ -1683,7 +1683,7 @@ tests:
   - eval_time: 40m
     alertname: VtopFollowerDisconnected
     exp_alerts: []
-- name: "VtopFollowerDisconnected: fires for a follower that is connected for a moment and refused, again and again"
+- name: "A follower that is connected for a moment and refused, again and again: the ticket and the page fire"
   interval: 15s
   input_series:
   # node-3's log is longer than the leader's and cannot be cut back. Its catch-up
@@ -1793,7 +1793,85 @@ tests:
   - eval_time: 55m
     alertname: VtopFollowerDisconnected
     exp_alerts: []
-- name: "VtopFollowerDisconnected: quiet for a short reconnect, a restart and a change of leader"
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 26m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 27m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 28m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 39m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 42m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 50m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 55m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+- name: "A short reconnect, a restart and a change of leader: neither the ticket nor the page"
   interval: 15s
   input_series:
   # node-2 misses one scrape at minute 10, and restarts for 105 seconds at 20.
@@ -1918,7 +1996,106 @@ tests:
   - eval_time: 59m
     alertname: VtopFollowerDisconnected
     exp_alerts: []
-- name: "VtopFollowerDisconnected: quiet while a slow catch-up gains on the leader, fires when it stalls"
+  - eval_time: 10m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 22m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 23m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 24m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 27m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 28m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 29m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 36m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 37m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 38m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 39m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 41m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 42m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 43m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 44m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 59m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+- name: "A slow catch-up: neither the ticket nor the page while it gains on the leader, both when it stalls"
   interval: 15s
   input_series:
   # Both followers go down for 45 seconds at minute 10 and are then caught up
@@ -2099,6 +2276,96 @@ tests:
         summary: "Follower node-3 is disconnected from its leader"
         description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 10m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 19m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 23m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 24m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 30m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 40m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 59m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
   interval: 1m
   input_series:
