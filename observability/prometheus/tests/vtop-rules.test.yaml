@@ -721,6 +721,256 @@ tests:
   - eval_time: 45m
     alertname: VtopStateStoreWritesSlow
     exp_alerts: []
+- name: 'VtopMetaRaftStopped: one scrape of a node on its way out is enough, and it clears once the node is back'
+  interval: 1m
+  input_series:
+  # Scraped once at 0, gone while its disk is full, then started again.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x4 0 _x3 1x20'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+  - eval_time: 8m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+  - eval_time: 16m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+- name: 'VtopMetaRaftStopped: keeps firing for an older node that stays up with a stopped core'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x4 0x60'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+- name: 'VtopMetaRaftStopped: quiet while every core runs, and when a node goes away without a 0'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  # Stopped in order, or killed: no sample at 0.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x5 _x25'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+- name: 'VtopMetaVoterMissing: a voter that ended without a scrape at 0, until it is back'
+  interval: 1m
+  input_series:
+  # The third voter ends between two scrapes at minute 5 and is back at 30.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x45'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x45'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x4 stale _x24 1x15'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x45'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x45'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x4 stale _x24 3x15'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+  - eval_time: 29m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+  - eval_time: 31m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+- name: 'VtopMetaVoterMissing: an older node that stays up with a stopped core is missing too'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x4 0x25'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x30'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+- name: 'VtopMetaVoterMissing: a learner that is catching up does not stand in for a voter'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-4:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-4:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-4:9500",state="learner"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+- name: 'VtopMetaVoterMissing: quiet through a rolling restart'
+  interval: 1m
+  input_series:
+  # Two minutes each; the next voter stops as the last one comes back.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x2 stale _ 1x25'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x4 stale _ 1x23'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x6 stale _ 1x21'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x2 stale _ 3x25'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x4 stale _ 3x23'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x6 stale _ 3x21'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 28m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+- name: 'VtopMetaVoterMissing: quiet before init, beside a learner, and beside a node removed from the group'
+  interval: 1m
+  input_series:
+  # meta-4 is a learner of a whole group; meta-5 was removed from it when it
+  # had five voters and still reports that; the second job waits for `init`.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-4:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-5:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-4:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-5:9500"}
+    values: '5x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-3:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-4:9500",state="learner"}
+    values: '1x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-5:9500",state="learner"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-new",instance="new-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_voters{job="vtop-new",instance="new-1:9500"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-new",instance="new-1:9500",state="learner"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
 - name: 'VtopEpochHistoryBroken: fires when a replica''s epoch history breaks'
   interval: 1m
   input_series:
