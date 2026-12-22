@@ -2320,6 +2320,81 @@ replicas: []
             "the refusal must point a not-yet-created range at the YAML path, got: {error}"
         );
     }
+
+    fn reconfigure_records(directory: &std::path::Path) -> Result<i32, String> {
+        reconfigure_range(
+            directory,
+            vtop_log::RollThresholds {
+                max_segment_records: Some(200),
+                ..Default::default()
+            },
+            false,
+        )
+    }
+
+    fn files_in(directory: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), std::fs::read(entry.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A data node takes the lock file for a repair that was cut short, and
+    /// does not start. So a refusal must not leave one where the node has yet
+    /// to create its range, or to finish creating it (#727).
+    #[test]
+    fn a_refused_reconfigure_range_leaves_no_lock_where_a_first_start_is_due() {
+        let whole = tempfile::tempdir().unwrap();
+        drop(create_range(whole.path()));
+        let name = format!("{}.active", vtop_log::segment_stem(0));
+        let header = std::fs::read(whole.path().join(&name)).unwrap();
+
+        // What a first start leaves when it is cut short: a part of the first
+        // segment's header, or all of it without the commit boundary.
+        for left in [None, Some(0), Some(header.len() / 2), Some(header.len())] {
+            let directory = tempfile::tempdir().unwrap();
+            if let Some(cut) = left {
+                std::fs::write(directory.path().join(&name), &header[..cut]).unwrap();
+            }
+            let before = files_in(directory.path());
+            let error = reconfigure_records(directory.path())
+                .expect_err("there is no range whose thresholds could change");
+            assert_eq!(
+                files_in(directory.path()),
+                before,
+                "first segment cut at {left:?}: {error}"
+            );
+            let expected = if left.is_some() {
+                "Start the node"
+            } else {
+                "node YAML"
+            };
+            assert!(error.contains(expected), "cut at {left:?}: {error}");
+        }
+    }
+
+    /// A lock that was there before can come from a real repair, so it stays.
+    #[test]
+    fn a_refused_reconfigure_range_keeps_a_lock_it_did_not_create() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = std::fs::File::create(directory.path().join(LOCK_FILE)).unwrap();
+        let before = files_in(directory.path());
+
+        // While the repair runs, the command says so.
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        let error = reconfigure_records(directory.path()).expect_err("a repair holds the lock");
+        assert!(error.contains("already running"), "{error}");
+        assert_eq!(files_in(directory.path()), before);
+
+        // After it stopped, there is still no range, and its lock is evidence.
+        drop(lock);
+        let error = reconfigure_records(directory.path()).expect_err("there is no range");
+        assert!(error.contains("no range found"), "{error}");
+        assert_eq!(files_in(directory.path()), before);
+    }
 }
 
 #[cfg(test)]
