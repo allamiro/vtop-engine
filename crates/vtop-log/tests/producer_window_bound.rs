@@ -196,3 +196,71 @@ fn a_retry_is_answered_from_the_producers_newest_records_across_its_epochs() {
     let mut tail = ActiveSegment::recover_in(&env, &second).unwrap();
     check(&mut tail, "after a restart past the roll");
 }
+
+/// Sharing the window takes nothing from the epoch in use: with an older epoch
+/// behind it, it still answers a retry of a record 65,535 behind its newest,
+/// before and after a restart, a roll, and a restart past the roll. Only what
+/// the old epoch left is given up for it.
+#[test]
+fn the_epoch_in_use_keeps_a_full_window_after_an_epoch_change() {
+    const OLD: u64 = 1_000;
+
+    fn check(tail: &mut ActiveSegment, when: &str) {
+        for sequence in [0, 1, PRODUCER_SEQUENCE_WINDOW - 1] {
+            assert_eq!(
+                tail.append(record(2, sequence), Durability::Buffered)
+                    .unwrap(),
+                AppendOutcome::Duplicate {
+                    offset: OLD + sequence
+                },
+                "sequence {sequence} {when}"
+            );
+        }
+        let mut other = record(2, 0);
+        other.value = b"other content".to_vec();
+        let conflict = tail.append(other, Durability::Buffered);
+        assert!(
+            matches!(conflict, Err(LogError::SequenceConflict { .. })),
+            "{when}: {conflict:?}"
+        );
+        for sequence in [0, OLD - 1] {
+            let old = tail.append(record(1, sequence), Durability::Buffered);
+            assert!(
+                matches!(old, Err(LogError::SequenceBelowWindow { .. })),
+                "epoch 1 sequence {sequence} {when}: {old:?}"
+            );
+        }
+        let never_used = tail.append(record(0, 0), Durability::Buffered);
+        assert!(
+            matches!(never_used, Err(LogError::ProducerFenced { .. })),
+            "{when}: {never_used:?}"
+        );
+    }
+
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(ROOT));
+    let env = sim.env(SEED);
+    let first = Path::new(ROOT).join(format!("{}.active", segment_stem(0)));
+    let mut tail =
+        ActiveSegment::create_v2_in(&env, &first, descriptor(), config(1_000_000)).unwrap();
+    for (epoch, count) in [(1, OLD), (2, PRODUCER_SEQUENCE_WINDOW)] {
+        for start in (0..count).step_by(GROUP as usize) {
+            let group: Vec<_> = (start..(start + GROUP).min(count))
+                .map(|sequence| record(epoch, sequence))
+                .collect();
+            tail.append_group(&group, Durability::Buffered).unwrap();
+        }
+    }
+    tail.commit().unwrap();
+    check(&mut tail, "while it runs");
+    drop(tail);
+    let mut tail = ActiveSegment::recover_in(&env, &first).unwrap();
+    check(&mut tail, "after a restart");
+    let (_, mut successor) = vtop_log::roll_in(&env, tail, Uuid::from_u128(5)).unwrap();
+    check(&mut successor, "after a roll");
+    drop(successor);
+    let stem = segment_stem(OLD + PRODUCER_SEQUENCE_WINDOW);
+    let second = Path::new(ROOT).join(format!("{stem}.active"));
+    let mut tail = ActiveSegment::recover_in(&env, &second).unwrap();
+    check(&mut tail, "after a restart past the roll");
+}
