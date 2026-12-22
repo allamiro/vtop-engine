@@ -94,22 +94,12 @@ before it may have died after such a failure. It is one file of at most 64 KiB
 (4,096 entries), written and fsynced. A change of role in a running node skips
 it when the file is known to be whole, so a failover does not pay for it.
 
-<<<<<<< HEAD
 One file is still read back without being written again: the record of a
 dispute, `fencing-epochs.kept-dispute`. If its fsync fails, and the node then
 changes role in the same process or restarts, the record counts as written. A
 power loss after that can lose it. The next session with a leader starts with a
 fence, which compares the histories again and records the same dispute before
 the replica takes a record. This was so before v0.12.2 too.
-||||||| c7f43642
-`vtopctl node repair` rebuilds the range directory, history included, from
-a replica whose history is intact. It is always safe and needs an operator.
-=======
-`vtopctl node repair --seal-tail` rebuilds the range directory, history
-included, from the range's leader. Only the leader serves a repair; a follower
-refuses it, even when its own history is intact. It is always safe and needs
-an operator.
->>>>>>> origin/main
 
 A `fencing-epochs.rewrite` or `fencing-epochs.leader.rewrite` left by a crash
 is harmless. It is never read, and the next rewrite replaces it.

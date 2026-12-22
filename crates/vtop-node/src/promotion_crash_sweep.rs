@@ -144,18 +144,11 @@
 // A node is an index into the cluster, `NAMES` and the trace arrays at once.
 #![allow(clippy::needless_range_loop)]
 
-<<<<<<< HEAD
 use crate::data_node::{open_segments, FirstSegment};
 use crate::promotion::{
     establish, fenced_lineage, records_are_known, set_aside_empty, EmptyReplicas, Promotion,
     ReplicaProbe,
 };
-||||||| c7f43642
-use crate::promotion::{establish, fenced_lineage, Promotion, ReplicaProbe};
-=======
-use crate::data_node::{open_segments, FirstSegment};
-use crate::promotion::{establish, fenced_lineage, Promotion, ReplicaProbe};
->>>>>>> origin/main
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -256,7 +249,6 @@ enum Fault {
         node: usize,
         plan: FaultPlan,
     },
-<<<<<<< HEAD
     /// The node stops when L dies, and its segment files are gone when it
     /// starts again; the small files beside them are not. Someone cleared the
     /// big files from a full disk. Not swept. The node must refuse to start,
@@ -270,16 +262,6 @@ enum Fault {
     DirectoryEmptied {
         node: usize,
     },
-||||||| c7f43642
-=======
-    /// The node stops when L dies, and its segment files are gone when it
-    /// starts again; the small files beside them are not. Someone cleared the
-    /// big files from a full disk. Not swept. The node must refuse to start,
-    /// so here a refusal is not a failure of the run.
-    SegmentFilesLost {
-        node: usize,
-    },
->>>>>>> origin/main
 }
 
 impl fmt::Display for Fault {
@@ -293,19 +275,12 @@ impl fmt::Display for Fault {
             Fault::DiskLost { node, plan } => {
                 write!(f, "{} disk {plan:?}, then the disk is lost", NAMES[*node])
             }
-<<<<<<< HEAD
             Fault::SegmentFilesLost { node } => {
                 write!(f, "{} loses its segment files", NAMES[*node])
             }
             Fault::DirectoryEmptied { node } => {
                 write!(f, "{} starts again on an empty disk", NAMES[*node])
             }
-||||||| c7f43642
-=======
-            Fault::SegmentFilesLost { node } => {
-                write!(f, "{} loses its segment files", NAMES[*node])
-            }
->>>>>>> origin/main
         }
     }
 }
@@ -873,7 +848,6 @@ impl Cluster {
         )));
     }
 
-<<<<<<< HEAD
     /// Stop `node`, remove its files whose name starts with `prefix`, and
     /// start it again.
     fn lose_files(&mut self, node: usize, prefix: &str) {
@@ -891,25 +865,6 @@ impl Cluster {
         self.restart(node);
     }
 
-||||||| c7f43642
-=======
-    /// Stop `node`, remove its segment files, and start it again.
-    fn lose_segment_files(&mut self, node: usize) {
-        self.note(format!("{} loses its segment files", NAMES[node]));
-        self.kill(node);
-        self.nodes[node].disk.reboot();
-        let storage = &self.nodes[node].env.storage;
-        for entry in storage.read_dir(Path::new(DATA_DIR)).expect("list") {
-            let name = entry.path.file_name().and_then(|name| name.to_str());
-            if name.is_some_and(|name| name.starts_with("range-")) {
-                storage.remove_file(&entry.path).expect("remove");
-            }
-        }
-        storage.sync_dir(Path::new(DATA_DIR)).expect("sync");
-        self.restart(node);
-    }
-
->>>>>>> origin/main
     /// The sessions L held with R and C at epoch 18 before the sweep began.
     fn open_setup_sessions(&mut self) {
         let Some(leader_process) = self.up(L) else {
@@ -1489,18 +1444,11 @@ impl Cluster {
         } else {
             self.restart(L);
         }
-<<<<<<< HEAD
         match self.fault {
             Fault::SegmentFilesLost { node } => self.lose_files(node, "range-"),
             Fault::DirectoryEmptied { node } => self.lose_files(node, ""),
             _ => {}
         }
-||||||| c7f43642
-=======
-        if let Fault::SegmentFilesLost { node } = self.fault {
-            self.lose_segment_files(node);
-        }
->>>>>>> origin/main
 
         // Steps 4-7.
         let mut final_leader = None;
