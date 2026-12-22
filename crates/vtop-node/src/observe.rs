@@ -1316,8 +1316,7 @@ impl BrokerCollector {
         // One non-blocking snapshot for both metadata fields: reading the
         // epoch and the lease bit through separate locks could straddle a
         // grant and report an epoch from before it beside a lease bit from
-        // after. `None` means a produce holds the view, and the previous
-        // values stand (module docs).
+        // after. The published pair, which a produce does not hold (#727).
         //
         // The metadata snapshot is read BEFORE the held epoch, deliberately.
         // Promotion writes the held epoch first, then activates the metadata
@@ -1326,7 +1325,7 @@ impl BrokerCollector {
         // reported for a broker still mid-promotion (which would claim
         // ownership while the next produce gets refused). The reverse order
         // could do exactly that.
-        let meta_snapshot = self.broker.meta_fencing_epoch().try_snapshot();
+        let (meta_epoch, lease_active) = self.broker.meta_fencing_epoch().published();
         self.boundary_pending
             .with_label_values(&range)
             .set(i64::from(self.broker.boundary_pending()));
@@ -1337,18 +1336,16 @@ impl BrokerCollector {
         self.held_fencing_epoch
             .with_label_values(&range)
             .set(held as i64);
-        if let Some((meta_epoch, lease_active)) = meta_snapshot {
-            self.meta_fencing_epoch
-                .with_label_values(&range)
-                .set(meta_epoch as i64);
-            // Authorization, not merely "some lease exists somewhere". After a
-            // steal the metadata lease is live for the NEW holder while this
-            // broker is fenced, and a `1` here would tell an operator the
-            // opposite of what the broker will do with the next produce.
-            self.lease_active
-                .with_label_values(&range)
-                .set(i64::from(lease_active && meta_epoch == held));
-        }
+        self.meta_fencing_epoch
+            .with_label_values(&range)
+            .set(meta_epoch as i64);
+        // Authorization, not merely "some lease exists somewhere". After a
+        // steal the metadata lease is live for the NEW holder while this
+        // broker is fenced, and a `1` here would tell an operator the
+        // opposite of what the broker will do with the next produce.
+        self.lease_active
+            .with_label_values(&range)
+            .set(i64::from(lease_active && meta_epoch == held));
 
         if let Some(replicas) = self.replicas.as_ref() {
             for link in replicas.follower_links() {
@@ -1567,16 +1564,15 @@ impl FollowerCollector {
         self.cluster_committed
             .with_label_values(&range)
             .set(self.follower.cluster_committed().get() as i64);
-        // Non-blocking for the same reason as the leader's collector, and for
-        // the same failure: `InProcessFollower::apply_append` takes this lock
-        // before the append and holds it through `append_group(.., Fsync)`, so
-        // a follower whose disk has stalled would park every scrape on a
-        // runtime worker instead of serving the last known value.
-        if let Some((epoch, _)) = self.follower.meta_fencing_epoch().try_snapshot() {
-            self.meta_fencing_epoch
-                .with_label_values(&range)
-                .set(epoch as i64);
-        }
+        // The published copy for the same reason as the leader's collector,
+        // and for the same failure: `InProcessFollower::apply_append` takes
+        // the lease lock before the append and holds it through
+        // `append_group(.., Fsync)`, so a follower whose disk has stalled
+        // would park every scrape on a runtime worker.
+        let (epoch, _) = self.follower.meta_fencing_epoch().published();
+        self.meta_fencing_epoch
+            .with_label_values(&range)
+            .set(epoch as i64);
         self.online
             .with_label_values(&range)
             .set(i64::from(self.follower.is_online()));
@@ -1626,8 +1622,9 @@ pub trait ReplicaObservation: Send + Sync {
     fn try_local_offsets(&self) -> Option<(u64, u64)>;
     /// The quorum high-water mark, where the role tracks one.
     fn cluster_committed_offset(&self) -> Option<u64>;
-    /// `(epoch, lease_active)`, or `None` under contention — one snapshot for
-    /// both, so the pair cannot straddle a grant.
+    /// `(epoch, lease_active)`, or `None` from a view that cannot say now —
+    /// one snapshot for both, so the pair cannot straddle a grant. Both roles
+    /// always answer: an append under way must not hide who leads (#727).
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)>;
     /// The epoch this role object was granted or adopted.
     fn held_fencing_epoch(&self) -> u64;
@@ -1698,8 +1695,9 @@ pub trait ReplicaObservation: Send + Sync {
 /// One role's answer to every authorization question a scrape asks, taken at
 /// one instant (#284).
 pub struct RoleReading {
-    /// `(epoch, lease_active)` from metadata, `None` under contention — the
-    /// same ignorance a `try_` accessor reports, and treated the same way.
+    /// `(epoch, lease_active)` from metadata, `None` from a view that cannot
+    /// say — the same ignorance a `try_` accessor reports, and treated the
+    /// same way.
     pub meta: Option<(u64, bool)>,
     /// The epoch this role was granted or adopted.
     pub held: u64,
@@ -1727,7 +1725,7 @@ impl ReplicaObservation for LocalBroker {
     }
 
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)> {
-        self.meta_fencing_epoch().try_snapshot()
+        Some(self.meta_fencing_epoch().published())
     }
 
     fn held_fencing_epoch(&self) -> u64 {
@@ -1769,7 +1767,7 @@ impl ReplicaObservation for InProcessFollower {
     }
 
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)> {
-        self.meta_fencing_epoch().try_snapshot()
+        Some(self.meta_fencing_epoch().published())
     }
 
     fn held_fencing_epoch(&self) -> u64 {
@@ -3904,6 +3902,45 @@ mod tests {
             text.contains(r#"vtop_broker_lease_active{range="00000000-0000-0000-0000-000000000007",topic="telemetry"} 1"#),
             "a contended scrape must serve the last known value, not block: {text}"
         );
+    }
+
+    /// A leader that takes writes from its first moment holds the lease view
+    /// at every scrape. It must read as leading all the same, or the gauge
+    /// keeps the follower's 0 and VtopRangeWithoutLeader pages for a range
+    /// that serves (#727).
+    #[test]
+    fn a_candidate_promoted_under_load_reads_as_leading_on_the_next_scrape() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(open_broker(dir.path()));
+        broker.meta_fencing_epoch().suspend(4);
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                CandidateCollector::new(
+                    Arc::clone(&broker) as Arc<dyn ReplicaObservation>,
+                    &test_range(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let lease = r#"vtop_broker_lease_active{range="00000000-0000-0000-0000-000000000007",topic="telemetry"}"#;
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{lease} 0")), "{text}");
+
+        broker.adopt_fencing_epoch(5);
+        broker.meta_fencing_epoch().set(5);
+        // Exactly as an append holds it, through its fsync.
+        let held = broker.meta_fencing_epoch().hold_for_test();
+        let text = scrape(&registry);
+        assert!(
+            text.contains(&format!("{lease} 1")),
+            "a leader must not read as leaderless because it is busy: {text}"
+        );
+        drop(held);
+
+        broker.meta_fencing_epoch().clear_lease(5);
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{lease} 0")), "{text}");
     }
 
     /// Fencing must be visible the instant metadata revokes the lease — this is

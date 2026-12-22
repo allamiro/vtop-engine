@@ -579,6 +579,10 @@ struct BrokerState {
 #[derive(Clone, Debug)]
 pub struct MetaFencingEpoch {
     state: Arc<Mutex<MetaLeaseState>>,
+    /// `(fencing_epoch, lease_active)` as the last change left them, for
+    /// [`Self::published`]. Written while `state` is held, and never held
+    /// across anything but the copy, so reading it cannot wait for an append.
+    published: Arc<Mutex<(u64, bool)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -603,6 +607,7 @@ impl MetaFencingEpoch {
                 lease_active: true,
                 released_through: 0,
             })),
+            published: Arc::new(Mutex::new((epoch, true))),
         }
     }
 
@@ -621,6 +626,7 @@ impl MetaFencingEpoch {
                 lease_active: false,
                 released_through: 0,
             })),
+            published: Arc::new(Mutex::new((epoch, false))),
         }
     }
 
@@ -664,6 +670,31 @@ impl MetaFencingEpoch {
         Some((state.fencing_epoch, state.lease_active))
     }
 
+    /// `(fencing_epoch, lease_active)` as the last change left them, whoever
+    /// holds the view: for a scrape (#727).
+    ///
+    /// [`Self::try_snapshot`] has no answer while an append holds the view,
+    /// and on a busy leader most scrapes can meet one. Right after a promotion
+    /// the gauge then kept its 0, and an alert took a range that was being
+    /// written to for one without a leader. An append never changes the pair,
+    /// so what stands here during one is what the append was admitted under.
+    pub fn published(&self) -> (u64, bool) {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record a change for [`Self::published`]. Takes the state so that it is
+    /// called with the view held, and changes are published in their order.
+    fn publish(&self, state: &MetaLeaseState) {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            (state.fencing_epoch, state.lease_active);
+    }
+
     /// Publish a metadata grant (including a steal that mints a newer epoch).
     ///
     /// Stale grants with a lower epoch than the view already knows are ignored
@@ -679,6 +710,7 @@ impl MetaFencingEpoch {
         }
         state.fencing_epoch = epoch;
         state.lease_active = epoch > state.released_through;
+        self.publish(&state);
     }
 
     /// Locally suspend serving at `expected_epoch` WITHOUT recording a
@@ -703,6 +735,7 @@ impl MetaFencingEpoch {
         if state.fencing_epoch == expected_epoch {
             state.lease_active = false;
         }
+        self.publish(&state);
     }
 
     /// Publish a metadata release for `expected_epoch`.
@@ -729,6 +762,7 @@ impl MetaFencingEpoch {
             state.fencing_epoch = expected_epoch;
             state.lease_active = false;
         }
+        self.publish(&state);
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, MetaLeaseState> {
@@ -4140,6 +4174,37 @@ mod tests {
             Some((7, false)),
             "the epoch is retained on release; only the lease bit drops"
         );
+    }
+
+    /// What a scrape reads (#727): it answers while an append holds the view,
+    /// and every change is in it by the time the change returns.
+    #[test]
+    fn the_published_view_answers_under_an_append_and_follows_every_change() {
+        let lease = MetaFencingEpoch::new_inactive(3);
+        assert_eq!(lease.published(), (3, false));
+        let changes: [fn(&MetaFencingEpoch); 11] = [
+            |lease| lease.set(5),
+            |lease| lease.set(4),
+            |lease| lease.suspend(4),
+            |lease| lease.suspend(5),
+            |lease| lease.set(5),
+            |lease| lease.clear_lease(4),
+            |lease| lease.clear_lease(5),
+            |lease| lease.set(5),
+            |lease| lease.set(6),
+            |lease| lease.clear_lease(8),
+            |lease| lease.set(8),
+        ];
+        for change in changes {
+            change(&lease);
+            assert_eq!(Some(lease.published()), lease.try_snapshot());
+        }
+
+        let lease = MetaFencingEpoch::new(7);
+        let held = lease.lock();
+        assert_eq!(lease.try_snapshot(), None);
+        assert_eq!(lease.published(), (7, true));
+        drop(held);
     }
 
     /// A lease-driven broker must not serve on its configured epoch before
