@@ -6,7 +6,7 @@
 //! Reconnect probes follower status and retransmits from a bounded buffer when
 //! the gap is still covered; sealed-segment transfer remains deferred.
 
-use super::{InProcessFollower, ReplicaQuorumResult, ReplicaSet};
+use super::{FollowerLink, InProcessFollower, ReplicaQuorumResult, ReplicaSet};
 use crate::memory_budget::{FollowerBudget, FollowerReservation, MemoryBudgetPool};
 use crate::BrokerResult;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -1710,6 +1710,18 @@ impl ReplicaSet for NetworkedReplicaSet {
             // superseded high-water mark has no use.
             follower.hwm_tx.send_replace(Some(update.clone()));
         }
+    }
+
+    fn follower_links(&self) -> Vec<FollowerLink> {
+        self.followers
+            .iter()
+            .map(|follower| FollowerLink {
+                node_id: follower.node_id,
+                durable_offset: follower.durable_offset.load(Ordering::SeqCst),
+                connected: follower.connected.load(Ordering::SeqCst),
+                below_catch_up_horizon: follower.below_catch_up_horizon.load(Ordering::SeqCst),
+            })
+            .collect()
     }
 }
 

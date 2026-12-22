@@ -41,14 +41,16 @@ use prometheus::{IntGauge, IntGaugeVec, Opts};
 use std::sync::Arc;
 use uuid::Uuid;
 use vtop_broker::memory_budget::BudgetRejectReason;
-use vtop_broker::replication::{InProcessFollower, NetworkedReplicaSet};
+use vtop_broker::replication::{
+    FollowerLink, InProcessFollower, NetworkedReplicaSet, ReplicaSet as _,
+};
 use vtop_broker::retention_stats::RetentionSnapshot;
 use vtop_broker::server_metrics;
 use vtop_broker::{
     LocalBroker, RequestKind, RequestOutcome, ServerMetrics, LATENCY_BUCKETS_MICROS,
 };
 use vtop_log::{RecoveryReport, RetentionBlocked};
-use vtop_meta::{OpenraftConsensus, RaftObservation, RaftServerState};
+use vtop_meta::{MetaStateSize, OpenraftConsensus, RaftObservation, RaftServerState};
 use vtop_observe::{Readiness, ReadinessGate};
 // Keeps what is registered in it, for the surface snapshot (#719).
 use vtop_surface::Registry;
@@ -471,6 +473,78 @@ impl Collector for MetaGroupCursorCollector {
     }
 }
 
+/// Where the metadata state's size comes from; [`OpenraftConsensus`] in
+/// production.
+pub trait MetaStateSizeSource: Send + Sync {
+    /// `None` when the read would wait, or the node has no applied state.
+    fn state_size(&self) -> Option<MetaStateSize>;
+}
+
+impl MetaStateSizeSource for OpenraftConsensus {
+    fn state_size(&self) -> Option<MetaStateSize> {
+        OpenraftConsensus::state_size(self)
+    }
+}
+
+/// How big the replicated metadata state is on this node (#727).
+///
+/// Every metadata node holds the whole state in memory and writes all of it
+/// into each snapshot, and in the seven-day soak it grew by one record per
+/// refused promotion for six days with no metric that showed it. Every node
+/// reports its own copy; two series, no labels, whatever the state holds.
+pub struct MetaStateCollector {
+    source: Arc<dyn MetaStateSizeSource>,
+    records: IntGauge,
+    snapshot_bytes: IntGauge,
+    /// Whether a size has ever been read. Until then nothing is exported: a
+    /// zero would read as an empty state. Held across refresh and read-out,
+    /// as every collector here does.
+    read: std::sync::Mutex<bool>,
+}
+
+impl MetaStateCollector {
+    pub fn new(source: Arc<dyn MetaStateSizeSource>) -> Result<Self, String> {
+        Ok(Self {
+            source,
+            records: gauge(
+                "meta_state_records",
+                "Records in this node's applied metadata state, all kinds together; the whole \
+                 state is held in memory and written into every snapshot",
+            )?,
+            snapshot_bytes: gauge(
+                "meta_snapshot_bytes",
+                "Size of the newest metadata snapshot file on this node; 0 before the first",
+            )?,
+            read: std::sync::Mutex::new(false),
+        })
+    }
+}
+
+impl Collector for MetaStateCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        descs_of(&[&self.records, &self.snapshot_bytes])
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let mut read = self
+            .read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Busy: the last values stand, as for every other gauge.
+        if let Some(size) = self.source.state_size() {
+            self.records.set(size.records as i64);
+            self.snapshot_bytes
+                .set(size.newest_snapshot_bytes.unwrap_or(0) as i64);
+            *read = true;
+        }
+        if *read {
+            collect_all(&[&self.records, &self.snapshot_bytes])
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Retention on one range (#561), shared by every data-plane collector so the
 /// names are the same whichever role a replica holds.
 ///
@@ -586,6 +660,90 @@ impl RetentionGauges {
         self.failing
             .with_label_values(range)
             .set(i64::from(snapshot.last_pass_failed));
+    }
+}
+
+/// A leader's replication streams, one series per follower, shared by the
+/// rendered leader's collector and the candidate's so that the names, labels
+/// and meaning are the same whichever way a range got its leader (#727).
+struct FollowerGauges {
+    durable_offset: IntGaugeVec,
+    lag_records: IntGaugeVec,
+    connected: IntGaugeVec,
+    below_catch_up_horizon: IntGaugeVec,
+}
+
+impl FollowerGauges {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            durable_offset: gauge_vec(
+                "broker_follower_durable_offset",
+                "Highest offset each follower has acknowledged as durable",
+                &["follower"],
+            )?,
+            lag_records: gauge_vec(
+                "broker_follower_lag_records",
+                "Records by which each follower trails the leader's durable boundary",
+                &["follower"],
+            )?,
+            connected: gauge_vec(
+                "broker_follower_connected",
+                "1 while the leader holds a live replication stream to the follower",
+                &["follower"],
+            )?,
+            below_catch_up_horizon: gauge_vec(
+                "broker_follower_below_catch_up_horizon",
+                "1 while the follower is durable only below this leader's log start: retention \
+                 reclaimed the records it lacks, so no append can catch it up and it needs a \
+                 rebuild (#881)",
+                &["follower"],
+            )?,
+        })
+    }
+
+    fn members(&self) -> [&dyn Collector; 4] {
+        [
+            &self.durable_offset,
+            &self.lag_records,
+            &self.connected,
+            &self.below_catch_up_horizon,
+        ]
+    }
+
+    /// Lag needs both ends: when the leader's boundary was contended this
+    /// scrape, the last lag stands rather than one computed against a stale
+    /// leader offset.
+    fn set(&self, link: &FollowerLink, leader_committed: Option<u64>) {
+        let follower = link.node_id.to_string();
+        let labels = [follower.as_str()];
+        self.durable_offset
+            .with_label_values(&labels)
+            .set(link.durable_offset as i64);
+        if let Some(committed) = leader_committed {
+            self.lag_records
+                .with_label_values(&labels)
+                .set(committed.saturating_sub(link.durable_offset) as i64);
+        }
+        self.connected
+            .with_label_values(&labels)
+            .set(i64::from(link.connected));
+        self.below_catch_up_horizon
+            .with_label_values(&labels)
+            .set(i64::from(link.below_catch_up_horizon));
+    }
+
+    /// This node does not lead, so it has no followers. A value left
+    /// standing would report a stream that no longer exists, beside the new
+    /// leader's true one for the same follower.
+    fn clear(&self) {
+        for vec in [
+            &self.durable_offset,
+            &self.lag_records,
+            &self.connected,
+            &self.below_catch_up_horizon,
+        ] {
+            vec.reset();
+        }
     }
 }
 
@@ -924,10 +1082,7 @@ pub struct BrokerCollector {
     epoch_history_broken: IntGaugeVec,
     epoch_history_write_pending: IntGaugeVec,
 
-    follower_durable_offset: IntGaugeVec,
-    follower_lag_records: IntGaugeVec,
-    follower_connected: IntGaugeVec,
-    follower_below_catch_up_horizon: IntGaugeVec,
+    follower_gauges: FollowerGauges,
     retention: RetentionGauges,
     /// Refresh and read-out under one lock, as in `CandidateCollector`: an
     /// overlapping scrape that read no retention snapshot must not reset the
@@ -1018,28 +1173,7 @@ impl BrokerCollector {
                  and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
-            follower_durable_offset: gauge_vec(
-                "broker_follower_durable_offset",
-                "Highest offset each follower has acknowledged as durable",
-                &["follower"],
-            )?,
-            follower_lag_records: gauge_vec(
-                "broker_follower_lag_records",
-                "Records by which each follower trails the leader's durable boundary",
-                &["follower"],
-            )?,
-            follower_connected: gauge_vec(
-                "broker_follower_connected",
-                "1 while the leader holds a live replication stream to the follower",
-                &["follower"],
-            )?,
-            follower_below_catch_up_horizon: gauge_vec(
-                "broker_follower_below_catch_up_horizon",
-                "1 while the follower is durable only below this leader's log start: retention \
-                 reclaimed the records it lacks, so no append can catch it up and it needs a \
-                 rebuild (#881)",
-                &["follower"],
-            )?,
+            follower_gauges: FollowerGauges::new()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
             group_commits: CounterFamily::new(
@@ -1154,16 +1288,13 @@ impl BrokerCollector {
             &self.epoch_history_write_pending,
             &self.meta_fencing_epoch,
             &self.lease_active,
-            &self.follower_durable_offset,
-            &self.follower_lag_records,
-            &self.follower_connected,
-            &self.follower_below_catch_up_horizon,
             &self.group_commit_last_batch_records,
             &self.group_commit_last_batch_bytes,
             &self.group_commit_enabled,
             &self.memory_used_bytes,
             &self.memory_queue_depth,
         ];
+        members.extend(self.follower_gauges.members());
         members.extend(self.retention.members());
         members
     }
@@ -1194,8 +1325,7 @@ impl BrokerCollector {
         // One non-blocking snapshot for both metadata fields: reading the
         // epoch and the lease bit through separate locks could straddle a
         // grant and report an epoch from before it beside a lease bit from
-        // after. `None` means a produce holds the view, and the previous
-        // values stand (module docs).
+        // after. The published pair, which a produce does not hold (#727).
         //
         // The metadata snapshot is read BEFORE the held epoch, deliberately.
         // Promotion writes the held epoch first, then activates the metadata
@@ -1204,7 +1334,7 @@ impl BrokerCollector {
         // reported for a broker still mid-promotion (which would claim
         // ownership while the next produce gets refused). The reverse order
         // could do exactly that.
-        let meta_snapshot = self.broker.meta_fencing_epoch().try_snapshot();
+        let (meta_epoch, lease_active) = self.broker.meta_fencing_epoch().published();
         self.boundary_pending
             .with_label_values(&range)
             .set(i64::from(self.broker.boundary_pending()));
@@ -1218,48 +1348,22 @@ impl BrokerCollector {
         self.held_fencing_epoch
             .with_label_values(&range)
             .set(held as i64);
-        if let Some((meta_epoch, lease_active)) = meta_snapshot {
-            self.meta_fencing_epoch
-                .with_label_values(&range)
-                .set(meta_epoch as i64);
-            // Authorization, not merely "some lease exists somewhere". After a
-            // steal the metadata lease is live for the NEW holder while this
-            // broker is fenced, and a `1` here would tell an operator the
-            // opposite of what the broker will do with the next produce.
-            self.lease_active
-                .with_label_values(&range)
-                .set(i64::from(lease_active && meta_epoch == held));
-        }
+        self.meta_fencing_epoch
+            .with_label_values(&range)
+            .set(meta_epoch as i64);
+        // Authorization, not merely "some lease exists somewhere". After a
+        // steal the metadata lease is live for the NEW holder while this
+        // broker is fenced, and a `1` here would tell an operator the
+        // opposite of what the broker will do with the next produce.
+        self.lease_active
+            .with_label_values(&range)
+            .set(i64::from(lease_active && meta_epoch == held));
 
         if let Some(replicas) = self.replicas.as_ref() {
-            for node in &self.followers {
-                let label = node.to_string();
-                let durable = replicas.follower_durable_offset(*node);
-                if let Some(durable) = durable {
-                    self.follower_durable_offset
-                        .with_label_values(&[&label])
-                        .set(durable as i64);
+            for link in replicas.follower_links() {
+                if self.followers.contains(&link.node_id) {
+                    self.follower_gauges.set(&link, leader_committed);
                 }
-                // Lag needs both ends; if the leader's boundary was contended
-                // this scrape, skip rather than publish a lag computed against
-                // a stale leader offset.
-                if let (Some(durable), Some(committed)) = (durable, leader_committed) {
-                    self.follower_lag_records
-                        .with_label_values(&[&label])
-                        .set(committed.saturating_sub(durable) as i64);
-                }
-                self.follower_connected
-                    .with_label_values(&[&label])
-                    .set(i64::from(
-                        replicas.follower_connected(*node).unwrap_or(false),
-                    ));
-                self.follower_below_catch_up_horizon
-                    .with_label_values(&[&label])
-                    .set(i64::from(
-                        replicas
-                            .follower_below_catch_up_horizon(*node)
-                            .unwrap_or(false),
-                    ));
             }
         }
 
@@ -1481,16 +1585,15 @@ impl FollowerCollector {
         self.cluster_committed
             .with_label_values(&range)
             .set(self.follower.cluster_committed().get() as i64);
-        // Non-blocking for the same reason as the leader's collector, and for
-        // the same failure: `InProcessFollower::apply_append` takes this lock
-        // before the append and holds it through `append_group(.., Fsync)`, so
-        // a follower whose disk has stalled would park every scrape on a
-        // runtime worker instead of serving the last known value.
-        if let Some((epoch, _)) = self.follower.meta_fencing_epoch().try_snapshot() {
-            self.meta_fencing_epoch
-                .with_label_values(&range)
-                .set(epoch as i64);
-        }
+        // The published copy for the same reason as the leader's collector,
+        // and for the same failure: `InProcessFollower::apply_append` takes
+        // the lease lock before the append and holds it through
+        // `append_group(.., Fsync)`, so a follower whose disk has stalled
+        // would park every scrape on a runtime worker.
+        let (epoch, _) = self.follower.meta_fencing_epoch().published();
+        self.meta_fencing_epoch
+            .with_label_values(&range)
+            .set(epoch as i64);
         self.online
             .with_label_values(&range)
             .set(i64::from(self.follower.is_online()));
@@ -1543,8 +1646,9 @@ pub trait ReplicaObservation: Send + Sync {
     fn try_local_offsets(&self) -> Option<(u64, u64)>;
     /// The quorum high-water mark, where the role tracks one.
     fn cluster_committed_offset(&self) -> Option<u64>;
-    /// `(epoch, lease_active)`, or `None` under contention — one snapshot for
-    /// both, so the pair cannot straddle a grant.
+    /// `(epoch, lease_active)`, or `None` from a view that cannot say now —
+    /// one snapshot for both, so the pair cannot straddle a grant. Both roles
+    /// always answer: an append under way must not hide who leads (#727).
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)>;
     /// The epoch this role object was granted or adopted.
     fn held_fencing_epoch(&self) -> u64;
@@ -1574,6 +1678,12 @@ pub trait ReplicaObservation: Send + Sync {
     /// role installed. An atomic load on every role, so never blocks.
     fn epoch_history_broken(&self) -> Option<bool> {
         None
+    }
+
+    /// Each follower's replication stream, on a role that leads (#727); empty
+    /// on one that does not. Atomic loads, so never blocks.
+    fn follower_links(&self) -> Vec<FollowerLink> {
+        Vec::new()
     }
 
     /// Whether a write to the replica's epoch history waits for the disk
@@ -1607,6 +1717,7 @@ pub trait ReplicaObservation: Send + Sync {
             held: self.held_fencing_epoch(),
             leading: self.is_leading(),
             boundary_pending: self.boundary_pending(),
+            followers: self.follower_links(),
         })
     }
 }
@@ -1614,8 +1725,9 @@ pub trait ReplicaObservation: Send + Sync {
 /// One role's answer to every authorization question a scrape asks, taken at
 /// one instant (#284).
 pub struct RoleReading {
-    /// `(epoch, lease_active)` from metadata, `None` under contention — the
-    /// same ignorance a `try_` accessor reports, and treated the same way.
+    /// `(epoch, lease_active)` from metadata, `None` from a view that cannot
+    /// say — the same ignorance a `try_` accessor reports, and treated the
+    /// same way.
     pub meta: Option<(u64, bool)>,
     /// The epoch this role was granted or adopted.
     pub held: u64,
@@ -1627,6 +1739,10 @@ pub struct RoleReading {
     /// `leading` with the follower's `pending`, or the inverse — and the
     /// gauge's whole purpose is to be read beside `leading`.
     pub boundary_pending: bool,
+    /// The serving role's replication streams (#727); empty on a role that
+    /// does not lead. Part of the same reading, so a departed leader's
+    /// streams are never published beside its successor's role.
+    pub followers: Vec<FollowerLink>,
 }
 
 impl ReplicaObservation for LocalBroker {
@@ -1639,7 +1755,7 @@ impl ReplicaObservation for LocalBroker {
     }
 
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)> {
-        self.meta_fencing_epoch().try_snapshot()
+        Some(self.meta_fencing_epoch().published())
     }
 
     fn held_fencing_epoch(&self) -> u64 {
@@ -1666,6 +1782,10 @@ impl ReplicaObservation for LocalBroker {
         Some(Self::epoch_history_broken(self))
     }
 
+    fn follower_links(&self) -> Vec<FollowerLink> {
+        Self::follower_links(self)
+    }
+
     fn epoch_history_write_pending(&self) -> Option<bool> {
         Some(Self::epoch_history_write_pending(self))
     }
@@ -1681,7 +1801,7 @@ impl ReplicaObservation for InProcessFollower {
     }
 
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)> {
-        self.meta_fencing_epoch().try_snapshot()
+        Some(self.meta_fencing_epoch().published())
     }
 
     fn held_fencing_epoch(&self) -> u64 {
@@ -1751,6 +1871,7 @@ pub struct CandidateCollector {
     leading: IntGaugeVec,
     boundary_pending: IntGaugeVec,
     epoch_history_broken: IntGaugeVec,
+    follower_gauges: FollowerGauges,
     epoch_history_write_pending: IntGaugeVec,
     retention: RetentionGauges,
     /// Serializes refresh-plus-collect (#411 review): the coherent-pair
@@ -1832,6 +1953,7 @@ impl CandidateCollector {
                  and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
+            follower_gauges: FollowerGauges::new()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
         })
@@ -1850,6 +1972,7 @@ impl CandidateCollector {
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
         ];
+        members.extend(self.follower_gauges.members());
         members.extend(self.retention.members());
         members
     }
@@ -1860,11 +1983,13 @@ impl CandidateCollector {
         // Mid-transition the switching view holds no role at all and answers
         // the same way — the gauges pause for the length of a transition
         // rather than reporting a zero the replica never went back to.
+        let mut local_committed = None;
         if let Some((committed, next)) = self.view.try_local_offsets() {
             self.local_committed
                 .with_label_values(&range)
                 .set(committed as i64);
             self.next_offset.with_label_values(&range).set(next as i64);
+            local_committed = Some(committed);
         }
         if let Some(cluster) = self.view.cluster_committed_offset() {
             self.cluster_committed
@@ -1900,10 +2025,21 @@ impl CandidateCollector {
                 held,
                 leading,
                 boundary_pending,
+                followers,
             }) => {
                 self.held_fencing_epoch
                     .with_label_values(&range)
                     .set(held as i64);
+                // The streams belong to the installed role, not to the
+                // metadata snapshot below, so a contended snapshot does not
+                // hold them back: what a scrape reports is what this role has.
+                if leading {
+                    for link in &followers {
+                        self.follower_gauges.set(link, local_committed);
+                    }
+                } else {
+                    self.follower_gauges.clear();
+                }
                 // ONE COHERENT PAIR OR NONE (#411): `leading` and
                 // `lease_active` are documented to be read together, and
                 // writing a fresh role beside a stale lease sample would
@@ -1955,6 +2091,7 @@ impl CandidateCollector {
                 self.leading.with_label_values(&range).set(0);
                 // No role, nothing pending — knowledge, written down.
                 self.boundary_pending.with_label_values(&range).set(0);
+                self.follower_gauges.clear();
                 // The epoch gauges keep their last reading on purpose: the
                 // switching view would answer 0, and writing that rewinds a
                 // monotonic gauge to a number this replica left long ago,
@@ -2712,6 +2849,7 @@ mod tests {
                     held: 3,
                     leading: true,
                     boundary_pending: false,
+                    followers: Vec::new(),
                 })
             }
         }
@@ -2785,6 +2923,7 @@ mod tests {
                     held: 4,
                     leading: true,
                     boundary_pending: false,
+                    followers: Vec::new(),
                 })
             }
         }
@@ -3118,6 +3257,67 @@ mod tests {
         assert!(text
             .lines()
             .any(|l| l == "vtop_meta_group_cursor_series_truncated 1"));
+    }
+
+    /// #727: the size of the metadata state, which grew for six days of the
+    /// soak with nothing on `/metrics` showing it.
+    #[test]
+    fn the_metadata_states_size_is_exported_once_read_and_stands_while_busy() {
+        use std::sync::Mutex;
+
+        struct Size(Mutex<Option<MetaStateSize>>);
+        impl MetaStateSizeSource for Size {
+            fn state_size(&self) -> Option<MetaStateSize> {
+                *self.0.lock().unwrap()
+            }
+        }
+        let source = Arc::new(Size(Mutex::new(None)));
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                MetaStateCollector::new(Arc::clone(&source) as Arc<dyn MetaStateSizeSource>)
+                    .unwrap(),
+            ))
+            .unwrap();
+        let samples = || -> Vec<String> {
+            scrape(&registry)
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        };
+
+        assert_eq!(
+            samples(),
+            Vec::<String>::new(),
+            "a state never read is absent, not empty"
+        );
+
+        *source.0.lock().unwrap() = Some(MetaStateSize {
+            records: 87_021,
+            newest_snapshot_bytes: Some(13_700_000),
+        });
+        let read = vec![
+            "vtop_meta_snapshot_bytes 13700000".to_owned(),
+            "vtop_meta_state_records 87021".to_owned(),
+        ];
+        assert_eq!(samples(), read, "two series, however large the state");
+
+        *source.0.lock().unwrap() = None;
+        assert_eq!(samples(), read, "busy: the last values stand");
+
+        *source.0.lock().unwrap() = Some(MetaStateSize {
+            records: 3,
+            newest_snapshot_bytes: None,
+        });
+        assert_eq!(
+            samples(),
+            vec![
+                "vtop_meta_snapshot_bytes 0".to_owned(),
+                "vtop_meta_state_records 3".to_owned(),
+            ],
+            "no snapshot written yet"
+        );
     }
 
     #[test]
@@ -3793,6 +3993,45 @@ mod tests {
             text.contains(r#"vtop_broker_lease_active{range="00000000-0000-0000-0000-000000000007",topic="telemetry"} 1"#),
             "a contended scrape must serve the last known value, not block: {text}"
         );
+    }
+
+    /// A leader that takes writes from its first moment holds the lease view
+    /// at every scrape. It must read as leading all the same, or the gauge
+    /// keeps the follower's 0 and VtopRangeWithoutLeader pages for a range
+    /// that serves (#727).
+    #[test]
+    fn a_candidate_promoted_under_load_reads_as_leading_on_the_next_scrape() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(open_broker(dir.path()));
+        broker.meta_fencing_epoch().suspend(4);
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                CandidateCollector::new(
+                    Arc::clone(&broker) as Arc<dyn ReplicaObservation>,
+                    &test_range(),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        let lease = r#"vtop_broker_lease_active{range="00000000-0000-0000-0000-000000000007",topic="telemetry"}"#;
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{lease} 0")), "{text}");
+
+        broker.adopt_fencing_epoch(5);
+        broker.meta_fencing_epoch().set(5);
+        // Exactly as an append holds it, through its fsync.
+        let held = broker.meta_fencing_epoch().hold_for_test();
+        let text = scrape(&registry);
+        assert!(
+            text.contains(&format!("{lease} 1")),
+            "a leader must not read as leaderless because it is busy: {text}"
+        );
+        drop(held);
+
+        broker.meta_fencing_epoch().clear_lease(5);
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{lease} 0")), "{text}");
     }
 
     /// Fencing must be visible the instant metadata revokes the lease — this is

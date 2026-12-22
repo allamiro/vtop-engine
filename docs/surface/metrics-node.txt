@@ -76,6 +76,8 @@ vtop_meta_raft_snapshot_index gauge
 vtop_meta_raft_state gauge state
 vtop_meta_raft_term gauge
 vtop_meta_raft_voters gauge
+vtop_meta_snapshot_bytes gauge
+vtop_meta_state_records gauge
 vtop_node_info gauge node_id,role
 vtop_otel_export_failures_total counter signal
 vtop_otel_export_queue_length gauge

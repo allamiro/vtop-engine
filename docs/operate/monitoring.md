@@ -61,10 +61,10 @@ object URIs are in the logs, not in labels.
 ## Alerts
 
 Two alert sets ship with the repository, side by side: a Prometheus rule set
-for the engine, and the Grafana rules the lab provisions, most of them for the
+for the engine and the cluster plane, and the Grafana rules the lab provisions, most of them for the
 cluster plane.
 
-**The engine's Prometheus rules.**
+**The Prometheus rules.**
 [`observability/prometheus/vtop-rules.yaml`](../../observability/prometheus/vtop-rules.yaml)
 is a plain Prometheus rule file. Load it with `rule_files:` in
 `prometheus.yml`, or, on Kubernetes with the Prometheus Operator, through the
@@ -91,6 +91,12 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopMetaVoterMissing](runbooks.md#vtopmetavotermissing) | page | For 10 minutes fewer nodes had `vtop_meta_raft_running` at 1 than `vtop_meta_raft_voters` says the group has, learners left out. It needs all voters of a group scraped under one `job`. It does not see a restart loop that scrapes now and then find up, so alert on restarts too |
 | [VtopEpochHistoryBroken](runbooks.md#vtopepochhistorybroken) | page | A data node replica's epoch history is broken (`vtop_broker_epoch_history_broken` is 1) for a minute: it may have a hole, so the replica gets no replication session until it is repaired |
 | [VtopEpochHistoryWritePending](runbooks.md#vtopepochhistorywritepending) | page | The disk has refused a write to a data node replica's epoch history (`vtop_broker_epoch_history_write_pending` is 1) for 5 minutes, usually because it is full: free space, then wait; the replica rejoins by itself |
+| [VtopFollowerDisconnected](runbooks.md#vtopfollowerdisconnected) | ticket | Any one follower without a lasting replication stream for 2 minutes, whatever the replica count: `vtop_broker_follower_connected` is 0, or is 1 at fewer than half the scrapes of the last 10 minutes. Not while its lag is falling (`vtop_broker_follower_lag_records`) |
+| [VtopRangeShortOfReplicas](runbooks.md#vtoprangeshortofreplicas) | page | The range's leader has had no lasting replication stream to so many followers for 10 minutes that one more loss stops writes: one of two for three replicas, two of four for five. A follower counts as missing on the same condition as `VtopFollowerDisconnected`. A change of leader does not start the 10 minutes again |
+| [VtopRangeWithoutLeader](runbooks.md#vtoprangewithoutleader) | page | No replica of a range reports `vtop_broker_lease_active` 1 for 2 minutes, whatever the cause. Silent when every replica is down, and when the leader of a range with fixed roles (`role: leader`, `role: follower`) goes: watch `up` |
+| [VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) | page | `vtop_broker_promotion_refusals_total` still rising after 10 minutes: no replica can take the range over, so it has no leader |
+| [VtopFencingEpochChurn](runbooks.md#vtopfencingepochchurn) | page | More than 30 new fencing epochs for a range in an hour (`vtop_broker_meta_fencing_epoch`), held for 5 minutes |
+| [VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing) | ticket | `vtop_meta_state_records` up by more than 1,000 in 6 hours and still rising, or `vtop_meta_snapshot_bytes` over 64 MiB, for 2 hours |
 
 The thresholds are defaults, listed at the top of the file. The rules route
 nowhere by themselves: point Prometheus at your Alertmanager and route on the
@@ -115,17 +121,18 @@ holds the Grafana rules the optional observability stack loads:
 | Records lost to retention | Any increase of `vtop_retention_lost_records_total` |
 | Range retention blocked | `vtop_broker_retention_blocked` for 15 minutes |
 | Range retention failing | `vtop_broker_retention_last_pass_failed` for 10 minutes |
-| Follower disconnected | `vtop_broker_follower_connected` at 0 for 2 minutes |
+| Follower disconnected | A follower without a lasting replication stream for 2 minutes. The same condition and wait as `VtopFollowerDisconnected` |
 | Follower lag growing | Rising `vtop_broker_follower_lag_records` for 15 minutes |
 | Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` at 1 for 5 minutes |
-| Fencing epoch churn | A range's fencing epoch rising within 30 minutes |
+| Fencing epoch churn | A range's fencing epoch rising by more than 3 within 30 minutes: an earlier, lower-severity sign than `VtopFencingEpochChurn` |
 | Promotion boundary stuck | `vtop_broker_boundary_pending` for 2 minutes |
 | Metadata leader lost its quorum | `vtop_meta_raft_millis_since_quorum_ack` on the leader past its threshold, for 1 minute |
 | Consumer group cursor below log start | A group's committed cursor below the serving replica's log start, for 5 minutes |
 | Consumer group near eviction | A group's cursor close to log start, for 15 minutes |
 
 The first rule is about the engine, and overlaps `VtopRetentionLoss`; the rest
-are about the cluster plane and have no Prometheus-format equivalent yet.
+are about the cluster plane, and only the two marked above have a counterpart
+in the Prometheus rules.
 
 **For the scrub.** `vtopctl scrub` writes its own metrics to a file, and the
 [observability README](../../observability/README.md#archive-scrub) has an
