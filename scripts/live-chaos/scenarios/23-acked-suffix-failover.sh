@@ -33,6 +33,10 @@
 #   * LIVENESS: some candidate serves quorum produce at a newer epoch within
 #     two lease durations plus an election timeout once every fault is
 #     removed.
+#   * LIVENESS: the producer is refused at most CHAOS_PRODUCE_MAX_RETRIES
+#     times and never waits longer than CHAOS_PRODUCE_MAX_ACK_GAP_MS for an
+#     acknowledgement while L lives (lib.sh, start_retrying_producer). Both
+#     numbers are in the RESULT line.
 #   * HISTORY (#728): the producers, every read and who led are recorded,
 #     and both history checkers pass. Should C lead after all, a read of what
 #     it serves goes into the history before the scenario fails, so the
@@ -154,14 +158,14 @@ log "leader L=$L at epoch $EPOCH; C=$C will lag, R=$R will hold the suffix"
 # --- 1. the shared prefix, 2. the suffix only L and R acknowledge ------------
 ACKED_FILE="$WORKDIR/acked"
 CLIENT_CFG="$(emit_client_config_at_epoch "$EPOCH")"
-"$VTOP_NODE" produce --client-config "$CLIENT_CFG" \
-  --addr "$(candidate_native_addr "$L")" \
-  --records "$TOTAL" --batch "$BATCH" --durability quorum \
-  --acked-file "$ACKED_FILE" --history "$(history_file produce)" \
-  > "$WORKDIR/logs/produce.log" 2>&1 &
-PRODUCER=$!
-echo "$PRODUCER" >> "$WORKDIR/pids"
-await_acked_floor "$ACKED_FILE" "$SHARED"
+# Retried within bounds, and only once C is dead (replica_out below): from then
+# on one missed metadata read at R is enough for a refusal that the next
+# attempt gets past. Before that a refusal is a finding.
+start_retrying_producer produce "${PIDS[$L]}" "$ACKED_FILE" "$TOTAL" \
+  --client-config "$CLIENT_CFG" --addr "$(candidate_native_addr "$L")" \
+  --batch "$BATCH" --durability quorum --history "$(history_file produce)"
+PRODUCER=$RETRYING_PRODUCER_PID
+await_acked_floor "$ACKED_FILE" "$SHARED" "$PRODUCER" "$WORKDIR/logs/produce.log"
 # An acknowledgement proves only that SOME majority holds the prefix (#646
 # review). Both followers must hold it before C dies, so that what C lacks is
 # exactly the suffix acknowledged after. The target is the leader's own
@@ -195,18 +199,18 @@ done
 # record count below: one per marker the leader published.
 MARKERS="$(grep -c "boundary_marker_published" "$WORKDIR/logs/data-candidate-$L.log" || true)"
 kill9_pid "${PIDS[$C]}"
+replica_out produce
 FROZEN_AT="$(cat "$ACKED_FILE")"
 log "C=$C SIGKILLed with the acknowledged floor at $FROZEN_AT"
-await_acked_floor "$ACKED_FILE" $((FROZEN_AT + SUFFIX))
+await_acked_floor "$ACKED_FILE" $((FROZEN_AT + SUFFIX)) "$PRODUCER" "$WORKDIR/logs/produce.log"
 
 # --- 3. L dies mid-stream --------------------------------------------------
 kill9_pid "${PIDS[$L]}"
 kill -STOP "${PIDS[$R]}"
-kill9_pid "$PRODUCER"
-wait "$PRODUCER" 2>/dev/null || true
+stop_retrying_producer produce "$(wall_ms)"
 ACKED="$(cat "$ACKED_FILE")"
 log "L=$L SIGKILLed mid-stream; $ACKED records acknowledged, $((ACKED - FROZEN_AT)) of \
-them by L and R alone; R=$R frozen"
+them by L and R alone; R=$R frozen; $PRODUCER_SUMMARY"
 [[ "$ACKED" -gt "$FROZEN_AT" ]] \
   || fail "no record was acknowledged while C was down; the #611 shape was not reached"
 
@@ -224,7 +228,7 @@ log "C=$C restarted from its own directory holding ${C_NEXT:-?} log entries \
 # lead, and the #611 shape was not reached: reported, never a PASS.
 if [[ -n "$C_RECORDS" && "$C_RECORDS" -ge "$ACKED" ]]; then
   log "RESULT seed=$SEED shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=$C_RECORDS \
-serving=none (shape not reached)"
+serving=none (shape not reached) $PRODUCER_SUMMARY"
   log "SKIP: C came back holding every one of the $ACKED acknowledged records; the #611 \
 shape (C lacking acknowledged records) was not reached"
   check_control_history
@@ -318,7 +322,7 @@ while :; do
   fi
   if [[ $SECONDS -ge $deadline && "$SHAPE_641" == 1 ]]; then
     log "RESULT seed=$SEED shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=${C_RECORDS:-?} c_epoch=$C_EPOCH \
-c_refused_by_r=$REFUSED r_epoch=$R_EPOCH r_next=$R_NEXT l_next=$L_NEXT serving=none (#641)"
+c_refused_by_r=$REFUSED r_epoch=$R_EPOCH r_next=$R_NEXT l_next=$L_NEXT serving=none (#641) $PRODUCER_SUMMARY"
     log "SKIP: L returned holding $((L_NEXT - R_NEXT)) unacknowledged record(s) past R's tail \
 and is never fenced (#641); no quorum can form until it is"
     check_control_history
@@ -393,4 +397,4 @@ fi
 log "RESULT seed=$SEED shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=${C_RECORDS:-?} c_epoch=$C_EPOCH \
 c_refused_by_r=$REFUSED r_epoch=$R_EPOCH r_next=${R_NEXT:-?} l_next=${L_NEXT:-?} \
 serving=$SERVING serving_epoch=$SERVING_EPOCH serving2=${SERVING2:-skipped} \
-serving2_epoch=${SERVING2_EPOCH:-skipped}"
+serving2_epoch=${SERVING2_EPOCH:-skipped} $PRODUCER_SUMMARY"

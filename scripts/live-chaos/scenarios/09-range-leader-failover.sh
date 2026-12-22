@@ -91,7 +91,7 @@ CLIENT_CFG="$(emit_client_config_at_epoch "$EPOCH_BEFORE")"
 PRODUCER=$!
 KILL_FLOOR=$((RECORDS / 10))
 [[ "$KILL_FLOOR" -ge 1 ]] || KILL_FLOOR=1
-await_acked_floor "$WORKDIR/acked" "$KILL_FLOOR"
+await_acked_floor "$WORKDIR/acked" "$KILL_FLOOR" "$PRODUCER" "$WORKDIR/logs/produce.log"
 
 # THE PUBLISHED MARK, sampled the instant before the kill (#240, §5.4.2):
 # whatever high-water mark this leader had published is a claim consumers
