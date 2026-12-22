@@ -40,6 +40,7 @@
 #   state_write_slow_share       0.05     VtopStateStoreWritesSlow (more than 5% of batches over it...)
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
+#   raft_stopped_window          10m      VtopMetaRaftStopped (one scrape in this window is enough)
 #
 # Severity: `page` wakes someone (data is missing, at risk, or not being
 # archived); `ticket` is for working hours (degraded, or a setting to fix).
@@ -297,6 +298,24 @@ groups:
           summary: "State-store writes on {{ $labels.instance }} are slow: more than 5% of batches spend over a second on them"
           description: "Over 15 minutes, more than 5% of the committed batches spent more than a second in their ledger writes, for 15 minutes on end. Every batch waits for its writes before the next stage, so archiving slows and the source falls behind. Check the state store: the disk under the SQLite ledger, or the PostgreSQL server's load, locks and network."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstatestorewritesslow"
+
+      # A metadata voter whose Raft core stopped (#727): any failed write to
+      # its log or state, a full disk above all. The node exits on it at once
+      # (co-located, once its data role has drained), so 0 is there for one
+      # scrape at most, and min_over_time keeps that one sample alive for ten
+      # minutes, past the end of the process. A node of v0.12.1 or older stays
+      # up at 0 and answers nobody, and this fires until it is restarted. A
+      # node that exits between two scrapes leaves no 0 behind: that one, and
+      # one that restarts in a loop, is for the alert on `up` or on restarts.
+      - alert: VtopMetaRaftStopped
+        expr: |
+          min_over_time(vtop_meta_raft_running[10m]) == 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Metadata node {{ $labels.instance }} stopped: its Raft core ended on an error"
+          description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself: restart it by hand."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped"
 
       # A data node's replica whose epoch history broke (#881): a write to its
       # epoch journal failed, a full disk above all, so it answers every fence

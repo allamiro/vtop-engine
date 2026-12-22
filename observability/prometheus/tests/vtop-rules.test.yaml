@@ -721,6 +721,75 @@ tests:
   - eval_time: 45m
     alertname: VtopStateStoreWritesSlow
     exp_alerts: []
+- name: 'VtopMetaRaftStopped: one scrape of a node on its way out is enough, and it clears once the node is back'
+  interval: 1m
+  input_series:
+  # Scraped once at 0, gone while its disk is full, then started again.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x4 0 _x3 1x20'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself: restart it by hand."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+  - eval_time: 8m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself: restart it by hand."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+  - eval_time: 16m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+- name: 'VtopMetaRaftStopped: keeps firing for an older node that stays up with a stopped core'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x4 0x60'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself: restart it by hand."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+- name: 'VtopMetaRaftStopped: quiet while every core runs, and when a node goes away without a 0'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  # Stopped in order, or killed: no sample at 0.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x5 _x25'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
 - name: 'VtopEpochHistoryBroken: fires when a replica''s epoch history breaks'
   interval: 1m
   input_series:

@@ -49,6 +49,53 @@ design is the [native broker architecture](../NATIVE_BROKER_ARCHITECTURE.md).
     shorter replica win. If a disk is lost or replaced, do not start the node
     on it: follow [A replica's disk was lost](../operate/lost-replica-disk.md).
 
+### Run every node under a supervisor
+
+A node ends its process when it cannot do its job any more, instead of staying
+up and answering with errors. A metadata voter does so when a write to its data
+directory fails, on a full disk for example: a closed port sends its clients to
+the other voters at once. **Something has to start it again**, or the group
+stays one voter short until somebody notices. Kubernetes does this for the
+pods of the chart. On plain hosts, use a systemd unit like this one:
+
+```ini
+# /etc/systemd/system/vtop-node.service
+[Unit]
+Description=VTOP cluster node
+Wants=network-online.target
+After=network-online.target
+# Never give up: a full disk may take longer to free than systemd's default
+# limit on restarts allows.
+StartLimitIntervalSec=0
+
+[Service]
+User=vtop
+Group=vtop
+# meta, data or node, with that role's config.
+ExecStart=/usr/local/bin/vtop-node meta --config /etc/vtop/meta.yaml
+Restart=always
+RestartSec=5
+# SIGTERM is an orderly stop; a data node hands its lease back.
+TimeoutStopSec=60
+LimitNOFILE=65536
+# The data_dir in the config must be below this directory.
+StateDirectory=vtop
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The unit is an example and is not in the packages. Set `TimeoutStopSec` above
+the range's lease duration. A supervisor also hides a node that restarts in a
+loop, so alert on restarts; the runbook of
+[VtopMetaRaftStopped](../operate/runbooks.md#vtopmetaraftstopped) says what to
+look for.
+
 The ports the Helm chart uses for each plane:
 
 | Port (chart default) | Plane |

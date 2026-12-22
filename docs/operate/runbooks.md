@@ -419,6 +419,65 @@ still keeps up with its sources (no `VtopSourceLagGrowing`, no
 `VtopNoCommits`): raise the second, or the 5%, in the rule to what that store
 does.
 
+## VtopMetaRaftStopped
+
+**What it means.** A metadata node hit an error its Raft core cannot continue
+from, almost always a write to its data directory that failed because the disk
+is full. The metadata group runs with one voter fewer. While the other voters
+have a quorum, ranges keep their leaders. Without one, no lease can be renewed
+and the ranges stop taking writes as their leases run out.
+
+**What the node already did.** It ended its process, so that data nodes and
+`vtopctl` get a refused connection and move on to the other voters. A
+co-located node (`vtop-node node`) stops its data role as well: it hands its
+range back first if it can reach a metadata leader, and otherwise the lease
+runs out. The entry it could not write was not acknowledged.
+
+**A node of v0.12.1 or older does not end by itself.** It stays up, `/healthz`
+stays green, and it answers every read with an error. A data node that was
+asking it keeps asking it and cannot renew its lease, so a range can stop even
+though the other voters are healthy. Restart that node by hand once its disk
+has room.
+
+**What to check.** The last line of the node's log names the cause and the
+directory:
+
+```text
+metadata node 1 stops: its Raft core ended on an error it cannot continue from (...)
+```
+
+Then the free space on that directory, and `vtopctl meta status` against
+another voter: is there a leader, and how many voters answer?
+
+**What to do.**
+
+- **The disk is full.** Free space, or grow the volume. Delete nothing inside
+  the metadata directory: its files are the node's votes and log. The
+  supervisor starts the node again; without one, start it by hand. It needs no
+  repair, it catches up from the leader.
+- **It restarts again and again.** The cause is still there: a node whose disk
+  is still full starts, fails at its next write and ends. This alert may not
+  see that, since the process can be gone before it is scraped. Alert on the
+  process as well: `up == 0`, the restart counter of the pod, or the unit's
+  failed state. Read the last line of each run, and free space first. A unit
+  that systemd has given up on needs `systemctl reset-failed` and a start.
+- **The disk failed, or the log names damaged data.** Do not start the node
+  empty under the same node id. An empty voter has forgotten the votes and
+  entries it acknowledged, and can help elect a leader that lacks committed
+  ones. Replace the voter: start a node with a new id, add it with
+  `vtopctl meta add-learner`, wait until its `last_applied` has caught up in
+  `vtopctl meta status`, then name the new set with
+  `vtopctl meta change-membership --voters ...`, without the old node.
+  Live-chaos scenario 03 does exactly this.
+- **Two of three voters are down.** Bring back one that still has its data
+  first. The group has no leader until a majority is up.
+
+**When it is safe to ignore.** Never while the node is meant to be a voter.
+
+**When it clears by itself.** Within 10 minutes of the last scrape that saw the
+stopped core. It then says nothing about whether the node came back: check that
+its `vtop_meta_raft_running` is 1.
+
 ## VtopEpochHistoryBroken
 
 **What it means.** A write to a data node replica's epoch journal failed,
