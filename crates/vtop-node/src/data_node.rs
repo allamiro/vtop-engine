@@ -4918,7 +4918,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(name), &header).unwrap();
             let mut edited = test_roll();
-            edited.max_records += 1;
+            edited.max_records -= 1;
             let Err(problem) = start(dir.path(), edited) else {
                 panic!("a header this configuration does not write was taken for its own");
             };
