@@ -1,0 +1,1160 @@
+//! The seven-day soak's wedge (#727), start to finish, in one process.
+//!
+//! One replica of three is lost, another has lost its epoch history (to a full
+//! disk, in the soak), and the third is healthy. Nobody can lead: the healthy
+//! one can prove its own records, but neither the lost replica's nor the broken
+//! one's. In the soak the two that were up took the lease in turn for 6.5 days,
+//! 87,000 epochs, until the healthy replica's own history ran out of entries
+//! too.
+//!
+//! What is real: the lease agents and their loop, the metadata state machine,
+//! and the three replicas with their logs and epoch journals, on simulated
+//! disks (`vtop_log::sim`). What is not: no Raft and no sockets, so a command
+//! is applied the moment it is proposed, and a fence is a call. The same
+//! sequence on real processes is live-chaos scenario 35.
+//!
+//! Time is tokio's paused clock, which the agents' wall time follows
+//! (`lease_agent::virtual_clock`), so 300 lease lifetimes take seconds.
+//!
+//! The other tests here use the same cluster for what else can hold a range
+//! without a leader: how long a refused candidate waits, and what ends that.
+//!
+//! In `src`, not `tests/`: vtop-node is a binary, and an integration test
+//! could not reach the agent.
+
+use crate::lease_agent::{
+    virtual_clock, CandidateLocalView, KnownReplicas, LeaseAgent, LeaseAgentConfig, LeaseMetadata,
+    LeasePublisher, PeekedReplica, PromotionRefusals, QuorumProbe, ReplicaPeek,
+    BLIND_CAMPAIGN_FIRST,
+};
+use crate::promotion::{fenced_lineage, ReplicaProbe};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+use uuid::Uuid;
+use vtop_broker::fencing_epochs::FencingEpochJournal;
+use vtop_broker::replication::{held_epoch_in, ClusterCommittedOffset, InProcessFollower};
+use vtop_broker::{MetaFencingEpoch, ProducerEpochJournal};
+use vtop_log::env::{Env, OpenMode};
+use vtop_log::sim::SimStorage;
+use vtop_log::{KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor, SegmentSet};
+use vtop_meta::command::CommandEnvelope;
+use vtop_meta::transport::{
+    AdminReadPromotionAttestationResponse, AdminReadRangeReplicaSetResponse, TransportError,
+};
+use vtop_meta::{
+    AdminLeaseView, AdminProposeResponse, AdminReadRangeLeaseResponse,
+    AdminReadRangeTransitionsResponse, AdminTransitionView, AnswerLineage, MetaKey,
+    MetaStateMachine, MetaValue, MetadataCommand, MetadataResponse, RangeRecord, TransportResult,
+    WireLogId, SUPPORTED_FEATURE_LEVEL,
+};
+use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPLICA_EPOCH_STARTS};
+
+const SEED: u64 = 0x5eed_0727;
+const DATA_DIR: &str = "/node";
+const TOPIC: Uuid = Uuid::from_u128(0x70);
+const RANGE: Uuid = Uuid::from_u128(0x71);
+/// Records every replica holds before the first failure.
+const RECORDS: u64 = 5;
+
+/// The replica that is lost, and returns at the end.
+const LOST: usize = 0;
+/// The replica that can still prove its records.
+const HEALTHY: usize = 1;
+/// The replica that has lost its epoch history.
+const BROKEN: usize = 2;
+
+const CONFIG: LeaseAgentConfig = LeaseAgentConfig {
+    lease_duration: Duration::from_secs(3),
+    renew_interval: Duration::from_millis(800),
+    poll_interval: Duration::from_millis(100),
+};
+
+/// Longer leases and fewer polls, for a test that lasts a week.
+const WEEKLONG: LeaseAgentConfig = LeaseAgentConfig {
+    lease_duration: Duration::from_secs(60),
+    renew_interval: Duration::from_secs(16),
+    poll_interval: Duration::from_secs(10),
+};
+
+fn node_id(node: usize) -> Uuid {
+    Uuid::from_u128(0xA0 + node as u128)
+}
+
+fn range() -> RangeIdentity {
+    RangeIdentity {
+        topic: "telemetry".to_owned(),
+        topic_epoch: 1,
+        range_id: RANGE,
+        range_generation: 0,
+    }
+}
+
+/// The metadata plane: the state machine every voter applies, without the
+/// Raft group in front of it.
+struct Metadata {
+    applied: Mutex<Applied>,
+    /// Whether promotions cannot be recorded, though leases are granted.
+    records_nothing: AtomicBool,
+}
+
+#[derive(Default)]
+struct Applied {
+    state: MetaStateMachine,
+    index: u64,
+}
+
+impl Metadata {
+    fn apply(&self, command: &MetadataCommand) -> (u64, MetadataResponse) {
+        let mut applied = self.applied.lock().unwrap();
+        applied.index += 1;
+        let index = applied.index;
+        (index, applied.state.apply(index, command))
+    }
+
+    fn read<T>(&self, read: impl FnOnce(&MetaStateMachine, u64) -> T) -> T {
+        let applied = self.applied.lock().unwrap();
+        read(&applied.state, applied.index)
+    }
+
+    fn range(&self) -> RangeRecord {
+        let key = MetaKey::Range {
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+        };
+        self.read(|state, _| match state.record(&key) {
+            Some(MetaValue::Range(range)) => range.clone(),
+            other => panic!("the range is in metadata: {other:?}"),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseMetadata for Metadata {
+    async fn propose(&self, command: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+        if self.records_nothing.load(Ordering::SeqCst)
+            && matches!(command, MetadataCommand::ReportPromotionOutcome { .. })
+        {
+            return Err(TransportError::Closed);
+        }
+        let (index, response) = self.apply(&command);
+        Ok(AdminProposeResponse {
+            log_id: WireLogId { term: 1, index },
+            response,
+        })
+    }
+
+    async fn read_range_lease(
+        &self,
+        _topic_uuid: Uuid,
+        _range_uuid: Uuid,
+    ) -> TransportResult<AdminReadRangeLeaseResponse> {
+        let range = self.range();
+        Ok(AdminReadRangeLeaseResponse {
+            found: true,
+            range_generation: range.generation,
+            fencing_epoch: range.fencing_epoch,
+            lease: range.lease.map(|lease| AdminLeaseView {
+                holder_node_uuid: lease.holder_node_uuid,
+                fencing_epoch: lease.fencing_epoch,
+                expires_at_ms: lease.expires_at_ms,
+            }),
+            read_at_applied_index: self.read(|_, index| index),
+        })
+    }
+
+    async fn read_range_replica_set(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>> {
+        Ok(Some(self.read(|state, read_at_applied_index| {
+            AdminReadRangeReplicaSetResponse {
+                range_found: true,
+                replica_set: state
+                    .range_replica_set(topic_uuid, range_uuid)
+                    .map(Into::into),
+                read_at_applied_index,
+            }
+        })))
+    }
+
+    async fn read_promotion_attestation(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+        Ok(self.read(
+            |state, read_at_applied_index| AdminReadPromotionAttestationResponse {
+                range_found: true,
+                attestation: state.promotion_attestation(topic_uuid, range_uuid).cloned(),
+                read_at_applied_index,
+            },
+        ))
+    }
+
+    async fn read_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<AdminReadRangeTransitionsResponse> {
+        Ok(self.read(
+            |state, read_at_applied_index| AdminReadRangeTransitionsResponse {
+                found: true,
+                transitions: state
+                    .range_transitions(topic_uuid, range_uuid, from_epoch, usize::from(limit))
+                    .into_iter()
+                    .map(AdminTransitionView::from)
+                    .collect(),
+                read_at_applied_index,
+            },
+        ))
+    }
+}
+
+/// The three replica processes; `None` is one that is down.
+type Replicas = Arc<Mutex<[Option<Arc<InProcessFollower>>; 3]>>;
+
+fn up(replicas: &Replicas, node: usize) -> Option<Arc<InProcessFollower>> {
+    replicas.lock().unwrap()[node].clone()
+}
+
+/// The replica plane, by call: what `ReplicaPlaneProbe` asks over the wire,
+/// judged as it judges it.
+struct Plane {
+    me: usize,
+    replicas: Replicas,
+    /// Whether the host of a replica that is down drops packets, so asking
+    /// it takes all the time there is, instead of refusing the connection.
+    hosts_drop: Arc<AtomicBool>,
+}
+
+impl Plane {
+    fn peers(&self) -> impl Iterator<Item = usize> {
+        let me = self.me;
+        (0..3).filter(move |node| *node != me)
+    }
+
+    /// What asking a replica that is down costs.
+    async fn wait_for_the_lost(&self, budget: Duration) {
+        let lost = self.peers().any(|node| up(&self.replicas, node).is_none());
+        if lost && self.hosts_drop.load(Ordering::SeqCst) {
+            tokio::time::sleep(budget).await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl QuorumProbe for Plane {
+    async fn probe(&self, fencing_epoch: u64) -> Vec<ReplicaProbe> {
+        let absent = |node: usize, holds: Option<u64>| ReplicaProbe {
+            node_id: node_id(node),
+            local_committed_offset: None,
+            lineage: AnswerLineage::Unknown,
+            holds,
+        };
+        let Some(own) = up(&self.replicas, self.me) else {
+            return (0..3).map(|node| absent(node, None)).collect();
+        };
+        let stopped = own.fence_for_probe(fencing_epoch);
+        let own_holds = stopped
+            .as_ref()
+            .err()
+            .and_then(|refusal| held_epoch_in(refusal));
+        let vote = stopped.ok();
+        let history = own.epoch_starts();
+        let tail = match vote {
+            Some(committed) => own.next_offset().max(committed),
+            None => u64::MAX,
+        };
+        let mut answers = vec![ReplicaProbe {
+            node_id: node_id(self.me),
+            local_committed_offset: vote,
+            lineage: if history.is_empty() && vote != Some(0) {
+                AnswerLineage::Unknown
+            } else {
+                AnswerLineage::Agreed
+            },
+            holds: own_holds,
+        }];
+        for node in self.peers() {
+            let fenced =
+                up(&self.replicas, node).map(|replica| replica.fence(fencing_epoch, &history));
+            answers.push(match fenced {
+                Some(Ok(outcome)) => ReplicaProbe {
+                    node_id: node_id(node),
+                    local_committed_offset: Some(outcome.local_committed_offset),
+                    lineage: fenced_lineage(
+                        &history,
+                        &outcome.epoch_starts,
+                        outcome.next_offset,
+                        outcome.truncated_records,
+                        tail,
+                    ),
+                    holds: None,
+                },
+                Some(Err((_, refusal))) => absent(node, held_epoch_in(&refusal)),
+                None => absent(node, None),
+            });
+        }
+        answers
+    }
+
+    async fn probe_within(&self, fencing_epoch: u64, budget: Duration) -> Vec<ReplicaProbe> {
+        let answers = self.probe(fencing_epoch).await;
+        self.wait_for_the_lost(budget).await;
+        answers
+    }
+
+    fn replication_factor(&self) -> usize {
+        3
+    }
+
+    fn members(&self) -> Option<Vec<Uuid>> {
+        Some((0..3).map(node_id).collect())
+    }
+
+    fn candidate_history_is_provable(&self) -> bool {
+        up(&self.replicas, self.me)
+            .is_some_and(|own| !own.epoch_starts().is_empty() || own.local_committed_offset() == 0)
+    }
+
+    async fn peek(
+        &self,
+        budget: Option<Duration>,
+        known: Option<&KnownReplicas>,
+    ) -> Vec<ReplicaPeek> {
+        let Some(own) = up(&self.replicas, self.me) else {
+            return Vec::new();
+        };
+        let history = own.epoch_starts();
+        let mut peeked = vec![ReplicaPeek {
+            node_uuid: node_id(self.me),
+            answer: Some(PeekedReplica {
+                provable: self.candidate_history_is_provable(),
+                next_offset: Some(own.next_offset()),
+            }),
+        }];
+        for node in self.peers() {
+            peeked.push(ReplicaPeek {
+                node_uuid: node_id(node),
+                answer: up(&self.replicas, node).map(|replica| {
+                    let next_offset = replica.next_offset();
+                    let lineage = fenced_lineage(
+                        &history,
+                        &replica.epoch_starts(),
+                        next_offset,
+                        0,
+                        own.next_offset(),
+                    );
+                    PeekedReplica {
+                        provable: lineage.is_provable(),
+                        next_offset: Some(next_offset),
+                    }
+                }),
+            });
+        }
+        let news = known.is_some_and(|known| peeked.iter().any(|peek| known.is_news(peek)));
+        if !news {
+            self.wait_for_the_lost(budget.unwrap_or_default()).await;
+        }
+        peeked
+    }
+}
+
+/// A promotion a candidate completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Led {
+    node: usize,
+    fencing_epoch: u64,
+    committed_offset: Option<u64>,
+}
+
+/// A candidate's publisher: another node's grant is an epoch to follow, as
+/// `FollowerObservationAdapter` has it, and its own is noted.
+struct Publisher {
+    node: usize,
+    replica: Arc<InProcessFollower>,
+    led: Arc<Mutex<Vec<Led>>>,
+}
+
+impl Publisher {
+    fn follow(&self, fencing_epoch: u64) {
+        self.replica.adopt_fencing_epoch(fencing_epoch);
+        self.replica.meta_fencing_epoch().set(fencing_epoch);
+    }
+}
+
+impl LeasePublisher for Publisher {
+    fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+        self.follow(fencing_epoch);
+        self.led.lock().unwrap().push(Led {
+            node: self.node,
+            fencing_epoch,
+            committed_offset,
+        });
+    }
+
+    fn demote(&self, fencing_epoch: u64) {
+        self.follow(fencing_epoch);
+    }
+
+    fn suspend(&self, fencing_epoch: u64) {
+        self.replica.meta_fencing_epoch().suspend(fencing_epoch);
+    }
+}
+
+struct Cluster {
+    config: LeaseAgentConfig,
+    metadata: Arc<Metadata>,
+    disks: [SimStorage; 3],
+    replicas: Replicas,
+    agents: [Option<tokio::task::JoinHandle<()>>; 3],
+    /// Keeps the agents' release channels open.
+    releases: Vec<tokio::sync::watch::Sender<bool>>,
+    /// See [`Plane::hosts_drop`].
+    hosts_drop: Arc<AtomicBool>,
+    refusals: [Arc<PromotionRefusals>; 3],
+    led: Arc<Mutex<Vec<Led>>>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        Self::paced(CONFIG)
+    }
+
+    fn paced(config: LeaseAgentConfig) -> Self {
+        let metadata = Arc::new(Metadata {
+            applied: Mutex::default(),
+            records_nothing: AtomicBool::default(),
+        });
+        let env = |request| CommandEnvelope {
+            request_id: Uuid::from_u128(request),
+            issued_at_ms: 0,
+        };
+        // The level first: a registered node that has reported no version
+        // would hold it back.
+        let mut commands = vec![MetadataCommand::SetFeatureLevel {
+            env: env(1),
+            feature_level: SUPPORTED_FEATURE_LEVEL,
+        }];
+        for node in 0..3 {
+            commands.push(MetadataCommand::RegisterNode {
+                env: env(2 + node as u128),
+                node_uuid: node_id(node),
+                addr: format!("10.0.0.{node}:9400"),
+                expected_generation: None,
+            });
+        }
+        commands.push(MetadataCommand::CreateTopic {
+            env: env(5),
+            name: range().topic,
+            topic_uuid: TOPIC,
+            root_range_uuid: RANGE,
+        });
+        for command in &commands {
+            let (_, answer) = metadata.apply(command);
+            assert!(
+                !matches!(answer, MetadataResponse::Rejected(_)),
+                "{command:?}: {answer:?}"
+            );
+        }
+        let disks = std::array::from_fn(|_| {
+            let disk = SimStorage::new();
+            disk.create_dir_all(std::path::Path::new(DATA_DIR));
+            disk
+        });
+        Self {
+            config,
+            metadata,
+            disks,
+            replicas: Arc::default(),
+            agents: [None, None, None],
+            releases: Vec::new(),
+            hosts_drop: Arc::default(),
+            refusals: Default::default(),
+            led: Arc::default(),
+        }
+    }
+
+    /// Open `node`'s replica on what its disk holds.
+    fn open_replica(&mut self, node: usize) -> Arc<InProcessFollower> {
+        let env = self.disks[node].env(SEED);
+        let path = |file: &str| format!("{DATA_DIR}/{file}");
+        let set = match SegmentSet::open_in(&env, DATA_DIR).expect("the log opens") {
+            Some(set) => set,
+            None => SegmentSet::create_in(
+                &env,
+                DATA_DIR,
+                SegmentDescriptor {
+                    segment_id: Uuid::from_u128(0xE1),
+                    topic: range().topic,
+                    topic_epoch: range().topic_epoch,
+                    lineage: RangeLineage {
+                        range_id: RANGE,
+                        generation: 0,
+                        key_range: KeyRange::full(),
+                        parents: Vec::new(),
+                    },
+                    base_offset: 0,
+                },
+                SegmentConfig::default(),
+            )
+            .expect("a new log"),
+        };
+        let replica = InProcessFollower::new(
+            node_id(node),
+            set,
+            ProducerEpochJournal::open_in(&env, path("epochs")).expect("the producer epochs open"),
+            range(),
+            0,
+            MetaFencingEpoch::new_inactive(0),
+            ClusterCommittedOffset::new(0),
+        )
+        .expect("the replica opens");
+        replica.set_fencing_epoch_journal(
+            FencingEpochJournal::open_in(&env, path("fencing-epochs"))
+                .expect("the epoch history opens"),
+        );
+        let replica = Arc::new(replica);
+        self.replicas.lock().unwrap()[node] = Some(Arc::clone(&replica));
+        replica
+    }
+
+    /// Start `node` as a candidate.
+    fn start(&mut self, node: usize) {
+        let probe = Plane {
+            me: node,
+            replicas: Arc::clone(&self.replicas),
+            hosts_drop: Arc::clone(&self.hosts_drop),
+        };
+        self.start_agent(node, Some(Arc::new(probe)));
+    }
+
+    fn start_agent(&mut self, node: usize, probe: Option<Arc<dyn QuorumProbe>>) {
+        let replica = self.open_replica(node);
+        let agent = LeaseAgent::over(
+            Arc::clone(&self.metadata) as Arc<dyn LeaseMetadata>,
+            self.config,
+            node_id(node),
+            TOPIC,
+            RANGE,
+            Arc::new(Publisher {
+                node,
+                replica,
+                led: Arc::clone(&self.led),
+            }),
+            probe,
+        )
+        .expect("a valid lease configuration")
+        .with_refusal_counters(Arc::clone(&self.refusals[node]));
+        let (release, released) = tokio::sync::watch::channel(false);
+        self.releases.push(release);
+        self.agents[node] = Some(tokio::spawn(agent.run(released)));
+    }
+
+    /// Start `node` as a follower: it adopts every epoch metadata grants, as
+    /// the lease watcher has it, and never campaigns. One that `holds` an
+    /// epoch already keeps to it until metadata passes it.
+    fn start_follower(&mut self, node: usize, holds: u64) {
+        let replica = self.open_replica(node);
+        let metadata = Arc::clone(&self.metadata);
+        self.agents[node] = Some(tokio::spawn(async move {
+            loop {
+                let epoch = metadata.range().fencing_epoch.max(holds);
+                if epoch > 0 {
+                    replica.adopt_fencing_epoch(epoch);
+                    replica.meta_fencing_epoch().set(epoch);
+                }
+                tokio::time::sleep(CONFIG.poll_interval).await;
+            }
+        }));
+    }
+
+    /// Start `node` as a follower that sees metadata as it is now and never
+    /// again: it can be read, and refuses the fence at every later epoch. While
+    /// an epoch is held it starts one behind, or its holder could be promoted.
+    fn start_cut_off_follower(&mut self, node: usize) {
+        let replica = self.open_replica(node);
+        let range = self.metadata.range();
+        let held = range
+            .lease
+            .is_some_and(|lease| lease.expires_at_ms.is_none_or(|at| at > wall_ms()));
+        let epoch = range.fencing_epoch - u64::from(held);
+        replica.adopt_fencing_epoch(epoch);
+        replica.meta_fencing_epoch().set(epoch);
+    }
+
+    /// Start `node` as a follower that dies as soon as a candidate has campaigned
+    /// on its answers, and name the epoch that cost.
+    async fn crash_once_campaigned_on(&mut self, node: usize) -> u64 {
+        let before = self.metadata.range().fencing_epoch;
+        self.start_follower(node, 0);
+        let until = Instant::now() + BLIND_CAMPAIGN_FIRST;
+        while self.metadata.range().fencing_epoch == before {
+            assert!(Instant::now() < until, "nobody campaigned on its answers");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.kill(node).await;
+        self.metadata.range().fencing_epoch
+    }
+
+    /// Wait until `node` has let an epoch above `epoch` lapse, and name it.
+    async fn lapsed_above(&self, epoch: u64, node: usize) -> u64 {
+        let until = Instant::now() + 2 * BLIND_CAMPAIGN_FIRST;
+        while Instant::now() < until {
+            let lapsed = self.metadata.range().lease.filter(|lease| {
+                lease.fencing_epoch > epoch
+                    && lease.holder_node_uuid == node_id(node)
+                    && lease.expires_at_ms.is_some_and(|at| at <= wall_ms())
+            });
+            if let Some(lease) = lapsed {
+                return lease.fencing_epoch;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("node {node} took no epoch above {epoch} and let it lapse");
+    }
+
+    /// Grant the free lease to `node`, which is not there to serve it: a
+    /// candidate that cannot be reached, as another sees it.
+    fn grant_to_the_unreachable(&self, node: usize) -> u64 {
+        let (_, answer) = self.metadata.apply(&MetadataCommand::AcquireRangeLease {
+            env: CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: wall_ms(),
+            },
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            holder_node_uuid: node_id(node),
+            expected_range_generation: self.metadata.range().generation,
+            lease_duration_ms: CONFIG.lease_duration.as_millis() as u64,
+        });
+        match answer {
+            MetadataResponse::LeaseGranted { fencing_epoch } => fencing_epoch,
+            other => panic!("the lease was free: {other:?}"),
+        }
+    }
+
+    /// `kill -9`, with what the disk had not synced lost.
+    async fn kill(&mut self, node: usize) {
+        if let Some(agent) = self.agents[node].take() {
+            agent.abort();
+            let _ = agent.await;
+        }
+        self.replicas.lock().unwrap()[node] = None;
+        self.disks[node].crash();
+        self.disks[node].reboot();
+    }
+
+    fn replica(&self, node: usize) -> Arc<InProcessFollower> {
+        up(&self.replicas, node).expect("the replica is up")
+    }
+
+    /// Wait until a candidate is promoted above `epoch`.
+    async fn leader_after(&self, epoch: u64, within: Duration) -> Option<Led> {
+        let until = Instant::now() + within;
+        loop {
+            let led = self.led.lock().unwrap().last().copied();
+            if let Some(led) = led.filter(|led| led.fencing_epoch > epoch) {
+                return Some(led);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn refused(&self) -> u64 {
+        self.refusals
+            .iter()
+            .flat_map(|node| node.snapshot())
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// Whether `node` says, within its longest hold of an epoch it cannot
+    /// serve, that it is sitting a free lease out.
+    async fn says_it_waits(&self, node: usize) -> bool {
+        let until = Instant::now() + 4 * CONFIG.lease_duration;
+        while Instant::now() < until {
+            if self.refusals[node].campaign_withheld() {
+                return true;
+            }
+            tokio::time::sleep(CONFIG.poll_interval).await;
+        }
+        false
+    }
+}
+
+/// The wall clock the agents read.
+fn wall_ms() -> i64 {
+    virtual_clock::now_ms().expect("the test follows the virtual clock")
+}
+
+/// `offset`'s record, as the leader at `epoch` sends it.
+fn append(epoch: u64, leader: usize, offset: u64) -> ReplicaAppendRequest {
+    ReplicaAppendRequest {
+        range: range(),
+        fencing_epoch: epoch,
+        leader_node_id: node_id(leader),
+        expected_base_offset: offset,
+        producer_id: Uuid::from_u128(0xB0),
+        producer_epoch: 1,
+        first_sequence: offset,
+        records: vec![ProduceRecord {
+            timestamp_millis: 1_000,
+            key: b"k".to_vec(),
+            value: format!("record-{offset}").into_bytes(),
+        }],
+    }
+}
+
+/// Leave the mark of a broken epoch history on a replica's disk, durably, as
+/// scenario 35 does: it is in force from the next time the replica opens, and
+/// only a repair takes it away.
+pub(crate) fn break_the_epoch_history(env: &Env) {
+    let mark = format!("{DATA_DIR}/fencing-epochs.broken");
+    let mut file = env
+        .storage
+        .open(std::path::Path::new(&mark), OpenMode::CreateNew)
+        .expect("the mark is new");
+    file.write_all(b"planted by a test")
+        .and_then(|()| file.sync_data())
+        .and_then(|()| env.storage.sync_dir(std::path::Path::new(DATA_DIR)))
+        .expect("the mark is durable");
+}
+
+/// The soak's wedge: a cluster whose leader is lost after one follower lost
+/// its epoch history, and the promotion that was the leader's last.
+async fn wedged(config: LeaseAgentConfig) -> (Cluster, Led) {
+    let mut cluster = Cluster::paced(config);
+    // The one to be lost takes the lease first; it is promoted once another
+    // replica answers.
+    cluster.start(LOST);
+    tokio::time::sleep(config.poll_interval / 2).await;
+    cluster.start(HEALTHY);
+    cluster.start(BROKEN);
+    let first = cluster
+        .leader_after(0, 2 * config.lease_duration)
+        .await
+        .expect("a fresh range with every replica up has a leader");
+    assert_eq!((first.node, first.fencing_epoch), (LOST, 1));
+    for offset in 0..RECORDS {
+        for node in [LOST, HEALTHY, BROKEN] {
+            cluster
+                .replica(node)
+                .apply_append(&append(first.fencing_epoch, LOST, offset))
+                .unwrap_or_else(|refusal| panic!("record {offset} at {node}: {refusal:?}"));
+        }
+    }
+
+    // One follower loses its history, then the leader is lost.
+    cluster.kill(BROKEN).await;
+    break_the_epoch_history(&cluster.disks[BROKEN].env(SEED));
+    cluster.start(BROKEN);
+    cluster.kill(LOST).await;
+    tokio::time::sleep(4 * config.lease_duration).await;
+    let broken = cluster.replica(BROKEN);
+    assert!(
+        broken.epoch_history_broken() && broken.epoch_starts().is_empty(),
+        "precondition: a history that cannot be compared"
+    );
+    assert_eq!(broken.next_offset(), RECORDS, "precondition: with records");
+    (cluster, first)
+}
+
+/// Acceptance for #727's wedge. 300 lease lifetimes with nobody able to lead
+/// cost the cluster nothing it cannot get back: a few epochs, and then one per
+/// candidate after 5 minutes and one after 10 more, where the loop took one for
+/// every two lease lifetimes. Metadata's transition records and the healthy
+/// replica's epoch history keep to that, and an alert on refused promotions
+/// keeps firing. And the wedge ends when its cause does: the lost replica
+/// returns, and the range has a leader, with every record, within three lease
+/// lifetimes (two, unless a candidate holds an epoch it is about to give up).
+#[tokio::test(start_paused = true)]
+async fn a_wedged_range_costs_little_and_recovers_when_the_lost_replica_returns() {
+    let _clock = virtual_clock::follow();
+    let (mut cluster, first) = wedged(CONFIG).await;
+
+    tokio::time::sleep(150 * CONFIG.lease_duration).await;
+    let refused_by_half = cluster.refused();
+    tokio::time::sleep(150 * CONFIG.lease_duration).await;
+
+    let epoch = cluster.metadata.range().fencing_epoch;
+    println!("the wedge took the range to epoch {epoch}");
+    assert!(
+        epoch <= 4 + 2 * 2,
+        "300 lease lifetimes with nobody able to lead took the range to epoch {epoch}"
+    );
+    assert_eq!(
+        cluster.led.lock().unwrap().last(),
+        Some(&first),
+        "nobody could prove a majority, so nobody led"
+    );
+    let healthy = cluster.replica(HEALTHY);
+    assert!(!healthy.epoch_history_broken());
+    let entries = healthy.epoch_starts().len();
+    assert!(
+        entries as u64 <= epoch && entries < MAX_REPLICA_EPOCH_STARTS / 100,
+        "the healthy replica's history has {entries} entries at epoch {epoch}"
+    );
+    let (transitions, snapshot) = cluster.metadata.read(|state, _| {
+        (
+            state.range_transitions(TOPIC, RANGE, 0, usize::MAX).len(),
+            state.encode_snapshot().expect("a snapshot").len(),
+        )
+    });
+    assert!(transitions as u64 <= epoch, "{transitions} transitions");
+    assert!(snapshot < 1 << 20, "the snapshot is {snapshot} bytes");
+    assert!(
+        cluster.refused() > refused_by_half,
+        "a range without a leader must keep counting refusals, or its alert clears"
+    );
+    for node in [HEALTHY, BROKEN] {
+        assert!(cluster.says_it_waits(node).await, "node {node}");
+    }
+
+    cluster.start(LOST);
+    let led = cluster
+        .leader_after(epoch, 3 * CONFIG.lease_duration)
+        .await
+        .expect("a leader within three lease lifetimes of the lost replica's return");
+    assert_ne!(led.node, BROKEN);
+    assert_eq!(led.committed_offset, Some(RECORDS), "{led:?}");
+    assert_eq!(cluster.replica(led.node).next_offset(), RECORDS);
+    let lease = cluster.metadata.range().lease.expect("the leader's lease");
+    assert_eq!(
+        (lease.holder_node_uuid, lease.fencing_epoch),
+        (node_id(led.node), led.fencing_epoch)
+    );
+    tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    assert!(!cluster.refusals[HEALTHY].campaign_withheld());
+}
+
+/// #727: a week of the wedge, with the agents' own loop. The epochs come to one
+/// an hour for each candidate still up, after the few it takes their waits to
+/// reach that, so the healthy replica's history has room for months of it. A
+/// third replica that comes and goes, and never lets anyone promote, adds the
+/// few it takes to stop believing it.
+#[tokio::test(start_paused = true)]
+async fn a_week_of_the_wedge_takes_an_epoch_an_hour_for_each_waiting_candidate() {
+    let _clock = virtual_clock::follow();
+    const HOURS: u64 = 7 * 24;
+    for (waiting, flaps) in [(1, false), (2, false), (1, true), (2, true)] {
+        let (mut cluster, _) = wedged(WEEKLONG).await;
+        if waiting == 1 {
+            cluster.kill(BROKEN).await;
+        }
+        let before = cluster.metadata.range().fencing_epoch;
+        let until = Instant::now() + Duration::from_secs(HOURS * 3_600);
+        while flaps && Instant::now() < until {
+            // Up for longer than a lease lifetime, and gone again.
+            cluster.start_cut_off_follower(LOST);
+            tokio::time::sleep(4 * WEEKLONG.lease_duration).await;
+            cluster.kill(LOST).await;
+            tokio::time::sleep(WEEKLONG.lease_duration).await;
+        }
+        tokio::time::sleep_until(until).await;
+        let epochs = cluster.metadata.range().fencing_epoch - before;
+        let entries = cluster.replica(HEALTHY).epoch_starts().len();
+        println!(
+            "{waiting} waiting, flapping {flaps}: {epochs} epochs in a week, {entries} in the \
+             history"
+        );
+        // Below an hour each: 1, 2, 4, 5, 10, 20 and 40 minutes, and none.
+        // One more such climb if the third flaps.
+        let most = waiting * (HOURS + if flaps { 16 } else { 8 });
+        assert!(
+            (most * 8 / 10..=most).contains(&epochs),
+            "{waiting} waiting, flapping {flaps}: {epochs} epochs in a week, where {most} is the most"
+        );
+        assert!(entries < MAX_REPLICA_EPOCH_STARTS / 10);
+        assert!(!cluster.replica(HEALTHY).epoch_history_broken());
+        for node in 0..3 {
+            cluster.kill(node).await;
+        }
+    }
+}
+
+/// #727, the wait that had no end. Two followers hold epoch 7 from before the
+/// range's metadata was made, so they refuse every fence below it. Asking again
+/// at its own epoch would go on for good. Their refusals name the epoch, so the
+/// candidate takes one every five minutes until it reaches it, rather than ever
+/// more rarely, which would take over three hours.
+#[tokio::test(start_paused = true)]
+async fn followers_above_metadatas_epoch_do_not_keep_the_range_without_a_leader() {
+    const THEIRS: u64 = 7;
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    cluster.start_follower(HEALTHY, THEIRS);
+    cluster.start_follower(BROKEN, THEIRS);
+    cluster.start(LOST);
+    let started = Instant::now();
+    let led = cluster
+        .leader_after(
+            0,
+            THEIRS as u32 * (BLIND_CAMPAIGN_FIRST + 4 * CONFIG.lease_duration),
+        )
+        .await
+        .expect("the candidate reaches the followers' epoch");
+    println!("led after {:?}", started.elapsed());
+    assert_eq!((led.node, led.fencing_epoch), (LOST, THEIRS));
+}
+
+/// #727: followers a thousand epochs above metadata are not climbed to. That is
+/// metadata that does not belong to these replicas, and climbing would spend a
+/// quarter of their histories on it. The candidate campaigns as rarely as any
+/// other that sees nothing to hope for, and says what is wrong.
+#[tokio::test(start_paused = true)]
+async fn an_epoch_far_above_metadatas_is_not_climbed_to() {
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    cluster.start_follower(HEALTHY, 1_000);
+    cluster.start_follower(BROKEN, 1_000);
+    cluster.start(LOST);
+    tokio::time::sleep(Duration::from_secs(2 * 3_600)).await;
+    let epoch = cluster.metadata.range().fencing_epoch;
+    println!("two hours took the range to epoch {epoch}");
+    // The first, and after 5, 10, 20 and 40 minutes; every 5 would be 24.
+    assert!((2..=5).contains(&epoch), "epoch {epoch} after two hours");
+    assert!(cluster.led.lock().unwrap().is_empty());
+}
+
+/// #727: the wait of a candidate that cannot ask, because the lapsed epoch is
+/// another node's, ends on the poll that finds a replica it can count, with
+/// most of a minute still to go. The replica that returns is a follower, so
+/// nobody but the waiting candidate can take the range.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_candidate_takes_the_range_when_a_look_finds_a_replica_back() {
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    cluster.start(HEALTHY);
+    let mut epoch = 0;
+    // Refused six times, each time after an epoch of the unreachable node's.
+    for _ in 0..6 {
+        cluster.lapsed_above(epoch, HEALTHY).await;
+        epoch = cluster.grant_to_the_unreachable(BROKEN);
+    }
+    cluster.lapsed_above(epoch - 1, BROKEN).await;
+    tokio::time::sleep(CONFIG.lease_duration).await;
+    assert_eq!(cluster.metadata.range().fencing_epoch, epoch, "it waits");
+    assert!(cluster.refusals[HEALTHY].campaign_withheld());
+
+    cluster.start_follower(LOST, 0);
+    let led = cluster
+        .leader_after(epoch, Duration::from_secs(1))
+        .await
+        .expect("a leader within a second of the replica's return");
+    assert_eq!((led.node, led.fencing_epoch), (HEALTHY, epoch + 1));
+}
+
+/// #727, the soak's own wedge: the replica that comes back is one the waiting
+/// candidate knows from before, unchanged, after hours without a leader. The
+/// candidate may only look, since another node's epoch lapsed last. It leads
+/// once the answers have lasted a lease lifetime, not when its hour is over.
+#[tokio::test(start_paused = true)]
+async fn a_replica_that_comes_back_as_it_was_is_not_ignored_until_the_wait_ends() {
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    cluster.start(HEALTHY);
+    let mut epoch = 0;
+    for _ in 0..6 {
+        cluster.lapsed_above(epoch, HEALTHY).await;
+        epoch = cluster.grant_to_the_unreachable(BROKEN);
+    }
+    tokio::time::sleep(2 * CONFIG.lease_duration).await;
+    cluster.crash_once_campaigned_on(LOST).await;
+    tokio::time::sleep(Duration::from_secs(3 * 3_600)).await;
+    let epoch = cluster.grant_to_the_unreachable(BROKEN);
+    tokio::time::sleep(2 * CONFIG.lease_duration).await;
+    assert_eq!(cluster.metadata.range().fencing_epoch, epoch, "it waits");
+
+    let back = Instant::now();
+    cluster.start_follower(LOST, 0);
+    let led = cluster
+        .leader_after(epoch, 2 * CONFIG.lease_duration)
+        .await
+        .expect("a leader within two lease lifetimes of the replica's return");
+    println!("led {:?} after the known replica came back", back.elapsed());
+    assert_eq!((led.node, led.fencing_epoch), (HEALTHY, epoch + 1));
+}
+
+/// #727: a replica that crashed three times just as a candidate campaigned on
+/// its answers, and then twice more within a second of starting. The short
+/// crashes cost nothing. When it stays up, the range has a leader once its
+/// answers have lasted four lease lifetimes, twice as long for each of the
+/// three promises after the first.
+#[tokio::test(start_paused = true)]
+async fn a_replica_that_crashed_several_times_and_stays_up_gives_the_range_a_leader() {
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    cluster.start(HEALTHY);
+    let mut epoch = cluster.lapsed_above(0, HEALTHY).await;
+    for _ in 0..3 {
+        epoch = cluster.crash_once_campaigned_on(LOST).await;
+        // The candidate gives up the epoch it could not serve.
+        cluster.lapsed_above(epoch - 1, HEALTHY).await;
+        tokio::time::sleep(CONFIG.lease_duration).await;
+    }
+    for _ in 0..2 {
+        cluster.start_follower(LOST, 0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cluster.kill(LOST).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(cluster.metadata.range().fencing_epoch, epoch);
+    assert!(cluster.led.lock().unwrap().is_empty(), "precondition");
+
+    let back = Instant::now();
+    cluster.start_follower(LOST, 0);
+    let led = cluster
+        .leader_after(epoch, 5 * CONFIG.lease_duration)
+        .await
+        .expect("a leader within five lease lifetimes");
+    println!(
+        "led {:?} after the replica stopped crashing",
+        back.elapsed()
+    );
+    assert_eq!((led.node, led.fencing_epoch), (HEALTHY, epoch + 1));
+}
+
+/// #727: metadata grants the lease and then does not record the promotion, for
+/// an hour. The first campaigns are not held back, since the replicas are fine;
+/// after them the waits grow to five minutes. They stop there because nothing
+/// ends them early, so the range has a leader that soon after the fault.
+#[tokio::test(start_paused = true)]
+async fn promotions_that_metadata_does_not_record_do_not_mint_epochs_without_end() {
+    let _clock = virtual_clock::follow();
+    let hour = Duration::from_secs(3_600);
+    let mut cluster = Cluster::new();
+    cluster
+        .metadata
+        .records_nothing
+        .store(true, Ordering::SeqCst);
+    cluster.start_follower(LOST, 0);
+    cluster.start(HEALTHY);
+    tokio::time::sleep(hour).await;
+    let epoch = cluster.metadata.range().fencing_epoch;
+    println!("an hour of unrecorded promotions took the range to epoch {epoch}");
+    // Three at once, then after 3, 6, 12 seconds and so on to 192, and then
+    // every five minutes.
+    assert!((16..=24).contains(&epoch), "epoch {epoch} after an hour");
+    assert!(cluster.led.lock().unwrap().is_empty());
+    assert!(cluster.says_it_waits(HEALTHY).await);
+
+    cluster
+        .metadata
+        .records_nothing
+        .store(false, Ordering::SeqCst);
+    let healed = Instant::now();
+    let led = cluster
+        .leader_after(0, BLIND_CAMPAIGN_FIRST + CONFIG.lease_duration)
+        .await
+        .expect("a leader within the longest wait, once promotions are recorded");
+    println!("led {:?} after the fault", healed.elapsed());
+    assert_eq!(led.node, HEALTHY);
+}
+
+/// How long after the leader's lease lapsed the other candidate took it, the
+/// leader's host having stopped answering altogether.
+async fn takeover_from_a_silent_host(refused_before: bool) -> Duration {
+    let mut cluster = Cluster::new();
+    let half_a_poll = CONFIG.poll_interval / 2;
+    if refused_before {
+        cluster.start(HEALTHY);
+        // Long enough that its next campaign is 15 minutes away.
+        tokio::time::sleep(Duration::from_secs(20 * 60) + half_a_poll).await;
+        assert!(cluster.metadata.range().fencing_epoch >= 3, "precondition");
+    }
+    cluster.start(LOST);
+    cluster.start_follower(BROKEN, 0);
+    if !refused_before {
+        tokio::time::sleep(half_a_poll).await;
+        cluster.start(HEALTHY);
+    }
+    let first = cluster
+        .leader_after(0, 4 * CONFIG.lease_duration)
+        .await
+        .expect("three replicas are up");
+    assert_eq!(first.node, LOST, "precondition");
+    tokio::time::sleep(5 * CONFIG.lease_duration).await;
+
+    cluster.hosts_drop.store(true, Ordering::SeqCst);
+    cluster.kill(LOST).await;
+    let lapses_at = cluster
+        .metadata
+        .range()
+        .lease
+        .and_then(|lease| lease.expires_at_ms)
+        .expect("the leader's lease has a deadline");
+    while cluster.metadata.range().fencing_epoch == first.fencing_epoch {
+        assert!(wall_ms() < lapses_at + 60_000, "nobody took the range");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let taken = Duration::from_millis((wall_ms() - lapses_at) as u64);
+    let led = cluster
+        .leader_after(first.fencing_epoch, 2 * CONFIG.lease_duration)
+        .await
+        .expect("the candidate and the follower are a majority");
+    assert_eq!(led.node, HEALTHY);
+    taken
+}
+
+/// #727: a candidate that was refused for 20 minutes before the range had its
+/// leader takes it over as fast as one that never was. The leader's host drops
+/// packets, so asking it anything before the campaign would take half a round.
+#[tokio::test(start_paused = true)]
+async fn an_old_refusal_does_not_slow_the_takeover_from_a_silent_host() {
+    let _clock = virtual_clock::follow();
+    let never_refused = takeover_from_a_silent_host(false).await;
+    let refused_before = takeover_from_a_silent_host(true).await;
+    println!(
+        "taken {never_refused:?} after the lapse, and {refused_before:?} with old refusals; half \
+         a round is {:?}",
+        CONFIG.renew_interval / 2
+    );
+    // The next poll after the lapse, and a little for this test's own.
+    let next_poll = CONFIG.poll_interval + Duration::from_millis(10);
+    assert!(never_refused <= next_poll && refused_before <= next_poll);
+}
+
+/// #727: a standalone node on a range whose recorded set is not itself alone
+/// is refused for that alone, asks nobody, and took an epoch every three lease
+/// lifetimes for as long as the range was free. It waits like any other.
+#[tokio::test(start_paused = true)]
+async fn a_standalone_node_off_the_recorded_set_waits_between_campaigns() {
+    let _clock = virtual_clock::follow();
+    let mut cluster = Cluster::new();
+    let (_, answer) = cluster
+        .metadata
+        .apply(&MetadataCommand::SetRangeReplicaSet {
+            env: CommandEnvelope {
+                request_id: Uuid::from_u128(6),
+                issued_at_ms: 0,
+            },
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            members: (0..3).map(node_id).collect(),
+            expected_generation: 0,
+        });
+    assert!(
+        !matches!(answer, MetadataResponse::Rejected(_)),
+        "{answer:?}"
+    );
+    cluster.start_agent(LOST, None);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    let epoch = cluster.metadata.range().fencing_epoch;
+    println!("an hour took the range to epoch {epoch}");
+    // Nine while the wait doubles from nothing to 192 s, then after 5, 10 and
+    // 20 minutes.
+    assert!((2..=9 + 3).contains(&epoch), "epoch {epoch} after an hour");
+    assert!(cluster.led.lock().unwrap().is_empty());
+    assert_eq!(cluster.refused(), 0, "a mismatch has no reason to count");
+    assert!(cluster.says_it_waits(LOST).await, "the gauge shows it");
+}

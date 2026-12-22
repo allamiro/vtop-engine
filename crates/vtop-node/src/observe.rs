@@ -2360,6 +2360,7 @@ pub struct PromotionRefusalCollector {
     range_labels: [String; 2],
     refusals: CounterFamily,
     attested: CounterFamily,
+    campaign_withheld: IntGaugeVec,
 }
 
 impl PromotionRefusalCollector {
@@ -2382,19 +2383,30 @@ impl PromotionRefusalCollector {
                  of unproven lineage (vtopctl node promote-unproven); each may have lost records",
                 &["topic", "range"],
             )?,
+            campaign_withheld: gauge_vec(
+                "broker_campaign_withheld",
+                "1 while this range's lease is free and this node is not campaigning for it, \
+                 because its last attempt to lead was refused or failed",
+                &["topic", "range"],
+            )?,
         })
     }
 }
 
 impl Collector for PromotionRefusalCollector {
     fn desc(&self) -> Vec<&Desc> {
-        vec![&self.refusals.desc, &self.attested.desc]
+        let mut descs = vec![&self.refusals.desc, &self.attested.desc];
+        descs.extend(self.campaign_withheld.desc());
+        descs
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
         let [topic, range] = &self.range_labels;
         let by_reason = self.counts.snapshot();
-        vec![
+        self.campaign_withheld
+            .with_label_values(&[topic.as_str(), range.as_str()])
+            .set(i64::from(self.counts.campaign_withheld()));
+        let mut families = vec![
             self.refusals
                 .family(by_reason.iter().map(|(reason, total)| {
                     (
@@ -2404,7 +2416,9 @@ impl Collector for PromotionRefusalCollector {
                 })),
             self.attested
                 .family([(vec![topic.as_str(), range.as_str()], self.counts.attested())]),
-        ]
+        ];
+        families.extend(self.campaign_withheld.collect());
+        families
     }
 }
 
@@ -3626,6 +3640,15 @@ mod tests {
         for reason in ["quorum_unavailable", "lineage_unproven", "leader_behind"] {
             assert!(text.contains(&format!("{} 0", series(reason))), "{text}");
         }
+        // #727: sitting out a free lease, for a reason counted above or not.
+        let withheld = format!(
+            "vtop_broker_campaign_withheld{{range=\"{}\",topic=\"events\"}}",
+            range.range_id
+        );
+        assert!(text.contains(&format!("{withheld} 0")), "{text}");
+        counts.set_campaign_withheld(true);
+        let waiting = scrape(&registry);
+        assert!(waiting.contains(&format!("{withheld} 1")), "{waiting}");
         counts.record(vtop_meta::PromotionRefusal::LineageUnproven);
         counts.record(vtop_meta::PromotionRefusal::LineageUnproven);
         counts.record(vtop_meta::PromotionRefusal::QuorumUnavailable);

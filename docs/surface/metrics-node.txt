@@ -7,6 +7,7 @@ vtop_audit_write_failures_total counter sink
 vtop_broker_backpressure_events_total counter
 vtop_broker_backpressure_nanoseconds_total counter
 vtop_broker_boundary_pending gauge range,topic
+vtop_broker_campaign_withheld gauge range,topic
 vtop_broker_candidate_leading gauge range,topic
 vtop_broker_cluster_committed_offset gauge range,topic
 vtop_broker_epoch_history_broken gauge range,topic
