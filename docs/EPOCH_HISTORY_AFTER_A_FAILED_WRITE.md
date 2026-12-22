@@ -137,8 +137,10 @@ directory.
 
 ### 3. Repair (today)
 
-`vtopctl node repair` rebuilds the range directory, history included, from
-a replica whose history is intact. It is always safe and needs an operator.
+`vtopctl node repair --seal-tail` rebuilds the range directory, history
+included, from the range's leader. Only the leader serves a repair; a follower
+refuses it, even when its own history is intact. It is always safe and needs
+an operator.
 
 ## Recommendation
 
