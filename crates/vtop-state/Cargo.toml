@@ -39,6 +39,11 @@ tokio = { workspace = true, features = ["test-util"] }
 name = "pg_battery"
 required-features = ["postgres", "test-support"]
 
+# Which address the TLS policy judges. No database is involved.
+[[test]]
+name = "pg_tls_policy"
+required-features = ["postgres"]
+
 # Needs the postgres backend only; no database is involved.
 [[test]]
 name = "connect_deadline"

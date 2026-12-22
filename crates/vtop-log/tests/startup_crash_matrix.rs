@@ -6,7 +6,7 @@ use tempfile::{tempdir, TempDir};
 use uuid::Uuid;
 use vtop_log::{
     ActiveSegment, CatalogSegmentState, Durability, LogRecord, QuarantineReason, RangeLineage,
-    SegmentConfig, SegmentDescriptor, StartupCatalog,
+    SegmentConfig, SegmentDescriptor, SegmentSet, StartupCatalog, UnfinishedCreation,
 };
 
 fn descriptor(segment_id: u128, base_offset: u64) -> SegmentDescriptor {
@@ -430,4 +430,280 @@ fn incomplete_atomic_sidecar_is_reported_without_hiding_safe_committed_state() {
         "an interrupted write alongside safe committed state must not condemn the range: {:?}",
         catalog.quarantined
     );
+}
+
+const FIRST_SEGMENT: &str = "range-00000000000000000000.active";
+
+fn finish_v1(directory: &Path) -> UnfinishedCreation {
+    let env = vtop_log::env::Env::real();
+    SegmentSet::finish_creation_in(&env, directory, &descriptor(60, 0), config()).unwrap()
+}
+
+fn finish_v2(directory: &Path) -> UnfinishedCreation {
+    let env = vtop_log::env::Env::real();
+    SegmentSet::finish_creation_v2_in(&env, directory, &descriptor_v2(61), config_v2()).unwrap()
+}
+
+fn first_header_v1() -> Vec<u8> {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(FIRST_SEGMENT);
+    drop(ActiveSegment::create(&path, descriptor(60, 0), config()).unwrap());
+    fs::read(path).unwrap()
+}
+
+fn first_header_v2() -> Vec<u8> {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(FIRST_SEGMENT);
+    drop(ActiveSegment::create_v2(&path, descriptor_v2(61), config_v2()).unwrap());
+    fs::read(path).unwrap()
+}
+
+/// The state the matrix above calls invalid, in the hands of the one caller
+/// that knows what the first segment was going to be.
+#[test]
+fn a_first_segment_cut_at_any_byte_is_finished_by_its_creator() {
+    for (header, finish) in [
+        (first_header_v1(), finish_v1 as fn(&Path) -> _),
+        (first_header_v2(), finish_v2 as fn(&Path) -> _),
+    ] {
+        for cut in 0..=header.len() {
+            let directory = tempdir().unwrap();
+            let active = directory.path().join(FIRST_SEGMENT);
+            fs::write(&active, &header[..cut]).unwrap();
+            let before = discover_read_only(directory.path());
+            assert_eq!(before.quarantined.len(), 1, "cut at byte {cut}");
+
+            let outcome = finish(directory.path());
+
+            let after = discover_read_only(directory.path());
+            assert!(after.quarantined.is_empty(), "cut at byte {cut}");
+            if cut < header.len() {
+                assert_eq!(
+                    outcome,
+                    UnfinishedCreation::Discarded {
+                        header_bytes: cut as u64
+                    }
+                );
+                assert!(!active.exists(), "cut at byte {cut}");
+            } else {
+                assert_eq!(outcome, UnfinishedCreation::Completed);
+                assert_eq!(after.entries.len(), 1);
+                assert_eq!(after.entries[0].state, CatalogSegmentState::Active);
+                assert_eq!(after.entries[0].next_offset, 0);
+                // And there is nothing left for a second start to do.
+                assert_eq!(finish(directory.path()), UnfinishedCreation::NotFound);
+            }
+        }
+    }
+}
+
+/// What `write_atomic` calls its scratch file for a file of the first segment.
+fn scratch_name(suffix: &str) -> String {
+    format!(".range-00000000000000000000.{suffix}.00000000-0000-0000-0000-000000000001.tmp")
+}
+
+/// Files a test puts in an otherwise empty data directory.
+type Layout = Vec<(String, Vec<u8>)>;
+
+/// One format's first segment: its header as created, the same segment holding
+/// a record with its commit boundary, and the header of another topic's.
+struct FirstSegmentBytes {
+    finish: fn(&Path) -> UnfinishedCreation,
+    header: Vec<u8>,
+    with_record: Vec<u8>,
+    boundary: Vec<u8>,
+    foreign: Vec<u8>,
+}
+
+fn first_segment_bytes(
+    finish: fn(&Path) -> UnfinishedCreation,
+    create: impl Fn(&Path, &str) -> ActiveSegment,
+) -> FirstSegmentBytes {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(FIRST_SEGMENT);
+    let mut segment = create(&path, "events.v1");
+    let header = fs::read(&path).unwrap();
+    segment.append(record(0), Durability::Fsync).unwrap();
+    drop(segment);
+    let other = tempdir().unwrap();
+    let other_path = other.path().join(FIRST_SEGMENT);
+    drop(create(&other_path, "events.v2"));
+    FirstSegmentBytes {
+        finish,
+        header,
+        with_record: fs::read(&path).unwrap(),
+        boundary: fs::read(path.with_extension("commit")).unwrap(),
+        foreign: fs::read(other_path).unwrap(),
+    }
+}
+
+/// Anything not provably an empty segment of this very creation is refused
+/// and left byte for byte as found.
+#[test]
+fn a_first_segment_that_may_hold_records_or_is_not_ours_is_left_as_found() {
+    let v1 = first_segment_bytes(finish_v1, |path, topic| {
+        let mut descriptor = descriptor(60, 0);
+        descriptor.topic = topic.to_owned();
+        ActiveSegment::create(path, descriptor, config()).unwrap()
+    });
+    let v2 = first_segment_bytes(finish_v2, |path, topic| {
+        let mut descriptor = descriptor_v2(61);
+        descriptor.topic = topic.to_owned();
+        ActiveSegment::create_v2(path, descriptor, config_v2()).unwrap()
+    });
+    for (format, bytes) in [("v1", v1), ("v2", v2)] {
+        left_as_found(format, &bytes);
+    }
+}
+
+fn left_as_found(format: &str, first: &FirstSegmentBytes) {
+    let FirstSegmentBytes {
+        header,
+        with_record,
+        boundary,
+        foreign,
+        ..
+    } = first;
+    let half = header.len() / 2;
+    let zero_tail = [&header[..half], &vec![0_u8; header.len() - half]].concat();
+    let mut torn_and_damaged = header[..half].to_vec();
+    torn_and_damaged[half - 1] ^= 1;
+
+    let active = |bytes: &[u8]| -> Layout { vec![(FIRST_SEGMENT.to_owned(), bytes.to_vec())] };
+    let beside = |bytes: &[u8], name: &str, other: &[u8]| -> Layout {
+        vec![
+            (FIRST_SEGMENT.to_owned(), bytes.to_vec()),
+            (name.to_owned(), other.to_vec()),
+        ]
+    };
+    let commit = "range-00000000000000000000.commit";
+    // The segment is alone, and its bytes are what rules the creation out.
+    let mut unexplained = vec![
+        ("records and no boundary", active(with_record)),
+        (
+            "one byte past the header",
+            active(&with_record[..header.len() + 1]),
+        ),
+        ("another topic's header", active(foreign)),
+        (
+            "another topic's header, cut short",
+            active(&foreign[..foreign.len() - 1]),
+        ),
+        ("a header with a zero-filled tail", active(&zero_tail)),
+        ("a damaged header, cut short", active(&torn_and_damaged)),
+        // The boundary's scratch file is created once the header is synced.
+        (
+            "a short header beside its boundary's scratch file",
+            beside(&header[..half], &scratch_name("commit"), b"half"),
+        ),
+    ];
+    for at in 0..header.len() {
+        let mut damaged = header.clone();
+        damaged[at] ^= 0xff;
+        unexplained.push(("a whole header with a damaged byte", active(&damaged)));
+    }
+    // Something else in the directory rules it out.
+    let not_found = vec![
+        (
+            "a header cut short under a boundary",
+            beside(&header[..half], commit, boundary),
+        ),
+        (
+            "an empty file under a boundary",
+            beside(b"", commit, boundary),
+        ),
+        (
+            "an inherited producer frontier",
+            beside(header, "range-00000000000000000000.producers", b""),
+        ),
+        (
+            "an artifact of another segment",
+            beside(b"", "range-00000000000000000007.index", b""),
+        ),
+        (
+            "another unfinished segment",
+            beside(b"", "range-00000000000000000007.active", b""),
+        ),
+        (
+            "a truncation marker",
+            beside(b"", "range.truncate-intent", b""),
+        ),
+        (
+            "a name creation does not write",
+            vec![("range.active".to_owned(), header[..half].to_vec())],
+        ),
+    ];
+
+    for (cases, expected) in [
+        (unexplained, UnfinishedCreation::Unexplained),
+        (not_found, UnfinishedCreation::NotFound),
+    ] {
+        for (name, files) in cases {
+            let directory = tempdir().unwrap();
+            for (file, bytes) in &files {
+                fs::write(directory.path().join(file), bytes).unwrap();
+            }
+            let before = snapshot(directory.path());
+            assert_eq!(
+                (first.finish)(directory.path()),
+                expected,
+                "{format}: {name}"
+            );
+            assert_eq!(
+                snapshot(directory.path()),
+                before,
+                "{format}: {name} was changed"
+            );
+            assert!(
+                SegmentSet::open_in(&vtop_log::env::Env::real(), directory.path()).is_err(),
+                "{format}: {name} was opened"
+            );
+            for (file, bytes) in &files {
+                // Opening clears scratch files, and nothing else.
+                if !file.ends_with(".tmp") {
+                    assert_eq!(
+                        &fs::read(directory.path().join(file)).unwrap(),
+                        bytes,
+                        "{format}: {name} was changed by the refusal"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Scratch files of the boundary that was never renamed are part of the same
+/// interruption, and so are those of a header a repair was writing again. A
+/// scratch file of anything else is not.
+#[test]
+fn a_scratch_file_is_part_of_the_creation_only_when_the_creation_writes_it() {
+    let header = first_header_v1();
+    let short = &header[..header.len() / 2];
+    for (scratch, bytes, expected) in [
+        ("commit", &header[..], UnfinishedCreation::Completed),
+        ("active", &header[..], UnfinishedCreation::Completed),
+        (
+            "active",
+            short,
+            UnfinishedCreation::Discarded {
+                header_bytes: short.len() as u64,
+            },
+        ),
+        ("index", &header[..], UnfinishedCreation::NotFound),
+    ] {
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join(FIRST_SEGMENT), bytes).unwrap();
+        fs::write(directory.path().join(scratch_name(scratch)), b"half").unwrap();
+        assert_eq!(finish_v1(directory.path()), expected, "{scratch}");
+        if expected != UnfinishedCreation::NotFound {
+            let env = vtop_log::env::Env::real();
+            let set = SegmentSet::open_in(&env, directory.path()).unwrap();
+            let completed = expected == UnfinishedCreation::Completed;
+            assert_eq!(set.is_some(), completed, "{scratch}");
+            assert!(
+                !directory.path().join(scratch_name(scratch)).exists(),
+                "opening clears {scratch}"
+            );
+        }
+    }
 }

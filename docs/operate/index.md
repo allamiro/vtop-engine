@@ -93,6 +93,16 @@ archive is complete, then the procedures you will need less often.
 
     [:octicons-arrow-right-24: Disaster recovery](disaster-recovery.md)
 
+-   **A replica's disk was lost**
+
+    ---
+
+    What the cluster promises about acknowledged records, why a replica on a
+    new, empty or restored disk breaks that promise, and the steps to rebuild
+    it from the leader.
+
+    [:octicons-arrow-right-24: A replica's disk was lost](lost-replica-disk.md)
+
 -   **Whole-file archives**
 
     ---

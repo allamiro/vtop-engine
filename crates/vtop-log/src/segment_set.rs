@@ -29,12 +29,14 @@
 //! a boundary, and the two halves could then be transferred, truncated, or
 //! retained independently.
 
+use crate::catalog::unfinished_first_segment;
 use crate::env::Env;
 use crate::producer_snapshot::ProducerSnapshot;
 use crate::retention_intent::{RetainedSegment, RetentionIntent, RETENTION_INTENT_FILE};
 use crate::segment::{
-    io_error, rewrite_empty_header_in_place, roll_in_with, segment_stem, write_atomic,
-    ActiveSegment, SegmentReader, SuccessorConfig,
+    finish_first_segment, io_error, rewrite_empty_header_in_place, roll_in_with, segment_stem,
+    write_atomic, ActiveSegment, FirstSegmentHeader, SegmentReader, SuccessorConfig,
+    UnfinishedCreation,
 };
 use crate::truncate_intent::{DoomedSegment, TruncateIntent, TRUNCATE_INTENT_FILE};
 use crate::{
@@ -523,6 +525,26 @@ fn repair_roll_window_successor(env: &Env, catalog: &StartupCatalog) -> VtopLogR
     )
 }
 
+/// The header is built only for a directory that needs it, so an existing
+/// range still opens when the configured limits for a NEW one are invalid.
+fn finish_creation(
+    env: &Env,
+    directory: &Path,
+    base_offset: u64,
+    header: impl FnOnce() -> VtopLogResult<FirstSegmentHeader>,
+) -> VtopLogResult<UnfinishedCreation> {
+    refuse_if_condemned(env, directory)?;
+    let active_path = first_segment_path(directory, base_offset);
+    match unfinished_first_segment(env, directory, &active_path)? {
+        Some(layout) => finish_first_segment(env, &active_path, &header()?, layout),
+        None => Ok(UnfinishedCreation::NotFound),
+    }
+}
+
+fn first_segment_path(directory: &Path, base_offset: u64) -> PathBuf {
+    directory.join(format!("{}.active", segment_stem(base_offset)))
+}
+
 impl SegmentSet {
     /// Open every segment of the range in `directory`.
     ///
@@ -771,6 +793,55 @@ impl SegmentSet {
         // reopened one are the same thing by the time either is returned.
         set.validate_contiguous()?;
         Ok(set)
+    }
+
+    /// The range's first segment, if all the directory holds is that segment
+    /// without its commit boundary: what an interrupted creation leaves, or
+    /// what is left after losing the rest. Changes nothing.
+    pub fn unfinished_first_segment_in(
+        env: &Env,
+        directory: impl AsRef<Path>,
+        base_offset: u64,
+    ) -> VtopLogResult<Option<PathBuf>> {
+        let directory = directory.as_ref();
+        let active_path = first_segment_path(directory, base_offset);
+        Ok(unfinished_first_segment(env, directory, &active_path)?.map(|_| active_path))
+    }
+
+    /// Finish creating a range's first segment where an earlier attempt was
+    /// interrupted, by a crash or a full disk. Call it before
+    /// [`Self::open_in`], with what [`Self::create_in`] would be given.
+    ///
+    /// `open_in` refuses what such an attempt leaves, a header cut short or
+    /// one with no commit boundary, and cannot tell it from damage: with no
+    /// sealed predecessor nothing on disk says what the header should have
+    /// been. The creator knows, so it is the one to ask (#727).
+    ///
+    /// Acts only on a file that is provably empty and provably this creation's
+    /// own (see [`UnfinishedCreation`]); any other directory is left exactly
+    /// as found, for `open_in` to open or refuse.
+    pub fn finish_creation_in(
+        env: &Env,
+        directory: impl AsRef<Path>,
+        descriptor: &SegmentDescriptor,
+        config: crate::SegmentConfig,
+    ) -> VtopLogResult<UnfinishedCreation> {
+        finish_creation(env, directory.as_ref(), descriptor.base_offset, || {
+            FirstSegmentHeader::v1(descriptor, config)
+        })
+    }
+
+    /// [`Self::finish_creation_in`] for a range created by
+    /// [`Self::create_v2_in`].
+    pub fn finish_creation_v2_in(
+        env: &Env,
+        directory: impl AsRef<Path>,
+        descriptor: &crate::SegmentDescriptorV2,
+        config: crate::SegmentConfigV2,
+    ) -> VtopLogResult<UnfinishedCreation> {
+        finish_creation(env, directory.as_ref(), descriptor.base_offset, || {
+            FirstSegmentHeader::v2(descriptor, config)
+        })
     }
 
     /// Create a range's first segment.
