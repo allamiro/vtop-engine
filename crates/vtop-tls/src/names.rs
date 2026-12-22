@@ -14,6 +14,9 @@ pub enum GroupName {
     X25519Mlkem768,
     /// Hybrid ML-KEM-768 with P-256 (`SecP256r1MLKEM768`, 0x11eb).
     Secp256r1Mlkem768,
+    /// Hybrid ML-KEM-1024 with P-384 (`SecP384r1MLKEM1024`, 0x11ed),
+    /// which aws-lc-rs supports from rustls 0.23.49.
+    Secp384r1Mlkem1024,
     /// ML-KEM-768 alone (0x0201).
     Mlkem768,
     /// ML-KEM-1024 alone (0x0202).
@@ -27,9 +30,10 @@ pub enum GroupName {
 
 impl GroupName {
     /// Every value, in label order.
-    pub const ALL: [GroupName; 8] = [
+    pub const ALL: [GroupName; 9] = [
         GroupName::X25519Mlkem768,
         GroupName::Secp256r1Mlkem768,
+        GroupName::Secp384r1Mlkem1024,
         GroupName::Mlkem768,
         GroupName::Mlkem1024,
         GroupName::X25519,
@@ -43,6 +47,7 @@ impl GroupName {
         match self {
             GroupName::X25519Mlkem768 => "x25519mlkem768",
             GroupName::Secp256r1Mlkem768 => "secp256r1mlkem768",
+            GroupName::Secp384r1Mlkem1024 => "secp384r1mlkem1024",
             GroupName::Mlkem768 => "mlkem768",
             GroupName::Mlkem1024 => "mlkem1024",
             GroupName::X25519 => "x25519",
@@ -60,6 +65,7 @@ impl GroupName {
             self,
             GroupName::X25519Mlkem768
                 | GroupName::Secp256r1Mlkem768
+                | GroupName::Secp384r1Mlkem1024
                 | GroupName::Mlkem768
                 | GroupName::Mlkem1024
         )
@@ -71,6 +77,7 @@ impl From<NamedGroup> for GroupName {
         match group {
             NamedGroup::X25519MLKEM768 => GroupName::X25519Mlkem768,
             NamedGroup::secp256r1MLKEM768 => GroupName::Secp256r1Mlkem768,
+            NamedGroup::secp384r1MLKEM1024 => GroupName::Secp384r1Mlkem1024,
             NamedGroup::MLKEM768 => GroupName::Mlkem768,
             NamedGroup::MLKEM1024 => GroupName::Mlkem1024,
             NamedGroup::X25519 => GroupName::X25519,
@@ -130,6 +137,7 @@ mod tests {
                 group.name(),
                 NamedGroup::X25519MLKEM768
                     | NamedGroup::secp256r1MLKEM768
+                    | NamedGroup::secp384r1MLKEM1024
                     | NamedGroup::MLKEM768
                     | NamedGroup::MLKEM1024
             );
