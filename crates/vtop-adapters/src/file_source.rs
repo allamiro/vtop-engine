@@ -7402,6 +7402,7 @@ mod tests {
         sources: &[DiscoveredSource],
         max_records: usize,
     ) -> AdapterReadReport {
+        let bounded = fs.pass_limit.is_some();
         tokio::time::timeout(
             PASS_DEADLINE,
             fs.read_all_batch_candidates(sources, max_records, 1 << 20, Duration::ZERO),
@@ -7409,9 +7410,13 @@ mod tests {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "a read pass over {} file(s) had not finished after {PASS_DEADLINE:?}: \
-                 a job of a bounded pass waited for a turn or a slot that never came",
-                sources.len()
+                "a read pass over {} file(s) had not finished after {PASS_DEADLINE:?}{}",
+                sources.len(),
+                if bounded {
+                    "; a job of this bounded pass may be waiting for a turn or a slot that never came"
+                } else {
+                    ""
+                }
             )
         })
         .unwrap()
