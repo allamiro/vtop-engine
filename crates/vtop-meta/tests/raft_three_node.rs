@@ -3475,6 +3475,162 @@ async fn from_level_10_who_asked_for_a_membership_change_is_committed_before_it(
     cluster.assert_converged_snapshots();
 }
 
+/// Review of #1014: a request the metadata log cannot encode is refused, and
+/// the leader keeps committing. The encoder runs inside the append, where its
+/// error reaches Raft as a failed disk write and stops the leader's engine:
+/// an empty voter list, which the admin frame decodes, did that at level 10.
+/// Each case is followed by a write the same leader must commit.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_request_the_log_cannot_encode_is_refused_and_the_leader_keeps_committing() {
+    use vtop_meta::transport::admin::ProposalCaller;
+    use vtop_meta::transport::authz::AdminIdentity;
+    use vtop_meta::transport::wire::{AdminChangeMembershipRequest, AdminClusterChange};
+    use vtop_meta::{
+        AdminHandler, Consensus, OpenraftConsensus, TransportError, MAX_ACTOR_NAME_BYTES,
+        MAX_INTENT_VOTERS, MAX_NODE_ADDR_BYTES, MEMBERSHIP_INTENT_FEATURE_LEVEL,
+    };
+
+    let seed = SEED ^ 0x7066;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader_id = cluster.leader_id();
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone())
+        .with_member_probe(this_build());
+    let named = |name: &str| ProposalCaller {
+        identity: AdminIdentity::Named(name.to_owned()),
+        peer: None,
+    };
+    let voters = |voters: Vec<u64>| {
+        AdminClusterChange::ChangeMembership(AdminChangeMembershipRequest {
+            voters,
+            retain_removed_as_learners: false,
+        })
+    };
+    let last_index = |cluster: &Cluster| {
+        cluster.nodes[&leader_id]
+            .raft
+            .metrics()
+            .borrow()
+            .last_log_index
+    };
+    raise_level(&mut cluster, &consensus, MEMBERSHIP_INTENT_FEATURE_LEVEL).await;
+
+    // The empty list is one a client can send: its own frame carries it.
+    let empty = AdminChangeMembershipRequest {
+        voters: Vec::new(),
+        retain_removed_as_learners: false,
+    };
+    assert_eq!(
+        AdminChangeMembershipRequest::decode(&empty.encode().unwrap()).unwrap(),
+        empty
+    );
+
+    let too_many: Vec<u64> = (1..=MAX_INTENT_VOTERS as u64 + 1).collect();
+    let long_name = "x".repeat(MAX_ACTOR_NAME_BYTES + 1);
+    let mut node = 0x1014_0000u128;
+    for (label, change, request_id, caller) in [
+        (
+            "no voters",
+            voters(vec![]),
+            Some(Uuid::new_v4()),
+            named("ops"),
+        ),
+        ("no voters, older frame", voters(vec![]), None, named("ops")),
+        (
+            "too many voters",
+            voters(too_many),
+            Some(Uuid::new_v4()),
+            named("ops"),
+        ),
+        (
+            "a principal the record cannot hold",
+            voters(vec![1, 2, 3]),
+            Some(Uuid::new_v4()),
+            named(&long_name),
+        ),
+    ] {
+        let before = last_index(&cluster);
+        let refused =
+            AdminHandler::cluster_change_as(&consensus, change, request_id, &caller).await;
+        assert_eq!(
+            last_index(&cluster),
+            before,
+            "{label}: the log moved (seed={seed:#x})"
+        );
+        // Writes through the leader's own Raft handle: a stopped engine
+        // fails here whatever the request was answered with.
+        node += 1;
+        let env = cluster.envelope();
+        let written = cluster
+            .write(register_cmd(env, Uuid::from_u128(node)))
+            .await;
+        assert!(
+            matches!(written, MetadataResponse::Ack { .. }),
+            "{label}: {written:?} (seed={seed:#x})"
+        );
+        assert_eq!(
+            cluster.leader_id(),
+            leader_id,
+            "{label}: the leader changed"
+        );
+        match refused {
+            Err(TransportError::Refused(why)) => {
+                assert!(!why.contains("Retry once"), "{label}: {why}");
+            }
+            other => panic!("{label}: not refused (seed={seed:#x}): {other:?}"),
+        }
+    }
+
+    // The check is on the proposal, not on membership requests alone.
+    let before = last_index(&cluster);
+    let env = cluster.envelope();
+    let refused = Consensus::propose(
+        &consensus,
+        MetadataCommand::RegisterNode {
+            env,
+            node_uuid: Uuid::from_u128(0x1014_1000),
+            addr: "a".repeat(MAX_NODE_ADDR_BYTES + 1),
+            expected_generation: None,
+        },
+    )
+    .await
+    .expect_err("an address over the bound");
+    assert!(
+        refused.to_string().contains("nothing was proposed"),
+        "{refused}"
+    );
+    assert_eq!(last_index(&cluster), before);
+
+    // Repeated voters encode, and Raft reads them as a set; a voter that is
+    // no member is Raft's to refuse. Neither stops the leader.
+    AdminHandler::cluster_change_as(
+        &consensus,
+        voters(vec![1, 1, 2, 3]),
+        Some(Uuid::new_v4()),
+        &named("ops"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("repeated voters (seed={seed:#x}): {e}"));
+    AdminHandler::cluster_change_as(
+        &consensus,
+        voters(vec![1, 2, 3, 9]),
+        Some(Uuid::new_v4()),
+        &named("ops"),
+    )
+    .await
+    .expect_err("node 9 is no learner");
+    let env = cluster.envelope();
+    let written = cluster
+        .write(register_cmd(env, Uuid::from_u128(0x1014_2000)))
+        .await;
+    assert!(
+        matches!(written, MetadataResponse::Ack { .. }),
+        "{written:?}"
+    );
+    assert_eq!(cluster.leader_id(), leader_id);
+    cluster.assert_converged_snapshots();
+}
+
 /// #706, level 10, mixed versions: a voter on a level-9 release (it decodes
 /// kind 40 with a command subject, not with a membership intent) is never
 /// sent an intent while the level is 9; the raise to 10 is refused while a
