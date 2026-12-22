@@ -907,7 +907,7 @@ async fn takeover_from_a_silent_host(refused_before: bool) -> Duration {
     let half_a_poll = CONFIG.poll_interval / 2;
     if refused_before {
         cluster.start(HEALTHY);
-        // Long enough that its next campaign is 20 minutes away.
+        // Long enough that its next campaign is 15 minutes away.
         tokio::time::sleep(Duration::from_secs(20 * 60) + half_a_poll).await;
         assert!(cluster.metadata.range().fencing_epoch >= 3, "precondition");
     }
@@ -946,8 +946,8 @@ async fn takeover_from_a_silent_host(refused_before: bool) -> Duration {
 }
 
 /// #727: a candidate that was refused for 20 minutes before the range had its
-/// leader takes it over as fast as one that never was. The leader's host drops packets, so
-/// asking it anything before the campaign would take half a round.
+/// leader takes it over as fast as one that never was. The leader's host drops
+/// packets, so asking it anything before the campaign would take half a round.
 #[tokio::test(start_paused = true)]
 async fn an_old_refusal_does_not_slow_the_takeover_from_a_silent_host() {
     let _clock = virtual_clock::follow();
