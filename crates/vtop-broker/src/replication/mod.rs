@@ -652,32 +652,38 @@ impl InProcessFollower {
         // tail by that lineage instead: the leader's own entries, which may
         // begin above this tail. Only one without it records the epoch at
         // its tail, which is right exactly when the tail is the leader's.
-        if epoch > self.held_fencing_epoch.load(Ordering::SeqCst) {
-            let next_offset = self.next_offset();
-            if !self.follow_leader_lineage(epoch, next_offset) {
-                let mut guard = self
-                    .fencing_epoch_journal
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(journal) = guard.as_mut() {
-                    // Records already in the log under the lineage the
-                    // replica holds are filed by it first (#648 review): an
-                    // append group refused after its earlier members were
-                    // applied returned before following it, and the newer
-                    // epoch recorded at the tail below would seal them under
-                    // whatever the journal said.
-                    let adopted = journal
-                        .follow_held_leader_lineage(next_offset)
-                        .and_then(|_| journal.record_adoption(epoch, next_offset));
-                    if adopted.is_err() {
-                        self.fencing_epoch_history_broken.mark(
+        //
+        // A write the disk refuses is owed, not lost (#727): the epoch still
+        // becomes visible, so an older leader stays fenced, and nothing is
+        // appended under it until the journal has it. Every poll of the
+        // lease watcher comes through here, so an idle replica retries too.
+        let advances = epoch > self.held_fencing_epoch.load(Ordering::SeqCst);
+        if advances || self.fencing_epoch_history_broken.write_pending() {
+            let log = self.log_view();
+            let mut guard = self
+                .fencing_epoch_journal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(journal) = guard.as_mut() {
+                let owed = crate::fencing_epochs::Owed {
+                    adopt: advances.then_some(epoch),
+                    ..crate::fencing_epochs::Owed::at(log.tail)
+                };
+                if self.fencing_epoch_history_broken.write_pending() {
+                    journal.owe(owed);
+                    self.catch_up(journal, log);
+                } else {
+                    match journal.adopt(epoch, log.tail) {
+                        Ok(following) => {
+                            self.lineage_following.store(following, Ordering::SeqCst);
+                        }
+                        Err(error) => self.fencing_epoch_history_broken.failed(
+                            journal,
                             &self.replica_name(),
                             "recording an adopted epoch",
-                            adopted
-                                .as_ref()
-                                .err()
-                                .map(|error| error as &dyn std::fmt::Display),
-                        );
+                            &error,
+                            Some(owed),
+                        ),
                     }
                 }
             }
@@ -685,44 +691,113 @@ impl InProcessFollower {
         self.held_fencing_epoch.fetch_max(epoch, Ordering::SeqCst) < epoch
     }
 
-    /// File this replica's records through `tail` under the lineage of
-    /// `epoch`'s leader, if it holds one (#640). Returns whether it did; a
-    /// journal that fails here is marked broken and also counts as done,
-    /// since nothing more may be recorded in it.
-    fn follow_leader_lineage(&self, epoch: u64, tail: u64) -> bool {
-        let mut guard = self
-            .fencing_epoch_journal
+    /// Where this replica's log stands, and whether a dispute it keeps still
+    /// holds back a lineage, for the journal to catch up by.
+    fn log_view(&self) -> crate::fencing_epochs::LogView {
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(journal) = guard.as_mut() else {
-            return false;
-        };
-        match journal.follow_leader_lineage(epoch, tail) {
-            Ok(crate::fencing_epochs::LineageFollow::NotHeld) => {
-                self.lineage_following.store(false, Ordering::SeqCst);
-                false
-            }
-            Ok(crate::fencing_epochs::LineageFollow::Following { complete }) => {
-                self.lineage_following.store(!complete, Ordering::SeqCst);
-                true
-            }
-            Err(_) => {
-                self.fencing_epoch_history_broken.mark(
-                    &self.replica_name(),
-                    "filing records under the leader's lineage",
-                    None,
-                );
-                true
-            }
+        let disputed = self
+            .kept_dispute
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|dispute| dispute.epoch);
+        crate::fencing_epochs::LogView {
+            tail: state.segment.next_offset(),
+            base: state.segment.base_offset(),
+            take_waiting_unless: Some(disputed),
         }
+    }
+
+    /// Do what `journal` owes, when a try is due (#727).
+    fn catch_up(
+        &self,
+        journal: &mut crate::fencing_epochs::FencingEpochJournal,
+        log: crate::fencing_epochs::LogView,
+    ) {
+        if self
+            .fencing_epoch_history_broken
+            .catch_up(journal, &self.replica_name(), log)
+        {
+            // Perhaps not needed: the next append finds out and stops.
+            self.lineage_following.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Refuse, retryably, unless the epoch history describes every record
+    /// this replica holds and says so on disk (#727). The gate in front of
+    /// everything that appends, votes or answers for the history; a write
+    /// that is owed is tried first. Two atomic loads while nothing is.
+    /// Called with the meta lock held and the state lock NOT held.
+    fn history_ready(&self) -> Result<(), (ErrorCode, String)> {
+        if self.fencing_epoch_history_broken.may_append() {
+            return Ok(());
+        }
+        if self.fencing_epoch_history_broken.write_pending() {
+            let log = self.log_view();
+            let mut guard = self
+                .fencing_epoch_journal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(journal) = guard.as_mut() {
+                self.catch_up(journal, log);
+            }
+        } else {
+            self.fencing_epoch_history_broken.persist_pending();
+        }
+        if self.fencing_epoch_history_broken.may_append() {
+            return Ok(());
+        }
+        Err((
+            ErrorCode::Storage,
+            self.fencing_epoch_history_broken.refusal(),
+        ))
+    }
+
+    /// [`Self::history_ready`] for a fence or a vote. A BROKEN history is
+    /// not refused here: it is answered as unknown, as before.
+    fn history_answerable(&self) -> Result<(), (ErrorCode, String)> {
+        if self.fencing_epoch_history_broken.write_pending() {
+            self.history_ready()?;
+        }
+        Ok(())
     }
 
     /// After a successful append under `epoch` that left the log at `tail`:
     /// keep filing records under the leader's lineage while it has entries
     /// the appends have not reached (#640). A single atomic load otherwise.
+    ///
+    /// The one journal write that comes after the records it describes. A
+    /// refusal does not take the append back: the lineage that files the
+    /// records has been on disk since the fence, so a crash now files them at
+    /// the next open, and the next request files them before it adds any
+    /// (#727).
     fn follow_leader_lineage_after_append(&self, epoch: u64, tail: u64) {
-        if self.lineage_following.load(Ordering::SeqCst) {
-            self.follow_leader_lineage(epoch, tail);
+        if !self.lineage_following.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self
+            .fencing_epoch_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(journal) = guard.as_mut() else {
+            return;
+        };
+        match journal.follow_leader_lineage(epoch, tail) {
+            Ok(crate::fencing_epochs::LineageFollow::NotHeld) => {
+                self.lineage_following.store(false, Ordering::SeqCst);
+            }
+            Ok(crate::fencing_epochs::LineageFollow::Following { complete }) => {
+                self.lineage_following.store(!complete, Ordering::SeqCst);
+            }
+            Err(error) => self.fencing_epoch_history_broken.failed(
+                journal,
+                &self.replica_name(),
+                "filing records under the leader's lineage",
+                &error,
+                Some(crate::fencing_epochs::Owed::at(tail)),
+            ),
         }
     }
 
@@ -738,6 +813,10 @@ impl InProcessFollower {
     /// since #635, so a restart between the fence and the settlement changes
     /// nothing; and it is never followed while it waits, so the kept records
     /// are never filed under the leader's entries.
+    ///
+    /// A write the disk refuses here is owed as the NEW lineage (#727), so
+    /// the caller's `history_answerable`, which retries it, answers only once
+    /// the history this fence brought is on disk.
     fn take_leader_lineage_locked(&self, epoch: u64, leader: &[crate::fencing_epochs::EpochStart]) {
         if self.held_fencing_epoch() != epoch {
             // A newer grant overtook the fence; its own fence brings its own
@@ -770,6 +849,14 @@ impl InProcessFollower {
         if self.fencing_epoch_history_broken.is_broken() {
             return;
         }
+        if self.fencing_epoch_history_broken.write_pending() {
+            // Only after a settlement whose cut is still owed: catching up
+            // takes the lineage that waited for the dispute. A fence does not
+            // come here with a write pending: it asked right before, and
+            // holds the meta lock, without which nothing writes the journal.
+            journal.owe(crate::fencing_epochs::Owed::at(tail));
+            return;
+        }
         let outcome = if disputed {
             journal
                 .hold_leader_lineage_until_settled(epoch, leader)
@@ -790,13 +877,13 @@ impl InProcessFollower {
                 self.lineage_following.store(!complete, Ordering::SeqCst);
             }
             Ok(_) => {}
-            Err(_) => {
-                self.fencing_epoch_history_broken.mark(
-                    &self.replica_name(),
-                    "taking the leader's lineage at a fence",
-                    None,
-                );
-            }
+            Err(error) => self.fencing_epoch_history_broken.failed(
+                journal,
+                &self.replica_name(),
+                "taking the leader's lineage at a fence",
+                &error,
+                Some(crate::fencing_epochs::Owed::at(tail)),
+            ),
         }
     }
 
@@ -821,10 +908,11 @@ impl InProcessFollower {
     /// fence or this node's own candidate fence rather than settled (#640,
     /// the retirement rules of #635). Lock order: state, dispute, journal.
     ///
-    /// A failed write is not fatal: a history left waiting for an older
+    /// A failed write loses nothing: a history left waiting for an older
     /// epoch is never followed (appends under that epoch can no longer
     /// arrive), and the open takes it only through the agreement check every
-    /// lineage passes. A torn sidecar reads as none.
+    /// lineage passes. But the sidecar on disk may then say either, so the
+    /// replica takes nothing until it is written again (#727).
     fn drop_waiting_leader_lineage_before(&self, epoch: u64) {
         let mut guard = self
             .fencing_epoch_journal
@@ -835,7 +923,15 @@ impl InProcessFollower {
                 .waiting_leader_lineage_epoch()
                 .filter(|waiting| *waiting < epoch)
             {
-                let _ = journal.drop_leader_lineage(waiting);
+                if let Err(error) = journal.drop_leader_lineage(waiting) {
+                    self.fencing_epoch_history_broken.failed(
+                        journal,
+                        &self.replica_name(),
+                        "dropping a lineage held for an older epoch",
+                        &error,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -911,8 +1007,9 @@ impl InProcessFollower {
     /// Seeds the held epoch only when both the vector and the log are empty;
     /// see [`crate::LocalBroker::set_fencing_epoch_journal`] for why a replica
     /// that already holds records must report "unknown" instead. Also completes
-    /// a truncation interrupted by a crash, per
-    /// [`crate::LocalBroker::attach_epoch_journal_to_log`].
+    /// a truncation interrupted by a crash. What a full disk refuses here is
+    /// owed, not fatal: the node starts and takes nothing until it is written
+    /// (#727).
     pub fn set_fencing_epoch_journal(
         &self,
         mut journal: crate::fencing_epochs::FencingEpochJournal,
@@ -923,76 +1020,25 @@ impl InProcessFollower {
             .attach(journal.break_marker(), &self.replica_name());
         let epoch = self.held_fencing_epoch.load(Ordering::SeqCst);
         let next_offset = self.next_offset();
-        if !crate::LocalBroker::attach_epoch_journal_to_log(&mut journal, next_offset) {
-            self.fencing_epoch_history_broken.mark(
-                &self.replica_name(),
-                "attaching the journal to the log",
-                None,
-            );
-        }
-        // Epoch 0 is the "no grant yet" sentinel, never a writing epoch.
-        if journal.latest().is_none()
-            && next_offset == 0
-            && epoch > 0
-            && journal.record(epoch, 0).is_err()
-        {
-            self.fencing_epoch_history_broken.mark(
-                &self.replica_name(),
-                "recording the first epoch",
-                None,
-            );
-        }
         let reloaded = self.reload_kept_dispute(&mut journal, next_offset);
-        // A lineage reloaded from its sidecar (#640) is replayed over the log
-        // as it opened, before anything reads this history (#648 review): a
-        // crash between an append's fsync and the journal's re-derivation
-        // left those records filed under the old entries.
-        match journal.replay_leader_lineage_at_open(next_offset) {
-            Ok(following) => self.lineage_following.store(following, Ordering::SeqCst),
-            Err(_) => self.fencing_epoch_history_broken.mark(
-                &self.replica_name(),
-                "replaying the leader's lineage at open",
-                None,
-            ),
-        }
-        // A history held while its fence's dispute was pending, whose dispute
-        // is no longer held (#640, with #635): a settlement a crash cut short
-        // before it took the lineage, or a record the reload judged stale.
-        // Taken afresh at the tail the log opened with, exactly as the
-        // settlement would have: the agreement check below the tail refuses
-        // it while any record this replica holds is still its own.
-        if let Some(epoch) = journal.waiting_leader_lineage_epoch() {
-            let still_disputed = reloaded.is_some_and(|dispute| dispute.epoch == epoch);
-            if !still_disputed {
-                let leader = journal.waiting_leader_lineage(epoch).unwrap_or_default();
-                let base = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .segment
-                    .base_offset();
-                let taken = journal
-                    .take_leader_lineage(epoch, &leader, next_offset, base)
-                    .and_then(|taken| {
-                        if taken {
-                            journal.follow_leader_lineage(epoch, next_offset).map(Some)
-                        } else {
-                            Ok(None)
-                        }
-                    });
-                match taken {
-                    Ok(Some(crate::fencing_epochs::LineageFollow::Following { complete })) => {
-                        self.lineage_following.store(!complete, Ordering::SeqCst);
-                    }
-                    Ok(_) => {}
-                    Err(_) => self.fencing_epoch_history_broken.mark(
-                        &self.replica_name(),
-                        "taking the leader's lineage at open",
-                        None,
-                    ),
-                }
-            }
-        }
+        // The history meets the log here, before anything reads or extends
+        // it: entries a truncation left past the tail are cut (#240), records
+        // a crash left unfiled are filed under the lineage they came with
+        // (#640, #648 review), and a history held for a dispute that is gone
+        // is taken (#635). Epoch 0 is the "no grant yet" sentinel, never a
+        // writing epoch.
+        let log = crate::fencing_epochs::LogView {
+            take_waiting_unless: Some(reloaded.map(|dispute| dispute.epoch)),
+            ..self.log_view()
+        };
+        self.fencing_epoch_history_broken.open_journal(
+            &mut journal,
+            &self.replica_name(),
+            log,
+            (next_offset == 0 && epoch > 0).then_some(epoch),
+        );
+        // The next append finds out whether there is more to file.
+        self.lineage_following.store(true, Ordering::SeqCst);
         {
             // Installed under the state lock, like every change to the
             // dispute (#616 review), and before the journal is visible, so
@@ -1334,6 +1380,13 @@ impl InProcessFollower {
                 high_watermark,
             });
         }
+        // The cut moves the tail a write that is owed was refused at, so it
+        // waits for that write (#727).
+        if self.history_answerable().is_err() {
+            return Err(BrokerError::EpochHistoryBehind(
+                self.fencing_epoch_history_broken.refusal(),
+            ));
+        }
 
         let outcome = {
             let mut state = self
@@ -1385,11 +1438,18 @@ impl InProcessFollower {
                     }
                 }
             });
-            if repaired.is_err() {
-                self.fencing_epoch_history_broken.mark(
+            if let Err(error) = repaired {
+                // The vector claims records that are gone, and no record is
+                // appended in their place until it no longer does (#727).
+                self.fencing_epoch_history_broken.failed(
+                    journal,
                     &self.replica_name(),
                     "truncating the history with the log",
-                    None,
+                    &error,
+                    Some(crate::fencing_epochs::Owed {
+                        adopt: (held > 0).then_some(held),
+                        ..crate::fencing_epochs::Owed::at(offset)
+                    }),
                 );
             }
         }
@@ -1745,20 +1805,31 @@ impl InProcessFollower {
     /// this replica made under an attestation naming it. Nothing here can
     /// check that; written earlier, the seed is lineage nobody authorized.
     pub fn adopt_attested_history(&self, epoch: u64) -> crate::BrokerResult<bool> {
+        let _meta = self.meta_fencing_epoch.lock();
+        let log = self.log_view();
         crate::fencing_epochs::FencingEpochJournal::seed_attested_history_in(
             &self.fencing_epoch_journal,
             &self.fencing_epoch_history_broken,
             &self.replica_name(),
             epoch,
+            log,
         )
     }
 
-    /// Whether this replica's epoch history is broken: a journal write
-    /// failed, so it answers every fence with no history and no leader gives
-    /// it a session until it is repaired (#881). Exported as
-    /// `vtop_broker_epoch_history_broken`. Never blocks.
+    /// Whether this replica's epoch history is broken: the journal refused
+    /// an entry no free space would let it take, so the replica answers every
+    /// fence with no history and no leader gives it a session until it is
+    /// repaired (#881). Exported as `vtop_broker_epoch_history_broken`. Never
+    /// blocks.
     pub fn epoch_history_broken(&self) -> bool {
         self.fencing_epoch_history_broken.is_broken()
+    }
+
+    /// Whether a write to the epoch history is waiting for the disk (#727):
+    /// the replica takes nothing until it succeeds, and needs no repair.
+    /// Exported as `vtop_broker_epoch_history_write_pending`. Never blocks.
+    pub fn epoch_history_write_pending(&self) -> bool {
+        self.fencing_epoch_history_broken.write_pending()
     }
 
     /// The operator message the break was reported with, if it is broken.
@@ -1775,13 +1846,29 @@ impl InProcessFollower {
     }
 
     /// This replica's epoch history; empty means "unknown", never "no changes".
+    ///
+    /// Unknown too while a journal write is owed (#727). Asking tries it
+    /// again: a candidate that waits for its own history to be provable asks
+    /// for nothing else.
     pub fn epoch_starts(&self) -> Vec<crate::fencing_epochs::EpochStart> {
+        if self.fencing_epoch_history_broken.write_pending() {
+            let _meta = self.meta_fencing_epoch.lock();
+            let _ = self.history_ready();
+        }
+        self.epoch_starts_now()
+    }
+
+    /// [`Self::epoch_starts`] without the retry, for callers that hold the
+    /// meta lock.
+    fn epoch_starts_now(&self) -> Vec<crate::fencing_epochs::EpochStart> {
         // Flag read UNDER the lock; see LocalBroker::epoch_starts.
         let guard = self
             .fencing_epoch_journal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.fencing_epoch_history_broken.is_broken() {
+        if self.fencing_epoch_history_broken.is_broken()
+            || self.fencing_epoch_history_broken.write_pending()
+        {
             return Vec::new();
         }
         guard
@@ -1865,6 +1952,10 @@ impl InProcessFollower {
                 format!("local fence at epoch {epoch} was overtaken by {HELD_EPOCH} {held}"),
             ));
         }
+        // No vote, and so no leadership, while the journal owes a write
+        // (#727): a leader built over it could take no record and open no
+        // session, and would hold the lease all the same.
+        self.history_answerable()?;
         // THE VOTE IS READ INSIDE THE SAME CRITICAL SECTION. Returned from
         // here rather than sampled by the caller afterwards (review): the
         // meta lock is what holds rival adoption's appends out, and any
@@ -1901,7 +1992,10 @@ impl InProcessFollower {
             self.drop_waiting_leader_lineage_before(epoch);
         }
         drop(kept);
-        Ok(state.segment.committed_offset())
+        let vote = state.segment.committed_offset();
+        drop(state);
+        self.history_answerable()?;
+        Ok(vote)
     }
 
     pub fn fence(
@@ -1945,6 +2039,12 @@ impl InProcessFollower {
         // on this fence and every later one, and in the `epoch_starts` this
         // fence returns to the caller.
         self.adopt_fencing_epoch_locked(epoch);
+        // Refused, retryably, while the journal owes a write (#727): the
+        // caller fences again, with its history, and by then the disk may
+        // have room. Asked again after each step below that writes it. An
+        // answer with no history would tell the caller to repair a replica
+        // that needs none.
+        self.history_answerable()?;
 
         // Reconcile WHILE STOPPED. This is the only moment it is sound: the
         // replica has just been fenced, so nothing can append between the
@@ -1966,6 +2066,7 @@ impl InProcessFollower {
         // disputed suffix that is kept is remembered, so the leader's first
         // append over it discards it then (see `KeptDispute`).
         let truncated_records = self.reconcile_with(leader_epoch_starts, epoch)?;
+        self.history_answerable()?;
 
         // The caller's history is the lineage of this epoch's leader, should
         // it be established (#640): a leader writes under its epoch only from
@@ -1976,6 +2077,7 @@ impl InProcessFollower {
         // `take_leader_lineage_locked` expects; taking it again here would
         // deadlock.
         self.take_leader_lineage_locked(epoch, leader_epoch_starts);
+        self.history_answerable()?;
 
         // Offsets and history read together, under the state lock, so the pair
         // describes one instant of one log.
@@ -1990,7 +2092,7 @@ impl InProcessFollower {
             fencing_epoch: self.held_fencing_epoch(),
             local_committed_offset,
             next_offset,
-            epoch_starts: self.epoch_starts(),
+            epoch_starts: self.epoch_starts_now(),
             truncated_records,
         };
         drop(meta);
@@ -2269,7 +2371,20 @@ impl InProcessFollower {
             return Ok(0);
         }
         match self.truncate_to(divergence) {
-            Ok(outcome) => Ok(outcome.records_removed),
+            Ok(outcome) => {
+                // Said here, by the replica that did it: a later step of this
+                // fence can still be refused, and the caller never hears the
+                // count then (#727 review).
+                if outcome.records_removed > 0 {
+                    eprintln!(
+                        "replica {}: discarded {} record(s) from offset {divergence} at the \
+                         epoch {fencing_epoch} fence. A newer leader wrote other records there, \
+                         and these were never acknowledged. Nothing to do (#611)",
+                        self.node_id, outcome.records_removed
+                    );
+                }
+                Ok(outcome.records_removed)
+            }
             Err(BrokerError::TruncationBelowAcknowledged {
                 requested,
                 high_watermark,
@@ -2528,9 +2643,6 @@ impl InProcessFollower {
         &self,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        // A break whose mark a full disk refused is retried before the next
-        // record can land (#881): an append needs the space the mark does.
-        self.fencing_epoch_history_broken.persist_pending();
         if !self.is_online() {
             return Err((
                 ErrorCode::Overloaded,
@@ -2549,6 +2661,8 @@ impl InProcessFollower {
         {
             return Err((code, message.to_owned()));
         }
+        // Nothing lands that the epoch history cannot describe (#727).
+        self.history_ready()?;
         // Before the duplicate check below can ack a record this replica
         // does not hold (#611, #261). The batch end is validated FIRST: a
         // malformed request must be refused before it can discard anything
@@ -2562,6 +2676,8 @@ impl InProcessFollower {
             ))?;
         self.settle_kept_dispute(request.fencing_epoch, batch_end)?;
         self.discard_conflicting_tail(std::slice::from_ref(request))?;
+        // Asked again: either may have cut the log and its history.
+        self.history_ready()?;
         let mut state = self
             .state
             .lock()
@@ -2712,9 +2828,6 @@ impl InProcessFollower {
         &self,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        // A break whose mark a full disk refused is retried before the next
-        // record can land (#881): an append needs the space the mark does.
-        self.fencing_epoch_history_broken.persist_pending();
         if requests.is_empty() {
             return Ok(ReplicaAppendResponse {
                 local_committed_offset: self.replication_status().0,
@@ -2753,8 +2866,17 @@ impl InProcessFollower {
                     ))?;
                 group_end = group_end.max(end);
             }
+            self.history_ready()?;
             self.settle_kept_dispute(first.fencing_epoch, group_end)?;
             self.discard_conflicting_tail(requests)?;
+        }
+        // As on the single-request path (#727), and also for a group whose
+        // later member is refused below: the members before it land. A group
+        // whose FIRST member is refused lands nothing, and hears why.
+        if first.range == self.range
+            && check_follower_fencing(&meta, self.held_fencing_epoch(), first.fencing_epoch).is_ok()
+        {
+            self.history_ready()?;
         }
         let mut state = self
             .state

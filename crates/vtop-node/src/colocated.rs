@@ -153,22 +153,64 @@ pub async fn run(
         .map(|lease| std::time::Duration::from_millis(lease.lease_duration_ms))
         .unwrap_or_default();
     let drain = std::time::Duration::from_secs(10).max(lease_bound);
-    let mut meta_role = std::pin::pin!(meta_node::serve(
-        meta,
-        &observability,
-        metrics_addr,
-        meta_shutdown_rx
-    ));
-    let mut data_role = std::pin::pin!(data_node::serve(
-        data,
-        &observability,
-        metrics_addr,
-        shutdown.clone()
-    ));
+    let (data_shutdown, data_shutdown_rx) = tokio::sync::watch::channel(false);
+    let meta_role = meta_node::serve(meta, &observability, metrics_addr, meta_shutdown_rx);
+    let data_role = data_node::serve(data, &observability, metrics_addr, data_shutdown_rx);
+    share_fate(
+        meta_role,
+        data_role,
+        shutdown,
+        data_shutdown,
+        meta_shutdown,
+        drain,
+    )
+    .await
+}
+
+/// Run both roles until one stops, then stop the other in order and end with
+/// the first one's result.
+///
+/// `shutdown` is the process's own stop signal. It reaches the data role as
+/// `data_shutdown`; `meta_shutdown` follows once the data role has drained,
+/// for at most `drain`.
+async fn share_fate(
+    meta_role: impl std::future::Future<Output = Result<(), String>>,
+    data_role: impl std::future::Future<Output = Result<(), String>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    data_shutdown: tokio::sync::watch::Sender<bool>,
+    meta_shutdown: tokio::sync::watch::Sender<bool>,
+    drain: std::time::Duration,
+) -> Result<(), String> {
+    let mut meta_role = std::pin::pin!(meta_role);
+    let mut data_role = std::pin::pin!(data_role);
+    let mut pass_on = std::pin::pin!(async {
+        meta_node::wait_for_shutdown(shutdown).await;
+        let _ = data_shutdown.send(true);
+        std::future::pending::<()>().await
+    });
     tokio::select! {
         result = &mut meta_role => {
             // The metadata role can only exit on a fault now — its shutdown
             // channel has not fired — so this is the shared-fate arm.
+            //
+            // The data role is stopped in order rather than dropped (#727):
+            // it hands its leases back through the metadata peers it is
+            // configured with, so the ranges move without waiting for a
+            // deadline. Where it cannot — no `admin_peers`, or the voters
+            // are still electing the leader this node was — the leases lapse
+            // as they do after a kill. Nothing here may keep the process up:
+            // the wait is bounded and its outcome is only reported.
+            let _ = data_shutdown.send(true);
+            match tokio::time::timeout(drain, data_role).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("the data role did not stop cleanly with the metadata role: {error}");
+                }
+                Err(_) => eprintln!(
+                    "the data role did not stop within {drain:?} of the metadata role; its leases \
+                     lapse on their deadline"
+                ),
+            }
             result.map_err(|error| format!("metadata role exited: {error}"))?;
             Err("metadata role exited unexpectedly without an error".to_owned())
         }
@@ -182,12 +224,104 @@ pub async fn run(
                 .map_err(|_| "metadata role did not finish draining".to_owned())?
                 .map_err(|error| format!("metadata role exited: {error}"))
         }
+        () = &mut pass_on => unreachable!("the shutdown forwarder never finishes"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    const DRAIN: Duration = Duration::from_secs(10);
+
+    /// #727: when the metadata role ends on a fault, the data role is told to
+    /// stop and drains (it hands its leases back) before the process ends
+    /// with the metadata role's error. It used to be dropped where it stood.
+    #[tokio::test(start_paused = true)]
+    async fn a_metadata_role_that_ends_stops_the_data_role_in_order() {
+        let (_process, shutdown) = watch::channel(false);
+        let (data_stop, mut data_stopping) = watch::channel(false);
+        let (meta_stop, _meta_stopping) = watch::channel(false);
+        let drained = AtomicBool::new(false);
+        let ended = share_fate(
+            async { Err("its Raft core stopped".to_owned()) },
+            async {
+                let _ = data_stopping.wait_for(|stop| *stop).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                drained.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            shutdown,
+            data_stop,
+            meta_stop,
+            DRAIN,
+        )
+        .await;
+        assert!(
+            drained.load(Ordering::SeqCst),
+            "the data role must drain before the process ends"
+        );
+        let error = ended.unwrap_err();
+        assert!(error.contains("its Raft core stopped"), "{error}");
+    }
+
+    /// And a data role that cannot drain does not keep the process up.
+    #[tokio::test(start_paused = true)]
+    async fn a_data_role_that_does_not_drain_cannot_outlive_the_metadata_role_for_long() {
+        let (_process, shutdown) = watch::channel(false);
+        let (data_stop, _data_stopping) = watch::channel(false);
+        let (meta_stop, _meta_stopping) = watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let ended = share_fate(
+            async { Err("its Raft core stopped".to_owned()) },
+            std::future::pending(),
+            shutdown,
+            data_stop,
+            meta_stop,
+            DRAIN,
+        )
+        .await;
+        assert!(began.elapsed() <= DRAIN, "{:?}", began.elapsed());
+        let error = ended.unwrap_err();
+        assert!(error.contains("its Raft core stopped"), "{error}");
+    }
+
+    /// An orderly stop still drains the data role first, while the metadata
+    /// role answers it, and ends without an error (#280).
+    #[tokio::test(start_paused = true)]
+    async fn an_orderly_stop_drains_the_data_role_and_then_the_metadata_role() {
+        let (process, shutdown) = watch::channel(false);
+        let (data_stop, mut data_stopping) = watch::channel(false);
+        let (meta_stop, mut meta_stopping) = watch::channel(false);
+        let meta_stopped = AtomicBool::new(false);
+        process.send(true).unwrap();
+        share_fate(
+            async {
+                let _ = meta_stopping.wait_for(|stop| *stop).await;
+                meta_stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            async {
+                let _ = data_stopping.wait_for(|stop| *stop).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(
+                    !meta_stopped.load(Ordering::SeqCst),
+                    "the metadata role must outlive the data role's drain"
+                );
+                Ok(())
+            },
+            shutdown,
+            data_stop,
+            meta_stop,
+            DRAIN,
+        )
+        .await
+        .unwrap();
+        assert!(meta_stopped.load(Ordering::SeqCst));
+    }
 
     /// Two roles in one process that each bound their own port would be two
     /// scrape targets for one host — the confusion co-location exists to

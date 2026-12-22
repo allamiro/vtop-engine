@@ -36,6 +36,18 @@ pub async fn serve(
     metrics_addr: Option<std::net::SocketAddr>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    serve_on(&Env::real(), config, observability, metrics_addr, shutdown).await
+}
+
+/// [`serve`] with the metadata store on `env`'s storage, so a test can give
+/// one voter a disk that fills up (#727).
+pub(crate) async fn serve_on(
+    env: &Env,
+    config: MetaNodeConfig,
+    observability: &NodeObservability,
+    metrics_addr: Option<std::net::SocketAddr>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|error| format!("create {}: {error}", config.data_dir.display()))?;
     // The metadata plane's audit records (#694) are written by this node.
@@ -128,9 +140,8 @@ pub async fn serve(
     )?;
     crate::config::check_connection_cap("max_peer_connections", config.max_peer_connections)?;
     crate::config::check_connection_cap("max_admin_connections", config.max_admin_connections)?;
-    let env = Env::real();
     let node = start_meta_node(
-        &env,
+        env,
         &config.data_dir,
         config.cluster_id,
         config.node_id,
@@ -294,6 +305,17 @@ pub async fn serve(
         result = admin_server.serve(admin_listener) => {
             Err(format!("admin server exited: {result:?}"))
         }
+        // A voter whose Raft core has stopped can do nothing until it is
+        // started again, and must not stay up (#727): it answered every read
+        // with an error that names no other node, and a client that was
+        // asking it kept asking it. A closed port makes that client move on.
+        cause = node.consensus.stopped() => {
+            let stopped = raft_stopped(config.node_id, &config.data_dir, &cause);
+            // For as long as a co-located data role takes to drain, and also
+            // when that role is still starting and has marks to give.
+            observability.gate.close(stopped.clone());
+            Err(stopped)
+        }
         () = wait_for_shutdown(shutdown) => {
             // An orderly stop (#280). Raft state is durable on every apply,
             // so there is nothing to flush: dropping the listeners is the
@@ -304,9 +326,22 @@ pub async fn serve(
     }
 }
 
+/// What a metadata node says when it ends because its Raft core stopped: the
+/// cause, and what to do about it.
+fn raft_stopped(node_id: u64, data_dir: &std::path::Path, cause: &str) -> String {
+    format!(
+        "metadata node {node_id} stops: its Raft core ended on an error it cannot continue from \
+         ({cause}). The other voters go on without it while they have a quorum. If the disk of {} \
+         is full, free space; the supervisor restarts the node, and without one, start it by hand. \
+         For any other cause, and when it stops again after a restart, follow the runbook of the \
+         alert VtopMetaRaftStopped",
+        data_dir.display()
+    )
+}
+
 /// Resolve only when the process-wide shutdown flag flips (#280); a dropped
 /// sender parks forever rather than reading as an implicit shutdown.
-async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+pub(crate) async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     while !*shutdown.borrow() {
         if shutdown.changed().await.is_err() {
             std::future::pending::<()>().await;

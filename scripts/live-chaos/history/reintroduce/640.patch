@@ -1,17 +1,33 @@
-diff --git a/crates/vtop-broker/src/replication/mod.rs b/crates/vtop-broker/src/replication/mod.rs
---- a/crates/vtop-broker/src/replication/mod.rs
-+++ b/crates/vtop-broker/src/replication/mod.rs
-@@ -525,6 +525,13 @@
-     /// journal that fails here is marked broken and also counts as done,
-     /// since nothing more may be recorded in it.
-     fn follow_leader_lineage(&self, epoch: u64, tail: u64) -> bool {
+diff --git a/crates/vtop-broker/src/fencing_epochs.rs b/crates/vtop-broker/src/fencing_epochs.rs
+--- a/crates/vtop-broker/src/fencing_epochs.rs
++++ b/crates/vtop-broker/src/fencing_epochs.rs
+@@ -1258,6 +1258,14 @@ impl FencingEpochJournal {
+     ///
+     /// Returns whether the lineage still has entries the log has not reached.
+     pub(crate) fn adopt(&mut self, epoch: u64, tail: u64) -> BrokerResult<bool> {
 +        // RE-INTRODUCED #640 (test build only, scripts/live-chaos/history/reintroduce):
 +        // a follower never files caught-up records under the leader's
 +        // lineage, as before #648; an adopted epoch is recorded at its tail.
 +        if std::hint::black_box(true) {
-+            let _ = (epoch, tail);
-+            return false;
++            self.follow_held_leader_lineage(tail)?;
++            self.record_adoption(epoch, tail)?;
++            return Ok(false);
 +        }
-         let mut guard = self
-             .fencing_epoch_journal
-             .lock()
+         if let LineageFollow::Following { complete } = self.follow_leader_lineage(epoch, tail)? {
+             return Ok(!complete);
+         }
+diff --git a/crates/vtop-broker/src/replication/mod.rs b/crates/vtop-broker/src/replication/mod.rs
+--- a/crates/vtop-broker/src/replication/mod.rs
++++ b/crates/vtop-broker/src/replication/mod.rs
+@@ -609,6 +609,11 @@ impl InProcessFollower {
+     /// the next open, and the next request files them before it adds any
+     /// (#727).
+     fn follow_leader_lineage_after_append(&self, epoch: u64, tail: u64) {
++        // RE-INTRODUCED #640 (test build only, scripts/live-chaos/history/reintroduce):
++        // and never after an append either.
++        if std::hint::black_box(true) {
++            return;
++        }
+         if !self.lineage_following.load(Ordering::SeqCst) {
+             return;
+         }
