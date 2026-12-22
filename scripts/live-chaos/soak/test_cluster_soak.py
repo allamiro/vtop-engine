@@ -360,22 +360,54 @@ class DataDirectorySize(unittest.TestCase):
     retry window in every segment for each producer session."""
 
     HOUR = 3600
+    V0_12 = {"release": {"tag": "v0.12.1"}}
 
     def setUp(self):
         self.profile = cs.load("7d")
 
-    def levels(self, size, profile=None):
+    def levels(self, size, profile=None, soaked=None):
         profile = profile or self.profile
         samples = one_node_samples(profile, lambda t: (1, 50 * MiB, 40, int(size(t))))
-        return ce.check_data_dir_levels(profile, samples), ce.check_ceilings(profile, samples)[0]
+        return ce.check_data_dir_levels(profile, samples), ce.check_ceilings(profile, samples, soaked)[0]
 
     def test_the_ceiling_is_the_records_the_sidecars_and_the_margin(self):
-        # 64 MiB of records, and 3 MiB for each of the 16 full segments and
-        # the one being written, with a fifth on top.
-        self.assertEqual(cs.data_dir_ceiling(self.profile), math.ceil((64 + 17 * 3) * MiB * 1.2))
+        # Up to v0.12: 64 MiB of records, and 3 MiB for each of the 16 full
+        # segments and the one being written, with a fifth on top.
+        self.assertEqual(cs.data_dir_ceiling(self.profile, False), math.ceil((64 + 17 * 3) * MiB * 1.2))
         # The smoke run writes 14,400 records, which do not fill the window.
         smoke = cs.load("smoke")
-        self.assertEqual(cs.data_dir_ceiling(smoke), math.ceil((2 * MiB + 9 * 14_400 * 48) * 1.2))
+        self.assertEqual(cs.data_dir_ceiling(smoke, False), math.ceil((2 * MiB + 9 * 14_400 * 48) * 1.2))
+
+    def test_a_bound_that_includes_the_sidecars_gives_a_lower_ceiling(self):
+        # Half the bound and one segment in records, ten sidecars beside them,
+        # and one more at a roll. That is 2 MiB over the bound before the roll.
+        self.assertEqual(cs.data_dir_ceiling(self.profile), math.ceil((32 + 4 + 11 * 3) * MiB * 1.2))
+        # Where the sidecars are small, the bound itself and the one sidecar.
+        self.profile["max_segment_bytes"] = 16 * MiB
+        self.assertEqual(cs.data_dir_ceiling(self.profile), math.ceil((64 + 3) * MiB * 1.2))
+
+    def test_the_ceiling_depends_on_the_version_that_ran(self):
+        for tag, counted in (("v0.11.2", False), ("v0.12.0-rc.4", False), ("v0.12.13", False),
+                             ("v0.13.0-rc.1", True), ("v0.13.0", True), ("v1.0.0", True)):
+            self.assertEqual(cs.counts_sidecars({"release": {"tag": tag}}, []), counted, tag)
+        with self.assertRaises(cs.ReleaseError):
+            cs.counts_sidecars({"release": {"tag": "main"}}, [])
+
+    def test_a_build_is_judged_by_what_its_nodes_reported(self):
+        def samples(*nodes):
+            return [{"nodes": {"meta-1": {"metrics": None}, "data-1": {"metrics": dict.fromkeys(names, 1.0)}}}
+                    for names in nodes]
+
+        old, new = (cs.RETAINED_RECORDS,), (cs.RETAINED_RECORDS, cs.RETAINED_SIDECARS)
+        for soaked in (None, {"source": "build", "release": None}):
+            self.assertTrue(cs.counts_sidecars(soaked, samples((), new, old)))
+            self.assertFalse(cs.counts_sidecars(soaked, samples((), old)))
+            # Nothing said about retention: the lower ceiling.
+            self.assertTrue(cs.counts_sidecars(soaked, samples(())))
+        # A release's tag decides, whatever was reported.
+        self.assertFalse(cs.counts_sidecars({"release": {"tag": "v0.12.1"}}, samples(new)))
+        for metric in new:
+            self.assertIn(metric, cs.DATA_METRICS)
 
     def test_the_ceiling_follows_the_settings(self):
         larger = copy.deepcopy(self.profile)
@@ -390,14 +422,19 @@ class DataDirectorySize(unittest.TestCase):
         cs.validate(self.profile)
 
     def test_a_directory_under_retention_passes(self):
-        # Fills for six and a half hours, then a segment and its sidecar come
-        # and go every 23 minutes.
-        def size(t):
-            return min(t / (6.5 * self.HOUR), 1.0) * 108 * MiB + (t % 1380) / 1380 * 7 * MiB
+        # Fills for some hours, then a segment and its sidecar come and go every
+        # 23 minutes.
+        def held(most):
+            return lambda t: min(t / (6.5 * self.HOUR), 1.0) * most * MiB + (t % 1380) / 1380 * 7 * MiB
 
-        levels, ceiling = self.levels(size)
+        for most, soaked in ((60, None), (108, self.V0_12)):
+            levels, ceiling = self.levels(held(most), soaked=soaked)
+            self.assertTrue(levels.passed, levels.observed)
+            self.assertTrue(ceiling.passed, ceiling.observed)
+        # What v0.12 may hold is too much for a version that counts sidecars.
+        levels, ceiling = self.levels(held(108))
         self.assertTrue(levels.passed, levels.observed)
-        self.assertTrue(ceiling.passed, ceiling.observed)
+        self.assertFalse(ceiling.passed, ceiling.observed)
 
     def test_the_growth_of_the_first_soak_fails(self):
         # 3 MiB more in each of 17 segments with every hourly session.
@@ -409,7 +446,7 @@ class DataDirectorySize(unittest.TestCase):
         def size(t):
             return 64 * MiB + 0.36 * MiB * (t / self.HOUR) + (t % 1380) / 1380 * 7 * MiB
 
-        levels, ceiling = self.levels(size)
+        levels, ceiling = self.levels(size, soaked=self.V0_12)
         self.assertTrue(ceiling.passed, ceiling.observed)
         self.assertFalse(levels.passed, levels.observed)
 
@@ -420,7 +457,7 @@ class DataDirectorySize(unittest.TestCase):
         samples = one_node_samples(self.profile, lambda t: (1, 50 * MiB, 40, int(size(t))))
         trend = trends(self.profile, samples)["trend_data_dir_bytes"]
         self.assertTrue(trend.passed, trend.observed)
-        levels, ceiling = self.levels(size)
+        levels, ceiling = self.levels(size, soaked=self.V0_12)
         self.assertTrue(ceiling.passed, ceiling.observed)
         self.assertFalse(levels.passed, levels.observed)
 

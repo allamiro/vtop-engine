@@ -30,7 +30,7 @@
 //! retained independently.
 
 use crate::catalog::unfinished_first_segment;
-use crate::env::Env;
+use crate::env::{Env, OpenMode};
 use crate::producer_snapshot::ProducerSnapshot;
 use crate::retention_intent::{RetainedSegment, RetentionIntent, RETENTION_INTENT_FILE};
 use crate::roll_intent::{RollIntent, ROLL_INTENT_FILE};
@@ -44,6 +44,7 @@ use crate::{
     CatalogEntry, CatalogSegmentState, Durability, FetchBatch, FetchedRecord, LogError, LogRecord,
     RollThresholds, SegmentDescriptor, StartupCatalog, VtopLogResult,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -140,16 +141,31 @@ fn finish_retention(env: &Env, directory: &Path, intent: &RetentionIntent) -> Vt
     Ok(())
 }
 
+/// Zero if the segment has none.
+fn sidecar_size(env: &Env, sidecar: &Path) -> std::io::Result<u64> {
+    if !env.storage.exists(sidecar)? {
+        return Ok(0);
+    }
+    env.storage.open(sidecar, OpenMode::Read)?.len()
+}
+
 /// What a range keeps, expressed as a disk bound (#290).
+///
+/// Both what a range stores and the producer state beside it count (#727):
+/// every segment after the first carries a `.producers` sidecar, and on small
+/// segments the sidecars can outweigh the records. They can also outweigh the
+/// whole bound, in a range with many producers, so counting them stops where
+/// it would cost history: it never takes the records below half the bound. A
+/// range held there reports [`RetentionBlocked::ProducerState`].
 ///
 /// Size only, deliberately: an age bound needs a durable per-segment seal
 /// time, which no manifest version records yet — adding one is a format
 /// change that belongs to its own slice, not a side effect of this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetentionPolicy {
-    /// Total bytes of encoded record frames the range may hold (sealed
-    /// content plus the active tail's current frames) before the oldest
-    /// sealed segments become eligible for reclamation.
+    /// Total bytes the range may hold before the oldest sealed segments
+    /// become eligible for reclamation: encoded record frames (sealed content
+    /// plus the active tail's current frames) and producer sidecars.
     pub max_total_bytes: u64,
 }
 
@@ -160,6 +176,8 @@ pub struct RetentionOutcome {
     pub bytes_removed: u64,
     /// Content bytes the range holds after the pass.
     pub retained_bytes: u64,
+    /// Bytes of the producer sidecars of the segments that hold them.
+    pub producer_state_bytes: u64,
     /// Why the pass left the range above its bound, if it did. A pass that
     /// reclaims nothing returns quietly either way; this is what tells a
     /// healthy range from one that has stopped being reclaimed.
@@ -176,12 +194,18 @@ pub enum RetentionBlocked {
     /// No sealed segment is left; the bytes are in the active segment, which
     /// retention never removes. The bound is smaller than one segment.
     ActiveSegment,
+    /// The records are within the bound and their producer sidecars take the
+    /// range over it. Reclaiming more would leave less than half the bound in
+    /// records, or there is no sealed segment left. A larger bound, or larger
+    /// segments, ends it.
+    ProducerState,
 }
 
 impl RetentionBlocked {
-    pub const ALL: [RetentionBlocked; 2] = [
+    pub const ALL: [RetentionBlocked; 3] = [
         RetentionBlocked::CommittedFloor,
         RetentionBlocked::ActiveSegment,
+        RetentionBlocked::ProducerState,
     ];
 
     /// A stable label for metrics and logs.
@@ -189,6 +213,7 @@ impl RetentionBlocked {
         match self {
             RetentionBlocked::CommittedFloor => "committed_floor",
             RetentionBlocked::ActiveSegment => "active_segment",
+            RetentionBlocked::ProducerState => "producer_state",
         }
     }
 }
@@ -279,6 +304,11 @@ pub struct SegmentSet {
     /// full disk at a roll used to leave this `None`, and every later call
     /// panicked, `/metrics` included, until the process restarted.
     active: Option<ActiveSegment>,
+    /// The size of each segment's producer sidecar, by segment id, as far as
+    /// a retention pass has read it. A sidecar is written before its segment
+    /// and never changed, and a pass follows every append, so each is read
+    /// once. `None` after a read that failed: the next pass tries again.
+    sidecar_bytes: HashMap<Uuid, Option<u64>>,
 }
 
 /// The file a repair writes when it finds a destination diverged from its
@@ -795,6 +825,7 @@ impl SegmentSet {
             directory,
             sealed,
             active: Some(active),
+            sidecar_bytes: HashMap::new(),
         };
         set.validate_contiguous()?;
         Ok(Some(set))
@@ -917,6 +948,7 @@ impl SegmentSet {
             directory,
             sealed,
             active: Some(active),
+            sidecar_bytes: HashMap::new(),
         };
         // The same invariant `open_in` ends on, so an adopted range and a
         // reopened one are the same thing by the time either is returned.
@@ -1013,6 +1045,7 @@ impl SegmentSet {
             directory,
             sealed: Vec::new(),
             active: Some(active),
+            sidecar_bytes: HashMap::new(),
         })
     }
 
@@ -1031,6 +1064,7 @@ impl SegmentSet {
             directory,
             sealed: Vec::new(),
             active: Some(active),
+            sidecar_bytes: HashMap::new(),
         })
     }
 
@@ -1482,8 +1516,10 @@ impl SegmentSet {
     /// with everything above it. Eligibility is doubly bounded:
     ///
     /// * by the POLICY: segments are dropped oldest-first only while the
-    ///   range's total bytes (sealed content plus the tail's current frames)
-    ///   exceed `max_total_bytes`;
+    ///   range's records (sealed content plus the tail's current frames)
+    ///   exceed `max_total_bytes`, or its records and producer sidecars
+    ///   together do and the drop leaves at least half of it in records
+    ///   (#727);
     /// * by the FLOOR: a segment whose `next_offset` exceeds `floor` is never
     ///   dropped, whatever the policy says. The caller passes the offset
     ///   below which records are acknowledged (cluster-committed); data that
@@ -1515,40 +1551,44 @@ impl SegmentSet {
         // next open would be; if the finish fails again, the error propagates
         // and the OLD marker stays authoritative for the next attempt.
         finish_pending_retention(&self.env, &self.directory)?;
+        let bound = policy.max_total_bytes;
+        let sidecars = self.producer_sidecar_sizes();
+        let mut producer_state_bytes: u64 = sidecars.iter().sum();
         let sealed_bytes: u64 = self
             .sealed
             .iter()
             .map(|reader| reader.content_bytes())
             .sum();
-        let total = sealed_bytes + self.tail().content_bytes();
-        if total <= policy.max_total_bytes {
-            return Ok(RetentionOutcome {
-                retained_bytes: total,
-                ..RetentionOutcome::default()
-            });
-        }
-        let mut cut = 0_usize;
+        let mut retained_bytes = sealed_bytes + self.tail().content_bytes();
         let mut bytes_removed = 0_u64;
-        for reader in &self.sealed {
-            if total - bytes_removed <= policy.max_total_bytes {
-                break;
+        let mut cut = 0_usize;
+        let blocked = loop {
+            if retained_bytes.saturating_add(producer_state_bytes) <= bound {
+                break None;
             }
-            if reader.next_offset() > floor {
-                break;
+            let Some(oldest) = self.sealed.get(cut) else {
+                break Some(if retained_bytes <= bound {
+                    RetentionBlocked::ProducerState
+                } else {
+                    RetentionBlocked::ActiveSegment
+                });
+            };
+            let left = retained_bytes - oldest.content_bytes();
+            if retained_bytes <= bound && left < bound.div_ceil(2) {
+                break Some(RetentionBlocked::ProducerState);
             }
-            bytes_removed += reader.content_bytes();
+            if oldest.next_offset() > floor {
+                break Some(RetentionBlocked::CommittedFloor);
+            }
+            bytes_removed += oldest.content_bytes();
+            retained_bytes = left;
+            producer_state_bytes -= sidecars[cut];
             cut += 1;
-        }
-        let retained_bytes = total - bytes_removed;
-        let blocked =
-            (retained_bytes > policy.max_total_bytes).then_some(if cut < self.sealed.len() {
-                RetentionBlocked::CommittedFloor
-            } else {
-                RetentionBlocked::ActiveSegment
-            });
+        };
         if cut == 0 {
             return Ok(RetentionOutcome {
                 retained_bytes,
+                producer_state_bytes,
                 blocked,
                 ..RetentionOutcome::default()
             });
@@ -1582,8 +1622,53 @@ impl SegmentSet {
             segments_removed: cut,
             bytes_removed,
             retained_bytes,
+            producer_state_bytes,
             blocked,
         })
+    }
+
+    /// The size of each segment's producer sidecar, oldest first and the
+    /// tail's last. Zero for a range's first segment, which has none, and for
+    /// one whose size cannot be read: that must not stop records over the
+    /// bound from being reclaimed. It is said once and tried again by the next
+    /// pass.
+    fn producer_sidecar_sizes(&mut self) -> Vec<u64> {
+        let tail = self.tail();
+        let tail_id = tail
+            .descriptor_v2()
+            .map(|descriptor| descriptor.segment_id)
+            .unwrap_or_else(|| tail.v1_descriptor_view().segment_id);
+        let segments: Vec<(Uuid, &Path)> = self
+            .sealed
+            .iter()
+            .map(|reader| (reader.segment_id(), reader.path()))
+            .chain([(tail_id, tail.path())])
+            .collect();
+        let mut known = HashMap::with_capacity(segments.len());
+        let mut sizes = Vec::with_capacity(segments.len());
+        for (segment_id, path) in segments {
+            let tried = self.sidecar_bytes.get(&segment_id).copied();
+            let size = tried.flatten().or_else(|| {
+                let sidecar = path.with_extension("producers");
+                match sidecar_size(&self.env, &sidecar) {
+                    Ok(size) => Some(size),
+                    Err(error) => {
+                        if tried.is_none() {
+                            eprintln!(
+                                "the size of {} could not be read, so retention counts it as \
+                                 zero until it can be: {error}",
+                                sidecar.display()
+                            );
+                        }
+                        None
+                    }
+                }
+            });
+            known.insert(segment_id, size);
+            sizes.push(size.unwrap_or(0));
+        }
+        self.sidecar_bytes = known;
+        sizes
     }
 
     /// Discard every record at or above `offset`.
@@ -1897,6 +1982,7 @@ impl From<ActiveSegment> for SegmentSet {
             directory,
             sealed: Vec::new(),
             active: Some(active),
+            sidecar_bytes: HashMap::new(),
         }
     }
 }

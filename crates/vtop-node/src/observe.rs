@@ -554,6 +554,7 @@ impl Collector for MetaStateCollector {
 /// failing - and how far over.
 struct RetentionGauges {
     retained_bytes: IntGaugeVec,
+    producer_state_bytes: IntGaugeVec,
     bound_bytes: IntGaugeVec,
     blocked: IntGaugeVec,
     failing: IntGaugeVec,
@@ -568,6 +569,12 @@ impl RetentionGauges {
                 "Content bytes the range holds after the latest retention pass",
                 &["topic", "range"],
             )?,
+            producer_state_bytes: gauge_vec(
+                "broker_retention_producer_state_bytes",
+                "Bytes of the producer sidecars kept beside the range's segments after the \
+                 latest retention pass; they count toward the bound",
+                &["topic", "range"],
+            )?,
             bound_bytes: gauge_vec(
                 "broker_retention_bound_bytes",
                 "The range's retention bound in bytes (absent while retention is disabled)",
@@ -577,7 +584,9 @@ impl RetentionGauges {
                 "broker_retention_blocked",
                 "1 while the latest retention pass ended above the bound, by reason: \
                  committed_floor (the oldest segment holds records a follower or the quorum \
-                 mark has not passed) or active_segment (the bound is smaller than one segment)",
+                 mark has not passed), active_segment (the bound is smaller than one segment) \
+                 or producer_state (the records fit the bound and the producer sidecars beside \
+                 them do not)",
                 &["topic", "range", "reason"],
             )?,
             failing: gauge_vec(
@@ -595,9 +604,10 @@ impl RetentionGauges {
         })
     }
 
-    fn members(&self) -> [&dyn Collector; 5] {
+    fn members(&self) -> [&dyn Collector; 6] {
         [
             &self.retained_bytes,
+            &self.producer_state_bytes,
             &self.bound_bytes,
             &self.blocked,
             &self.failing,
@@ -632,6 +642,7 @@ impl RetentionGauges {
         let Some(snapshot) = snapshot else {
             for vec in [
                 &self.retained_bytes,
+                &self.producer_state_bytes,
                 &self.bound_bytes,
                 &self.blocked,
                 &self.failing,
@@ -642,12 +653,14 @@ impl RetentionGauges {
         };
         // A size only once a pass has measured one: a failed first pass
         // exports its failure, not a retained size of zero.
-        match snapshot.retained_bytes {
-            Some(bytes) => self
-                .retained_bytes
-                .with_label_values(range)
-                .set(bytes as i64),
-            None => self.retained_bytes.reset(),
+        for (gauge, measured) in [
+            (&self.retained_bytes, snapshot.retained_bytes),
+            (&self.producer_state_bytes, snapshot.producer_state_bytes),
+        ] {
+            match measured {
+                Some(bytes) => gauge.with_label_values(range).set(bytes as i64),
+                None => gauge.reset(),
+            }
         }
         self.bound_bytes
             .with_label_values(range)
@@ -3099,6 +3112,7 @@ mod tests {
 
         *view.snapshot.lock().unwrap() = Some(RetentionSnapshot {
             retained_bytes: Some(900),
+            producer_state_bytes: Some(70),
             bound_bytes: 500,
             blocked: Some(RetentionBlocked::CommittedFloor),
             last_pass_failed: false,
@@ -3126,17 +3140,27 @@ mod tests {
             "{text}"
         );
         assert!(
+            line(&text, "vtop_broker_retention_producer_state_bytes{")
+                .is_some_and(|l| l.ends_with(" 70")),
+            "{text}"
+        );
+        assert!(
             line(&text, "vtop_broker_retention_bound_bytes{").is_some_and(|l| l.ends_with(" 500")),
             "{text}"
         );
 
         *view.snapshot.lock().unwrap() = Some(RetentionSnapshot {
             retained_bytes: Some(400),
+            producer_state_bytes: Some(300),
             bound_bytes: 500,
-            blocked: None,
+            blocked: Some(RetentionBlocked::ProducerState),
             last_pass_failed: true,
         });
         let text = scrape(&registry);
+        assert!(
+            blocked(&text, "producer_state").is_some_and(|l| l.ends_with(" 1")),
+            "{text}"
+        );
         assert!(
             blocked(&text, "committed_floor").is_some_and(|l| l.ends_with(" 0")),
             "{text}"
@@ -3155,6 +3179,7 @@ mod tests {
             "vtop_broker_retention_last_pass_failed{",
             "vtop_broker_retention_blocked{",
             "vtop_broker_retention_retained_bytes{",
+            "vtop_broker_retention_producer_state_bytes{",
             "vtop_broker_retention_bound_bytes{",
         ] {
             assert!(

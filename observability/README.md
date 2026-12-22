@@ -156,8 +156,11 @@ past the bound; a lagging follower the quorum can do without does not. The
 pass used to report that exactly as it reported a range comfortably under its
 bound: silently. `vtop_broker_retention_blocked{reason}` now says which:
 `committed_floor` (the quorum mark is behind; `vtop_broker_follower_lag_records`
-shows which followers are behind) or `active_segment` (the bound is smaller than one
-segment). The node logs the change once, not every append. The rule **Range
+shows which followers are behind), `active_segment` (the bound is smaller than one
+segment) or `producer_state` (the records fit the bound and the producer sidecars beside
+them do not; raise the bound or use larger segments). The node logs a change once, not
+every append, and `producer_state` only once until another reason or a new bound: a range
+near that point can cross its bound at every roll. The rule **Range
 retention blocked** fires after 15 minutes, and **Range retention failing**
 when the latest pass failed and none has succeeded for 10 minutes (a pass runs
 after each append, so on an idle range one failure is enough).

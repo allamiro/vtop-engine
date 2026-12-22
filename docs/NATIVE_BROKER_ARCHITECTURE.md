@@ -369,23 +369,26 @@ that was cut back after it had recorded a still newer epoch.
 
 #### What a range takes on disk
 
-Retention (`retention.max_total_bytes`) counts record bytes only, those of the
-segment being written included. Beside them,
-every segment after a range's first carries a `.producers` sidecar: a copy of
-the producer state it inherited, window included. Retention does not count
-these, so a range takes about:
+Beside its records, every segment after a range's first carries a `.producers`
+sidecar: a copy of the producer state it inherited, window included.
 
 ```text
-max_total_bytes + the sidecar of each retained segment
-
 sidecar bytes = 18 + 24 x producers + 52 x (producer, epoch) pairs
                    + 48 x remembered records
 ```
 
 A producer that has written 65,536 records or more adds 3 MiB to every
-retained segment's sidecar. With 4 MiB segments under a 64 MiB bound, one busy
-producer takes the range to about 112 MiB, not 64. Larger segments mean fewer
-copies: the same bound with 32 MiB segments has two or three.
+retained segment's sidecar. Retention (`retention.max_total_bytes`) counts
+these with the records, so on small segments they take room from history: with
+4 MiB segments under a 64 MiB bound and one busy producer, about nine segments
+of records are kept, not sixteen. Larger segments mean fewer copies.
+
+Counting them never takes the records below half the bound. A range whose
+records fit the bound, and whose sidecars do not fit beside them, stays over it,
+and `vtop_broker_retention_blocked{reason="producer_state"}` says so. The way
+out is a larger bound or larger segments. A pass runs after every append, so in
+between the range can be over by one appended group and, at a roll, by the new
+segment's sidecar.
 
 Not bounded: the number of producers. Every one ever seen by the range has its
 own window and stays in the state. Two common cases count as new producers, so

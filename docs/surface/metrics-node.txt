@@ -50,6 +50,7 @@ vtop_broker_requests_total counter kind,outcome
 vtop_broker_retention_blocked gauge range,reason,topic
 vtop_broker_retention_bound_bytes gauge range,topic
 vtop_broker_retention_last_pass_failed gauge range,topic
+vtop_broker_retention_producer_state_bytes gauge range,topic
 vtop_broker_retention_retained_bytes gauge range,topic
 vtop_broker_segment_recovered gauge
 vtop_broker_segment_recovery_recovered_bytes gauge

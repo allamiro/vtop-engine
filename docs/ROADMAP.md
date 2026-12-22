@@ -1979,6 +1979,40 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Never delete a `.active` file to make a node start.** One that is longer
     than its header holds records.
 
+- **Retention counts the producer sidecars too (#727).** Every segment after a
+  range's first keeps a copy of the producer state beside its records, about
+  3 MiB for one busy producer. `retention.max_total_bytes` counted the records
+  only, so a range of small segments took well over its bound on disk. It now
+  counts both. Records are never taken below half the bound for this; a range
+  that needs more stays over it and reports
+  `vtop_broker_retention_blocked{reason="producer_state"}`. A new gauge,
+  `vtop_broker_retention_producer_state_bytes`, shows their size.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **A range keeps fewer records under the same bound.** The first retention
+    pass after the upgrade can delete sealed segments that v0.12.x kept. How
+    much depends on the segment size and the number of producers. One busy
+    producer, 4 MiB segments and a 64 MiB bound: about 34 MiB of records
+    instead of 62. One busy producer and the default segment size of 8 GiB:
+    0.04% less. With 1,000 busy producers a sidecar is 2.9 GiB, so even 8 GiB
+    segments keep about a quarter less, and from about 2,700 producers on it is
+    the most that sidecars can take, half the bound.
+  - **Records that a consumer has not read can go.** Only records below the
+    committed floor are deleted, but that floor is about replication: how far
+    a consumer has read is not part of it. In the first example a consumer
+    50 MiB behind is served by v0.12.x, and gets `OffsetOutOfRange` after the
+    upgrade.
+  - **Before the first node is upgraded**, check how far consumers are behind.
+    To keep the history v0.12.x kept, raise `retention.max_total_bytes` on
+    **every** node by the size of the `.producers` files in the range's data
+    directory. Do it before the new version first runs there, because its first
+    append can already delete. Until then v0.12.x keeps more with the raised
+    bound, so check that the disk has room.
+  - **During a rolling upgrade the replicas keep different amounts.** One that
+    is upgraded without a raised bound starts later in the log than the others,
+    so a consumer can get `OffsetOutOfRange` when the leadership moves to it.
+  - **Going back to v0.12.x does not bring deleted segments back.**
+
 ---
 
 ## Versioning

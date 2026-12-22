@@ -3,14 +3,16 @@
 //! Every segment after the first carries a `.producers` sidecar: the producer
 //! state it inherited, with the retry window that answers duplicates. Each
 //! retained segment has its own copy, so whatever one sidecar holds is paid
-//! once per segment, and retention does not count it toward its bound.
+//! once per segment. Retention counts it toward its bound, down to half the
+//! bound in records.
 
 use std::path::Path;
 use uuid::Uuid;
 use vtop_log::sim::SimStorage;
 use vtop_log::{
     segment_stem, ActiveSegment, AppendOutcome, Durability, LogError, LogRecord, RangeLineage,
-    RetentionPolicy, SegmentConfigV2, SegmentDescriptorV2, SegmentSet, PRODUCER_SEQUENCE_WINDOW,
+    RetentionBlocked, RetentionPolicy, SegmentConfigV2, SegmentDescriptorV2, SegmentSet,
+    PRODUCER_SEQUENCE_WINDOW,
 };
 
 const ROOT: &str = "/log";
@@ -102,7 +104,13 @@ fn a_retained_range_does_not_grow_with_the_producer_sessions_behind_it() {
             set.commit().unwrap();
             let floor = set.next_offset();
             let outcome = set.retain(&policy, floor).unwrap();
-            assert_eq!(outcome.blocked, None, "retention must reach its bound");
+            assert!(
+                matches!(
+                    outcome.blocked,
+                    None | Some(RetentionBlocked::ProducerState)
+                ),
+                "{outcome:?}"
+            );
         }
         measure(&sim)
     };
