@@ -1937,6 +1937,38 @@ A patch release on `release/v0.12.x`, cut from v0.12.2 with six changes from `ma
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.2 reads everything this release leaves behind. A node that goes back to v0.12.2 while its epoch journal owes a write finds what it finds after a crash in the middle of that write.
 
+## v0.12.4 — a full disk no longer stops a replica from taking new producers until a restart
+
+A patch release on `release/v0.12.x`, cut from v0.12.3 with one fix from `main` for #727 (PR #1089). VTOP is still a prototype: the bar for calling it more is #714. This release does not close #727.
+
+**What an operator must know first.**
+
+- **A full disk no longer stops a replica from taking producers until a restart (#727, PR #1089).** Each data node keeps the producer epoch journal, the file `epochs` in its data directory. It says which epoch each producer holds, so that a replaced producer session cannot write. In v0.12.3 and every earlier release, one write to it that the disk refused switched it off until the node opened it again, at a restart or a role change. Until then the replica refused every new producer, every new epoch and every record of the producers it already knew, although there was room again. Now the producers whose epoch the file holds go on. A new producer, or a new epoch of a known one, gets a retryable error (`Storage`, and `KAFKA_STORAGE_ERROR` for a Kafka client) until its epoch is on disk. The replica tries again as producers ask, at once and then at most once a second. No acknowledged record was lost by the old behaviour: the replica refused, it did not forget.
+- **What you see.** The log says `producer epoch journal <path> could not be written`, with the cause, and says it again about every five minutes while producers ask and the disk refuses. It says `producer epoch journal <path> is written again` when it is over. No metric or alert is new for this journal. Free space, then wait: no restart is needed.
+- **Each start writes the producer epoch journal once more.** Once per process start and range, a data node writes the whole file to `epochs.rewrite`, fsyncs it, renames it into place and fsyncs the directory. The file has 56 bytes for each producer and epoch it has admitted, and cannot grow past 64 MiB. At that size the write takes 0.1 to 0.6 s on a disk that writes 100 to 500 MB/s. That is calculated, not measured. It needs free space for a second copy of the file while it runs. If the disk refuses it, the node starts all the same: new producers wait, and so does the producer of the file's last entry. A role change does not repeat the write when the file is known to be whole.
+
+**Fixes.**
+
+- **The producer epoch journal survives a write that the disk refused (#727, PR #1089).** The refused entry is cut out again and the retry appends in its place, so it needs the space of one entry. After a failed fsync, or if the cut fails too, the whole journal is written to a new file, from the epochs that were acknowledged, and renamed into place: the kernel may have dropped what it did not write, and a later fsync would not say so. For the same reason the first open of a process writes the file anew, and the epoch of the last entry is not admitted before that has succeeded. A journal that was opened again since, after a role change, no longer writes. In a commit group that is run again one by one, a member whose epoch the disk refused no longer costs the other members their admission. The append path makes the same writes and fsyncs as before.
+- **The record of a kept dispute is written again before it counts (#727, PR #1089).** The file `fencing-epochs.kept-dispute` says which records a fence kept because it could not show that they were unacknowledged. If its fsync failed and the node then restarted, the record read back, and the same fence sent again was answered without a write. A power loss after that lost it. Now the first change after a start writes the record again, in place, and only then goes on. That is one write of 83 bytes and two fsyncs per start, only where the file exists. Opening the fencing-epoch journal at a role change also stops the previous handle before it reads the files. The previous one could record a dispute in between, and the new one could clear it without having seen it. The next fence finds such a dispute again, so no acknowledged record was at risk.
+- **Tests.** Over simulated disks, every storage operation of a retry is crashed and refused, followed by another producer's epoch or a restart, and then by a power loss. Without the fixes the tests fail. Not covered: a real full filesystem, a disk that returns I/O errors on real hardware, and a long run. The cluster smoke's disk-full fault has not been seen to hit this journal. The faults were found by reading the code, not in operation.
+
+**Known open in v0.12.4.** These are not fixed in this release. Each has the workaround that is given here.
+
+- **A replica's lost disk is still covered only in part.** Since v0.12.3 a replica that holds nothing is not counted in an election once the range is known to have acknowledged records. A replica that holds some of its records again (one that is being refilled, a repaired copy that stopped short of the leader's last record, or a restored backup or snapshot) still counts with the records it has. So does an empty one in a range that nothing says has records, or whose recorded set was reduced to it. Every release up to and including v0.12.4 can lose acknowledged records in these cases. It was found by reading the code and reproduced in a test over simulated disks, not in operation. The steps that avoid it are on [A replica's disk was lost](operate/lost-replica-disk.md).
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
+- **A replica whose epoch history is marked broken still needs `vtopctl node repair`,** and **a v1 follower that already holds a stale producer's record stays behind until it is rebuilt.** Both are as in v0.12.3.
+
+**Upgrading from v0.12.3.** Replace the binaries or the image, one node at a time. No config key, format, frame or feature level changes, and there is no one-way step. The image's `latest` tag moves to 0.12.4. From v0.12.2 or earlier, read the notes of every release in between first. The Helm chart is 0.7.11: nothing in it changed but the versions.
+
+1. **Leave room for a second copy of `epochs` on each data node's disk before the restart.** Without it the node starts, but takes no new producer until there is room.
+2. **If a replica of v0.12.3 or older refuses its producers after a full disk, upgrade it or restart it once there is room.** From v0.12.4 that is no longer needed.
+3. **A full disk still needs an operator.** The log is the only sign of a refused producer epoch. `VtopEpochHistoryWritePending` watches the fencing-epoch journal on the same disk, not this one.
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.3.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.3 reads everything this release leaves behind. An `epochs.rewrite` left by a crash is harmless: no release reads it.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
