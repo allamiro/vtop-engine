@@ -28,6 +28,7 @@ pub mod limit;
 mod maybe_tls;
 pub mod peer;
 pub mod tls;
+pub mod voters;
 pub mod wire;
 
 pub use admin::{
@@ -51,6 +52,7 @@ pub use tls::{
     assert_peer_identity, build_client_connector, build_server_acceptor, common_name_from_cert,
     meta_node_id_from_cert, server_name, TlsMaterial,
 };
+pub use voters::{PassedOver, VoterChange, VoterChangeHook, VoterPace};
 pub use wire::{
     read_frame, write_frame, AdminAddLearnerRequest, AdminAuditTailEntry,
     AdminChangeMembershipRequest, AdminClusterChange, AdminClusterChangeRequest, AdminError,

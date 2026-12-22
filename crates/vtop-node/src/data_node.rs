@@ -265,6 +265,16 @@ fn lease_admin_client(
     } else {
         vtop_meta::AdminClient::plaintext(candidates)
     }
+    .map(|client| {
+        let ms = Duration::from_millis;
+        client
+            .paced(vtop_meta::transport::VoterPace::of_lease(
+                ms(lease.lease_duration_ms),
+                ms(lease.renew_interval_ms),
+                ms(lease.poll_interval_ms),
+            ))
+            .on_voter_change(crate::meta_voters::reporting())
+    })
     .map_err(|error| error.to_string())
 }
 

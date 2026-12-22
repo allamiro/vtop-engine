@@ -96,6 +96,52 @@ loop, so alert on restarts; the runbook of
 [VtopMetaRaftStopped](../operate/runbooks.md#vtopmetaraftstopped) says what to
 look for.
 
+A data node does not depend on one metadata voter, provided its `lease` block
+lists them all in `admin_peers`. It stays with the voter that served it last. A
+voter that refuses the connection, answers that it cannot serve, or names
+another leader is passed over at once. One that has not answered after a fifth
+of `renew_interval_ms`, at most a second, is still listened to while the next is
+asked. Each change of voter is logged with its reason and counted in
+`vtop_meta_client_voter_changes_total`.
+
+What that leaves of the lease, in seconds, when voters hang. A rival with the
+largest clock difference metadata tolerates can see up to 2 seconds less than
+the whole lease; that is taken off already:
+
+| `duration_ms` / `renew_interval_ms` / `poll_interval_ms` | One voter hangs | Two voters hang | A round is lost, the next one succeeds |
+|---|---|---|---|
+| 15000 / 5000 / 2000 (defaults) | 6.95 | 5.95 | 0.95 |
+| 6000 / 2000 / 500 | 2.35 | 1.95 | 0.25 |
+| 1000 / 300 / 50 | 0.39 | 0.33 | 0.1 |
+
+The last column follows from the three settings alone and is the same in v0.12.x:
+one lost round is what they are checked for at start, and settings that leave
+nothing are refused. Before v0.13.0 the first two columns were a lost lease when
+the voter that hung was the one the node asked first.
+
+While its lease may still be valid, a node asks again as often as before. Once
+no voter has served it for a whole lease duration it also pauses between
+requests, at random up to twice `poll_interval_ms` and at most three seconds. A
+lease request that waited so long that metadata would refuse it as too old is
+made again with the current time.
+
+`vtopctl meta` uses the same client, with these differences:
+
+- It asks the next voter after one second and gives up on a voter after 10. If a
+  command that changes something ends with "may or may not have been applied",
+  look at the state before you run it again.
+- With `peers` in the client configuration, `vtopctl meta status` can be answered
+  by another voter than `endpoint`, with exit code 0. It then prints a note on
+  standard error. To check one particular voter, use a configuration without
+  `peers`, or compare the `node_id` in the answer.
+- It does not send `init`, `add-learner` or `change-membership` to a second voter
+  because the first is slow, reports an error, or loses the connection after the
+  request was sent: those have no protection of their own against running twice,
+  and adding a learner may rightly take long. After a lost connection the command
+  ends and says that the change may have started. If one hangs, stop it. In both
+  cases look at `vtopctl meta status` before you name another voter as the
+  endpoint and send the change again.
+
 The ports the Helm chart uses for each plane:
 
 | Port (chart default) | Plane |

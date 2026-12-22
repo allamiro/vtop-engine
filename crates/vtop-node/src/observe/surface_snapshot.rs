@@ -187,6 +187,10 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
             "ConnectionLimitCollector",
             Box::new(ConnectionLimitCollector::new(ConnectionLimits::default()).unwrap()),
         ),
+        (
+            "VoterChangeCollector",
+            Box::new(VoterChangeCollector::new().unwrap()),
+        ),
     ]
 }
 
