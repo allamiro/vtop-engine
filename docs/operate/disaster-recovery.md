@@ -8,9 +8,11 @@ rebuild, the steps, and what a drill that follows those steps measured.
 
 Every procedure here is run by a script against a lab built from real parts
 (the `vtopctl` binary, MinIO, PostgreSQL and Kafka in containers). Each script
-follows this page's steps literally, so a step that is wrong or missing here
-fails the drill, and each refuses to run when the bounds in
-[the table below](#the-bounds) differ from its own.
+follows this page's steps in their order, and each refuses to run when the
+bounds in [the table below](#the-bounds) differ from its own. The scripts use
+the client tools inside those containers (`psql`, `pg_dump`, `pg_restore`,
+MinIO's `mc`), so they do not test the clients on your host or the AWS CLI
+commands shown here.
 [How to run them](#running-the-drills) is at the end.
 
 ## What the engine can and cannot rebuild
@@ -57,11 +59,14 @@ The names in the commands mean this:
 |---|---|
 | `vtopctl` | A build with the `postgres` feature for every PostgreSQL step: release binaries and container images up to v0.10.2 are not ([Install](../install/index.md)). |
 | `VTOP_STATE_STORE` | The PostgreSQL URL the engine's `engine.state_store: { env: VTOP_STATE_STORE }` resolves to, exported in your shell. Its database name is the one you create below: `vtop` in these steps. |
-| `ADMIN_URL` | A PostgreSQL URL for the server's maintenance database (`.../postgres`) as a role that may create, rename and drop databases. Not the engine's role. |
+| `ADMIN_URL` | A PostgreSQL URL for the same server's maintenance database (`postgres://<admin role>:<password>@<host>:<port>/postgres`), as a role that may create, rename and drop databases. Not the engine's role. |
+| `LEDGER_OWNER` | The role that will own the new database: the one in `VTOP_STATE_STORE`, or the migration owner when you run [two identities](../POSTGRES_DEPLOYMENT.md#identities). Since PostgreSQL 15 only a database's owner may create tables in its `public` schema, so in a database that belongs to the admin role `vtopctl migrate` and `pg_restore` stop with `permission denied for schema public`. An `ADMIN_URL` role that is not a superuser must be a member of this role to give a database to it, or to rename one it owns. |
+| `pg_dump` and `pg_restore` | Of the server's major version or a newer one. An older `pg_dump` stops with `aborting because of server version mismatch`, and an older `pg_restore` cannot read a newer dump (`unsupported version (1.16) in file header`). Check with `pg_dump --version` before you need them. |
+| `/backup` | A directory the user who runs the commands can write, on storage that does not go with the thing being recovered. Create it first: `pg_dump` does not. |
 | `BROKERS`, `GROUP`, `TOPIC` | The Kafka bootstrap servers, `sources.kafka.consumer_group`, and the topic or topics `sources.kafka.topic_include_regex` matches. `kafka-consumer-groups.sh` and `kafka-get-offsets.sh` come from a Kafka distribution; add `--command-config client.properties` when the brokers need authentication. |
-| Object store commands | Shown for S3 with the AWS CLI (`aws s3`, `aws s3api`); the drills use MinIO's `mc`, where `mc ls --recursive <alias>/<bucket>/<prefix>` is the same listing. Credentials are the AWS SDK's chain (`configure/basics.md`), the same the engine uses. |
+| Object store commands | Shown for S3 with the AWS CLI (`aws s3`, `aws s3api`); the drills use MinIO's `mc`, where `mc ls --recursive <alias>/<bucket>/<prefix>` is the same listing. For a store that is not AWS, add `--endpoint-url <upload.endpoint_url>` to every `aws` command. Credentials are the AWS SDK's chain ([Configuration basics](../configure/basics.md)), the same the engine uses. |
 | Start and stop the engine | `systemctl start vtop-engine` and `systemctl stop vtop-engine` for the [example unit](https://github.com/allamiro/vtop-engine/blob/main/examples/systemd/vtop-engine.service); scale the Deployment to 0 and back to 1 on Kubernetes; `vtopctl run --config /etc/vtop/config.yaml` in a terminal. |
-| Time to the first commit, and to be caught up | The bounds below are measured from a step to the first `source_committed` batch, and to nothing left in flight. Read them with `vtopctl status --config /etc/vtop/config.yaml`, which prints the batch count for each state: the first commit is when `source_committed` rises above its old count; caught up needs all three of: the source has nothing left to read (for Kafka, `kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --describe --group "$GROUP"` shows a `LAG` of 0 on every partition; for a file, the newest committed batch ends at the file's size), no batch is in flight (every batch is `source_committed`, `superseded`, `failed` or `replay_required`), and `vtopctl audit-coverage --config /etc/vtop/config.yaml` prints no `pending` line, so no `failed` or `replay_required` range is still waiting to be read again. A `source_committed` count that stops rising is not enough on its own: a failed tail on a quiet source looks the same. With `VTOP_METRICS_ADDR` set, `vtop_commits_total` tracks the first commit. |
+| Time to the first commit, and to be caught up | The bounds below are measured from a step to the first `source_committed` batch, and to nothing left in flight. Read them with `vtopctl status --config /etc/vtop/config.yaml`, which prints the batch count for each state: the first commit is when `source_committed` rises above its old count; caught up needs all three of, checked in this order: the source has nothing left to read (for Kafka, `kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --describe --group "$GROUP"` shows a `LAG` of 0 on every partition; for a file, the range on its `ok   file <path>` line in the output of `vtopctl audit-coverage`, `over [0, N)`, ends at the file's size, `stat -c %s <path>`: `status` prints no positions), no batch is in flight (every batch is `source_committed`, `superseded`, `failed` or `replay_required`; the last two stay in the count after a fault, one for each failed attempt, and are not a problem by themselves), and `vtopctl audit-coverage --config /etc/vtop/config.yaml` prints no `pending` line, so no `failed` or `replay_required` range is still waiting to be read again. A `source_committed` count that stops rising is not enough on its own: a failed tail on a quiet source looks the same. With `VTOP_METRICS_ADDR` set, `vtop_commits_total` tracks the first commit. |
 
 When a manifest MAC key is configured, `migrate`, `scrub` and `audit verify`
 need it in the environment as the engine does
@@ -82,6 +87,15 @@ need it in the environment as the engine does
   restore), run it first and keep the output.
 - **Keep the old ledger when there is one**, as a dump and as a renamed
   database. It is the record of what was lost.
+- **A new ledger starts with an empty digest directory.** The prune digests in
+  `engine.ledger_digest_dir` are history of the ledger they were pruned from,
+  and `audit-coverage` and `scrub` count every batch they name as this
+  ledger's. When the steps below create a new, empty ledger, move the old
+  digests aside with the old ledger. Do not delete them: they name batches the
+  old ledger's table no longer does. The steps put the time in the name they
+  are moved to: `mv` onto the directory an earlier incident left would put them
+  inside it, without a word. (A ledger **restored** from a backup is the
+  opposite case: it needs the digests that were backed up with it.)
 - **A new PostgreSQL database needs its roles and grants.** The steps below
   say "create the database, `vtopctl migrate`, start". If your deployment runs
   the two identities of [PostgreSQL in depth](../POSTGRES_DEPLOYMENT.md#identities)
@@ -92,9 +106,10 @@ need it in the environment as the engine does
   [the deployment sequence](../POSTGRES_DEPLOYMENT.md#deployment-sequence);
   then start the engine with `VTOP_STATE_STORE` set to the **runtime role's**
   URL. On a new server (a region loss), create both roles first: a dump does
-  not carry roles. A deployment with one role that owns everything, as the
-  drills use, skips the grants. The drills run one role, so this is the part of
-  these steps they do not exercise.
+  not carry roles. A deployment whose engine connects as the role that
+  owns the database skips the grants. The drills run that: an engine role which
+  is not the admin role and not a superuser, and owns its database. The second
+  identity and the grants are the part of these steps they do not exercise.
 - **After every recovery** run the three commands that follow a restore, and
   do not call the recovery complete until they pass:
 
@@ -133,10 +148,13 @@ digests that were not backed up are gone with the ledger.
    (`aws s3 ls --recursive s3://<bucket>/<prefix> | head`; with MinIO,
    `mc ls --recursive <alias>/<bucket>/<prefix> | head`).
 2. Create the new database and its schema (with two database identities, the
-   [roles and grants](#before-any-recovery) too):
+   [roles and grants](#before-any-recovery) too). If the old ledger's digest
+   directory survived it, move it aside first:
 
    ```bash
-   psql "$ADMIN_URL" -c 'CREATE DATABASE vtop'
+   mv /var/lib/vtop/ledger-digests "/backup/digests-lost-ledger-$(date +%Y%m%dT%H%M%S)"   # if there is one
+   mkdir -p /var/lib/vtop/ledger-digests   # engine.ledger_digest_dir
+   psql "$ADMIN_URL" -c "CREATE DATABASE vtop OWNER $LEDGER_OWNER"
    vtopctl migrate --config /etc/vtop/config.yaml
    ```
 
@@ -263,25 +281,32 @@ committed range.
    Both exit non-zero. The audit prints one `FAIL storage` line for each
    missing object and each missing manifest, with the batch id; the scrub
    counts `missing=N` and names each batch. These are exact: N is the number of
-   committed batches the store lost. (Asked of a store that is not there at
-   all, they fail with a connection error and name nothing: that is step 1
-   not done.)
+   committed batches the store lost, the ones already pruned into a digest
+   included. `pending` lines are the batches that failed while the store was
+   gone, and are expected. Keep both outputs with the incident record. (Asked
+   of a store that is not there at all, they fail with a connection error and
+   name nothing: that is step 1 not done.)
 3. **Keep the old ledger as the record of the loss**, then start a new one.
    Stop the engine and anything else connected first: PostgreSQL refuses to
    rename a database that has connections, and the old ledger cannot be kept in
    use.
 
    ```bash
-   pg_dump --format=custom --file=/backup/ledger-lost-bucket.dump "$VTOP_STATE_STORE"
+   KEPT=$(date +%Y%m%dT%H%M%S)   # names what this incident leaves; write it down for step 6
+   pg_dump --format=custom --file="/backup/ledger-lost-bucket-$KEPT.dump" "$VTOP_STATE_STORE"
    psql "$ADMIN_URL" -c 'ALTER DATABASE vtop RENAME TO vtop_lost_bucket'
-   psql "$ADMIN_URL" -c 'CREATE DATABASE vtop'
+   mv /var/lib/vtop/ledger-digests "/backup/digests-lost-bucket-$KEPT"   # engine.ledger_digest_dir
+   mkdir -p /var/lib/vtop/ledger-digests
+   psql "$ADMIN_URL" -c "CREATE DATABASE vtop OWNER $LEDGER_OWNER"
    vtopctl migrate --config /etc/vtop/config.yaml
    ```
 
-   With two database identities, the [roles and grants](#before-any-recovery)
-   apply to the new database. The old ledger cannot be kept in use: its rows
-   say the ranges are committed, and the engine never reads a committed range
-   again.
+   Move the digests even though the new ledger has the old one's name: left in
+   place, they make the checks in step 5 fail with `missing` for every batch
+   they name, on an archive that is complete. With two database identities, the
+   [roles and grants](#before-any-recovery) apply to the new database. The old
+   ledger cannot be kept in use: its rows say the ranges are committed, and the
+   engine never reads a committed range again.
 4. **Reset the consumer group to the start of what the broker still holds**,
    with the engine stopped and the group `Empty` (see
    [the lost-ledger steps](#the-ledger-is-lost-with-no-backup), step 3, for
@@ -298,11 +323,12 @@ committed range.
 5. Start the engine, wait until it has archived the source (the first commit,
    then caught up, [read from `vtopctl status`](#conventions-used-in-the-steps)),
    and run the [three checks](#before-any-recovery).
-6. **Report the loss**, from the old ledger. The records lost are those of the
-   committed batches that start below the first offset the broker still holds,
-   for each partition: all of a batch that ends below it, and the part below it
-   of a batch that straddles it. Get that offset (the last field of each line
-   is it, the fields are `topic:partition:offset`):
+6. **Report the loss**, from the old ledger **and its prune digests**. The
+   records lost are those of the committed batches that start below the first
+   offset the broker still holds, for each partition: all of a batch that ends
+   below it, and the part below it of a batch that straddles it. Get that
+   offset (the last field of each line is it, the fields are
+   `topic:partition:offset`):
 
    ```bash
    kafka-get-offsets.sh --bootstrap-server "$BROKERS" --topic "$TOPIC" --time -2
@@ -325,6 +351,23 @@ committed range.
      AND ((progress_start_json::json)->>'start_offset')::bigint < :first;
    SQL
    ```
+
+   Rows that pruning deleted are not in that table, and they are the oldest
+   ones, so they are the first a source expires. If the old ledger was ever
+   pruned (the directory step 3 moved its digests to is not empty), run the same
+   question over the digests, or the report leaves them out. It needs `jq`:
+
+   ```bash
+   jq -rs --arg topic "$TOPIC" --argjson partition 0 --argjson first <first retained offset> '
+     [.[] | select(.state == "source_committed" and .source_type == "kafka"
+       and .progress_end.topic == $topic and .progress_end.partition == $partition
+       and .progress_start.start_offset < $first)] | unique_by(.batch_id)[]
+     | [.batch_id, .record_count, .progress_start.start_offset, .progress_end.end_offset,
+        (if .progress_end.end_offset < $first then "whole" else "part" end)] | @tsv
+   ' /backup/digests-lost-bucket-<date>/ledger-digest-*.jsonl
+   ```
+
+   The columns are the same. Count a batch that both name once.
 
    A `whole` batch lost its `record_count` records. A `part` batch lost the
    records at offsets `start_offset` up to `first - 1`: at most that many, and
@@ -384,7 +427,19 @@ never re-reads a committed range. The check in step 4 names them.
 ### Steps
 
 1. **Fence.** Make sure nothing in the primary region can start again.
-2. **A ledger server in the DR region, with the backup restored**, as in
+2. **Point the engine at the DR region**, before any other command: every
+   `vtopctl` command below reads this configuration. Write
+   `/etc/vtop/config.yaml` on the DR host with the same content and secrets,
+   except `upload.endpoint_url` (or `VTOP_S3_ENDPOINT_URL`) and `upload.region`,
+   which are the DR region's store: the same bucket name, prefix, consumer group
+   and manifest key. The credentials are not in the config: the DR host's own
+   AWS credentials (an instance profile, or `AWS_ACCESS_KEY_ID` and
+   `AWS_SECRET_ACCESS_KEY` in the engine's environment) must reach the DR
+   bucket. The Kafka brokers in `sources.kafka.bootstrap_servers` must be ones
+   the DR region can reach. Set `engine.ledger_digest_dir` to the directory the
+   next step restores the digests into. Export `VTOP_STATE_STORE` and
+   `ADMIN_URL` for the **DR region's** ledger server.
+3. **A ledger server in the DR region, with the backup restored**, as in
    [Dump and restore](backup-and-recovery.md#dump-and-restore). A new server
    has none of the roles the dump refers to: create them first (the migration
    owner and the runtime role of [the deployment](../POSTGRES_DEPLOYMENT.md#identities),
@@ -393,22 +448,19 @@ never re-reads a committed range. The check in step 4 names them.
    names a missing role. Then:
 
    ```bash
-   createdb vtop
-   pg_restore --exit-on-error --dbname=vtop /backup/ledger.dump
+   psql "$ADMIN_URL" -c "CREATE DATABASE vtop OWNER $LEDGER_OWNER"
+   pg_restore --exit-on-error --dbname="$VTOP_STATE_STORE" /backup/ledger.dump
    mkdir -p /var/lib/vtop/ledger-digests
    cp -a /backup/digests/. /var/lib/vtop/ledger-digests/
    vtopctl migrate --config /etc/vtop/config.yaml
+   vtopctl status --config /etc/vtop/config.yaml
    ```
 
-3. **Point the engine at the DR bucket.** The same configuration and secrets,
-   with `upload.endpoint_url` (or `VTOP_S3_ENDPOINT_URL`) and `upload.region`
-   of the DR region's store, the same bucket name, prefix, consumer group and
-   manifest key. The credentials are not in the config: the DR host's own AWS
-   credentials (an instance profile, or `AWS_ACCESS_KEY_ID` and
-   `AWS_SECRET_ACCESS_KEY` in the engine's environment) must reach the DR
-   bucket. The Kafka brokers in `sources.kafka.bootstrap_servers` must be ones
-   the DR region can reach. Set `engine.ledger_digest_dir` to the directory you
-   restored the digests into.
+   `status` must print the backup's batches. `total batches: 0` means
+   `VTOP_STATE_STORE` names another, empty database: `migrate` succeeds on one
+   without a word, and the check in step 4 would then pass on nothing. With two
+   database identities, run `pg_restore` and `migrate` with `VTOP_STATE_STORE`
+   set to the migration owner's URL.
 4. **Check before the engine starts:**
 
    ```bash
@@ -420,12 +472,26 @@ never re-reads a committed range. The check in step 4 names them.
     - It **fails**: the replica was behind the ledger. The `FAIL storage` lines
       name each object and manifest the DR region lacks. Go to step 5.
 5. **Repair: a new ledger, and read the source again.** The same repair as for
-   [a lost ledger](#the-ledger-is-lost-with-no-backup), *rebuild*: keep the
-   restored ledger (`ALTER DATABASE ... RENAME`), create a new one, `vtopctl
-   migrate`, reset the consumer group to the start of the topic, start. Each
-   object the replica has is found and reused, and each it lacks is written.
-6. Start the engine (`vtopctl run`), wait until it has archived the source, and
-   run the [three checks](#before-any-recovery).
+   [a lost ledger](#the-ledger-is-lost-with-no-backup), *rebuild*, with the
+   restored ledger and its digests kept aside. The group must be `Empty`
+   ([step 3 there](#the-ledger-is-lost-with-no-backup) has the check):
+
+   ```bash
+   psql "$ADMIN_URL" -c 'ALTER DATABASE vtop RENAME TO vtop_restored'
+   mv /var/lib/vtop/ledger-digests "/backup/digests-restored-$(date +%Y%m%dT%H%M%S)"
+   mkdir -p /var/lib/vtop/ledger-digests
+   psql "$ADMIN_URL" -c "CREATE DATABASE vtop OWNER $LEDGER_OWNER"
+   vtopctl migrate --config /etc/vtop/config.yaml
+   kafka-consumer-groups.sh --bootstrap-server "$BROKERS" --group "$GROUP" \
+     --topic "$TOPIC" --reset-offsets --to-earliest --execute
+   ```
+
+   Once the engine starts, in step 6, each object the replica has is found and
+   reused, and each it lacks is written.
+6. Start the engine (`systemctl start vtop-engine`, or `vtopctl run --config
+   /etc/vtop/config.yaml`), wait until it has archived the source
+   ([read from `vtopctl status`](#conventions-used-in-the-steps)), and run the
+   [three checks](#before-any-recovery).
 
 ### Pass criteria
 
@@ -492,8 +558,12 @@ records are in the bucket twice.
 3. If the engine has exited (it did not in the drill; `systemctl status
    vtop-engine` says), start it: `systemctl start vtop-engine`, or `vtopctl run
    --config /etc/vtop/config.yaml`. Otherwise nothing: give it up to the
-   bound below (90 s; the drill took 12 to 15 s, most of it the engine's retry
-   back-off) before you decide it is stuck, then read its log.
+   bound (`VTOP_DR_DISK_FULL_RTO_S`, 90 s) before you decide it is stuck, then
+   read its log. Most of the wait is the engine's retry back-off, which doubles
+   from `batching.idle_poll_interval_ms` up to 60 s: the drill, with the disk
+   full for 20 s, took 12 to 17 s, and after a longer outage the next try can
+   be a minute away. It has recovered when it is
+   [caught up](#conventions-used-in-the-steps).
 4. Run the [three checks](#before-any-recovery).
 
 ### Pass criteria
@@ -547,9 +617,11 @@ it commits. If the store answers wrongly, the batch is not committed: no
 
 **Steps.** Fix the store, or whatever sits between the engine and the store. Do
 not restart the engine: it commits by itself once the store is right. Then run
-the [three checks](#before-any-recovery). The coverage audit reports the
-objects the failed attempts left as `unreferenced objects`: storage cost, never
-loss, and the command deletes nothing.
+the [three checks](#before-any-recovery), once it is
+[caught up](#conventions-used-in-the-steps): the next try can be up to 60 s
+away after a long fault. The coverage audit reports the objects the failed
+attempts left as `unreferenced objects`: storage cost, never loss, and the
+command deletes nothing.
 
 ### An archived object changes at rest
 
@@ -558,11 +630,12 @@ read it again; the [scrub](scrub-and-audit.md#scrub) finds it.
 
 **Steps.**
 
-1. `vtopctl scrub --config /etc/vtop/config.yaml` exits non-zero and names the
-   batch: `mismatched` for another content, `missing` for a deleted object.
-2. Find the object's key: `vtopctl --json list-batches --config
-   /etc/vtop/config.yaml` has each batch's `object_uri` (`s3://<bucket>/<key>`)
-   beside its `batch_id`; the scrub names only the batch.
+1. `vtopctl scrub --config /etc/vtop/config.yaml` exits non-zero and prints a
+   `FAIL` line for each finding, with the batch and what is wrong with it:
+   `mismatched` for another content, `missing` for a deleted object.
+2. Take the key from that line. It names the object, or the manifest when that
+   is what changed: `FAIL mismatched <batch_id> (row from the ledger): object
+   s3://<bucket>/<key>: size mismatch: ...`.
 3. If the bucket keeps versions, list them and remove the bad one, so that the
    previous one is current:
 
@@ -656,7 +729,7 @@ scripts/dr-drill/ledger-lost.sh target/debug/vtopctl
 ```
 
 They need bash 5 (macOS's `/bin/bash` is 3.2: run them with Homebrew's), docker,
-python3, curl and sqlite3, and about 1 GB of memory for each container the
+python3, curl, jq and sqlite3, and about 1 GB of memory for each container the
 drill starts (MinIO, PostgreSQL, Kafka: the region drill starts two MinIO
 servers as well). The lab's MinIO image is
 built from `docker/minio` when it is not present (`docker compose build
@@ -742,8 +815,9 @@ holds (the databases, topics, buckets and files by name, the configuration, the
 backup where the scenario has one); every endpoint with its credentials and
 how to reach it; `lab.env`, a file to source for the store's credentials, the
 ledger's connection string and any key; and the exact `--check` and
-`--teardown` commands. It runs none of the recovery steps, and it refuses to
-hand over a lab that is not in the state the drill expects (the disaster did
+`--teardown` commands. Where the lab has them, `lab.env` also exports the
+page's own names (`ADMIN_URL`, `LEDGER_OWNER`, `BROKERS`, `GROUP`, `TOPIC`). It
+runs none of the recovery steps, and it refuses to hand over a lab that is not in the state the drill expects (the disaster did
 not take). Names the person must use are given, so that the configuration and
 the check find what they make: the new database, the file the DR
 configuration is written to.
@@ -790,7 +864,10 @@ The six rows above are a **desk run**: each page was read, step by step,
 against the code, the CLI and the drill scripts, and the gaps found are folded
 into the steps. Nothing was executed, so no time is recorded, and a desk run
 is not the second person's run: no row is closed until a person who did not
-write the runbook runs it on a lab and writes their own row.
+write the runbook runs it on a lab and writes their own row. On 2026-12-22 the
+steps were also executed as a rehearsal, by scripts written from this page and
+`HANDOVER.txt` alone, on a GitHub-hosted runner; what that found is corrected
+above, and it is not a second person's run either.
 
 ### Causing each disaster by hand
 
@@ -803,7 +880,7 @@ before the disaster, and the source keeps receiving records after it.
 | Runbook | Cause it by | Script |
 |---|---|---|
 | The ledger is lost | Stop the engine, `DROP DATABASE vtop WITH (FORCE)`, remove the digest directory and the work directory. Keep the bucket. Append records to the source meanwhile. | `ledger-lost.sh` |
-| The bucket is lost | Destroy the store's data while the engine runs (delete the bucket and everything in it, including versions). Go on producing. Let the broker expire the topic's first records: `kafka-delete-records.sh --bootstrap-server "$BROKERS" --offset-json-file trim.json` with `{"partitions":[{"topic":"<topic>","partition":0,"offset":40}],"version":1}`. Stop the engine. | `bucket-lost.sh` |
+| The bucket is lost | Destroy the store's data while the engine runs (delete the bucket and everything in it, including versions), after pruning the oldest batches from the ledger (`vtopctl prune-ledger --older-than-days 0 --limit 2`). Go on producing. Let the broker expire the topic's first records: `kafka-delete-records.sh --bootstrap-server "$BROKERS" --offset-json-file trim.json` with `{"partitions":[{"topic":"<topic>","partition":0,"offset":40}],"version":1}`. Stop the engine. | `bucket-lost.sh` |
 | A region is lost | Replicate the versioned bucket to a second one (S3 cross-region replication; MinIO `mc replicate add`). After a few batches take the ledger backup (`pg_dump --format=custom` and the digest directory). Let more batches archive. Then kill the engine, the ledger server and the primary bucket together. For "the replica is behind", stop replication for the last batches before the disaster and take the backup afterwards. | `region-lost.sh` |
 | A disk is full | Put the directory on a small volume (a 4 MB tmpfs: `mount -t tmpfs -o size=4m tmpfs <dir>`, needs root) and fill it to the last byte with `dd if=/dev/zero of=<dir>/filler bs=512`. For the store, give it a small volume of its own and fill that. Append records for 20 seconds, then delete `filler`. | `disk-full.sh` |
 | Verification fails, while the engine verifies | Put `scripts/dr-drill/fault-proxy.py <listen port> <store host:port> <control file> <stats file>` between the engine and the store (point `upload.endpoint_url` at the proxy), then `echo head > <control file>` (the store's own checksum is wrong) or `echo get > <control file>` (a read-back returns another first byte; use `checksum.algorithm: blake3`). Remove the control file to end the fault. | `verification-failed.sh` |

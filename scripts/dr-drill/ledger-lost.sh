@@ -86,12 +86,14 @@ lab_shared() {
 lab() {
   ctx "$1"
   log "=== leg: $L_LEG"
-  dr_pg_admin "CREATE DATABASE $L_DB"
+  dr_pg_create "$L_DB"
   dr_pg_db "$L_DB"
   mkdir -p "$L_DIGESTS"
   if [[ "$L_SRC" == kafka ]]; then
     dr_config "$L_CFG" source=kafka bootstrap="$DR_KAFKA_BOOTSTRAP" topic="$L_TOPIC" group="$L_GROUP" \
       endpoint="$(dr_s3_endpoint store)" bucket="$BUCKET" prefix="$L_PREFIX" work="$DR_WORKDIR/$L_LEG-work" digests="$L_DIGESTS"
+    # shellcheck disable=SC2034  # read by lib.sh: the page's names, for lab.env
+    DR_HANDOVER_ENV=("GROUP=$L_GROUP" "TOPIC=$L_TOPIC")
     dr_kafka_topic "$L_TOPIC"
     dr_kafka_produce "$L_TOPIC" 0 "$BEFORE" "$REC" before
   else
@@ -151,7 +153,7 @@ recover() {
   local want_ledger
   log "recovery: a new database, vtopctl migrate, the same config, start"
   T0=$(now_us)
-  dr_pg_admin "CREATE DATABASE $L_DB"
+  dr_pg_create "$L_DB"
   dr_ctl "$L_LEG-migrate-after" migrate --config "$L_CFG"
   mkdir -p "$L_DIGESTS"
   if [[ "$L_LEG" == kafka-rebuild ]]; then
