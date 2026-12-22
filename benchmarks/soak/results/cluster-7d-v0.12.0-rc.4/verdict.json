@@ -1,0 +1,181 @@
+{
+  "evaluator_version": 2,
+  "profile": "7d",
+  "passed": false,
+  "criteria": [
+    {
+      "id": "run_completed",
+      "title": "the run completed",
+      "passed": true,
+      "observed": "sampled to 604949 s",
+      "expected": "run_end recorded, not aborted, and sampled to at least 604800 s",
+      "detail": ""
+    },
+    {
+      "id": "samples",
+      "title": "every node was sampled throughout",
+      "passed": false,
+      "observed": "6 nodes sampled; short: data-1: 1319 (of at least 18144), largest gap 565222 s; data-1 /metrics: 1317 (of at least 18144), largest gap 565222 s",
+      "expected": "six nodes, each measured and scraped at least 90% of its interval's worth over 604800 s, no gap over 300 s",
+      "detail": ""
+    },
+    {
+      "id": "faults_executed",
+      "title": "every planned fault landed and the cluster recovered",
+      "passed": false,
+      "observed": "9 of 167 planned faults (clock_step 1, disk_full 1, meta_leader_kill 1, partition 2, pause 2, range_leader_kill 2)",
+      "expected": "all 167, one every 3600 s",
+      "detail": "#10 disk_full did not recover: no acknowledgement within 600 s of the fault's end; #11 clock_step did not recover: no acknowledgement within 600 s of the fault's end; down: data-1; #12 meta_leader_kill did not recover: no acknowledgement within 600 s of the fault's end; down: data-1; #13 range_leader_kill did not recover: no acknowledgement within 600 s of the fault's end; down: data-1; #14 partition did not recover: no acknowledgement within 600 s of the fault's end; down: data-1; and 153 more"
+    },
+    {
+      "id": "recovery_time",
+      "title": "recovery after each fault is within the timeout",
+      "passed": false,
+      "observed": "slowest 601 s, median 600 s",
+      "expected": "at most 600 s",
+      "detail": ""
+    },
+    {
+      "id": "no_unplanned_exit",
+      "title": "no node exits except when a fault stops it",
+      "passed": false,
+      "observed": "1 unplanned exit(s)",
+      "expected": "0",
+      "detail": "data-1 at 39608 s"
+    },
+    {
+      "id": "history",
+      "title": "no acknowledged record was lost (the operation history, #728)",
+      "passed": true,
+      "observed": "177110 acknowledged records over 37 reads; batches {'ok': 17711, 'info': 1131}; no violation",
+      "expected": "the history check valid: no acknowledged record lost, duplicated or reordered, no phantom",
+      "detail": ""
+    },
+    {
+      "id": "progress",
+      "title": "the producer kept acknowledging through the run",
+      "passed": false,
+      "observed": "177110 records acknowledged over 604802 s",
+      "expected": "at least 1512005 (50% of 5/s)",
+      "detail": ""
+    },
+    {
+      "id": "reads",
+      "title": "the range was read throughout, and once more after the load stopped",
+      "passed": false,
+      "observed": "successful reads 37 (of at least 336), largest gap 566088 s; final read missing or failed",
+      "expected": "at least half of one every 900 s, no gap over 3600 s, and a final read",
+      "detail": ""
+    },
+    {
+      "id": "read_integrity",
+      "title": "no read found the leader serving what the log forbids",
+      "passed": true,
+      "observed": "0 read(s) stopped on a served record at or above the committed high watermark, offsets going backwards or the watermark going back",
+      "expected": "0",
+      "detail": ""
+    },
+    {
+      "id": "one_range_leader_per_epoch",
+      "title": "one data node led each fencing epoch",
+      "passed": true,
+      "observed": "8 epochs led (8 logged leaderships, 1298 leading samples); 0 epoch(s) led by more than one node",
+      "expected": "every epoch led by exactly one node, and at least one leadership observed",
+      "detail": ""
+    },
+    {
+      "id": "one_meta_leader_per_term",
+      "title": "one metadata node led each Raft term",
+      "passed": true,
+      "observed": "51 terms with a sampled leader; 0 with more than one",
+      "expected": "every term led by at most one node, and at least one leader sampled",
+      "detail": ""
+    },
+    {
+      "id": "trend_rss_bytes",
+      "title": "no node's resident memory shows a growth trend",
+      "passed": false,
+      "observed": "meta-1 143.4 MiB over 116.4 h, its longest process (+106.9%), from 134.1 MiB, within each process (2 comparable, 8 needed to compare); meta-2 128.3 MiB (+83.4%) from a median peak of 153.8 MiB, 12 of 24 processes compared; meta-3 108.6 MiB (+95.8%) from a median peak of 113.4 MiB, 13 of 18 processes compared; data-2 -926.3 KiB (-2.1%) from a median peak of 42.7 MiB, 14 of 22 processes compared; data-3 -548.8 KiB (-2.0%) from a median peak of 27.1 MiB, 15 of 22 processes compared",
+      "expected": "growth over the last 80% of the run at most 5% or 32.0 MiB, per node, its processes' peaks compared (at least 8 comparable), else within each process, projected over the longest",
+      "detail": "meta-1 143.4 MiB over 116.4 h, its longest process (+106.9%), from 134.1 MiB, within each process (2 comparable, 8 needed to compare); meta-2 128.3 MiB (+83.4%) from a median peak of 153.8 MiB, 12 of 24 processes compared; meta-3 108.6 MiB (+95.8%) from a median peak of 113.4 MiB, 13 of 18 processes compared; data-1: too few points to fit a trend (needs at least 200 pairs of buckets inside one process)"
+    },
+    {
+      "id": "trend_open_fds",
+      "title": "no node's open files shows a growth trend",
+      "passed": false,
+      "observed": "meta-1 0 over 116.4 h, its longest process (+0.0%), from 12, within each process (2 comparable, 8 needed to compare); meta-2 0 (+0.0%) from a median peak of 18, 12 of 24 processes compared; meta-3 0 (+0.0%) from a median peak of 17, 13 of 18 processes compared; data-2 0 (+0.0%) from a median peak of 32, 14 of 22 processes compared; data-3 0 (+0.0%) from a median peak of 27, 15 of 22 processes compared",
+      "expected": "growth over the last 80% of the run at most 5% or 16, per node, its processes' peaks compared (at least 8 comparable), else within each process, projected over the longest",
+      "detail": "data-1: too few points to fit a trend (needs at least 200 pairs of buckets inside one process)"
+    },
+    {
+      "id": "trend_data_dir_bytes",
+      "title": "no node's data directory shows a growth trend",
+      "passed": false,
+      "observed": "data-2 0 B (+0.0%) from 152.8 MiB, across the run; data-3 0 B (+0.0%) from 59.9 MiB, across the run",
+      "expected": "growth over the last 80% of the run at most 10% or 16.0 MiB, per node, fitted across the run, restarts included",
+      "detail": "data-1: too few points to fit a trend (needs at least 200 pairs of buckets across the window)"
+    },
+    {
+      "id": "ceiling_data_dir_bytes",
+      "title": "every data directory stayed under its ceiling",
+      "passed": false,
+      "observed": "data-1 peak 158.7 MiB; data-2 peak 152.8 MiB; data-3 peak 59.9 MiB",
+      "expected": "at most 96.0 MiB",
+      "detail": ""
+    },
+    {
+      "id": "ceiling_rss_bytes",
+      "title": "every node's memory stayed under its ceiling",
+      "passed": true,
+      "observed": "data-1 peak 312.7 MiB; data-2 peak 175.5 MiB; data-3 peak 97.5 MiB; meta-1 peak 198.4 MiB; meta-2 peak 202.6 MiB; meta-3 peak 226.9 MiB",
+      "expected": "at most 2.0 GiB",
+      "detail": ""
+    },
+    {
+      "id": "segment_verify",
+      "title": "vtopctl segment verify is clean on every replica",
+      "passed": true,
+      "observed": "data-1 16 segments, 0 failed; data-2 16 segments, 0 failed; data-3 11 segments, 0 failed",
+      "expected": "every segment of all three replicas verifies",
+      "detail": ""
+    }
+  ],
+  "inputs": {
+    "samples.jsonl": "9861b68b38db90468d3253894aef292e76aa3a5c55f790813040647ff49623e4",
+    "events.jsonl": "af9ade850121e9fd8d7ee377ead932763b7391104e84afc6a0e5bf6718f0d266",
+    "leaders.jsonl": "bf722a5622d5ea06392e7a4d1224c64fdd9ce80e78b39a024807fe13eb087299",
+    "finals.json": "771a036a5b67c1acb6ec61c19c712ba111ffcbba743614e66ee7d303bcab77e6",
+    "history-check.json": "95cabbc0851a3ce1925669d6f9ed9f3b912c4ba9d1922e1a2aa3903d98684aba",
+    "binaries.json": "9655a621efc38da20073fdc486c7f3162968f680031904e5952ee268d723c0a1"
+  },
+  "soaked": {
+    "feature_level": 9,
+    "feature_level_source": "v0.12.0-rc.4:crates/vtop-meta/src/command.rs",
+    "harness": {
+      "commit": "364cf16201b58054b07e1b4f6e035cadbb6f3cd5",
+      "dirty": false
+    },
+    "release": {
+      "archive": "vtop-engine-0.12.0-rc.4-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_sha256": "4886c6afa2b08087700a4d0c4534c2e43606bd439d142872b6ae3edd2bf618e2",
+      "repository": "allamiro/vtop-engine",
+      "sha256sums_sha256": "2ca8da2e77718550a1f9cd869a34f9ae143fd3d4b32262daeaeb28a5ddf99ccb",
+      "sigstore_bundle_sha256": "78f23378cf738c6ce39b28f23da33f4d4f12ec8ca3ee45606c7d48eb631bdaf3",
+      "sigstore_identity": "https://github.com/allamiro/vtop-engine/.github/workflows/release.yml@refs/tags/v0.12.0-rc.4",
+      "tag": "v0.12.0-rc.4",
+      "target": "x86_64-unknown-linux-gnu",
+      "verified_by": "scripts/compat/fetch-release.sh: SHA256SUMS, the Sigstore bundle, the archive's layout"
+    },
+    "source": "release",
+    "vtop_node": {
+      "path": "/srv/cs/7d/release/v0.12.0-rc.4/extracted/vtop-engine-0.12.0-rc.4-x86_64-unknown-linux-gnu/vtop-node",
+      "sha256": "9a3833391b442ae094327e3bbfe8973ab28f62a422048e144688da58fd1061c9",
+      "version": "vtop-node 0.12.0-rc.4"
+    },
+    "vtopctl": {
+      "path": "/srv/cs/7d/release/v0.12.0-rc.4/extracted/vtop-engine-0.12.0-rc.4-x86_64-unknown-linux-gnu/vtopctl",
+      "sha256": "5b57b0181e6e5e687027f65308d78179e7ab2f78e86bbac56e0ef6b3dd38f445",
+      "version": "vtopctl 0.12.0-rc.4"
+    }
+  }
+}

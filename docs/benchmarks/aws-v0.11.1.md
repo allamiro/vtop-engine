@@ -204,7 +204,7 @@ The saturation "latency" in the CSV is the client's buffer draining. Never read 
   ([run](https://github.com/allamiro/vtop-engine/actions/runs/45127370404)). Its verdict is in the
   [release gate](../reference/release-gate.md), row A3: re-judged with the evaluator of #973, it passes 19 of 21
   criteria, and the ledger grew because every scheduled prune after the third stopped at its cap. A new 72-hour soak,
-  on v0.12.0-rc.3, started on 2026-12-11.
+  on v0.12.0-rc.3, passed all 21 criteria on 2026-12-14.
 
 ## Harness findings from this round
 
@@ -244,7 +244,7 @@ after the round; the results above are unchanged, and a fix that changes a measu
 | [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run |
 | [#748](https://github.com/allamiro/vtop-engine/issues/748) | Open: closed on 2026-12-08 by mistake, by a closing keyword in the squash message of #980 (a file renamed while the engine runs resumes at its committed end), which said it did not close it, and [reopened on 2026-12-11](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7638133286). This round ran its correctness plan only; `drain`, `live` and the full plan were not run. Its closing condition, an AWS re-run against a v0.12.0 release ([comment of 2026-12-08](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7516486236)), is in the January AWS round |
 | [#600](https://github.com/allamiro/vtop-engine/issues/600) charts and report | Closed on 2026-12-08: this round's crash, failover and cross-product pages are generated and drift-checked, and the refusals are tested. #596's run is not drawn, which belongs to #596 |
-| [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Open: the v0.11.1 soak ended on 2026-11-26 and did not pass (see [above](#722-and-726)); a new one, on v0.12.0-rc.3, started on 2026-12-11 |
+| [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Closed later: the v0.11.1 soak ended on 2026-11-26 and did not pass (see [above](#722-and-726)); a new one, on v0.12.0-rc.3, passed on 2026-12-14 and closed the issue |
 | #923 stuck leader | Confirmed on v0.11.1 (already merged) |
 | #932 CPU fix | Confirmed on Linux: no regression |
 
