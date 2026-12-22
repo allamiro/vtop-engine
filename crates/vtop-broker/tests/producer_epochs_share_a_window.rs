@@ -200,6 +200,21 @@ fn history_from(from: u64) -> Vec<ReplicaAppendRequest> {
         .collect()
 }
 
+/// The log of a leader that took the history from its producers.
+fn leaders_log(v2: bool) -> Vec<u8> {
+    let sim = new_disk();
+    let env = sim.env(SEED);
+    let segment = create_segment(&env, v2);
+    let leader = LocalBroker::new(segment, journal(&env), range(), LEADER_EPOCH).unwrap();
+    for (base, identity, count) in HISTORY {
+        for sequence in 0..count {
+            let offset = produce(&leader, identity, sequence);
+            assert_eq!(offset, Ok(base + sequence));
+        }
+    }
+    log_bytes(&sim)
+}
+
 /// A follower that held several epochs of a producer, and lost the end of its
 /// log to a cut, is filled again from the leader's log in order. Its epoch
 /// journal already names the newest epoch, which must not stop the older ones:
@@ -208,18 +223,7 @@ fn history_from(from: u64) -> Vec<ReplicaAppendRequest> {
 #[test]
 fn a_follower_refilling_older_epochs_ends_with_the_leaders_bytes() {
     for v2 in [false, true] {
-        let leader_disk = new_disk();
-        let env = leader_disk.env(SEED);
-        let segment = create_segment(&env, v2);
-        let leader = LocalBroker::new(segment, journal(&env), range(), LEADER_EPOCH).unwrap();
-        for (base, identity, count) in HISTORY {
-            for sequence in 0..count {
-                let offset = produce(&leader, identity, sequence);
-                assert_eq!(offset, Ok(base + sequence));
-            }
-        }
-        let leader_log = log_bytes(&leader_disk);
-
+        let leader_log = leaders_log(v2);
         for cut in [0, 3, 6, 10, 13] {
             for batched in [false, true] {
                 let when = format!("v2 {v2}, cut at {cut}, batched {batched}");
@@ -256,6 +260,57 @@ fn a_follower_refilling_older_epochs_ends_with_the_leaders_bytes() {
                 );
             }
         }
+    }
+}
+
+/// A follower that is behind takes several epochs of a producer in one batch.
+/// Each epoch is durable in its journal before the batch's records are, so a
+/// crash in between leaves the journal ahead of the log. Wherever the crash
+/// lands, the follower takes the rest of the leader's log after it.
+#[test]
+fn a_crash_inside_a_batch_of_several_epochs_does_not_stop_a_follower() {
+    const HELD: usize = 1;
+    let held = HISTORY[HELD].0;
+    for v2 in [false, true] {
+        let leader_log = leaders_log(v2);
+        let behind = || {
+            let sim = new_disk();
+            let env = sim.env(SEED);
+            let node = follower(&env, create_segment(&env, v2), 0);
+            node.apply_append_batch(&history_from(0)[..HELD]).unwrap();
+            assert_eq!(node.next_offset(), held);
+            (sim, env, node)
+        };
+        let (sim, _env, node) = behind();
+        let first = sim.op_count();
+        node.apply_append_batch(&history_from(held)).unwrap();
+        let last = sim.op_count();
+        drop(node);
+
+        let mut lost_the_batch = 0;
+        for op in first..last {
+            let when = format!("v2 {v2}, crash before {op} of {first}..{last}, seed {SEED:#x}");
+            let (sim, env, node) = behind();
+            sim.set_fault(FaultPlan::CrashBefore(op));
+            let acknowledged = node.apply_append_batch(&history_from(held)).is_ok();
+            assert!(sim.has_crashed(), "the fault did not trigger: {when}");
+            drop(node);
+            sim.reboot();
+            sim.set_fault(FaultPlan::None);
+
+            let node = restarted(&env, 0);
+            let from = node.next_offset();
+            let kept = if acknowledged { HISTORY_END } else { held };
+            assert!(from >= kept, "lost a record: {when}");
+            lost_the_batch += usize::from(from == held);
+            for request in history_from(from) {
+                node.apply_append(&request)
+                    .unwrap_or_else(|error| panic!("{when}: {error:?}"));
+            }
+            drop(node);
+            assert!(log_bytes(&sim) == leader_log, "another log: {when}");
+        }
+        assert!(lost_the_batch > 0, "no crash fell inside the batch");
     }
 }
 
