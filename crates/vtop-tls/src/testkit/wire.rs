@@ -564,20 +564,37 @@ mod tests {
             state ^= state << 17;
             state
         };
+        // Handshake messages the reader handed to the parsers.
+        let mut reached = 0usize;
         for _ in 0..2000 {
             let len = (next() % 600) as usize;
             let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-            // Half the time, a plausible record header so the parsers run.
+            // The parsers on the raw bytes, as a message body a peer chose.
+            let _ = server_hello(&bytes);
+            let _ = client_hello(&bytes);
+            let _ = server_key_exchange_group(ECDHE_SUITE, &bytes);
+            // Half the time, one well-formed record holding one complete
+            // handshake message of a type the sniffer parses, with a random
+            // body, so the reader passes the parsers something to read.
             if next() % 2 == 0 && bytes.len() > 9 {
-                bytes[0] = CONTENT_HANDSHAKE;
-                bytes[1] = 3;
-                let body = (bytes.len() - 5) as u16;
-                bytes[3..5].copy_from_slice(&body.to_be_bytes());
+                let kinds = [
+                    HANDSHAKE_CLIENT_HELLO,
+                    HANDSHAKE_SERVER_HELLO,
+                    HANDSHAKE_SERVER_KEY_EXCHANGE,
+                ];
+                let kind = kinds[(next() % 3) as usize];
+                let record = (bytes.len() - RECORD_HEADER) as u16;
+                let message = (bytes.len() - RECORD_HEADER - 4) as u32;
+                bytes[..3].copy_from_slice(&[CONTENT_HANDSHAKE, 3, 3]);
+                bytes[3..5].copy_from_slice(&record.to_be_bytes());
+                bytes[5] = kind;
+                bytes[6..9].copy_from_slice(&message.to_be_bytes()[1..]);
             }
             let chunk = 1 + (next() % 50) as usize;
             if let Ok(out) = items(&bytes, chunk) {
                 for item in out {
                     if let Item::Handshake { body, .. } = item {
+                        reached += 1;
                         let _ = server_hello(&body);
                         let _ = client_hello(&body);
                         let _ = server_key_exchange_group(ECDHE_SUITE, &body);
@@ -585,6 +602,13 @@ mod tests {
                 }
             }
         }
+        // About half the rounds build a complete message; if the reader
+        // stopped handing them over, this test would stop testing the
+        // parsers without failing.
+        assert!(
+            reached > 500,
+            "only {reached} handshake messages reached the parsers in 2000 rounds"
+        );
     }
 
     const ECDHE_SUITE: CipherSuite = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
