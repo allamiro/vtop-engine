@@ -1258,7 +1258,7 @@ async fn a_replaced_disk_does_not_elect_a_replica_that_is_behind() {
     assert_eq!(cluster.led.lock().unwrap().last(), Some(&first));
     assert!(cluster.refused() > refused_by_half);
     assert!(cluster.says_it_waits(C).await);
-    assert!(epoch <= 30, "epoch {epoch} with nobody able to lead");
+    assert!(epoch <= 24, "epoch {epoch} with nobody able to lead");
 
     cluster.start(A);
     let back = cluster

@@ -1017,11 +1017,11 @@ mod tests {
                                 probe(node as u128, answers.then_some(held[node]))
                             })
                             .collect();
-                        for candidate in 0..size {
+                        for (candidate, holds) in held.iter().enumerate() {
                             // The lowest floor there can be: the higher it is,
                             // the more it refuses.
                             for floor in [None, Some(1)] {
-                                let lacks = usize::from(held[candidate] < record);
+                                let lacks = usize::from(*holds < record);
                                 match verdict(&probes, size, candidate as u128, floor, rule) {
                                     Promotion::Established { .. } => {
                                         won += 1;
