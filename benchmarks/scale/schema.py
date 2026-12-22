@@ -105,6 +105,23 @@ ENVIRONMENT_KEYS = (
 )
 
 
+# Optional: a run from before each existed has none of them, and means a SQLite ledger and a localfs store.
+#   ledger, store              {"kind": ..., "version", "settings", "loopback", "note"} (backends.describe)
+#   vtopctl.released, .source  whether the binary is a published release's, and which file, image or commit
+#   host.shared                how the host is shared with others: no throughput is stated for such a run
+#   host.memory_limit_bytes    the cgroup limit the run was under
+LEDGER_KINDS = ("sqlite", "postgres")
+STORE_KINDS = ("localfs", "s3")
+
+
+def ledger_kind(env: dict[str, Any]) -> str:
+    return (env.get("ledger") or {}).get("kind", "sqlite")
+
+
+def store_kind(env: dict[str, Any]) -> str:
+    return (env.get("store") or {}).get("kind", "localfs")
+
+
 class RunRefused(Exception):
     """The directory is not a complete, schema-valid scale run; the message lists every reason."""
 
@@ -218,6 +235,11 @@ def load_run(run_dir: str) -> dict[str, Any]:
     if env.get("run_id") != os.path.basename(os.path.normpath(run_dir)):
         problems.append(f"{ENVIRONMENT}: run_id {env.get('run_id')!r} is not the directory's name")
 
+    for name, kinds in (("ledger", LEDGER_KINDS), ("store", STORE_KINDS)):
+        record = env.get(name, {})
+        if not isinstance(record, dict) or (record and record.get("kind") not in kinds):
+            problems.append(f"{ENVIRONMENT}: {name} {record!r} is not one of {kinds}")
+
     points = [
         _parse(row, _POINT_INTS, _POINT_OPTIONAL_INTS, (), f"{POINTS} row {i + 2}", problems, _POINT_FLOATS)
         for i, row in enumerate(_read_csv(os.path.join(run_dir, POINTS), POINT_COLUMNS, problems))
@@ -237,6 +259,8 @@ def load_run(run_dir: str) -> dict[str, Any]:
     if problems:
         raise RunRefused(f"{run_dir}: " + "; ".join(problems))
 
+    # A PostgreSQL server's WAL is shared and recycled, so a point on one has no WAL size of its own.
+    sized = [key for key in _POINT_OPTIONAL_INTS if key != "state_wal_bytes" or ledger_kind(env) == "sqlite"]
     planned = env.get("points")
     if not isinstance(planned, list) or not planned:
         problems.append(f"{ENVIRONMENT}: `points` names no planned point")
@@ -264,7 +288,7 @@ def load_run(run_dir: str) -> dict[str, Any]:
             problems.append(f"{POINTS}: point {p['point']} outcome {p['outcome']!r} is not one of {POINT_OUTCOMES}")
         if p["total_bytes"] != p["files"] * p["file_bytes"]:
             problems.append(f"{POINTS}: point {p['point']} total_bytes is not files x file_bytes")
-        if p["outcome"] == "ok" and any(p[key] is None for key in _POINT_OPTIONAL_INTS):
+        if p["outcome"] == "ok" and any(p[key] is None for key in sized):
             problems.append(f"{POINTS}: point {p['point']} is ok but a ledger or store size is empty")
 
     seen: dict[tuple[int, str], dict[str, Any]] = {}

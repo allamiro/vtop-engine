@@ -16,7 +16,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scale import report, schema  # noqa: E402
+from scale import backends, report, schema  # noqa: E402
 from scale import run as harness  # noqa: E402
 
 STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scale_vtopctl_stub.py")
@@ -155,6 +155,22 @@ def test_refuses_when_the_largest_point_does_not_fit_on_disk(tmp_path):
     assert harness.check_space(str(tmp_path), the_plan, usage, vfs)["needed_bytes"] == need
 
 
+def test_kept_points_need_room_for_all_of_them(tmp_path, capsys):
+    # --keep-work leaves every point's files in place, so the largest alone is not what the run needs.
+    the_plan = tiny_plan(points=((1000, 4096), (2000, 4096)))
+    first, last = (harness.space_needed(n, 4096, the_plan["files_per_dir"]) for n in (1000, 2000))
+    both = first[0] + last[0], first[1] + last[1]
+    usage, vfs = fake_disk(both[0] - 1, favail=both[1])
+    harness.check_space(str(tmp_path), the_plan, usage, vfs)
+    with pytest.raises(harness.Refused, match="too small for every point, kept"):
+        harness.check_space(str(tmp_path), the_plan, usage, vfs, keep_work=True)
+    usage, vfs = fake_disk(both[0], favail=both[1] - 1)
+    with pytest.raises(harness.Refused, match="inodes free"):
+        harness.check_space(str(tmp_path), the_plan, usage, vfs, keep_work=True)
+    assert harness.main(["--profile", "smoke", "--dry-run", "--keep-work"]) == 0
+    assert "every point, kept: up to " in capsys.readouterr().out
+
+
 def test_refuses_when_inodes_run_out_but_not_on_a_filesystem_without_an_inode_table(tmp_path):
     the_plan = tiny_plan(points=((1_000_000, 4096),))
     _, inodes = harness.space_needed(1_000_000, 4096, the_plan["files_per_dir"])
@@ -228,6 +244,14 @@ def test_the_profiles_are_valid_plans_and_smoke_is_small():
         harness.plan(name, None, None, None, profiles)
     smoke = harness.plan("smoke", None, None, None, profiles)
     assert sum(p["files"] * p["file_bytes"] for p in smoke["points"]) < 1024**2
+    # scale-hosted.yml: a hosted job ends at 6 hours, so every step running to its limit (the archive, its SIGTERM
+    # and the other five steps, at every point) must leave the harness time to write the run.
+    hosted = [name for name in profiles if name.startswith("hosted-")]
+    assert hosted
+    for name in hosted:
+        spec = profiles[name]
+        worst = len(spec["points"]) * (spec["archive_timeout_seconds"] + 6 * spec["step_timeout_seconds"])
+        assert worst <= 350 * 60, name
     files = harness.plan("files", None, None, None, profiles)
     assert max(p["files"] for p in files["points"]) == schema.MAX_FILES
 
@@ -403,7 +427,7 @@ def stalled_archive(tmp_path, vtopctl, timeout, files=4):
     return harness.archive(
         vtopctl,
         str(cfg),
-        str(work / "state.db"),
+        backends.SqliteLedger(str(work / "state.db")),
         files,
         256,
         timeout,
@@ -430,7 +454,7 @@ def test_a_completion_first_seen_after_the_deadline_is_a_timeout(tmp_path, vtopc
         time.sleep(1.5)  # a GROUP BY over a large ledger that runs past the deadline
         return 4
 
-    monkeypatch.setattr(harness, "covered_files", slow_poll)
+    monkeypatch.setattr(backends, "covered_files", slow_poll)
     measured, detail, ok = stalled_archive(tmp_path, vtopctl, timeout=1)
     assert not ok and measured.timed_out
     assert "every file committed, but first seen after the deadline" in detail
