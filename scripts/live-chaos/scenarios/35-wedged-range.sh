@@ -14,9 +14,10 @@
 #   1. the broken history is on /metrics, and a mark planted while the node is
 #      down is still in force when it is back;
 #   2. for CHAOS_WEDGE_SECONDS (120) after the leader dies, nobody leads and
-#      the range's epoch moves by at most 4, and 2 more for every 5 minutes,
-#      the longest a candidate waits (before the fix, one for every two lease
-#      lifetimes: about 20 in 120 s);
+#      the range's epoch moves by at most 4, and 2 more each time the two
+#      candidates have waited their longest: 5 minutes, then 10, 20, 40 and an
+#      hour (before the fix, one for every two lease lifetimes: about 20 in
+#      120 s);
 #   3. meanwhile the healthy replica's history stays whole, its refused
 #      promotions keep being counted (or an alert on them would clear), and it
 #      says that it is waiting;
@@ -29,8 +30,9 @@
 # The metadata nodes' resident memory is logged, not judged: two minutes say
 # nothing about a trend. The size of a metadata snapshot is not checked at
 # all: none is taken before 5,000 log entries, more than this run commits, and
-# the 20 epochs of the old loop would not show in one. The same sequence over 300 lease lifetimes, on
-# virtual time, is crates/vtop-node/src/wedged_range.rs.
+# the 20 epochs of the old loop would not show in one. The same sequence over
+# 300 lease lifetimes, and over a week, on virtual time is
+# crates/vtop-node/src/wedged_range.rs.
 
 # Short leases, so that the wait covers many lease lifetimes.
 export CHAOS_LEASE_DURATION_MS="${CHAOS_LEASE_DURATION_MS:-3000}"
@@ -46,14 +48,19 @@ WEDGE_SECONDS="${CHAOS_WEDGE_SECONDS:-120}"
 RECOVERY_SECONDS="${CHAOS_WEDGE_RECOVERY_SECONDS:-30}"
 RECORDS="${CHAOS_WEDGE_RECORDS:-200}"
 BATCH=50
-MOST_EPOCHS=4
-# lease_agent.rs, CAMPAIGN_BACKOFF_CAP.
-LONGEST_WAIT_SECONDS=300
 require_integer_in_range CHAOS_WEDGE_SECONDS "$WEDGE_SECONDS" 30 604800
 require_integer_in_range CHAOS_WEDGE_RECOVERY_SECONDS "$RECOVERY_SECONDS" 1 3600
 require_integer_in_range CHAOS_WEDGE_RECORDS "$RECORDS" 1 1000000
 
-MOST_EPOCHS=$((MOST_EPOCHS + 2 * (WEDGE_SECONDS / LONGEST_WAIT_SECONDS)))
+# lease_agent.rs, BLIND_CAMPAIGN_FIRST and BLIND_CAMPAIGN_CAP.
+MOST_EPOCHS=4
+WAIT_SECONDS=300
+WAITED=$WAIT_SECONDS
+while [[ $WAITED -le $WEDGE_SECONDS ]]; do
+  MOST_EPOCHS=$((MOST_EPOCHS + 2))
+  WAIT_SECONDS=$((WAIT_SECONDS * 2 > 3600 ? 3600 : WAIT_SECONDS * 2))
+  WAITED=$((WAITED + WAIT_SECONDS))
+done
 
 require_binaries
 init_workdir

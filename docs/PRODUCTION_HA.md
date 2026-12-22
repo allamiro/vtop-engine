@@ -1534,24 +1534,35 @@ Short procedures now; expand into a full ops runbook before go-live.
     last-resort override below ("Promote a range whose lineage cannot be
     proven").
   - **A replica that was refused does not take the lease again until
-    something changes, or 5 minutes have passed (#727).** Every lease it takes
+    something changes, or a wait has run out (#727).** Every lease it takes
     and cannot serve adds an epoch to the live replicas' histories, which hold
-    4,096 and are marked broken by the next one. So it asks the replicas again
-    on every `lease.poll_interval_ms`, at the epoch it was refused at, and
-    campaigns on the first poll that finds a majority it can prove. If another
-    replica has taken an epoch since, it cannot ask that way: it waits
-    instead, one lease lifetime after the second refusal and doubling to 5
-    minutes, and stops waiting on the first poll that finds a replica whose
-    lineage it can prove and that it had not counted before, an epoch history
-    of its own, a recorded replica set that is its own, or an attestation
-    naming it. After 5 minutes of either it campaigns once anyway: a replica
-    that holds a newer epoch than metadata, for one, accepts only a new one.
-    Three things to know:
+    4,096 and are marked broken by the next one. Asking adds nothing. So it
+    asks the replicas again on every `lease.poll_interval_ms`, at the epoch it
+    was refused at, and campaigns on the first poll that finds a majority it
+    can prove. If another replica has taken an epoch since, it cannot ask that
+    way: it looks instead, and campaigns on the first poll that finds a replica
+    whose lineage it can prove and that it had not counted before, an epoch
+    history of its own, a recorded replica set that is its own, or an
+    attestation naming it. What it cannot see, only a campaign finds out:
+    - With nothing changed it campaigns after 5 minutes, then after 10, 20 and
+      40, and then once an hour. While it cannot ask, it first tries again at
+      once, then after one lease lifetime, doubling to 5 minutes.
+    - That is about 24 epochs a day for each replica that is waiting: 4,096
+      last 170 days with one of them, and 85 days with two.
+    - If the replicas it needs refuse it because they hold a newer epoch than
+      metadata has granted, it campaigns every 5 minutes until metadata has
+      reached that epoch, and logs both. If they are more than 256 epochs ahead
+      it does not try, and logs an error: metadata and replicas do not belong
+      together. If `fencing_epoch` in a replica's configuration is above
+      metadata's epoch for the range, lower it to that epoch and restart the
+      replica. If it is not, metadata was replaced by an older or a new copy
+      while the replicas ran; restore the metadata they followed. The same two
+      steps end a shorter gap sooner.
+    - If the replicas' answers promised a majority and the campaign did not get
+      it, as with a replica that keeps crashing at start, the next such answers
+      must last for one lease lifetime first, doubling each time.
     - A refusal that names a better replica (`leader_behind`, for one) first
       stands aside for two lease lifetimes, in which it looks at nothing.
-    - A range that nobody can lead still adds up to 12 epochs an hour for each
-      replica that is waiting. Two of them fill the 4,096 in about a week, so
-      treat a range without a leader as urgent.
     - It logs "this replica is not campaigning" with the reason and
       `next_campaign_in_seconds`, sets `vtop_broker_campaign_withheld` to 1, and
       keeps counting on `vtop_broker_promotion_refusals_total`, so an alert

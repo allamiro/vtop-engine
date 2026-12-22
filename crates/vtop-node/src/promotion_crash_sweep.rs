@@ -1157,6 +1157,7 @@ impl Cluster {
             } else {
                 AnswerLineage::Agreed
             },
+            holds: None,
         }];
         for node in 0..3 {
             if node == candidate {
@@ -1167,6 +1168,7 @@ impl Cluster {
                     node_id: node_id(node),
                     local_committed_offset: None,
                     lineage: AnswerLineage::Unknown,
+                    holds: None,
                 });
                 continue;
             };
@@ -1200,12 +1202,14 @@ impl Cluster {
                         node_id: node_id(node),
                         local_committed_offset: Some(outcome.local_committed_offset),
                         lineage: verdict,
+                        holds: None,
                     }
                 }
                 Ok(_) => ReplicaProbe {
                     node_id: node_id(node),
                     local_committed_offset: None,
                     lineage: AnswerLineage::Unknown,
+                    holds: None,
                 },
                 Err((code, reason)) => {
                     self.note(format!(
@@ -1216,6 +1220,7 @@ impl Cluster {
                         node_id: node_id(node),
                         local_committed_offset: None,
                         lineage: AnswerLineage::Unknown,
+                        holds: None,
                     }
                 }
             };
