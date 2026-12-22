@@ -1,0 +1,74 @@
+# OpenSSF Scorecard: a list of repository-level supply-chain checks (branch
+# protection, pinned actions, token permissions, review, fuzzing and more),
+# each scored from 0 to 10. It prepares the external security review (#730).
+#
+# It is a report, not a gate: a low score fails nothing. The scores are in the
+# run's summary and the full result is its artifact. Nothing is sent to the
+# public Scorecard service (publish_results: false).
+#
+# The run uses the read-only token, so a check that needs more (parts of
+# Branch-Protection, Webhooks) can read as unknown.
+#
+#   schedule           weekly.
+#   workflow_dispatch  by hand, on main.
+#   pull_request       only when this file changes, to show that it runs.
+name: Scorecard
+
+on:
+  schedule:
+    - cron: "41 6 * * 2"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/scorecard.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scorecard-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+jobs:
+  scorecard:
+    name: scorecard (report only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the checks
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.json
+          results_format: json
+          publish_results: false
+
+      - name: Write the scores to the summary
+        run: |
+          set -euo pipefail
+          {
+            echo "Overall: $(jq -r '.score' scorecard.json) of 10"
+            echo
+            echo "| Check | Score | Reason |"
+            echo "|---|---|---|"
+            jq -r '.checks | sort_by(.score)[]
+                   | "| \(.name) | \(if .score < 0 then "unknown" else .score end) | \(.reason | gsub("[|\n]"; " ")) |"' \
+              scorecard.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard
+          path: scorecard.json
+          if-no-files-found: error
