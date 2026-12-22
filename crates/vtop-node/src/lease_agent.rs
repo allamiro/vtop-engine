@@ -47,7 +47,90 @@ use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
-use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse};
+use vtop_meta::transport::{
+    AdminReadPromotionAttestationResponse, AdminReadRangeReplicaSetResponse,
+};
+use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
+
+/// What the agent asks of the metadata plane.
+///
+/// A trait so that a test can put the real state machine behind the real agent
+/// in one process, on a clock it controls (`wedged_range`, #727). Every node
+/// runs [`AdminClient`].
+#[async_trait::async_trait]
+pub trait LeaseMetadata: Send + Sync {
+    async fn propose(
+        &self,
+        command: MetadataCommand,
+    ) -> TransportResult<vtop_meta::AdminProposeResponse>;
+    async fn read_range_lease(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse>;
+    /// `None` when the metadata node answering predates the read.
+    async fn read_range_replica_set(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>>;
+    async fn read_promotion_attestation(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<AdminReadPromotionAttestationResponse>;
+    async fn read_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse>;
+}
+
+#[async_trait::async_trait]
+impl LeaseMetadata for AdminClient {
+    async fn propose(
+        &self,
+        command: MetadataCommand,
+    ) -> TransportResult<vtop_meta::AdminProposeResponse> {
+        AdminClient::propose(self, command).await
+    }
+
+    async fn read_range_lease(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
+        AdminClient::read_range_lease(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_range_replica_set(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>> {
+        AdminClient::read_range_replica_set(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_promotion_attestation(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+        AdminClient::read_promotion_attestation(self, topic_uuid, range_uuid).await
+    }
+
+    async fn read_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
+        AdminClient::read_range_transitions(self, topic_uuid, range_uuid, from_epoch, limit).await
+    }
+}
 
 /// Where the agent publishes what metadata decided.
 ///
@@ -1349,7 +1432,7 @@ struct UnansweredReport {
 /// times with backoff, that returns only once metadata answered
 /// `TransitionRecorded` — or the reason it did not.
 struct AdminTransitionReporter {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     node_uuid: Uuid,
@@ -1561,7 +1644,7 @@ trait AttestationSource: Send + Sync {
 /// The attestation from metadata, over the admin plane, within the round's
 /// budget like every other call a promotion makes.
 struct AdminAttestationSource {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     round: RoundClock,
@@ -2701,7 +2784,7 @@ struct EstablishedPromotion {
 /// boundary, so pages read in an earlier round of the same epoch cannot
 /// have missed one.
 struct AdminFloorSource {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     round: RoundClock,
@@ -3197,7 +3280,7 @@ impl StandDownSignal {
 
 /// Drives one range's lease against the metadata group.
 pub struct LeaseAgent {
-    admin: Arc<AdminClient>,
+    admin: Arc<dyn LeaseMetadata>,
     config: LeaseAgentConfig,
     node_uuid: Uuid,
     topic_uuid: Uuid,
@@ -3325,8 +3408,28 @@ impl LeaseAgent {
         publisher: Arc<dyn LeasePublisher>,
         probe: Option<Arc<dyn QuorumProbe>>,
     ) -> Result<Self, String> {
+        Self::over(
+            Arc::new(admin),
+            config,
+            node_uuid,
+            topic_uuid,
+            range_uuid,
+            publisher,
+            probe,
+        )
+    }
+
+    /// [`Self::new`] over any metadata plane.
+    pub fn over(
+        admin: Arc<dyn LeaseMetadata>,
+        config: LeaseAgentConfig,
+        node_uuid: Uuid,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        publisher: Arc<dyn LeasePublisher>,
+        probe: Option<Arc<dyn QuorumProbe>>,
+    ) -> Result<Self, String> {
         config.validate()?;
-        let admin = Arc::new(admin);
         let round_clock = RoundClock::default();
         Ok(Self {
             admin: Arc::clone(&admin),
@@ -4364,6 +4467,10 @@ fn envelope() -> CommandEnvelope {
 }
 
 fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = virtual_clock::now_ms() {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
@@ -4373,6 +4480,41 @@ fn now_ms() -> i64 {
 fn duration_ms(duration: Duration) -> Result<u64, String> {
     u64::try_from(duration.as_millis())
         .map_err(|_| format!("lease duration {duration:?} does not fit the wire format"))
+}
+
+/// Wall time for a test that runs on tokio's paused clock: leases then lapse
+/// when that clock says so, on the thread that asked for it.
+#[cfg(test)]
+pub(crate) mod virtual_clock {
+    use std::cell::Cell;
+    use tokio::time::Instant;
+
+    /// An arbitrary instant, far from zero as real ones are.
+    const START_MS: i64 = 1_700_000_000_000;
+
+    thread_local! {
+        static STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// Wall time follows tokio's clock on this thread until this is dropped.
+    pub(crate) struct Following;
+
+    pub(crate) fn follow() -> Following {
+        STARTED.set(Some(Instant::now()));
+        Following
+    }
+
+    impl Drop for Following {
+        fn drop(&mut self) {
+            STARTED.set(None);
+        }
+    }
+
+    pub(super) fn now_ms() -> Option<i64> {
+        STARTED
+            .get()
+            .map(|started| START_MS + started.elapsed().as_millis() as i64)
+    }
 }
 
 #[cfg(test)]
@@ -9175,6 +9317,9 @@ mod tests {
             ],
             3,
         );
+        probe_b
+            .history
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let probe_c = fixed(
             vec![
                 unproven(RACE_C),
