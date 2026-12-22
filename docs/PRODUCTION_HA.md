@@ -1698,7 +1698,9 @@ Short procedures now; expand into a full ops runbook before go-live.
 
   Do not delete the remaining files to get past the error, do not start the
   node on an empty directory, and do not put back an older copy of the
-  directory: each makes the replica forget records without anyone noticing.
+  directory: each makes the replica forget records without anyone noticing. The
+  node cannot detect those three (see
+  [A replica's disk was lost](operate/lost-replica-disk.md)).
   Rebuild it from the range's leader, with `--seal-tail`:
 
   ```bash
