@@ -1585,7 +1585,10 @@ Short procedures now; expand into a full ops runbook before go-live.
      wins. Restart the old leader with the new set last, and only after D has
      caught up with the new leader (`vtopctl node status`: D's committed
      offset equals the leader's): while the old leader is down, D's short
-     answer can count in an election. Restarting it before
+     answer can count in an election. If D's offset does not move, because
+     retention has removed the start of the log, stop D and rebuild it from
+     the new leader with `vtopctl node repair ... --seal-tail`, as on that
+     page. Restarting it before
      the record would leave no node matching the record, and the range
      without a leader until it is made. **Between the follower restarts and
      the record, only the old leader matches the record**: if it fails in

@@ -64,7 +64,10 @@ replica from being counted.
   is restarted with the new set, so D catches up from the new leader after the
   set is recorded. Restart the old leader (the last step of that procedure) only
   after D's committed offset equals the new leader's (`vtopctl node status`):
-  while the old leader is down, D's short answer can count in an election.
+  while the old leader is down, D's short answer can count in an election. If
+  D's offset does not move, retention has probably removed the start of the
+  log, and D cannot refill itself: stop D and rebuild it from the new leader
+  with the steps below (`--from` the new leader, its epoch, `--seal-tail`).
 - **A replica restored from a backup or a volume snapshot** and started under the
   same node identity. It forgets every record acknowledged since the copy was
   taken, so it is a lost disk too. Do not start a restored directory: discard
