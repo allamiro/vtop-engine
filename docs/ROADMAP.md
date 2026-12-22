@@ -1950,6 +1950,10 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     once the metadata group has 512 voters and learners, at every level. The
     membership entry holds 1,024, and one past it stopped the leader's Raft
     engine instead of being refused.
+  - **A membership change needs a majority to start.** The leader confirms
+    with a majority that it is current before an `add-learner` or a
+    `change-membership`, at every level, and refuses the change if it cannot.
+    Before, it appended the change and waited.
   - No config key, schema marker or wire frame changes.
 
 ---

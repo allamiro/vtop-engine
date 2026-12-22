@@ -361,8 +361,8 @@ class TheCommittedFile(unittest.TestCase):
                 levels[fixture.name] = int(fields["feature_level"])
         self.assertTrue(levels, f"no released meta fixture under {META_FIXTURES}")
         # The newest patch of each minor is the one the matrix runs: v0.11.2
-        # and v0.12.0 (released 2026-12-12, still level 9, no fixture yet).
-        at_attributed = ["v0.11.2", "v0.12.0"]
+        # and v0.12.1 (released 2026-12-22, still level 9, no fixture yet).
+        at_attributed = ["v0.11.2", "v0.12.1"]
         full = select.matrix(
             select.load(select.DEFAULT_EXPECTED), TAGS + list(levels) + at_attributed, "full"
         )

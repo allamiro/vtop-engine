@@ -387,6 +387,13 @@ formats:
       - {file: crates/vtop-meta/src/state.rs, name: VALUE_TAG_NODE_VERSION, value: '24'}
       - {file: crates/vtop-meta/src/keys.rs, name: CATEGORY_NODE_VERSION, value: '21'}
     tag_sets:
+      # The outcome of an audit-tail entry: 3 is written from level 10 (#706).
+      - file: crates/vtop-meta/src/state.rs
+        prefix: OUTCOME_
+        tags:
+          OUTCOME_APPLIED: 1
+          OUTCOME_REJECTED: 2
+          OUTCOME_RECORDED: 3
       - file: crates/vtop-meta/src/state.rs
         prefix: VALUE_TAG_
         tags:

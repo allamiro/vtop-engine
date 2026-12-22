@@ -173,15 +173,46 @@ it is committed starts the change:
   `log_term`, so it joins the replicas' records of both entries.
 * The tail keeps the intent with the outcome `recorded`: whether the change
   committed is the membership entry's to say, not the intent's.
+* The voters are recorded as Raft applies them: sorted, each one once. The
+  endpoint's record keeps the list as the client sent it.
+* The leader first confirms with a majority that it leads and has applied
+  everything committed before it, so a leader elected right after the raise to
+  10 cannot miss the raise. If it cannot, the change is refused: `add_learner
+  was not started: this leader could not confirm that it has applied everything
+  committed before it (...). Membership is unchanged. Retry once a majority of
+  the metadata voters is reachable`.
 * If the intent cannot be committed, the change is not started and the
   membership is unchanged: `add_learner was not started: its audit entry was
   not confirmed committed (...). Membership is unchanged. Retry once a leader
-  is reachable`. If the intent commits and the change then fails, the tail
-  holds an intent with no membership entry after it: who asked is still true,
-  and the endpoint's record and the absent entry say the change did not
-  happen. A retry with the same request id records the intent once, and the
-  endpoint's record names that first intent. The same request id with a
-  different change is refused, and nothing is started.
+  is reachable`.
+* If the intent commits and the change then fails (Raft refuses a voter that is
+  no learner, or another change is under way), the tail holds an intent with no
+  membership entry after it: who asked is still true, and the change did not
+  happen. The endpoint's record of the failure names the intent in
+  `params.intent_log_index`. A leader that loses office in between writes that
+  record too, and there the next membership entry says whether the change was
+  made.
+* A client that repeats a request id is retrying only when the same caller
+  asks for the same change and no other membership change was asked for since.
+  The change then runs again under the intent already recorded, and the
+  endpoint's record names that one. Any other use of a used id is refused and
+  starts nothing: `change_membership was not started: request <id> already
+  recorded another caller's membership change at log index 41. Send a new
+  request id. Membership is unchanged`. The text says which it was: another
+  caller, a different change, a later change, or an id whose entry the tail no
+  longer holds.
+* The leader refuses such a use before writing anything. Two requests with one
+  id that arrive together can both reach the log; every replica then judges the
+  second the same way. A refused one has an applied record with the outcome
+  `failure`. A true retry has a second applied record with the outcome
+  `success`, and no tail entry of its own.
+* `vtopctl meta add-learner` and `change-membership` make a new request id on
+  every run, so running the command again records a second intent. Only a
+  client that chooses its own ids can retry one.
+* The rule starts with the raise. A change already under way when the raise to
+  10 commits may have no intent. Two changes asked for at the same moment can
+  interleave in the log (both intents, then both changes): the endpoint's
+  record of each names its own intent and its own membership entry.
 * A request the log cannot hold, such as an empty list of voters, is refused
   before anything is proposed: `change_membership was not started: the
   request cannot be written to the metadata log (...)`.
