@@ -290,10 +290,10 @@ pub fn fenced_lineage(
 pub const EMPTY_REPLICA_REMEDY: &str =
     "First bring back a replica that holds records, the last leader if you can. If the replica \
      set was just changed and that leader still runs with the old one, restart it with the new \
-     one: it cannot lead before that. Once one leads, it fills the empty replica again; if it does not, rebuild that replica from the leader with \
-     `vtopctl node repair --seal-tail`. If no other replica can come back, the last resort is \
-     `vtopctl node promote-unproven`, which loses every record the replica it names does not \
-     hold (docs/operate/lost-replica-disk.md)";
+     one: it cannot lead before that. Once one leads, it fills the empty replica again; if it \
+     does not, rebuild that replica from the leader with `vtopctl node repair --seal-tail`. If \
+     no other replica can come back, the last resort is `vtopctl node promote-unproven`, which \
+     loses every record the replica it names does not hold (docs/operate/lost-replica-disk.md)";
 
 /// The same in a range of two replicas, where nobody else can come back. Every
 /// record a pair acknowledged is on both, so the one that kept its disk usually
