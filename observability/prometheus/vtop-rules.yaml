@@ -399,7 +399,7 @@ groups:
       # them from vtop_broker_lease_active, which also leaves out a fenced
       # leader's view of followers that now serve another. Not per instance,
       # so it is one alert whichever replica leads. It goes quiet when the
-      # range has no leader at all, and VtopPromotionsRefused takes over. Five
+      # range has no leader at all, and VtopRangeWithoutLeader takes over. Five
       # minutes rides out a restart; a failover starts the hold again.
       - alert: VtopRangeShortOfReplicas
         expr: |
@@ -434,13 +434,35 @@ groups:
           description: "The range's leader has had no lasting replication stream to {{ $value }} of its followers for 5 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Bring the missing replica back now: check that its node is up, that VtopEpochHistoryBroken is not firing for it, and that it is not below the leader's catch-up horizon."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 
+      # A range nobody leads, whatever the reason. The rules below it read a
+      # cause; a leaderless range need not show one. A candidate whose replica
+      # set is not the recorded one refuses without counting a refusal, one
+      # that metadata granted the lease and then left without an answer waits
+      # without counting, and without metadata nobody can ask for the lease at
+      # all. The gauge is 1 only on the replica that leads and may serve, and
+      # a candidate that does not lead exports 0. Two minutes is many leases.
+      # Someone must be left to export the 0: with every replica of the range
+      # down there is no series and no alert, which is a scrape target's `up`
+      # to report. A leader that only the scraper cannot reach looks the same
+      # as none, so that fires as well.
+      - alert: VtopRangeWithoutLeader
+        expr: |
+          max by (job, topic, range) (vtop_broker_lease_active) == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Range {{ $labels.range }} ({{ $labels.topic }}) has no leader"
+          description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+
       # Replicas refusing promotion after promotion: the range has no leader.
       # An ordinary failover refuses a few times in its first seconds and then
       # stops, so the window is shorter than the hold: a refusal has to be
       # there at every check for ten minutes. Summed over instances, since
-      # candidates take turns. A replica that holds its campaigns back after a
-      # refusal must keep counting on this series (#727), or this goes quiet
-      # while the range still has no leader.
+      # candidates take turns. It adds the reason to VtopRangeWithoutLeader,
+      # and says that waiting has not helped. A replica that holds its
+      # campaigns back after a refusal keeps counting on this series (#727).
       - alert: VtopPromotionsRefused
         expr: |
           sum by (job, topic, range, reason) (increase(vtop_broker_promotion_refusals_total[5m])) > 0

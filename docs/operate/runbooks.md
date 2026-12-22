@@ -589,15 +589,56 @@ until this alert has cleared.
 **When it clears by itself.** When the follower stays connected, or starts to
 gain on the leader. It also clears when
 the range loses its leader, because no leader is left to report it. Check that
-[VtopPromotionsRefused](#vtoppromotionsrefused) is not firing before you treat
+[VtopRangeWithoutLeader](#vtoprangewithoutleader) is not firing before you treat
 a cleared alert as good news.
+
+## VtopRangeWithoutLeader
+
+**What it means.** No replica of the range has reported that it leads for 2
+minutes. The range accepts no writes and serves no reads. An ordinary failover
+settles within seconds.
+
+**What the node already did.** Every replica that is up keeps checking whether
+it may lead. One that was refused does not take the lease again until something
+changes or a wait has run out, because each attempt uses up the replicas' epoch
+histories. No acknowledged record is lost by having no leader.
+
+**What to check.** First whether the range really has no leader: if one
+replica cannot be scraped (`up` is 0 for it), it may be the leader and still
+serve. `vtopctl meta range-lease --config <meta client yaml> --topic-uuid ...
+--range-uuid ...` names the holder. Then, on every replica that is up:
+
+| What you find | What it is | What to do |
+|---|---|---|
+| `vtop_broker_campaign_withheld` is 1 | This replica could ask for the lease and holds back | Its WARN line "this replica is not campaigning" gives the `reason` and `next_campaign_in_seconds`. Remove the reason; it then campaigns by itself |
+| That reason is `replica_set_mismatch`, or a WARN line says the "configured replica set is not the one metadata recorded" | The node counts a majority of the wrong set. No refusal is counted for it | Configure the node with the recorded set (`vtopctl meta replica-set` prints it) and restart it, or correct the record ([change a range's replica set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)) |
+| That reason is `metadata_unavailable`, or lines say that metadata does not answer | Without metadata no replica can take or keep the lease | Bring the metadata nodes back: exactly one of them should report `vtop_meta_raft_state{state="leader"}` 1 |
+| `vtop_broker_promotion_refusals_total` rises | The replicas cannot prove what was acknowledged | Follow [VtopPromotionsRefused](#vtoppromotionsrefused) for that `reason` |
+| Replicas of the range are down | Too few are left to lead | Start them. The last leader first, if its disk is intact |
+
+Do not delete a replica's data, or start one on an empty directory, to get a
+leader: it can win with records missing
+([a replica's disk is lost](lost-replica-disk.md)).
+
+**What it does not report.** A range whose replicas are all down. Nothing is
+left to export the series; watch `up` for the data nodes.
+
+**When it is safe to ignore.** A range that is in service always has a leader.
+One is without on purpose while its data nodes run and its topic is not created
+in metadata yet (`vtopctl meta create-topic`), or during work that stops the
+metadata nodes. A new range has a leader within seconds of being created, and a
+rolling restart that waits for each takeover stays quiet.
+
+**When it clears by itself.** As soon as a replica leads and may serve. It also
+clears when the last replica goes down.
 
 ## VtopPromotionsRefused
 
 **What it means.** The replicas that try to lead this range have refused to
-be promoted, at every check for 10 minutes. The range has no leader: it accepts
-no writes and serves no reads. An ordinary failover refuses a few times and
-settles within seconds.
+be promoted, at every check for 10 minutes. The range has no leader
+([VtopRangeWithoutLeader](#vtoprangewithoutleader)): it accepts no writes and
+serves no reads. An ordinary failover refuses a few times and settles within
+seconds.
 
 **What the node already did.** It refused rather than expose a range that might
 be missing acknowledged records. Nothing is lost by the refusal. It keeps
