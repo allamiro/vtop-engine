@@ -2065,3 +2065,185 @@ fn a_batch_refused_part_way_leaves_the_follower_durable_through_its_tail() {
     follower.apply_append(&append(1, 1)).unwrap();
     assert_eq!(follower.local_committed_offset(), 2);
 }
+
+/// Names the scenario [`child_process_with_refusals`] runs.
+const CHILD_SCENARIO: &str = "VTOP_TEST_REFUSAL_SCENARIO";
+
+/// What a leader logs is judged from a process of its own, because every test
+/// of this one shares its stderr.
+fn leaders_lines_about_refused_appends(scenario: &str) -> Vec<String> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_process_with_refusals", "--nocapture"])
+        .env(CHILD_SCENARIO, scenario)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{scenario}: {stderr}");
+    stderr
+        .lines()
+        .filter(|line| line.contains("refused an append"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn child_process_with_refusals() {
+    match std::env::var(CHILD_SCENARIO).as_deref() {
+        Ok("stale producer") => a_leader_admits_a_stale_producer(),
+        Ok("takeover") => followers_adopt_an_epoch_late(),
+        _ => {}
+    }
+}
+
+/// One record of `epoch` of the producer, written at `fencing_epoch`.
+fn produce_as(
+    broker: &LocalBroker,
+    range: &RangeIdentity,
+    fencing_epoch: u64,
+    epoch: u64,
+    sequence: u64,
+) -> Message {
+    let mut frame = produce_frame(range.clone(), sequence, 1, WireDurability::Quorum);
+    if let Message::ProduceRequest(request) = &mut frame.message {
+        request.fencing_epoch = fencing_epoch;
+        request.producer_epoch = epoch;
+    }
+    broker.handle(Role::Producer, frame).message
+}
+
+/// Follower 2 takes over a v1 range without its producer epoch journal, as a
+/// replica rebuilt by `vtopctl node repair` does, and admits a session that
+/// was already replaced. Follower 1 refuses its record each time it comes.
+fn a_leader_admits_a_stale_producer() {
+    let h = harness();
+    for epoch in [1, 2] {
+        let answer = produce_as(&h.leader, &h.range, FENCING_EPOCH, epoch, 0);
+        assert!(
+            matches!(answer, Message::ProduceResponse(_)),
+            "epoch {epoch}: {answer:?}"
+        );
+    }
+    let refusing = Arc::clone(&h.followers[0]);
+    let promoted = Arc::clone(&h.followers[1]);
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            refusing.local_committed_offset() == 2 && promoted.local_committed_offset() == 2
+        }),
+        "precondition: both followers hold both epochs"
+    );
+    let NetworkHarness {
+        _dirs,
+        _runtime: runtime,
+        _server_abort,
+        range,
+        meta,
+        leader,
+        replica_set,
+        cluster_committed,
+        follower_configs,
+        leader_cert,
+        follower_certs,
+        ..
+    } = h;
+    drop(leader);
+    drop(replica_set);
+
+    let placeholder = tempfile::tempdir().unwrap();
+    let (log, _forgotten) = promoted
+        .swap_storage(
+            open_segment(&placeholder, 0xF2, &range),
+            ProducerEpochJournal::open(placeholder.path().join("placeholder")).unwrap(),
+        )
+        .unwrap();
+    let new_set = Arc::new(
+        NetworkedReplicaSet::start_on_handle_with_memory(
+            runtime.handle().clone(),
+            vec![
+                follower_configs[0].clone(),
+                NetworkFollowerConfig {
+                    node_id: LEADER,
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                    host: None,
+                    server_name: "localhost".to_owned(),
+                },
+            ],
+            material(&leader_cert, &[&follower_certs[0], &follower_certs[1]]),
+            FlowControlConfig::default(),
+            None,
+        )
+        .unwrap(),
+    );
+    let new_leader = Arc::new(
+        LocalBroker::with_replication(
+            log,
+            ProducerEpochJournal::open(placeholder.path().join("epochs")).unwrap(),
+            range.clone(),
+            FENCING_EPOCH,
+            meta,
+            LEADER,
+            Some(cluster_committed),
+            Some(new_set.clone() as Arc<dyn ReplicaSet>),
+        )
+        .unwrap(),
+    );
+    assert!(new_set.reconcile_followers_against(
+        Arc::downgrade(&new_leader) as std::sync::Weak<dyn LeaderLineage>
+    ));
+    assert!(await_within(Duration::from_secs(5), || {
+        new_set.follower_connected(FOLLOWER_1) == Some(true)
+    }));
+
+    for attempt in 0..3 {
+        let answer = produce_as(&new_leader, &range, FENCING_EPOCH, 1, 1);
+        assert!(
+            matches!(answer, Message::Error(_)),
+            "attempt {attempt}: no majority holds it: {answer:?}"
+        );
+    }
+    assert_eq!(refusing.next_offset(), 2, "the stale record was refused");
+}
+
+/// An ordinary epoch change: the leader serves at the new epoch before its
+/// followers have adopted it, and they refuse its appends until they do.
+fn followers_adopt_an_epoch_late() {
+    let h = harness();
+    let _ = produce_ok(&h.leader, h.range.clone(), 0);
+    let epoch = FENCING_EPOCH + 1;
+    h.meta.set(epoch);
+    assert!(h.leader.adopt_fencing_epoch(epoch));
+    let answer = produce_as(&h.leader, &h.range, epoch, 1, 1);
+    assert!(
+        matches!(answer, Message::Error(_)),
+        "no follower has adopted the epoch: {answer:?}"
+    );
+    for follower in &h.followers {
+        assert_eq!(follower.next_offset(), 1, "the append was refused");
+        follower.adopt_fencing_epoch(epoch);
+    }
+    assert_eq!(produce_at(&h.leader, h.range.clone(), epoch, 1), 1);
+}
+
+/// A write that gets no majority because a follower knows a newer epoch of
+/// its producer left no reason in any log: the follower logs no refusal, and
+/// the leader took every `Fenced` for an epoch change (#727).
+#[test]
+fn a_leader_says_why_a_follower_refuses_a_stale_producer() {
+    let lines = leaders_lines_about_refused_appends("stale producer");
+    assert_eq!(lines.len(), 1, "one line for three refusals: {lines:?}");
+    for part in [
+        FOLLOWER_1.to_string(),
+        format!("events.v1/{}", range_identity().range_id),
+        format!("producer {PRODUCER} epoch 1 is fenced"),
+        "epoch 2".to_owned(),
+    ] {
+        assert!(lines[0].contains(&part), "{part}: {lines:?}");
+    }
+}
+
+#[test]
+fn a_leader_logs_no_refusal_while_followers_adopt_a_new_epoch() {
+    assert_eq!(
+        leaders_lines_about_refused_appends("takeover"),
+        Vec::<String>::new()
+    );
+}
