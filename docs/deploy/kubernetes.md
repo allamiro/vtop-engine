@@ -84,6 +84,10 @@ shows how to mint them (ECDSA P-256).
     On a cold install the first pods often restart once or twice: a node exits
     if a peer's name does not resolve yet. It settles; do not loosen the probes.
 
+    Later on, a metadata pod that restarts again and again usually has a full
+    volume: the node ends when it cannot write, and the kubelet starts it again
+    ([VtopMetaRaftStopped](../operate/runbooks.md#vtopmetaraftstopped)).
+
 3. **Bootstrap the metadata group once.** Forward a specific pod, not the
    Service, because each pod's certificate names only its own FQDN:
 

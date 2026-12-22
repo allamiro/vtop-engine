@@ -264,6 +264,25 @@ impl ReplicaPeerHandler for LeaderSegmentTransferHandler {
     ) -> Result<Vec<SealedSegmentEntry>, (ErrorCode, String)> {
         self.check_range(range)?;
         self.check_fencing(fencing_epoch)?;
+        // While this leader waits for its disk it answers that its history is
+        // unknown, and a repair takes that for a legal answer: it would
+        // install the records without a history, and the repaired replica
+        // could prove none of them (#727 review). Every repair lists before
+        // it transfers, and again after it read the history. This leader
+        // writes its journal only when its epoch changes or its log is cut,
+        // so one that listed at this epoch does not start to wait before the
+        // second listing, which is fenced at the same epoch.
+        if self.broker.retry_epoch_history_write() {
+            return Err((
+                ErrorCode::Storage,
+                "this leader waits for its own disk: a write to its epoch history was refused, \
+                 so it cannot say yet which leader wrote its records, and a replica repaired \
+                 from it now could not either. Nothing was copied. Free space on this leader's \
+                 data directory, wait until it logs that its epoch history is written, then \
+                 run the same repair again (#727)"
+                    .to_owned(),
+            ));
+        }
         let storage_error = |problem: vtop_log::LogError| {
             (
                 ErrorCode::Storage,

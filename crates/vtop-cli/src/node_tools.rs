@@ -613,30 +613,13 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
             // The repair writes a range into a local directory from another
             // node: who ran it, from where, into what, and how it ended
             // (#694). The serving leader records its side.
-            let mut event = vtop_observe::audit::AuditEvent::new(
-                vtop_observe::audit::Action::NodeRepair,
-                vtop_observe::audit::Stage::Local,
-                vtop_observe::audit::Actor::local(),
-                vtop_observe::audit::Target::new("range", range),
-                match &repaired {
-                    Ok(0) => vtop_observe::audit::Outcome::Success,
-                    _ => vtop_observe::audit::Outcome::Failure,
-                },
-            )
-            .param("side", "client")
-            .param("from", from)
-            .param("into", into.display())
-            .param("fencing_epoch", fencing_epoch)
-            .param("seal_tail", seal_tail);
-            match &repaired {
-                Err(error) => event = event.reason(error),
-                Ok(code) if *code != 0 => {
-                    event = event.reason(format!("the repair exited {code}"));
-                }
-                Ok(_) => {}
-            }
+            let event = repair_record(range, &repaired)
+                .param("from", from)
+                .param("into", into.display())
+                .param("fencing_epoch", fencing_epoch)
+                .param("seal_tail", seal_tail);
             crate::audit::record_best_effort(&event);
-            repaired
+            repaired.map(|copy| copy.exit_code())
         }
         NodeCommand::PromoteUnproven {
             meta_config,
@@ -960,14 +943,14 @@ fn reconfigure_range(
 /// recognise, a destination someone else left `.vtop-repair-notes` in would
 /// pass as empty and be repaired over. The exemption exists for bookkeeping
 /// this command is known to have created, so it should name exactly that.
-const OWNER_MARKER: &str = ".vtop-repair-owned";
+const OWNER_MARKER: &str = vtop_log::REPAIR_OWNER_MARKER;
 /// DEFINED BY THE LOG, not by this command. Every opener enforces it —
 /// `SegmentSet::open_in` and `adopt_in` both refuse — so a condemned directory
 /// cannot be served by a node that was merely restarted, which is what a
 /// supervisor or a rescheduled pod does without asking anyone. Repair writes
 /// the verdict; it does not own it.
 const DIVERGED_MARKER: &str = vtop_log::CONDEMNED_MARKER;
-const LOCK_FILE: &str = ".vtop-repair-lock";
+const LOCK_FILE: &str = vtop_log::REPAIR_LOCK_FILE;
 
 /// Whether a destination holds anything other than repair's own bookkeeping.
 ///
@@ -1004,6 +987,59 @@ fn directory_is_occupied(into: &Path, entries: std::fs::ReadDir) -> Result<bool,
     Ok(false)
 }
 
+/// Refuse a destination that already has a tail, and say what it holds.
+///
+/// With segments beside the tail an earlier repair finished. Without any, no
+/// repair ever copied a record into it: adoption needs a sealed segment. A data
+/// node of an earlier release, started on a directory whose repair had failed
+/// early, created an empty range there, and calling that "repaired" would send
+/// the operator back to a replica that holds nothing (#727).
+fn refuse_an_adopted_range(into: &Path) -> Result<(), String> {
+    let mut tail = None;
+    let mut sealed = false;
+    let unreadable = |error: std::io::Error| format!("read {}: {error}", into.display());
+    for entry in std::fs::read_dir(into).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some("active") => tail = Some(path),
+            Some("segment") => sealed = true,
+            _ => {}
+        }
+    }
+    let Some(tail) = tail else {
+        return Ok(());
+    };
+    let first = format!("{}.active", vtop_log::segment_stem(0));
+    if !sealed && tail.file_name().is_some_and(|name| *name == *first) {
+        return Err(format!(
+            "no repair copied anything into {}: it holds only {}, the first segment of a range \
+             that began empty. A data node creates that when it is started on a directory whose \
+             repair failed early. Stop the node if it runs on this directory, and do not start it \
+             there again: it counts in elections as a replica that never held a record. Run the \
+             repair into another new, empty directory, with --seal-tail.",
+            into.display(),
+            tail.display()
+        ));
+    }
+    Err(format!(
+        "{} was repaired already — it holds an adopted range with an active segment at \
+         {}, and running repair again would re-seed a range that may be live. If the \
+         node refuses to start on this directory because of a quarantined artifact, that \
+         repair was cut short while it wrote this segment: nothing is lost on the \
+         source, so repair again into another new, empty directory. If a gap was \
+         reported, another repair over this directory cannot close it: those \
+         records are in the source's active segment, which never transfers. If that \
+         repair ran with --seal-tail, start the replica against this directory and let \
+         it catch up; if it is then refused for a base-offset mismatch, the gap was too \
+         large to catch up. In that case, and whenever that repair ran without \
+         --seal-tail, run a fresh repair into an EMPTY directory with --seal-tail, \
+         which seals the leader's tail so the copy reaches its position (#306). A copy \
+         made without it may miss records this replica acknowledged.",
+        into.display(),
+        tail.display()
+    ))
+}
+
 /// Write the divergence verdict so it survives losing the host.
 ///
 /// FSYNCED, file and parent directory both. `write` returning says the page
@@ -1017,17 +1053,19 @@ fn directory_is_occupied(into: &Path, entries: std::fs::ReadDir) -> Result<bool,
 /// power loss during a storage incident is not an exotic pairing — it is the
 /// same class of event that produced the divergence.
 fn record_divergence(diverged: &Path, detail: &str) -> std::io::Result<()> {
+    write_durably(diverged, detail.as_bytes())
+}
+
+fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let mut file = std::fs::File::create(diverged)?;
-    file.write_all(detail.as_bytes())?;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     // The DIRECTORY ENTRY needs its own sync: the contents can be durable while
     // the name pointing at them is not, which loses the file just as
     // completely.
-    let parent = diverged
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty());
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::File::open(parent)?.sync_all()?;
     }
@@ -1109,7 +1147,7 @@ async fn repair(
     seal_tail: bool,
     timeout: Duration,
     json: bool,
-) -> Result<i32, String> {
+) -> Result<RepairedCopy, String> {
     let source = config
         .replicas
         .iter()
@@ -1235,34 +1273,13 @@ async fn repair(
     // empty directory with --seal-tail, which moves the sealed prefix to the
     // leader's position first (#306).
     if marker.exists() {
-        let adopted = std::fs::read_dir(into)
-            .map_err(|error| format!("read {}: {error}", into.display()))?
-            .filter_map(Result::ok)
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.ends_with(".active"))
-            });
-        if let Some(entry) = adopted {
-            return Err(format!(
-                "{} was repaired already — it holds an adopted range with an active segment at \
-                 {}, so this repair finished and running it again would re-seed a live range. If \
-                 a gap was reported, another repair over this directory cannot close it: those \
-                 records are in the source's active segment, which never transfers. Start the \
-                 replica against this directory and let it catch up. If it is refused for a \
-                 base-offset mismatch then the gap was too large to catch up, and the remedy is \
-                 a fresh repair into an EMPTY directory with --seal-tail, which seals the \
-                 leader's tail so the transferred prefix reaches its position (#306).",
-                into.display(),
-                entry.path().display()
-            ));
-        }
+        refuse_an_adopted_range(into)?;
     }
     // Written BEFORE any bytes land, so an interruption at any point after this
     // leaves a directory a retry recognises. Writing it afterwards would make
-    // the very failures worth resuming from unresumable.
-    std::fs::write(&marker, b"vtop repair destination\n")
+    // the very failures worth resuming from unresumable. Synced, because a data
+    // node refuses to create an empty range beside it (#727).
+    write_durably(&marker, b"vtop repair destination\n")
         .map_err(|error| format!("mark {} as repair-owned: {error}", into.display()))?;
 
     let material = {
@@ -1403,9 +1420,9 @@ async fn repair(
         .await
         .map_err(|error| {
             format!(
-                "the source no longer serves epoch {fencing_epoch} ({error}); the fetched \
-                 history cannot be trusted to describe the transferred bytes — repair again \
-                 once the source is stable"
+                "the source refused to confirm that it still serves epoch {fencing_epoch}: \
+                 {error}. Without that, the fetched history cannot be trusted to describe the \
+                 transferred bytes; repair again once the source is stable"
             )
         })?;
     // The proof listing's contents beyond the proof itself are deliberately
@@ -1556,14 +1573,14 @@ async fn repair(
             } else {
                 eprintln!("warning: {message}");
                 eprintln!(
-                    "The directory is repaired and servable. Do NOT repair it again — that would \
-                     re-download an intact prefix. Read {from}'s offset with `vtopctl node \
-                     status` and compare it against {next_offset}, or start the replica: if the \
-                     gap is too large it is refused for a base-offset mismatch rather than \
-                     serving records it does not have."
+                    "{}",
+                    after_an_unmeasured_repair(&from.to_string(), next_offset, seal_tail)
                 );
             }
-            return Ok(2);
+            return Ok(RepairedCopy {
+                next_offset,
+                gap: None,
+            });
         }
     };
     let gap = match remaining_gap(source_tip, next_offset) {
@@ -1611,32 +1628,108 @@ async fn repair(
         println!("  tail begins at offset: {next_offset}");
         println!("  source is at offset  : {source_tip}");
         println!("  remaining gap        : {gap} record(s)");
-        if gap == 0 {
-            println!("start the replica against this directory to resume replication");
-        } else {
-            println!(
-                "\nThe {gap} record(s) between this prefix and {from}'s current position are in \
-                 its ACTIVE segment, which does not transfer — a tail is still being appended to, \
-                 so its bytes can be superseded by a truncation mid-copy. They must be replayed \
-                 from the leader's retransmission buffer when the replica starts, and that buffer \
-                 is bounded (8 MiB by default). If the gap exceeds it the replica will be refused \
-                 for a base-offset mismatch and this repair will not have been enough.{}",
-                if seal_tail {
-                    "\nThe tail WAS sealed for this repair, so these records arrived after the \
-                     seal. Starting the replica lets it replay them from the leader; if the gap \
-                     exceeds the retransmission buffer, run a FRESH repair into an empty \
-                     directory with --seal-tail — this directory is adopted now, and a second \
-                     repair over it is refused."
-                } else {
-                    "\nRe-running with --seal-tail into an empty directory would seal the tail \
-                     first, so the transferred prefix reaches the leader's position (#306)."
-                }
-            );
+        println!("{}", after_a_repair(&from.to_string(), gap, seal_tail));
+    }
+    Ok(RepairedCopy {
+        next_offset,
+        gap: Some(gap),
+    })
+}
+
+/// A repair that ended with a range in its destination.
+struct RepairedCopy {
+    next_offset: u64,
+    /// How many records the source was ahead when the copy was done; `None`
+    /// when its offset could not be read.
+    gap: Option<u64>,
+}
+
+impl RepairedCopy {
+    /// NON-ZERO when a gap remains. A script must not read "the transfer
+    /// succeeded" as "the replica is back", and a human should have to look.
+    fn exit_code(&self) -> i32 {
+        match self.gap {
+            Some(0) => 0,
+            Some(_) => 1,
+            None => 2,
         }
     }
-    // NON-ZERO when a gap remains. A script must not read "the transfer
-    // succeeded" as "the replica is back", and a human should have to look.
-    Ok(i32::from(gap > 0))
+}
+
+/// The client's audit record of a repair, by what happened and not by the exit
+/// status: a copy that is done is a success, and says how far behind the
+/// source it was. Under load that is seldom zero (#727).
+fn repair_record(
+    range: Option<String>,
+    repaired: &Result<RepairedCopy, String>,
+) -> vtop_observe::audit::AuditEvent {
+    use vtop_observe::audit::{Action, Actor, AuditEvent, Outcome, Stage, Target};
+    let record = |outcome| {
+        AuditEvent::new(
+            Action::NodeRepair,
+            Stage::Local,
+            Actor::local(),
+            Target::new("range", range),
+            outcome,
+        )
+        .param("side", "client")
+    };
+    match repaired {
+        Ok(copy) => record(Outcome::Success)
+            .after("next_offset", copy.next_offset)
+            .after("remaining_gap", copy.gap),
+        Err(error) => record(Outcome::Failure).reason(error),
+    }
+}
+
+/// What an operator should do with a copy that ends `gap` records before the
+/// leader. With `--seal-tail` those records were written after the copy was
+/// taken. Without it they can be ones this replica acknowledged before it was
+/// rebuilt. Started from such a copy it counts in elections as if it had never
+/// held them (#727), so nothing here may tell the operator to do that.
+fn after_a_repair(from: &str, gap: u64, seal_tail: bool) -> String {
+    match (gap, seal_tail) {
+        // The replica was stopped, so it acknowledged nothing after this copy
+        // was made, and the leader holds nothing that the copy lacks.
+        (0, _) => "start the replica against this directory to resume replication".to_string(),
+        (gap, true) => format!(
+            "\nThe {gap} record(s) between this prefix and {from}'s current position are in its \
+             ACTIVE segment, which does not transfer — a tail is still being appended to, so its \
+             bytes can be superseded by a truncation mid-copy. The tail WAS sealed for this \
+             repair, so these records arrived after the seal. Starting the replica lets it \
+             replay them from the leader's retransmission buffer, which is bounded (8 MiB by \
+             default). If the gap exceeds it the replica is refused for a base-offset mismatch: \
+             run a FRESH repair into an empty directory with --seal-tail — this directory is \
+             adopted now, and a second repair over it is refused."
+        ),
+        (gap, false) => format!(
+            "\nwarning: this copy ends {gap} record(s) before {from}'s current position, and may \
+             miss records this replica acknowledged. They are in the leader's ACTIVE segment, \
+             which does not transfer. Do not put a replica back into service from this copy: it \
+             would count in elections as if it had never held them. Run a fresh repair with \
+             --seal-tail into an empty directory; it seals the tail first, so the copy reaches \
+             the leader's position (#306)."
+        ),
+    }
+}
+
+/// The same advice when the leader's offset could not be read afterwards, so
+/// that how much the copy lacks is unknown.
+fn after_an_unmeasured_repair(from: &str, next_offset: u64, seal_tail: bool) -> String {
+    if seal_tail {
+        format!(
+            "The directory is repaired and servable. Do NOT repair it again — that would \
+             re-download an intact prefix. Read {from}'s offset with `vtopctl node status` and \
+             compare it against {next_offset}, or start the replica: if the gap is too large it \
+             is refused for a base-offset mismatch rather than serving records it does not have."
+        )
+    } else {
+        format!(
+            "The copy is intact and ends at offset {next_offset}, but the tail was not sealed, so \
+             it may miss records this replica acknowledged. Do not put a replica back into \
+             service from it: run a fresh repair with --seal-tail into an empty directory."
+        )
+    }
 }
 
 fn common_config_hint() -> &'static str {
@@ -1668,6 +1761,40 @@ fn empty_history_warning(from: &str, transferred_end: Option<u64>) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #727: a replica started from a copy that stops short of what it once
+    /// acknowledged can help elect a leader that lacks those records. Only
+    /// `--seal-tail` makes the copy reach them, so without it the command
+    /// must not send the operator on to starting the node.
+    #[test]
+    fn a_repair_without_seal_tail_warns_and_does_not_say_to_start_the_node() {
+        for advice in [
+            after_a_repair("leader", 7, false),
+            after_an_unmeasured_repair("leader", 40, false),
+        ] {
+            assert!(
+                advice.contains("may miss records this replica acknowledged"),
+                "{advice}"
+            );
+            assert!(
+                advice.contains("a fresh repair with --seal-tail into an empty directory"),
+                "{advice}"
+            );
+            assert!(!advice.to_lowercase().contains("start"), "{advice}");
+        }
+        for advice in [
+            after_a_repair("leader", 0, true),
+            // It reaches the leader's last record, so it lacks nothing.
+            after_a_repair("leader", 0, false),
+            after_a_repair("leader", 7, true),
+            after_an_unmeasured_repair("leader", 40, true),
+        ] {
+            assert!(
+                advice.to_lowercase().contains("start") && !advice.contains("may miss"),
+                "{advice}"
+            );
+        }
+    }
 
     /// #240 (review): a node listed twice is refused, so a set is one entry
     /// per replica before anything is asked of it.
@@ -1971,6 +2098,58 @@ replicas: []
             occupied(dir.path()),
             "a sealed segment is somebody's history and must block an unmarked repair"
         );
+    }
+
+    /// #727: a copy that is done was recorded as a failure whenever the
+    /// leader had taken a record meanwhile. The exit status still says so.
+    #[test]
+    fn a_finished_copy_is_audited_as_a_success_with_the_records_still_to_catch_up() {
+        use vtop_observe::audit::Outcome;
+        for (gap, exit_code) in [(Some(0), 0), (Some(3), 1), (None, 2)] {
+            let copy = RepairedCopy {
+                next_offset: 40,
+                gap,
+            };
+            assert_eq!(copy.exit_code(), exit_code);
+            let record = repair_record(None, &Ok(copy));
+            assert_eq!(record.outcome, Outcome::Success, "{gap:?}");
+            assert_eq!(record.reason, None);
+            assert_eq!(record.after["next_offset"], 40);
+            assert_eq!(record.after["remaining_gap"], serde_json::json!(gap));
+        }
+        let record = repair_record(None, &Err("transfer from the leader: refused".to_owned()));
+        assert_eq!(record.outcome, Outcome::Failure);
+        assert!(record.reason.is_some_and(|why| why.contains("refused")));
+        assert!(record.after.is_empty());
+    }
+
+    /// #727: a second repair must not call a directory repaired when no
+    /// repair copied anything into it.
+    #[test]
+    fn a_tail_without_a_copied_segment_is_not_called_a_finished_repair() {
+        let answer = |files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for file in files {
+                std::fs::write(dir.path().join(file), b"").unwrap();
+            }
+            refuse_an_adopted_range(dir.path())
+        };
+        const FIRST: &str = "range-00000000000000000000.active";
+        const LATER: &str = "range-00000000000000000040.active";
+        const COPIED: &str = "range-00000000000000000000.segment";
+
+        // Nothing yet, or a transfer cut short: the repair goes on.
+        assert_eq!(answer(&[OWNER_MARKER, LOCK_FILE]), Ok(()));
+        assert_eq!(answer(&[OWNER_MARKER, LOCK_FILE, COPIED]), Ok(()));
+
+        let empty = answer(&[OWNER_MARKER, LOCK_FILE, FIRST, "epochs"]).unwrap_err();
+        assert!(empty.contains("no repair copied anything"), "{empty}");
+        assert!(!empty.contains("repaired already"), "{empty}");
+        // Retention may since have removed every segment that was copied.
+        for finished in [&[OWNER_MARKER, COPIED, LATER][..], &[OWNER_MARKER, LATER]] {
+            let refusal = answer(finished).unwrap_err();
+            assert!(refusal.contains("was repaired already"), "{refusal}");
+        }
     }
 
     /// The verdict is on the disk, not merely in the page cache.

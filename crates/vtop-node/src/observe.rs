@@ -1080,6 +1080,7 @@ pub struct BrokerCollector {
     lease_active: IntGaugeVec,
     boundary_pending: IntGaugeVec,
     epoch_history_broken: IntGaugeVec,
+    epoch_history_write_pending: IntGaugeVec,
 
     follower_gauges: FollowerGauges,
     retention: RetentionGauges,
@@ -1160,9 +1161,16 @@ impl BrokerCollector {
             )?,
             epoch_history_broken: gauge_vec(
                 "broker_epoch_history_broken",
-                "1 while this replica's epoch history is broken: a journal write failed (a full \
-                 disk, say), so it answers every fence with no history and gets no replication \
-                 session until `vtopctl node repair` (#881)",
+                "1 while this replica's epoch history is broken and may have a hole: it answers \
+                 every fence with no history and gets no replication session until \
+                 `vtopctl node repair` (#881)",
+                &["topic", "range"],
+            )?,
+            epoch_history_write_pending: gauge_vec(
+                "broker_epoch_history_write_pending",
+                "1 while the disk refuses a write to this replica's epoch history (a full disk, \
+                 say): the replica takes no record and gives no vote until the write succeeds, \
+                 and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
             follower_gauges: FollowerGauges::new()?,
@@ -1277,6 +1285,7 @@ impl BrokerCollector {
             &self.held_fencing_epoch,
             &self.boundary_pending,
             &self.epoch_history_broken,
+            &self.epoch_history_write_pending,
             &self.meta_fencing_epoch,
             &self.lease_active,
             &self.group_commit_last_batch_records,
@@ -1332,6 +1341,9 @@ impl BrokerCollector {
         self.epoch_history_broken
             .with_label_values(&range)
             .set(i64::from(self.broker.epoch_history_broken()));
+        self.epoch_history_write_pending
+            .with_label_values(&range)
+            .set(i64::from(self.broker.epoch_history_write_pending()));
         let held = self.broker.held_fencing_epoch();
         self.held_fencing_epoch
             .with_label_values(&range)
@@ -1489,6 +1501,7 @@ pub struct FollowerCollector {
     meta_fencing_epoch: IntGaugeVec,
     online: IntGaugeVec,
     epoch_history_broken: IntGaugeVec,
+    epoch_history_write_pending: IntGaugeVec,
     retention: RetentionGauges,
     /// Refresh and read-out under one lock, as in `CandidateCollector`: an
     /// overlapping scrape that read no retention snapshot must not reset the
@@ -1530,9 +1543,16 @@ impl FollowerCollector {
             )?,
             epoch_history_broken: gauge_vec(
                 "broker_epoch_history_broken",
-                "1 while this replica's epoch history is broken: a journal write failed (a full \
-                 disk, say), so it answers every fence with no history and gets no replication \
-                 session until `vtopctl node repair` (#881)",
+                "1 while this replica's epoch history is broken and may have a hole: it answers \
+                 every fence with no history and gets no replication session until \
+                 `vtopctl node repair` (#881)",
+                &["topic", "range"],
+            )?,
+            epoch_history_write_pending: gauge_vec(
+                "broker_epoch_history_write_pending",
+                "1 while the disk refuses a write to this replica's epoch history (a full disk, \
+                 say): the replica takes no record and gives no vote until the write succeeds, \
+                 and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
             retention: RetentionGauges::new()?,
@@ -1548,6 +1568,7 @@ impl FollowerCollector {
             &self.meta_fencing_epoch,
             &self.online,
             &self.epoch_history_broken,
+            &self.epoch_history_write_pending,
         ];
         members.extend(self.retention.members());
         members
@@ -1579,6 +1600,9 @@ impl FollowerCollector {
         self.epoch_history_broken
             .with_label_values(&range)
             .set(i64::from(self.follower.epoch_history_broken()));
+        self.epoch_history_write_pending
+            .with_label_values(&range)
+            .set(i64::from(self.follower.epoch_history_write_pending()));
         self.retention
             .refresh(&range, self.follower.retention_stats().snapshot());
         self.retention.refresh_log_start(
@@ -1660,6 +1684,12 @@ pub trait ReplicaObservation: Send + Sync {
     /// on one that does not. Atomic loads, so never blocks.
     fn follower_links(&self) -> Vec<FollowerLink> {
         Vec::new()
+    }
+
+    /// Whether a write to the replica's epoch history waits for the disk
+    /// (#727), read as [`Self::epoch_history_broken`] is.
+    fn epoch_history_write_pending(&self) -> Option<bool> {
+        None
     }
 
     /// Everything the authorization gauges are derived from, AS ONE
@@ -1755,6 +1785,10 @@ impl ReplicaObservation for LocalBroker {
     fn follower_links(&self) -> Vec<FollowerLink> {
         Self::follower_links(self)
     }
+
+    fn epoch_history_write_pending(&self) -> Option<bool> {
+        Some(Self::epoch_history_write_pending(self))
+    }
 }
 
 impl ReplicaObservation for InProcessFollower {
@@ -1788,6 +1822,10 @@ impl ReplicaObservation for InProcessFollower {
 
     fn epoch_history_broken(&self) -> Option<bool> {
         Some(Self::epoch_history_broken(self))
+    }
+
+    fn epoch_history_write_pending(&self) -> Option<bool> {
+        Some(Self::epoch_history_write_pending(self))
     }
 }
 
@@ -1834,6 +1872,7 @@ pub struct CandidateCollector {
     boundary_pending: IntGaugeVec,
     epoch_history_broken: IntGaugeVec,
     follower_gauges: FollowerGauges,
+    epoch_history_write_pending: IntGaugeVec,
     retention: RetentionGauges,
     /// Serializes refresh-plus-collect (#411 review): the coherent-pair
     /// guarantee on `leading`/`lease_active` holds within one refresh, but
@@ -1902,9 +1941,16 @@ impl CandidateCollector {
             )?,
             epoch_history_broken: gauge_vec(
                 "broker_epoch_history_broken",
-                "1 while this replica's epoch history is broken: a journal write failed (a full \
-                 disk, say), so it answers every fence with no history and gets no replication \
-                 session until `vtopctl node repair` (#881)",
+                "1 while this replica's epoch history is broken and may have a hole: it answers \
+                 every fence with no history and gets no replication session until \
+                 `vtopctl node repair` (#881)",
+                &["topic", "range"],
+            )?,
+            epoch_history_write_pending: gauge_vec(
+                "broker_epoch_history_write_pending",
+                "1 while the disk refuses a write to this replica's epoch history (a full disk, \
+                 say): the replica takes no record and gives no vote until the write succeeds, \
+                 and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
             follower_gauges: FollowerGauges::new()?,
@@ -1924,6 +1970,7 @@ impl CandidateCollector {
             &self.leading,
             &self.boundary_pending,
             &self.epoch_history_broken,
+            &self.epoch_history_write_pending,
         ];
         members.extend(self.follower_gauges.members());
         members.extend(self.retention.members());
@@ -1958,6 +2005,11 @@ impl CandidateCollector {
             self.epoch_history_broken
                 .with_label_values(&range)
                 .set(i64::from(broken));
+        }
+        if let Some(pending) = self.view.epoch_history_write_pending() {
+            self.epoch_history_write_pending
+                .with_label_values(&range)
+                .set(i64::from(pending));
         }
         // ONE observation of the role rather than an ownership question
         // followed by three answers, so a transition cannot land in the middle
@@ -3774,19 +3826,15 @@ mod tests {
         );
     }
 
-    /// #881: a replica whose epoch history broke (here: a full disk at the
-    /// journal write that records its next epoch) exports it, so the alert
-    /// can name the replica that will get no session until it is repaired.
-    #[test]
-    fn a_broken_epoch_history_is_exported() {
-        use vtop_log::sim::{FaultPlan, SimStorage};
+    /// A broker over `disk` at `/journal`, and what its exporter says.
+    fn scraped_over(
+        disk: &vtop_log::sim::SimStorage,
+    ) -> (tempfile::TempDir, Arc<LocalBroker>, Registry) {
         let dir = tempfile::tempdir().unwrap();
         let broker = Arc::new(open_broker(dir.path()));
-        let sim = SimStorage::new();
-        sim.create_dir_all(std::path::Path::new("/journal"));
         broker.set_fencing_epoch_journal(
             vtop_broker::fencing_epochs::FencingEpochJournal::open_in(
-                &sim.env(0x881),
+                &disk.env(0x881),
                 "/journal/fencing-epochs",
             )
             .unwrap(),
@@ -3797,59 +3845,100 @@ mod tests {
                 BrokerCollector::new(Arc::clone(&broker), None, Vec::new()).unwrap(),
             ))
             .unwrap();
-        let series = r#"vtop_broker_epoch_history_broken{range="00000000-0000-0000-0000-000000000007",topic="telemetry"}"#;
-        let text = scrape(&registry);
-        assert!(text.contains(&format!("{series} 0")), "{text}");
-
-        sim.set_fault(FaultPlan::FailOpsFrom {
-            op: sim.op_count(),
-            kind: std::io::ErrorKind::StorageFull,
-        });
-        broker.adopt_fencing_epoch(5);
-        assert!(broker.epoch_history_broken());
-        let text = scrape(&registry);
-        assert!(text.contains(&format!("{series} 1")), "{text}");
+        (dir, broker, registry)
     }
 
-    /// #881 follow-up: the break survives a restart, so the gauge does too.
-    #[test]
-    fn a_broken_epoch_history_is_still_exported_after_a_restart() {
-        use vtop_log::sim::{FaultPlan, SimStorage};
-        let sim = SimStorage::new();
-        sim.create_dir_all(std::path::Path::new("/journal"));
-        let env = sim.env(0x882);
-        let journal = || {
-            vtop_broker::fencing_epochs::FencingEpochJournal::open_in(
-                &env,
-                "/journal/fencing-epochs",
-            )
-            .unwrap()
-        };
-        let series = r#"vtop_broker_epoch_history_broken{range="00000000-0000-0000-0000-000000000007",topic="telemetry"}"#;
+    const HISTORY_BROKEN: &str = r#"vtop_broker_epoch_history_broken{range="00000000-0000-0000-0000-000000000007",topic="telemetry"}"#;
+    const HISTORY_PENDING: &str = r#"vtop_broker_epoch_history_write_pending{range="00000000-0000-0000-0000-000000000007",topic="telemetry"}"#;
 
-        let dir = tempfile::tempdir().unwrap();
-        let broker = open_broker(dir.path());
-        broker.set_fencing_epoch_journal(journal());
-        sim.set_fault(FaultPlan::FailOp {
-            op: sim.op_count(),
+    /// #881: a replica whose epoch history is broken (here: marked so by an
+    /// earlier run, whatever release that was) exports it, so the alert can
+    /// name the replica that gets no session until it is repaired.
+    #[test]
+    fn a_broken_epoch_history_is_exported() {
+        let disk = vtop_log::sim::SimStorage::new();
+        disk.create_dir_all(std::path::Path::new("/journal"));
+        let (_dir, _, registry) = scraped_over(&disk);
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{HISTORY_BROKEN} 0")), "{text}");
+        assert!(text.contains(&format!("{HISTORY_PENDING} 0")), "{text}");
+
+        {
+            use std::io::Write;
+            use vtop_log::env::OpenMode;
+            let mut mark = disk
+                .env(0x882)
+                .storage
+                .open(
+                    std::path::Path::new("/journal/fencing-epochs.broken"),
+                    OpenMode::CreateAppend,
+                )
+                .unwrap();
+            mark.write_all(b"recording an epoch start: no space left on device")
+                .unwrap();
+            mark.sync_data().unwrap();
+        }
+        let (_dir, broker, registry) = scraped_over(&disk);
+        assert!(broker.epoch_history_broken());
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{HISTORY_BROKEN} 1")), "{text}");
+        assert!(text.contains(&format!("{HISTORY_PENDING} 0")), "{text}");
+    }
+
+    /// #727: a write the disk refuses is exported while it waits, as
+    /// something other than a break: it asks for space, not for a repair.
+    #[test]
+    fn an_epoch_history_write_that_waits_for_the_disk_is_exported_until_it_is_done() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let disk = SimStorage::new();
+        disk.create_dir_all(std::path::Path::new("/journal"));
+        let (_dir, broker, registry) = scraped_over(&disk);
+
+        disk.set_fault(FaultPlan::FailOpsFrom {
+            op: disk.op_count(),
             kind: std::io::ErrorKind::StorageFull,
         });
         broker.adopt_fencing_epoch(5);
-        assert!(broker.epoch_history_broken());
-        drop(broker);
-
-        // The restarted node: a fresh broker over the same journal.
-        let dir = tempfile::tempdir().unwrap();
-        let broker = Arc::new(open_broker(dir.path()));
-        broker.set_fencing_epoch_journal(journal());
-        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
-        registry
-            .register(Box::new(
-                BrokerCollector::new(Arc::clone(&broker), None, Vec::new()).unwrap(),
-            ))
-            .unwrap();
         let text = scrape(&registry);
-        assert!(text.contains(&format!("{series} 1")), "{text}");
+        assert!(text.contains(&format!("{HISTORY_PENDING} 1")), "{text}");
+        assert!(text.contains(&format!("{HISTORY_BROKEN} 0")), "{text}");
+
+        disk.set_fault(FaultPlan::None);
+        // What the lease watcher does on every poll.
+        broker.adopt_fencing_epoch(5);
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{HISTORY_PENDING} 0")), "{text}");
+        assert!(text.contains(&format!("{HISTORY_BROKEN} 0")), "{text}");
+    }
+
+    /// A leader nobody writes to gets no request that would retry the write,
+    /// so its node does: the gauge, and the alert on it, clear by themselves
+    /// once there is room (#727 review).
+    #[tokio::test]
+    async fn an_idle_leader_clears_the_pending_write_by_itself() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let disk = SimStorage::new();
+        disk.create_dir_all(std::path::Path::new("/journal"));
+        let (_dir, broker, registry) = scraped_over(&disk);
+        crate::data_node::retry_history_writes(&broker);
+
+        disk.set_fault(FaultPlan::FailOpsFrom {
+            op: disk.op_count(),
+            kind: std::io::ErrorKind::StorageFull,
+        });
+        broker.adopt_fencing_epoch(5);
+        let text = scrape(&registry);
+        assert!(text.contains(&format!("{HISTORY_PENDING} 1")), "{text}");
+
+        disk.set_fault(FaultPlan::None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !scrape(&registry).contains(&format!("{HISTORY_PENDING} 0")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "there is room and an idle leader still waits"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// The one that matters most: after a steal, metadata's lease is live for

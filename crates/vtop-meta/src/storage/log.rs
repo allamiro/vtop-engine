@@ -13,6 +13,16 @@
 //! an error, never silently repaired. A tear always leaves a strict byte
 //! prefix of real frames, so nothing outside that policy can be crash
 //! fallout.
+//!
+//! What an open log holds is on the disk (#727): the open syncs the tail
+//! chunk and the directory, and an append that fails cuts its entries back
+//! out. One case is left. When an fsync fails (an I/O error, or space that a
+//! network or thin-provisioned volume promised and does not have) and the
+//! entries are not cut out either - the cut fails too, or the process that
+//! wrote them is v0.12.1 or older - a restart without a reboot reads them
+//! from the page cache, and its fsync can succeed without writing them. A
+//! power loss after that takes them away. A disk that is simply full refuses
+//! the write itself and is not affected.
 
 use super::{corrupt, io_error, MetaStoreError, MetaStoreResult};
 use crate::command::MetadataCommand;
@@ -492,7 +502,33 @@ impl MetaLog {
             let is_last = ordinal + 1 == total;
             log.recover_chunk(&path, name_first_index, &mut expected_index, is_last)?;
         }
+        log.make_durable()?;
         Ok(log)
+    }
+
+    /// Put on the disk what this open found, before anyone counts it (#727).
+    ///
+    /// A process killed between a write and its fsync leaves entries that
+    /// read back from the page cache and are not on the disk. This voter
+    /// would report them as held, and lose them in a power loss. Only the
+    /// tail chunk can hold any: an append syncs a chunk before it starts the
+    /// next. The directory is synced for the same reason: a chunk's name, or
+    /// the rename of a file `write_atomic` published beside it, may not be on
+    /// the disk yet either.
+    ///
+    /// Two fsyncs per open, of at most one chunk, and nothing to write after
+    /// an orderly stop. A snapshot install opens the log again, so it pays
+    /// them too. Entries a failed fsync left behind are the exception the
+    /// module comment describes.
+    fn make_durable(&self) -> MetaStoreResult<()> {
+        if let Some(tail) = self.chunks.last() {
+            self.env
+                .storage
+                .open(&tail.path, OpenMode::ReadWrite)
+                .and_then(|mut file| file.sync_data())
+                .map_err(|source| io_error(&tail.path, source))?;
+        }
+        self.sync_dir()
     }
 
     fn recover_chunk(
@@ -781,6 +817,19 @@ impl MetaLog {
         })();
         if let Err(source) = result {
             self.poisoned = true;
+            // Take the refused entries back out (#727). After a failed fsync
+            // they read back without being on the disk, and a later fsync can
+            // succeed without writing them, so the next open could not tell.
+            // Best effort: nobody was told they are held. If the cut fails
+            // as well, the next open can count them (see the module comment).
+            let _ = self
+                .env
+                .storage
+                .open(&path, OpenMode::ReadWrite)
+                .and_then(|mut file| {
+                    file.set_len(offset)?;
+                    file.sync_data()
+                });
             return Err(io_error(&path, source));
         }
         Ok(())
@@ -1178,5 +1227,131 @@ mod newer_format_tests {
             FrameParse::Corrupt(reason) => format!("Corrupt({reason})"),
             FrameParse::Newer(reason) => format!("Newer({reason})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tail_durability_tests {
+    //! What an open log accepts must be on the disk (#727).
+    //!
+    //! A voter counts every entry its log holds when it opens: it reports the
+    //! last index in elections and to its leader. A process that died between
+    //! a write and its fsync, or whose fsync failed, leaves entries that read
+    //! back and are not on the disk.
+    use super::*;
+    use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
+
+    const DIR: &str = "/n1";
+
+    fn cluster() -> Uuid {
+        Uuid::from_u128(0x727)
+    }
+
+    fn sim() -> (SimStorage, Env) {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(DIR));
+        let env = sim.env(0x727);
+        (sim, env)
+    }
+
+    fn open(env: &Env) -> MetaLog {
+        MetaLog::open_in(env, DIR, cluster(), MetaLogConfig::default()).unwrap()
+    }
+
+    fn blank(index: u64) -> MetaLogEntry {
+        MetaLogEntry {
+            term: 1,
+            index,
+            payload: MetaLogPayload::Blank,
+        }
+    }
+
+    fn chunk() -> PathBuf {
+        Path::new(DIR).join(chunk_file_name(1))
+    }
+
+    fn power_loss(sim: &SimStorage) {
+        sim.crash();
+        sim.reboot();
+    }
+
+    /// The process is killed after an append's write and before its fsync.
+    /// The next one reads the entry back, so it must make it durable before
+    /// it counts it: a power loss must not take it away again.
+    #[test]
+    fn an_entry_a_killed_process_left_unsynced_is_durable_once_the_log_is_open() {
+        let (sim, env) = sim();
+        let mut log = open(&env);
+        log.append(&[blank(1)]).unwrap();
+        drop(log);
+        // The killed process's last write.
+        let mut file = env.storage.open(&chunk(), OpenMode::ReadWrite).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&blank(2).encode_frame().unwrap()).unwrap();
+        drop(file);
+
+        let restarted = open(&env);
+        assert_eq!(restarted.last_index(), Some(2), "precondition: it reads");
+        drop(restarted);
+        power_loss(&sim);
+        assert_eq!(
+            open(&env).last_index(),
+            Some(2),
+            "an entry the open log counted was lost in a power loss"
+        );
+    }
+
+    /// Killed one step earlier: the chunk is on the disk and its directory
+    /// entry is not. Entries appended to it later are only as durable as the
+    /// file's name.
+    #[test]
+    fn a_chunk_a_killed_process_left_unpublished_is_durable_once_the_log_is_open() {
+        let (sim, env) = sim();
+        let mut file = env.storage.open(&chunk(), OpenMode::CreateNew).unwrap();
+        file.write_all(&encode_chunk_header(cluster(), 1)).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+
+        let mut restarted = open(&env);
+        restarted.append(&[blank(1)]).unwrap();
+        drop(restarted);
+        power_loss(&sim);
+        assert_eq!(
+            open(&env).last_index(),
+            Some(1),
+            "an acknowledged entry went with its chunk's directory entry"
+        );
+    }
+
+    /// After a failed fsync the bytes read back, are not on the disk, and a
+    /// later fsync of the file can succeed without writing them (Linux marks
+    /// the pages clean). So the append that failed takes them back out, and a
+    /// restarted process does not find an entry nobody acknowledged.
+    #[test]
+    fn an_append_whose_fsync_failed_leaves_nothing_for_the_next_open() {
+        let (sim, env) = sim();
+        let mut log = open(&env);
+        log.append(&[blank(1)]).unwrap();
+        // Open, seek, write, fsync.
+        let fsync = sim.op_count() + 3;
+        sim.set_fault(FaultPlan::FailOp {
+            op: fsync,
+            kind: std::io::ErrorKind::Other,
+        });
+        log.append(&[blank(2)]).unwrap_err();
+        assert!(
+            sim.trace()
+                .iter()
+                .any(|entry| entry.index == fsync && entry.kind == TraceKind::HandleSyncData),
+            "precondition: the fsync is what failed"
+        );
+        log.append(&[blank(2)]).unwrap_err();
+        drop(log);
+        sim.set_fault(FaultPlan::None);
+        assert_eq!(
+            open(&env).last_index(),
+            Some(1),
+            "the refused entry must not come back at the next open"
+        );
     }
 }

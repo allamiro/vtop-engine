@@ -201,6 +201,10 @@ const CATCH_UP_MAX_SINGLE_RECORD_BYTES: usize = DEFAULT_MAX_FRAME_BYTES as usize
 
 impl LeaderLineage for crate::LocalBroker {
     fn leader_lineage(&self) -> Option<LeaderLineageSnapshot> {
+        // Only a history that is on disk (#727): while a write to it is owed
+        // this leader has none to send, and an empty one would let every
+        // follower in uncompared.
+        //
         // Only an epoch this broker serves, judged as produce judges it. A
         // session fence at someone else's epoch would install a dispute that
         // the real leader of that epoch then settles with its ordinary
@@ -228,7 +232,7 @@ impl LeaderLineage for crate::LocalBroker {
         Some(LeaderLineageSnapshot {
             range: self.range().clone(),
             fencing_epoch,
-            epoch_starts: self.epoch_starts(),
+            epoch_starts: self.epoch_starts_if_written()?,
         })
     }
 

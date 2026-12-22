@@ -40,12 +40,16 @@
 #   state_write_slow_share       0.05     VtopStateStoreWritesSlow (more than 5% of batches over it...)
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
+#   raft_stopped_window          10m      VtopMetaRaftStopped (one scrape in this window is enough)
+#   meta_voter_missing_hold      10m      VtopMetaVoterMissing (a rolling restart of the group fits in it)
 #   follower_disconnected_hold   2m       VtopFollowerDisconnected (as the lab's Grafana rule)
 #   follower_steady_window       90s      VtopFollowerDisconnected (connected at every scrape in it...)
 #   follower_share_window        10m      VtopFollowerDisconnected (...or, over this window...)
 #   follower_connected_share     0.5      VtopFollowerDisconnected (...at this share of the scrapes at least)
 #   follower_gaining_window      1m       VtopFollowerDisconnected (lag falling over it: being caught up)
-#   replicas_short_hold          5m       VtopRangeShortOfReplicas
+#   replicas_short_hold          10m      VtopRangeShortOfReplicas (a rolling restart of the range fits in it)
+#   no_leader_bridge             3m       VtopRangeShortOfReplicas (a gap without a leader does not start the 10m again)
+#   no_leader_hold               2m       VtopRangeWithoutLeader
 #   refusals_window              5m       VtopPromotionsRefused (a refusal in this window...)
 #   refusals_hold                10m      VtopPromotionsRefused (...at every check for this long)
 #   epoch_churn_window           1h       VtopFencingEpochChurn
@@ -314,12 +318,65 @@ groups:
           description: "Over 15 minutes, more than 5% of the committed batches spent more than a second in their ledger writes, for 15 minutes on end. Every batch waits for its writes before the next stage, so archiving slows and the source falls behind. Check the state store: the disk under the SQLite ledger, or the PostgreSQL server's load, locks and network."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstatestorewritesslow"
 
-      # A data node's replica whose epoch history broke (#881): a write to its
-      # epoch journal failed, a full disk above all, so it answers every fence
-      # with no history and no leader gives it a session. The range runs a
-      # replica short until an operator repairs it; it never heals itself.
-      # Set once, when the write fails, and stays set until the replica is
-      # repaired, so a minute rides out nothing but a scrape race.
+      # A metadata voter whose Raft core stopped (#727): any failed write to
+      # its log or state, a full disk above all. The node exits on it at once
+      # (co-located, once its data role has drained), so 0 is there for one
+      # scrape at most, and min_over_time keeps that one sample alive for ten
+      # minutes, past the end of the process. A node of v0.12.1 or older stays
+      # up at 0 and answers nobody, and this fires until it is stopped. A node
+      # that exits between two scrapes leaves no 0 behind: that is for the
+      # next rule, and a restart loop for an alert on restarts.
+      - alert: VtopMetaRaftStopped
+        expr: |
+          min_over_time(vtop_meta_raft_running[10m]) == 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Metadata node {{ $labels.instance }} stopped: its Raft core ended on an error"
+          description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped"
+
+      # A metadata group that runs with fewer voters than it has (#727). A node
+      # whose Raft core stops ends its process, so nothing it exports says so;
+      # what the others export does: the committed membership against the voters
+      # a scrape finds running. Learners are left out on both sides: one that is
+      # catching up must not stand in for a voter that is gone, and a node that
+      # waits for `init` or was removed from the group reports itself as one.
+      # Ten minutes, because a rolling restart looks the same: the next voter
+      # stops as the last one comes back. Three limits. A node in a restart
+      # loop that a scrape now and then finds up starts the ten minutes again.
+      # With every voter gone there is no series and no alert, which is `up` to
+      # report. And the group is told by `job` and `namespace` (the label the
+      # Prometheus Operator adds): scrape all voters of a group under one job,
+      # and two groups under two.
+      - alert: VtopMetaVoterMissing
+        expr: |
+          max by (job, namespace) (
+            vtop_meta_raft_voters
+            unless on (job, namespace, instance) vtop_meta_raft_state{state="learner"} == 1
+          )
+          -
+          sum by (job, namespace) (
+            vtop_meta_raft_running
+            unless on (job, namespace, instance) vtop_meta_raft_state{state="learner"} == 1
+          )
+          > 0
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "The metadata group of job {{ $labels.job }} runs {{ $value }} voter(s) short"
+          description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing"
+
+      # A data node's replica whose epoch history broke (#881): its epoch
+      # journal refused an entry, or an earlier run (or release) marked it, so
+      # it answers every fence with no history and no leader gives it a
+      # session. The range runs a replica short until an operator repairs it;
+      # it never heals itself, and free space does not help. A write that only
+      # waits for the disk is VtopEpochHistoryWritePending, below. Set once and
+      # stays set until the replica is repaired, so a minute rides out nothing
+      # but a scrape race.
       - alert: VtopEpochHistoryBroken
         expr: |
           max by (job, instance, topic, range) (vtop_broker_epoch_history_broken) == 1
@@ -328,11 +385,27 @@ groups:
           severity: page
         annotations:
           summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) lost its epoch history"
-          description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
+          description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
 
+      # The disk refuses a write to a replica's epoch journal (#727). The
+      # replica takes nothing until the write succeeds and retries it by
+      # itself, so this clears without anyone touching the replica once its
+      # disk has room. Five minutes: a passing refusal is over in seconds.
+      - alert: VtopEpochHistoryWritePending
+        expr: |
+          max by (job, instance, topic, range) (vtop_broker_epoch_history_write_pending) == 1
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) waits for its disk to take an epoch-history write"
+          description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"
+
       # The cluster plane before its second failure (#727). A seven-day soak
-      # lost one replica's epoch history at hour 5 and a second node at hour
+      # lost one replica's epoch history at hour 5 (v0.12.1; a full disk
+      # now makes a replica wait instead) and a second node at hour
       # 11; no replica could prove a quorum after that, and the two survivors
       # minted 565 epochs an hour for six days. These rules name each step.
 
@@ -384,7 +457,7 @@ groups:
           severity: ticket
         annotations:
           summary: "Follower {{ $labels.follower }} is disconnected from its leader"
-          description: "The leader has not kept a replication stream to follower {{ $labels.follower }} for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+          description: "The leader has not kept a replication stream to follower {{ $labels.follower }} for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
 
       # A leader with no follower to spare: losing one more stops the range.
@@ -454,7 +527,7 @@ groups:
           severity: page
         annotations:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) is one failure from losing its write quorum"
-          description: "The range's leader has had no lasting replication stream to {{ $value }} of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+          description: "The range's leader has had no lasting replication stream to {{ $value }} of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 
       # A range nobody leads, whatever the reason. The rules below it read a
@@ -479,7 +552,7 @@ groups:
           severity: page
         annotations:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) has no leader"
-          description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+          description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
 
       # Replicas refusing promotion after promotion: the range has no leader.
@@ -497,7 +570,7 @@ groups:
           severity: page
         annotations:
           summary: "No replica can take over range {{ $labels.range }} ({{ $labels.topic }}): promotions refused for 10 minutes ({{ $labels.reason }})"
-          description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+          description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
 
       # New fencing epochs for one range. Each is a change of leader or a
@@ -540,5 +613,5 @@ groups:
           severity: ticket
         annotations:
           summary: "The metadata state on {{ $labels.instance }} keeps growing, or its snapshot is over 64 MiB"
-          description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+          description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"

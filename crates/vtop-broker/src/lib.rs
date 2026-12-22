@@ -128,6 +128,12 @@ pub enum BrokerError {
     },
     #[error("producer epoch journal is corrupt: {0}")]
     EpochJournalCorrupt(String),
+    /// The fencing-epoch journal owes a write its disk refused, and nothing
+    /// that depends on the history may go ahead (#727). Its own variant
+    /// because the remedy is to try again: the journal catches up by itself
+    /// once the disk takes the write.
+    #[error("epoch history: {0}")]
+    EpochHistoryBehind(String),
     /// The committed-floor file's own contract refusals — a regressing value
     /// or a poisoned handle (#240). Its own variant, not `InvalidConfig`,
     /// because the remedy differs: the floor is protection, never a liveness
@@ -1107,9 +1113,20 @@ impl LocalBroker {
         //
         // Reading the offset first is equally deliberate: it must be the tail
         // as of before the epoch is servable, not after.
-        if epoch > self.held_fencing_epoch.load(Ordering::SeqCst) {
+        //
+        // Both under the meta lock, which every append holds from its fencing
+        // check to its fsync (#727): a produce at the old epoch landing
+        // between the tail read and the epoch would be filed under the new
+        // one. Every caller comes without that lock.
+        //
+        // A write the disk refuses is owed, not lost (#727). The epoch still
+        // becomes visible, so the old one stays fenced, and no record is
+        // taken under it until its start is on disk.
+        let _meta = self.meta_fencing_epoch.lock();
+        let advances = epoch > self.held_fencing_epoch.load(Ordering::SeqCst);
+        if advances || self.fencing_epoch_history_broken.write_pending() {
             let (_, next_offset) = self.local_offsets();
-            self.record_epoch_start(epoch, next_offset);
+            self.record_epoch_start(advances.then_some(epoch), next_offset);
         }
         self.held_fencing_epoch.fetch_max(epoch, Ordering::SeqCst) < epoch
     }
@@ -1187,6 +1204,8 @@ impl LocalBroker {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.history_ready(state.segment.next_offset())
+                .map_err(|(_, message)| BrokerError::EpochHistoryBehind(message))?;
             // A predecessor's quorum may have proven records this broker
             // never durably held; publishing from here would relabel that
             // inherited claim as THIS epoch's proof, when the quorum below
@@ -1346,8 +1365,15 @@ impl LocalBroker {
     /// Reporting "unknown" there is the honest answer, and the API already
     /// handles it.
     ///
-    /// Also completes an interrupted truncation. See
-    /// [`Self::attach_epoch_journal_to_log`].
+    /// Also completes a truncation a crash interrupted: [`Self::truncate_to`]
+    /// shortens the log before the vector, so a crash between the two leaves
+    /// entries that start beyond the log's tail. No log can own those, so
+    /// they are dropped on sight, here, where the vector first meets the log.
+    /// Strictly beyond, not at: an entry AT the tail is the normal state of a
+    /// replica granted an epoch it has not yet written under.
+    ///
+    /// What a full disk refuses here is owed, not fatal: the node starts and
+    /// takes nothing until it is written (#727).
     pub fn set_fencing_epoch_journal(
         &self,
         mut journal: crate::fencing_epochs::FencingEpochJournal,
@@ -1357,72 +1383,63 @@ impl LocalBroker {
         self.fencing_epoch_history_broken
             .attach(journal.break_marker(), &self.replica_name());
         let (_, next_offset) = self.local_offsets();
-        if !Self::attach_epoch_journal_to_log(&mut journal, next_offset) {
-            self.fencing_epoch_history_broken.mark(
-                &self.replica_name(),
-                "attaching the journal to the log",
-                None,
-            );
-        }
         // The directory may have been a follower's until a role flip, with
         // a crash between an append it took from a leader and the journal's
-        // re-derivation from that leader's lineage (#640, #648 review). The
-        // replay files those records as the leader did before this broker
-        // reads or extends the history.
-        if journal.replay_leader_lineage_at_open(next_offset).is_err() {
-            self.fencing_epoch_history_broken.mark(
-                &self.replica_name(),
-                "replaying the leader's lineage at open",
-                None,
-            );
-        }
-        if journal.latest().is_none() {
-            let epoch = self.held_fencing_epoch.load(Ordering::SeqCst);
-            // Epoch 0 is the "no grant yet" sentinel a lease-driven replica
-            // starts at, not an epoch that ever wrote a record. Seeding it
-            // would put a fabricated entry at the head of the vector claiming
-            // epoch 0 owns records it never wrote.
-            if next_offset == 0 && epoch > 0 && journal.record(epoch, 0).is_err() {
-                self.fencing_epoch_history_broken.mark(
-                    &self.replica_name(),
-                    "recording the first epoch",
-                    None,
-                );
-            }
-        }
+        // re-derivation from that leader's lineage (#640, #648 review). Those
+        // records are filed as the leader filed them before this broker reads
+        // or extends the history.
+        //
+        // Epoch 0 is the "no grant yet" sentinel a lease-driven replica
+        // starts at, not an epoch that ever wrote a record. Seeding it would
+        // put a fabricated entry at the head of the vector claiming epoch 0
+        // owns records it never wrote.
+        let epoch = self.held_fencing_epoch.load(Ordering::SeqCst);
+        self.fencing_epoch_history_broken.open_journal(
+            &mut journal,
+            &self.replica_name(),
+            Self::log_view(next_offset),
+            (next_offset == 0 && epoch > 0).then_some(epoch),
+        );
         *self
             .fencing_epoch_journal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(journal);
     }
 
-    /// Reconcile a freshly opened epoch vector against the log it describes,
-    /// completing a truncation that a crash interrupted (#240).
-    ///
-    /// [`Self::truncate_to`] shortens the log before the vector. A crash
-    /// between the two leaves entries whose start offset sits beyond the log's
-    /// tail — a claim to own records past the end of the file, which cannot be
-    /// true of any log and so is safe to drop on sight. Doing it here, where
-    /// the vector first meets the log, means the window closes on the next open
-    /// rather than waiting for a promotion to trip over it.
-    ///
-    /// Strictly beyond, not at: an entry AT the tail is the normal state of a
-    /// replica granted an epoch it has not yet written under, which
-    /// [`Self::adopt_fencing_epoch`] records deliberately.
-    ///
-    /// Returns false if the repair could not be made durable, in which case the
-    /// vector still overstates the log and must not be offered to a peer.
-    fn attach_epoch_journal_to_log(
-        journal: &mut crate::fencing_epochs::FencingEpochJournal,
-        next_offset: u64,
-    ) -> bool {
-        let overstates = journal
-            .latest()
-            .is_some_and(|entry| entry.start_offset > next_offset);
-        if !overstates {
-            return true;
+    /// This broker's log, for the epoch journal to catch up by. It follows
+    /// nobody, so a lineage that waits for a dispute stays waiting.
+    fn log_view(tail: u64) -> crate::fencing_epochs::LogView {
+        crate::fencing_epochs::LogView {
+            tail,
+            base: 0,
+            take_waiting_unless: None,
         }
-        journal.truncate_to(next_offset.saturating_add(1)).is_ok()
+    }
+
+    /// Refuse, retryably, unless every record in the log is described by the
+    /// epoch history on disk (#727); a write that is owed is tried first. Two
+    /// atomic loads while nothing is. The caller holds the meta lock, which
+    /// keeps the log at `tail`.
+    fn history_ready(&self, tail: u64) -> Result<(), (ErrorCode, String)> {
+        let health = &self.fencing_epoch_history_broken;
+        if health.may_append() {
+            return Ok(());
+        }
+        if health.write_pending() {
+            let mut guard = self
+                .fencing_epoch_journal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(journal) = guard.as_mut() {
+                health.catch_up(journal, &self.replica_name(), Self::log_view(tail));
+            }
+        } else {
+            health.persist_pending();
+        }
+        if health.may_append() {
+            return Ok(());
+        }
+        Err((ErrorCode::Storage, health.refusal()))
     }
 
     /// Make this replica's log the range's history on an operator's
@@ -1433,20 +1450,46 @@ impl LocalBroker {
     /// this replica made under an attestation naming it. Nothing here can
     /// check that; written earlier, the seed is lineage nobody authorized.
     pub fn adopt_attested_history(&self, epoch: u64) -> BrokerResult<bool> {
+        let _meta = self.meta_fencing_epoch.lock();
+        let (_, next_offset) = self.local_offsets();
         crate::fencing_epochs::FencingEpochJournal::seed_attested_history_in(
             &self.fencing_epoch_journal,
             &self.fencing_epoch_history_broken,
             &self.replica_name(),
             epoch,
+            Self::log_view(next_offset),
         )
     }
 
-    /// Whether this replica's epoch history is broken: a journal write
-    /// failed, so it answers every fence with no history and no leader gives
-    /// it a session until it is repaired (#881). Exported as
-    /// `vtop_broker_epoch_history_broken`. Never blocks.
+    /// Whether this replica's epoch history is broken: the journal refused
+    /// an entry no free space would let it take, so the replica answers every
+    /// fence with no history and no leader gives it a session until it is
+    /// repaired (#881). Exported as `vtop_broker_epoch_history_broken`. Never
+    /// blocks.
     pub fn epoch_history_broken(&self) -> bool {
         self.fencing_epoch_history_broken.is_broken()
+    }
+
+    /// Whether a write to the epoch history is waiting for the disk (#727):
+    /// this broker takes no record until it succeeds, and needs no repair.
+    /// Exported as `vtop_broker_epoch_history_write_pending`. Never blocks.
+    pub fn epoch_history_write_pending(&self) -> bool {
+        self.fencing_epoch_history_broken.write_pending()
+    }
+
+    /// Try the epoch-history write the disk refused again, if one is owed and
+    /// a try is due (#727). Returns whether one is still owed.
+    ///
+    /// Every request that needs the history does this. A leader nobody writes
+    /// to gets none, so its node calls this on a timer: without it, the
+    /// gauge, and the alert on it, stood until the next produce, long after
+    /// there was room. Takes the meta lock and may fsync while a write is
+    /// owed; one atomic load otherwise.
+    pub fn retry_epoch_history_write(&self) -> bool {
+        self.epoch_history_write_pending() && {
+            let _ = self.epoch_starts_if_written();
+            self.epoch_history_write_pending()
+        }
     }
 
     /// The operator message the break was reported with, if it is broken.
@@ -1465,11 +1508,25 @@ impl LocalBroker {
     /// This replica's epoch history.
     ///
     /// Empty means "no history you may reconcile against" — either none was
-    /// configured, or a start failed to record and the vector now has a hole.
-    /// Both are the same decision for a caller: an offset from this replica is
-    /// a bare number and cannot be compared by epoch. Callers must treat empty
-    /// as "unknown", never as "no leadership changes".
+    /// configured, or a start failed to record and the vector now has a hole,
+    /// or a write to it is owed (#727), which asking tries again. All are the
+    /// same decision for a caller: an offset from this replica is a bare
+    /// number and cannot be compared by epoch. Callers must treat empty as
+    /// "unknown", never as "no leadership changes".
     pub fn epoch_starts(&self) -> Vec<crate::fencing_epochs::EpochStart> {
+        self.epoch_starts_if_written().unwrap_or_default()
+    }
+
+    /// [`Self::epoch_starts`], telling a history that is unknown (empty) from
+    /// one that waits for the disk (`None`). The second must not open a
+    /// follower's session: a leader with an empty history compares nothing
+    /// and refuses nobody.
+    pub(crate) fn epoch_starts_if_written(&self) -> Option<Vec<crate::fencing_epochs::EpochStart>> {
+        if self.fencing_epoch_history_broken.write_pending() {
+            let _meta = self.meta_fencing_epoch.lock();
+            let (_, next_offset) = self.local_offsets();
+            let _ = self.history_ready(next_offset);
+        }
         // Flag read UNDER the lock. Checked before it, a record that fails
         // while this call is waiting would let a now-broken history be
         // returned as authoritative — the partial vector this API exists to
@@ -1479,12 +1536,17 @@ impl LocalBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.fencing_epoch_history_broken.is_broken() {
-            return Vec::new();
+            return Some(Vec::new());
         }
-        guard
-            .as_ref()
-            .map(|journal| journal.entries().to_vec())
-            .unwrap_or_default()
+        if self.fencing_epoch_history_broken.write_pending() {
+            return None;
+        }
+        Some(
+            guard
+                .as_ref()
+                .map(|journal| journal.entries().to_vec())
+                .unwrap_or_default(),
+        )
     }
 
     /// Discard every record at or above `offset` and drop the epoch entries
@@ -1512,8 +1574,8 @@ impl LocalBroker {
     ///
     /// The log is truncated before the epoch vector, and the crash window
     /// between them is why. Log-first leaves entries claiming epochs that begin
-    /// past the tail — impossible on their face, so [`Self::attach_epoch_journal_to_log`]
-    /// detects and drops them on the next open. Vector-first would leave
+    /// past the tail — impossible on their face, so
+    /// [`Self::set_fencing_epoch_journal`] drops them on the next open. Vector-first would leave
     /// surviving records silently re-attributed to the preceding epoch, which
     /// is undetectable and is precisely the misattribution the vector exists to
     /// prevent. Neither order is atomic; only one fails in a way we can see.
@@ -1527,6 +1589,12 @@ impl LocalBroker {
                 requested: offset,
                 high_watermark,
             });
+        }
+        // The cut moves the tail a write that is owed was refused at, so it
+        // waits for that write (#727).
+        if self.fencing_epoch_history_broken.write_pending() {
+            self.history_ready(self.local_offsets().1)
+                .map_err(|(_, message)| BrokerError::EpochHistoryBehind(message))?;
         }
 
         let outcome = {
@@ -1545,41 +1613,59 @@ impl LocalBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(journal) = guard.as_mut() {
-            if journal.truncate_to(offset).is_err() {
+            if let Err(error) = journal.truncate_to(offset) {
                 // The records are gone and the vector still describes them. It
                 // now overstates this replica's history, so it must stop being
                 // offered as one: `epoch_starts` reports "unknown", which every
                 // caller already handles, rather than a vector a peer could
                 // reconcile against and truncate itself on the strength of.
-                self.fencing_epoch_history_broken.mark(
+                // Until the cut is written, when a full disk is all that
+                // refused it (#727): no record takes the place of those cut
+                // before then.
+                self.fencing_epoch_history_broken.failed(
+                    journal,
                     &self.replica_name(),
                     "truncating the history with the log",
-                    None,
+                    &error,
+                    Some(crate::fencing_epochs::Owed::at(offset)),
                 );
             }
         }
         Ok(outcome)
     }
 
-    fn record_epoch_start(&self, epoch: u64, start_offset: u64) {
+    /// Record that `epoch` starts at `start_offset`, the log's tail, or try
+    /// again to when an earlier write is owed. Called with the meta lock.
+    fn record_epoch_start(&self, epoch: Option<u64>, start_offset: u64) {
+        let health = &self.fencing_epoch_history_broken;
         let mut guard = self
             .fencing_epoch_journal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(journal) = guard.as_mut() {
-            if journal.record_adoption(epoch, start_offset).is_err() {
-                // Do not fail the append path over it, but do not carry on
-                // pretending the vector is complete either. From here the
-                // history has a hole, and a promotion reconciling against it
-                // could compute a truncation target that discards
-                // acknowledged records. Marking it broken makes
-                // `epoch_starts` report "unknown", which callers must already
-                // handle — a structurally unusable answer rather than a log
-                // line someone has to notice.
-                self.fencing_epoch_history_broken.mark(
+        let Some(journal) = guard.as_mut() else {
+            return;
+        };
+        let owed = crate::fencing_epochs::Owed {
+            adopt: epoch,
+            ..crate::fencing_epochs::Owed::at(start_offset)
+        };
+        if health.write_pending() {
+            journal.owe(owed);
+            health.catch_up(journal, &self.replica_name(), Self::log_view(start_offset));
+        } else if let Some(epoch) = epoch {
+            if let Err(error) = journal.record_adoption(epoch, start_offset) {
+                // From here the vector does not describe what this epoch goes
+                // on to write, and a promotion reconciling against it could
+                // compute a truncation target that discards acknowledged
+                // records. So `epoch_starts` reports "unknown", which callers
+                // must already handle, and, when only the disk refused it, no
+                // record is taken until it is written (#727).
+                health.failed(
+                    journal,
                     &self.replica_name(),
                     "recording an epoch start",
-                    None,
+                    &error,
+                    Some(owed),
                 );
             }
         }
@@ -2321,6 +2407,10 @@ impl LocalBroker {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let tip_before = state.segment.next_offset();
+            // Nothing lands that the epoch history cannot describe (#727).
+            // Judged once for the group, after each member's own range and
+            // epoch: a stale producer still hears that it is fenced.
+            let history = self.history_ready(tip_before);
             let mut records = Vec::new();
             let mut member_record_counts = Vec::with_capacity(batch.len());
             let mut early: Vec<Option<WireFrame>> = Vec::with_capacity(batch.len());
@@ -2332,6 +2422,11 @@ impl LocalBroker {
                     self.check_range(&meta, &item.request.range, item.request.fencing_epoch)
                 {
                     early.push(Some(error(item.request_id, item.stream_id, code, message)));
+                    member_record_counts.push(0);
+                    continue;
+                }
+                if let Err((code, message)) = &history {
+                    early.push(Some(error(item.request_id, item.stream_id, *code, message)));
                     member_record_counts.push(0);
                     continue;
                 }

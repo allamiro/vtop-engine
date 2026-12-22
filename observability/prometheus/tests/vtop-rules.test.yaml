@@ -721,6 +721,256 @@ tests:
   - eval_time: 45m
     alertname: VtopStateStoreWritesSlow
     exp_alerts: []
+- name: 'VtopMetaRaftStopped: one scrape of a node on its way out is enough, and it clears once the node is back'
+  interval: 1m
+  input_series:
+  # Scraped once at 0, gone while its disk is full, then started again.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x4 0 _x3 1x20'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+  - eval_time: 8m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+  - eval_time: 16m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+- name: 'VtopMetaRaftStopped: keeps firing for an older node that stays up with a stopped core'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x4 0x60'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopMetaRaftStopped
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9500
+      exp_annotations:
+        summary: "Metadata node meta-1:9500 stopped: its Raft core ended on an error"
+        description: "A write to this node's metadata directory failed (a full disk, usually) or its Raft core hit another error it cannot continue from. The node ends its process so that clients move on to the other voters; until it is back, the metadata group has one voter fewer, and losing the majority stops every lease renewal. The last line of its log names the cause. Free space on its data directory or fix the fault, then check that the node was started again and stays up. A node of v0.12.1 or older does not end by itself and can hold up ranges while it stays up: stop it now, and start it again once there is room."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaraftstopped
+- name: 'VtopMetaRaftStopped: quiet while every core runs, and when a node goes away without a 0'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  # Stopped in order, or killed: no sample at 0.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x5 _x25'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopMetaRaftStopped
+    exp_alerts: []
+- name: 'VtopMetaVoterMissing: a voter that ended without a scrape at 0, until it is back'
+  interval: 1m
+  input_series:
+  # The third voter ends between two scrapes at minute 5 and is back at 30.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x45'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x45'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x4 stale _x24 1x15'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x45'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x45'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x4 stale _x24 3x15'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 13m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+  - eval_time: 29m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+  - eval_time: 31m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+- name: 'VtopMetaVoterMissing: an older node that stays up with a stopped core is missing too'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x4 0x25'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x30'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+- name: 'VtopMetaVoterMissing: a learner that is catching up does not stand in for a voter'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-4:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-4:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-4:9500",state="learner"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+      exp_annotations:
+        summary: "The metadata group of job vtop-node runs 1 voter(s) short"
+        description: "For 10 minutes fewer metadata voters were running than the group's membership has. While a majority is up nothing stops, but the next failure can take the majority: then no lease can be renewed, and every range stops taking writes. Find the voter that is missing among the scrape targets: its process has ended or cannot be scraped. The last line of its log names the cause, a full disk above all. Free space, start it on the same data directory, and check that it stays up. Never start it empty under the same node id."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetavotermissing
+- name: 'VtopMetaVoterMissing: quiet through a rolling restart'
+  interval: 1m
+  input_series:
+  # Two minutes each; the next voter stops as the last one comes back.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x2 stale _ 1x25'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x4 stale _ 1x23'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x6 stale _ 1x21'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x2 stale _ 3x25'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x4 stale _ 3x23'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x6 stale _ 3x21'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 14m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 28m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+- name: 'VtopMetaVoterMissing: quiet before init, beside a learner, and beside a node removed from the group'
+  interval: 1m
+  input_series:
+  # meta-4 is a learner of a whole group; meta-5 was removed from it when it
+  # had five voters and still reports that; the second job waits for `init`.
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-2:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-3:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-4:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-node",instance="meta-5:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-1:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-2:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-3:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-4:9500"}
+    values: '3x30'
+  - series: vtop_meta_raft_voters{job="vtop-node",instance="meta-5:9500"}
+    values: '5x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-3:9500",state="learner"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-4:9500",state="learner"}
+    values: '1x30'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-5:9500",state="learner"}
+    values: '1x30'
+  - series: vtop_meta_raft_running{job="vtop-new",instance="new-1:9500"}
+    values: '1x30'
+  - series: vtop_meta_raft_voters{job="vtop-new",instance="new-1:9500"}
+    values: '0x30'
+  - series: vtop_meta_raft_state{job="vtop-new",instance="new-1:9500",state="learner"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopMetaVoterMissing
+    exp_alerts: []
 - name: 'VtopEpochHistoryBroken: fires when a replica''s epoch history breaks'
   interval: 1m
   input_series:
@@ -740,7 +990,7 @@ tests:
         range: r1
       exp_annotations:
         summary: Replica data-1:9611 of range r1 (telemetry) lost its epoch history
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken
 - name: 'VtopEpochHistoryBroken: quiet while every history is intact'
   interval: 1m
@@ -750,6 +1000,45 @@ tests:
   alert_rule_test:
   - eval_time: 10m
     alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+- name: 'VtopEpochHistoryWritePending: fires while the disk keeps refusing the write'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 0 1x10'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x12'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x12'
+  alert_rule_test:
+  - eval_time: 8m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: Replica data-1:9611 of range r1 (telemetry) waits for its disk to take an epoch-history write
+        description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending
+  # It asks for space, not for a repair.
+  - eval_time: 8m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+- name: 'VtopEpochHistoryWritePending: quiet when the write succeeds within minutes'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 1x3 0x10'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopEpochHistoryWritePending
     exp_alerts: []
 - name: "The seven-day soak's shape: each alert against the hour its cause began (#727)"
   interval: 1m
@@ -825,7 +1114,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
   - eval_time: 303m
     alertname: VtopFollowerDisconnected
@@ -835,7 +1124,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 309m
     alertname: VtopRangeShortOfReplicas
@@ -850,7 +1139,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 478m
     alertname: VtopRangeShortOfReplicas
@@ -862,7 +1151,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 490m
     alertname: VtopRangeShortOfReplicas
@@ -874,7 +1163,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
     alertname: VtopRangeShortOfReplicas
@@ -886,7 +1175,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 655m
     alertname: VtopRangeWithoutLeader
@@ -904,7 +1193,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 655m
     alertname: VtopPromotionsRefused
@@ -944,7 +1233,7 @@ tests:
         reason: lineage_unproven
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 672m
     alertname: VtopRangeShortOfReplicas
@@ -960,7 +1249,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
   - eval_time: 884m
     alertname: VtopMetaStateGrowing
@@ -974,7 +1263,7 @@ tests:
         instance: meta-1:9601
       exp_annotations:
         summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
-        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
   - eval_time: 960m
     alertname: VtopRangeWithoutLeader
@@ -986,7 +1275,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 960m
     alertname: VtopPromotionsRefused
@@ -999,7 +1288,7 @@ tests:
         reason: lineage_unproven
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 960m
     alertname: VtopFencingEpochChurn
@@ -1022,7 +1311,7 @@ tests:
         instance: meta-1:9601
       exp_annotations:
         summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
-        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
   - eval_time: 960m
     alertname: VtopEpochHistoryBroken
@@ -1035,7 +1324,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "A write to this replica's epoch journal failed (a full disk, usually), so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the failed write. Free space on its data directory, stop the node, then rebuild the replica into a new, empty directory with vtopctl node repair --seal-tail, --from the range's live leader: no other replica serves a repair."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
 - name: "A healthy cluster with a planned fault every hour: 47 epochs in 11 hours, and none of the six alerts"
   interval: 1m
@@ -1475,7 +1764,7 @@ tests:
         range: r5b
       exp_annotations:
         summary: "Range r5b (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 2 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 2 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
     - exp_labels:
         severity: page
@@ -1484,7 +1773,7 @@ tests:
         range: r2b
       exp_annotations:
         summary: "Range r2b (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopRangeWithoutLeader: fires when no replica campaigns and no refusal is counted, where no other alert does"
   interval: 1m
@@ -1526,7 +1815,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 120m
     alertname: VtopRangeWithoutLeader
@@ -1538,7 +1827,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 13m
     alertname: VtopRangeShortOfReplicas
@@ -1609,7 +1898,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 40m
     alertname: VtopRangeWithoutLeader
@@ -1621,7 +1910,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 42m
     alertname: VtopRangeWithoutLeader
@@ -1686,7 +1975,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 20m
     alertname: VtopRangeWithoutLeader
@@ -1698,7 +1987,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 21m
     alertname: VtopRangeWithoutLeader
@@ -1710,7 +1999,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 22m
     alertname: VtopRangeWithoutLeader
@@ -1722,7 +2011,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 23m
     alertname: VtopRangeWithoutLeader
@@ -1734,7 +2023,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 60m
     alertname: VtopRangeWithoutLeader
@@ -1746,7 +2035,7 @@ tests:
         range: lost
       exp_annotations:
         summary: "Range lost (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
 - name: "VtopRangeWithoutLeader: quiet through a rolling restart where each takeover ends within 2 minutes"
   interval: 30s
@@ -1826,7 +2115,7 @@ tests:
         range: absent
       exp_annotations:
         summary: "Range absent (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 5m
     alertname: VtopRangeWithoutLeader
@@ -1838,7 +2127,7 @@ tests:
         range: absent
       exp_annotations:
         summary: "Range absent (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 30m
     alertname: VtopRangeWithoutLeader
@@ -1850,7 +2139,7 @@ tests:
         range: absent
       exp_annotations:
         summary: "Range absent (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
 - name: "VtopRangeWithoutLeader: silent when every replica of the range is down, which is for `up` to report"
   interval: 1m
@@ -1910,7 +2199,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 20m
     alertname: VtopRangeShortOfReplicas
@@ -1922,7 +2211,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 33m
     alertname: VtopRangeShortOfReplicas
@@ -1934,7 +2223,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopRangeShortOfReplicas
@@ -1946,7 +2235,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 100m
     alertname: VtopRangeShortOfReplicas
@@ -1958,7 +2247,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopFencingEpochChurn
@@ -2162,7 +2451,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 8m
     alertname: VtopFollowerDisconnected
@@ -2172,7 +2461,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
 - name: "One Prometheus, two namespaces: the same release in staging does not hide what is wrong in production"
   interval: 1m
@@ -2207,7 +2496,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 100m
     alertname: VtopRangeWithoutLeader
@@ -2220,7 +2509,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) has no leader"
-        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
   - eval_time: 100m
     alertname: VtopPromotionsRefused
@@ -2234,7 +2523,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (lineage_unproven)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 100m
     alertname: VtopFencingEpochChurn
@@ -2282,7 +2571,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 10m
     alertname: VtopFollowerDisconnected
@@ -2293,7 +2582,7 @@ tests:
         namespace: production
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 10m
     alertname: VtopRangeWithoutLeader
@@ -2321,7 +2610,7 @@ tests:
         reason: quorum_unavailable
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 30m
     alertname: VtopPromotionsRefused
@@ -2334,7 +2623,7 @@ tests:
         reason: quorum_unavailable
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
   - eval_time: 50m
     alertname: VtopPromotionsRefused
@@ -2347,7 +2636,7 @@ tests:
         reason: quorum_unavailable
       exp_annotations:
         summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
-        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
 - name: "VtopPromotionsRefused: quiet when the refusals stop"
   interval: 1m
@@ -2464,7 +2753,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 19m
     alertname: VtopRangeShortOfReplicas
@@ -2479,7 +2768,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 60m
     alertname: VtopFollowerDisconnected
@@ -2489,7 +2778,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 240m
     alertname: VtopFollowerDisconnected
@@ -2499,7 +2788,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 240m
     alertname: VtopRangeShortOfReplicas
@@ -2511,7 +2800,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopFollowerDisconnected: fires with replicas to spare, when VtopRangeShortOfReplicas does not"
   interval: 1m
@@ -2539,7 +2828,7 @@ tests:
         follower: node-2
       exp_annotations:
         summary: "Follower node-2 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 30m
     alertname: VtopFollowerDisconnected
@@ -2549,7 +2838,7 @@ tests:
         follower: node-2
       exp_annotations:
         summary: "Follower node-2 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 30m
     alertname: VtopRangeShortOfReplicas
@@ -2624,7 +2913,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 21m
     alertname: VtopFollowerDisconnected
@@ -2634,7 +2923,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 22m
     alertname: VtopFollowerDisconnected
@@ -2644,7 +2933,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 23m
     alertname: VtopFollowerDisconnected
@@ -2654,7 +2943,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 24m
     alertname: VtopFollowerDisconnected
@@ -2664,7 +2953,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 25m
     alertname: VtopFollowerDisconnected
@@ -2674,7 +2963,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 39m
     alertname: VtopFollowerDisconnected
@@ -2684,7 +2973,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 42m
     alertname: VtopFollowerDisconnected
@@ -2714,7 +3003,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 26m
     alertname: VtopRangeShortOfReplicas
@@ -2726,7 +3015,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 27m
     alertname: VtopRangeShortOfReplicas
@@ -2738,7 +3027,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 28m
     alertname: VtopRangeShortOfReplicas
@@ -2750,7 +3039,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 39m
     alertname: VtopRangeShortOfReplicas
@@ -2762,7 +3051,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 42m
     alertname: VtopRangeShortOfReplicas
@@ -3046,7 +3335,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 20m
     alertname: VtopFollowerDisconnected
@@ -3056,7 +3345,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 21m
     alertname: VtopFollowerDisconnected
@@ -3066,7 +3355,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 22m
     alertname: VtopFollowerDisconnected
@@ -3076,7 +3365,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 23m
     alertname: VtopFollowerDisconnected
@@ -3086,7 +3375,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 24m
     alertname: VtopFollowerDisconnected
@@ -3096,7 +3385,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 25m
     alertname: VtopFollowerDisconnected
@@ -3106,7 +3395,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 26m
     alertname: VtopFollowerDisconnected
@@ -3116,7 +3405,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 27m
     alertname: VtopFollowerDisconnected
@@ -3126,7 +3415,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 28m
     alertname: VtopFollowerDisconnected
@@ -3136,7 +3425,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 29m
     alertname: VtopFollowerDisconnected
@@ -3146,7 +3435,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 30m
     alertname: VtopFollowerDisconnected
@@ -3156,7 +3445,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 40m
     alertname: VtopFollowerDisconnected
@@ -3166,7 +3455,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 59m
     alertname: VtopFollowerDisconnected
@@ -3176,7 +3465,7 @@ tests:
         follower: node-3
       exp_annotations:
         summary: "Follower node-3 is disconnected from its leader"
-        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset: a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        description: "The leader has not kept a replication stream to follower node-3 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
   - eval_time: 10m
     alertname: VtopRangeShortOfReplicas
@@ -3218,7 +3507,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 28m
     alertname: VtopRangeShortOfReplicas
@@ -3230,7 +3519,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 30m
     alertname: VtopRangeShortOfReplicas
@@ -3242,7 +3531,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 40m
     alertname: VtopRangeShortOfReplicas
@@ -3254,7 +3543,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
   - eval_time: 59m
     alertname: VtopRangeShortOfReplicas
@@ -3266,7 +3555,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
-        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
 - name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
   interval: 1m
@@ -3288,8 +3577,199 @@ tests:
         instance: meta-1:9601
       exp_annotations:
         summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
-        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
+- name: "A follower whose disk is full: the ticket, the page that names the disk, the page for the range; all clear once it has room (#727)"
+  interval: 1m
+  input_series:
+  # data-2's disk refuses an epoch-history write from minute 5 to 25. Only
+  # freeing space ends it, and the alert that asks for a repair stays quiet.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x41'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-2"}
+    values: '1x4 0x20 1x15'
+  - series: vtop_broker_follower_connected{job="vtop-node",instance="data-1:9611",follower="node-3"}
+    values: '1x41'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x4 1x20 0x15'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x41'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopFollowerDisconnected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        follower: node-2
+      exp_annotations:
+        summary: "Follower node-2 is disconnected from its leader"
+        description: "The leader has not kept a replication stream to follower node-2 for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+  - eval_time: 9m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-2:9612 of range r1 (telemetry) waits for its disk to take an epoch-history write"
+        description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"
+  - eval_time: 14m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) is one failure from losing its write quorum"
+        description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
+  - eval_time: 16m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopFollowerDisconnected
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeShortOfReplicas
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+- name: "Two of three replicas wait for their disks: no leader, and it clears once they have room (#727)"
+  interval: 1m
+  input_series:
+  # A replica that waits gives no vote, so data-3 is refused until one of
+  # them has space. It is a quorum shortfall that ends without a repair.
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x4 0x36'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x25 1x15'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x4 1x20 0x15'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x4 1x20 0x15'
+  - series: vtop_broker_epoch_history_write_pending{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_epoch_history_broken{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x41'
+  - series: vtop_broker_promotion_refusals_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="quorum_unavailable"}
+    values: '0x4 1+2x20 41x15'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Range r1 (telemetry) has no leader"
+        description: "No replica of this range has reported that it leads for 2 minutes, so the range accepts no writes and serves no reads. No acknowledged record is lost by that alone. Look for the WARN lines that say \"this replica is not campaigning\" or \"refusing promotion\" on the replicas that are up (vtop_broker_campaign_withheld is 1 on one that waits), and check that the metadata nodes have a leader. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk and wait. Delete no replica's data directory. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangewithoutleader"
+  - eval_time: 9m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-1:9611 of range r1 (telemetry) waits for its disk to take an epoch-history write"
+        description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: "Replica data-2:9612 of range r1 (telemetry) waits for its disk to take an epoch-history write"
+        description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"
+  - eval_time: 12m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 16m
+    alertname: VtopPromotionsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        topic: telemetry
+        range: r1
+        reason: quorum_unavailable
+      exp_annotations:
+        summary: "No replica can take over range r1 (telemetry): promotions refused for 10 minutes (quorum_unavailable)"
+        description: "Replicas of this range keep refusing to be promoted, so it has no leader: it accepts no writes and serves no reads. Refusing is safe, no acknowledged record is lost by it. Where vtop_broker_epoch_history_write_pending is 1, free space on that replica's disk first: it then takes part again by itself. Otherwise reason=lineage_unproven does not clear by waiting: enough replicas answer, but too few have an epoch history the others can check, so a replica with an intact history has to come back first. For the other reasons, bring the missing replicas back. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead. The refusing nodes' WARN lines say which replica answered what."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionsrefused"
+  - eval_time: 16m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopEpochHistoryWritePending
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopPromotionsRefused
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopEpochHistoryBroken
+    exp_alerts: []
 - name: "The lab's Grafana 'Follower disconnected' expression answers for a leading candidate"
   interval: 1m
   input_series:
