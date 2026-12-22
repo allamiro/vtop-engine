@@ -47,3 +47,8 @@ proptest = { workspace = true }
 insta = { workspace = true }
 # integration tests decompress objects to assert byte-exact round trips
 flate2 = { workspace = true }
+
+# The signer the OpenSSL interoperability check runs.
+[[example]]
+name = "pq_sign_manifest"
+required-features = ["pq-signatures"]

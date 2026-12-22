@@ -14,6 +14,7 @@ vtop_file_delete_decisions_total counter outcome
 vtop_inflight_batches gauge
 vtop_kafka_partition_events_total counter event
 vtop_manifest_authentications_total counter key_id,result
+vtop_manifest_pq_signatures_total counter key_id,result
 vtop_manifests_written_total counter tenant,version
 vtop_multipart_bytes_reused_total counter
 vtop_multipart_parts_total counter result

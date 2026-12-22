@@ -371,3 +371,8 @@ vtopctl validate --strict flag
 vtopctl verify-manifest
 vtopctl verify-manifest --config value=<CONFIG> required
 vtopctl verify-manifest --manifest value=<MANIFEST> required
+vtopctl verify-manifest --pq-public-key value=<FILE>
+vtopctl verify-manifest --require-pq-signature flag
+vtopctl verify-signature
+vtopctl verify-signature --public-key value=<FILE> required
+vtopctl verify-signature <MANIFEST> required position=1
