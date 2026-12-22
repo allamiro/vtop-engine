@@ -827,7 +827,8 @@ impl Owed {
 /// one.
 #[derive(Default)]
 struct JournalHandle {
-    /// The file was opened again since.
+    /// The file was opened again since. Held for the length of a write, and
+    /// of the open.
     superseded: Mutex<bool>,
     /// The disk is known to have the journal, and it owes no write.
     journal_whole: AtomicBool,
@@ -852,6 +853,10 @@ impl JournalHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *superseded = true;
+        if self.superseded.is_poisoned() {
+            // A panic in the middle of a write leaves nothing to rely on.
+            return LeftWhole::default();
+        }
         LeftWhole {
             journal: self.journal_whole.load(Ordering::SeqCst),
             dispute: self.dispute_whole.load(Ordering::SeqCst),
@@ -904,13 +909,25 @@ impl FencingEpochJournal {
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
         // The last one opened may write, whichever is attached first.
         let handle = Arc::new(JournalHandle::default());
+        // Held until the file is recovered, so opens of one path that overlap
+        // queue behind each other and behind a write under way. It cannot
+        // deadlock. This one is free: nobody else has the handle yet. The
+        // registry is locked for the insert only, and nobody waits for a
+        // handle while holding it. The one lock waited for with this one held
+        // is the previous handle's, and every wait goes to an older handle: a
+        // writer holds its own and waits for none. An error or a panic below
+        // releases it, with nothing marked whole.
+        let _recovering = handle
+            .superseded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let previous = OPEN_JOURNALS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.as_ref().to_path_buf(), Arc::clone(&handle));
         let left = previous.map_or_else(LeftWhole::default, |previous| previous.supersede());
         let mut journal = Self::open_over(&Env::real(), path, left)?;
-        journal.handle = Some(handle);
+        journal.handle = Some(Arc::clone(&handle));
         journal.refresh();
         Ok(journal)
     }
@@ -3014,6 +3031,100 @@ mod tests {
                 "{context}: the dispute came back"
             );
         }
+    }
+
+    /// Opens of one path that overlap wait for the write under way and for
+    /// each other (#727). Before, the third open waited only for the second,
+    /// which was itself still waiting, and read the file without the entry
+    /// the first was just writing.
+    #[test]
+    fn overlapping_opens_wait_for_a_write_and_for_each_other() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fencing-epochs");
+        let newest = || Arc::clone(&OPEN_JOURNALS.lock().unwrap()[&path]);
+        let mut writer = journal(&dir);
+        writer.record(1, 0).unwrap();
+        let handle = newest();
+        // As `record` holds it for the length of its write.
+        let writing = handle.superseded.lock().unwrap();
+        let (done, opened) = std::sync::mpsc::channel();
+        let (waited, mut journals) = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let (before, done, dir) = (newest(), done.clone(), &dir);
+                scope.spawn(move || drop(done.send(journal(dir))));
+                while Arc::ptr_eq(&before, &newest()) {
+                    std::thread::yield_now();
+                }
+            }
+            let early = opened.recv_timeout(Duration::from_millis(500)).ok();
+            let waited = early.is_none();
+            let mut entry = 2_u64.to_be_bytes().to_vec();
+            entry.extend_from_slice(&7_u64.to_be_bytes());
+            writer.file.write_all(&entry).unwrap();
+            writer.file.sync_data().unwrap();
+            drop(writing);
+            let mut journals = Vec::from_iter(early);
+            while journals.len() < 2 {
+                journals.push(opened.recv_timeout(Duration::from_secs(30)).unwrap());
+            }
+            (waited, journals)
+        });
+        let last = newest();
+        journals.sort_by_key(|journal| Arc::ptr_eq(journal.handle.as_ref().unwrap(), &last));
+        let [older, newer] = journals.as_mut_slice() else {
+            panic!("two opens");
+        };
+        assert_eq!(
+            newer.entries(),
+            starts(&[(1, 0), (2, 7)]).as_slice(),
+            "a recorded epoch is lost"
+        );
+        assert!(waited, "an open did not wait for the write under way");
+        assert!(matches!(
+            older.record(3, 9),
+            Err(BrokerError::EpochHistoryBehind(_))
+        ));
+        newer.record(4, 9).unwrap();
+        let whole = starts(&[(1, 0), (2, 7), (4, 9)]);
+        assert_eq!(journal(&dir).entries(), whole.as_slice());
+    }
+
+    /// An open that failed, and a holder that panicked, leave the next open
+    /// neither blocked nor taking the files for whole (#727).
+    #[test]
+    fn an_open_that_failed_or_a_panic_does_not_block_or_mislead_the_next() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fencing-epochs");
+        let newest = || Arc::clone(&OPEN_JOURNALS.lock().unwrap()[&path]);
+        journal(&dir).record(1, 0).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, vec![0xFF; good.len()]).unwrap();
+        assert!(FencingEpochJournal::open(&path).is_err());
+        assert!(newest().superseded.try_lock().is_ok());
+
+        std::fs::write(&path, &good).unwrap();
+        let mut after = journal(&dir);
+        assert!(!after.confirmed, "the open before it failed");
+        after.attach(Arc::default());
+        after
+            .catch_up(LogView {
+                tail: 0,
+                base: 0,
+                take_waiting_unless: None,
+            })
+            .unwrap();
+        let panicked = newest();
+        assert!(panicked.journal_whole.load(Ordering::SeqCst));
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _writing = panicked.superseded.lock().unwrap();
+                panic!("in the middle of a write");
+            });
+            assert!(holder.join().is_err());
+        });
+        let next = journal(&dir);
+        assert!(!next.confirmed, "a write may have been cut short");
+        assert_eq!(next.entries(), starts(&[(1, 0)]).as_slice());
     }
 
     /// #727 review. Whichever is attached first, the journal opened last is

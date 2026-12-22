@@ -280,7 +280,7 @@ const EPOCH_JOURNAL_REMINDER: Duration = Duration::from_secs(300);
 /// the newer, so it must not write once the file is taken over. The new one
 /// has to know whether the file was left whole, or it writes it anew.
 struct EpochJournalHandle {
-    /// Held for the length of a write.
+    /// Held for the length of a write, and of the open.
     taken_over: Mutex<bool>,
     whole: AtomicBool,
 }
@@ -290,11 +290,25 @@ static OPEN_EPOCH_JOURNALS: Mutex<BTreeMap<PathBuf, Arc<EpochJournalHandle>>> =
     Mutex::new(BTreeMap::new());
 
 impl ProducerEpochJournal {
+    /// Open the journal at `path` for a replica of this process. The handle
+    /// that held it before writes no more.
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
         let handle = Arc::new(EpochJournalHandle {
             taken_over: Mutex::new(false),
             whole: AtomicBool::new(false),
         });
+        // Held until the file is recovered, so opens of one path that overlap
+        // queue behind each other and behind a write under way. It cannot
+        // deadlock. This one is free: nobody else has the handle yet. The
+        // registry is locked for the insert only, and nobody waits for a
+        // handle while holding it. The one lock waited for with this one held
+        // is the previous handle's, and every wait goes to an older handle: a
+        // writer holds its own and waits for none. An error or a panic below
+        // releases it, with the handle still not marked whole.
+        let _recovering = handle
+            .taken_over
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let previous = OPEN_EPOCH_JOURNALS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -306,10 +320,11 @@ impl ProducerEpochJournal {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             *taken_over = true;
-            previous.whole.load(Ordering::SeqCst)
+            // A panic in the middle of a write leaves nothing to rely on.
+            !previous.taken_over.is_poisoned() && previous.whole.load(Ordering::SeqCst)
         });
         let mut journal = Self::open_over(&Env::real(), path, left_whole)?;
-        journal.handle = Some(handle);
+        journal.handle = Some(Arc::clone(&handle));
         journal.set_whole(journal.whole);
         Ok(journal)
     }
@@ -5259,6 +5274,94 @@ mod tests {
         let reopened = ProducerEpochJournal::open(&path).unwrap();
         assert_eq!(reopened.current(first), Some(2));
         assert_eq!(reopened.current(second), Some(5));
+    }
+
+    /// Opens of one path that overlap wait for the write under way and for
+    /// each other (#727). Before, the third open waited only for the second,
+    /// which was itself still waiting, and read the file without the epoch
+    /// the first was just taking.
+    #[test]
+    fn overlapping_opens_wait_for_a_write_and_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs");
+        let (first, second) = (Uuid::from_u128(41), Uuid::from_u128(42));
+        let newest = || Arc::clone(&OPEN_EPOCH_JOURNALS.lock().unwrap()[&path]);
+        let mut writer = ProducerEpochJournal::open(&path).unwrap();
+        writer.accept(first, 1).unwrap();
+        let handle = newest();
+        // As `accept` holds it for the length of its write.
+        let writing = handle.taken_over.lock().unwrap();
+        let (done, opened) = std::sync::mpsc::channel();
+        let (waited, mut journals) = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let (before, done, path) = (newest(), done.clone(), &path);
+                scope.spawn(move || drop(done.send(ProducerEpochJournal::open(path).unwrap())));
+                while Arc::ptr_eq(&before, &newest()) {
+                    std::thread::yield_now();
+                }
+            }
+            let early = opened.recv_timeout(Duration::from_millis(500)).ok();
+            let waited = early.is_none();
+            writer.append(second, 5).unwrap();
+            drop(writing);
+            let mut journals = Vec::from_iter(early);
+            while journals.len() < 2 {
+                journals.push(opened.recv_timeout(Duration::from_secs(30)).unwrap());
+            }
+            (waited, journals)
+        });
+        let last = newest();
+        journals.sort_by_key(|journal| Arc::ptr_eq(journal.handle.as_ref().unwrap(), &last));
+        let [older, newer] = journals.as_mut_slice() else {
+            panic!("two opens");
+        };
+        assert_eq!(newer.current(second), Some(5), "an accepted epoch is lost");
+        assert!(waited, "an open did not wait for the write under way");
+        assert!(matches!(
+            older.accept(first, 2),
+            Err(BrokerError::Io { .. })
+        ));
+        newer.accept(first, 3).unwrap();
+        let reopened = ProducerEpochJournal::open(&path).unwrap();
+        assert_eq!(reopened.current(first), Some(3));
+        assert_eq!(reopened.current(second), Some(5));
+    }
+
+    /// An open that failed, and a holder that panicked, leave the next open
+    /// neither blocked nor taking the file for whole (#727).
+    #[test]
+    fn an_open_that_failed_or_a_panic_does_not_block_or_mislead_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("epochs");
+        let producer = Uuid::from_u128(43);
+        let newest = || Arc::clone(&OPEN_EPOCH_JOURNALS.lock().unwrap()[&path]);
+        let mut journal = ProducerEpochJournal::open(&path).unwrap();
+        journal.accept(producer, 1).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, vec![0xFF; good.len()]).unwrap();
+        assert!(ProducerEpochJournal::open(&path).is_err());
+        let failed = newest();
+        assert!(!failed.whole.load(Ordering::SeqCst));
+        assert!(failed.taken_over.try_lock().is_ok());
+
+        std::fs::write(&path, &good).unwrap();
+        let journal = ProducerEpochJournal::open(&path).unwrap();
+        assert_eq!(journal.current(producer), Some(1));
+        let panicked = newest();
+        assert!(panicked.whole.load(Ordering::SeqCst));
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _writing = panicked.taken_over.lock().unwrap();
+                panic!("in the middle of a write");
+            });
+            assert!(holder.join().is_err());
+        });
+        // The file cannot be written anew now, so an open that tries it shows.
+        let scratch = dir.path().join("epochs.rewrite");
+        std::fs::create_dir(&scratch).unwrap();
+        let journal = ProducerEpochJournal::open(&path).unwrap();
+        assert_eq!(journal.current(producer), Some(1));
+        assert!(!journal.whole, "it did not try to write the file anew");
     }
 
     /// The real-file form of #727: four bytes of an unfinished entry after a
