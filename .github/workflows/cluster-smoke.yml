@@ -58,6 +58,10 @@ jobs:
     # The build, the smoke step's own 45 minutes, the drill's 25, and the
     # summaries and uploads.
     timeout-minutes: 115
+    # How each part ended, for the nightly alert.
+    outputs:
+      smoke: ${{ steps.smoke.outcome }}
+      drill: ${{ steps.drill.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -220,6 +224,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SMOKE: ${{ needs.smoke.outputs.smoke }}
+          DRILL: ${{ needs.smoke.outputs.drill }}
         run: |
           set -euo pipefail
-          gh issue comment 727 --body "The nightly cluster smoke failed: $RUN"
+          failed=()
+          [ "$SMOKE" != failure ] || failed+=("the smoke run")
+          [ "$DRILL" != failure ] || failed+=("the dead-node drill (the soak did not stop early as it must)")
+          [ "${#failed[@]}" -gt 0 ] || failed+=("the build, the setup or an upload")
+          what="$(printf '%s; ' "${failed[@]}")"
+          gh issue comment 727 --body "The nightly cluster smoke job failed in: ${what%; }. $RUN"

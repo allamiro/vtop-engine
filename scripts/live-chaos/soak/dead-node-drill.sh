@@ -24,6 +24,10 @@ NODE=data-2
 RUN_DIR="$1"
 REAL_NODE="${CHAOS_VTOP_NODE:-$REPO_ROOT/target/${CHAOS_PROFILE:-release}/vtop-node}"
 [[ -x "$REAL_NODE" ]] || { echo "no vtop-node at $REAL_NODE" >&2; exit 2; }
+# Checked here, before anything is killed: an earlier run's records name a pid
+# that may be anyone's by now.
+[[ ! -e "$RUN_DIR/events.jsonl" && ! -e "$RUN_DIR/work" ]] \
+  || { echo "$RUN_DIR already holds a run; give the drill a new directory" >&2; exit 2; }
 DRILL="$(mktemp -d)"
 KILLER=""
 # shellcheck disable=SC2317,SC2329 # run by the trap

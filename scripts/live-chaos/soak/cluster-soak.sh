@@ -287,7 +287,19 @@ CHAOS_MAX_GROUP_BYTES=$((CHAOS_MAX_SEGMENT_BYTES / 4))
 CHAOS_MAX_RECORD_BYTES=$((CHAOS_MAX_GROUP_BYTES / 4))
 
 python3 -c 'import time; print(repr(time.monotonic()))' > "$RUN_DIR/origin"
-event() { "${SOAK_PY[@]}" event "$RUN_DIR" "$@" || true; }
+# event <kind> [key=value...]: record it. An event that cannot be recorded is
+# tried once more and then said out loud, never dropped in silence: the abort
+# check and the verdict go by them. events-lost.txt keeps it for callers whose
+# stderr goes elsewhere, and check_abort says when there is more in it.
+event() {
+  local problem
+  problem="$("${SOAK_PY[@]}" event "$RUN_DIR" "$@" 2>&1)" && return 0
+  sleep 1
+  problem="$("${SOAK_PY[@]}" event "$RUN_DIR" "$@" 2>&1)" && return 0
+  problem="${problem##*$'\n'}"
+  { echo "$*: $problem" >> "$RUN_DIR/events-lost.txt"; } 2> /dev/null || true
+  log "WARNING: the event '$*' could not be recorded: $problem" >&2
+}
 json_string() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 elapsed() { python3 -c "import time; print(int(time.monotonic() - $(cat "$RUN_DIR/origin")))"; }
 
@@ -345,6 +357,26 @@ node_started() { # <name> <pid> <life>
   event node_start "node=$1" "pid=$2" "lifetime=$3"
 }
 
+# kill_leftover_nodes [last]: SIGKILL every node process this run started that
+# is still there (with `last`, only the newest one), and say so. A node that
+# never got ready has no pid file, so nothing else would stop it: the next
+# start would share its data directory and ports, and the segment verification
+# would seal a log it still has open.
+kill_leftover_nodes() {
+  local pid pids tries
+  pids="$(cat "$WORKDIR/pids")"
+  [[ "${1:-}" != last ]] || pids="$(tail -n 1 "$WORKDIR/pids")"
+  for pid in $pids; do
+    [[ "$(ps -o args= -p "$pid" 2> /dev/null)" =~ vtop-node\ (meta|data)\  ]] || continue
+    kill -KILL "$pid" 2> /dev/null || continue
+    for (( tries = 0; tries < 100; tries++ )); do
+      kill -0 "$pid" 2> /dev/null && [[ "$(ps -o stat= -p "$pid" 2> /dev/null)" != Z* ]] || break
+      sleep 0.1
+    done
+    log "killed a node that was still running without having got ready (pid $pid)"
+  done
+}
+
 start_soak_meta() { # <id> [env assignments...]
   local id="$1" life pid peers=() p; shift
   for p in 1 2 3; do [[ "$p" != "$id" ]] && peers+=("$p"); done
@@ -354,7 +386,7 @@ start_soak_meta() { # <id> [env assignments...]
   # when the node cannot load it (review of #881).
   pid="$(start_command "meta-$id-$life" "meta_node_ready" \
     ip netns exec "vtop-meta-$id" env "$@" "$VTOP_NODE" meta --config "$(emit_meta_config "$id" "${peers[@]}")")" \
-    || return 1
+    || { kill_leftover_nodes last; return 1; }
   node_started "meta-$id" "$pid" "$life"
 }
 
@@ -372,7 +404,7 @@ start_soak_candidate() { # <n> [env assignments...]
   life="$(next_life "data-$n")"
   pid="$(start_command "data-candidate-$n-$life" "data_node_ready" \
     ip netns exec "vtop-data-$n" env "$@" "$VTOP_NODE" data --config "$(emit_soak_candidate_config "$n")")" \
-    || return 1
+    || { kill_leftover_nodes last; return 1; }
   node_started "data-$n" "$pid" "$life"
 }
 
@@ -432,10 +464,16 @@ watch_nodes() {
 ABORT_CHECK_INTERVAL=30
 ABORT_CHECK_AT=0
 SOAK_ABORTED=false
+EVENTS_LOST=0
 check_abort() {
-  local code=0
+  local code=0 lost=0
   [[ "$SOAK_ABORTED" == false ]] || return 0
   ABORT_CHECK_AT=$((SECONDS + ABORT_CHECK_INTERVAL))
+  [[ ! -e "$RUN_DIR/events-lost.txt" ]] || lost=$(($(wc -l < "$RUN_DIR/events-lost.txt")))
+  if (( lost > EVENTS_LOST )); then
+    log "WARNING: $lost event(s) could not be recorded so far; see events-lost.txt"
+    EVENTS_LOST=$lost
+  fi
   "${SOAK_PY[@]}" abort-check "$PROFILE" "$RUN_DIR" || code=$?
   case "$code" in
     0) ;;
@@ -856,8 +894,11 @@ event producer_stopped "acked=$(acked_total)" "exited=$producer_exited"
 # verification.
 [[ "$producer_exited" == true || "$SOAK_ABORTED" == true ]] \
   || fail "the producer did not exit within 60 s of the stop; the final read would overlap production"
-final_ok=false
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+# Ten attempts, two when the run was aborted, and none begun after ten minutes:
+# one against a node that accepts and never answers takes READ_TIMEOUT.
+final_ok=false attempts=10 deadline=$((SECONDS + 600))
+[[ "$SOAK_ABORTED" == false ]] || attempts=2
+for (( attempt = 0; attempt < attempts && SECONDS < deadline; attempt++ )); do
   [[ "$producer_exited" == true ]] || break
   if read_once; then final_ok=true; break; fi
   sleep 5
@@ -889,6 +930,7 @@ sys.exit(0 if rows and json.loads(rows[-1])['elapsed_s'] >= float(sys.argv[2]) e
 done
 touch "$RUN_DIR/stop-sampler"
 for name in data-1 data-2 data-3 meta-1 meta-2 meta-3; do stop_node_named "$name" TERM; done
+kill_leftover_nodes
 
 # vtopctl segment verify on every segment of every replica; the active tail is
 # sealed first (seal_and_verify_active's method, recorded instead of failing).
@@ -896,6 +938,22 @@ python3 - "$RUN_DIR/finals.json" > /dev/null <<'EOF'
 import json, sys
 json.dump({"replicas": {}}, open(sys.argv[1], "w"))
 EOF
+# Bounded, each command and the whole: a segment takes well under a second, and
+# a damaged directory is what an aborted run is likely to have. What ran out of
+# time is a failed segment, by name.
+SEGMENT_TIMEOUT="${CHAOS_SOAK_SEGMENT_TIMEOUT_SECONDS:-120}"
+VERIFY_DEADLINE=$((SECONDS + 1800))
+# segment_step <log> <command...>: run it within SEGMENT_TIMEOUT.
+segment_step() {
+  local vlog="$1" code=0; shift
+  if (( SECONDS >= VERIFY_DEADLINE )); then
+    echo "not run, the segment verification is out of time: $*" >> "$vlog"
+    return 1
+  fi
+  timeout --kill-after=5 "$SEGMENT_TIMEOUT" "$@" >> "$vlog" 2>&1 || code=$?
+  [[ "$code" != 124 && "$code" != 137 ]] || echo "no answer within $SEGMENT_TIMEOUT s: $*" >> "$vlog"
+  return "$code"
+}
 for n in 1 2 3; do
   dir="$WORKDIR/disk-$n/data" vlog="$WORKDIR/logs/segment-verify-data-$n.log"
   : > "$vlog"
@@ -903,12 +961,12 @@ for n in 1 2 3; do
   for active in "$dir"/*.active; do
     [[ -f "$active" ]] || continue
     actives=$((actives + 1))
-    "$VTOP_NODE" seal-active --path "$active" >> "$vlog" 2>&1 || failed+=("seal:$(basename "$active")")
+    segment_step "$vlog" "$VTOP_NODE" seal-active --path "$active" || failed+=("seal:$(basename "$active")")
   done
   for segment in "$dir"/*.segment; do
     [[ -f "$segment" ]] || continue
     segments=$((segments + 1))
-    "$VTOPCTL" segment verify "$segment" --require self >> "$vlog" 2>&1 \
+    segment_step "$vlog" "$VTOPCTL" segment verify "$segment" --require self \
       || failed+=("$(basename "$segment")")
   done
   python3 - "$RUN_DIR/finals.json" "data-$n" "$segments" "$actives" ${failed[@]+"${failed[@]}"} <<'EOF'

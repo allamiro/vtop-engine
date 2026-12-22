@@ -86,9 +86,13 @@ these holds:
 | A node exits on its own three times | within 30 min | within 5 min | `node_down_abort_s` |
 | Recoveries fail one after another | 3 in a row | 2 in a row | `failed_recoveries_abort` |
 | The producer has nothing acknowledged | 1 h | 5 min | `no_ack_abort_s` |
+| The sampler has recorded nothing | 10 min | 4 min | twice `criteria.max_sample_gap_s` |
 
 A node a fault stopped counts from the end of that fault, and only if it did
-not come back. A profile whose time limits are shorter than its longest fault
+not come back. A node counts as down only while the samples find it down too,
+so a start that went unrecorded cannot end a healthy run. The last rule is a
+fault of the harness, not of the cluster, and its reason says so: without
+samples nothing more can be judged. A profile whose time limits are shorter than its longest fault
 hold and `recovery_timeout_s` together is refused, because it would abort a run
 that is still in time.
 
@@ -101,6 +105,12 @@ the criterion below fails, and the harness exits 1, as for any failed run. The
 nodes are stopped, so nothing is left running; whatever started the harness (a
 systemd unit, a rented host) can end with it.
 
+Neither a full disk nor a damaged record keeps a failed run going: the run
+stops even when `aborted.json` cannot be written, and a damaged line in
+`events.jsonl` or `samples.jsonl` is skipped, counted and reported. An event
+that cannot be recorded is tried once more and then reported in the run's log
+and in `events-lost.txt`.
+
 The check runs between the driver's own steps, so a stop can come later than
 the limit: a fault waits up to `recovery_timeout_s` for a leader, and a node
 that hangs while starting holds the driver for up to five minutes.
@@ -108,6 +118,21 @@ that hangs while starting holds the driver for up to five minutes.
 `scripts/live-chaos/soak/dead-node-drill.sh RUN_DIR` shows it on real
 processes: a smoke run in which a data node is killed and never starts again.
 It runs nightly, after the smoke.
+
+### What does not stop or fail a run
+
+- **A replica that is up but out of the replica set.** A full disk can break a
+  data node's epoch history
+  ([why](EPOCH_HISTORY_AFTER_A_FAILED_WRITE.md)). The leader then gives that
+  replica no session, and it stays out until an operator repairs it with
+  `vtopctl node repair`. The process is up and answers, the other two replicas keep acknowledging, and no criterion below
+  looks at whether a replica caught up again. So today the smoke does not fail
+  on it: the nightly smokes examined for #727 each passed with one replica left
+  out from the `disk_full` fault to the end of the run. A passing verdict does
+  not say that all three replicas were in the set.
+- **A node that exits now and then.** Three exits spread wider than the limit
+  above do not stop the run. Each is an unplanned exit, so the verdict fails at
+  the end.
 
 ## Pass or fail
 
@@ -225,6 +250,7 @@ python3 scripts/live-chaos/soak/cluster_soak_eval.py --profile RUN/profile.json 
 | `release/` | with `--release`: the archive, its bundle and `SHA256SUMS` as downloaded, and the extracted binaries |
 | `events.jsonl` | the run's events: node starts and exits, each fault's start, end and recovery, producer sessions, reads, the end |
 | `aborted.json` | only when the driver stopped the run early: why, which node, since when |
+| `events-lost.txt`, `events-damaged.txt`, `samples-damaged.txt` | only when there were any: the events that could not be recorded, and how many damaged lines the early-stop check skipped |
 | `samples.jsonl` | the per-node samples, and the records acknowledged by then; a node that is down says since when (`node_down_since`) |
 | `history/produce.jsonl`, `history/reads.jsonl` | the operation history |
 | `history-check.json` | the history checker's summary |

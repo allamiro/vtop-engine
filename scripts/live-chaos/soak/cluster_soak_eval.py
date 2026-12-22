@@ -60,8 +60,9 @@ def _nodes(samples: list[dict], kind: str | None = None) -> list[str]:
 def abort_record(events: list[dict], saved) -> dict | None:
     """What says the driver stopped the run early: aborted.json, or the
     `soak_aborted` event when that file is missing or says nothing. Either one
-    is an abort, and so is a file that cannot be read: the run's directory
-    must not pass because its record of the abort was damaged."""
+    is an abort, and so is a file that cannot be read, or a `run_end` that
+    says the run was aborted when neither could be written: the run's
+    directory must not pass because its record of the abort was damaged."""
     if isinstance(saved, dict) and saved.get("reason"):
         return saved
     recorded = [e for e in events if e.get("kind") == "soak_aborted"]
@@ -69,6 +70,9 @@ def abort_record(events: list[dict], saved) -> dict | None:
         return {k: v for k, v in recorded[-1].items() if k != "kind"}
     if saved is not None:
         return {"rule": None, "node": None, "reason": "aborted.json is there but does not say why"}
+    ends = [e for e in events if e.get("kind") == "run_end" and e.get("aborted")]
+    if ends:
+        return {"rule": None, "node": None, "reason": f"{ends[-1]['aborted']} (no other record of it was written)"}
     return None
 
 
@@ -473,7 +477,7 @@ def evaluate_run_dir(profile: dict, run_dir: Path) -> dict:
         abort_record(events, saved),
     )
     verdict["inputs"] = {name: sha256_of(path) for name, path in paths.items()}
-    if abort_file.exists():
+    if abort_file.is_file():
         verdict["inputs"]["aborted.json"] = sha256_of(abort_file)
     # What was soaked (cluster_soak.py binaries): a release's tag and archive
     # digest, or a build. Not a criterion; the verdict names what it is about.
@@ -495,6 +499,8 @@ def main(argv: list[str] | None = None) -> int:
         verdict = evaluate_run_dir(profile, args.run_dir)
     except (cluster_soak.ProfileError, InputError) as error:
         print(f"cluster_soak_eval: {error}", file=sys.stderr)
+        if (args.run_dir / "aborted.json").exists():
+            print("SOAK ABORTED EARLY (see aborted.json); its records could not be judged")
         return 2
     out = args.out or args.run_dir / "verdict.json"
     out.write_text(json.dumps(verdict, indent=2) + "\n")

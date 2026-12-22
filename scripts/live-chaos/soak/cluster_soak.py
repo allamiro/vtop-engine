@@ -13,8 +13,9 @@ right in Python than in shell, and that the evaluator must agree with:
   event         append one event to events.jsonl
   sampler       sample every node until the run's stop file appears
   abort-check   decide whether the run can still pass; when it cannot (a node
-                stays down or keeps exiting, recovery after recovery fails, or
-                nothing is acknowledged any more), write aborted.json and say so
+                stays down or keeps exiting, recovery after recovery fails,
+                nothing is acknowledged any more, or the sampler has stopped),
+                write aborted.json and say so
   leaders       every leadership a data node logged, as leaders.jsonl
   shim-source   the clock-skew shim's C source, read out of live-chaos
                 scenario 07 the way the engine soak reads it
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -345,7 +347,9 @@ def scrape(addr: str, wanted: tuple[str, ...], timeout: float = 3.0) -> dict | N
     try:
         with urllib.request.urlopen(f"http://{addr}/metrics", timeout=timeout) as response:
             return parse_metrics(response.read().decode(errors="replace"), wanted)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        # HTTPException: a node killed in the middle of its answer
+        # (IncompleteRead). No scrape may end the sampler.
         return None
 
 
@@ -463,6 +467,9 @@ RESTART_LOOP_EXITS = 3
 # `abort-check` exits with this when the run is to stop. Not 1 or 2, which a
 # check that broke would give, and a broken check must not end a run.
 ABORT_EXIT = 3
+# The sampler is taken for dead when its last sample is older than this many
+# `criteria.max_sample_gap_s`: one gap over that limit has failed the verdict.
+SAMPLER_STOPPED_GAPS = 2
 # How much of samples.jsonl's end the check reads: at about 2 KB a sample, a
 # week's file is some 40 MB, and the no-acknowledgement limit needs its last
 # hour or so.
@@ -475,8 +482,15 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
     `events` are the run's events in the order they were recorded, `samples`
     the latest ones. The answer names the `rule` that fired, the `node` it is
     about (None for the cluster), `since_s`, when that began, and the `reason`
-    in words. A node a fault holds down is down on purpose: it counts from the
-    fault's end, if the fault did not bring it back."""
+    in words; `harness_fault` marks the one that says nothing about the
+    cluster. A node a fault holds down is down on purpose: it counts from the
+    fault's end, if the fault did not bring it back.
+
+    The events say why a node is down, the samples that it is. An event can be
+    lost (a host too short of memory to start the recorder, say), and a node
+    whose start went unrecorded must not end a healthy run (review of #1076):
+    a node counts as down only while the samples find it down too, from the
+    later of the two."""
     window = profile["node_down_abort_s"]
     down: dict[str, tuple[bool, float]] = {}  # node -> (planned, since)
     exits: dict[str, list[float]] = {}
@@ -501,8 +515,16 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
         elif kind == "load_start":
             load_start = at
 
+    # What the last sample found, and whether it is recent enough to go by.
+    last_s = samples[-1]["elapsed_s"] if samples else load_start
+    sampler_limit = SAMPLER_STOPPED_GAPS * profile["criteria"]["max_sample_gap_s"]
+    sampled = last_s is not None and now_s - last_s < sampler_limit
+    found = (samples[-1].get("nodes") or {}) if samples and sampled else {}
     for node, (planned, since) in sorted(down.items(), key=lambda item: item[1][1]):
-        if not (planned and fault_running) and now_s - since >= window:
+        sampled_since = (found.get(node) or {}).get("node_down_since")
+        if (planned and fault_running) or sampled_since is None:
+            continue
+        if now_s - max(since, sampled_since) >= window:
             return _abort("node_down", node, since, f"{node} has been down since {since:.0f} s", now_s - since, window)
     for node, times in sorted(exits.items()):
         recent = [at for at in times if now_s - at <= window]
@@ -522,6 +544,12 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
             "reason": f"the cluster did not recover from the last {len(failed)} faults, since {failed[0]:.0f} s "
             f"(the limit is {profile['failed_recoveries_abort']} in a row)",
         }
+    if last_s is not None and not sampled:
+        what = f"the sampler has recorded nothing since {last_s:.0f} s, a fault of this harness and not of the cluster"
+        return {
+            **_abort("sampler_stopped", None, last_s, what, now_s - last_s, sampler_limit),
+            "harness_fault": True,
+        }
     counts = [(s["elapsed_s"], s["acked"]) for s in samples if isinstance(s.get("acked"), int)]
     if load_start is not None and counts:
         # When the count last moved, as far back as these samples go.
@@ -529,8 +557,7 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
         for (_, before), (at, after) in zip(counts, counts[1:]):
             if after > before:
                 since = max(load_start, at)
-        # Up to the last sample, not to now: a sampler that stopped says
-        # nothing about the producer.
+        # Up to the last sample, not to now: what came after it is unknown.
         idle = counts[-1][0] - since
         if idle >= profile["no_ack_abort_s"]:
             what = f"the producer has had nothing acknowledged since {since:.0f} s"
@@ -542,10 +569,11 @@ def _abort(rule: str, node: str | None, since: float, what: str, lasted: float, 
     return {"rule": rule, "node": node, "since_s": since, "reason": f"{what} ({lasted:.0f} s; the limit is {limit} s)"}
 
 
-def _complete_rows(path: Path, tail_bytes: int | None = None) -> list[dict]:
-    """The JSON lines of a file others are appending to: the whole file, or
-    what its last `tail_bytes` hold. The line still being written, and the one
-    the tail cuts into, are left out."""
+def _complete_rows(path: Path, tail_bytes: int | None = None) -> tuple[list[dict], int]:
+    """The records of a file others are appending to (the whole file, or what
+    its last `tail_bytes` hold), and how many lines were damaged. The line
+    still being written, and the one the tail cuts into, are left out. A
+    damaged line is skipped: one of them must not blind every later check."""
     try:
         with open(path, "rb") as handle:
             size = handle.seek(0, os.SEEK_END)
@@ -553,27 +581,59 @@ def _complete_rows(path: Path, tail_bytes: int | None = None) -> list[dict]:
             handle.seek(start)
             lines = handle.read().split(b"\n")
     except FileNotFoundError:
-        return []
-    return [json.loads(line) for line in lines[1 if start else 0 : -1] if line.strip()]
+        return [], 0
+    rows, damaged = [], 0
+    for line in lines[1 if start else 0 : -1]:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if isinstance(row, dict) and isinstance(row.get("elapsed_s"), (int, float)):
+            rows.append(row)
+        else:
+            damaged += 1
+    return rows, damaged
+
+
+def _said_before(path: Path, count: int) -> bool:
+    """Whether this count was reported already, and note it if not: the check
+    runs every 30 s, and a week of one warning would bury the rest of the log."""
+    try:
+        if path.exists() and path.read_text().strip() == str(count):
+            return True
+        path.write_text(f"{count}\n")
+    except OSError:
+        pass
+    return False
 
 
 def abort_check(profile: dict, run_dir: Path) -> int:
     """Decide from what the run has recorded; 0 to go on, ABORT_EXIT to stop.
-    An abort is written to aborted.json, recorded as `soak_aborted` and said
-    on stdout, where the operator's terminal or log has it."""
+    An abort is said on stdout, where the operator's terminal or log has it,
+    written to aborted.json and recorded as `soak_aborted`. The exit status is
+    what stops the run, so a disk too full for either record does not keep a
+    failed run going."""
     now_s = elapsed(run_dir)
-    found = abort_decision(
-        _complete_rows(run_dir / "events.jsonl"),
-        _complete_rows(run_dir / "samples.jsonl", SAMPLES_TAIL_BYTES),
-        now_s,
-        profile,
-    )
+    events, damaged_events = _complete_rows(run_dir / "events.jsonl")
+    samples, damaged_samples = _complete_rows(run_dir / "samples.jsonl", SAMPLES_TAIL_BYTES)
+    for name, damaged in (("events", damaged_events), ("samples", damaged_samples)):
+        if damaged and not _said_before(run_dir / f"{name}-damaged.txt", damaged):
+            print(f"WARNING: {damaged} damaged line(s) in {name}.jsonl left out of the check", flush=True)
+    found = abort_decision(events, samples, now_s, profile)
     if found is None:
         return 0
     print(f"=== SOAK ABORTED EARLY: {found['reason']} ===", flush=True)
-    record_event(run_dir, "soak_aborted", found)
-    record = {**found, "elapsed_s": now_s, "ts": _stamp()}
-    (run_dir / "aborted.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    text = json.dumps({**found, "elapsed_s": now_s, "ts": _stamp()}, indent=2, sort_keys=True) + "\n"
+    for what, write in (
+        ("aborted.json", lambda: (run_dir / "aborted.json").write_text(text)),
+        ("the soak_aborted event", lambda: record_event(run_dir, "soak_aborted", found)),
+    ):
+        try:
+            write()
+        except OSError as error:
+            print(f"WARNING: could not write {what} ({error}); the run stops all the same", flush=True)
     return ABORT_EXIT
 
 
