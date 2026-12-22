@@ -99,7 +99,7 @@ dispute, `fencing-epochs.kept-dispute`. If its fsync fails, and the node then
 changes role in the same process or restarts, the record counts as written. A
 power loss after that can lose it. The next session with a leader starts with a
 fence, which compares the histories again and records the same dispute before
-the replica takes a record. This was so before v0.12.2 too.
+the replica takes a record. This was so in v0.12.2 too.
 
 A `fencing-epochs.rewrite` or `fencing-epochs.leader.rewrite` left by a crash
 is harmless. It is never read, and the next rewrite replaces it.
