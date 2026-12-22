@@ -130,6 +130,11 @@ fn populated() -> String {
             .with_label_values(&["q4-2026", r.as_str()])
             .inc_by(0);
     }
+    for r in vtop_core::manifest::PqOutcome::RESULTS {
+        m.manifest_pq_signatures_total
+            .with_label_values(&["archive-2026", r])
+            .inc_by(0);
+    }
     for r in telemetry::OBJECT_LOCK_CHECK_RESULTS {
         m.object_lock_checks_total
             .with_label_values(&["default", r])
@@ -981,6 +986,62 @@ fn a_hostile_manifest_key_id_never_becomes_a_label() {
     );
     assert!(
         !text.contains(hostile),
+        "a manifest's id became a label: {text}"
+    );
+}
+
+/// ML-DSA signature checks are counted the same way: by the configured id of
+/// the key, `none` or `other`, and one of six results. The id a manifest
+/// names comes from storage and is never a label, whether the verifier holds
+/// no key by it or was given one key for whatever the manifest names.
+#[test]
+fn a_hostile_signature_key_id_never_becomes_a_label() {
+    use serde_json::{json, Value};
+    use vtop_core::manifest::{ParsedManifest, PqOutcome, PqPublicKey, PqVerifier};
+    let m = telemetry::init().expect("registry must initialize");
+    let fixture: &[u8] =
+        include_bytes!("../../vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.json");
+    let key = PqPublicKey::from_pem(include_str!(
+        "../../vtop-core/tests/fixtures/manifests/pq-0.4-ml-dsa-65.pub"
+    ))
+    .unwrap();
+    // 64 characters, the most the format reads.
+    let hostile = format!("attacker-chosen-{}", "0123456789abcdef".repeat(3));
+    assert_eq!(hostile.len(), 64);
+    let mut doc: Value = serde_json::from_slice(fixture).unwrap();
+    doc["manifest"]["pq_signature"]["key_id"] = json!(hostile);
+    let doc = serde_json::to_vec(&doc).unwrap();
+    let named = PqVerifier::new(vec![key.clone().with_id("archive-2026").unwrap()], false).unwrap();
+    let unnamed = PqVerifier::new(vec![key], false).unwrap();
+    for (bytes, verifier, labels) in [
+        (fixture, &named, ["archive-2026", "verified"]),
+        (&doc[..], &named, ["other", "unknown_key"]),
+        (&doc[..], &unnamed, ["none", "invalid"]),
+    ] {
+        let counter = m.manifest_pq_signatures_total.with_label_values(&labels);
+        let before = counter.get();
+        let manifest = ParsedManifest::from_slice(bytes).unwrap();
+        for _ in 0..2 {
+            let outcome = manifest.verify_pq(verifier);
+            assert_eq!(outcome.as_str(), labels[1]);
+            verifier.count(manifest.pq_field(), &outcome);
+        }
+        assert_eq!(counter.get(), before + 2, "every check is counted");
+    }
+    assert!(PqOutcome::RESULTS.contains(&"invalid"));
+    let text = m.encode().expect("encode must succeed");
+    assert!(
+        text.contains("# TYPE vtop_manifest_pq_signatures_total counter"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"vtop_manifest_pq_signatures_total{key_id="other",result="unknown_key"}"#
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains(&hostile),
         "a manifest's id became a label: {text}"
     );
 }

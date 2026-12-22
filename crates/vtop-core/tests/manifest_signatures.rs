@@ -346,7 +346,7 @@ fn public_keys_are_read_strictly() {
     }
     let body = GOLDEN_KEY.lines().nth(1).unwrap();
     // The OID changed to ML-DSA-44's, and a block cut short.
-    let wrong_oid = GOLDEN_KEY.replacen("AMS", "AMR", 1);
+    let wrong_oid = GOLDEN_KEY.replacen("AxID", "AxED", 1);
     let short = GOLDEN_KEY.replacen(&format!("{body}\n"), "", 1);
     // An RSA or EC key is a PEM public key too.
     let other = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----\n";
