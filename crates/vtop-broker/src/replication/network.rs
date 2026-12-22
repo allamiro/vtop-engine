@@ -513,15 +513,30 @@ pub(crate) fn appends_from_log(
 /// Apply surface hosted by a follower peer server.
 pub trait ReplicaPeerHandler: Send + Sync {
     fn node_id(&self) -> Uuid;
+    /// Append `request`, sent by `peer`.
+    ///
+    /// The write verbs (this one, [`Self::apply_append_batch`],
+    /// [`Self::observe_hwm`] and [`Self::fence`]) are given what
+    /// [`Self::authorize_writer`] is: that method knows the replica set, and
+    /// only the replica knows which node of it holds the range's lease (R8).
+    /// The fencing epoch in the frame does not say, since any member can copy
+    /// it. A handler that delegates passes `peer` on; there is no form of
+    /// these without it, so it cannot be lost on the way.
     fn apply_append(
         &self,
+        peer: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)>;
     fn apply_append_batch(
         &self,
+        peer: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)>;
-    fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)>;
+    fn observe_hwm(
+        &self,
+        peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)>;
     fn status(
         &self,
         range: &vtop_protocol::RangeIdentity,
@@ -570,6 +585,7 @@ pub trait ReplicaPeerHandler: Send + Sync {
     /// answer that cannot be mistaken for success.
     fn fence(
         &self,
+        _peer: Option<Uuid>,
         _range: &vtop_protocol::RangeIdentity,
         _fencing_epoch: u64,
         _leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
@@ -640,20 +656,43 @@ impl ReplicaPeerHandler for InProcessFollower {
 
     fn apply_append(
         &self,
+        peer: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        InProcessFollower::apply_append(self, request)
+        self.apply_append_sent_by(peer, request)
     }
 
     fn apply_append_batch(
         &self,
+        peer: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        InProcessFollower::apply_append_batch(self, requests)
+        self.apply_append_batch_sent_by(peer, requests)
     }
 
-    fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
-        InProcessFollower::observe_hwm(self, update)
+    fn observe_hwm(
+        &self,
+        peer: Option<Uuid>,
+        update: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.observe_hwm_sent_by(peer, update)
+    }
+
+    fn fence(
+        &self,
+        peer: Option<Uuid>,
+        range: &vtop_protocol::RangeIdentity,
+        fencing_epoch: u64,
+        leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
+    ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
+        if range != self.range() {
+            return Err((
+                ErrorCode::WrongRange,
+                "fence range identity does not match this follower".to_owned(),
+            ));
+        }
+        let outcome = self.fence_sent_by(peer, fencing_epoch, leader_epoch_starts)?;
+        Ok(fence_response(outcome))
     }
 
     fn status(
@@ -693,34 +732,22 @@ impl ReplicaPeerHandler for InProcessFollower {
             })
             .collect())
     }
+}
 
-    fn fence(
-        &self,
-        range: &vtop_protocol::RangeIdentity,
-        fencing_epoch: u64,
-        leader_epoch_starts: &[crate::fencing_epochs::EpochStart],
-    ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
-        if range != self.range() {
-            return Err((
-                ErrorCode::WrongRange,
-                "fence range identity does not match this follower".to_owned(),
-            ));
-        }
-        let outcome = InProcessFollower::fence(self, fencing_epoch, leader_epoch_starts)?;
-        Ok(vtop_protocol::ReplicaFenceResponse {
-            fencing_epoch: outcome.fencing_epoch,
-            local_committed_offset: outcome.local_committed_offset,
-            next_offset: outcome.next_offset,
-            epoch_starts: outcome
-                .epoch_starts
-                .into_iter()
-                .map(|entry| vtop_protocol::ReplicaEpochStart {
-                    epoch: entry.epoch,
-                    start_offset: entry.start_offset,
-                })
-                .collect(),
-            truncated_records: outcome.truncated_records,
-        })
+fn fence_response(outcome: super::FenceOutcome) -> vtop_protocol::ReplicaFenceResponse {
+    vtop_protocol::ReplicaFenceResponse {
+        fencing_epoch: outcome.fencing_epoch,
+        local_committed_offset: outcome.local_committed_offset,
+        next_offset: outcome.next_offset,
+        epoch_starts: outcome
+            .epoch_starts
+            .into_iter()
+            .map(|entry| vtop_protocol::ReplicaEpochStart {
+                epoch: entry.epoch,
+                start_offset: entry.start_offset,
+            })
+            .collect(),
+        truncated_records: outcome.truncated_records,
     }
 }
 
@@ -1176,7 +1203,7 @@ fn dispatch_replica_frame(
         match message {
             Message::ReplicaAppendRequest(request) => match handler
                 .authorize_writer(peer)
-                .and_then(|()| handler.apply_append(&request))
+                .and_then(|()| handler.apply_append(peer, &request))
             {
                 Ok(response) => Message::ReplicaAppendResponse(response),
                 Err((code, message)) => error_message(code, message),
@@ -1184,7 +1211,7 @@ fn dispatch_replica_frame(
             Message::ReplicaAppendBatchRequest(batch) => {
                 match handler
                     .authorize_writer(peer)
-                    .and_then(|()| handler.apply_append_batch(&batch.requests))
+                    .and_then(|()| handler.apply_append_batch(peer, &batch.requests))
                 {
                     Ok(response) => Message::ReplicaAppendResponse(response),
                     Err((code, message)) => error_message(code, message),
@@ -1193,7 +1220,7 @@ fn dispatch_replica_frame(
             Message::CommittedHwmUpdate(update) => {
                 // No answer to an update, so a refusal is silent too.
                 if handler.authorize_writer(peer).is_ok() {
-                    let _ = handler.observe_hwm(&update);
+                    let _ = handler.observe_hwm(peer, &update);
                 }
                 return None;
             }
@@ -1267,7 +1294,12 @@ fn dispatch_replica_frame(
                     })
                     .collect();
                 match handler.authorize_writer(peer).and_then(|()| {
-                    handler.fence(&request.range, request.fencing_epoch, &leader_epoch_starts)
+                    handler.fence(
+                        peer,
+                        &request.range,
+                        request.fencing_epoch,
+                        &leader_epoch_starts,
+                    )
                 }) {
                     Ok(response) => Message::ReplicaFenceResponse(response),
                     Err((code, message)) => error_message(code, message),
@@ -3039,6 +3071,14 @@ fn names_a_producer(refusal: &str) -> bool {
     refusal.starts_with("producer ")
 }
 
+/// Whether a `Fenced` answer says that this node does not hold the range's
+/// lease (R8). Metadata binds an epoch to one node, so it does not pass
+/// either: the leader's certificate does not name it, or it writes without
+/// the lease. As above, only the log line depends on it.
+fn names_another_holder(refusal: &str) -> bool {
+    refusal.contains(super::ONLY_THE_LEASE_HOLDER)
+}
+
 fn handle_response(
     frame: WireFrame,
     inflight: &mut HashMap<u64, Inflight>,
@@ -3100,19 +3140,27 @@ fn handle_response(
         //
         // A follower also answers `Fenced` when it holds a newer epoch of the
         // record's producer. That does not pass, and nothing else says why
-        // the write got no acknowledgement (#727).
+        // the write got no acknowledgement (#727). Nor does the answer to a
+        // sender it does not take for the lease holder (R8).
         Message::Error(ErrorResponse {
             code: ErrorCode::Fenced,
             message,
             ..
         }) => {
             let range = entry.requests.first().map(|request| &request.range);
-            if let (true, Some(range)) = (names_a_producer(&message), range) {
+            let about = if names_a_producer(&message) {
+                Some("#727")
+            } else if names_another_holder(&message) {
+                Some("R8")
+            } else {
+                None
+            };
+            if let (Some(about), Some(range)) = (about, range) {
                 warn_rate_limited(
                     &refusal_key(range, channel.node_id),
                     &format!(
                         "replica {}: it refused an append of range {}/{}, so the write is not \
-                         acknowledged there ({message}) (#727)",
+                         acknowledged there ({message}) ({about})",
                         channel.node_id, range.topic, range.range_id
                     ),
                 );
@@ -3671,6 +3719,18 @@ pub(crate) fn assert_peer_uuid(
     Ok(())
 }
 
+/// Whether `certificate`'s CN is `node`'s UUID, the name it has on the replica
+/// plane; the error says what it is instead.
+pub fn certificate_names_node(certificate: &CertificateDer<'_>, node: Uuid) -> BrokerResult<()> {
+    let named = uuid_from_cert(certificate)?;
+    if named != node {
+        return Err(crate::BrokerError::InvalidConfig(format!(
+            "its CN is {named}, not {node}"
+        )));
+    }
+    Ok(())
+}
+
 fn uuid_from_cert(der: &CertificateDer<'_>) -> BrokerResult<Uuid> {
     use x509_parser::prelude::*;
     let (_, cert) = X509Certificate::from_der(der.as_ref()).map_err(|error| {
@@ -3710,17 +3770,23 @@ mod tests {
             }
             fn apply_append(
                 &self,
+                _peer: Option<Uuid>,
                 _: &ReplicaAppendRequest,
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 unreachable!("no frame is sent")
             }
             fn apply_append_batch(
                 &self,
+                _peer: Option<Uuid>,
                 _: &[ReplicaAppendRequest],
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 unreachable!("no frame is sent")
             }
-            fn observe_hwm(&self, _: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+            fn observe_hwm(
+                &self,
+                _peer: Option<Uuid>,
+                _: &CommittedHwmUpdate,
+            ) -> Result<(), (ErrorCode, String)> {
                 unreachable!("no frame is sent")
             }
             fn status(
@@ -3816,17 +3882,23 @@ mod tests {
             }
             fn apply_append(
                 &self,
+                _peer: Option<Uuid>,
                 _: &ReplicaAppendRequest,
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 unreachable!("refused before any frame")
             }
             fn apply_append_batch(
                 &self,
+                _peer: Option<Uuid>,
                 _: &[ReplicaAppendRequest],
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 unreachable!("refused before any frame")
             }
-            fn observe_hwm(&self, _: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+            fn observe_hwm(
+                &self,
+                _peer: Option<Uuid>,
+                _: &CommittedHwmUpdate,
+            ) -> Result<(), (ErrorCode, String)> {
                 unreachable!("refused before any frame")
             }
             fn status(
@@ -3877,17 +3949,23 @@ mod tests {
             }
             fn apply_append(
                 &self,
+                _peer: Option<Uuid>,
                 _: &ReplicaAppendRequest,
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 panic!("an unauthorized peer reached apply_append")
             }
             fn apply_append_batch(
                 &self,
+                _peer: Option<Uuid>,
                 _: &[ReplicaAppendRequest],
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 panic!("an unauthorized peer reached apply_append_batch")
             }
-            fn observe_hwm(&self, _: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+            fn observe_hwm(
+                &self,
+                _peer: Option<Uuid>,
+                _: &CommittedHwmUpdate,
+            ) -> Result<(), (ErrorCode, String)> {
                 panic!("an unauthorized peer reached observe_hwm")
             }
             fn status(
@@ -3898,6 +3976,7 @@ mod tests {
             }
             fn fence(
                 &self,
+                _peer: Option<Uuid>,
                 _: &RangeIdentity,
                 _: u64,
                 _: &[crate::fencing_epochs::EpochStart],
@@ -3948,6 +4027,125 @@ mod tests {
             committed_high_watermark: 5,
         });
         assert!(dispatch_replica_frame(&Gated, peer, frame(hwm)).is_none());
+    }
+
+    /// R8 at the server's dispatch: a member of the replica set that does not
+    /// hold the range's lease is refused an append, a high-water mark and a
+    /// fence, judged by the peer identity the TLS layer verified rather than
+    /// by the `leader_node_id` its frame declares; the holder is served.
+    #[test]
+    fn a_replica_set_member_without_the_lease_is_refused_by_its_verified_identity() {
+        use vtop_log::{ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor};
+        const HOLDER: Uuid = Uuid::from_u128(0xA1);
+        const MEMBER: Uuid = Uuid::from_u128(0xA3);
+        const EPOCH: u64 = 7;
+        let dir = tempfile::tempdir().unwrap();
+        let range = RangeIdentity {
+            topic: "events.v1".to_owned(),
+            topic_epoch: 1,
+            range_id: Uuid::from_u128(0xC1),
+            range_generation: 0,
+        };
+        let segment = ActiveSegment::create(
+            dir.path().join("range.active"),
+            SegmentDescriptor {
+                segment_id: Uuid::from_u128(0xE1),
+                topic: range.topic.clone(),
+                topic_epoch: 1,
+                lineage: RangeLineage {
+                    range_id: range.range_id,
+                    generation: 0,
+                    key_range: KeyRange::full(),
+                    parents: Vec::new(),
+                },
+                base_offset: 0,
+            },
+            SegmentConfig::default(),
+        )
+        .unwrap();
+        let meta = crate::MetaFencingEpoch::new(EPOCH);
+        let follower = InProcessFollower::new(
+            Uuid::from_u128(0xA2),
+            segment,
+            crate::ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+            range.clone(),
+            EPOCH,
+            meta.clone(),
+            crate::replication::ClusterCommittedOffset::new(0),
+        )
+        .unwrap();
+        follower.set_fencing_epoch_journal(
+            crate::fencing_epochs::FencingEpochJournal::open(dir.path().join("fencing-epochs"))
+                .unwrap(),
+        );
+        meta.observe_holder(EPOCH, HOLDER);
+
+        let frame = |message| WireFrame {
+            request_id: 1,
+            stream_id: 1,
+            message,
+        };
+        let append = Message::ReplicaAppendRequest(ReplicaAppendRequest {
+            range: range.clone(),
+            fencing_epoch: EPOCH,
+            // The member names the holder; its certificate names the member.
+            leader_node_id: HOLDER,
+            expected_base_offset: 0,
+            producer_id: Uuid::from_u128(0xB1),
+            producer_epoch: 1,
+            first_sequence: 0,
+            records: vec![ProduceRecord {
+                timestamp_millis: 1_000,
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            }],
+        });
+        let reply = dispatch_replica_frame(&follower, Some(MEMBER), frame(append.clone()))
+            .expect("an append is answered");
+        match &reply.message {
+            Message::Error(error) => {
+                assert_eq!(error.code, ErrorCode::Fenced, "{error:?}");
+                assert!(error.message.contains(&HOLDER.to_string()), "{error:?}");
+                // What the leader's log line depends on.
+                assert!(names_another_holder(&error.message), "{error:?}");
+                assert!(!names_a_producer(&error.message), "{error:?}");
+            }
+            other => panic!("a member without the lease must be refused: {other:?}"),
+        }
+        let fence = Message::ReplicaFenceRequest(vtop_protocol::ReplicaFenceRequest {
+            range: range.clone(),
+            fencing_epoch: EPOCH,
+            leader_epoch_starts: Vec::new(),
+        });
+        let reply = dispatch_replica_frame(&follower, Some(MEMBER), frame(fence.clone()))
+            .expect("a fence is answered");
+        assert!(
+            matches!(&reply.message, Message::Error(error) if error.code == ErrorCode::Fenced),
+            "{reply:?}"
+        );
+        let hwm = Message::CommittedHwmUpdate(CommittedHwmUpdate {
+            range: range.clone(),
+            fencing_epoch: EPOCH,
+            committed_high_watermark: 1,
+        });
+        assert!(dispatch_replica_frame(&follower, Some(MEMBER), frame(hwm)).is_none());
+        assert_eq!(meta.writes_refused_not_holder(), 3);
+        assert_eq!(follower.next_offset(), 0, "nothing reached the log");
+
+        let reply = dispatch_replica_frame(&follower, Some(HOLDER), frame(append))
+            .expect("an append is answered");
+        assert!(
+            matches!(reply.message, Message::ReplicaAppendResponse(_)),
+            "the lease holder is served: {reply:?}"
+        );
+        let reply = dispatch_replica_frame(&follower, Some(HOLDER), frame(fence))
+            .expect("a fence is answered");
+        assert!(
+            matches!(reply.message, Message::ReplicaFenceResponse(_)),
+            "the lease holder fences: {reply:?}"
+        );
+        assert_eq!(follower.next_offset(), 1);
+        assert_eq!(meta.writes_refused_not_holder(), 3);
     }
 
     /// The plaintext status plane never evaluates TLS naming (#410): an
@@ -4171,17 +4369,23 @@ mod tests {
             }
             fn apply_append(
                 &self,
+                _peer: Option<Uuid>,
                 _: &ReplicaAppendRequest,
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 unreachable!("a hello is not an append")
             }
             fn apply_append_batch(
                 &self,
+                _peer: Option<Uuid>,
                 _: &[ReplicaAppendRequest],
             ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
                 unreachable!("a hello is not an append")
             }
-            fn observe_hwm(&self, _: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+            fn observe_hwm(
+                &self,
+                _peer: Option<Uuid>,
+                _: &CommittedHwmUpdate,
+            ) -> Result<(), (ErrorCode, String)> {
                 unreachable!("a hello is not a high-water mark")
             }
             fn status(

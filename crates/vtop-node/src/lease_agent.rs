@@ -156,6 +156,14 @@ pub trait LeasePublisher: Send + Sync {
     /// demotion records the epoch as finished, and a later promotion at the
     /// same epoch would be a permanent no-op.
     fn suspend(&self, fencing_epoch: u64);
+    /// Metadata names `holder` as holding the range at `fencing_epoch` (R8),
+    /// this node included. Called for every lease that is read or acquired,
+    /// BEFORE the promote or demote that makes that epoch the one a follower
+    /// serves, so the follower can refuse a replicated write at it from any
+    /// other member of the replica set
+    /// ([`vtop_broker::MetaFencingEpoch::observe_holder`]). Defaults to
+    /// nothing, for a publisher whose node never takes replicated writes.
+    fn observe_holder(&self, _fencing_epoch: u64, _holder: Uuid) {}
 }
 
 /// Asks the replica set where its disks actually are.
@@ -4405,6 +4413,13 @@ impl LeaseAgent {
             .await
             .ok()
             .map(|view| {
+                // As every lease that is read (R8): a round abandoned in the
+                // middle of an acquisition did not get that far.
+                if let Some(lease) = &view.lease {
+                    self.promoter
+                        .publisher
+                        .observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
+                }
                 view.lease
                     .filter(|lease| lease.holder_node_uuid == self.node_uuid)
                     .map(|lease| lease.fencing_epoch)
@@ -4579,6 +4594,14 @@ impl LeaseAgent {
                     .read_range_lease(self.topic_uuid, self.range_uuid),
             )
             .await?;
+        // Who holds it, whoever that is and before anything below makes the
+        // epoch one this node's replica serves (R8). This node's own leases
+        // too: it follows again after them, at the same epoch.
+        if let Some(lease) = &view.lease {
+            self.promoter
+                .publisher
+                .observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
+        }
         let decision = decide(&view, self.node_uuid, now_ms());
         if let Some(holder) = &self.holder {
             let seen = observed_holder(&view, now_ms());
@@ -4718,6 +4741,10 @@ impl LeaseAgent {
                 }
                 match self.acquire(expected_range_generation).await? {
                     Some(fencing_epoch) => {
+                        // As every lease that is read (R8).
+                        self.promoter
+                            .publisher
+                            .observe_holder(fencing_epoch, self.node_uuid);
                         let granted_until = Some(
                             round_started_ms
                                 .saturating_add_unsigned(duration_ms(self.config.lease_duration)?),
@@ -6905,6 +6932,106 @@ mod tests {
         serving.abort();
     }
 
+    /// A tier whose range `holder` leases at epoch 4, and `node`'s client.
+    async fn leased_to(
+        holder: Uuid,
+        node: Uuid,
+    ) -> (AdminClient, Arc<ReleasingTier>, tokio::task::JoinHandle<()>) {
+        let tier = Arc::new(ReleasingTier {
+            level: vtop_meta::HOLDER_RELEASE_FEATURE_LEVEL,
+            holder,
+            epoch: 4,
+            proposals: std::sync::Mutex::new(Vec::new()),
+        });
+        let (mut clients, serving) = tls_admin(
+            Arc::clone(&tier),
+            vtop_meta::transport::AdminAuthorizer::permissive(),
+            &[&node.to_string()],
+        )
+        .await;
+        (clients.pop().unwrap(), tier, serving)
+    }
+
+    /// R8: an agent that finds a rival holding the range tells its publisher
+    /// who that is before the demotion that makes a following candidate serve
+    /// the rival's epoch, whether or not it held the range itself. In the
+    /// other order, or without it, the follower would take a write at that
+    /// epoch from any member of the replica set. It asks metadata for nothing.
+    #[tokio::test]
+    async fn a_waiting_agent_names_the_holder_before_it_serves_the_holders_epoch() {
+        let node = Uuid::from_u128(0xa1);
+        let rival = Uuid::from_u128(0xb2);
+        for (held, own_demotion) in [(None, None), (Some(3), Some(("demote", 3, None)))] {
+            let (admin, tier, serving) = leased_to(rival, node).await;
+            let publisher = Arc::new(Recorder::default());
+            let mut agent = LeaseAgent::new(
+                admin,
+                LeaseAgentConfig::default(),
+                node,
+                Uuid::from_u128(20),
+                Uuid::from_u128(21),
+                Arc::clone(&publisher) as Arc<dyn LeasePublisher>,
+                None,
+            )
+            .unwrap();
+            if let Some(fencing_epoch) = held {
+                agent.state = LeaseState::Held { fencing_epoch };
+            }
+            agent.step().await.unwrap();
+            let expected: Vec<_> = [("holder", 4, Some(rival))]
+                .into_iter()
+                .chain(own_demotion)
+                .chain([("demote", 4, None)])
+                .collect();
+            assert_eq!(
+                *publisher.calls.lock().unwrap(),
+                expected,
+                "after holding {held:?}"
+            );
+            assert!(tier.proposals.lock().unwrap().is_empty());
+            serving.abort();
+        }
+    }
+
+    /// R8, the same for a static follower, whose reader is the lease watcher:
+    /// on every poll the holder first, then the epoch.
+    #[tokio::test]
+    async fn a_lease_watcher_names_the_holder_before_it_serves_the_holders_epoch() {
+        let leader = Uuid::from_u128(0xb2);
+        let (admin, _tier, serving) = leased_to(leader, Uuid::from_u128(0xa1)).await;
+        let publisher = Arc::new(Recorder::default());
+        let watcher = crate::lease_watcher::LeaseWatcher::new(
+            admin,
+            Uuid::from_u128(20),
+            Uuid::from_u128(21),
+            crate::lease_watcher::LeaseWatcherConfig {
+                poll_interval: Duration::from_millis(10),
+                request_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&publisher) as Arc<dyn LeasePublisher>,
+            None,
+        )
+        .unwrap();
+        let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let watching = tokio::spawn(watcher.run(shutdown_rx));
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while publisher.calls.lock().unwrap().len() < 4 {
+            assert!(
+                std::time::Instant::now() < until,
+                "the watcher published {:?}",
+                publisher.calls.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        watching.abort();
+        let poll = [("holder", 4, Some(leader)), ("promote", 4, None)];
+        assert_eq!(
+            publisher.calls.lock().unwrap()[..4],
+            [poll, poll].concat()[..]
+        );
+        serving.abort();
+    }
+
     /// #732: a metadata tier below the holder release's level refuses it
     /// before replicating anything, and the node releases with the
     /// holder-less form instead - which works wherever admin authorization
@@ -7142,6 +7269,9 @@ mod tests {
         promoted: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
         demoted: std::sync::Mutex<Vec<u64>>,
         suspended: std::sync::Mutex<Vec<u64>>,
+        /// Every call that changes what a follower takes writes under, in
+        /// order; the holder is named by `observe_holder` only.
+        calls: std::sync::Mutex<Vec<(&'static str, u64, Option<Uuid>)>>,
         /// Outcomes reported to metadata, in order; `refuse_reports` makes
         /// every report fail, the way an unreachable metadata plane would.
         reported: std::sync::Mutex<Vec<(u64, vtop_meta::PromotionOutcome)>>,
@@ -7149,6 +7279,12 @@ mod tests {
     }
 
     impl Recorder {
+        fn called(&self, what: &'static str, fencing_epoch: u64, holder: Option<Uuid>) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((what, fencing_epoch, holder));
+        }
         fn last_reported(&self) -> Option<vtop_meta::PromotionOutcome> {
             self.reported
                 .lock()
@@ -7183,13 +7319,18 @@ mod tests {
     }
 
     impl LeasePublisher for Recorder {
+        fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
+            self.called("holder", fencing_epoch, Some(holder));
+        }
         fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>) {
+            self.called("promote", fencing_epoch, None);
             self.promoted
                 .lock()
                 .unwrap()
                 .push((fencing_epoch, committed_offset));
         }
         fn demote(&self, fencing_epoch: u64) {
+            self.called("demote", fencing_epoch, None);
             self.demoted.lock().unwrap().push(fencing_epoch);
         }
         fn suspend(&self, fencing_epoch: u64) {

@@ -54,8 +54,8 @@ use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPL
 
 const SEED: u64 = 0x5eed_0727;
 const DATA_DIR: &str = "/node";
-const TOPIC: Uuid = Uuid::from_u128(0x70);
-const RANGE: Uuid = Uuid::from_u128(0x71);
+pub(crate) const TOPIC: Uuid = Uuid::from_u128(0x70);
+pub(crate) const RANGE: Uuid = Uuid::from_u128(0x71);
 /// Records every replica holds before the first failure.
 const RECORDS: u64 = 5;
 
@@ -79,11 +79,11 @@ const WEEKLONG: LeaseAgentConfig = LeaseAgentConfig {
     poll_interval: Duration::from_secs(10),
 };
 
-fn node_id(node: usize) -> Uuid {
+pub(crate) fn node_id(node: usize) -> Uuid {
     Uuid::from_u128(0xA0 + node as u128)
 }
 
-fn range() -> RangeIdentity {
+pub(crate) fn range() -> RangeIdentity {
     RangeIdentity {
         topic: "telemetry".to_owned(),
         topic_epoch: 1,
@@ -94,8 +94,10 @@ fn range() -> RangeIdentity {
 
 /// The metadata plane: the state machine every voter applies, without the
 /// Raft group in front of it.
-struct Metadata {
+pub(crate) struct Metadata {
     applied: Mutex<Applied>,
+    /// Whether the agents cannot reach it.
+    cut_off: AtomicBool,
     /// Whether promotions cannot be recorded, though leases are granted.
     records_nothing: AtomicBool,
 }
@@ -107,6 +109,77 @@ struct Applied {
 }
 
 impl Metadata {
+    /// With three nodes and the range, whose lease is free.
+    pub(crate) fn with_the_range() -> Arc<Self> {
+        let metadata = Arc::new(Self {
+            applied: Mutex::default(),
+            cut_off: AtomicBool::default(),
+            records_nothing: AtomicBool::default(),
+        });
+        let env = |request| CommandEnvelope {
+            request_id: Uuid::from_u128(request),
+            issued_at_ms: 0,
+        };
+        // The level first: a registered node that has reported no version
+        // would hold it back.
+        let mut commands = vec![MetadataCommand::SetFeatureLevel {
+            env: env(1),
+            feature_level: SUPPORTED_FEATURE_LEVEL,
+        }];
+        for node in 0..3 {
+            commands.push(MetadataCommand::RegisterNode {
+                env: env(2 + node as u128),
+                node_uuid: node_id(node),
+                addr: format!("10.0.0.{node}:9400"),
+                expected_generation: None,
+            });
+        }
+        commands.push(MetadataCommand::CreateTopic {
+            env: env(5),
+            name: range().topic,
+            topic_uuid: TOPIC,
+            root_range_uuid: RANGE,
+        });
+        for command in &commands {
+            let (_, answer) = metadata.apply(command);
+            assert!(
+                !matches!(answer, MetadataResponse::Rejected(_)),
+                "{command:?}: {answer:?}"
+            );
+        }
+        metadata
+    }
+
+    /// Grant the free lease to `holder`, whether or not it is there to serve it.
+    pub(crate) fn grant(&self, holder: Uuid) -> u64 {
+        let (_, answer) = self.apply(&MetadataCommand::AcquireRangeLease {
+            env: CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: wall_ms(),
+            },
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            holder_node_uuid: holder,
+            expected_range_generation: self.range().generation,
+            lease_duration_ms: CONFIG.lease_duration.as_millis() as u64,
+        });
+        match answer {
+            MetadataResponse::LeaseGranted { fencing_epoch } => fencing_epoch,
+            other => panic!("the lease was free: {other:?}"),
+        }
+    }
+
+    pub(crate) fn cut_off(&self, cut_off: bool) {
+        self.cut_off.store(cut_off, Ordering::SeqCst);
+    }
+
+    fn reached(&self) -> TransportResult<()> {
+        if self.cut_off.load(Ordering::SeqCst) {
+            return Err(TransportError::Closed);
+        }
+        Ok(())
+    }
+
     fn apply(&self, command: &MetadataCommand) -> (u64, MetadataResponse) {
         let mut applied = self.applied.lock().unwrap();
         applied.index += 1;
@@ -134,6 +207,7 @@ impl Metadata {
 #[async_trait::async_trait]
 impl LeaseMetadata for Metadata {
     async fn propose(&self, command: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+        self.reached()?;
         if self.records_nothing.load(Ordering::SeqCst)
             && matches!(command, MetadataCommand::ReportPromotionOutcome { .. })
         {
@@ -151,6 +225,7 @@ impl LeaseMetadata for Metadata {
         _topic_uuid: Uuid,
         _range_uuid: Uuid,
     ) -> TransportResult<AdminReadRangeLeaseResponse> {
+        self.reached()?;
         let range = self.range();
         Ok(AdminReadRangeLeaseResponse {
             found: true,
@@ -288,8 +363,9 @@ impl QuorumProbe for Plane {
             holds: own_holds,
         }];
         for node in self.peers() {
-            let fenced =
-                up(&self.replicas, node).map(|replica| replica.fence(fencing_epoch, &history));
+            let fenced = up(&self.replicas, node).map(|replica| {
+                replica.fence_sent_by(Some(node_id(self.me)), fencing_epoch, &history)
+            });
             answers.push(match fenced {
                 Some(Ok(outcome)) => ReplicaProbe {
                     node_id: node_id(node),
@@ -415,6 +491,13 @@ impl LeasePublisher for Publisher {
         self.follow(fencing_epoch);
     }
 
+    /// So every write in these clusters is judged by who sent it (R8).
+    fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
+        self.replica
+            .meta_fencing_epoch()
+            .observe_holder(fencing_epoch, holder);
+    }
+
     fn suspend(&self, fencing_epoch: u64) {
         self.replica.meta_fencing_epoch().suspend(fencing_epoch);
     }
@@ -442,41 +525,6 @@ impl Cluster {
     }
 
     fn paced(config: LeaseAgentConfig) -> Self {
-        let metadata = Arc::new(Metadata {
-            applied: Mutex::default(),
-            records_nothing: AtomicBool::default(),
-        });
-        let env = |request| CommandEnvelope {
-            request_id: Uuid::from_u128(request),
-            issued_at_ms: 0,
-        };
-        // The level first: a registered node that has reported no version
-        // would hold it back.
-        let mut commands = vec![MetadataCommand::SetFeatureLevel {
-            env: env(1),
-            feature_level: SUPPORTED_FEATURE_LEVEL,
-        }];
-        for node in 0..3 {
-            commands.push(MetadataCommand::RegisterNode {
-                env: env(2 + node as u128),
-                node_uuid: node_id(node),
-                addr: format!("10.0.0.{node}:9400"),
-                expected_generation: None,
-            });
-        }
-        commands.push(MetadataCommand::CreateTopic {
-            env: env(5),
-            name: range().topic,
-            topic_uuid: TOPIC,
-            root_range_uuid: RANGE,
-        });
-        for command in &commands {
-            let (_, answer) = metadata.apply(command);
-            assert!(
-                !matches!(answer, MetadataResponse::Rejected(_)),
-                "{command:?}: {answer:?}"
-            );
-        }
         let disks = std::array::from_fn(|_| {
             let disk = SimStorage::new();
             disk.create_dir_all(std::path::Path::new(DATA_DIR));
@@ -485,7 +533,7 @@ impl Cluster {
         Self {
             config,
             members: (0..3).collect(),
-            metadata,
+            metadata: Metadata::with_the_range(),
             disks,
             replicas: Arc::default(),
             agents: [None, None, None],
@@ -581,7 +629,13 @@ impl Cluster {
         let metadata = Arc::clone(&self.metadata);
         self.agents[node] = Some(tokio::spawn(async move {
             loop {
-                let epoch = metadata.range().fencing_epoch.max(holds);
+                let range = metadata.range();
+                let epoch = range.fencing_epoch.max(holds);
+                if let Some(lease) = range.lease {
+                    replica
+                        .meta_fencing_epoch()
+                        .observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
+                }
                 if epoch > 0 {
                     replica.adopt_fencing_epoch(epoch);
                     replica.meta_fencing_epoch().set(epoch);
@@ -639,21 +693,7 @@ impl Cluster {
     /// Grant the free lease to `node`, which is not there to serve it: a
     /// candidate that cannot be reached, as another sees it.
     fn grant_to_the_unreachable(&self, node: usize) -> u64 {
-        let (_, answer) = self.metadata.apply(&MetadataCommand::AcquireRangeLease {
-            env: CommandEnvelope {
-                request_id: Uuid::new_v4(),
-                issued_at_ms: wall_ms(),
-            },
-            topic_uuid: TOPIC,
-            range_uuid: RANGE,
-            holder_node_uuid: node_id(node),
-            expected_range_generation: self.metadata.range().generation,
-            lease_duration_ms: CONFIG.lease_duration.as_millis() as u64,
-        });
-        match answer {
-            MetadataResponse::LeaseGranted { fencing_epoch } => fencing_epoch,
-            other => panic!("the lease was free: {other:?}"),
-        }
+        self.metadata.grant(node_id(node))
     }
 
     /// `kill -9`, with what the disk had not synced lost.
@@ -761,7 +801,7 @@ fn wall_ms() -> i64 {
 }
 
 /// `offset`'s record, as the leader at `epoch` sends it.
-fn append(epoch: u64, leader: usize, offset: u64) -> ReplicaAppendRequest {
+pub(crate) fn append(epoch: u64, leader: usize, offset: u64) -> ReplicaAppendRequest {
     ReplicaAppendRequest {
         range: range(),
         fencing_epoch: epoch,

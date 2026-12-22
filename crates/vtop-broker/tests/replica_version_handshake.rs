@@ -161,12 +161,14 @@ impl ReplicaPeerHandler for Replica {
     }
     fn apply_append(
         &self,
+        peer: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
-        self.apply_append_batch(std::slice::from_ref(request))
+        self.apply_append_batch(peer, std::slice::from_ref(request))
     }
     fn apply_append_batch(
         &self,
+        _peer: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
         for request in requests {
@@ -179,7 +181,11 @@ impl ReplicaPeerHandler for Replica {
             local_committed_offset: self.durable.load(Ordering::SeqCst),
         })
     }
-    fn observe_hwm(&self, _: &CommittedHwmUpdate) -> Result<(), (ErrorCode, String)> {
+    fn observe_hwm(
+        &self,
+        _peer: Option<Uuid>,
+        _: &CommittedHwmUpdate,
+    ) -> Result<(), (ErrorCode, String)> {
         Ok(())
     }
     fn status(&self, _: &RangeIdentity) -> Result<ReplicaStatusResponse, (ErrorCode, String)> {
