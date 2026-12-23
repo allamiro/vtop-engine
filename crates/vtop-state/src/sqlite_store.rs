@@ -700,6 +700,16 @@ impl SqliteStateStore {
             migrate(&mut conn, Opening::Open, steps).await?;
             sqlx::Connection::close(conn).await.map_err(map_sqlx)?;
         }
+        // The file is there now, so a pool never creates one. It replaces its
+        // connections as they age, for as long as the process runs: with the
+        // ledger moved away, a new one would leave an empty file in its place,
+        // under the process umask, and fail on the missing tables.
+        let opts = if in_memory {
+            opts
+        } else {
+            opts.create_if_missing(false)
+                .filename(vtop_core::config::sqlite_name_without_create(conn_str))
+        };
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(opts.clone())
@@ -1989,6 +1999,89 @@ fn row_to_record(row: sqlx::sqlite::SqliteRow) -> Result<BatchRecord, VtopError>
 mod tests {
     use super::*;
     use crate::test_battery;
+
+    /// Close every connection of a store, so that its next request opens one,
+    /// as it does when they have aged. A connection that was just used is
+    /// back in its pool a moment later.
+    async fn close_connections(store: &SqliteStateStore) {
+        for pool in [&store.pool, &store.durable] {
+            while pool.size() > 0 {
+                match pool.try_acquire() {
+                    Some(conn) => conn.close().await.unwrap(),
+                    None => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                }
+            }
+        }
+    }
+
+    /// The ledger is moved away under a running process, and its pools open a
+    /// connection after that. Reads and writes fail and say that the file
+    /// cannot be opened, nothing is created in its place, and the ledger is
+    /// used again once it is back. So it is for every way to write its path,
+    /// `mode=rwc` included, which SQLite refuses on a connection that may not
+    /// create: with it, the pools would not open at all.
+    #[tokio::test]
+    async fn a_new_connection_does_not_create_a_ledger_that_was_moved_away() {
+        for (spelling, file) in [
+            ("sqlite://DIR/state.db", "state.db"),
+            ("sqlite:DIR/state.db", "state.db"),
+            ("DIR/state.db", "state.db"),
+            ("DIR/state.db?mode=rwc", "state.db?mode=rwc"),
+            ("file:DIR/state.db?mode=rwc", "state.db"),
+            ("sqlite:file:DIR/state.db?mode=rwc", "state.db"),
+            ("sqlite:file:DIR/state.db?mode=rw", "state.db"),
+            ("sqlite:file://DIR/a%20b.db?cache=private", "a b.db"),
+            (
+                "sqlite:file://localhostDIR/state.db?cache=private&m%6Fde=rwc&mode=rwc#part",
+                "state.db",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = spelling.replace("DIR", dir.path().to_str().unwrap());
+            moved_away_and_back(&conn, &dir.path().join(file)).await;
+        }
+    }
+
+    async fn moved_away_and_back(conn: &str, db: &std::path::Path) {
+        let away = db.with_file_name("away.db");
+        let row = test_battery::sample_record("b-moved");
+        let first = SqliteStateStore::connect(conn)
+            .await
+            .unwrap_or_else(|e| panic!("{conn}: {e}"));
+        first.save_batch_state(&row).await.unwrap();
+        close_connections(&first).await;
+        drop(first);
+        assert!(db.exists(), "{conn} is not at {}", db.display());
+
+        // The next start, and connections opened after it.
+        let store = SqliteStateStore::connect(conn).await.unwrap();
+        close_connections(&store).await;
+        assert_eq!(store.list_batches().await.unwrap().len(), 1, "{conn}");
+        close_connections(&store).await;
+        std::fs::rename(db, &away).unwrap();
+
+        let new = test_battery::sample_record("b-new");
+        for (what, error) in [
+            ("a read", store.list_batches().await.unwrap_err()),
+            ("a write", store.save_batch_state(&new).await.unwrap_err()),
+            (
+                "a synced write",
+                store.execute_raw("DELETE FROM batches").await.unwrap_err(),
+            ),
+        ] {
+            let error = error.to_string();
+            assert!(
+                error.contains("unable to open database file"),
+                "{conn}: {what}: {error}"
+            );
+        }
+        assert!(!db.exists(), "{conn}: an empty ledger was created");
+
+        std::fs::rename(&away, db).unwrap();
+        let rows = store.list_batches().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].batch_id, "b-moved");
+    }
 
     /// #733: a new ledger is owner-only, and so are the `-wal` and `-shm`
     /// files SQLite creates beside it, whatever the umask lets through; an

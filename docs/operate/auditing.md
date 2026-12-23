@@ -334,7 +334,8 @@ vtopctl audit verify --config /etc/vtop/config.yaml
 # verdict: PASSED (keep the row count and last link elsewhere: ...)
 ```
 
-It exits non-zero and names each row where an edited, deleted, inserted or
+With a SQLite ledger that is not at the configured path it exits 1 and creates
+none. It exits non-zero and names each row where an edited, deleted, inserted or
 reordered row breaks the chain, and an unkeyed row after a keyed one; with a
 signing key configured, a table that holds rows but no keyed row at all (a
 table rewritten without the key) fails too. A keyed row whose key this
