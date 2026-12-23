@@ -328,6 +328,19 @@ pub trait SourceAdapter: Send + Sync {
         None
     }
 
+    /// Whether what `marker` was read from has been replaced as a whole since,
+    /// so that nothing of it can be read again and its positions mean nothing
+    /// in what is there now: a Kafka topic that was deleted and recreated. A
+    /// verified range of it needs no commit to wait for
+    /// ([`Self::commit_progress`] then commits nothing and succeeds), and a
+    /// failed one is gone.
+    ///
+    /// `false` for a file or a spool file. A replaced file is another inode
+    /// or proven other content, and the rewind itself refuses it.
+    fn source_replaced(&self, _marker: &ProgressMarker) -> bool {
+        false
+    }
+
     /// Rewind several ranges at once, one result per marker in the same order.
     ///
     /// The default rewinds one at a time. An adapter whose rewind consults an
