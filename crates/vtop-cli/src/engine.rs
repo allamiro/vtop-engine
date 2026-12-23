@@ -5039,6 +5039,11 @@ impl Engine {
                             .inc_by(loss.records);
                     }
                 }
+                // Which files or spools the pass left for a later one: the
+                // report does not tell these from one with nothing new.
+                let left_for_later = bounded_pass(adapter)
+                    .map(|files| files.deferred_last_pass())
+                    .unwrap_or_default();
                 for outcome in report.outcomes {
                     let Some(source) = sources.get(outcome.source_index) else {
                         debug_assert!(false, "adapter returned out-of-range source index");
@@ -5085,7 +5090,7 @@ impl Engine {
                     // A read, or a stat, that finds nothing more is at the
                     // end too, if it is waited for.
                     if got == 0
-                        && !reads.is_empty()
+                        && left_for_later.binary_search(&outcome.source_index).is_err()
                         && self
                             .catch_up
                             .get(source_type)
@@ -14992,6 +14997,154 @@ mod tests {
             }),
         );
         passes_until_committed("b.log fails twice", &mut engine, &of, &[(0, 7), (0, 14)]).await;
+    }
+
+    /// A file or spool that a pass found nothing more in is at its end, also
+    /// when no read that returned records went there: the first read stopped at
+    /// the record limit before a line still being written, or failed.
+    #[tokio::test]
+    async fn a_start_is_over_once_nothing_more_is_found_in_what_it_waited_for() {
+        for of in [SourceType::File, SourceType::SyslogSpool] {
+            for (case, text, then, end) in [
+                (
+                    "two whole lines and a part",
+                    "line 1\nline 2\nlin",
+                    None,
+                    14,
+                ),
+                (
+                    "a line that no read may return, then nothing",
+                    "a line of more bytes than that\n",
+                    Some(""),
+                    0,
+                ),
+            ] {
+                let case = &format!("{of}, {case}");
+                let dir = tempfile::tempdir().unwrap();
+                let input = dir.path().join("in.log");
+                std::fs::write(&input, text).unwrap();
+                let mut cfg = restart_config(dir.path(), &input, &of);
+                cfg.batching.max_records = 2;
+                cfg.batching.max_bytes = 20;
+                let store = Arc::new(vtop_upload::MockBackend::new());
+                let mut engine = just_started(&cfg, store).await;
+                engine.run_source(of.clone(), false).await.unwrap();
+                assert!(engine.catch_up.contains_key(&of), "{case}: over too soon");
+                if let Some(text) = then {
+                    std::fs::write(&input, text).unwrap();
+                }
+                for _ in 0..500 {
+                    engine.run_source(of.clone(), false).await.unwrap();
+                    if engine.catch_up.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert!(engine.catch_up.is_empty(), "{case}: still waited for");
+                append_line(&input, "e 3");
+                nothing_more_is_sealed(case, &mut engine, &of, 1).await;
+                let committed: Vec<_> = (end > 0).then_some((0, end)).into_iter().collect();
+                assert_eq!(committed_ranges(&engine).await, committed, "{case}");
+            }
+        }
+    }
+
+    /// A file rotated away, with nothing new at its path, is at its end once
+    /// the re-read of the range handed back has found nothing more in it. The
+    /// line above that range is archived then, not when its age is up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_is_over_once_a_file_rotated_away_is_read_to_its_end() {
+        let of = SourceType::File;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.log");
+        std::fs::write(&input, "line 1\nline 2\nline 3\n").unwrap();
+        let mut cfg = restart_config(dir.path(), &input, &of);
+        cfg.batching.max_records = 2;
+        let store = Arc::new(vtop_upload::MockBackend::new());
+        store.set_failing_put_suffix(Some(".manifest.json"));
+        let mut engine = just_started(&cfg, store.clone()).await;
+        let failed = engine.run_source(of.clone(), true).await.unwrap();
+        assert_eq!(failed[0].final_state, BatchState::Failed);
+        assert!(engine.catch_up.contains_key(&of), "a line is still unread");
+        std::fs::rename(&input, dir.path().join("away.1")).unwrap();
+        store.set_failing_put_suffix(None);
+        passes_until_committed("rotated away", &mut engine, &of, &[(0, 14), (14, 21)]).await;
+        assert!(engine.catch_up.is_empty(), "still waited for");
+    }
+
+    /// A file or spool that a pass left for a later one was not looked at: that
+    /// the pass gives no records of it does not mean that it has none.
+    #[tokio::test]
+    async fn a_file_not_looked_at_yet_is_not_at_its_end() {
+        for of in [SourceType::File, SourceType::SyslogSpool] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            for name in ["a.log", "b.log"] {
+                let lines = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+                std::fs::write(src.join(name), lines).unwrap();
+            }
+            let mut cfg = restart_config(dir.path(), &src.join("*.log"), &of);
+            cfg.batching.max_records = 2;
+            let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
+            engine.file_sources_per_pass = 1;
+            let waiting = |engine: &Engine| {
+                ["a.log", "b.log"].map(|name| {
+                    let path = src.join(name).to_string_lossy().into_owned();
+                    engine.catch_up[&of].waiting.get(&path).copied()
+                })
+            };
+            // Each pass reads two lines of one and leaves the other. Files take
+            // turns; a spool that was read before may go first once more.
+            engine.run_source(of.clone(), false).await.unwrap();
+            assert_eq!(waiting(&engine), [Some(false), None], "{of}, pass 1");
+            engine.run_source(of.clone(), false).await.unwrap();
+            let [a, b] = waiting(&engine);
+            assert!(a == Some(false) && b != Some(true), "{of}, pass 2: {b:?}");
+            engine.run_source(of.clone(), false).await.unwrap();
+            assert_eq!(waiting(&engine), [Some(false); 2], "{of}, pass 3");
+            let ranges = [(0, 14), (0, 14), (14, 28), (14, 28), (28, 35), (28, 35)];
+            passes_until_committed("both", &mut engine, &of, &ranges).await;
+            nothing_more_is_sealed("all archived", &mut engine, &of, 0).await;
+            assert!(engine.catch_up.is_empty(), "{of}: still waited for");
+        }
+    }
+
+    /// The line about each pass counts every file or spool once: those that
+    /// gave records, those that could not be read, and all others, also the
+    /// ones left for a later pass.
+    #[tokio::test]
+    async fn the_profile_of_a_pass_counts_every_source() {
+        for of in [SourceType::File, SourceType::SyslogSpool] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir(&src).unwrap();
+            // So many that the pass takes the millisecond below which it is
+            // not logged.
+            for n in 0..400 {
+                std::fs::write(src.join(format!("empty-{n:03}.log")), "").unwrap();
+            }
+            for name in ["a.log", "f.log", "g.log"] {
+                std::fs::write(src.join(name), "line 1\nline 2\n").unwrap();
+            }
+            std::fs::write(src.join("b.log"), "a line of more bytes than that\n").unwrap();
+            let mut cfg = restart_config(dir.path(), &src.join("*.log"), &of);
+            cfg.batching.max_bytes = 20;
+            let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
+            engine.file_sources_per_pass = 2;
+            let (logs, _guard) = CapturedLogs::start_at(tracing::Level::INFO);
+            engine.run_source(of.clone(), false).await.unwrap();
+            let line = logs.line("read_cycle_profile");
+            for count in [
+                "productive_sources=2",
+                "empty_sources=401",
+                "failed_sources=1",
+                "records_read=4",
+            ] {
+                assert!(line.contains(count), "{of}: {count} is not in: {line}");
+            }
+        }
     }
 
     /// A stop, and a second one, while the early window is on its way: the
