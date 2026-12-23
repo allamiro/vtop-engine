@@ -1,0 +1,42 @@
+name: kafka rewinds (throwaway)
+on:
+  push:
+    branches: ["scratch/owed-faults", "scratch/owed-plant"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+jobs:
+  faults:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Adapter tests, Kafka included
+        if: success() || failure()
+        run: cargo test -p vtop-adapters --lib --features kafka --locked
+      - name: Clippy
+        if: success() || failure()
+        run: cargo clippy -p vtop-adapters --all-targets --features kafka --locked -- -D warnings
+      - name: Planted faults
+        if: success() || failure()
+        run: python3 plant.py
