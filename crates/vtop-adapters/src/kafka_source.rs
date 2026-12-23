@@ -81,13 +81,16 @@ const RETENTION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_
 
 /// Where a rewind to `start_offset` should actually land.
 ///
-/// The committed frontier is the offset everything below which is archived. A
-/// rewind below it would re-read, and re-archive, records that are already
-/// safe, and recovery asks for exactly that on every restart for a ledger row
-/// that a later batch has long since superseded. So a rewind never moves below
-/// the committed frontier, the same rule the file and spool adapters apply to
+/// The committed frontier is the offset the partition is committed through. A
+/// rewind below it would re-read, and re-archive, what was committed, and
+/// recovery asks for exactly that on every restart for a ledger row that a
+/// later batch has long since superseded. So a rewind never moves below the
+/// committed frontier, the same rule the file and spool adapters apply to
 /// their committed byte. When the frontier is not known the requested start is
 /// used unchanged.
+///
+/// The frontier does not show that everything below it is archived: v0.11.0 to
+/// v0.12.10 could commit past a range they lost. `vtopctl audit-coverage` tells.
 fn clamp_rewind(start_offset: i64, frontier: Option<i64>) -> i64 {
     frontier.map_or(start_offset, |committed| start_offset.max(committed))
 }
@@ -95,10 +98,8 @@ fn clamp_rewind(start_offset: i64, frontier: Option<i64>) -> i64 {
 /// The committed frontier a rewind is clamped to (#614).
 ///
 /// `known` is what the ledger recorded for this partition and group, or what
-/// this process committed since it started; `in_memory` is the cursor's own
-/// committed position - a commit, the ledger's seed, or where an earlier
-/// rewind landed. When either is there, the broker is not consulted: the
-/// group's committed offset is written by any engine that reaches
+/// this process committed since it started. When it is there the broker has no
+/// say: the group's committed offset is written by any engine that reaches
 /// `commit_progress`, including one whose claim on the batch has moved on, and
 /// Kafka cannot refuse it (the adapter reads with `assign()`, so the commit
 /// carries no group generation). A stale commit that lands AHEAD of a range
@@ -106,22 +107,16 @@ fn clamp_rewind(start_offset: i64, frontier: Option<i64>) -> i64 {
 /// the range would never be archived: the clamp must come from the fenced
 /// ledger, not from the broker.
 ///
-/// That includes an in-memory position alone. It exists without `known` only
-/// after a rewind of a partition the ledger does not know, and that rewind
-/// already took the broker's offset into account; asking again would let a
-/// stale commit made since raise the clamp past the range being re-read
-/// (review of #614 - recovery rewinds every range twice).
+/// `group_at_first` is the group's committed offset as the broker answered it
+/// for the FIRST rewind of a partition the ledger does not know. It is not
+/// asked for again: a stale commit made since would raise the clamp past the
+/// range being re-read (review of #614 - recovery rewinds every range twice).
 ///
-/// Only a partition this process knows nothing about - no committed row in the
-/// ledger, nothing committed or rewound this session - falls back to the
-/// broker, as every partition did before.
-fn rewind_frontier(known: Option<i64>, in_memory: Option<i64>, broker: Option<i64>) -> Option<i64> {
-    match (known, in_memory) {
-        (Some(k), Some(m)) => Some(k.max(m)),
-        (Some(k), None) => Some(k),
-        (None, Some(m)) => Some(m),
-        (None, None) => broker,
-    }
+/// Where an earlier rewind landed is in neither. It is no commit: with two
+/// failed batches of one partition, the upper one handed back first, taking
+/// its landing for the frontier kept the lower one from ever being read again.
+fn rewind_frontier(known: Option<i64>, group_at_first: Option<i64>) -> Option<i64> {
+    known.or(group_at_first)
 }
 
 /// Records that retention removed between where this cursor wanted to resume
@@ -296,8 +291,15 @@ pub fn build_client_config(cfg: &KafkaSourceConfig) -> Result<ClientConfig, Vtop
 struct PartitionCursor {
     /// Highest offset read into memory this session (`None` = nothing read yet).
     last_read_offset: Option<i64>,
-    /// Committed "next offset to read" (`None` = nothing committed yet).
+    /// Where the partition resumes while nothing was read this session
+    /// (`None` = no position yet): a commit, the ledger's resume point, a
+    /// pinned start, or where a rewind landed. So it is no proof that
+    /// anything is committed; `known_committed` is.
     committed_offset: Option<i64>,
+    /// A rewind put the partition at `committed_offset`. While nothing was
+    /// read since (`last_read_offset` is `None`), the range from there on is
+    /// still to be read again.
+    rewound: bool,
 }
 
 /// Records accumulated for one (topic, partition) during a poll pass.
@@ -1108,6 +1110,10 @@ pub struct KafkaSource {
     /// makes (#614). A partition in here never asks the broker for its
     /// frontier (see `rewind_frontier`).
     known_committed: HashMap<(String, i32), i64>,
+    /// The group's committed offset, as the broker answered it for the first
+    /// rewind of a partition that is not in `known_committed`; `None` when it
+    /// named none (see `rewind_frontier`). Never asked for twice.
+    group_at_first_rewind: HashMap<(String, i32), Option<i64>>,
     /// The topic ids the markers of this process's reads carry, and the
     /// ledger's rows are matched against (`seed_committed_from_ledger`).
     topic_ids: TopicIds,
@@ -1257,6 +1263,7 @@ impl KafkaSource {
             consumer: None,
             cursors: HashMap::new(),
             known_committed: HashMap::new(),
+            group_at_first_rewind: HashMap::new(),
             topic_ids: TopicIds::default(),
             group_at: HashMap::new(),
             assigned: Vec::new(),
@@ -1706,7 +1713,7 @@ impl KafkaSource {
     /// so lag monitoring stops reporting archived records as unread (#614).
     ///
     /// Only forward, and only to a frontier the ledger (or this process's own
-    /// commits) holds as committed: everything below it is archived and
+    /// commits) holds as committed: the batch that ends there is archived and
     /// verified, so this commits nothing the commit rule forbids. A stale
     /// engine can still move the offset back afterwards; that is cosmetic now,
     /// and the next restart puts it right again. A failure is logged, never
@@ -3989,7 +3996,8 @@ impl SourceAdapter for KafkaSource {
 
     /// Each rewind is clamped to the committed frontier (see `clamp_rewind`):
     /// the ledger's, for a partition it has a committed row for (#614; see
-    /// `rewind_frontier`), and the group's committed offset otherwise. The
+    /// `rewind_frontier`), and otherwise the group's committed offset as it
+    /// was at the partition's first rewind. The
     /// broker is asked in ONE round trip for the whole batch, however many
     /// partitions it names: asking per partition would cost a bounded wait each
     /// when the broker is slow or down, stalling startup in proportion to the
@@ -3998,7 +4006,7 @@ impl SourceAdapter for KafkaSource {
         &mut self,
         markers: &[ProgressMarker],
     ) -> Vec<Result<(), VtopError>> {
-        let partitions: Vec<(String, i32)> = markers
+        let mut partitions: Vec<(String, i32)> = markers
             .iter()
             .filter(|m| self.foreign_group(m).is_none())
             .filter_map(|m| match m {
@@ -4007,9 +4015,39 @@ impl SourceAdapter for KafkaSource {
                 } => Some((topic.clone(), *partition)),
                 _ => None,
             })
-            .filter(|key| !self.known_committed.contains_key(key))
+            .filter(|key| {
+                !self.known_committed.contains_key(key)
+                    && !self.group_at_first_rewind.contains_key(key)
+            })
             .collect();
-        let broker = self.group_committed_offsets(&partitions);
+        partitions.sort();
+        partitions.dedup();
+        // A partition this process has given a position of its own (a pinned
+        // start, say) is not asked about either.
+        let (placed, unplaced): (Vec<_>, Vec<_>) = partitions.into_iter().partition(|key| {
+            self.cursors
+                .get(key)
+                .is_some_and(|cur| cur.committed_offset.is_some())
+        });
+        let broker = self.group_committed_answers(&unplaced).unwrap_or_default();
+        for key in unplaced {
+            let answer = broker.get(&key).copied();
+            if answer.is_none() {
+                tracing::warn!(
+                    topic = %key.0,
+                    partition = key.1,
+                    group = %self.cfg.consumer_group,
+                    "could not read the consumer group's committed offset for the first rewind of \
+                     this partition, and this process has no resume point for it from the ledger or \
+                     from a commit of its own: ranges handed back are read again from their start, \
+                     which can archive records twice and skips none"
+                );
+            }
+            self.group_at_first_rewind.insert(key, answer.flatten());
+        }
+        for key in placed {
+            self.group_at_first_rewind.insert(key, None);
+        }
         // Each marker sets its partition's resume position, so with two
         // markers of one partition in a call the one applied last used to
         // win: a higher start handed back after a lower one moved the cursor
@@ -4076,24 +4114,46 @@ impl SourceAdapter for KafkaSource {
                 // broker's wherever the ledger knows the partition (#614).
                 let key = (topic.clone(), *partition);
                 let start_offset = &lowest.get(&key).copied().unwrap_or(*start_offset);
-                let in_memory = self.cursors.get(&key).and_then(|cur| cur.committed_offset);
-                let frontier = rewind_frontier(
-                    self.known_committed.get(&key).copied(),
-                    in_memory,
-                    broker.get(&key).copied(),
-                );
-                let resume_at = clamp_rewind(*start_offset, frontier);
+                let known = self.known_committed.get(&key).copied();
+                let first = self.group_at_first_rewind.get(&key).copied().flatten();
                 let cur = self.cursors.entry(key).or_default();
+                // Never forward over a range handed back before and not read
+                // since: it would not be read again.
+                let waiting = cur
+                    .committed_offset
+                    .filter(|_| cur.rewound && cur.last_read_offset.is_none());
+                let from = waiting.map_or(*start_offset, |at| at.min(*start_offset));
+                let resume_at = clamp_rewind(from, rewind_frontier(known, first));
                 cur.last_read_offset = None;
                 cur.committed_offset = Some(resume_at);
-                if resume_at != *start_offset {
-                    tracing::info!(
-                        topic,
-                        partition,
-                        requested = start_offset,
-                        committed = resume_at,
-                        "kafka rewind clamped to the committed frontier: the range is already archived"
-                    );
+                cur.rewound = true;
+                if resume_at > *start_offset {
+                    // Neither says that the range is archived: a partition
+                    // committed through an offset can have a hole below it.
+                    if known.is_some() {
+                        tracing::info!(
+                            topic,
+                            partition,
+                            requested = start_offset,
+                            committed = resume_at,
+                            "kafka rewind clamped to the committed frontier: the range starts \
+                             below the offset the ledger, or this process, has committed the \
+                             partition through, and is not read again below it"
+                        );
+                    } else {
+                        tracing::warn!(
+                            topic,
+                            partition,
+                            requested = start_offset,
+                            group_committed = resume_at,
+                            "kafka rewind stops at the offset the consumer group had committed \
+                             when this process first rewound the partition; this process has no \
+                             resume point for it from the ledger or from a commit of its own, so \
+                             nothing here shows that the records below that offset are archived. \
+                             Once the partition has committed a batch, run `vtopctl \
+                             audit-coverage`: it names the range if it was never archived"
+                        );
+                    }
                 }
                 tracing::warn!(topic, partition, resume_at, "kafka rewound for replay");
                 Ok(())
@@ -4903,25 +4963,15 @@ mod tests {
     fn the_ledger_decides_the_frontier_and_a_stale_group_offset_does_not() {
         // A stale commit moved the group BACK to 5: the frontier stays at the
         // ledger's 20, so nothing archived is read again.
-        assert_eq!(rewind_frontier(Some(20), None, Some(5)), Some(20));
+        assert_eq!(rewind_frontier(Some(20), Some(5)), Some(20));
         // A stale commit moved the group FORWARD to 20, past a range at 10
         // that recovery is about to re-read: the frontier stays at 10, so the
         // rewind to 10 lands at 10 instead of being clamped past the range.
-        assert_eq!(rewind_frontier(Some(10), None, Some(20)), Some(10));
-        assert_eq!(
-            clamp_rewind(10, rewind_frontier(Some(10), None, Some(20))),
-            10
-        );
-        // This process's own position counts as known too.
-        assert_eq!(rewind_frontier(Some(10), Some(30), Some(99)), Some(30));
-        assert_eq!(rewind_frontier(None, Some(30), Some(5)), Some(30));
-        // A position only an earlier rewind set is not raised by a stale
-        // commit made since: recovery rewinds twice, and the second rewind of
-        // a range at 10 must still land at 10 (review of #614).
-        assert_eq!(rewind_frontier(None, Some(10), Some(20)), Some(10));
+        assert_eq!(rewind_frontier(Some(10), Some(20)), Some(10));
+        assert_eq!(clamp_rewind(10, rewind_frontier(Some(10), Some(20))), 10);
         // A partition known nowhere falls back to the broker, as before.
-        assert_eq!(rewind_frontier(None, None, Some(7)), Some(7));
-        assert_eq!(rewind_frontier(None, None, None), None);
+        assert_eq!(rewind_frontier(None, Some(7)), Some(7));
+        assert_eq!(rewind_frontier(None, None), None);
     }
 
     /// #614: a rewind of a partition the ledger knows is clamped to the
@@ -4975,6 +5025,260 @@ mod tests {
                 Some(30),
                 "rewinds handed back in the order {order:?} resume above the lower range"
             );
+        }
+    }
+
+    fn range_of(partition: i32, start: i64) -> ProgressMarker {
+        ProgressMarker::Kafka {
+            topic: "t".into(),
+            partition,
+            start_offset: start,
+            end_offset: start + 9,
+            consumer_group: "vtop-engine".into(),
+            topic_id: None,
+        }
+    }
+
+    /// What the broker answered for partition 0 at its first rewind, so that
+    /// no test asks one.
+    fn first_answer(src: &mut KafkaSource, answer: Option<i64>) {
+        src.group_at_first_rewind.insert(("t".into(), 0), answer);
+    }
+
+    /// Two uploads of one partition fail passes apart, the upper one first.
+    /// Where the first rewind landed is not a commit: the second must land at
+    /// its own start, whether the ledger knows the partition or not. Clamped
+    /// to the first landing, the lower range was never read again, and the
+    /// next commit went past it.
+    #[tokio::test]
+    async fn a_lower_range_handed_back_after_a_higher_one_is_read_again() {
+        for (known, group) in [(Some(20), None), (None, Some(20)), (None, None)] {
+            let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+            if let Some(known) = known {
+                src.known_committed.insert(("t".into(), 0), known);
+            }
+            first_answer(&mut src, group);
+            for start in [40, 30] {
+                src.replay_from_marker(&range_of(0, start)).await.unwrap();
+                assert_eq!(
+                    src.read_position(&range_of(0, start)),
+                    Some(i128::from(start)),
+                    "ledger {known:?}, group {group:?}: the range from {start} was handed back"
+                );
+            }
+            // What IS committed still clamps.
+            src.replay_from_marker(&range_of(0, 5)).await.unwrap();
+            let committed = known.or(group).unwrap_or(5);
+            assert_eq!(
+                src.read_position(&range_of(0, 5)),
+                Some(i128::from(committed))
+            );
+            assert!(src.consumer.is_none(), "the broker was asked again");
+        }
+    }
+
+    /// The other order: a rewind never moves a partition forward over a range
+    /// handed back before it and not read since. Once that range was read
+    /// again, a later one is rewound to its own start.
+    #[tokio::test]
+    async fn a_higher_range_handed_back_before_the_lower_one_was_read_waits_for_it() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        src.known_committed.insert(("t".into(), 0), 20);
+        for start in [30, 40] {
+            src.replay_from_marker(&range_of(0, start)).await.unwrap();
+            assert_eq!(src.read_position(&range_of(0, 30)), Some(30));
+        }
+        let cur = src.cursors.get_mut(&("t".into(), 0)).unwrap();
+        cur.last_read_offset = Some(59);
+        src.replay_from_marker(&range_of(0, 40)).await.unwrap();
+        assert_eq!(src.read_position(&range_of(0, 40)), Some(40));
+        // A position that is a resume point and not a landing holds nothing
+        // back: recovery asks for the ranges above it.
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        src.known_committed.insert(("t".into(), 0), 20);
+        src.cursors
+            .entry(("t".into(), 0))
+            .or_default()
+            .committed_offset = Some(20);
+        src.replay_from_marker(&range_of(0, 40)).await.unwrap();
+        assert_eq!(src.read_position(&range_of(0, 40)), Some(40));
+    }
+
+    /// Four ranges of one partition fail in every order, with or without the
+    /// partition being read ahead between two of them and with or without the
+    /// first of them committed on the way, beside a second partition: no
+    /// range handed back is ever left below the position unread, nothing
+    /// committed is read again, and the other partition does not move.
+    #[tokio::test]
+    async fn no_order_of_failures_leaves_a_range_behind() {
+        let starts = [20_i64, 30, 40, 50];
+        let mut orders = 0;
+        for code in 0..4_usize.pow(4) {
+            let order: Vec<usize> = (0..4).map(|i| code / 4_usize.pow(i) % 4).collect();
+            if (0..4).any(|n| !order.contains(&n)) {
+                continue;
+            }
+            orders += 1;
+            for reads in 0..8_u8 {
+                for commit_after in [None, Some(1), Some(2)] {
+                    let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+                    src.known_committed.insert(("t".into(), 0), 20);
+                    src.known_committed.insert(("t".into(), 1), 7);
+                    src.cursors
+                        .entry(("t".into(), 1))
+                        .or_default()
+                        .last_read_offset = Some(99);
+                    let mut committed = 20;
+                    // Handed back and not read since.
+                    let mut waiting: Vec<i64> = Vec::new();
+                    for (step, &n) in order.iter().enumerate() {
+                        let start = starts[n];
+                        if start < committed {
+                            continue;
+                        }
+                        src.replay_from_marker(&range_of(0, start)).await.unwrap();
+                        waiting.push(start);
+                        let at = src.read_position(&range_of(0, start)).unwrap();
+                        let lowest = i128::from(*waiting.iter().min().unwrap());
+                        assert_eq!(
+                            at, lowest,
+                            "order {order:?}, reads {reads:03b}, commit after {commit_after:?}: \
+                             step {step}"
+                        );
+                        assert!(at >= i128::from(committed));
+                        if reads & (1 << step) != 0 {
+                            // Everything from the position on is read again.
+                            let cur = src.cursors.get_mut(&("t".into(), 0)).unwrap();
+                            cur.last_read_offset = Some(59);
+                            waiting.clear();
+                            if commit_after == Some(step) && at == 20 {
+                                committed = 30;
+                                src.known_committed.insert(("t".into(), 0), 30);
+                            }
+                        }
+                        assert_eq!(src.read_position(&range_of(1, 0)), Some(100));
+                    }
+                }
+            }
+        }
+        assert_eq!(orders, 24);
+    }
+
+    /// #614: recovery rewinds every range twice, and the broker's answer of
+    /// the first time stands. A commit by an engine whose claim moved on,
+    /// made in between, does not raise the clamp over the range. A partition
+    /// this process pinned is not asked about at all.
+    #[tokio::test]
+    async fn the_broker_is_asked_once_for_a_partition_the_ledger_does_not_know() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        src.cursors
+            .entry(("t".into(), 0))
+            .or_default()
+            .committed_offset = Some(10);
+        for _ in 0..2 {
+            src.replay_from_marker(&range_of(0, 10)).await.unwrap();
+            assert_eq!(src.read_position(&range_of(0, 10)), Some(10));
+        }
+        assert!(src.consumer.is_none(), "the broker was asked");
+        assert_eq!(src.group_at_first_rewind[&("t".to_string(), 0)], None);
+    }
+
+    /// A clamped rewind says what it was clamped to, and never that the range
+    /// is archived: a commit further up does not show that.
+    #[test]
+    fn a_clamped_rewind_says_what_clamped_it() {
+        for (known, group, says) in [
+            (Some(20), None, "INFO kafka rewind clamped"),
+            (None, Some(20), "WARN kafka rewind stops"),
+        ] {
+            let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+            if let Some(known) = known {
+                src.known_committed.insert(("t".into(), 0), known);
+            }
+            first_answer(&mut src, group);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let mut rewind = |start: i64| {
+                let (result, lines) =
+                    logged(|| runtime.block_on(src.replay_from_marker(&range_of(0, start))));
+                result.unwrap();
+                lines
+            };
+            // Neither a lower range after a higher one nor one that waits for
+            // a lower one is clamped.
+            for start in [40, 30, 40] {
+                let lines = rewind(start);
+                assert!(
+                    !lines.iter().any(|l| l.contains("kafka rewind ")),
+                    "{lines:#?}"
+                );
+            }
+            let lines = rewind(5);
+            one_line(&lines, says);
+            assert!(!lines.iter().any(|l| l.contains("already archived")));
+        }
+    }
+
+    /// A commit between two rewinds, on a broker (librdkafka's mock): what it
+    /// committed clamps the next rewind, and where the first one landed does
+    /// not. The broker's answer of the first rewind, nothing committed, stands.
+    /// The log shows that the broker answered: without that, the rest would
+    /// pass on one that never did.
+    #[test]
+    fn a_commit_between_two_rewinds_clamps_and_a_landing_does_not() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((), lines) = logged(|| runtime.block_on(commit_between_two_rewinds()));
+        one_line(&lines, "INFO kafka rewind clamped");
+        one_line(&lines, "WARN kafka rewind stops");
+        assert!(
+            !lines.iter().any(|l| l.contains("could not read the")),
+            "{lines:#?}"
+        );
+    }
+
+    async fn commit_between_two_rewinds() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("t", 1, 1).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        src.replay_from_marker(&range_of(0, 50)).await.unwrap();
+        assert_eq!(src.read_position(&range_of(0, 50)), Some(50));
+        assert_eq!(src.group_at_first_rewind[&("t".to_string(), 0)], None);
+        src.commit_progress(&range_of(0, 20)).await.unwrap();
+        assert_eq!(src.known_committed[&("t".to_string(), 0)], 30);
+        for (start, lands) in [(40, 40), (30, 30), (20, 30)] {
+            src.replay_from_marker(&range_of(0, start)).await.unwrap();
+            assert_eq!(src.read_position(&range_of(0, start)), Some(lands));
+        }
+        // Another engine of the group, new to the partition, is told 30.
+        let mut other = KafkaSource::new(src.cfg.clone(), TelemetryFormat::Cef).unwrap();
+        other.replay_from_marker(&range_of(0, 20)).await.unwrap();
+        assert_eq!(other.read_position(&range_of(0, 20)), Some(30));
+    }
+
+    /// A broker that does not answer the first rewind is not one that says
+    /// nothing is committed. The range is read again either way, and the log
+    /// tells which it was.
+    #[test]
+    fn a_first_rewind_without_an_answer_is_said_and_skips_nothing() {
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec!["127.0.0.1:1".into()];
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for said in [1, 0] {
+            let (result, lines) =
+                logged(|| runtime.block_on(src.replay_from_marker(&range_of(0, 40))));
+            result.unwrap();
+            let warned = lines.iter().filter(|l| l.contains("could not read the"));
+            assert_eq!(warned.count(), said, "{lines:#?}");
+            assert_eq!(src.read_position(&range_of(0, 40)), Some(40));
         }
     }
 
@@ -5328,6 +5632,7 @@ mod tests {
             PartitionCursor {
                 last_read_offset: None,
                 committed_offset: Some(100),
+                rewound: false,
             },
         );
         let marker = |group: &str, start: i64| ProgressMarker::Kafka {
