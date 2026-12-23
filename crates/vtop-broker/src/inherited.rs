@@ -39,10 +39,10 @@
 //! An ordinary failover has no rival and waits for nothing, unless this
 //! leader's own history cannot name the epoch that wrote the last record: then
 //! only a new record will do. Otherwise a resend is refused, retryably, until
-//! the next new record or until the rival is ruled out. On a v2 range the boundary marker is that new record. On a v1
-//! range the promotion's boundary can wait as well: reads are then served up
-//! to the mark, and refused, retryably, from there
-//! ([`LocalBroker::inherited_unproven`]).
+//! the next new record or until the rival is ruled out. On a v2 range the
+//! boundary marker is that new record. On a v1 range the promotion's boundary
+//! can wait as well: reads are then served up to the mark, and refused,
+//! retryably, from there ([`LocalBroker::inherited_unproven`]).
 
 use crate::fencing_epochs::EpochStart;
 use crate::{LocalBroker, MetaLeaseState};

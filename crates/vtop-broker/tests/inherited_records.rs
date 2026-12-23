@@ -941,7 +941,8 @@ fn a_report_promises_a_return_only_where_it_can_end_the_wait() {
     }
 }
 
-/// A leader can be promoted again at the epoch it serves, under a live lease. A
+/// A safeguard: metadata takes one established promotion for an epoch, so a
+/// second one at the epoch a leader serves is not expected. Should it come, a
 /// boundary that waits goes on waiting meanwhile: a read in between would be
 /// told that the log ends at the mark. The new promotion can also end the wait,
 /// and that is reported.
