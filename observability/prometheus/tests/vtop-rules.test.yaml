@@ -745,7 +745,7 @@ tests:
         source_type: file
       exp_annotations:
         summary: 'Reads of file sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
-        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", or in the ERROR line "process cycle error", and fix it before the source''s own rotation or retention removes the data.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
 - name: 'VtopSourceReadErrors: fires for a syslog spool and a Kafka source too, and for a series that is not primed'
   interval: 1m
@@ -769,7 +769,7 @@ tests:
         source_type: kafka
       exp_annotations:
         summary: 'Reads of kafka sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
-        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", or in the ERROR line "process cycle error", and fix it before the source''s own rotation or retention removes the data.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
     - exp_labels:
         severity: page
@@ -779,7 +779,7 @@ tests:
         source_type: syslog_spool
       exp_annotations:
         summary: 'Reads of syslog_spool sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
-        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", or in the ERROR line "process cycle error", and fix it before the source''s own rotation or retention removes the data.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
 - name: 'VtopSourceReadErrors: a restart of the engine in the middle does not start the wait again'
   interval: 1m
@@ -801,7 +801,7 @@ tests:
         source_type: file
       exp_annotations:
         summary: 'Reads of file sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
-        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", or in the ERROR line "process cycle error", and fix it before the source''s own rotation or retention removes the data.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
 - name: 'VtopSourceReadErrors: quiet for errors that end after 10 minutes, and for single ones'
   interval: 1m
@@ -843,7 +843,7 @@ tests:
         source_type: file
       exp_annotations:
         summary: 'Reads of file sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
-        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", or in the ERROR line "process cycle error", and fix it before the source''s own rotation or retention removes the data.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
 - name: 'VtopSourceReadErrors: quiet for errors 6 minutes apart: the limit when passes are far apart'
   interval: 1m

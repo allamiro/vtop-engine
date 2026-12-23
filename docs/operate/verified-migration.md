@@ -178,7 +178,7 @@ tested store did).
 
 `batching.max_bytes` is the largest file this profile can archive. A file
 larger than it is refused on every pass and never archived: the engine logs
-`source read failed; skipping this cycle` with the path, counts it in
+`source read failed; skipping this cycle` with the path once a minute, counts it in
 `vtop_source_read_errors_total`, and reads the other files on. Find such
 files before you start:
 

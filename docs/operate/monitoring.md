@@ -124,10 +124,8 @@ that fails behind it is counted by `VtopAuditWriteFailed`).
 
 The rules watch `vtopctl run` and the nodes. One-shot `vtopctl` commands,
 `process-once` and `replay` among them, serve no metrics, so no rule sees them:
-use their exit codes and logs. Two faults have no metric yet. A Kafka cluster
-that no broker answers for fails when the engine lists the topics, with the ERROR
-line `process cycle error`. A directory or file the engine cannot look up while it
-lists a pattern is left out without a line.
+use their exit codes and logs. `/readyz` does not tell either: it stays `200 ready`
+while the engine cannot read or list its sources, because a restart would not help.
 
 The thresholds are defaults, listed at the top of the file. The rules route
 nowhere by themselves: point Prometheus at your Alertmanager and route on the
