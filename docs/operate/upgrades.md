@@ -24,23 +24,134 @@ fixes is in [Versioning and support](../SUPPORT.md).
 
 ## Upgrading from v0.12.6 to v0.12.7
 
-If the host's clock may ever have been set back while an engine of v0.7.0 to
-v0.12.6 used the ledger (an NTP step, a restored VM, a reset hardware clock):
+> **PostgreSQL ledger: run the query BEFORE the first start.** If the host's
+> clock may ever have been set back while an engine of v0.7.0 to v0.12.6 used
+> the ledger (an NTP step, a restored VM, a reset hardware clock), run the
+> PostgreSQL query in
+> [Troubleshooting](troubleshooting.md#the-hosts-clock-was-set-back) with the
+> engine stopped, and stop any scheduled `vtopctl prune-ledger` until you have.
+> v0.12.7 still skips lines at such a row, and a prune can delete the row that
+> shows it. Do not wait for a message: a start warns only while the clock is
+> still behind the ledger, not when it has caught up.
 
-1. **Run the query in
-   [Troubleshooting](troubleshooting.md#the-hosts-clock-was-set-back) before the
-   first start of the new release**, with the engine stopped. It finds lines an
-   earlier restart skipped, which the upgrade does not archive, and rows that
-   would make the next restart skip lines. **On PostgreSQL this is a required
-   step**: the new release still resumes at such a row there, and
-   `vtopctl prune-ledger` can delete the row that shows it. Do not wait for a
-   message: a start warns only while the clock is still behind the ledger, and a
-   clock that has caught up leaves the rows as they are. On SQLite the
-   new release resumes safely and says so with one WARN for each source.
-2. **Do not go back to v0.12.6 or earlier while the clock is behind the ledger** (the
-   engine says so at each start). An older release stamps rows with the clock
-   alone, so every source is open to the fault again until the clock has passed
-   the newest row; after a clock that was years ahead, that is years.
+A patch release with two fixes for the archive engine (PRs #1128 and #1134).
+There is no config, format, schema, default or feature-level step, no marker,
+and no one-way change. The image's `latest` tag moves to 0.12.7. From an
+earlier release, follow the steps below first. The Helm chart is 0.7.14:
+nothing in it changed but the versions.
+
+1. **Stop the engine.** If the clock may have been set back, do the next two
+   steps before you start anything.
+2. **Run the query for your ledger.** On PostgreSQL this is a required step. On
+   SQLite v0.12.7 reads the ledger safely without it, but only the query shows
+   what an earlier restart skipped. No output means that the ledger shows
+   nothing; it cannot show a row that a prune has deleted. With 1,000,000 rows
+   it took 31 s on PostgreSQL and 15 s on SQLite.
+3. **Act on what it prints**, as the page says under *What to do*, before the
+   first start: for each `skipped` line, and on PostgreSQL for each
+   `next restart` line, copy the stretch of the file into a new file that the
+   source's `paths` match. Use the page's commands: they copy nothing until the
+   file has reached the end of the stretch, and they copy the last line whole.
+   The upgrade does not archive those lines by itself. With
+   `delete_after_commit` on, a start can delete the file that holds them. For
+   Kafka the query names the partition and the offsets. No command archives them
+   again, but a second engine with its own ledger and consumer group can, while
+   the topic retains them; the page has the steps.
+4. **Replace the binaries or the image and start.** On SQLite, one WARN for each
+   source that an earlier release archived across a step
+   (`the ledger holds two newest rows for ...`) is expected. It ends with the
+   source's next batch.
+5. **If the engine says that its clock is behind the ledger**, fix the time
+   synchronisation. Archiving goes on, and restarts resume where they should
+   from the rows v0.12.7 wrote. On PostgreSQL, if you have not run the query,
+   stop the engine and run it now.
+   Until the clock has passed the newest row, `created_at` in the ledger runs
+   ahead of the clock.
+
+**Known open in v0.12.7.**
+
+- An acknowledged record of a replicated range can be lost after repeated leader
+  changes, with no disk lost. Every release so far that elects a range leader
+  has it. The conditions and what to do until it is fixed are in the
+  [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md).
+- A replica's lost disk is covered only in part, as in v0.12.6. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- Do not put back an older copy of the metadata nodes' directories: it can lose
+  acknowledged records, and there is no tested procedure for it.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.6 reads everything this release leaves behind. Do not go
+back while the clock is behind the ledger (step 5): v0.12.6 stamps rows with the
+clock alone, so every source is open to the fault again until the clock has
+passed the newest row. After a clock that was years ahead, that is years.
+
+## Upgrading from v0.12.5 to v0.12.6
+
+A patch release with fixes for the archive engine (PRs #1046, #1116, #1121 and
+#1126). Replace the binaries or the image. There is no config, format, default
+or feature-level step, no marker, and no one-way change, and no order for the
+upgrade. The image's `latest` tag moves to 0.12.6. From an earlier release,
+follow the steps below first. The Helm chart is 0.7.13: nothing in it changed
+but the versions.
+
+1. **Files that an earlier release left unread are archived now.** Up to v0.12.5
+   a pass kept every file open until it ended. With more files under a source
+   than the process may have open, the rest failed with `Too many open files`,
+   `process-once` still exited 0, and a later run could print `no records
+   available` with files not archived. Run the engine once after the upgrade. If
+   you drained a directory with an earlier release, compare its files with the
+   ledger before you delete anything
+   ([Cutover and sign-off](verified-migration.md#cutover-and-sign-off)). A limit
+   on open files of about 300 is now enough, however many files there are.
+2. **One `process-once` takes in the whole backlog and says what it could not
+   archive.** Give a loop that waits for `no records available` a limit on the
+   number of runs: the line is not printed while a file cannot be read or a
+   failed range is gone from its source. New lines can follow the batches; with
+   `--json` they go to stderr. The exit codes are the same.
+3. **Files can wait longer for their turn.** v0.12.5 opened every file within
+   seconds; now a file of a later pass is read minutes later in a large run. A
+   file that was renamed by then to a name that no pattern matches is not
+   archived, and a WARN names it (`changed before its turn to be read`). Let the
+   patterns match the rotated names, and do not run a large `process-once` over
+   files that are being rotated ([The archive path](../reference/archive-path.md)).
+4. **A failed Kafka range that stays unfinished.** If `process-once` prints
+   `range(s) that failed earlier were read again only in part` again and again,
+   and the log has no WARN for the source, raise `batching.source_poll_wait_ms`.
+   No part of the range is committed until it is whole.
+5. **The time for a file.** About the same as v0.12.5. With 20,000 files of 4
+   KiB on one machine, two runs each, `process-once` took 2.9 ms for each new
+   file against 3.0 ms with v0.12.5, and 3.6 ms against 3.8 ms after a store
+   outage. During an outage a run ends sooner: 1.5 ms against 2.6 ms for each
+   file. With 100,000 files after an outage a single run each took 6.6 ms
+   against 5.4 ms, but v0.12.5 read only 67,223 of the files there, so the two
+   did not do the same work.
+
+**Known open in v0.12.6.**
+
+- An acknowledged record of a replicated range can be lost after repeated leader
+  changes, with no disk lost, and the archive engine can skip lines after the
+  host's clock is set back. Both are in every release so far that has the part
+  concerned. The conditions and what to do until they are fixed are in the
+  [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md).
+- A replica's lost disk is covered only in part, as in v0.12.5. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- Do not put back an older copy of the metadata nodes' directories: it can lose
+  acknowledged records, and there is no tested procedure for it.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.5 reads everything this release leaves behind.
 
 ## Upgrading from v0.12.4 to v0.12.5
 

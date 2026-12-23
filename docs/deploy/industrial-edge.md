@@ -326,7 +326,7 @@ load before lowering them.
     and the next pass reads the same files again: nothing is lost or
     committed unverified, but the backlog never drains.
 
-    On `main`, for the next release, a pass is bounded: at most 4,096 files,
+    From v0.12.6 a pass is bounded: at most 4,096 files,
     and only while their bytes, with what is already buffered or waiting to
     be uploaded, fit in `max_concurrent_batches` times `max_bytes`, but
     always at least one file (#1046). What that means in memory on a small
@@ -407,8 +407,8 @@ These are recorded in [Known limitations](../reference/limitations.md):
   ([roadmap](../ROADMAP.md#planned-for-v013)).
 - **A read pass is not bounded in bytes in releases up to v0.12.5.** The file
   source reads every matching file with unread bytes in one pass, so the
-  memory a backlog takes grows with the number of files waiting. Bounded on
-  `main` for the next release (#1046).
+  memory a backlog takes grows with the number of files waiting. Bounded from
+  v0.12.6 (#1046).
 - **A board without a battery-backed clock.** It starts at a wrong time, often
   in the past, until it has reached a time server. In releases v0.7.0 to
   v0.12.6 a file can be read again from its start, or lines of a file cut short
