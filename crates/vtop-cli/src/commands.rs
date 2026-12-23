@@ -1213,8 +1213,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             )?;
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine_name = cfg.engine.name.clone();
-            // Whether this run moved the cursor: what its audit record says.
-            let mut cursor_moved = false;
+            // The run's locks and where the cursor was before it, for its audit
+            // record. Out here, so that they are there however the run ends.
+            let mut held = None;
             let scrubbed: Result<(), VtopError> = async {
                 let digest_dir = digest_dir
                     .clone()
@@ -1223,24 +1224,27 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 let retention_mode =
                     crate::object_lock::scrub_retention_mode(&cfg, *check_retention)?;
                 let check_receipts = cfg.manifest.verification_receipts || *require_receipts;
+                // Less only for an operator who set a limit below the default of
+                // 30 seconds.
+                let patience = std::time::Duration::from_secs(
+                    cfg.engine.state_store_timeout_seconds.saturating_mul(4),
+                )
+                .min(crate::scrub::LEDGER_PATIENCE);
                 // Read-only construction, as for audit-coverage: a scrub may run
                 // beside a live engine.
                 let engine = Engine::new(cfg, streams).await?;
-                let ledger = engine.store.list_batches().await?;
-                let (digested, digest_files) = crate::coverage::read_digests(&digest_dir)?;
+                let batches =
+                    crate::scrub::CommittedBatches::read(engine.store.as_ref(), &digest_dir)
+                        .await?
+                        .with_patience(patience);
                 let digest_warning = crate::scrub::missing_digests_warning(
                     retention_days,
                     &digest_dir,
-                    digest_files,
+                    batches.sources().digest_files,
                 );
                 if let Some(warning) = &digest_warning {
                     tracing::warn!("{warning}");
                 }
-                let sources = crate::scrub::RowSources {
-                    ledger_rows: ledger.len(),
-                    digest_rows: digested.len(),
-                    digest_files,
-                };
                 let to_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
                 let opts = crate::scrub::ScrubOptions {
                     concurrency: *concurrency as usize,
@@ -1260,6 +1264,11 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 // overwritten from this run's older snapshot. Held to the end of
                 // this arm.
                 let lock = crate::scrub::lock_run(cursor_file.as_deref(), metrics_file.as_deref())?;
+                let cursor_was = cursor_file
+                    .as_deref()
+                    .map(crate::scrub::cursor_position)
+                    .transpose()?;
+                let (lock, _) = &*held.insert((lock, cursor_was));
                 // Read BEFORE the scrub, and only an absent file is a first run:
                 // the totals and last-success time carry forward from it, so a
                 // file that exists and cannot be read would otherwise be replaced
@@ -1284,21 +1293,46 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     (Some(cursor), Some(_)) => Some(crate::scrub::CursorSnapshot::take(cursor)?),
                     _ => None,
                 };
-                let mut report = engine
-                    .scrub_held(crate::scrub::committed_rows(ledger, digested), &opts, &lock)
-                    .await?;
-                report.sources = sources;
+                let mut report = engine.scrub_held(batches, &opts, lock).await?;
                 report.warnings.extend(digest_warning);
-                // The report first, so the findings reach stdout whatever happens
-                // to the metrics file.
-                if cli.json {
-                    println!("{}", crate::report::pretty(&report)?);
-                } else {
-                    for line in report.lines() {
-                        println!("{line}");
+                // Unpublished, the run does not count, so the cursor goes back
+                // as it does when the file cannot be written: the next run
+                // checks this slice again.
+                let publish = report.settles_the_metrics();
+                let mut stuck = String::new();
+                if let Some(snapshot) = snapshot.as_ref().filter(|_| !publish) {
+                    match snapshot.restore(lock) {
+                        Ok(()) => report.cursor_put_back(),
+                        // It stays as the run saved it, past batches that no
+                        // metric counts and that nothing was wrong with.
+                        Err(e) => {
+                            report.pending_cursor = None;
+                            stuck = format!("; the cursor could NOT be put back ({e})");
+                        }
                     }
                 }
-                if let Some(path) = metrics_file {
+                // The report first, so the findings reach stdout whatever happens
+                // to the metrics file; and the metrics file whatever happens to
+                // the report, or a full disk behind stdout would keep every run
+                // on the same slice with its findings in no metric.
+                let printed = (|| -> Result<(), VtopError> {
+                    let mut out = crate::report::Printer::stdout();
+                    if cli.json {
+                        out.line(&crate::report::pretty(&report)?)?;
+                    } else {
+                        for line in report.lines() {
+                            out.line(&line)?;
+                        }
+                    }
+                    out.flush()
+                })();
+                let kept = match metrics_file {
+                    Some(path) if !publish => {
+                        format!("; {} was left as it was", path.display())
+                    }
+                    _ => String::new(),
+                };
+                if let Some(path) = metrics_file.as_ref().filter(|_| publish) {
                     let written = crate::coverage::write_textfile(
                         path,
                         &report
@@ -1309,7 +1343,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                         // alerts read. Put the cursor back, so the next run checks
                         // this slice again and publishes what it finds.
                         let undone = match &snapshot {
-                            Some(snapshot) => match snapshot.restore(&lock) {
+                            Some(snapshot) => match snapshot.restore(lock) {
                                 Ok(()) => "; the cursor was put back, so the next run checks \
                                        this slice again"
                                     .to_string(),
@@ -1317,37 +1351,54 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                             },
                             None => String::new(),
                         };
+                        let unprinted = match printed {
+                            Ok(()) => String::new(),
+                            Err(error) => format!("; {error}; {}", report.tally()),
+                        };
                         return Err(VtopError::Other(format!(
-                            "scrub metrics file {} could not be written ({error}){undone}",
+                            "scrub metrics file {} could not be written ({error}){undone}{unprinted}",
                             path.display()
                         )));
                     }
+                } else if let Err(error) = printed {
+                    // What the run found is nowhere, so the cursor does not pass it.
+                    return Err(VtopError::Other(format!(
+                        "{error}; {}{kept}{stuck}",
+                        report.tally()
+                    )));
                 }
-                // Published (the report, and the metrics file when asked for):
+                // Published (the metrics file when asked for, else the report):
                 // only now may the cursor pass this run's findings.
                 if let Some(pending) = report.pending_cursor.take() {
-                    pending.commit(&lock)?;
-                    cursor_moved = true;
+                    pending.commit(lock)?;
                 }
-                drop(lock);
-                if report.passed {
-                    Ok(())
-                } else {
-                    Err(VtopError::Other(format!(
-                        "scrub FAILED: {} finding(s) (see the report above)",
-                        report.findings.len()
-                    )))
+                if let (Err(error), Some(path)) = (printed, metrics_file) {
+                    return Err(VtopError::Other(format!(
+                        "{error}; the run is counted in {}: {}",
+                        path.display(),
+                        report.tally()
+                    )));
                 }
+                report
+                    .outcome()
+                    .map_err(|error| VtopError::Other(format!("{error}{kept}{stuck}")))
             }
             .await;
             // A run that writes a cursor changes what the next run checks:
             // its record says whether the cursor moved (#694). Not refused
             // when the audit file fails: the scrub reads, it does not delete.
             if let Some(cursor) = cursor_file {
-                // Success: the run completed, whether or not it found
-                // anything (a run with nothing left to check keeps the
-                // cursor where it is). Failure: it stopped on an error
-                // before it could move the cursor.
+                // Asked of the file, still under the run's lock: the report
+                // names where a run with findings will leave the cursor, and
+                // a run that could not publish them left it before the first.
+                let cursor_moved = match &held {
+                    Some((_, Some(was))) => crate::scrub::cursor_moved(cursor, was),
+                    _ => false,
+                };
+                // Success: the run completed, or it moved the cursor and then
+                // failed, as over a report it could not print. Failure: it
+                // ended on an error, or with findings, and the cursor is
+                // where it was.
                 let outcome = if cursor_moved || scrubbed.is_ok() {
                     vtop_observe::audit::Outcome::Success
                 } else {

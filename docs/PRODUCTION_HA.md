@@ -792,7 +792,7 @@ one result:
 | `missing` | the object, the pinned manifest version or the manifest's current key is gone | yes |
 | `mismatched` | something is stored, and it is not what was committed (object content or size, the manifest's current key, the ledger's record of the object) | yes |
 | `unauthenticated` | the manifest does not parse, fails its self-hash or MAC, or does not bind to the ledger row | yes |
-| `unreadable` | the store answered with an error other than absence (timeout, throttle, permission); nothing was proven | yes |
+| `unreadable` | the store answered with an error other than absence (timeout, throttle, permission), or the batch was pruned during the run and is in no digest the scrub reads (its detail begins `not checked`); nothing was proven | yes |
 | `unsupported_version` | the row's pinned manifest version, carrying the self-hash the ledger recorded, is from a newer release than this binary reads (#671): not checked, so a finding; upgrade the scrub's binary and run it again. The same claim at a key no version pins is `unauthenticated`: a tamperer can write any version | yes |
 
 It exits non-zero on any finding; `--json` prints the report (each finding with
@@ -828,11 +828,11 @@ saturating the store:
 
   A finding holds the saved cursor until it is published. Saving stops
   before the first finding, and the run's final position is saved only
-  after the report is printed and, with `--metrics-file`, the metrics file
-  is written. A run killed in between, or one whose metrics file cannot be
-  written (that run is undone to where it started), leaves the cursor
-  before the damage, so the next run finds it again rather than resuming
-  past damage nobody was told about. Once published, the cursor moves on;
+  after the metrics file is written or, without `--metrics-file`, after the
+  report is printed. A run killed in between, or one whose metrics file
+  cannot be written (that run is undone to where it started), leaves the
+  cursor before the damage, so the next run finds it again rather than
+  resuming past damage nobody was told about. Once published, the cursor moves on;
   the next pass checks the batch again. That is why the example alert reads
   `vtop_scrub_last_finding_timestamp_seconds` and fires for a pass window
   after it, rather than reading the latest run alone.
@@ -857,8 +857,10 @@ an `s3_native` backend, as for the engine.
 **Schedule.** There is no periodic mode inside the engine: its loop is single
 threaded, housekeeping such as the ledger prune runs on idle cycles, and one
 slice of full-object reads would stall archiving for as long as it takes.
-Listing the committed rows also reads the whole ledger, which a separate
-process can afford once per run. Run the command on a schedule instead, under
+Listing the committed batches also reads the whole ledger, which a separate
+process can afford once per run; it keeps their ids and reads their rows 500 at
+a time (what a prune or a ledger failure during the run does is in
+[Scrub and audit](operate/scrub-and-audit.md#scrub)). Run the command on a schedule instead, under
 an identity that can read the state store and the bucket (and nothing more):
 size `--limit` so that hourly runs cover the archive within the pass window,
 e.g. 1,000,000 committed batches once a week is about 6,000 per hourly run.
@@ -1185,7 +1187,7 @@ path needed by the distributed options is already implemented (§6.3).
 | `engine.state_store` | backend selector: inline `sqlite://…`, or `{ env: … }` / `{ file: … }` secret reference for PostgreSQL |
 | `engine.work_dir` / `log_level` | scratch dir; verbosity |
 | `engine.ledger_retention_days` / `ledger_prune_batch` | committed-row retention (§6.6; SQLite engine-side only) |
-| `engine.state_store_timeout_seconds` | wall-clock bound on every state-store request (default 30 s; whole-ledger scans get 10x) — a blackholed Postgres fails the request instead of hanging the engine (#556). `vtopctl status` and `audit-coverage` read every row and may take longer than 10x while rows keep arriving: they fail when none has arrived for one such scan deadline, noticed after at most two (10 minutes at the default, 20 s at the smallest setting) |
+| `engine.state_store_timeout_seconds` | wall-clock bound on every state-store request (default 30 s; whole-ledger scans get 10x) — a blackholed Postgres fails the request instead of hanging the engine (#556). `vtopctl status`, `audit-coverage` and `scrub` read every row and may take longer than 10x while rows keep arriving: they fail when none has arrived for one such scan deadline, noticed after at most two (10 minutes at the default, 20 s at the smallest setting). The list of batch ids for `audit-coverage --check-storage` is the exception: it must finish within 10x |
 | `upload.request_timeout_seconds` | wall-clock bound on one attempt of one object-store request on the native S3 backend (default 300 s; the SDK's retries apply) (#556); a request that carries a body gets this plus its size at `request_min_bytes_per_second` |
 | `upload.request_min_bytes_per_second` | the slowest rate one request's body may cross the link at and still be waited for, native S3 backend (default 4096, must be > 0) (#663): each attempt of an object, part or manifest upload is allowed `request_timeout_seconds` plus its size at this rate, so a slow or policed uplink stretches the deadline instead of failing every body. Per request: the width times the parts in flight share the link |
 | `engine.ledger_digest_dir` | where prune digests are written and read (default: beside a SQLite database file; else under `work_dir`, which is scratch) |

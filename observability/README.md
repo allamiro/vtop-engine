@@ -341,7 +341,7 @@ lab has no textfile collector, so nothing here charts or alerts on them.
 | `vtop_scrub_receipts_total{result}` | counter | When receipts are checked (the config sets `manifest.verification_receipts`, or `--require-receipts`) (#671): committed batches whose verification receipt the scrub read, by `result`: `ok`; `missing` (normal for batches archived before receipts were enabled; a finding only with `--require-receipts`); `invalid` (does not parse, or fails its hash or MAC), `unauthenticated` (signed with a key the scrub does not hold, or a retired one), `mismatched` (not this batch's as the ledger recorded it: batch, manifest digest or version, object, or class) and `unreadable` (findings; with `--check-retention`, also an otherwise `ok` receipt whose retention could not be read). Carried forward like `vtop_scrub_objects_total`. |
 | `vtop_scrub_last_run_findings` | gauge | Findings in the latest run. With a rotating cursor this is one slice's: the next slice can read 0 while damage found earlier in the pass is still there, so alert on the timestamp below. |
 | `vtop_scrub_last_run_timestamp_seconds` | gauge | When the latest run finished. |
-| `vtop_scrub_last_success_timestamp_seconds` | gauge | When a run last finished with no findings; 0 if none has. A run with findings leaves it where it was. |
+| `vtop_scrub_last_success_timestamp_seconds` | gauge | When a run last finished with no findings; 0 if none has. A run with findings leaves it where it was. (A run that found nothing and stopped because the ledger could not be read writes no metrics at all, so none of these move: alert on the age of the last run too.) |
 | `vtop_scrub_last_pass_complete_timestamp_seconds` | gauge | When a scrub last finished checking every committed batch: a run over all of them, or the cursor run that reached the end of a pass. 0 if none has. |
 | `vtop_scrub_last_finding_timestamp_seconds` | gauge | When a run last found a missing, mismatched, unauthenticated, unreadable or unsupported-version batch; 0 if none has. A clean run leaves it where it was. This is what the findings alert reads: unlike an `increase()` of the counter, it shows damage the very first run found, since that is already in the counter's first sample. |
 
@@ -387,7 +387,11 @@ groups:
             mismatched, unauthenticated or unreadable - restore it from a
             replica or backup, or record the loss - or with a manifest from a
             newer release than the scrub's binary reads (unsupported_version):
-            run a scrub of that release or later. The run logs and
+            run a scrub of that release or later. An unreadable batch whose
+            detail begins "not checked" is not known to be damaged: it left the
+            ledger during the run, most likely pruned with its digest written to
+            another directory. Do not restore it; give the scrub that directory
+            with --digest-dir, and the next pass checks it. The run logs and
             vtopctl scrub --json list them; vtop_scrub_objects_total{result}
             counts them.
       # The scrub stopped running, or has not passed for two days.

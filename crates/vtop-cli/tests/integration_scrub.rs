@@ -12,12 +12,15 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::Parser;
-use vtop_cli::scrub::{self, ScrubOptions, ScrubReport, ScrubResult, ScrubRow};
+use vtop_cli::coverage::{prune_with_digest, read_digests, write_digest};
+use vtop_cli::scrub::{
+    self, CommittedBatches, RowOrigin, ScrubOptions, ScrubReport, ScrubResult, ScrubRow,
+};
 use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
 use vtop_core::config::{StreamsConfig, VtopConfig};
@@ -25,7 +28,10 @@ use vtop_core::errors::VtopError;
 use vtop_core::manifest::{ManifestWriteVersion, VtopManifest};
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::SourceType;
-use vtop_state::BatchRecord;
+use vtop_state::{
+    BatchPatch, BatchRecord, BatchVisitor, CommittedCursor, CommittedKafkaOffset, SqliteStateStore,
+    StateStore, VerificationClass,
+};
 use vtop_upload::{
     MockBackend, ObjectChecksum, ObjectHead, StoredManifest, StoredObject, UploadBackend,
     VerificationResult,
@@ -823,6 +829,658 @@ async fn the_object_rate_limit_spaces_the_reads() {
     );
 }
 
+// ---- a ledger that changes while the scrub runs (#736) -----------------------
+
+/// Later than every row, so that a prune takes all it may.
+const FUTURE: &str = "2100-01-01T00:00:00+00:00";
+
+impl Archive {
+    /// `files` files archived twice each: `2 * files` batches, of which a
+    /// prune may delete the first of each file.
+    async fn twice(files: usize) -> Self {
+        let mut a = archive(files).await;
+        for i in 0..files {
+            let path = a.dir.path().join(format!("app-{i}.log"));
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(f, "a later record").unwrap();
+        }
+        let outcomes = a.engine.process_once(SourceType::File).await.unwrap();
+        assert_eq!(outcomes.iter().filter(|o| o.committed).count(), files);
+        a
+    }
+
+    fn digests(&self) -> PathBuf {
+        self.dir.path().join("digests")
+    }
+
+    async fn ids(&self) -> Vec<String> {
+        self.ledger()
+            .await
+            .into_iter()
+            .map(|r| r.batch_id)
+            .collect()
+    }
+
+    /// The batches a prune deletes.
+    async fn prunable(&self) -> Vec<BatchRecord> {
+        let rows = self.engine.store.prune_candidates(FUTURE, 100).await;
+        let mut rows = rows.unwrap();
+        rows.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
+        rows
+    }
+
+    async fn delete(&self, uri: &Option<String>) {
+        self.mock
+            .delete_object(uri.as_deref().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// The ledger as another process has it open.
+    async fn beside(&self) -> Arc<SqliteStateStore> {
+        let url = format!("sqlite://{}", self.dir.path().join("state.db").display());
+        Arc::new(SqliteStateStore::connect(&url).await.unwrap())
+    }
+
+    /// The scrub as the command runs it: the committed ids of the ledger and
+    /// of the digests in `digests`, and the rows `page` at a time.
+    async fn scrub_ledger(
+        &self,
+        backend: &dyn UploadBackend,
+        digests: &Path,
+        page: usize,
+        opts: &ScrubOptions,
+    ) -> ScrubReport {
+        let batches = CommittedBatches::read(self.engine.store.as_ref(), digests)
+            .await
+            .unwrap()
+            .with_page(page);
+        scrub::scrub(backend, &Default::default(), batches, opts)
+            .await
+            .unwrap()
+    }
+}
+
+/// `execute_raw` takes a literal; a test may leak a few.
+async fn sql(store: &SqliteStateStore, sql: String) {
+    store
+        .execute_raw(Box::leak(sql.into_boxed_str()))
+        .await
+        .unwrap();
+}
+
+/// On a ledger that does not change, the pages report what the whole list
+/// does, in every mode and at every page size, with batches in the ledger, in
+/// a digest, and in both.
+#[tokio::test]
+async fn a_scrub_in_pages_reports_what_the_whole_list_does() {
+    let a = Archive::twice(4).await;
+    let store = a.engine.store.as_ref();
+    let (pruned, _) = prune_with_digest(store, FUTURE, 2, &a.digests())
+        .await
+        .unwrap();
+    assert_eq!(pruned, 2);
+    // A prune that wrote its digest and did not get to delete.
+    write_digest(&a.digests(), FUTURE, &a.ledger().await[1..3]).unwrap();
+    let (digested, files) = read_digests(&a.digests()).unwrap();
+    let rows = scrub::committed_rows(store.list_batches().await.unwrap(), digested.clone());
+    assert_eq!((rows.len(), digested.len(), files), (8, 4, 2));
+    a.mock
+        .corrupt(rows[1].record.object_uri.as_deref().unwrap());
+    a.delete(&rows[3].record.object_uri).await;
+    a.delete(&rows[6].record.manifest_uri).await;
+
+    let limit = |limit| ScrubOptions {
+        limit: Some(limit),
+        ..opts()
+    };
+    let sample = |n, seed| ScrubOptions {
+        sample: Some(n),
+        seed: Some(seed),
+        ..opts()
+    };
+    let one = ScrubOptions {
+        concurrency: 1,
+        ..opts()
+    };
+    let bounds = [
+        opts(),
+        one,
+        limit(3),
+        limit(8),
+        sample(3, 7),
+        sample(5, 1),
+        sample(100, 7),
+    ];
+    let mut with_findings = 0;
+    for page in [1, 2, 3, 7, 8, 9, 500] {
+        let same = |mut whole: ScrubReport, paged: ScrubReport, case: &str| {
+            assert_eq!(
+                (
+                    paged.sources.ledger_rows,
+                    paged.sources.digest_rows,
+                    paged.sources.digest_files
+                ),
+                (6, 4, 2)
+            );
+            // The rows in memory name no source, and each has its own cursor.
+            whole.sources = paged.sources.clone();
+            if let (Some(whole), Some(paged)) = (&mut whole.cursor, &paged.cursor) {
+                whole.file = paged.file.clone();
+            }
+            assert_eq!(paged.checked_ids, whole.checked_ids, "{case}");
+            assert_eq!(
+                serde_json::to_value(&paged).unwrap(),
+                serde_json::to_value(&whole).unwrap(),
+                "{case}"
+            );
+            usize::from(!paged.findings.is_empty())
+        };
+        for opts in &bounds {
+            let whole = a.scrub_rows(rows.clone(), opts).await;
+            let paged = a
+                .scrub_ledger(a.mock.as_ref(), &a.digests(), page, opts)
+                .await;
+            with_findings += same(whole, paged, &format!("pages of {page}, {opts:?}"));
+        }
+        // A pass in slices, and the start of the next one.
+        let cursor = |name: &str| ScrubOptions {
+            limit: Some(3),
+            cursor_file: Some(a.dir.path().join(format!("{name}-{page}.cursor"))),
+            ..opts()
+        };
+        for run in 0..4 {
+            let whole = a.scrub_rows(rows.clone(), &cursor("whole")).await;
+            let paged = a
+                .scrub_ledger(a.mock.as_ref(), &a.digests(), page, &cursor("paged"))
+                .await;
+            assert_eq!(paged.pass_complete, run == 2);
+            with_findings += same(whole, paged, &format!("pages of {page}, run {run}"));
+        }
+    }
+    assert!(with_findings > 20, "{with_findings} reports had a finding");
+}
+
+/// A prune in the middle of a run. A batch it deleted before its page is
+/// checked from the digest it wrote; one whose row was read already is checked
+/// from that row. Each of them has lost its object, so a batch that was passed
+/// over would show. And a batch that is in no digest the scrub reads is
+/// reported as not checked, never passed over.
+#[tokio::test]
+async fn a_batch_pruned_while_the_scrub_runs_is_not_passed_over() {
+    for (page, digests_elsewhere) in [(1, false), (100, false), (1, true)] {
+        let case = format!("pages of {page}, digests elsewhere: {digests_elsewhere}");
+        let a = Archive::twice(3).await;
+        let ids = a.ids().await;
+        let prunable = a.prunable().await;
+        assert_eq!((ids.len(), prunable.len()), (6, 3));
+        assert_eq!(prunable[0].batch_id, ids[0]);
+        for row in &prunable {
+            a.delete(&row.object_uri).await;
+        }
+        let written = if digests_elsewhere {
+            a.dir.path().join("elsewhere")
+        } else {
+            a.digests()
+        };
+        let beside = a.beside().await;
+        let backend = Hook::new(a.mock.clone(), move |request, _| {
+            let (beside, written) = (beside.clone(), written.clone());
+            Box::pin(async move {
+                if request == 0 {
+                    let pruned = prune_with_digest(beside.as_ref(), FUTURE, 100, &written).await;
+                    assert_eq!(pruned.unwrap().0, 3);
+                }
+                Ok(())
+            })
+        });
+        let one = ScrubOptions {
+            concurrency: 1,
+            ..opts()
+        };
+        let report = a.scrub_ledger(&backend, &a.digests(), page, &one).await;
+        assert_eq!(a.ledger().await.len(), 3, "{case}: pruned");
+        assert_eq!(report.checked_ids, ids, "{case}");
+        assert!(!report.passed, "{case}");
+
+        let found: Vec<(&str, ScrubResult, RowOrigin)> = report
+            .findings
+            .iter()
+            .map(|f| (f.batch_id.as_str(), f.result, f.origin))
+            .collect();
+        // The first batch's row had been read when the prune ran.
+        let expected: Vec<(&str, ScrubResult, RowOrigin)> = prunable
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let (result, origin) = match (i, page, digests_elsewhere) {
+                    (0, _, _) | (_, 100, _) => (ScrubResult::Missing, RowOrigin::Ledger),
+                    (_, _, false) => (ScrubResult::Missing, RowOrigin::Digest),
+                    (_, _, true) => (ScrubResult::Unreadable, RowOrigin::Ledger),
+                };
+                (row.batch_id.as_str(), result, origin)
+            })
+            .collect();
+        assert_eq!(found, expected, "{case}");
+        for finding in &report.findings {
+            let not_checked = finding.result == ScrubResult::Unreadable;
+            assert_eq!(
+                finding.detail.starts_with("not checked"),
+                not_checked,
+                "{finding:?}"
+            );
+            if not_checked {
+                let read = a.digests().display().to_string();
+                assert!(finding.detail.contains(&read), "{finding:?}");
+                assert!(finding.detail.contains("--digest-dir"), "{finding:?}");
+            }
+        }
+    }
+}
+
+/// A prune between the scrub's read of the ledger and its read of the digests.
+/// The digests are read last, and a prune writes its digest first, so the
+/// batches it deleted are chosen from as before.
+#[tokio::test]
+async fn a_prune_between_the_ledger_and_the_digests_hides_no_batch() {
+    let a = Archive::twice(3).await;
+    let ids = a.ids().await;
+    for row in a.prunable().await {
+        a.delete(&row.object_uri).await;
+    }
+    let ledger = PrunedAfterTheScan {
+        inner: a.engine.store.clone(),
+        digests: a.digests(),
+        asked: Mutex::default(),
+        refuses: false,
+    };
+    let digests = a.digests();
+    let batches = CommittedBatches::read(&ledger, &digests).await.unwrap();
+    assert_eq!(a.ledger().await.len(), 3, "pruned");
+    let sources = batches.sources();
+    assert_eq!((sources.ledger_rows, sources.digest_rows), (6, 3));
+    let report = scrub::scrub(
+        a.mock.as_ref(),
+        &Default::default(),
+        batches.with_page(4),
+        &opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.committed_rows, 6, "each batch once");
+    assert_eq!(report.checked_ids, ids);
+    assert_eq!(count(&report, ScrubResult::Missing), 3);
+    assert!(report
+        .findings
+        .iter()
+        .all(|f| f.origin == RowOrigin::Digest));
+    assert_eq!(
+        *ledger.asked.lock().unwrap(),
+        [4, 2],
+        "rows asked for at a time"
+    );
+}
+
+/// A committed batch never goes back to another state. A ledger that says so
+/// was changed by hand or restored, and its row no longer says what was
+/// archived: not checked, and reported.
+#[tokio::test]
+async fn a_batch_the_ledger_takes_back_is_not_passed_over() {
+    let a = archive(3).await;
+    let ids = a.ids().await;
+    let (beside, last) = (a.beside().await, ids[2].clone());
+    let backend = Hook::new(a.mock.clone(), move |request, _| {
+        let (beside, last) = (beside.clone(), last.clone());
+        Box::pin(async move {
+            if request == 0 {
+                sql(
+                    &beside,
+                    format!("UPDATE batches SET state = 'failed' WHERE batch_id = '{last}'"),
+                )
+                .await;
+            }
+            Ok(())
+        })
+    });
+    let report = a.scrub_ledger(&backend, &a.digests(), 1, &opts()).await;
+    assert_eq!(
+        findings(&report),
+        [(ids[2].clone(), ScrubResult::Unreadable)]
+    );
+    assert!(report.findings[0].detail.starts_with("not checked"));
+    assert_eq!(count(&report, ScrubResult::Ok), 2);
+}
+
+/// Batches committed while a run goes on are not in it, so it ends however
+/// fast the engines beside it commit, and it completes its pass: the pass is
+/// over what was committed when it began. The next pass has them. Ids begin
+/// with the time of their host, so they can sort before the others too, after
+/// its clock was set back.
+#[tokio::test]
+async fn a_scrub_beside_a_busy_engine_ends_with_the_batches_it_began_with() {
+    let a = archive(3).await;
+    let ids = a.ids().await;
+    let mut row = a.ledger().await.remove(0);
+    row.state = BatchState::Batching;
+    let beside = a.beside().await;
+    let backend = Hook::new(a.mock.clone(), move |request, _| {
+        let (beside, mut row) = (beside.clone(), row.clone());
+        Box::pin(async move {
+            for clock in ["vtop-9", "vtop-0"] {
+                row.batch_id = format!("{clock}-committed-at-{request:06}");
+                beside.save_batch_state(&row).await.unwrap();
+                let commit = "UPDATE batches SET state = 'source_committed' WHERE batch_id";
+                sql(&beside, format!("{commit} = '{}'", row.batch_id)).await;
+            }
+            Ok(())
+        })
+    });
+    let opts = ScrubOptions {
+        cursor_file: Some(a.dir.path().join("scrub.cursor")),
+        ..opts()
+    };
+    let digests = a.digests();
+    let first = a.scrub_ledger(&backend, &digests, 1, &opts);
+    let first = tokio::time::timeout(Duration::from_secs(60), first)
+        .await
+        .expect("the scrub follows the engine and does not end");
+    assert_eq!(first.checked_ids, ids);
+    assert!(first.passed && first.pass_complete, "{first:#?}");
+
+    let next = a
+        .scrub_ledger(a.mock.as_ref(), &digests, 1, &opts)
+        .await
+        .checked_ids;
+    let new = |clock: &str| next.iter().filter(|id| id.starts_with(clock)).count();
+    assert!(new("vtop-9") > 0 && new("vtop-0") > 0, "{next:?}");
+    assert!(ids.iter().all(|id| next.contains(id)));
+    assert_eq!(next.len(), ids.len() + new("vtop-9") + new("vtop-0"));
+}
+
+/// The ledger cannot be read any more when the second page is due. The run
+/// ends with a report of the batches it did check, which is no pass and no
+/// success; what it found until then is in it; and the run after that goes on
+/// at the first batch that was not checked, a prune in between included.
+#[tokio::test]
+async fn a_run_whose_ledger_fails_reports_what_it_checked_and_resumes_there() {
+    for damaged in [false, true] {
+        let a = Archive::twice(3).await;
+        let ids = a.ids().await;
+        if damaged {
+            a.mock
+                .corrupt(a.ledger().await[1].object_uri.as_deref().unwrap());
+        }
+        let beside = a.beside().await;
+        let state = |state: &str| {
+            format!(
+                "UPDATE batches SET state = '{state}' WHERE batch_id = '{}'",
+                ids[3]
+            )
+        };
+        let (store, unknown) = (beside.clone(), state("archived_twice"));
+        let backend = Hook::new(a.mock.clone(), move |request, _| {
+            let (store, unknown) = (store.clone(), unknown.clone());
+            Box::pin(async move {
+                if request == 1 {
+                    sql(&store, unknown).await;
+                }
+                Ok(())
+            })
+        });
+        let cursor = a.dir.path().join("scrub.cursor");
+        let opts = ScrubOptions {
+            cursor_file: Some(cursor.clone()),
+            ..opts()
+        };
+        let lock = scrub::lock_run(Some(&cursor), None).unwrap();
+        let digests = a.digests();
+        let batches = CommittedBatches::read(a.engine.store.as_ref(), &digests)
+            .await
+            .unwrap()
+            .with_page(2)
+            .with_patience(Duration::from_millis(300));
+        let keys = Default::default();
+        let run = scrub::scrub_held(&backend, &keys, batches, &opts, &lock);
+        let mut report = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("the scrub waits for a ledger that stays away and does not end")
+            .unwrap();
+        assert_eq!(report.checked_ids, ids[..2], "{report:#?}");
+        assert_eq!(
+            (report.checked, report.selected, report.committed_rows),
+            (2, 6, 6)
+        );
+        assert!(!report.passed && !report.pass_complete, "{report:#?}");
+        assert_eq!(report.results.values().sum::<u64>(), 2);
+        assert_eq!(report.findings.len(), usize::from(damaged));
+        let progress = report.cursor.clone().unwrap();
+        assert_eq!(progress.next_after.as_ref(), Some(&ids[1]));
+        assert!(!progress.pass_complete);
+
+        let verdict = ["scrub INCOMPLETE", "scrub FAILED"][usize::from(damaged)];
+        let error = report.outcome().unwrap_err().to_string();
+        assert!(
+            error.starts_with(verdict) && error.contains("only 2 of 6 batch(es) checked"),
+            "{error}"
+        );
+        let text = report.lines().join("\n");
+        let stop = "scrub: INCOMPLETE: 2 of 6 batch(es) checked, then the scrub stopped: ";
+        let line = text.lines().find(|line| line.starts_with(stop));
+        assert!(line.is_some_and(|l| l.contains("archived_twice")), "{text}");
+        assert!(text.ends_with(verdict), "{text}");
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["incomplete"]["checked"], 2);
+        assert_eq!(json["incomplete"]["of"], 6);
+        assert_eq!(json["passed"], false);
+
+        // The saved cursor waits before a finding until it is published.
+        let saved = scrub::parse_cursor(&std::fs::read_to_string(&cursor).unwrap(), "c").unwrap();
+        assert_eq!(saved.as_ref(), Some(&ids[usize::from(!damaged)]));
+        assert_eq!(report.pending_cursor.is_some(), damaged);
+        if let Some(pending) = report.pending_cursor.take() {
+            pending.commit(&lock).unwrap();
+        }
+        drop(lock);
+
+        sql(&beside, state("source_committed")).await;
+        let pruned = prune_with_digest(beside.as_ref(), FUTURE, 100, &a.digests()).await;
+        assert_eq!(pruned.unwrap().0, 3);
+        let resumed = a
+            .scrub_ledger(a.mock.as_ref(), &a.digests(), 2, &opts)
+            .await;
+        assert_eq!(resumed.checked_ids, ids[2..], "each batch once");
+        assert!(resumed.passed && resumed.pass_complete, "{resumed:#?}");
+        let json = serde_json::to_value(&resumed).unwrap();
+        assert!(json.get("incomplete").is_none(), "{json:#}");
+        assert_eq!(resumed.cursor.unwrap().passes_completed, 1);
+    }
+}
+
+/// The ledger, or the digest of a prune that ran meanwhile, cannot be read when
+/// the second page is due, and is back a little later. The run waits for it and
+/// goes on: each batch is checked once, each finding reported once, and nothing
+/// says that the run stopped.
+#[tokio::test]
+async fn a_scrub_waits_for_a_ledger_that_comes_back() {
+    for digest_away in [false, true] {
+        let a = Archive::twice(3).await;
+        let ids = a.ids().await;
+        let prunable = a.prunable().await;
+        for row in &prunable {
+            a.delete(&row.object_uri).await;
+        }
+        let (beside, digests) = (a.beside().await, a.digests());
+        let back = Arc::new(AtomicUsize::new(0));
+        let is_back = back.clone();
+        let backend = Hook::new(a.mock.clone(), move |request, _| {
+            let (beside, digests, back) = (beside.clone(), digests.clone(), is_back.clone());
+            Box::pin(async move {
+                // The last request of the first page.
+                if request != 1 {
+                    return Ok(());
+                }
+                let pruned = prune_with_digest(beside.as_ref(), FUTURE, 100, &digests).await;
+                assert_eq!(pruned.unwrap().0, 3);
+                let file = std::fs::read_dir(&digests).unwrap().next().unwrap();
+                let file = file.unwrap().path();
+                let whole = std::fs::read(&file).unwrap();
+                if digest_away {
+                    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+                } else {
+                    sql(&beside, "ALTER TABLE batches RENAME TO away".into()).await;
+                }
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    back.fetch_add(1, Ordering::SeqCst);
+                    if digest_away {
+                        std::fs::write(&file, &whole).unwrap();
+                    } else {
+                        sql(&beside, "ALTER TABLE away RENAME TO batches".into()).await;
+                    }
+                });
+                Ok(())
+            })
+        });
+        let one = ScrubOptions {
+            concurrency: 1,
+            cursor_file: Some(a.dir.path().join("scrub.cursor")),
+            ..opts()
+        };
+        let report = a.scrub_ledger(&backend, &a.digests(), 2, &one).await;
+        let case = format!("digest away: {digest_away}: {report:#?}");
+        assert_eq!(back.load(Ordering::SeqCst), 1, "{case}");
+        assert!(report.incomplete.is_none(), "{case}");
+        assert!(report.pass_complete && !report.passed, "{case}");
+        assert_eq!(report.checked_ids, ids, "{case}");
+        assert_eq!(backend.requests.load(Ordering::SeqCst), ids.len(), "{case}");
+        let missing = |row: &BatchRecord| (row.batch_id.clone(), ScrubResult::Missing);
+        let expected: Vec<_> = prunable.iter().map(missing).collect();
+        assert_eq!(findings(&report), expected, "{case}");
+        assert_eq!(count(&report, ScrubResult::Ok), 3, "{case}");
+    }
+}
+
+/// A database that refuses the login is not one that is away: asked again and
+/// again it can lock the account. The run ends at the first refusal, and does
+/// not wait the two minutes it has.
+#[tokio::test]
+async fn a_scrub_does_not_repeat_a_login_that_is_refused() {
+    let a = Archive::twice(3).await;
+    let ledger = PrunedAfterTheScan {
+        inner: a.engine.store.clone(),
+        digests: a.digests(),
+        asked: Mutex::default(),
+        refuses: true,
+    };
+    let digests = a.digests();
+    let batches = CommittedBatches::read(&ledger, &digests).await.unwrap();
+    let (none, opts) = (Default::default(), opts());
+    let run = scrub::scrub(a.mock.as_ref(), &none, batches, &opts);
+    let report = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("the scrub waits for a login that is refused")
+        .unwrap();
+    let stop = report.incomplete.as_ref().expect("the run stopped");
+    assert_eq!((stop.checked, stop.of), (0, 6));
+    assert!(stop.error.contains("password authentication failed"));
+    assert_eq!(
+        report.tally(),
+        "the run stopped early: 0 of 6 batch(es) checked, 0 finding(s)"
+    );
+    assert!(!report.passed && !report.pass_complete, "{report:#?}");
+    assert_eq!(ledger.asked.lock().unwrap().len(), 1, "logins");
+}
+
+/// An object that cannot be read is not one that is wrong, and neither is one
+/// that is gone: three results, whatever page each is in. All three fail.
+#[tokio::test]
+async fn an_unreadable_object_is_told_from_a_wrong_and_a_missing_one() {
+    let a = archive(5).await;
+    let rows = a.ledger().await;
+    let unreadable = rows[1].object_uri.clone().unwrap();
+    a.mock.corrupt(rows[2].object_uri.as_deref().unwrap());
+    a.delete(&rows[3].object_uri).await;
+    for page in [1, 2, 500] {
+        let unreadable = unreadable.clone();
+        let backend = Hook::new(a.mock.clone(), move |_, uri| {
+            let refused = uri == unreadable;
+            Box::pin(async move {
+                if refused {
+                    return Err(VtopError::Upload("http 503 SlowDown".into()));
+                }
+                Ok(())
+            })
+        });
+        let report = a.scrub_ledger(&backend, &a.digests(), page, &opts()).await;
+        assert_eq!(
+            findings(&report),
+            [
+                (rows[1].batch_id.clone(), ScrubResult::Unreadable),
+                (rows[2].batch_id.clone(), ScrubResult::Mismatched),
+                (rows[3].batch_id.clone(), ScrubResult::Missing),
+            ],
+            "pages of {page}"
+        );
+        let detail = &report.findings[0].detail;
+        assert!(
+            detail.contains("could not be read") && detail.contains("503"),
+            "{detail}"
+        );
+        assert_eq!(count(&report, ScrubResult::Ok), 2);
+    }
+}
+
+/// No read of the ledger is open while the object store is asked: at each
+/// request SQLite can write back its whole WAL and empty it, which it cannot
+/// while anybody reads from it.
+#[tokio::test]
+async fn no_read_of_the_ledger_is_open_during_a_request_to_the_store() {
+    use sqlx::Connection;
+    let a = archive(5).await;
+    let url = format!("sqlite://{}", a.dir.path().join("state.db").display());
+    // Whether a checkpoint was held up by a reader. The write puts something
+    // into the WAL for it to write back.
+    async fn held_up(url: &str) -> bool {
+        let mut conn = sqlx::SqliteConnection::connect(url).await.unwrap();
+        sqlx::raw_sql("PRAGMA busy_timeout = 200; UPDATE batches SET error_message = 'x'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        busy != 0
+    }
+    // What the check shows of a read that is open.
+    let mut reader = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT * FROM batches")
+        .execute(&mut reader)
+        .await
+        .unwrap();
+    assert!(held_up(&url).await, "the check does not see an open read");
+    reader.close().await.unwrap();
+    assert!(!held_up(&url).await);
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let asked = requests.clone();
+    let backend = Hook::new(a.mock.clone(), move |_, _| {
+        let (url, asked) = (url.clone(), asked.clone());
+        Box::pin(async move {
+            assert!(!held_up(&url).await, "a read of the ledger is open");
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    let one = ScrubOptions {
+        concurrency: 1,
+        ..opts()
+    };
+    let report = a.scrub_ledger(&backend, &a.digests(), 2, &one).await;
+    assert!(report.passed, "{report:#?}");
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+}
+
 // ---- the command, end to end ------------------------------------------------
 
 /// `vtopctl scrub` against an on-disk (`localfs`) archive: exit 0 on a clean
@@ -1246,6 +1904,150 @@ delegate_backend!(
             std::future::pending::<()>().await;
         }
         self.open.store(left - 1, Ordering::SeqCst);
+        self.inner
+            .verify_object(object_uri, expected_size, expected)
+            .await
+    }
+);
+
+/// A ledger that is pruned as soon as it has been read once. The scrub reads
+/// it in two ways, and any other call is a fault of the scrub.
+struct PrunedAfterTheScan {
+    inner: Arc<dyn StateStore>,
+    digests: PathBuf,
+    /// How many rows each read by id asked for.
+    asked: Mutex<Vec<usize>>,
+    /// Every read by id is a login that the database refuses.
+    refuses: bool,
+}
+
+#[async_trait]
+impl StateStore for PrunedAfterTheScan {
+    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
+        self.inner.for_each_batch(visit).await?;
+        let pruned = prune_with_digest(self.inner.as_ref(), FUTURE, 100, &self.digests).await?;
+        assert_eq!(pruned.0, 3);
+        Ok(())
+    }
+    async fn batches_by_ids(&self, ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
+        self.asked.lock().unwrap().push(ids.len());
+        if self.refuses {
+            return Err(VtopError::StateRefused(
+                "password authentication failed".into(),
+            ));
+        }
+        self.inner.batches_by_ids(ids).await
+    }
+
+    async fn save_batch_state(&self, _: &BatchRecord) -> Result<(), VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn update_batch_state(
+        &self,
+        _: &str,
+        _: BatchState,
+        _: &BatchPatch,
+    ) -> Result<(), VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn get_batch(&self, _: &str) -> Result<Option<BatchRecord>, VtopError> {
+        unreachable!("rows are read a page at a time")
+    }
+    async fn claim_incomplete_batches(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn renew_claim(&self, _: &str, _: &str) -> Result<bool, VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn max_committed_end_bytes(
+        &self,
+        _: SourceType,
+    ) -> Result<Vec<(String, u64)>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn committed_cursors(&self, _: SourceType) -> Result<Vec<CommittedCursor>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn committed_cursors_by_file(
+        &self,
+        _: SourceType,
+    ) -> Result<Vec<CommittedCursor>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+        unreachable!("the scrub does not hold the ledger")
+    }
+    async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
+    async fn mark_failed(&self, _: &str, _: &str) -> Result<(), VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn mark_verified(&self, _: &str, _: VerificationClass) -> Result<(), VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn mark_source_committed(&self, _: &str) -> Result<(), VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn prune_committed_history(&self, _: &str, _: u32) -> Result<u64, VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn prune_candidates(&self, _: &str, _: u32) -> Result<Vec<BatchRecord>, VtopError> {
+        unreachable!("a scrub does not write")
+    }
+    async fn prune_listed(&self, _: &str, _: &[String]) -> Result<u64, VtopError> {
+        unreachable!("a scrub does not write")
+    }
+}
+
+type Hooked = futures::future::BoxFuture<'static, Result<(), VtopError>>;
+
+/// Runs a hook before each object verification, with its number and the
+/// object it is for: what happens beside a run, or an error of the store.
+struct Hook {
+    inner: Arc<MockBackend>,
+    requests: AtomicUsize,
+    before: Box<dyn Fn(usize, String) -> Hooked + Send + Sync>,
+}
+
+impl Hook {
+    fn new(
+        inner: Arc<MockBackend>,
+        before: impl Fn(usize, String) -> Hooked + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner,
+            requests: AtomicUsize::new(0),
+            before: Box::new(before),
+        }
+    }
+}
+
+delegate_backend!(
+    Hook,
+    inner,
+    async fn verify_object(
+        &self,
+        object_uri: &str,
+        expected_size: u64,
+        expected: Option<ObjectChecksum<'_>>,
+    ) -> Result<VerificationResult, VtopError> {
+        let request = self.requests.fetch_add(1, Ordering::SeqCst);
+        (self.before)(request, object_uri.to_owned()).await?;
         self.inner
             .verify_object(object_uri, expected_size, expected)
             .await

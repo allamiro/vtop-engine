@@ -4261,14 +4261,14 @@ impl Engine {
     /// finding comes back pending, for the caller to commit after publishing.
     pub(crate) async fn scrub_held(
         &self,
-        rows: Vec<crate::scrub::ScrubRow>,
+        batches: crate::scrub::CommittedBatches<'_>,
         opts: &crate::scrub::ScrubOptions,
         held: &crate::scrub::RunLock,
     ) -> Result<crate::scrub::ScrubReport, VtopError> {
         crate::scrub::scrub_held(
             self.backend.as_ref(),
             &self.manifest_keyring,
-            rows,
+            batches,
             opts,
             held,
         )
