@@ -7333,16 +7333,15 @@ impl Engine {
                     );
                     // No digest: the batch was not checksummed, and the seed
                     // is judged by the fields above alone.
-                    let proof = c.range.and_then(|range| {
-                        Some(SeedProof {
-                            start_byte: range.start_byte,
-                            end_byte: c.end_byte,
-                            size: c.observed_size,
-                            created_at: range.created_at.parse().ok()?,
-                            object_digest: range.object_digest,
-                            compression: self.config.compression.kind,
-                            level: self.config.compression.level,
-                        })
+                    let proof = c.range.map(|range| SeedProof {
+                        start_byte: range.start_byte,
+                        end_byte: c.end_byte,
+                        size: c.observed_size,
+                        // An unreadable time makes the spool a changed one.
+                        created_at: range.created_at.parse().unwrap_or_default(),
+                        object_digest: range.object_digest,
+                        compression: self.config.compression.kind,
+                        level: self.config.compression.level,
                     });
                     if let Some(proof) = proof {
                         ss.prove_seed_by(&c.path, proof);
