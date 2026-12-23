@@ -2040,6 +2040,42 @@ A patch release on `release/v0.12.x`, cut from v0.12.5 with fixes from `main` fo
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.5 reads everything this release leaves behind.
 
+## v0.12.7 — a host clock that is set back no longer makes the archive engine skip lines
+
+A patch release on `release/v0.12.x`, cut from v0.12.6 with two fixes from `main` for the archive engine: PRs #1128 and #1134. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.**
+
+- **On a PostgreSQL ledger, run a query, with the engine stopped, before the first start of this release** if the host's clock may ever have been set back. It is in [Troubleshooting](operate/troubleshooting.md#the-hosts-clock-was-set-back). A row that an earlier release wrote in the wrong order still makes a restart skip lines there. Do not wait for a message: a start warns only while the clock is still behind the ledger, not when it has caught up. On SQLite this release reads such rows safely; run the query there too, to learn what an earlier restart skipped.
+- **After the host's clock was set back, a restart could skip lines (PR #1134).** v0.7.0 to v0.12.6 have the fault for files and spools, v0.8.0 to v0.12.6 for Kafka. The engine resumes a source from the ledger row created last, and the creation time was the host's clock alone. After an NTP step, a restored VM or a reset hardware clock a new row could sort below an older one, and a restart took the older position. For a file cut short and written again in place (`copytruncate`), a path or inode number used again, or a Kafka log whose offsets started again lower down, lines were then in no object. With `delete_after_commit` the file was deleted with those lines in it. `vtopctl prune-ledger` and `engine.ledger_retention_days` could delete the row that was right.
+- **What was seen.** On a runner whose clock was set back an hour under `vtopctl run`, v0.12.5 skipped 704 lines at its next restart, and v0.12.6 has the same code there. It was found by reading the code. No deployment has reported it.
+- **Lines that an earlier release skipped are not archived by the upgrade.** The query finds the stretches, unless a prune deleted the rows that show them, and the page says how to archive them while the file still exists, or while a Kafka topic still retains the offsets. `vtopctl audit-coverage` does not find them.
+
+**Fixes.**
+
+- **A ledger's creation times never go backwards (PR #1134).** A row is created at the later of the clock and one nanosecond past the newest row in the ledger. `updated_at`, manifests, object keys and leases follow the clock as before.
+- **A SQLite ledger that an earlier release wrote across a step is read safely (PR #1134).** The order the rows were written in is a second witness. Where it disagrees with the creation times, the engine resumes where it can only archive lines twice, and pruning keeps both rows. PostgreSQL keeps no order the engine can rely on, so the query is the only way to find such rows there.
+- **An open batch no longer waits for the clock (PR #1128).** Every release since v0.1.0 has this fault. A batch is sealed once it is `batching.max_batch_age_seconds` old, and its age was a difference of two readings of the host's clock. After a step back the last records of a source that had gone quiet waited in memory for as long as the clock was set back, or until the engine was stopped. After a step forward every open batch was sealed early. The age is now measured on the monotonic clock. In the run above, with a limit of 6 s, v0.12.5 had not archived the open batch after 40 s; with the fix it took 4.8 s.
+- **Tests.** The tests step the clock under the real engine, with file and spool sources, on SQLite and PostgreSQL. For Kafka they check the offset that the ledger answers. The live Kafka tests, which do not step a clock, pass on 3.7.2 and 4.4.0. The page's steps for a gap in a Kafka topic were run on both, with a gap made by changing the ledger. Not tested: a Kafka source with a broker across a clock step, the query after a dump and restore, and a deployment.
+
+**Known open in v0.12.7.** These are not fixed in this release. Each has the workaround that is given here.
+
+- **An acknowledged record of a replicated range can be lost after repeated leader changes, with no disk lost.** It takes a rare order of failures, and every release that elects a range leader has it. The archive engine and a range with one or two replicas are not affected. The full text is in the [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md). A fix is in work.
+- **A replica's lost disk is still covered only in part**, as in v0.12.6. The steps that avoid the loss are on [A replica's disk was lost](operate/lost-replica-disk.md).
+- **Do not put back an older copy of the metadata nodes' directories.** It can lose acknowledged records, and there is no tested procedure for it. One lost voter of three needs no backup.
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
+- **A replica whose epoch history is marked broken still needs `vtopctl node repair`,** and **a v1 follower that already holds a stale producer's record stays behind until it is rebuilt.** Both are as in v0.12.3.
+
+**Upgrading from v0.12.6.** Stop the engine, run the query if it applies, then replace the binaries or the image. No config key, format, ledger schema, frame, default or feature level changes, and no marker. Only the archive engine behaves differently. The image's `latest` tag moves to 0.12.7. From v0.12.5 or earlier, read the notes of every release in between first. The Helm chart is 0.7.14: nothing in it changed but the versions.
+
+1. **New messages.** A WARN `this host's clock is ... s behind the newest row in the ledger` comes when the clock falls behind, and at each start while it is. Archiving goes on; fix the time synchronisation. On PostgreSQL it also says to stop the engine and run the query, if an earlier release wrote to the ledger and it was not run before this start. A WARN `the ledger holds two newest rows for ...` names a source that an earlier release archived across a step (SQLite). It ends with the source's next batch.
+2. **`created_at` can run ahead of the clock.** After a step back, new rows get the newest row's time until the clock has passed it. Anything that reads the ledger by `created_at` sees that, and pruning keeps those rows for that much longer. A clock that was years ahead leaves the ledger ahead for years, without harm.
+3. **A start reads a little more.** With 1,000,000 rows, reading the newest creation time takes 0.1 s on SQLite and 0.23 s on PostgreSQL. On SQLite the restart positions of files take about 7 s instead of 6 s, and those of Kafka 6 s instead of 3 s.
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.6.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.6 reads everything this release leaves behind. **Do not go back while the engine says that its clock is behind the ledger**: v0.12.6 stamps rows with the clock alone, so every source is open to the fault again until the clock has passed the newest row.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
