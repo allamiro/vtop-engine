@@ -1,0 +1,97 @@
+name: changed spools at a start (throwaway)
+'on':
+  push:
+    branches:
+    - bench/736-try-hole
+permissions:
+  contents: read
+env:
+  BASE: c400530bdb93a31bd5f7f3624ff8915b26432876
+jobs:
+  image:
+    name: image ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        build:
+        - before
+        - after
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: The engine without the change
+      if: matrix.build == 'before'
+      run: 'set -euo pipefail
+
+        git checkout -q "$BASE" -- crates Cargo.toml Cargo.lock
+
+        git diff --cached --stat
+
+        [[ "$(git rev-parse "$BASE:crates")" == "$(git write-tree | xargs -I{} git rev-parse {}:crates)" ]]
+
+        '
+    - name: Build
+      run: 'set -euo pipefail
+
+        docker build -q -f docker/Dockerfile -t "spool:${{ matrix.build }}" .
+
+        docker run --rm --entrypoint vtopctl "spool:${{ matrix.build }}" --version
+
+        docker save "spool:${{ matrix.build }}" | gzip -1 > image.tgz
+
+        '
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: image-${{ matrix.build }}
+        path: image.tgz
+        retention-days: 7
+  proof:
+    name: ${{ matrix.mode }} ${{ matrix.shape }}
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - {mode: hole, shape: one}
+        - {mode: starts, shape: one}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        path: images
+    - name: Load both builds and start the lab's MinIO
+      run: 'set -euo pipefail
+
+        for b in before after; do gunzip -c "images/image-$b/image.tgz" | docker load; done
+
+        rm -rf images
+
+        docker compose build -q minio
+
+        docker compose up -d --wait minio
+
+        sudo apt-get install -y -q python3-numpy >/dev/null
+
+        df -h / /mnt; free -h; nproc; sudo swapoff -a
+
+        '
+    - name: Run
+      env:
+        AWS_ACCESS_KEY_ID: minioadmin
+        AWS_SECRET_ACCESS_KEY: minioadmin
+        AWS_DEFAULT_REGION: us-east-1
+      run: "set -euo pipefail\nsudo mkdir -p /mnt/spool; sudo chown \"$(id -u)\" /mnt/spool\n/usr/bin/python3 -u spool_proof.py \"${{ matrix.mode }}\" --shape ${{ matrix.shape }} --image before=spool:before --image fixed=spool:after\
+        \ \\\n  --out \"$RUNNER_TEMP/out\" --work /mnt/spool\n"
+    - name: What the kernel killed
+      if: always()
+      run: sudo dmesg | grep -iE 'oom|killed process' | tee "$RUNNER_TEMP/out/dmesg.txt" || true
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      if: always()
+      with:
+        name: proof-${{ matrix.mode }}-${{ matrix.shape }}
+        path: ${{ runner.temp }}/out
+        retention-days: 30
