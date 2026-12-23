@@ -43,6 +43,13 @@ C/C++ toolchain, CMake, make and Perl, plus Rust from
     brew install cmake
     ```
 
+    On an Intel Mac, Homebrew has no ready-built cmake any more and compiles
+    it. That took 24 to 39 minutes on GitHub's Intel runners. Kitware's archive
+    runs on both kinds of Mac and needs no build: unpack
+    `cmake-VERSION-macos-universal.tar.gz` from
+    [cmake.org](https://cmake.org/download/) and put its
+    `CMake.app/Contents/bin` on your `PATH`.
+
 The `dnf` line was checked on AlmaLinux 8.10, 9.8 and 10.2, Rocky Linux 8.10
 and 9.8, and Fedora 45. A full build was run on AlmaLinux 8 (OpenSSL 1.1.1
 installed) and on Fedora 45 (OpenSSL 4 installed); neither touches the system
