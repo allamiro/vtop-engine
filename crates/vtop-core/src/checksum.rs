@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// The buffer [`digest_reader`] starts with.
+const FIRST_READ: usize = 64 << 10;
+/// The buffer [`digest_reader`] goes on with once a read has filled the first.
+const LARGE_READ: usize = 1 << 20;
+
 /// Hash an asynchronous byte stream in bounded chunks and return both its
 /// lowercase-hex digest and the number of bytes actually read.
 ///
@@ -36,7 +41,10 @@ where
         ChecksumAlgorithm::None => return Ok(None),
     };
     let mut total = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
+    // Most objects are small. A buffer of the large size for each of them can
+    // make the allocator take memory from the kernel and give it back every
+    // time.
+    let mut buf = vec![0u8; FIRST_READ];
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
@@ -50,6 +58,9 @@ where
             Hasher::Blake3(h) => {
                 h.update(&buf[..n]);
             }
+        }
+        if n == buf.len() && n < LARGE_READ {
+            buf = vec![0u8; LARGE_READ];
         }
     }
     let hex = match hasher {
@@ -469,6 +480,78 @@ mod tests {
         assert_eq!(b3, blake3_bytes(data));
         assert_eq!(size, data.len() as u64);
         assert!(digest_reader(None, &data[..]).await.unwrap().is_none());
+    }
+
+    /// Gives out `data` in reads of the sizes `reads`, over and over, and
+    /// notes the largest buffer it was asked to fill.
+    struct Reader<'a> {
+        data: &'a [u8],
+        reads: std::iter::Cycle<std::slice::Iter<'a, usize>>,
+        offered: usize,
+    }
+
+    impl AsyncRead for Reader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.offered = self.offered.max(buf.remaining());
+            let most = *self.reads.next().unwrap();
+            let data = self.data;
+            let (now, rest) = data.split_at(most.min(buf.remaining()).min(data.len()));
+            buf.put_slice(now);
+            self.data = rest;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The digest and the count are those of the whole stream at every length
+    /// around the sizes of the two buffers, however the reads are cut, and the
+    /// large buffer is taken only once a read has filled the first.
+    #[tokio::test]
+    async fn digest_reader_gives_the_same_digest_whatever_its_buffer() {
+        use crate::types::ChecksumAlgorithm::*;
+        // No two blocks alike, so that one lost, repeated or swapped shows.
+        let data: Vec<u8> = (0..LARGE_READ + 2 * FIRST_READ)
+            .map(|i| (i ^ (i >> 7) ^ (i >> 15)) as u8)
+            .collect();
+        let full: &[usize] = &[usize::MAX];
+        let uneven: &[usize] = &[1, 4_095, 7, 60_001, 300, 2];
+        // Short at first, then one that fills the first buffer, then short.
+        let late: &[usize] = &[10, usize::MAX, 4_097, 100_003];
+        for len in [
+            0,
+            1,
+            FIRST_READ - 1,
+            FIRST_READ,
+            FIRST_READ + 1,
+            LARGE_READ - 1,
+            LARGE_READ,
+            LARGE_READ + 1,
+            LARGE_READ + FIRST_READ,
+        ] {
+            let data = &data[..len];
+            for (reads, fills) in [
+                (full, len >= FIRST_READ),
+                (uneven, false),
+                (late, len >= FIRST_READ + 10),
+            ] {
+                for (algo, expected) in [(Sha256, sha256_bytes(data)), (Blake3, blake3_bytes(data))]
+                {
+                    let mut reader = Reader {
+                        data,
+                        reads: reads.iter().cycle(),
+                        offered: 0,
+                    };
+                    let got = digest_reader(algo, &mut reader).await.unwrap().unwrap();
+                    let case = format!("{algo:?}, {len} bytes, reads of {reads:?}");
+                    assert_eq!(got, (expected, len as u64), "{case}");
+                    let largest = if fills { LARGE_READ } else { FIRST_READ };
+                    assert_eq!(reader.offered, largest, "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
