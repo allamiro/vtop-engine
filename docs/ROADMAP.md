@@ -2432,6 +2432,55 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     an older replica judges a write by its epoch, as before.
   - **Alert.** The counter stays at 0 in a healthy cluster. No rule ships for
     it.
+- **A restart archives what it finds in files and spools at once (refs #736).**
+  A batch is sealed when it is `batching.max_batch_age_seconds` old, and that
+  age counted from the first read after the start. So every restart held what
+  was waiting for the whole age, 60 s by default, unless it filled a batch, and
+  an engine that was killed more often than that could archive nothing: with
+  v0.12.7 and a kill every 8 s, none of ten starts in a row wrote an object.
+  `vtopctl run` now seals what was waiting in a file or a spool the first time
+  it has read that file to its end. What is written afterwards waits for the
+  thresholds as before, and so do `whole_file` sources. No record was lost by
+  the old behaviour: it was archived late. Kafka sources are unchanged.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **More, smaller objects at a start.** Each start writes at most one object
+    more, with its manifest, for each file that had new data. In a steady run
+    nothing changes.
+  - **The worst case is an engine that keeps being killed over many live
+    files.** 1,000 files that are all being written, with a kill every 8 s,
+    come to up to 450,000 objects an hour, each with a manifest: roughly
+    900,000 PUTs an hour, where before only full batches were. If a supervisor
+    can restart the engine in a loop, set a delay between two starts
+    (`RestartSec=` with systemd) and alert on restarts.
+  - **Restarts while the store is down write ledger rows, and rows stay.**
+    The first start cuts an early batch for each file with new data, and its
+    upload fails. Every later start tries that batch again, with one new row
+    for it, and one more for each retry before the engine ends. Before, an
+    engine that was killed before the age wrote no rows, unless a batch had
+    been cut already. Measured with 14 files, one of them being written, and
+    ten kills 8 s apart: 182 to 185 rows, against 15 with v0.12.7. With one
+    batch already cut for each file by an orderly stop, v0.12.7 does the same:
+    192 to 197 rows, against 212 to 219 now. A file's next early batch waits
+    until its earlier batches have committed, so the batches themselves do not
+    add up at each start. Batches cut by a threshold or by an orderly stop
+    still can, as before.
+  - **When the store is back,** what waited is archived without the age. In
+    the same measurement the store came back 8 to 10 s after the last start,
+    and everything that had waited was committed within 17 s of that start,
+    against 60 s with v0.12.7. After an orderly stop with the store down there
+    is less to gain: v0.12.7 also tries the batches that the stop had cut
+    again at once, and only what was written since that stop waited for the
+    age, 63 to 65 s after the last start. Lines written just after the early
+    batch was cut wait for the age from then, as in a steady run. v0.12.7
+    committed those 8 to 19 s sooner, because they joined a batch that had
+    been open since the start.
+  - **`whole_file` sources wait as before,** so that a file still being
+    written at the start stays one object.
+  - **Nothing to configure.** There is no setting for it, and
+    `max_batch_age_seconds` keeps its meaning for everything read later.
+  - **What it looks like.** The log says `batch_seal_caught_up` with the
+    source, at INFO, where a threshold says `batch_seal_threshold`.
 
 ---
 

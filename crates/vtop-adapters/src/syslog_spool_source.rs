@@ -74,6 +74,8 @@ pub struct SyslogSpoolSource {
     refused_cuts: Vec<RefusedCut>,
     /// See [`Self::take_unfinished`].
     unfinished: std::collections::HashSet<String>,
+    /// See [`Self::take_at_end`].
+    at_end: std::collections::HashSet<String>,
 }
 
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
@@ -87,6 +89,7 @@ impl SyslogSpoolSource {
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
             unfinished: Default::default(),
+            at_end: Default::default(),
         }
     }
 
@@ -95,6 +98,12 @@ impl SyslogSpoolSource {
     /// whole budget tells whether it can be read.
     pub fn take_unfinished(&mut self) -> std::collections::HashSet<String> {
         std::mem::take(&mut self.unfinished)
+    }
+
+    /// The spools whose last read since the previous call went to the end of
+    /// the spool ([`crate::FileSource::take_at_end`]).
+    pub fn take_at_end(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.at_end)
     }
 
     /// The windows a read could not rebuild as cut since the last call (#626).
@@ -270,6 +279,7 @@ impl SyslogSpoolSource {
             seen,
             discontinuity,
             cut: _,
+            at_end,
         } = slice;
         let progress_start = Self::marker(path, &seen, start, start);
         let progress_end = Self::timed_marker(path, &seen, start, end, &times);
@@ -279,6 +289,12 @@ impl SyslogSpoolSource {
             cursor.committed_byte = 0;
             cursor.confirmed_for = None;
             cursor.generations.discontinuity();
+        }
+        // As in `FileSource::apply_slice`.
+        if at_end && !records.is_empty() {
+            self.at_end.insert(path.to_string());
+        } else {
+            self.at_end.remove(path);
         }
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
@@ -491,6 +507,7 @@ impl SyslogSpoolSource {
         let mut bytes_read: u64 = 0;
         let mut pos = start;
         let mut cut_outcome = CutOutcome::None;
+        let mut no_more_lines = false;
 
         loop {
             // A window handed back to be rebuilt exactly ends where the
@@ -520,6 +537,7 @@ impl SyslogSpoolSource {
                 break;
             }
             if n == 0 || !line.ends_with(b"\n") {
+                no_more_lines = true;
                 break;
             }
             if let Some(c) = cut.filter(|c| pos + n as u64 > *c) {
@@ -549,6 +567,8 @@ impl SyslogSpoolSource {
             times,
             start,
             end: pos,
+            // A read that a limit stopped exactly at the end is at it too.
+            at_end: no_more_lines || pos >= seen.file_size,
             seen,
             discontinuity,
             cut: cut_outcome,
@@ -581,6 +601,8 @@ struct SpoolSlice {
     /// rotation or truncation.
     start: u64,
     end: u64,
+    /// Whether nothing complete was left in the spool after it.
+    at_end: bool,
     seen: SpoolSeen,
     discontinuity: Option<Discontinuity>,
     /// What became of the cut the read was given (#626).
@@ -1169,6 +1191,33 @@ fn inode_of(_md: &std::fs::Metadata) -> Option<u64> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// #736: the same answer as a file source's (`FileSource::take_at_end`).
+    #[tokio::test]
+    async fn a_pass_tells_which_spools_it_read_to_their_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "1\n2\n3\n4\npart").unwrap();
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        let sources = spool.discover_sources().await.unwrap();
+        assert_eq!(sources.len(), 1);
+        for (max_records, whole) in [(2, false), (10, true)] {
+            spool
+                .read_all_batch_candidates(&sources, max_records, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(spool.take_at_end().contains(&path), whole, "{max_records}");
+        }
+        std::fs::write(&path, "1\n2\n3\n4\npart 5\n6\n").unwrap();
+        for whole in [true, false] {
+            // Two lines, up to the end exactly; then unchanged, so not opened.
+            spool
+                .read_all_batch_candidates(&sources, 2, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(spool.take_at_end().contains(&path), whole);
+        }
+    }
 
     /// #567 (review, Codex): a spool rewritten in place with the same first
     /// page but SHORTER - a truncation, as a copytruncate leaves it - agrees

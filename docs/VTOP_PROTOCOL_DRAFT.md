@@ -204,6 +204,8 @@ A conformant implementation **SHOULD** seal a batch when **any** configured trig
 | Partition change | The source partition/identity changes (forces a one-source-per-batch boundary). |
 | Manual / shutdown flush | An operator or shutdown request forces a seal. |
 
+An implementation **MAY** also seal earlier, for example what it found waiting when it started.
+
 A sealed batch carries at minimum: `batch_id`, source identity, covered progress markers, record count, format, and uncompressed byte size.
 
 ### 8.2 Format

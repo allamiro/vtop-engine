@@ -967,6 +967,8 @@ pub struct FileSource {
     reached_cut: Vec<String>,
     /// See [`Self::take_unfinished`].
     unfinished: std::collections::HashSet<String>,
+    /// See [`Self::take_at_end`].
+    at_end: std::collections::HashSet<String>,
     /// Windows a read could not rebuild as cut (a line crossed the recorded
     /// end, or the file was found replaced), for the engine to count
     /// ([`Self::take_refused_cuts`]).
@@ -1433,6 +1435,7 @@ impl FileSource {
             cuts: HashMap::new(),
             reached_cut: Vec::new(),
             unfinished: Default::default(),
+            at_end: Default::default(),
             refused_cuts: Vec::new(),
             departed: std::collections::VecDeque::new(),
             holders: None,
@@ -2591,8 +2594,11 @@ impl FileSource {
             start_tail,
             cut,
             prefix,
+            at_end,
         } = slice;
         self.settle_cut(path, cut);
+        // Unless the read says otherwise: its records may be set aside below.
+        self.at_end.remove(path);
         // #748: another file renamed onto this path, or this path's first
         // read from byte 0 with nothing known of it (a cursor a replay
         // positioned, or one with a seed, is not first).
@@ -2642,6 +2648,11 @@ impl FileSource {
             }
         }
         let cursor = self.cursors.entry(path.to_string()).or_default();
+        // An archived file is opened once after a start and has nothing new:
+        // not named, or a tree of old files would be listed here whole.
+        if at_end && !records.is_empty() {
+            self.at_end.insert(path.to_string());
+        }
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
         // The digest of every byte below the read's end, when the cursor
@@ -3545,6 +3556,13 @@ impl FileSource {
         std::mem::take(&mut self.unfinished)
     }
 
+    /// The files whose last read since the previous call returned records and
+    /// went to the end of the file as it was then, or to a last line still
+    /// without its newline (#736). A read that returned none says so itself.
+    pub fn take_at_end(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.at_end)
+    }
+
     /// What became, since the last call, of files that a pass had left for a
     /// later one and that were no longer at their path in their turn.
     pub fn take_lost_while_left(&mut self) -> LostWhileLeft {
@@ -4366,6 +4384,7 @@ impl FileSource {
                 records,
                 start,
                 end,
+                at_end: end >= identity.file_size,
                 verbatim: true,
                 identity,
                 discontinuity,
@@ -4390,6 +4409,7 @@ impl FileSource {
         let mut bytes_read: u64 = 0;
         let mut pos = start;
         let mut cut_outcome = CutOutcome::None;
+        let mut no_more_lines = false;
 
         loop {
             // A window handed back to be rebuilt exactly ends where the
@@ -4412,6 +4432,7 @@ impl FileSource {
                 .read_until(b'\n', &mut line)
                 .await?;
             if n == 0 {
+                no_more_lines = true;
                 break; // EOF
             }
             if n > remaining {
@@ -4429,6 +4450,7 @@ impl FileSource {
             // Only accept complete (newline-terminated) lines so a partially
             // written tail is not committed.
             if !line.ends_with(b"\n") {
+                no_more_lines = true;
                 break;
             }
             // A line that crosses the recorded end: the bytes are not the
@@ -4463,6 +4485,8 @@ impl FileSource {
             records,
             start,
             end: pos,
+            // A read that a limit stopped exactly at the end is at it too.
+            at_end: no_more_lines || pos >= identity.file_size,
             verbatim: false,
             identity,
             discontinuity,
@@ -4922,6 +4946,8 @@ struct SliceRead {
     start: u64,
     /// The byte the read ended at.
     end: u64,
+    /// Whether nothing complete was left in the file after it.
+    at_end: bool,
     /// Whether the records are verbatim (whole-file mode).
     verbatim: bool,
     /// The identity the read observed, from the open descriptor.
@@ -7881,6 +7907,36 @@ mod tests {
     /// such fault in the pass budget, which pushed its leg past its job
     /// limit).
     const PASS_DEADLINE: Duration = Duration::from_secs(20);
+
+    /// #736: a file is at its end once a read left nothing complete in it, a
+    /// limit that stops exactly there included. A read that stopped short is
+    /// not, and neither is a file that was not opened again.
+    #[tokio::test]
+    async fn a_pass_tells_which_files_it_read_to_their_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "1\n2\n3\n4\npart").unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        let sources = [src(&path)];
+        let mut at_end = Vec::new();
+        for max_records in [2, 10] {
+            read_pass(&mut fs, &sources, max_records).await;
+            at_end.push(fs.take_at_end().contains(&path));
+        }
+        // Two of four lines; then the other two, before the unfinished one.
+        assert_eq!(at_end, [false, true]);
+        std::fs::write(&path, "1\n2\n3\n4\npart 5\n6\n").unwrap();
+        read_pass(&mut fs, &sources, 2).await;
+        assert!(fs.take_at_end().contains(&path), "stopped at the end");
+        read_pass(&mut fs, &sources, 2).await;
+        assert!(fs.take_at_end().is_empty(), "unchanged, so not opened");
+
+        // A read that found nothing is not named.
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        std::fs::write(&path, "part").unwrap();
+        read_pass(&mut fs, &sources, 1).await;
+        assert!(fs.take_at_end().is_empty());
+    }
 
     /// One read pass over `sources`, which fails the test if it has not
     /// finished by [`PASS_DEADLINE`].
@@ -14285,6 +14341,7 @@ mod tests {
             records: vec![b"one".to_vec()],
             start: 0,
             end: 4,
+            at_end: false,
             verbatim: false,
             identity: FileIdentity {
                 inode: Some(inode),
