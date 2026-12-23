@@ -2457,9 +2457,17 @@ pub fn canonicalize_lineage(entries: &[EpochStart]) -> Vec<EpochStart> {
 /// stretch. That epoch's leader was established under the vote restriction,
 /// so it held every record acknowledged before it, and its record at
 /// `divergence` is not this replica's. So no record of this replica's at or
-/// above `divergence` was acknowledged before that epoch. None could be
-/// acknowledged after it either, because the majority that granted it
-/// refuses appends from older epochs.
+/// above `divergence` was acknowledged before that epoch.
+///
+/// After it, one could be: a leader of a later epoch still sends the records
+/// an older one wrote, and a majority that never heard of the caller's record
+/// stores them. This function cannot see that, since the records keep their
+/// older epoch. The leader's side rules it out instead (#727): it
+/// acknowledges and shows an inherited record only when no other epoch can
+/// have written one there, or together with a record of its own epoch, which
+/// then makes this replica's stretch the newer one
+/// (`LocalBroker::may_commit`, module `inherited`). Leaders before that fix
+/// did not, and this fence then discarded an acknowledged record.
 ///
 /// Anything short of that keeps the records:
 ///

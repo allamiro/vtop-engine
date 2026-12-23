@@ -209,6 +209,22 @@ pub trait ReplicaSet: Send + Sync {
 
     fn propagate_committed_hwm(&self, update: &CommittedHwmUpdate);
 
+    /// Tell the followers a mark no round carries: that of a leader whose
+    /// lease has just begun, or that moved without a write (#727). `start` is
+    /// where the leader's epoch starts in its log.
+    ///
+    /// A follower applies a mark without looking at the bytes below it (#599),
+    /// so this may reach only one whose log was compared with this leader's at
+    /// this epoch. A set that cannot tell sends nothing, and its followers
+    /// learn the mark with the first write.
+    fn announce_mark(&self, _update: &CommittedHwmUpdate, _start: u64) {}
+
+    /// The history each follower returned when this leader last fenced it
+    /// (#727). Empty for a set that fences nobody.
+    fn follower_histories(&self) -> Vec<crate::inherited::FencedHistory> {
+        Vec::new()
+    }
+
     /// Each follower's replication stream, for the metrics endpoint. Never
     /// takes a lock the append or replication path holds. Empty for a set
     /// with no streams to report (one in process, say).

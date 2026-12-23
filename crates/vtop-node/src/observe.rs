@@ -1155,8 +1155,10 @@ impl BrokerCollector {
             )?,
             boundary_pending: gauge_vec(
                 "broker_boundary_pending",
-                "1 while a promotion's boundary awaits its epoch's quorum-acked marker; fetch \
-                 refuses and the cluster HWM gauge shows the durable floor meanwhile (#240)",
+                "1 while a promotion's boundary may not be shown yet, and the cluster HWM gauge \
+                 shows the durable floor: on a v2 range its epoch's marker awaits a quorum and \
+                 fetch refuses (#240); on a v1 range reads stop at the mark until a new record \
+                 is written (#727); the leader's log says whether a node's return ends it too",
                 &["topic", "range"],
             )?,
             epoch_history_broken: gauge_vec(
@@ -1337,7 +1339,7 @@ impl BrokerCollector {
         let (meta_epoch, lease_active) = self.broker.meta_fencing_epoch().published();
         self.boundary_pending
             .with_label_values(&range)
-            .set(i64::from(self.broker.boundary_pending()));
+            .set(i64::from(self.broker.mark_waits()));
         self.epoch_history_broken
             .with_label_values(&range)
             .set(i64::from(self.broker.epoch_history_broken()));
@@ -1657,8 +1659,10 @@ pub trait ReplicaObservation: Send + Sync {
     fn is_leading(&self) -> bool;
     /// Whether a leading role is still waiting for its boundary marker to
     /// be quorum-acknowledged (#240): fetch is refused meanwhile, and the
-    /// cluster high-water mark may read the older durable floor. A role
-    /// that does not lead has nothing pending.
+    /// cluster high-water mark may read the older durable floor. Or, on a v1
+    /// range, whether the boundary its promotion counted may not be shown yet
+    /// (#727): reads stop at the mark. A role that does not lead has nothing
+    /// pending.
     fn boundary_pending(&self) -> bool {
         false
     }
@@ -1767,7 +1771,7 @@ impl ReplicaObservation for LocalBroker {
     }
 
     fn boundary_pending(&self) -> bool {
-        LocalBroker::boundary_pending(self)
+        LocalBroker::mark_waits(self)
     }
 
     fn retention(&self) -> Option<RetentionSnapshot> {
@@ -1933,10 +1937,12 @@ impl CandidateCollector {
             )?,
             boundary_pending: gauge_vec(
                 "broker_boundary_pending",
-                "1 while a leading candidate's boundary marker for the current epoch is not \
-                 yet quorum-acknowledged (#240): fetch is refused meanwhile, and the \
-                 cluster high-water mark may still read the older durable floor. Read it \
-                 beside broker_candidate_leading — 0 on a replica that does not lead.",
+                "1 while a leading candidate's boundary may not be shown yet, and the cluster \
+                 high-water mark may still read the older durable floor: on a v2 range the \
+                 marker for the current epoch is not yet quorum-acknowledged and fetch is \
+                 refused (#240); on a v1 range reads stop at the mark until a new record is \
+                 written (#727); the leader's log says whether a node's return ends it too. \
+                 Read it beside broker_candidate_leading — 0 on a replica that does not lead.",
                 &["topic", "range"],
             )?,
             epoch_history_broken: gauge_vec(
@@ -3922,7 +3928,7 @@ mod tests {
         let disk = SimStorage::new();
         disk.create_dir_all(std::path::Path::new("/journal"));
         let (_dir, broker, registry) = scraped_over(&disk);
-        crate::data_node::retry_history_writes(&broker);
+        crate::data_node::tend_leader(&broker);
 
         disk.set_fault(FaultPlan::FailOpsFrom {
             op: disk.op_count(),

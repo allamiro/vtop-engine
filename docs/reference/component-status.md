@@ -106,12 +106,14 @@ on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
 against the register for v0.12.7. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 6 rows
+[data-safety register](data-safety-register.md): 24 labelled issues and 7 rows
 found and fixed in pull requests, the most recent found on 2026-12-22 (#1134,
-in the engine's restart position); before it, #1030 on 2026-12-08 (in the file
+in the engine's restart position, and #1142, in broker replication and
+promotion); before them, #1030 on 2026-12-08 (in the file
 source) and #937 and #957 on 2026-11-23. Every one is fixed, #1134 in part: a
 PostgreSQL ledger that an earlier release wrote across a clock step is found by
-a query, not read safely. #1091, found on 2026-12-22 in promotion and fixed in
+a query, not read safely, and #1142 is fixed unless a replica's disk was
+replaced or restored from an older copy. #1091, found on 2026-12-22 in promotion and fixed in
 part in v0.12.3, is not in these counts: its row is in the
 [register on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/data-safety-register.md).
 A component's are listed on its *Data-safety bugs*
@@ -248,10 +250,10 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### Data node (`vtop-node`)
 
-- **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had three data-safety bugs.
+- **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had four data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
 - **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
-- **Data-safety bugs:** three, all fixed: #449, #611, #641.
+- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, and #1142 found and fixed in a pull request, unless a replica's disk was replaced or restored from an older copy.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)

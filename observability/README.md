@@ -171,7 +171,7 @@ candidate that holds the lease:
 | Follower disconnected | `vtop_broker_follower_connected` is 0, or is 1 at fewer than half the scrapes of 10 minutes, and the follower's lag is not falling | 2 min |
 | Follower lag growing | `deriv(vtop_broker_follower_lag_records[10m])` stays positive | 15 min |
 | Fencing epoch churn | more than 3 `vtop_broker_meta_fencing_epoch` changes in 30 min | — |
-| Promotion boundary stuck | `vtop_broker_boundary_pending` stays 1 (fetch is refused meanwhile) | 2 min |
+| Promotion boundary stuck | `vtop_broker_boundary_pending` stays 1 (reads are refused meanwhile, on a v1 range only those of the newest records) | 2 min |
 | Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` is 1 | 5 min |
 | Metadata leader lost its quorum | `vtop_meta_raft_millis_since_quorum_ack` above 10 s | 1 min |
 
@@ -202,6 +202,32 @@ is reported too, and one that is slowly being caught up is not; see
 A node that does not lead exports no follower series, and no data is not an
 alert. The thresholds are starting
 points for the lab's pacing, not tuned values.
+
+#### Promotion boundary stuck
+
+A new leader does not yet show all the records it holds. No record is lost.
+There are two causes:
+
+1. **No majority of the replicas is connected.** See "Follower disconnected".
+   A v2 range refuses every read until its new leader has written its marker
+   to a majority.
+2. **A leader in between may hold another record at the same offset** (v1
+   ranges, after two leader changes in a row; #727). The leader's log has a
+   WARN that begins "records an older epoch wrote are on a quorum", every two
+   minutes, with `offset`, `mark`, `rival_epoch` and `rival_node`. Consumers
+   get everything below `mark`. From there on they are refused and retry, and
+   so is a producer that sends an old record again. Either of these ends it:
+   - Any new record on the range. A topic with traffic needs nothing. If
+     nobody writes to it, send one record with any producer that waits for all
+     replicas (`acks=all` through the Kafka gateway). Consumers get that
+     record like any other, so agree on its content with them first.
+   - Start the node in `rival_node`, if it is down **and the WARN says that its
+     return ends the wait**. If it wrote nothing while it led, the wait ends
+     once it has a session with the leader. If the wait goes on after that,
+     write a record. Where the WARN says that nothing else ends the wait, only a
+     new record does: in a set of four or more replicas, for an epoch from
+     before the last change of the set's members, and with `rival_node` or
+     `inherited_epoch` unknown.
 
 ### Group eviction
 

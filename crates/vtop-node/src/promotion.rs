@@ -918,9 +918,16 @@ fn establish_counting(
     // less, the voter's offset is above the candidate's and it refuses
     // here. If the candidate holds a different record below its own tail,
     // the answer is Unknown and never counted. Every granted epoch's leader
-    // therefore holds every previously acknowledged record, and a suffix a
-    // voter does lose (the candidate's newer epoch owns a record there) was
-    // written under a superseded line and never acknowledged.
+    // therefore holds every previously acknowledged record.
+    //
+    // "No candidate lacking it can supersede it" is not true by itself: a
+    // record keeps the epoch it was written under, so a candidate with a
+    // newer record at that offset would supersede a copy that a later leader
+    // resent and acknowledged (Raft's figure 8, §5.4.2). The leader keeps
+    // that from happening (#727): it acknowledges a record of an older epoch
+    // only when no other epoch can have written one there, or together with a
+    // record of its own epoch (`rivals.rs`, and `inherited` in the broker).
+    // So a suffix a voter does lose here was never acknowledged.
     //
     // A kept suffix whose holder is outvoted is provably unacknowledged once
     // the candidate is established. The replica discards it on the new

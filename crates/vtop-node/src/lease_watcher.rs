@@ -43,6 +43,7 @@ use crate::lease_agent::LeasePublisher;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+use vtop_broker::inherited::Rival;
 use vtop_broker::replication::InProcessFollower;
 use vtop_meta::AdminClient;
 use vtop_observe::ReadinessGate;
@@ -59,7 +60,7 @@ impl FollowerLeasePublisher {
 }
 
 impl LeasePublisher for FollowerLeasePublisher {
-    fn promote(&self, fencing_epoch: u64, _committed_offset: Option<u64>) {
+    fn promote(&self, fencing_epoch: u64, _: Option<u64>, _: &[Rival]) {
         // "Promote" is the trait's word for the leader case; here it means
         // "serve this epoch". The committed offset is deliberately ignored: a
         // follower's boundary is whatever it has durably replicated, and
@@ -207,7 +208,7 @@ impl LeaseWatcher {
                             "follower adopting metadata's fencing epoch"
                         );
                     }
-                    self.publisher.promote(epoch, None);
+                    self.publisher.promote(epoch, None, &[]);
                     published = Some(epoch);
                     if let Some(gate) = ready.take() {
                         gate.mark_ready();

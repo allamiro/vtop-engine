@@ -1493,6 +1493,15 @@ Short procedures now; expand into a full ops runbook before go-live.
   before restarting its leader, and wait until every follower's
   `vtop_broker_cluster_committed_offset{topic,range}` equals the leader's:
   the truncation guard then refuses below the mark on any replica.
+
+  The fix for the loss after repeated leader changes (#1142) is not tied to a
+  level either. It lives in the leader, so a range is exposed while a node
+  without it leads, whatever the followers run, and any upgrade order works.
+  On a v1 range that nobody writes to, stop each node in order (SIGTERM) and
+  restart the one that leads last. After a kill, or two changes of leader,
+  readers may have to wait at an older mark until the node being restarted is
+  back. A plain `helm upgrade` cannot follow that order: a StatefulSet replaces
+  its pods by number, the highest first, whoever leads.
 - **Rolling a data node back past #635:** a replica holding a suffix a fence
   kept in dispute marks its fencing-epoch journal version 2 until the new
   leader settles it, usually within one append. A crash between clearing the

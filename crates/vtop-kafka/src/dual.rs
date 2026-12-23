@@ -668,6 +668,13 @@ impl Bridge for DualBridge {
             DualRead::Primary | DualRead::Compare => self.primary.bounds(&self.primary_topic),
         }
     }
+
+    fn mark_waits(&self, _topic: &str) -> bool {
+        match self.read {
+            DualRead::Shadow => self.shadow.mark_waits(&self.shadow_topic),
+            DualRead::Primary | DualRead::Compare => self.primary.mark_waits(&self.primary_topic),
+        }
+    }
 }
 
 /// Encoded batches compared by the records they carry, not the offsets the

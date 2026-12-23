@@ -31,6 +31,7 @@ mod accept;
 pub mod committed_floor;
 pub mod fencing_epochs;
 pub mod group_commit;
+pub mod inherited;
 pub mod kept_dispute;
 pub mod memory_budget;
 pub mod produce_phases;
@@ -1243,6 +1244,14 @@ pub struct LocalBroker {
     /// watch it move backwards. Produce is admitted — it is what commits the
     /// marker prefix implicitly when it lands first.
     boundary_pending: AtomicBool,
+    /// Which records this leader inherited and may not vouch for yet (#727).
+    /// `None` until a lease promotes this broker.
+    inherited: Mutex<Option<inherited::Inherited>>,
+    /// Set while the boundary a v1 promotion counted waits for that rule.
+    /// Unlike `boundary_pending`, reads below the mark go on.
+    inherited_unproven: AtomicBool,
+    /// Where the mark is stored when this leader stops (#727).
+    committed_floor: Mutex<Option<committed_floor::CommittedFloorFile>>,
     /// Sealed-prefix retention bound in bytes; 0 = retention disabled (#290).
     /// Atomic so operators can set it after construction without a lock, and
     /// the produce path can read it inside the state-lock critical section.
@@ -1370,6 +1379,13 @@ impl LocalBroker {
                 "replica set requires a cluster committed high-water mark".to_owned(),
             ));
         }
+        // Retention removes only what is below the mark, so a mark below the
+        // log's start is an old one (#727). Kept, "latest" would be below
+        // "earliest", and a consumer that starts at "latest" would be refused
+        // and reset to the same offset for ever.
+        if let Some(cluster) = &cluster_committed {
+            cluster.advance_to(segment.base_offset());
+        }
         Ok(Self {
             range,
             held_fencing_epoch: AtomicU64::new(held_fencing_epoch),
@@ -1381,6 +1397,9 @@ impl LocalBroker {
             retention_stats: Default::default(),
             cluster_committed,
             boundary_pending: AtomicBool::new(false),
+            inherited: Mutex::new(None),
+            inherited_unproven: AtomicBool::new(false),
+            committed_floor: Mutex::new(None),
             replicas,
             node_id,
             group_checkpoints: None,
@@ -2189,12 +2208,19 @@ impl LocalBroker {
     /// the next open's recovery finds a boundary that matches the file
     /// exactly and has no torn tail to truncate. The tail is NOT sealed: a
     /// tail sealed without a successor is a directory `open_in` refuses.
+    ///
+    /// Stores the mark as well, if [`Self::set_committed_floor`] gave it a
+    /// file (#727): the node that leads next may be this one.
     pub fn quiesce(&self) -> BrokerResult<u64> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.segment.commit().map_err(BrokerError::from)
+        let committed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.segment.commit().map_err(BrokerError::from)?
+        };
+        self.store_mark(committed);
+        Ok(committed)
     }
 
     /// Seal the active tail so the sealed prefix reaches this leader's
@@ -2368,6 +2394,10 @@ impl LocalBroker {
                          quorum; retry",
                     );
                 }
+                // The same for a boundary this leader may not vouch for yet
+                // (#727), except that what is below the mark is served: it
+                // was committed before, and the mark only ever rises.
+                let mark_waits = self.settle_inherited(&meta);
                 let mut state = self
                     .state
                     .lock()
@@ -2377,6 +2407,15 @@ impl LocalBroker {
                     .as_ref()
                     .map(|hwm| hwm.get().min(state.segment.committed_offset()))
                     .unwrap_or_else(|| state.segment.committed_offset());
+                if mark_waits && request.start_offset >= fetch_hwm {
+                    return error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::Overloaded,
+                        "end of what this leader can show yet: the records above were written \
+                         under an older epoch and are shown with the next new record; retry",
+                    );
+                }
                 let mut fetched = state.segment.fetch_through(
                     request.start_offset,
                     request.max_bytes as usize,
@@ -3138,7 +3177,41 @@ impl LocalBroker {
                         .collect();
                 }
             }
+            // A quorum holds the records, but an older epoch's record on a
+            // quorum can still be cut by a leader that holds another one there
+            // (#727). Until that is ruled out, or a record of this epoch is on
+            // the quorum too, only what the mark covers is acknowledged.
+            if let Err(wait) = self.may_commit(leader_committed) {
+                self.note_refused_resend(wait);
+                let mark = cluster.get();
+                self.produce_phases
+                    .record(ProducePhase::Commit, commit_started.elapsed());
+                return batch
+                    .iter()
+                    .zip(wire_by_member)
+                    .map(|(item, member)| match member {
+                        Err(frame) => frame,
+                        Ok(outcomes) if outcomes.iter().all(|outcome| outcome.offset < mark) => {
+                            WireFrame {
+                                request_id: item.request_id,
+                                stream_id: item.stream_id,
+                                message: Message::ProduceResponse(ProduceResponse {
+                                    outcomes,
+                                    committed_next_offset: mark,
+                                }),
+                            }
+                        }
+                        Ok(_) => error(
+                            item.request_id,
+                            item.stream_id,
+                            ErrorCode::Overloaded,
+                            &wait.refusal(),
+                        ),
+                    })
+                    .collect();
+            }
             let committed = cluster.advance_to(leader_committed);
+            self.settle_inherited(&meta);
             // Second bounded retention pass, with the floor just published
             // (#408), INSIDE the same lease-validated block that published
             // it (review, both directions): a fenced broker deletes no

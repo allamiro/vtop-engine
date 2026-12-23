@@ -125,7 +125,7 @@ holds the Grafana rules the optional observability stack loads:
 | Follower lag growing | Rising `vtop_broker_follower_lag_records` for 15 minutes |
 | Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` at 1 for 5 minutes |
 | Fencing epoch churn | A range's fencing epoch rising by more than 3 within 30 minutes: an earlier, lower-severity sign than `VtopFencingEpochChurn` |
-| Promotion boundary stuck | `vtop_broker_boundary_pending` for 2 minutes |
+| Promotion boundary stuck | `vtop_broker_boundary_pending` for 2 minutes. [What to do](https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#promotion-boundary-stuck) |
 | Metadata leader lost its quorum | `vtop_meta_raft_millis_since_quorum_ack` on the leader past its threshold, for 1 minute |
 | Consumer group cursor below log start | A group's committed cursor below the serving replica's log start, for 5 minutes |
 | Consumer group near eviction | A group's cursor close to log start, for 15 minutes |
