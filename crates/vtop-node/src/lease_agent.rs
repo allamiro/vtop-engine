@@ -74,6 +74,16 @@ pub trait LeaseMetadata: Send + Sync {
         topic_uuid: Uuid,
         range_uuid: Uuid,
     ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse>;
+    /// The same read, made between two regular ones. One that nobody serves
+    /// must not make the next regular one slower
+    /// ([`AdminClient::look_at_range_lease`]).
+    async fn look_at_range_lease(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
+        self.read_range_lease(topic_uuid, range_uuid).await
+    }
     /// `None` when the metadata node answering predates the read.
     async fn read_range_replica_set(
         &self,
@@ -109,6 +119,14 @@ impl LeaseMetadata for AdminClient {
         range_uuid: Uuid,
     ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
         AdminClient::read_range_lease(self, topic_uuid, range_uuid).await
+    }
+
+    async fn look_at_range_lease(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
+        AdminClient::look_at_range_lease(self, topic_uuid, range_uuid).await
     }
 
     async fn read_range_replica_set(
@@ -3291,6 +3309,36 @@ fn paced(delay: Duration, elapsed: Duration) -> Duration {
         .max(MIN_ROUND_PAUSE.min(delay))
 }
 
+/// The first wait of a node that does not hold the lease, after it could not
+/// read it.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+
+/// How long a node that does not hold the lease waits before it reads it again,
+/// after `failed` reads got no answer (#727).
+///
+/// Until it reads the lease it refuses its leader's writes, so waiting a whole
+/// `poll` after one lost answer costs the range a replica for that long: a write
+/// finds no quorum if another replica is down. But all followers lose sight of
+/// metadata at once, and metadata that is electing a leader must not get a storm
+/// of reads for it. So the wait starts at [`FIRST_RETRY`] and doubles until it is
+/// `poll` again. A whole outage costs one node three reads more at the default
+/// of 2 s, however long it lasts. Up to there each wait is drawn from its upper
+/// half, by `random`, so that nodes which failed together do not come back
+/// together.
+pub(crate) fn follower_retry(failed: u32, poll: Duration, random: u64) -> Duration {
+    let whole = FIRST_RETRY.saturating_mul(1 << failed.saturating_sub(1).min(16));
+    if whole >= poll {
+        return poll;
+    }
+    whole / 2 + (whole / 2).mul_f64((random % 1_001) as f64 / 1_000.0)
+}
+
+/// For [`follower_retry`]. No generator is linked in; the low half of a v4 UUID
+/// is random.
+pub(crate) fn random() -> u64 {
+    Uuid::new_v4().as_u128() as u64
+}
+
 /// One round's RPC budget: a single interval shared by every call the round
 /// makes, so a slow read followed by a slow renewal cannot add up to more than
 /// the interval [`LeaseAgentConfig::validate`] reasons about.
@@ -3608,7 +3656,8 @@ pub struct LeaseAgentConfig {
     /// How often a holder renews. Must be comfortably shorter than
     /// `lease_duration`, or a single lost round trip costs the range.
     pub renew_interval: Duration,
-    /// How often a non-holder re-checks whether the lease has lapsed.
+    /// How often a non-holder re-checks whether the lease has lapsed. After a
+    /// read that failed it looks again sooner: [`follower_retry`].
     pub poll_interval: Duration,
 }
 
@@ -4023,6 +4072,9 @@ pub struct LeaseAgent {
     /// long as metadata stays unreachable, on nothing but the memory of a
     /// read that may already be superseded (review).
     observed_rival: Option<u64>,
+    /// Reads of the lease that got no answer since a round last had one:
+    /// paces [`follower_retry`].
+    failed_reads: u32,
     /// Rounds of the run loop during which this node will NOT campaign for
     /// the lease, set when a promotion was refused on eligibility grounds
     /// (LeaderBehind or the §5.4.1 vote check). A refused candidate that
@@ -4182,6 +4234,7 @@ impl LeaseAgent {
             gate_degraded: false,
             range_missing: false,
             observed_rival: None,
+            failed_reads: 0,
             held_until_ms: None,
             campaign_hold_off_rounds: 0,
             campaign_backoff: CampaignBackoff::default(),
@@ -4472,6 +4525,9 @@ impl LeaseAgent {
                                 "metadata unreachable past the lease deadline; demoting locally"
                             );
                             self.publish_lost(fencing_epoch);
+                            // A follower from here on, with short waits of its
+                            // own: a holder has none.
+                            self.failed_reads = self.failed_reads.min(1);
                         }
                     } else if !matches!(self.state, LeaseState::Held { .. }) {
                         // Following, and blind: the watcher's doctrine applies
@@ -4492,18 +4548,18 @@ impl LeaseAgent {
             };
             if release_closed {
                 tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = self.wait_for_next_round(delay) => {}
                     // The pacing delay is the other wait the order must cut
                     // short (review, #410): with the renew interval near
                     // the lease duration, sleeping it out leaves the
                     // unservable epoch on the books for most of a lifetime.
-                    () = StandDownSignal::raised(&self.stand_down) => {}
+                    () = StandDownSignal::raised(&stand_down) => {}
                 }
                 continue;
             }
             tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                () = StandDownSignal::raised(&self.stand_down) => {}
+                _ = self.wait_for_next_round(delay) => {}
+                () = StandDownSignal::raised(&stand_down) => {}
                 changed = release.changed() => {
                     // A closed watch completes instantly forever; without the
                     // flag this select would never sleep again and the agent
@@ -4729,6 +4785,48 @@ impl LeaseAgent {
         .await
     }
 
+    /// Wait `delay` for the next round. A node that follows, or knows no leader,
+    /// and could not read the lease looks again meanwhile, as [`follower_retry`]
+    /// paces it: until it reads who leads, it refuses that node's writes (#727).
+    ///
+    /// A look only adopts the grant of another node. It never campaigns, renews
+    /// or promotes, whatever it sees, and the next round starts when it would
+    /// have without it. One that fails does not count for the metadata client
+    /// either, whose next request would else ask the voters again later.
+    async fn wait_for_next_round(&mut self, delay: Duration) {
+        let due = tokio::time::Instant::now() + delay;
+        let holds = matches!(self.state, LeaseState::Held { .. });
+        while !holds && self.failed_reads > 0 {
+            let poll = self.config.poll_interval;
+            let look =
+                tokio::time::Instant::now() + follower_retry(self.failed_reads, poll, random());
+            if look >= due {
+                break;
+            }
+            tokio::time::sleep_until(look).await;
+            let read = self
+                .admin
+                .look_at_range_lease(self.topic_uuid, self.range_uuid);
+            let Ok(Ok(view)) = tokio::time::timeout_at(due, read).await else {
+                self.failed_reads = self.failed_reads.saturating_add(1);
+                continue;
+            };
+            let decision = decide(&view, self.node_uuid, now_ms());
+            if let (Some(lease), LeaseDecision::Wait { fencing_epoch }) = (&view.lease, decision) {
+                // As a round does; the holder first (R8).
+                self.promoter
+                    .publisher
+                    .observe_holder(fencing_epoch, lease.holder_node_uuid);
+                self.promoter.lost(fencing_epoch);
+                self.observed_rival = Some(fencing_epoch);
+            }
+            // The count of failed reads stays until a round has an answer, so
+            // that metadata which answers now and then gets few looks.
+            break;
+        }
+        tokio::time::sleep_until(due).await;
+    }
+
     /// One round. Returns how long to wait before the next.
     async fn step(&mut self) -> Result<Duration, String> {
         let _round = self.round_clock.open(self.rpc_deadline());
@@ -4748,13 +4846,18 @@ impl LeaseAgent {
         // or before the one metadata records.
         let round_started_ms = now_ms();
         self.range_missing = false;
-        let view = self
+        let read = self
             .bounded(
                 "read range lease",
                 self.admin
                     .read_range_lease(self.topic_uuid, self.range_uuid),
             )
-            .await?;
+            .await;
+        self.failed_reads = match read {
+            Ok(_) => 0,
+            Err(_) => self.failed_reads.saturating_add(1),
+        };
+        let view = read?;
         // Who holds it, whoever that is and before anything below makes the
         // epoch one this node's replica serves (R8). This node's own leases
         // too: it follows again after them, at the same epoch.
@@ -7204,6 +7307,568 @@ mod tests {
             [poll, poll].concat()[..]
         );
         serving.abort();
+    }
+
+    /// Metadata that answers a read of the lease or not, by the time since the
+    /// test began, and keeps the time of each.
+    struct FlakyMetadata {
+        began: tokio::time::Instant,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+        /// Whether a read made at this time gets no reply at all.
+        hangs: fn(Duration) -> bool,
+        /// Every read, the looks among them.
+        reads: std::sync::Mutex<Vec<Duration>>,
+        looks: std::sync::Mutex<Vec<Duration>>,
+        proposals: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LeaseMetadata for FlakyMetadata {
+        async fn propose(
+            &self,
+            _: MetadataCommand,
+        ) -> TransportResult<vtop_meta::AdminProposeResponse> {
+            self.proposals.lock().unwrap().push(self.began.elapsed());
+            Err(unused())
+        }
+        async fn read_range_lease(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> TransportResult<AdminReadRangeLeaseResponse> {
+            let now = self.began.elapsed();
+            self.reads.lock().unwrap().push(now);
+            if (self.hangs)(now) {
+                std::future::pending::<()>().await;
+            }
+            (self.answer)(now).ok_or_else(|| {
+                vtop_meta::transport::TransportError::Protocol("not enough for a quorum".to_owned())
+            })
+        }
+        async fn look_at_range_lease(
+            &self,
+            topic: Uuid,
+            range: Uuid,
+        ) -> TransportResult<AdminReadRangeLeaseResponse> {
+            self.looks.lock().unwrap().push(self.began.elapsed());
+            self.read_range_lease(topic, range).await
+        }
+        async fn read_range_replica_set(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> TransportResult<Option<AdminReadRangeReplicaSetResponse>> {
+            Err(unused())
+        }
+        async fn read_promotion_attestation(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> TransportResult<AdminReadPromotionAttestationResponse> {
+            Err(unused())
+        }
+        async fn read_range_transitions(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: u64,
+            _: u16,
+        ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
+            Err(unused())
+        }
+    }
+
+    const POLL: Duration = Duration::from_secs(2);
+    const THIS_NODE: Uuid = Uuid::from_u128(0xa1);
+
+    /// The range, held by another node at epoch 4.
+    fn led_by_a_rival() -> AdminReadRangeLeaseResponse {
+        view(held_by(Uuid::from_u128(0xb2), None))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reads {
+        /// A candidate that does not hold the lease.
+        Candidate,
+        /// The same agent while it holds it.
+        Holder,
+        /// The same, past the end of the lease as this node knows it.
+        LapsedHolder,
+        /// A node with `role: follower`.
+        Watcher,
+    }
+
+    /// [`run_for`], for a test that asks only about the reads.
+    async fn reads_in(
+        time: Duration,
+        who: Reads,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+    ) -> (Vec<Duration>, Arc<Recorder>) {
+        let (metadata, publisher) = run_for(time, who, answer).await;
+        let reads = metadata.reads.lock().unwrap().clone();
+        (reads, publisher)
+    }
+
+    /// Runs `who` for `time`. Returns what it asked metadata for and what it
+    /// published.
+    async fn run_for(
+        time: Duration,
+        who: Reads,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+    ) -> (Arc<FlakyMetadata>, Arc<Recorder>) {
+        let started = start(who, answer, |_| false);
+        tokio::time::sleep(time).await;
+        started.running.abort();
+        (started.metadata, started.publisher)
+    }
+
+    struct Started {
+        metadata: Arc<FlakyMetadata>,
+        publisher: Arc<Recorder>,
+        stop: tokio::sync::watch::Sender<bool>,
+        running: tokio::task::JoinHandle<()>,
+    }
+
+    /// Starts `who`, with [`POLL`] as its interval.
+    fn start(
+        who: Reads,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+        hangs: fn(Duration) -> bool,
+    ) -> Started {
+        let metadata = Arc::new(FlakyMetadata {
+            began: tokio::time::Instant::now(),
+            answer,
+            hangs,
+            reads: Default::default(),
+            looks: Default::default(),
+            proposals: Default::default(),
+        });
+        let publisher = Arc::new(Recorder::default());
+        let admin = Arc::clone(&metadata) as Arc<dyn LeaseMetadata>;
+        let publishes = Arc::clone(&publisher) as Arc<dyn LeasePublisher>;
+        let (topic, range) = (Uuid::from_u128(20), Uuid::from_u128(21));
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let running = if who == Reads::Watcher {
+            let config = crate::lease_watcher::LeaseWatcherConfig {
+                poll_interval: POLL,
+                request_timeout: Duration::from_secs(15),
+            };
+            let watcher = crate::lease_watcher::LeaseWatcher::over(
+                admin, topic, range, config, publishes, None,
+            );
+            tokio::spawn(watcher.unwrap().run(stopped))
+        } else {
+            let config = LeaseAgentConfig {
+                poll_interval: POLL,
+                ..LeaseAgentConfig::default()
+            };
+            let agent = LeaseAgent::over(admin, config, THIS_NODE, topic, range, publishes, None);
+            let mut agent = agent.unwrap();
+            if who == Reads::Holder {
+                agent.state = LeaseState::Held { fencing_epoch: 5 };
+                agent.observed_rival = Some(4);
+            }
+            if who == Reads::LapsedHolder {
+                agent.state = LeaseState::Held { fencing_epoch: 5 };
+                agent.held_until_ms = Some(now_ms() - 1);
+                // The reads that failed while the lease ran out.
+                agent.failed_reads = 5;
+            }
+            tokio::spawn(agent.run(stopped))
+        };
+        Started {
+            metadata,
+            publisher,
+            stop,
+            running,
+        }
+    }
+
+    fn gaps(reads: &[Duration]) -> Vec<Duration> {
+        reads.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// Timers fire on whole milliseconds, up to one late.
+    const TICK: Duration = Duration::from_millis(2);
+
+    /// One read that metadata does not answer made a follower refuse its
+    /// leader's writes for a whole poll interval (#727). It reads again within
+    /// [`FIRST_RETRY`], and takes writes again.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_that_missed_one_answer_reads_the_lease_again_at_once() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let (reads, publisher) = reads_in(Duration::from_secs(5), who, |at| {
+                (at < POLL / 2 || at > POLL + TICK).then(led_by_a_rival)
+            })
+            .await;
+            let gaps = gaps(&reads);
+            assert_eq!(gaps.len(), 3, "{who:?}: {reads:?}");
+            assert!(
+                gaps[0] >= POLL && gaps[0] <= POLL + TICK,
+                "{who:?}: {gaps:?}"
+            );
+            assert!(
+                gaps[1] >= FIRST_RETRY / 2 && gaps[1] <= FIRST_RETRY + TICK,
+                "{who:?}: the read after the one that failed: {gaps:?}"
+            );
+            // A candidate's next round is due when it was before.
+            let next = match who {
+                Reads::Candidate => gaps[1] + gaps[2],
+                _ => gaps[2],
+            };
+            assert!(
+                next >= POLL && next <= POLL + TICK,
+                "{who:?}: and then as before: {gaps:?}"
+            );
+            assert_eq!(*publisher.suspended.lock().unwrap(), [4], "{who:?}");
+            let holders = publisher.calls.lock().unwrap();
+            let named = holders.iter().filter(|call| call.0 == "holder").count();
+            assert_eq!(named, 3, "{who:?}: every answer is published: {holders:?}");
+        }
+    }
+
+    /// Whether `who` has read by `time` that the rival leads, and says so to its
+    /// replica: from then on it takes the rival's writes.
+    async fn follows_the_rival_by(
+        time: Duration,
+        who: Reads,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+    ) -> bool {
+        let (_, publisher) = reads_in(time, who, answer).await;
+        let adopts = if who == Reads::Watcher {
+            "promote"
+        } else {
+            "demote"
+        };
+        let calls = publisher.calls.lock().unwrap();
+        calls.ends_with(&[
+            ("holder", 4, Some(Uuid::from_u128(0xb2))),
+            (adopts, 4, None),
+        ])
+    }
+
+    /// A follower that starts while metadata does not answer has no grant yet,
+    /// so it refuses its leader's writes until its first answer (#727).
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_that_starts_without_an_answer_asks_again_at_once() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let follows = follows_the_rival_by(FIRST_RETRY + TICK * 2, who, |at| {
+                (at > TICK).then(led_by_a_rival)
+            });
+            assert!(follows.await, "{who:?}");
+        }
+    }
+
+    /// The same for one that read that nobody leads, when the read that would
+    /// have named the new leader fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_that_knew_no_leader_asks_again_at_once() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let follows = follows_the_rival_by(POLL + FIRST_RETRY + TICK * 3, who, |at| {
+                if at < POLL / 2 {
+                    Some(view(None))
+                } else {
+                    (at > POLL + TICK).then(led_by_a_rival)
+                }
+            });
+            assert!(follows.await, "{who:?}");
+        }
+    }
+
+    /// A look can find the lease free. The node campaigns for it in its next
+    /// round, when it would have without the look, and not at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_candidate_that_looked_campaigns_when_it_would_have_anyway() {
+        type Answer = fn(Duration) -> Option<AdminReadRangeLeaseResponse>;
+        let one_lost: Answer = |at| (at > TICK).then(|| view(None));
+        let an_outage: Answer = |at| (at > POLL * 5 / 2).then(|| view(None));
+        for (answer, rounds, reads) in [(one_lost, 1, 3), (an_outage, 3, 7)] {
+            let due = POLL * rounds;
+            let (metadata, _) = run_for(due + TICK * 4, Reads::Candidate, answer).await;
+            assert_eq!(metadata.reads.lock().unwrap().len(), reads);
+            let campaigned = metadata.proposals.lock().unwrap()[0];
+            assert!(
+                campaigned >= due && campaigned <= due + TICK * rounds,
+                "{campaigned:?} and not {due:?}"
+            );
+        }
+    }
+
+    /// A look that metadata leaves hanging is given up when the next round is
+    /// due.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_hangs_does_not_delay_the_next_round() {
+        let started = start(
+            Reads::Candidate,
+            |at| (at > TICK).then(led_by_a_rival),
+            |at| at > TICK && at < POLL - TICK,
+        );
+        tokio::time::sleep(POLL + TICK * 2).await;
+        started.running.abort();
+        let reads = started.metadata.reads.lock().unwrap().clone();
+        assert_eq!(reads.len(), 3, "{reads:?}");
+        assert!(reads[1] <= FIRST_RETRY + TICK, "{reads:?}");
+        assert!(reads[2] <= POLL + TICK, "{reads:?}");
+        assert_eq!(*started.publisher.demoted.lock().unwrap(), [4]);
+    }
+
+    /// A look that finds this node's own lease leaves it to the next round, a
+    /// lease to renew as well as one an operator gave.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_does_nothing_about_this_nodes_own_lease() {
+        type Answer = fn(Duration) -> Option<AdminReadRangeLeaseResponse>;
+        let for_good: Answer = |at| (at > TICK).then(|| view(held_by(THIS_NODE, None)));
+        let expiring: Answer = |at| {
+            let until = now_ms() + 60_000;
+            (at > TICK).then(|| view(held_by(THIS_NODE, Some(until))))
+        };
+        for answer in [for_good, expiring] {
+            let (metadata, publisher) = run_for(POLL - TICK, Reads::Candidate, answer).await;
+            assert_eq!(metadata.reads.lock().unwrap().len(), 2);
+            assert!(metadata.proposals.lock().unwrap().is_empty());
+            assert!(publisher.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    /// A node that is told to stop does not wait for a look.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_look() {
+        let began = tokio::time::Instant::now();
+        let started = start(
+            Reads::Candidate,
+            |at| (at > TICK).then(led_by_a_rival),
+            |at| at > TICK && at < FIRST_RETRY * 2,
+        );
+        let stop_at = FIRST_RETRY * 3;
+        tokio::time::sleep(stop_at).await;
+        started.stop.send(true).unwrap();
+        started.running.await.unwrap();
+        assert!(began.elapsed() <= stop_at + TICK, "{:?}", began.elapsed());
+        // The first round's, the look's and the one a stop makes.
+        assert_eq!(started.metadata.reads.lock().unwrap().len(), 3);
+    }
+
+    /// A holder that cannot reach metadata until its lease is over is a node
+    /// that knows no leader from then on, and looks for one. The reads that
+    /// failed before do not use up its short waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_whose_lease_ran_out_looks_for_the_next_leader() {
+        let (reads, publisher) = reads_in(POLL - TICK, Reads::LapsedHolder, |_| None).await;
+        assert_eq!(*publisher.demoted.lock().unwrap(), [5]);
+        let gaps = gaps(&reads);
+        assert_eq!(gaps.len(), 3, "{gaps:?}");
+        assert!(gaps[0] <= FIRST_RETRY + TICK, "{gaps:?}");
+    }
+
+    /// Metadata that answers now and then, in the rhythms that make the most of
+    /// the short waits.
+    #[tokio::test(start_paused = true)]
+    async fn metadata_that_answers_now_and_then_is_not_asked_much_more() {
+        type Answer = fn(Duration) -> Option<AdminReadRangeLeaseResponse>;
+        let every_other_round: Answer = |at| (at.as_millis() % 4_000 >= 1_900).then(led_by_a_rival);
+        let looks_only: Answer = |at| (at.as_millis() % 2_000 >= 60).then(led_by_a_rival);
+        for who in [Reads::Candidate, Reads::Watcher] {
+            for answer in [every_other_round, looks_only] {
+                let (reads, _) = reads_in(Duration::from_secs(40), who, answer).await;
+                // 21 without the short waits.
+                assert!(reads.len() <= 57, "{who:?}: {} reads", reads.len());
+            }
+        }
+    }
+
+    /// The reads after a short wait are looks, which the metadata client does
+    /// not count, and no other read is one: a client whose failures all went
+    /// uncounted would never slow down.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_reads_after_a_short_wait_are_looks() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let (metadata, _) = run_for(Duration::from_secs(9), who, |at| {
+                (at < POLL / 2).then(led_by_a_rival)
+            })
+            .await;
+            let reads = metadata.reads.lock().unwrap().clone();
+            // One with an answer, one that failed, and three looks.
+            assert!(reads.len() > 6, "{who:?}: {reads:?}");
+            assert_eq!(*metadata.looks.lock().unwrap(), reads[2..5], "{who:?}");
+        }
+    }
+
+    /// A metadata voter that does not lead, and knows of nobody who does.
+    struct NotTheLeader;
+
+    #[async_trait::async_trait]
+    impl vtop_meta::AdminHandler for NotTheLeader {
+        async fn status(&self) -> TransportResult<vtop_meta::AdminStatusResponse> {
+            Err(unused())
+        }
+        async fn propose(
+            &self,
+            _: MetadataCommand,
+        ) -> TransportResult<vtop_meta::AdminProposeResponse> {
+            Err(unused())
+        }
+        async fn init(
+            &self,
+            _: Vec<u64>,
+        ) -> TransportResult<vtop_meta::transport::AdminMembershipResponse> {
+            Err(unused())
+        }
+        async fn add_learner(
+            &self,
+            _: u64,
+        ) -> TransportResult<vtop_meta::transport::AdminMembershipResponse> {
+            Err(unused())
+        }
+        async fn change_membership(
+            &self,
+            _: Vec<u64>,
+            _: bool,
+        ) -> TransportResult<vtop_meta::transport::AdminMembershipResponse> {
+            Err(unused())
+        }
+        async fn read_range_lease(
+            &self,
+            _: vtop_meta::AdminReadRangeLeaseRequest,
+        ) -> TransportResult<AdminReadRangeLeaseResponse> {
+            Err(vtop_meta::transport::TransportError::NotLeader {
+                message: "not the metadata leader".to_owned(),
+                leader: None,
+            })
+        }
+        async fn read_segment_placement(
+            &self,
+            _: vtop_meta::transport::AdminReadSegmentPlacementRequest,
+        ) -> TransportResult<vtop_meta::transport::AdminReadSegmentPlacementResponse> {
+            Err(unused())
+        }
+    }
+
+    /// A look through the trait is a look in the real client: ten that nobody
+    /// serves bring no pause. Ten reads would, of 63 s together at the least.
+    #[tokio::test]
+    async fn the_real_client_does_not_count_a_look() {
+        let mut voters = Vec::new();
+        let mut serving = Vec::new();
+        for id in 1..=3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            voters.push(vtop_meta::AdminCandidate {
+                node_id: Some(vtop_meta::MetaNodeId(id)),
+                endpoint: listener.local_addr().unwrap(),
+                host: None,
+                server_name: String::new(),
+                plaintext: true,
+            });
+            let server = vtop_meta::AdminServer::plaintext(
+                Arc::new(NotTheLeader) as Arc<dyn vtop_meta::AdminHandler>,
+                vtop_meta::transport::AdminAuthorizer::permissive(),
+            )
+            .unwrap();
+            serving.push(tokio::spawn(async move { server.serve(listener).await }));
+        }
+        let pace = vtop_meta::transport::VoterPace {
+            longest_pause: Duration::from_secs(64),
+            pause_only_after: Duration::ZERO,
+            ..Default::default()
+        };
+        let client = AdminClient::plaintext(voters).unwrap().paced(pace);
+        let metadata: Arc<dyn LeaseMetadata> = Arc::new(client);
+        let looks = async {
+            for _ in 0..10 {
+                let looked = metadata
+                    .look_at_range_lease(Uuid::from_u128(20), Uuid::from_u128(21))
+                    .await;
+                assert!(
+                    matches!(
+                        looked,
+                        Err(vtop_meta::transport::TransportError::NotLeader { .. })
+                    ),
+                    "{looked:?}"
+                );
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(30), looks).await;
+        for task in serving {
+            task.abort();
+        }
+        assert!(done.is_ok(), "the client paused between looks");
+    }
+
+    /// A long outage must not turn every follower into a storm of reads: three
+    /// reads more than one per poll interval, however long it lasts, and at most
+    /// four in any second.
+    #[tokio::test(start_paused = true)]
+    async fn a_follower_reads_the_lease_three_times_more_in_a_whole_outage() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let (reads, _) = reads_in(Duration::from_secs(121), who, |at| {
+                (at < POLL / 2).then(led_by_a_rival)
+            })
+            .await;
+            let gaps = gaps(&reads);
+            // As before the outage, then the three short waits.
+            let longest = [POLL, FIRST_RETRY, FIRST_RETRY * 2, FIRST_RETRY * 4];
+            for (gap, longest) in gaps.iter().zip(longest) {
+                assert!(*gap <= longest + TICK, "{who:?}: {gaps:?}");
+            }
+            // A candidate's rounds stay where they were, with the looks between
+            // two of them.
+            let next = match who {
+                Reads::Candidate => gaps[1..5].iter().sum::<Duration>(),
+                _ => gaps[4],
+            };
+            assert!(next >= POLL && next <= POLL + TICK, "{who:?}: {gaps:?}");
+            assert!(
+                gaps[5..].iter().all(|gap| *gap >= POLL),
+                "{who:?}: {gaps:?}"
+            );
+            assert!(reads.len() <= 61 + 3, "{who:?}: {} reads", reads.len());
+            for first in &reads {
+                let second = *first..*first + Duration::from_secs(1);
+                let busy = reads.iter().filter(|at| second.contains(*at)).count();
+                assert!(busy <= 4, "{who:?}: {busy} reads from {first:?} on");
+            }
+        }
+    }
+
+    /// The node that holds the lease keeps its pace, which its settings are
+    /// checked for, and so does a follower whose range metadata does not know:
+    /// that is an answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_and_a_follower_that_got_an_answer_keep_their_pace() {
+        let (reads, _) = reads_in(Duration::from_secs(9), Reads::Holder, |_| None).await;
+        let unknown = |at: Duration| {
+            Some(AdminReadRangeLeaseResponse {
+                found: at < POLL / 2,
+                ..led_by_a_rival()
+            })
+        };
+        let (answered, publisher) = reads_in(Duration::from_secs(9), Reads::Watcher, unknown).await;
+        assert!(!publisher.suspended.lock().unwrap().is_empty());
+        for reads in [reads, answered] {
+            assert_eq!(reads.len(), 5, "{reads:?}");
+            assert!(gaps(&reads).iter().all(|gap| *gap >= POLL), "{reads:?}");
+        }
+    }
+
+    /// The waits, at both ends of what is drawn, and the worst that metadata
+    /// which answers now and then can make of them.
+    #[test]
+    fn the_wait_after_a_failed_read_doubles_to_the_poll_interval_and_is_spread() {
+        let waits = |random| [1, 2, 3, 4, 5].map(|failed| follower_retry(failed, POLL, random));
+        let ms = |waits: [u64; 5]| waits.map(Duration::from_millis);
+        assert_eq!(waits(0), ms([125, 250, 500, 2_000, 2_000]));
+        assert_eq!(waits(1_000), ms([250, 500, 1_000, 2_000, 2_000]));
+        assert_eq!(follower_retry(u32::MAX, POLL, 0), POLL);
+        // A poll interval that is as short already stays as it is set.
+        for poll in [Duration::from_millis(50), FIRST_RETRY] {
+            assert_eq!(follower_retry(1, poll, 0), poll);
+        }
+
+        // `failed` reads without an answer, then one with: over and over.
+        for failed in 1..20 {
+            let waited: Duration = (1..=failed).map(|n| follower_retry(n, POLL, 0)).sum();
+            let rate = f64::from(failed + 1) / (waited + POLL).as_secs_f64();
+            assert!(rate < 1.4, "{rate} reads a second after {failed} failures");
+        }
     }
 
     /// #732: a metadata tier below the holder release's level refuses it
