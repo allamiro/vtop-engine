@@ -126,6 +126,8 @@ pub enum SeedState {
     Settled,
     /// The spool does not hold what the ledger has for it: read from byte 0.
     Refused,
+    /// There is no spool at the path.
+    Gone,
     /// It could not be read. The next read tries again.
     Undecided,
 }
@@ -650,35 +652,42 @@ impl SyslogSpoolSource {
             return SeedState::Settled;
         };
         let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
+        let state = Self::holds(path, last_seen, proof).await;
+        let cursor = self.cursors.entry(path.to_string()).or_default();
+        match state {
+            SeedState::Settled => cursor.unproven = None,
+            SeedState::Refused => *cursor = SpoolCursor::default(),
+            SeedState::Gone | SeedState::Undecided => {}
+        }
+        state
+    }
+
+    /// Check one archived range, of a read that saw `last_seen`, against the
+    /// spool at `path` now. A spool that is another one by its inode, length
+    /// or first page is `Settled`: every user of a position finds that itself.
+    pub async fn holds(path: &str, last_seen: Option<Observed>, proof: &SeedProof) -> SeedState {
         let judged = async {
             let mut file = continuity::open_regular_async(Path::new(path)).await?;
             let md = file.metadata().await?;
             let head = continuity::read_head(&mut file).await?;
-            let (inode, size, at) = (inode_of(&md), md.len(), cursor.read_byte);
+            let (inode, size, at) = (inode_of(&md), md.len(), proof.end_byte);
             if continuity::check(last_seen.as_ref(), inode, size, &head, at).is_some() {
-                // Another spool by its inode, length or first page: every
-                // user of the position finds that by itself.
                 return Ok(None);
             }
-            proof.check(&file, &md).await.map(Some)
+            proof.check(&file, &md).await
         };
-        let found = judged.await;
-        let cursor = self.cursors.entry(path.to_string()).or_default();
-        match found {
-            Ok(Some(None)) => cursor.unproven = None,
-            Ok(Some(Some(why))) => {
-                tracing::warn!(path, previous_read_byte = cursor.read_byte, "{why}");
-                *cursor = SpoolCursor::default();
-                return SeedState::Refused;
+        match judged.await {
+            Ok(None) => SeedState::Settled,
+            Ok(Some(why)) => {
+                tracing::warn!(path, previous_read_byte = proof.end_byte, "{why}");
+                SeedState::Refused
             }
-            Ok(None) => {}
-            Err(VtopError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(VtopError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => SeedState::Gone,
             Err(error) => {
                 tracing::warn!(path, %error, "could not check a spool against its last archived range");
-                return SeedState::Undecided;
+                SeedState::Undecided
             }
         }
-        SeedState::Settled
     }
 
     /// A read failed after finding the spool replaced or truncated: restart the
@@ -1556,6 +1565,8 @@ impl SourceAdapter for SyslogSpoolSource {
                 c.read_byte = *end_byte;
             }
             if recovered {
+                // Its own range was checked, not the seed's.
+                c.unproven = None;
                 let prior = c.seen.as_ref();
                 let inode = (*marker_inode)
                     .or(prior.and_then(|seen| seen.inode))

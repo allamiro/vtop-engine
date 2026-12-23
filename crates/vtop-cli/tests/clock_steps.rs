@@ -605,6 +605,8 @@ on_each_ledger!(
     a_spool_written_again_while_the_engine_was_stopped,
     a_failed_range_of_a_spool_written_again_is_not_called_archived,
     a_verified_range_of_a_spool_written_again_does_not_move_it,
+    the_only_range_of_a_spool_written_again_does_not_move_it,
+    a_failed_range_of_a_spool_not_read_at_the_start_is_not_called_archived,
     a_spool_that_only_changed_is_read_on,
     a_spool_whose_range_compresses_to_another_object_is_archived_again_once,
     a_spool_archived_without_checksums_is_judged_as_before,
@@ -1647,7 +1649,7 @@ async fn a_failed_range_of_a_spool_written_again_is_not_called_archived(ledger: 
         // not change between releases.
         assert_eq!(
             row.error_message.as_deref(),
-            Some("the spool no longer holds this range")
+            Some("the spool is not known to hold this range any more")
         );
     }
 }
@@ -1668,6 +1670,72 @@ async fn a_verified_range_of_a_spool_written_again_does_not_move_it(ledger: Ledg
             vtop_core::state_machine::BatchState::SourceCommitted,
             "its object is in the archive"
         );
+    }
+}
+
+/// The same with no committed row for the spool: nothing but the range itself
+/// can say whose it is.
+async fn the_only_range_of_a_spool_written_again_does_not_move_it(ledger: LedgerKind) {
+    let Some(lab) = Lab::archived_spool(ledger, "only_range").await else {
+        return;
+    };
+    lab.set_last("state = 'verified'").await;
+    lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+    for _ in 0..2 {
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.outcome(HEADER), Outcome::Once);
+    }
+}
+
+/// The start could not ask the spool, and another one is read there later in
+/// the same run. The next start finds that one archived above the failed range.
+async fn a_failed_range_of_a_spool_not_read_at_the_start_is_not_called_archived(
+    ledger: LedgerKind,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    for gone in [true, false] {
+        let name = if gone {
+            "gone_at_start"
+        } else {
+            "unread_at_start"
+        };
+        let lab = Lab::with_a_last_range(ledger, name, "replay_required").await;
+        let Some(lab) = lab else {
+            return;
+        };
+        let failed = lab.ledger.written().await.pop().unwrap();
+        lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+        let aside = lab.dir.path().join("aside");
+        let mode = |bits| {
+            let mode = std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(&lab.input, mode).unwrap();
+        };
+        if gone {
+            std::fs::rename(&lab.input, &aside).unwrap();
+        } else {
+            mode(0);
+            if std::fs::File::open(&lab.input).is_ok() {
+                return; // Run as root: nothing is unreadable.
+            }
+        }
+        let mut engine = lab.start(None).await;
+        if gone {
+            std::fs::rename(&aside, &lab.input).unwrap();
+        } else {
+            mode(0o600);
+        }
+        lab.pass(&mut engine).await;
+        lab.pass(&mut engine).await;
+        drop(engine);
+        for _ in 0..2 {
+            assert_eq!(lab.outcome(HEADER), Outcome::Once, "{name}");
+            assert_eq!(
+                lab.row(&failed).await.state,
+                vtop_core::state_machine::BatchState::ReplayRequired,
+                "{name}"
+            );
+            lab.restart_and_read(None).await;
+        }
     }
 }
 

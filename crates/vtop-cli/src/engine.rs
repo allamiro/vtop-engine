@@ -20,6 +20,7 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
+use vtop_adapters::continuity::Observed;
 use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
@@ -6297,7 +6298,10 @@ impl Engine {
         let mut rewinds = RewindPlan::default();
         // VERIFIED rows that still check out against storage. Their source
         // commits wait until every replay decision is known (see below).
-        let mut verified: Vec<(BatchRecord, Recheck)> = Vec::new();
+        // The flag is false for a range of a spool that is no longer there: it
+        // is in the archive, and says nothing of where to read the one there
+        // now.
+        let mut verified: Vec<(BatchRecord, Recheck, bool)> = Vec::new();
         // The windows handed back, to be re-read up to where each ended
         // (#626), once every rewind has been applied.
         let mut scanned: Vec<RecordedWindow> = Vec::new();
@@ -6307,9 +6311,9 @@ impl Engine {
             let action = next_recovery_action(rec.state);
             tracing::info!(batch_id = %rec.batch_id, state = %rec.state, ?action, "recovery_scan");
             let row = spans::recovery_row(&recovery_span, &rec, action);
-            let seed = self.settle_spool_seed(&rec, &mut refused).await;
             let to_commit = action == RecoveryAction::RetrySourceCommit;
-            if to_commit && seed == SeedState::Undecided {
+            let spool = self.settle_spool(&rec, to_commit, &mut refused).await;
+            if to_commit && spool == SeedState::Undecided {
                 // Its commit would move the position of a spool that may be
                 // another one by now.
                 tracing::warn!(
@@ -6321,9 +6325,9 @@ impl Engine {
                 spans::decide(&row, "held_spool_unread");
                 continue;
             }
-            let unproven = rec.error_message.as_deref() == Some(RANGE_NOT_IN_ITS_SPOOL);
-            if !to_commit && (seed == SeedState::Refused || unproven) {
-                self.leave_unarchived(&rec, &mut summary).await;
+            let left = rec.error_message.as_deref() == Some(RANGE_NOT_IN_ITS_SPOOL);
+            if !to_commit && (spool != SeedState::Settled || left) {
+                self.leave_unarchived(&rec, &mut summary).await?;
                 spans::decide(&row, "replay_required");
                 continue;
             }
@@ -6384,8 +6388,8 @@ impl Engine {
                         spans::decide(&row, "held_unsupported_version");
                         continue;
                     }
-                    if recheck == Recheck::Failed && seed == SeedState::Refused {
-                        self.leave_unarchived(&rec, &mut summary).await;
+                    if recheck == Recheck::Failed && spool != SeedState::Settled {
+                        self.leave_unarchived(&rec, &mut summary).await?;
                         spans::decide(&row, "replay_required");
                         continue;
                     }
@@ -6471,7 +6475,7 @@ impl Engine {
                     // The commit itself waits for every replay decision; see
                     // `recovery_commit` below.
                     spans::decide(&row, "recheck_passed");
-                    verified.push((rec, recheck));
+                    verified.push((rec, recheck, spool != SeedState::Refused));
                 }
                 RecoveryAction::None => spans::decide(&row, "none"),
                 _ if self.committed_past(&rec) => {
@@ -6663,11 +6667,8 @@ impl Engine {
         // commits it once the source has caught up. A lower range whose replay
         // decision could not be recorded holds it back too, though nothing
         // rewinds for it (#639).
-        for (rec, recheck) in verified {
+        for (rec, recheck, move_source) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
-            // A range of a spool that is no longer there is in the archive,
-            // and says nothing of where to read the one there now.
-            let move_source = !refused.contains(marker_source_name(&rec.progress_end));
             if move_source && rewinds.holds_back(&rec.progress_start) {
                 spans::decide(&commit_span, "held_back");
                 tracing::warn!(
@@ -7068,15 +7069,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether the position the ledger gave `rec`'s spool stands
-    /// ([`SyslogSpoolSource::settle_seed`]), asked before anything is decided
-    /// for a row that rests on it. The refused ones are kept in `refused`.
-    /// Every other source answers by itself.
-    async fn settle_spool_seed(
+    /// Whether `rec`'s spool still is the one the ledger has, asked before
+    /// anything is decided for the row. A range to be committed is checked
+    /// itself, since its commit moves the position to its end. Any other rests
+    /// on the position the ledger gave the spool
+    /// ([`SyslogSpoolSource::settle_seed`]); the paths where that is refused
+    /// are kept in `refused`. Every other source answers by itself.
+    async fn settle_spool(
         &mut self,
         rec: &BatchRecord,
+        to_commit: bool,
         refused: &mut std::collections::HashSet<String>,
     ) -> SeedState {
+        let (compression, level) = (self.config.compression.kind, self.config.compression.level);
         let Some(spools) = self
             .adapters
             .get_mut(&rec.source_type)
@@ -7084,6 +7089,38 @@ impl Engine {
         else {
             return SeedState::Settled;
         };
+        // An empty digest: the batch was not checksummed.
+        let digest = rec.object_sha256.as_ref().filter(|d| !d.is_empty());
+        if let (
+            true,
+            Some(digest),
+            ProgressMarker::SyslogSpool {
+                path,
+                inode,
+                end_byte,
+                file_size,
+                content_fingerprint,
+                ..
+            },
+        ) = (to_commit, digest, &rec.progress_end)
+        {
+            let proof = SeedProof {
+                start_byte: u64::try_from(start_position(&rec.progress_start)).unwrap_or(0),
+                end_byte: *end_byte,
+                size: *file_size,
+                created_at: rec.created_at.parse().unwrap_or_default(),
+                object_digest: digest.clone(),
+                compression,
+                level,
+            };
+            let seen = Observed {
+                inode: *inode,
+                size: file_size.unwrap_or(0),
+                content: content_fingerprint.clone(),
+                tail: None,
+            };
+            return SyslogSpoolSource::holds(path, Some(seen), &proof).await;
+        }
         let path = marker_source_name(&rec.progress_end);
         if refused.contains(path) {
             return SeedState::Refused;
@@ -7096,10 +7133,18 @@ impl Engine {
     }
 
     /// An uncommitted range of a spool that does not hold what the ledger has
-    /// for it: REPLAY_REQUIRED for good. The spool is read from byte 0, and
-    /// its commits say nothing of this range, so no later start retires it as
-    /// SUPERSEDED, which would call it archived; the reason in its row tells.
-    async fn leave_unarchived(&self, rec: &BatchRecord, summary: &mut RecoverySummary) {
+    /// for it, or could not be asked: REPLAY_REQUIRED for good. What is read of
+    /// the spool from here on may be another spool's, and its commits say
+    /// nothing of this range, so no later start retires it as SUPERSEDED,
+    /// which would call it archived; the reason in its row tells.
+    /// A start that cannot write it must not archive what the spool holds now:
+    /// the next one would find that archived, and nothing that tells this
+    /// range apart from it.
+    async fn leave_unarchived(
+        &self,
+        rec: &BatchRecord,
+        summary: &mut RecoverySummary,
+    ) -> Result<(), VtopError> {
         let recorded = async {
             let id = &rec.batch_id;
             self.store.mark_failed(id, RANGE_NOT_IN_ITS_SPOOL).await?;
@@ -7107,11 +7152,19 @@ impl Engine {
                 .update_batch_state(id, BatchState::ReplayRequired, &BatchPatch::default())
                 .await
         };
-        summary.still_pending += 1;
         if let Err(error) = recorded.await {
-            tracing::error!(batch_id = %rec.batch_id, %error, "recovery could not record that a range is not archived; the next start does");
-            return;
+            tracing::error!(
+                batch_id = %rec.batch_id,
+                source_name = %rec.source_name,
+                %error,
+                "recovery could not record that a range of {} is not archived, and stops before \
+                 anything is read. Check the state store (disk space, permissions, connectivity) \
+                 and start the engine again; no data is at risk",
+                rec.source_name
+            );
+            return Err(error);
         }
+        summary.still_pending += 1;
         self.count_refused_replay(&rec.source_type, &rec.progress_start);
         summary.replay_required += 1;
         summary.not_handed_back.push(rec.source_type.clone());
@@ -7120,12 +7173,13 @@ impl Engine {
             source_name = %rec.source_name,
             start = start_position(&rec.progress_start),
             end = end_position(&rec.progress_end),
-            "a range of {} is not archived by its batch and will not be handed back: \
-             {RANGE_NOT_IN_ITS_SPOOL} (it was replaced or written again, or the compression \
-             settings or the compressor changed). It is read from byte 0, and the range is \
-             archived only if it is still in it",
+            "a range of {} is not archived by its batch and will not be re-read: \
+             {RANGE_NOT_IN_ITS_SPOOL} (it was replaced or written again, the compression \
+             settings or the compressor changed, or it could not be read at a start). What the \
+             spool holds is read as usual, and the range is archived only if it is in it",
             rec.source_name
         );
+        Ok(())
     }
 
     /// Commit the source progress of a VERIFIED batch that was just re-checked
@@ -8634,7 +8688,7 @@ fn source_for_marker(requested: &DiscoveredSource, marker: &ProgressMarker) -> D
 /// The `error_message` of a range that [`Engine::leave_unarchived`] left, and
 /// how a later start knows it. Ledgers hold this text: another one here would
 /// let those starts call the range archived.
-const RANGE_NOT_IN_ITS_SPOOL: &str = "the spool no longer holds this range";
+const RANGE_NOT_IN_ITS_SPOOL: &str = "the spool is not known to hold this range any more";
 
 /// What the file adapter needs of a committed row to judge which file it was
 /// read from (#621): its inode, end, first page and the page below its end.
@@ -16901,6 +16955,73 @@ mod tests {
             vtop_upload::StoredRetention::default(),
             "the old object is untouched"
         );
+    }
+
+    /// A range that failed, and its spool written again in place while the
+    /// engine was stopped. A start whose ledger refuses to record that must
+    /// end there: once the new content is archived, no later start can tell,
+    /// and the range would be retired as archived.
+    #[tokio::test]
+    async fn a_start_that_cannot_record_a_range_as_not_archived_reads_nothing() {
+        for refused in [BatchState::Failed, BatchState::ReplayRequired] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.log");
+            let header = format!("{}\n", "h".repeat(4096));
+            let backend = GatedObjects::new();
+            let engine = |work: &str| {
+                let mut cfg = file_config(
+                    dir.path().join(work).to_str().unwrap(),
+                    &format!("sqlite://{}", dir.path().join("state.db").display()),
+                    vec![],
+                    "mock",
+                );
+                cfg.sources.file = None;
+                cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+                    enabled: true,
+                    paths: vec![input.to_string_lossy().into_owned()],
+                });
+                let backend = backend.clone();
+                async move {
+                    let streams = StreamsConfig { streams: vec![] };
+                    let mut engine = Engine::new(cfg, streams).await.unwrap();
+                    engine.backend = backend;
+                    engine
+                }
+            };
+            let old = format!("{header}old 1\n");
+            std::fs::write(&input, &old).unwrap();
+            let mut first = engine("work-1").await;
+            let done = first.process_once(SourceType::SyslogSpool).await.unwrap();
+            assert!(done[0].committed, "{done:?}");
+            append_line(&input, "old 2");
+            backend.refuse_once("");
+            let done = first.process_once(SourceType::SyslogSpool).await.unwrap();
+            assert!(!done[0].committed, "{done:?}");
+            drop(first);
+            let failed = old.len() as i128;
+            // The same inode and first page, and longer.
+            std::fs::write(&input, format!("{header}{}", "new\n".repeat(10))).unwrap();
+
+            let mut second = engine("work-2").await;
+            FaultyLedger::install(&mut second, &[LedgerWrite::To(refused)]).await;
+            second.recover().await.unwrap_err();
+            drop(second);
+            for work in ["work-3", "work-4"] {
+                let mut engine = engine(work).await;
+                engine.recover().await.unwrap();
+                engine.process_once(SourceType::SyslogSpool).await.unwrap();
+                let row = row_at(&engine, failed).await;
+                assert_eq!(row.state, BatchState::ReplayRequired, "{refused:?}");
+                let rows = engine.store.list_batches().await.unwrap();
+                assert!(
+                    rows.iter()
+                        .any(|row| row.state == BatchState::SourceCommitted
+                            && start_position(&row.progress_start) == 0
+                            && end_position(&row.progress_end) > failed),
+                    "the new content is archived from its first byte"
+                );
+            }
+        }
     }
 
     /// The ledger a crash leaves behind (#639): a lower range A of a source
