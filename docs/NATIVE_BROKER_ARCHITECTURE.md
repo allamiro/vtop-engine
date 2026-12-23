@@ -437,9 +437,23 @@ holds. Saves alternate between two independently checksummed frames, writing
 only the one not holding the newest durable floor — so a torn write costs the
 frame being written, never the protection already earned, and a frame that
 fails its checksum is ignored rather than misread.
-This is follower-side state only. When a leader may publish a durable floor is
-part of the leadership-transition record design (#240) and is deliberately not
-decided here.
+A leader writes it once, when it stops in order, with the mark it had
+committed (#727). The next role in that directory starts from it.
+
+A new leader does not raise its mark over everything it holds (#727). A record
+of an older epoch can be on a majority and still be cut, when a leader in
+between wrote another record at that offset and leads again (Raft's figure 8).
+The leader acknowledges and shows such a record when no other epoch can have
+written one there, or when a record of its own epoch is on a majority above
+it. On a v2 range the boundary marker is that record. On a v1 range it is the
+next record a producer sends, and until then a resend is refused and reads
+stop at the mark, both retryably. In a set of up to three replicas whose
+members have not changed since, the return of the node that led in between ends
+the wait as well, if its history shows no record of its epoch. A leader whose
+own history does not name the writer of its last record waits for a new record
+after any leader change. The rule is in
+`crates/vtop-broker/src/inherited.rs`, what counts as a possible other record
+in `crates/vtop-node/src/rivals.rs`.
 
 ### 6.3 Sealed proof-carrying segment
 

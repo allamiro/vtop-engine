@@ -21,6 +21,7 @@ mod observe;
 mod promotion;
 #[cfg(test)]
 mod promotion_crash_sweep;
+mod rivals;
 mod tls;
 mod version_report;
 #[cfg(test)]

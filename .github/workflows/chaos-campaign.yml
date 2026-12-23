@@ -19,14 +19,15 @@
 # With `reintroduce` set, it runs no campaign: it re-introduces that fixed
 # data-safety bug into a scratch build and shows the checkers catch it
 # (scripts/live-chaos/history/reintroduce/run.sh), one bug per job (`all`
-# runs the four side by side). `mode: sweep` (the default) judges the client
+# runs the five side by side). `mode: sweep` (the default) judges the client
 # histories the deterministic tests write on the patched build: the promotion
 # crash sweep and the loopback test of a returning deposed leader. `mode:
 # live` runs the live scenarios against it instead, which reach the bugs'
-# shapes only by luck of timing. Each patched build compiles the tests from
-# scratch and runs the full sweeps, so it is evidence for a release, not a
-# gate; ci.yml checks on every pull request that the patches still apply and
-# that the histories of the fixed build are valid.
+# shapes only by luck of timing; that of `inherited` is placed by scenario 38.
+# Each patched build compiles the tests from scratch and runs the full sweeps,
+# so it is evidence for a release, not a gate; ci.yml checks on every pull
+# request that the patches still apply and that the histories of the fixed build
+# are valid.
 name: chaos campaign
 
 on:
@@ -42,17 +43,17 @@ on:
         required: true
       scenarios:
         description: "Scenario numbers to cycle through"
-        default: "04 05 06 07 09 14 23"
+        default: "04 05 06 07 09 14 23 38"
         required: true
       runner:
         description: "runs-on label for the legs (a label that does not start with ubuntu-, windows- or macos- is a self-hosted runner and lifts the 5.5-hour leg limit to 5 days)"
         default: "ubuntu-24.04"
         required: true
       reintroduce:
-        description: "Instead of a campaign, re-introduce a fixed bug (or all four, one job each) and show the checkers catch it"
+        description: "Instead of a campaign, re-introduce a fixed bug (or all five, one job each) and show the checkers catch it"
         type: choice
         default: "none"
-        options: ["none", "611", "641", "261", "640", "all"]
+        options: ["none", "611", "641", "261", "640", "inherited", "all"]
       mode:
         description: "Re-introduction mode: sweep (the deterministic tests' histories) or live (the live scenarios)"
         type: choice
@@ -190,14 +191,14 @@ jobs:
           PY
 
   reintroduce:
-    name: re-introduce #${{ matrix.bug }} (${{ inputs.mode }})
+    name: re-introduce ${{ matrix.bug }} (${{ inputs.mode }})
     if: inputs.reintroduce != 'none'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        bug: ${{ fromJSON(inputs.reintroduce == 'all' && '["611","641","261","640"]' || format('["{0}"]', inputs.reintroduce)) }}
+        bug: ${{ fromJSON(inputs.reintroduce == 'all' && '["611","641","261","640","inherited"]' || format('["{0}"]', inputs.reintroduce)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master

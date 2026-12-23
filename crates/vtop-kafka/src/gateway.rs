@@ -2216,7 +2216,8 @@ impl Gateway {
         // log — and the plane's lineage CAS is what bounds that commit
         // (#457 slice 4c). Each lookup waits on the request deadline. A
         // topic decided whole by name, or not served, is not looked up.
-        let mut watermarks: HashMap<String, Result<i64, ErrorCode>> = HashMap::new();
+        // With each, whether an offset above it is only not proven yet.
+        let mut watermarks: HashMap<String, Result<(i64, bool), ErrorCode>> = HashMap::new();
         for (topic, decided) in request.topics.iter().zip(&verdicts) {
             let needs_ours = topic
                 .partitions
@@ -2239,7 +2240,10 @@ impl Gateway {
                     Ok(resolved) => tokio::time::timeout_at(
                         deadline,
                         self.jobs.blocking(move || {
-                            resolved.backend.high_watermark(&resolved.backend_topic)
+                            let waits = resolved.backend.mark_waits(&resolved.backend_topic);
+                            let watermark =
+                                resolved.backend.high_watermark(&resolved.backend_topic)?;
+                            Ok((watermark, waits))
                         }),
                     )
                     .await
@@ -2265,12 +2269,20 @@ impl Gateway {
                         // A watermark the bridge refused, or did not give
                         // before the deadline: its code, not a guess.
                         Some(*error)
-                    } else if matches!(watermark, Some(Ok(w)) if p.offset > *w) {
-                        // Past the watermark: not a position a consumer can
-                        // resume from.
-                        Some(ErrorCode::OffsetOutOfRange)
                     } else {
-                        None
+                        match watermark {
+                            // The consumer may have read this far from the
+                            // last leader (#727): it commits again later.
+                            Some(Ok((w, true))) if p.offset > *w => {
+                                Some(ErrorCode::RequestTimedOut)
+                            }
+                            // Past the watermark: not a position a consumer
+                            // can resume from.
+                            Some(Ok((w, false))) if p.offset > *w => {
+                                Some(ErrorCode::OffsetOutOfRange)
+                            }
+                            _ => None,
+                        }
                     }
                 });
                 let error = match refused {
@@ -2873,8 +2885,15 @@ impl Gateway {
                                 until(
                                     ceiling,
                                     self.jobs.blocking(move || {
+                                        let waits =
+                                            resolved.backend.mark_waits(&resolved.backend_topic);
                                         let (log_start_offset, high_watermark) =
                                             resolved.backend.bounds(&resolved.backend_topic)?;
+                                        if offset > high_watermark && waits {
+                                            // As a fetch with a budget is
+                                            // told then (#727).
+                                            return Err(ErrorCode::OffsetNotAvailable);
+                                        }
                                         if offset < log_start_offset || offset > high_watermark {
                                             return Err(ErrorCode::OffsetOutOfRange);
                                         }
@@ -7942,6 +7961,91 @@ mod tests {
         let parts = read_fetch_all(&reply, 4);
         assert_eq!(parts[0].0, 0);
         assert_eq!(parts[1].0, ErrorCode::OffsetOutOfRange.as_i16());
+    }
+
+    /// Two topics of one record each, behind a leader whose mark may be behind
+    /// what the last one showed.
+    struct MarkWaits {
+        inner: MemoryBridge,
+        waits: std::sync::atomic::AtomicBool,
+    }
+    impl Bridge for MarkWaits {
+        fn topics(&self) -> Vec<String> {
+            self.inner.topics()
+        }
+        fn produce(
+            &self,
+            topic: &str,
+            batches: &[RecordBatch],
+            sequenced: Option<Sequenced>,
+        ) -> Result<crate::bridge::Appended, ErrorCode> {
+            self.inner.produce(topic, batches, sequenced)
+        }
+        fn fetch(&self, topic: &str, offset: i64, max_bytes: usize) -> Result<Fetched, ErrorCode> {
+            self.inner.fetch(topic, offset, max_bytes)
+        }
+        fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode> {
+            self.inner.bounds(topic)
+        }
+        fn mark_waits(&self, _topic: &str) -> bool {
+            self.waits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// #727: a consumer that read ahead of the mark a new leader has so far is
+    /// told to come back, not that its position does not exist. A client told
+    /// the second moves its position, and reads records twice or skips them.
+    /// Once the mark is proven, a position above it is out of range again.
+    #[tokio::test]
+    async fn a_position_above_a_mark_that_waits_is_retryable_not_out_of_range() {
+        let inner = MemoryBridge::with_topics(["a", "b"]);
+        let bridge = Arc::new(MarkWaits {
+            inner,
+            waits: std::sync::atomic::AtomicBool::new(true),
+        });
+        let store: Arc<dyn OffsetStore> = Arc::new(crate::offsets::MemoryOffsetStore::default());
+        let served = Arc::clone(&bridge) as Arc<dyn Bridge>;
+        let (addr, _stop) = start_groups(served, Some(store)).await;
+        let one = batch_bytes(&["0123456789"], false);
+        for topic in ["a", "b"] {
+            call(addr, 0, 3, 1, &produce_body(topic, 0, -1, None, &one))
+                .await
+                .unwrap();
+        }
+        // The first partition spends the budget, so the second is answered
+        // from its bounds alone.
+        let fetch = fetch_body_sized(4, &[("a", 0, 0), ("b", 0, 9)], 0, 1, one.len() as i32);
+        let commit = |offset| offset_commit_body(7, "g", -1, "", "b", 0, offset, None);
+        for (waits, fetched, committed) in [
+            (
+                true,
+                ErrorCode::OffsetNotAvailable,
+                ErrorCode::RequestTimedOut,
+            ),
+            (
+                false,
+                ErrorCode::OffsetOutOfRange,
+                ErrorCode::OffsetOutOfRange,
+            ),
+        ] {
+            bridge
+                .waits
+                .store(waits, std::sync::atomic::Ordering::SeqCst);
+            let reply = call(addr, 1, 4, 3, &fetch).await.unwrap();
+            assert_eq!(
+                read_fetch_all(&reply, 4)[1].0,
+                fetched.as_i16(),
+                "a fetch at 9 of 1 record, mark waits: {waits}"
+            );
+            let reply = call(addr, 8, 7, 4, &commit(9)).await.unwrap();
+            assert_eq!(
+                read_offset_commit(&reply, 7),
+                [(0, committed.as_i16())],
+                "a commit of 9 with 1 record, mark waits: {waits}"
+            );
+            let reply = call(addr, 8, 7, 5, &commit(1)).await.unwrap();
+            assert_eq!(read_offset_commit(&reply, 7), [(0, 0)], "at the mark");
+        }
     }
 
     /// `min_bytes` gates the poll (review): above what exists it holds to

@@ -16,6 +16,9 @@
 #   23  the #611 shape: a follower killed, the leader killed, a follower
 #       frozen and thawed                            (kill, pause; data and
 #                                                    control histories)
+#   38  a record left behind by one leader, resent to a later one after a
+#       leader in between, every node killed in turn (v1 range)
+#                                                    (kill; data and control histories)
 #
 # Every scenario asserts its own outcome, and the ones that record histories
 # run both checkers before they pass, so a run fails on a broken assertion or
@@ -27,7 +30,7 @@
 #
 # Environment:
 #   CAMPAIGN_HOURS      how long to run (default 24; fractions allowed)
-#   CAMPAIGN_SCENARIOS  space-separated scenario numbers (default "04 05 06 07 09 14 23")
+#   CAMPAIGN_SCENARIOS  space-separated scenario numbers (default "04 05 06 07 09 14 23 38")
 #   CAMPAIGN_OUT        where runs and the summary go (default: a new temp dir)
 #   CAMPAIGN_MAX_RUNS   stop after this many runs as well (default: no limit)
 #   CAMPAIGN_STOP_ON_FAILURE=1  stop at the first failed run
@@ -42,7 +45,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHAOS="$(cd "$HERE/.." && pwd)"
 
 HOURS="${CAMPAIGN_HOURS:-24}"
-read -r -a WANTED <<< "${CAMPAIGN_SCENARIOS:-04 05 06 07 09 14 23}"
+read -r -a WANTED <<< "${CAMPAIGN_SCENARIOS:-04 05 06 07 09 14 23 38}"
 OUT="${CAMPAIGN_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/vtop-campaign.XXXXXX")}"
 MAX_RUNS="${CAMPAIGN_MAX_RUNS:-0}"
 
@@ -91,7 +94,8 @@ while ((SECONDS < END)); do
   wd="$OUT/runs/$(printf '%05d' "$n")-$name"
   started=$SECONDS
   code=0
-  CHAOS_KEEP=1 CHAOS_WORKDIR="$wd" CHAOS_611_SEED="$seed" bash "$script" > "$wd.log" 2>&1 || code=$?
+  CHAOS_KEEP=1 CHAOS_WORKDIR="$wd" CHAOS_611_SEED="$seed" CHAOS_38_SEED="$seed" \
+    bash "$script" > "$wd.log" 2>&1 || code=$?
   read -r data control kinds <<< "$(verdicts "$wd")"
   case "$code" in
     0) verdict=PASS ;;

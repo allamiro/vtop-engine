@@ -7,6 +7,7 @@
 //! the gap is still covered; sealed-segment transfer remains deferred.
 
 use super::{FollowerLink, InProcessFollower, ReplicaQuorumResult, ReplicaSet};
+use crate::inherited::FencedHistory;
 use crate::memory_budget::{FollowerBudget, FollowerReservation, MemoryBudgetPool};
 use crate::BrokerResult;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -15,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Handle, Runtime};
@@ -1293,6 +1294,21 @@ fn error_message(code: ErrorCode, message: String) -> Message {
     })
 }
 
+/// A leader's mark that no round carries (#727); see
+/// [`ReplicaSet::announce_mark`].
+#[derive(Clone, Debug)]
+struct IdleMark {
+    update: CommittedHwmUpdate,
+    announced: tokio::time::Instant,
+}
+
+/// How often an [`IdleMark`] is sent again while the epoch has no round. A
+/// mark has no answer, and a follower that has lost sight of metadata for a
+/// moment refuses it without a word; on a range nobody writes to nothing else
+/// would tell it. One small frame per follower, and none once a round's mark
+/// is out.
+const IDLE_MARK_REPEAT: Duration = Duration::from_secs(10);
+
 /// Networked RF=N replica set (leader is external).
 pub struct NetworkedReplicaSet {
     runtime: RuntimeBinding,
@@ -1559,6 +1575,8 @@ impl NetworkedReplicaSet {
                 protocol: AtomicU16::new(0),
                 cmd_tx,
                 hwm_tx,
+                idle_mark: Mutex::new(None),
+                fenced: Mutex::new(None),
                 budget: Arc::clone(&budget),
             });
             let driver = FollowerDriver {
@@ -1712,6 +1730,37 @@ impl ReplicaSet for NetworkedReplicaSet {
         }
     }
 
+    /// Kept apart from the rounds' marks, so what bounds those does not change.
+    /// Below `start` lies what the session fence compared; above it only the
+    /// follower's acks count, and they come with rounds.
+    fn announce_mark(&self, update: &CommittedHwmUpdate, start: u64) {
+        let mark = IdleMark {
+            update: capped_mark(update.clone(), Some(start)),
+            announced: tokio::time::Instant::now(),
+        };
+        for follower in &self.followers {
+            *follower
+                .idle_mark
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mark.clone());
+            // Wakes the driver, which picks the mark its session may send.
+            follower.hwm_tx.send_modify(|_| {});
+        }
+    }
+
+    fn follower_histories(&self) -> Vec<FencedHistory> {
+        self.followers
+            .iter()
+            .filter_map(|follower| {
+                follower
+                    .fenced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            })
+            .collect()
+    }
+
     fn follower_links(&self) -> Vec<FollowerLink> {
         self.followers
             .iter()
@@ -1817,6 +1866,13 @@ struct FollowerChannel {
     /// Newest committed high-water mark for this follower; see the construction
     /// site for why this is a cell rather than a queued command.
     hwm_tx: watch::Sender<Option<CommittedHwmUpdate>>,
+    /// The mark announced without a round (#727), for a session fenced at its
+    /// epoch only: see [`ReplicaSet::announce_mark`].
+    idle_mark: Mutex<Option<IdleMark>>,
+    /// What this follower returned from the last session fence it accepted
+    /// (#727). It outlives the session: the follower takes nothing older than
+    /// that epoch any more, connected or not.
+    fenced: Mutex<Option<FencedHistory>>,
     budget: Arc<FollowerBudget>,
 }
 
@@ -1987,7 +2043,28 @@ enum SessionFence {
     /// reconcile against.
     NotRequired,
     /// The follower was fenced at this leader's epoch and history.
-    Reconciled,
+    Reconciled {
+        /// That epoch. A session can outlive it: a leader whose lease lapsed
+        /// and was granted again serves a newer one over the same sessions.
+        epoch: u64,
+        /// Whether both sides had a history to compare, or the follower
+        /// nothing to compare it for.
+        compared: bool,
+    },
+}
+
+impl SessionFence {
+    /// Whether the follower's log was compared with this leader's at `epoch`.
+    fn compared_at(self, epoch: u64) -> bool {
+        self == SessionFence::Reconciled {
+            epoch,
+            compared: true,
+        }
+    }
+
+    fn is_older_than(self, epoch: u64) -> bool {
+        matches!(self, SessionFence::Reconciled { epoch: fenced, .. } if fenced < epoch)
+    }
 }
 
 impl FollowerDriver {
@@ -2064,15 +2141,52 @@ impl FollowerDriver {
     /// cell's value seen. A republished mark is sent again, as it always
     /// was: a follower that refused it (an epoch it had not yet adopted)
     /// gets another chance.
-    fn mark_due(&mut self, sent: Option<(u64, u64)>) -> Option<CommittedHwmUpdate> {
+    ///
+    /// The mark announced without a round (#727) counts too, if this session
+    /// was compared at its epoch; the newer of the two goes out.
+    fn mark_due(
+        &mut self,
+        fence: SessionFence,
+        sent: Option<(u64, u64)>,
+    ) -> Option<CommittedHwmUpdate> {
         let (published, current) = self.hwm_rx.take_published();
-        let current = current?;
-        let update = capped_mark(current, self.channel.mark_cap(&self.tenure_start));
+        let round =
+            current.map(|mark| capped_mark(mark, self.channel.mark_cap(&self.tenure_start)));
+        let idle = self
+            .channel
+            .idle_mark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .map(|mark| mark.update)
+            .filter(|mark| fence.compared_at(mark.fencing_epoch));
+        let update = round
+            .into_iter()
+            .chain(idle)
+            .max_by_key(|mark| (mark.fencing_epoch, mark.committed_high_watermark))?;
         if !published && sent == Some((update.fencing_epoch, update.committed_high_watermark)) {
             None
         } else {
             Some(update)
         }
+    }
+
+    /// The mark announced without a round (#727), while no round of its epoch
+    /// has sent one: from then on this follower hears of every new mark.
+    fn idle_mark_awaited(&self) -> Option<IdleMark> {
+        let idle = self
+            .channel
+            .idle_mark
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        let overtaken = self
+            .hwm_rx
+            .rx
+            .borrow()
+            .as_ref()
+            .is_some_and(|round| round.fencing_epoch >= idle.update.fencing_epoch);
+        (!overtaken).then_some(idle)
     }
 
     /// Open the session with the fence a promotion probe sends (#641; see
@@ -2191,7 +2305,34 @@ impl FollowerDriver {
                         lineage.fencing_epoch
                     );
                 }
-                return Ok((SessionFence::Reconciled, Some(lineage.range)));
+                let compared = !lineage.epoch_starts.is_empty()
+                    && (!response.epoch_starts.is_empty() || response.next_offset == 0);
+                // Before the session sends anything (#727): what an older
+                // session returned must not speak for this follower any more.
+                *self
+                    .channel
+                    .fenced
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(FencedHistory {
+                    node_id: self.config.node_id,
+                    fencing_epoch: lineage.fencing_epoch,
+                    epoch_starts: response
+                        .epoch_starts
+                        .iter()
+                        .map(|entry| crate::fencing_epochs::EpochStart {
+                            epoch: entry.epoch,
+                            start_offset: entry.start_offset,
+                        })
+                        .collect(),
+                    next_offset: response.next_offset,
+                });
+                return Ok((
+                    SessionFence::Reconciled {
+                        epoch: lineage.fencing_epoch,
+                        compared,
+                    },
+                    Some(lineage.range),
+                ));
             }
             Message::ReplicaFenceResponse(response) => format!(
                 "it answered at epoch {} rather than this leader's {}",
@@ -2410,7 +2551,9 @@ impl FollowerDriver {
                     // restarted leader, whose buffer is empty, could never
                     // reach a follower behind the records it fsynced but never
                     // got acknowledged (#599).
-                    if session_fence == SessionFence::Reconciled || self.connector.is_none() {
+                    if matches!(session_fence, SessionFence::Reconciled { .. })
+                        || self.connector.is_none()
+                    {
                         if let Err(outcome) = self
                             .catch_up_from_log(
                                 &mut stream,
@@ -2441,6 +2584,8 @@ impl FollowerDriver {
         // mark until the next one happened to arrive, which on a quiet range
         // may be never.
         let mut mark_sent: Option<(u64, u64)> = None;
+        // When an announced mark is next looked after; see `IDLE_MARK_REPEAT`.
+        let mut idle_due = tokio::time::Instant::now() + IDLE_MARK_REPEAT;
 
         loop {
             // Two reasons an open session ends before it writes anything,
@@ -2453,11 +2598,29 @@ impl FollowerDriver {
                 requeue_inflight(pending, &mut inflight, retransmission);
                 return SessionOutcome::Disconnected;
             }
+            // A range nobody writes to (#727). The announced mark goes out
+            // again, or, if this session was fenced at an older epoch and may
+            // not carry it, the session ends once: the next one is fenced at
+            // this epoch. That also brings this follower's history, which a
+            // leader may be waiting for. Not before the mark has waited a
+            // full interval, by which time a range with traffic has sent a
+            // round, so a new grant costs it no reconnect.
+            let idle = self.idle_mark_awaited();
+            let now = tokio::time::Instant::now();
+            if let Some(idle) = idle.as_ref().filter(|_| idle_due <= now) {
+                idle_due = now + IDLE_MARK_REPEAT;
+                if !session_fence.is_older_than(idle.update.fencing_epoch) {
+                    mark_sent = None;
+                } else if idle.announced + IDLE_MARK_REPEAT <= now {
+                    requeue_inflight(pending, &mut inflight, retransmission);
+                    return SessionOutcome::Disconnected;
+                }
+            }
             // The mark, judged on every pass rather than when it is
             // published (#599): it is capped at what this follower has acked
             // of this leader's records, so a mark held back by the cap goes
             // out on the pass after the ack that lifts it.
-            if let Some(update) = self.mark_due(mark_sent) {
+            if let Some(update) = self.mark_due(session_fence, mark_sent) {
                 let sent = (update.fencing_epoch, update.committed_high_watermark);
                 let frame = WireFrame {
                     request_id: 0,
@@ -2573,6 +2736,7 @@ impl FollowerDriver {
                         std::future::pending::<()>().await;
                     }
                 }
+                _ = tokio::time::sleep_until(idle_due), if idle.is_some() => {}
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         None => {
@@ -4294,6 +4458,8 @@ mod tests {
             protocol: AtomicU16::new(0),
             cmd_tx,
             hwm_tx,
+            idle_mark: Mutex::new(None),
+            fenced: Mutex::new(None),
             budget,
         };
         (channel, cmd_rx)
