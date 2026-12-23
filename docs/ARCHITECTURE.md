@@ -257,8 +257,8 @@ is a real and silent condition.
 (#614):
 
 - **From the ledger** — when the ledger holds a committed batch for the
-  partition (this topic, partition and consumer group) AND the broker reports
-  a committed offset for the group on that partition. The partition resumes
+  partition (this topic, partition and consumer group), except in the two cases
+  below. The partition resumes
   after the highest last offset of the committed batches of the topic's
   current id (the broker's UUID for it, which the progress marker records and
   a recreated topic does not keep), whatever the group's committed offset
@@ -268,9 +268,15 @@ is a real and silent condition.
   which row is newest (#714); a SQLite ledger an earlier release wrote across
   such a step resumes at the lower of the row created last and the row written
   last. A partition whose committed batches are
-  all of another id is a recreated topic and is not resumed from them. The
-  ledger decides, not the group's offset, because the offset commit carries
-  no group generation, so Kafka accepts it from an
+  all of another id is a recreated topic: it is read from the beginning of its
+  log, not from them and not from the group's offset (see below). So is a
+  partition whose committed batches have no id, when a batch of another
+  partition of the topic has another id than the current one: nothing tells
+  which topic they are of. Where every batch of the topic has the current id or
+  none, they are used. An engine that starts while the broker does not give the
+  id resumes after the newest batch, and decides this again with the first id
+  it gets. The ledger decides, not the group's offset, because the offset
+  commit carries no group generation, so Kafka accepts it from an
   engine whose claim on the batch has moved on, and only the ledger's commit
   is fenced. The group's offset is still committed, for lag monitoring, and a
   restart moves it up to the ledger's position when it is behind.
@@ -289,16 +295,33 @@ is a real and silent condition.
   with the highest the rows below are history. A truncation to an offset below
   the oldest row retention kept is not seen. The adapter also reports a
   truncation it sees (`recreated_or_truncated`).
-- **From `Offset::Stored`** — every other partition: a fresh store, no
-  committed batch yet, a group with no committed offset for the partition
-  (deleting a topic deletes its group offsets, and a batch recorded without a
-  topic id cannot tell a recreated topic from the old one), a topic whose
-  committed batches are all of another topic id (it was recreated), or a
-  broker that could not be asked for
-  the group's offsets at startup. librdkafka resolves it from the group's
-  committed offset, or from `auto.offset.reset` when there is none. In the
-  last case the ledger is not consulted for that run, and the protection
-  against a stale engine's commit does not apply to it.
+- **From `Offset::Stored`** — every other partition. librdkafka resolves it
+  from the group's committed offset, or from `auto.offset.reset` when there is
+  none. These are a fresh store, a partition with no committed batch yet, and,
+  only where `auto.offset.reset` is not `latest`:
+  - a group with no committed offset for the partition. The partition is read
+    from the start of its log, and records still in it are archived again.
+    Deleting the group is how an operator asks for that; deleting a topic
+    deletes its group offsets too;
+  - a broker that could not be asked for the group's offset, when no batch of
+    the partition has a topic id: nothing then tells whether the topic was
+    recreated. The protection against a stale engine's commit does not apply to
+    that run.
+
+  Under `latest` both would start at the end of the log and skip what was
+  written while the engine was down, so the ledger is used. That holds while the
+  log still reaches back to the ledger's position: if retention has removed it,
+  Kafka answers out of range, and `latest` goes on at the end of the log.
+
+  Where the ledger is used without an offset of the group to compare it with, the
+  engine first asks where the partition's log ends. If that is below the ledger's
+  position, the topic was recreated or its log was cut short, and the partition is
+  read from its beginning. If the partition's leader does not answer, the
+  partition is not read yet and is asked about again. Each leader is asked by
+  itself and gets a share of the time, so the partitions of the others are read
+  meanwhile. The partition left
+  out is named in a WARN line with the reason and how long it has waited, and
+  counted as `start_deferred`.
 
 While running, the partition list changes in ways a restart never sees, and
 `latest` must not skip what arrived meanwhile (#675):
@@ -323,16 +346,23 @@ While running, the partition list changes in ways a restart never sees, and
   them.
 - **A failed partition lookup**, or a topic answer carrying an error other
   than "unknown topic", serves the topic's last known list.
-- **A deleted and recreated topic** (fewer partitions than before, a topic that
-  lists partitions again after listing none, or an end offset below the
-  position held) is reported, not acted on while the process runs: offsets
-  alone cannot tell a recreate from a truncated log. What the process archives
-  is recorded under the topic's id, asked for again every minute, so the next
-  restart resumes the new topic from its own rows.
-  Where the new log is shorter than the old position, the broker answers out
-  of range and `auto.offset.reset` applies; where it already reaches past it,
-  the records below are skipped without an error, which the warning says. A
-  restart does not read them either, and the coverage audit does not show them:
+- **A deleted and recreated topic** is read from its beginning, whatever the
+  group's offset and `auto.offset.reset` say. The engine tells it by the topic
+  id, which it asks for every minute, and at once when offsets or partitions
+  suggest it (fewer partitions than before, a topic that lists partitions again
+  after listing none, or an end offset below the position held). Offsets alone
+  cannot tell a recreated topic from a truncated log, and a new log that is
+  already longer than the old position answers that position without an error.
+  When the id changed, the engine forgets every position of the old topic,
+  leaves the topic for five seconds so that brokers which have not learned of
+  the new one do not serve the old log, takes a new consumer, asks for the id
+  again, and starts each partition at the first offset its log holds. What it
+  read of the new log before that is recorded under the old id and archived
+  again (a duplicate, never a gap). A range of the old topic that is still in
+  flight is archived and settles without a source commit; one that failed is
+  gone with the topic, and is reported and retired (SUPERSEDED).
+  Without a topic id (a broker before Kafka 2.8, or one that refuses to say) the
+  engine keeps its position, and the records of the new log below it are skipped:
   see [VtopKafkaTopicRecreated](operate/runbooks.md#vtopkafkatopicrecreated).
 
 Each of these logs what happened, what the engine did and what the operator

@@ -884,7 +884,7 @@ tests:
         event: recreated_or_truncated
       exp_annotations:
         summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
-        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. The WARN lines name the topic. If one says that its id changed, the engine reads the new topic from its beginning and there is nothing to do. If none does, and the new log was already past the engine''s old position, the records below that position were skipped without an error, and a restart does not bring them in. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
   - eval_time: 24m
     alertname: VtopKafkaTopicRecreated
@@ -896,7 +896,7 @@ tests:
         event: recreated_or_truncated
       exp_annotations:
         summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
-        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. The WARN lines name the topic. If one says that its id changed, the engine reads the new topic from its beginning and there is nothing to do. If none does, and the new log was already past the engine''s old position, the records below that position were skipped without an error, and a restart does not bring them in. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
   - eval_time: 25m
     alertname: VtopKafkaTopicRecreated
@@ -922,7 +922,7 @@ tests:
         event: recreated_or_truncated
       exp_annotations:
         summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
-        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. The WARN lines name the topic. If one says that its id changed, the engine reads the new topic from its beginning and there is nothing to do. If none does, and the new log was already past the engine''s old position, the records below that position were skipped without an error, and a restart does not bring them in. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
     - exp_labels:
         severity: page
@@ -931,7 +931,7 @@ tests:
         event: recreated_or_truncated
       exp_annotations:
         summary: 'A Kafka topic engine-2:9090 reads was recreated or its log was cut short'
-        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. The WARN lines name the topic. If one says that its id changed, the engine reads the new topic from its beginning and there is nothing to do. If none does, and the new log was already past the engine''s old position, the records below that position were skipped without an error, and a restart does not bring them in. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
   - eval_time: 50m
     alertname: VtopKafkaTopicRecreated
@@ -958,7 +958,7 @@ tests:
         event: recreated_or_truncated
       exp_annotations:
         summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
-        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. The WARN lines name the topic. If one says that its id changed, the engine reads the new topic from its beginning and there is nothing to do. If none does, and the new log was already past the engine''s old position, the records below that position were skipped without an error, and a restart does not bring them in. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
   - eval_time: 45m
     alertname: VtopKafkaTopicRecreated

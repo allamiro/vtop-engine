@@ -45,6 +45,7 @@ type Order = ((i64, u32), u64);
 struct RowRange {
     /// The first 128 bits of its content fingerprint's hash, and the length
     /// that fingerprint covers; 0 and 0 when it has none (`has_content`).
+    /// For Kafka the hash of the topic id, and 0.
     content: u128,
     content_len: u64,
     seconds: i64,
@@ -124,6 +125,73 @@ impl Generation {
     }
 }
 
+/// The incarnations of a Kafka topic a partition's rows were read from, in the
+/// order of their first rows.
+#[derive(Default)]
+struct Incarnations {
+    /// The [`hash128`] of each one's topic id.
+    ids: Vec<u128>,
+    current: usize,
+}
+
+impl Incarnations {
+    /// The incarnation of a row, given the rows created before it. A row
+    /// without an id (written before ids were recorded, or while the broker
+    /// did not give one) counts to the one read then.
+    fn place(&mut self, row: &RowRange) -> u32 {
+        if row.has_content {
+            self.current = match self.ids.iter().position(|id| *id == row.content) {
+                Some(known) => known,
+                None => {
+                    self.ids.push(row.content);
+                    self.ids.len() - 1
+                }
+            };
+        }
+        index(self.current)
+    }
+}
+
+/// The id of the topic a row was read from, if it records one.
+fn topic_id(record: &BatchRecord) -> Option<&str> {
+    match &record.progress_end {
+        ProgressMarker::Kafka { topic_id, .. } => topic_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// Judge each incarnation of a recreated topic's partition by itself, and
+/// where it begins: the offsets of a new topic begin at 0, and a release that
+/// did not start it there went on where it stood in the old one.
+fn audit_incarnations(
+    unit: &Unit,
+    found: BTreeMap<u32, GenerationRows>,
+    topic_id: impl Fn(u32) -> Option<String>,
+) -> Vec<UnitReport> {
+    let mut reports: Vec<UnitReport> = Vec::new();
+    for (number, (rows, _)) in found {
+        let begins = rows.iter().map(|row| row.start).min().unwrap_or(0);
+        let unit = unit.clone().of_topic_id(topic_id(number));
+        let Some(mut report) = audit_unit(unit, rows, &[]) else {
+            continue;
+        };
+        if number > 0 && begins > 0 {
+            let start = Hole {
+                start: 0,
+                end: begins,
+                failed_batches: Vec::new(),
+            };
+            if reports.iter().any(|old| old.committed_through == begins) {
+                report.recreated_hole = Some(start);
+            } else {
+                report.unproven.push(start);
+            }
+        }
+        reports.push(report);
+    }
+    reports
+}
+
 /// The rows as the verdict needs them.
 #[derive(Default)]
 struct RowRanges {
@@ -133,6 +201,8 @@ struct RowRanges {
     stretches: Vec<Stretch>,
     /// The batch ids of the rows a report may name: all but the committed.
     names: Vec<String>,
+    /// The Kafka topic ids the rows name, by their [`hash128`].
+    topic_ids: HashMap<u128, String>,
     read: u64,
 }
 
@@ -156,6 +226,11 @@ impl RowRanges {
                 continue; // an empty read covers nothing
             }
             let (observed, content) = observed(record, &unit);
+            let topic_id = topic_id(record).map(|id| {
+                let hash = hash128(id);
+                self.topic_ids.entry(hash).or_insert_with(|| id.to_owned());
+                hash
+            });
             let name = if committed {
                 0
             } else {
@@ -163,7 +238,10 @@ impl RowRanges {
                 index(self.names.len() - 1)
             };
             let row = RowRange {
-                content: content.map_or(0, |content| hash128(&content.sha256)),
+                content: content
+                    .map(|content| hash128(&content.sha256))
+                    .or(topic_id)
+                    .unwrap_or(0),
                 content_len: content.map_or(0, |content| content.len),
                 seconds: created.0,
                 read_order,
@@ -174,7 +252,7 @@ impl RowRanges {
                 unit: self.unit(unit),
                 name,
                 state: record.state,
-                has_content: content.is_some(),
+                has_content: content.is_some() || topic_id.is_some(),
             };
             self.ranges.push(row);
         }
@@ -200,6 +278,7 @@ impl RowRanges {
             mut ranges,
             mut stretches,
             mut names,
+            topic_ids,
             ..
         } = self;
         let mut units: Vec<(Unit, u32)> = units.into_iter().collect();
@@ -228,6 +307,7 @@ impl RowRanges {
         for (at, (unit, _)) in units.into_iter().enumerate() {
             let at = index(at);
             let mut generation = Generation::default();
+            let mut incarnations = Incarnations::default();
             let mut found: BTreeMap<u32, GenerationRows> = BTreeMap::new();
             loop {
                 // A stretch belongs to the generation its file is in once the
@@ -239,11 +319,10 @@ impl RowRanges {
                             .as_ref()
                             .is_none_or(|stretch| row.order() <= stretch.order)
                 }) {
-                    // Kafka offsets have no generations.
                     let number = if unit.contiguous() {
                         generation.place(&row)
                     } else {
-                        0
+                        incarnations.place(&row)
                     };
                     let (rows, unproven) = found.entry(number).or_default();
                     // A later generation is new content from byte 0, so its
@@ -252,7 +331,7 @@ impl RowRanges {
                     // resumed at the old offset by a release before #564, or
                     // a same-inode replacement resumed there by one before
                     // #578, looks like this).
-                    if number > 0 && row.start > 0 && rows.is_empty() {
+                    if unit.contiguous() && number > 0 && row.start > 0 && rows.is_empty() {
                         unproven.push((0, row.start));
                     }
                     rows.push(Row {
@@ -269,6 +348,12 @@ impl RowRanges {
                 let Some(stretch) = stretch else { break };
                 let (_, unproven) = found.entry(generation.number).or_default();
                 unproven.push((stretch.start, stretch.end));
+            }
+            if !unit.contiguous() && incarnations.ids.len() > 1 {
+                reports.extend(audit_incarnations(&unit, found, |number| {
+                    topic_ids.get(&incarnations.ids[number as usize]).cloned()
+                }));
+                continue;
             }
             for (number, (rows, unproven)) in found {
                 let unit = unit.clone().at_generation(number);
