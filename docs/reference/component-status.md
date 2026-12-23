@@ -105,7 +105,7 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.12.8. "Data-safety bugs" counts the rows of the
+against the register for v0.12.9. "Data-safety bugs" counts the rows of the
 [data-safety register](data-safety-register.md): 24 labelled issues and 7 rows
 found and fixed in pull requests, the most recent found on 2026-12-22 (#1134,
 in the engine's restart position, and #1142, in broker replication and
