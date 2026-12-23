@@ -130,6 +130,35 @@ impl Tail {
     }
 }
 
+/// The two pages a spool's cursor knows it by: its first (#578), and the one
+/// that ends at a position in it (#620).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pages {
+    content: Option<ContentFingerprint>,
+    tail: Option<Tail>,
+}
+
+impl Pages {
+    pub fn new(content: Option<&ContentFingerprint>, tail: Option<&Tail>) -> Self {
+        Self {
+            content: content.cloned(),
+            tail: tail.cloned(),
+        }
+    }
+
+    pub fn set_content(&mut self, content: Option<&ContentFingerprint>) {
+        self.content = content.cloned();
+    }
+
+    pub fn content(&self) -> Option<ContentFingerprint> {
+        self.content.clone()
+    }
+
+    pub fn tail(&self) -> Option<Tail> {
+        self.tail.clone()
+    }
+}
+
 /// Decide whether `read_byte` can still be applied to the file now at the
 /// path.
 ///
