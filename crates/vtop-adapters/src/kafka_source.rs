@@ -4978,6 +4978,33 @@ mod tests {
         }
     }
 
+    /// The same two ranges handed back in two calls, the higher one first:
+    /// two uploads of one partition fail in that order, passes apart. Where
+    /// the first rewind landed is not a commit, so the second must still land
+    /// at its own start; clamped to the first landing, the lower range is
+    /// never read again although no row of it is committed.
+    #[tokio::test]
+    async fn a_lower_range_handed_back_after_a_higher_one_is_read_again() {
+        let marker = |start: i64| ProgressMarker::Kafka {
+            topic: "t".into(),
+            partition: 0,
+            start_offset: start,
+            end_offset: start + 9,
+            consumer_group: "vtop-engine".into(),
+            topic_id: None,
+        };
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        src.known_committed.insert(("t".into(), 0), 20);
+        for start in [40, 30] {
+            src.replay_from_marker(&marker(start)).await.unwrap();
+            assert_eq!(
+                src.read_position(&marker(start)),
+                Some(i128::from(start)),
+                "offsets are committed through 19 only, and the range from {start} was handed back"
+            );
+        }
+    }
+
     /// #614, one engine on its own: a batch whose Kafka commit failed stays
     /// VERIFIED, later batches commit past it, and recovery commits it last.
     /// That commit is superseded - reported as done, so the row is marked
