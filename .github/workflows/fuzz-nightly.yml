@@ -323,7 +323,7 @@ jobs:
   # four of the first six nights cancelled a leg part-way, and a cancelled run
   # has no score at all.
   mutants:
-    name: mutation (${{ matrix.gate && 'gated' || 'report only' }}) ${{ matrix.package }}
+    name: mutation (${{ matrix.gate && 'gated' || 'report only' }}) ${{ matrix.leg || matrix.package }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     if: github.event_name != 'workflow_dispatch' || inputs.mutation
@@ -351,6 +351,35 @@ jobs:
               crates/vtop-adapters/src/continuity.rs=0.91
               crates/vtop-adapters/src/rotated.rs=0.92
               crates/vtop-adapters/src/file_source.rs=0.92
+          # The other two sources. Report only: neither has a gate yet, and
+          # what the Kafka source does against a broker is tested in ci.yml's
+          # kafka-integration job, not here. Without its feature the Kafka
+          # source is not compiled, and every mutant of it would survive. Its
+          # @@N@@ or so mutants took about 33 s each, build and tests, so four jobs
+          # share them.
+          - package: vtop-adapters
+            leg: vtop-adapters-spool
+            files: crates/vtop-adapters/src/syslog_spool_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-0
+            features: kafka
+            shard: 0/4
+            files: crates/vtop-adapters/src/kafka_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-1
+            features: kafka
+            shard: 1/4
+            files: crates/vtop-adapters/src/kafka_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-2
+            features: kafka
+            shard: 2/4
+            files: crates/vtop-adapters/src/kafka_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-3
+            features: kafka
+            shard: 3/4
+            files: crates/vtop-adapters/src/kafka_source.rs
           # Recovery: the ledger's claims, fences and the store's recovery
           # reads. Gated: each file's score after the tests of #729 (fence.rs
           # 36 of 38 = 0.947, sqlite_store.rs 67 of 71 = 0.944, store.rs 13
@@ -364,10 +393,13 @@ jobs:
     env:
       PACKAGE: ${{ matrix.package }}
       FILES: ${{ matrix.files }}
+      FEATURES: ${{ matrix.features }}
+      SHARD: ${{ matrix.shard }}
       GATE: ${{ matrix.gate }}
+      LEG: ${{ matrix.leg || matrix.package }}
       # A pull request that changes this file runs a gated leg in full, so
       # the gate is proven on the PR head; a report-only leg only lists its
-      # mutants there (two hours would prove nothing the listing does not).
+      # mutants there and builds its tests.
       RUN_IN_FULL: ${{ github.event_name != 'pull_request' || matrix.gate != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -378,7 +410,6 @@ jobs:
         with:
           tool: cargo-mutants
       - name: Install librdkafka build dependencies
-        if: env.RUN_IN_FULL == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -386,7 +417,7 @@ jobs:
       - name: Build the --file and --file-min-score arguments
         id: args
         run: |
-          args=""
+          args="${FEATURES:+--features $FEATURES} ${SHARD:+--shard $SHARD}"
           for f in $FILES; do
             test -f "$f" || { echo "::error::$f does not exist; update the mutation scope"; exit 1; }
             args="$args --file $f"
@@ -415,6 +446,10 @@ jobs:
           count=$(wc -l < /tmp/mutants.txt)
           echo "$count mutant(s) in scope for $PACKAGE" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$count" -gt 0
+      # And the tests a mutant has to survive build with the leg's features.
+      - name: Build the leg's tests (pull request)
+        if: env.RUN_IN_FULL != 'true'
+        run: cargo test --package "$PACKAGE" ${FEATURES:+--features "$FEATURES"} --no-run
       - name: Run cargo-mutants
         if: env.RUN_IN_FULL == 'true'
         env:
@@ -440,13 +475,13 @@ jobs:
           else
             python3 scripts/mutants-gate.py --report-only \
               --outcomes mutants.out/outcomes.json \
-              --title "Mutation testing (report only): $PACKAGE" \
+              --title "Mutation testing (report only): $LEG" \
               --summary "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && env.RUN_IN_FULL == 'true'
         with:
-          name: mutants-${{ matrix.package }}-${{ github.run_id }}
+          name: mutants-${{ matrix.leg || matrix.package }}-${{ github.run_id }}
           path: |
             mutants.out/outcomes.json
             mutants.out/missed.txt

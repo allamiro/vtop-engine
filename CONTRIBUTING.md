@@ -152,6 +152,33 @@ before you write rather than after review:
 - **Do not weaken an assertion to make a run pass.** If an assertion is wrong,
   fix the assertion and say why in the commit message.
 
+### Check every source
+
+The engine reads files, whole files, syslog spools and Kafka. They share the
+engine and differ in how they find, reopen and position what they read, so a
+fault found in one is often in another. When you find or fix a fault in how a
+source is read, handed back, bounded or replayed:
+
+- Check it in all four, and say in the pull request for each one whether it has
+  the fault, cannot have it (and why), or was not checked.
+- Give it a row in `crates/vtop-cli/src/engine/tests/source_matrix.rs`, unless
+  one is there. The table runs every source through the same scenarios and
+  compares what became of every line, and what the engine told its operator,
+  with what is declared for that pair. A new source or scenario does not compile
+  until every pair has an answer. A fault that the table has no way to cause
+  gets an entry too, `NotShown`, which says what is missing.
+- A known fault is declared with its exact wrong result. A fix changes that
+  cell in the same pull request; the test fails until it does.
+
+A cell that declares a loss as a known gap records an open fault. It does not
+make the loss acceptable.
+
+`cargo test -p vtop-cli --lib source_matrix` runs files, whole files and
+spools. The Kafka column needs a broker; the top of the file says how to run it.
+The table uses a SQLite ledger and a store in memory. PostgreSQL, a real object
+store and kills at each step are covered by the crash sweep
+([docs/LIVE_CHAOS_VALIDATION.md](docs/LIVE_CHAOS_VALIDATION.md)).
+
 ## Use of generative AI
 
 You are responsible for every line you send, however you produced it.

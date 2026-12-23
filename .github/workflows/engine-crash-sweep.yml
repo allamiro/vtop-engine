@@ -29,6 +29,10 @@ name: engine crash sweep
 #                              each failpoint
 #   sqlite-kafka-enospc        the engine's work directory is a full tmpfs
 #                              while it runs towards each failpoint
+#   sqlite-spool-store-outage  the store outage with a spool: a failed batch
+#                              is handed back to the spool source
+#   sqlite-spool-enospc        the full work directory with a spool
+#   postgres-spool             a spool with its cursor in PostgreSQL
 #   postgres-kafka-host-loss   the kill takes the engine's host (#739): its
 #                              work directory is deleted and a standby with
 #                              a new one recovers on the same PostgreSQL
@@ -56,7 +60,7 @@ on:
         required: false
         default: "50"
       legs:
-        description: "all, or comma-separated legs: sqlite-kafka, postgres-kafka, sqlite-file, sqlite-spool, sqlite-kafka-store-outage, sqlite-kafka-enospc, postgres-kafka-host-loss"
+        description: "all, or comma-separated legs: sqlite-kafka, postgres-kafka, sqlite-file, sqlite-spool, sqlite-kafka-store-outage, sqlite-kafka-enospc, sqlite-spool-store-outage, sqlite-spool-enospc, postgres-spool, postgres-kafka-host-loss"
         required: false
         default: all
   pull_request:
@@ -140,6 +144,9 @@ jobs:
             {"name":"sqlite-spool","backend":"sqlite","source":"syslog_spool","fault":"none","features":"failpoints","primary":false},
             {"name":"sqlite-kafka-store-outage","backend":"sqlite","source":"kafka","fault":"store_outage","features":"failpoints","primary":false},
             {"name":"sqlite-kafka-enospc","backend":"sqlite","source":"kafka","fault":"enospc","features":"failpoints","primary":false},
+            {"name":"sqlite-spool-store-outage","backend":"sqlite","source":"syslog_spool","fault":"store_outage","features":"failpoints","primary":false},
+            {"name":"sqlite-spool-enospc","backend":"sqlite","source":"syslog_spool","fault":"enospc","features":"failpoints","primary":false},
+            {"name":"postgres-spool","backend":"postgres","source":"syslog_spool","fault":"none","features":"failpoints,postgres","primary":false},
             {"name":"postgres-kafka-host-loss","backend":"postgres","source":"kafka","fault":"host_loss","features":"failpoints,postgres","primary":false}
           ]'
           case "$EVENT" in
