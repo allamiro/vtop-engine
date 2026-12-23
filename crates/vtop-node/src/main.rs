@@ -23,6 +23,7 @@ mod promotion;
 #[cfg(test)]
 mod promotion_crash_sweep;
 mod replica_set_watch;
+mod rivals;
 mod tls;
 mod version_report;
 #[cfg(test)]

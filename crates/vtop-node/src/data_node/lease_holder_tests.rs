@@ -154,10 +154,11 @@ impl Candidate {
 
     async fn verdict(&mut self, wanted: impl FnMut(&RoleVerdict) -> bool) -> RoleVerdict {
         let wait = self.verdicts.wait_for(wanted);
-        *tokio::time::timeout(10 * CONFIG.lease_duration, wait)
+        tokio::time::timeout(10 * CONFIG.lease_duration, wait)
             .await
             .expect("the agent decides")
             .expect("the agent runs")
+            .clone()
     }
 
     /// The rival is granted the free lease, and this node's next poll reads it.
@@ -261,7 +262,7 @@ async fn after_a_lost_lease_nobody_fences_at_the_nodes_own_epoch() {
             &broker,
         ))),
     });
-    assert!(node.publisher.complete_promotion(leading, own, None));
+    assert!(node.publisher.complete_promotion(leading, own, None, &[]));
 
     node.metadata.cut_off(true);
     node.deposed().await;

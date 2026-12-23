@@ -31,12 +31,16 @@
 #        new leader's records over its own (undoes #263)
 #   640  a follower files caught-up records under its own adopted epoch
 #        (undoes #648)
+#   inherited  a leader acknowledges a record an older epoch wrote although
+#        another leader may hold a different one there (undoes the fix of the
+#        loss after two failovers, #727). The one live shape that signals
+#        place, so every live run is expected to be flagged
 #
 # The patches never ship: they live here, are applied to a copy, and the
 # build they make runs only under this script.
 #
-# Usage: run.sh <611|641|261|640> [runs]
-#        run.sh --sweep <611|641|261|640>
+# Usage: run.sh <611|641|261|640|inherited> [runs]
+#        run.sh --sweep <611|641|261|640|inherited>
 #
 # Environment:
 #   REINTRODUCE_OUT         where the copy, the build and the runs go
@@ -72,8 +76,9 @@ RUNS="${2:-3}"
 case "$BUG" in
   611 | 641 | 261) DEFAULT_SCENARIOS="23-acked-suffix-failover" ;;
   640) DEFAULT_SCENARIOS="14-candidate-failover 23-acked-suffix-failover" ;;
+  inherited) DEFAULT_SCENARIOS="38-inherited-record" ;;
   *)
-    echo "usage: $0 <611|641|261|640> [runs] | $0 --sweep <611|641|261|640>" >&2
+    echo "usage: $0 <611|641|261|640|inherited> [runs] | $0 --sweep <611|641|261|640|inherited>" >&2
     exit 2
     ;;
 esac
@@ -85,6 +90,8 @@ fi
 read -r -a SCENARIOS <<< "${REINTRODUCE_SCENARIOS:-$DEFAULT_SCENARIOS}"
 read -r -a SEEDS <<< "${REINTRODUCE_SEEDS:-}"
 PATCH="$HERE/$BUG.patch"
+# What the messages call it: an issue number, or a name.
+[[ "$BUG" == inherited ]] && WHAT="the bug \"$BUG\"" || WHAT="#$BUG"
 STALL_MS="${REINTRODUCE_STALL_MS:-15000}"
 [[ "$STALL_MS" =~ ^[0-9]+$ ]] || { echo "REINTRODUCE_STALL_MS must be milliseconds, got '$STALL_MS'" >&2; exit 2; }
 
@@ -131,13 +138,14 @@ if [[ "$MODE" == sweep ]]; then
     261) PREDICTED="rewritten or lost (a diverged replica acknowledged records it does not hold)" ;;
     640) PREDICTED="unavailable (no candidate established after a second failover)" ;;
     641) PREDICTED="rewritten (a deposed leader's records under the new leader's mark), and lost once it leads again" ;;
+    inherited) PREDICTED="lost (a later leader cut an acknowledged record)" ;;
   esac
   # Built first, so a patch that breaks the build is exit 2 and never
   # mistaken for a test failing on the bug.
   (cd "$SRC" && CARGO_TARGET_DIR="$TARGET" cargo test -p vtop-node --bin vtop-node --no-run \
     && CARGO_TARGET_DIR="$TARGET" cargo test -p vtop-broker --test networked_replication --no-run) \
     > "$OUT/build.log" 2>&1 || setup_fail "the patched test build failed; see $OUT/build.log"
-  log "built the tests with #$BUG re-introduced"
+  log "built the tests with $WHAT re-introduced"
   for target in "vtop-node --bin vtop-node promotion_crash_sweep" \
     "vtop-broker --test networked_replication deposed_leader"; do
     read -r -a args <<< "$target"
@@ -162,18 +170,18 @@ try:
 except (OSError, ValueError, KeyError):
     print("-")' "$HISTORIES/$name.verdict.json")"
     log "history $name: $verdict, violations $kinds"
-    printf '{"bug":%s,"mode":"sweep","history":"%s","verdict":"%s","violations":"%s"}\n' \
+    printf '{"bug":"%s","mode":"sweep","history":"%s","verdict":"%s","violations":"%s"}\n' \
       "$BUG" "$name" "$verdict" "$kinds" >> "$SUMMARY"
     [[ "$verdict" == VIOLATED ]] && flagged=$((flagged + 1))
     [[ "$verdict" == error ]] && errors=$((errors + 1))
   done
-  log "the shape of #$BUG predicts: $PREDICTED"
+  log "the shape of $WHAT predicts: $PREDICTED"
   ((errors == 0)) || setup_fail "check_history.py could not read $errors history file(s); see $HISTORIES/*.verdict.json"
   if ((flagged > 0)); then
-    log "DETECTED: check_history.py flagged $flagged of ${#files[@]} history file(s) with #$BUG re-introduced; see $SUMMARY"
+    log "DETECTED: check_history.py flagged $flagged of ${#files[@]} history file(s) with $WHAT re-introduced; see $SUMMARY"
     exit 0
   fi
-  log "MISSED: none of the ${#files[@]} history file(s) with #$BUG re-introduced broke a history rule; see $SUMMARY"
+  log "MISSED: none of the ${#files[@]} history file(s) with $WHAT re-introduced broke a history rule; see $SUMMARY"
   exit 1
 fi
 
@@ -183,7 +191,7 @@ fi
   > "$OUT/build.log" 2>&1 || setup_fail "the patched build failed; see $OUT/build.log"
 NODE_BIN="$TARGET/debug/vtop-node"
 CTL_BIN="$TARGET/debug/vtopctl"
-log "built $NODE_BIN with #$BUG re-introduced"
+log "built $NODE_BIN with $WHAT re-introduced"
 
 # --- the runs ----------------------------------------------------------------
 judge() { # <workdir> — prints "<data verdict> <control verdict> <kinds>"
@@ -228,19 +236,20 @@ for ((i = 1; i <= RUNS; i++)); do
     code=0
     CHAOS_KEEP=1 CHAOS_WORKDIR="$wd" CHAOS_PROFILE=debug \
       CHAOS_VTOP_NODE="$NODE_BIN" CHAOS_VTOPCTL="$CTL_BIN" CHAOS_611_SEED="$seed" \
+      CHAOS_38_SEED="$seed" CHAOS_38_RIVAL=1 \
       bash "$CHAOS/scenarios/$scenario.sh" > "$OUT/run-$i-$scenario.log" 2>&1 || code=$?
     read -r data control kinds <<< "$(judge "$wd")"
     log "run $i $scenario seed=$seed: scenario exit $code, data history $data, control history $control, violations $kinds ($((SECONDS - started))s)"
-    printf '{"bug":%s,"run":%d,"scenario":"%s","seed":%s,"scenario_exit":%d,"data":"%s","control":"%s","violations":"%s","seconds":%d}\n' \
+    printf '{"bug":"%s","run":%d,"scenario":"%s","seed":%s,"scenario_exit":%d,"data":"%s","control":"%s","violations":"%s","seconds":%d}\n' \
       "$BUG" "$i" "$scenario" "$seed" "$code" "$data" "$control" "$kinds" "$((SECONDS - started))" >> "$SUMMARY"
     [[ "$data" == VIOLATED || "$control" == VIOLATED ]] && detected=$((detected + 1))
   done
 done
 
 if ((detected > 0)); then
-  log "DETECTED: the checkers flagged $detected run(s) with #$BUG re-introduced; see $SUMMARY"
+  log "DETECTED: the checkers flagged $detected run(s) with $WHAT re-introduced; see $SUMMARY"
   exit 0
 fi
-log "MISSED: no run with #$BUG re-introduced broke a history rule; see $SUMMARY (a run that \
+log "MISSED: no run with $WHAT re-introduced broke a history rule; see $SUMMARY (a run that \
 skipped never reached the bug's shape; a run whose scenario failed was caught by its own assertion)"
 exit 1

@@ -94,6 +94,15 @@ pub trait Bridge: Send + Sync + 'static {
     fn high_watermark(&self, topic: &str) -> Result<i64, ErrorCode> {
         self.bounds(topic).map(|(_, high_watermark)| high_watermark)
     }
+
+    /// Whether the high watermark is known to be behind what the last leader
+    /// may have shown, so that an offset above it is not out of range, only
+    /// not proven yet (#727). A client told "out of range" moves its position
+    /// and reads records twice or not at all. Ask before [`Self::bounds`]: the
+    /// watermark rises first, then this turns false.
+    fn mark_waits(&self, _topic: &str) -> bool {
+        false
+    }
 }
 
 struct StoredBatch {

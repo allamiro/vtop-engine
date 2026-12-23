@@ -140,9 +140,16 @@
 //! default 5), never one file per swept run. Unset, nothing is written.
 //! `scripts/live-chaos/history/reintroduce/run.sh --sweep` runs this on a
 //! build with a fixed bug re-introduced and requires the checker to flag it.
+//!
+//! # A fourth shape: a resend after two failovers (#727)
+//!
+//! `inherited_record` runs it, with the leader's own broker, since the rule it
+//! tests is the broker's.
 
 // A node is an index into the cluster, `NAMES` and the trace arrays at once.
 #![allow(clippy::needless_range_loop)]
+
+mod inherited_record;
 
 use crate::data_node::{open_segments, FirstSegment};
 use crate::promotion::{
@@ -437,12 +444,16 @@ impl ClientHistory {
 /// Write `outcome`'s client history as `<VTOP_SWEEP_HISTORY_DIR>/<name>.jsonl`.
 /// False, and nothing written, when the variable is unset.
 fn write_history(outcome: &Outcome, name: &str) -> bool {
+    write_rendered(&outcome.history, name)
+}
+
+fn write_rendered(history: &ClientHistory, name: &str) -> bool {
     let Some(dir) = std::env::var_os(HISTORY_DIR).map(PathBuf::from) else {
         return false;
     };
     let path = dir.join(format!("{name}.jsonl"));
     if let Err(error) =
-        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, outcome.history.render()))
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, history.render()))
     {
         panic!(
             "could not write the client history {}: {error}",
@@ -1707,11 +1718,23 @@ fn run(shape: Shape, fault: Fault, setup: &[SimDiskState]) -> Outcome {
 
 /// Every fault the sweep runs for `shape`, derived from its clean run.
 fn faults_for(clean: &Outcome) -> Vec<Fault> {
+    let mut faults = storage_faults(&clean.traces, clean.first_op);
+    for step in 1..=clean.steps {
+        for node in 0..3 {
+            faults.push(Fault::ProcessDeath { node, step });
+        }
+    }
+    faults
+}
+
+/// A crash before every storage operation each node performed from `first_op`
+/// on, and during each of its writes.
+fn storage_faults(traces: &[Vec<vtop_log::sim::TraceEntry>], first_op: [u64; 3]) -> Vec<Fault> {
     let mut faults = Vec::new();
     for node in 0..3 {
-        for entry in clean.traces[node]
+        for entry in traces[node]
             .iter()
-            .filter(|entry| entry.index >= clean.first_op[node])
+            .filter(|entry| entry.index >= first_op[node])
         {
             faults.push(Fault::Storage {
                 node,
@@ -1732,11 +1755,6 @@ fn faults_for(clean: &Outcome) -> Vec<Fault> {
                     });
                 }
             }
-        }
-    }
-    for step in 1..=clean.steps {
-        for node in 0..3 {
-            faults.push(Fault::ProcessDeath { node, step });
         }
     }
     faults
@@ -2111,6 +2129,50 @@ fn reproduction_a_returning_deposed_leader_keeps_its_unacknowledged_suffix_under
         outcome.violations.is_empty(),
         "{}",
         outcome.report(Shape::AckedLeaderStaysDown, &fault)
+    );
+}
+
+/// #727, the acknowledged record a later leader cut. A leads at 1 and puts `r`
+/// on itself, B leads at 2 and puts `x` there, A leads at 3 and `r` is resent.
+/// Without the rule it was acknowledged at once, B's log then counted as newer
+/// than C's, and B led again and cut `r` from C.
+#[test]
+fn reproduction_inherited_record_acknowledged_after_two_failovers_v1() {
+    inherited_record::assert_reproduction(false);
+}
+
+/// The same on a v2 range, where B's marker is in the place of `r` too.
+#[test]
+fn reproduction_inherited_record_acknowledged_after_two_failovers_v2() {
+    inherited_record::assert_reproduction(true);
+}
+
+#[test]
+fn a_crash_at_every_step_of_a_resend_after_two_failovers_loses_no_record_v1() {
+    inherited_record::assert_sweep(false);
+}
+
+#[test]
+fn a_crash_at_every_step_of_a_resend_after_two_failovers_loses_no_record_v2() {
+    inherited_record::assert_sweep(true);
+}
+
+/// NOT WANTED, and written down so that a fix is noticed: an acknowledged
+/// record is lost if the disk of the node that led in between was restored
+/// from a copy older than its term. Its history says that it never wrote, and
+/// nothing tells the leader otherwise. See "Lost replica disk" in
+/// docs/reference/limitations.md. When this test fails, the limit is gone:
+/// change that page.
+#[test]
+fn known_limit_a_disk_restored_from_an_older_copy_still_loses_an_acknowledged_record() {
+    let (lost, log) = inherited_record::a_restored_disk_hides_a_rival();
+    assert!(
+        lost.iter().any(|violation| matches!(
+            violation,
+            Violation::AckedRecordLost { expected, .. } if expected.starts_with("r ")
+        )),
+        "{lost:?}\n{}",
+        log.join("\n")
     );
 }
 

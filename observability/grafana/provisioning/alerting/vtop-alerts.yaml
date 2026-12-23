@@ -464,6 +464,8 @@ groups:
       # After a promotion, fetch is refused until the new epoch's boundary marker is
       # quorum-acknowledged. That should take about one replication round trip; two
       # minutes is many leases' worth, and consumers are being refused meanwhile (#561).
+      # On a v1 range, which has no marker, reads can stop at the known mark after two
+      # leader changes, until somebody writes (#727).
       - uid: vtop-boundary-pending
         title: Promotion boundary stuck
         condition: C
@@ -512,9 +514,11 @@ groups:
         annotations:
           summary: "A promoted leader cannot establish its boundary"
           description: >-
-            Range {{ $labels.range }} of {{ $labels.topic }} has refused fetch for two minutes because its
-            promotion boundary is not quorum-acknowledged. Check that a majority of followers is
-            connected.
+            Range {{ $labels.range }} of {{ $labels.topic }} has refused reads, or on a v1 range the reads
+            of its newest records, for two minutes, because its promotion boundary is not proven.
+            First check that a majority of followers is connected. If it is, one new record written
+            to the topic ends the wait; the leader's log says whether the return of a node
+            (rival_node) does too. No record is lost.
           runbook_url: "https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#replication-health"
 
       # A metadata leader that a quorum has not acknowledged for ten seconds is

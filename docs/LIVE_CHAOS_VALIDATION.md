@@ -147,6 +147,7 @@ checks is a gate that silently stops working.
 | `35-wedged-range` | The seven-day soak's wedge (#727) on three candidates at a 3 s lease: one follower is stopped, the mark a full disk leaves (`fencing-epochs.broken`) is planted in its directory, and it is started again; then the leader is `SIGKILL`ed and stays down. The replica that is left can prove its own records and nobody else's, so no candidate may lead, for `CHAOS_WEDGE_SECONDS` (120). Then the killed node is started again as a plain follower, which never campaigns, so only the candidate that was waiting can take the range. | The restarted follower reports its broken history on `/metrics`. While nobody can lead: no candidate claims the range, its epoch moves by at most 4, and 2 more after 5 minutes, 10 more, 20, 40 and then every hour (before the fix it moved about once every two lease lifetimes for as long as it lasted, 87,000 times in the soak), the healthy replica's epoch history stays whole, its refused promotions keep being counted, and `vtop_broker_campaign_withheld` is 1. Within `CHAOS_WEDGE_RECOVERY_SECONDS` (30) of the killed node's start the waiting candidate leads, takes a quorum produce, and serves every acknowledged record; both history checkers pass. The metadata nodes' resident memory is logged, not judged, and the size of a metadata snapshot is not checked: the run is too short for one to be taken. |
 | `36-meta-memory-plateau` | A cluster whose metadata plane does nothing but renew leases (#727): three voters, and four data nodes that each lead one range and renew its lease every 10 ms, until `CHAOS_PLATEAU_COMMANDS` (100,000) have been committed after the table of recent request ids is full, for at most `CHAOS_PLATEAU_SECONDS` (3,600). Needs a release build to get there in time. An hour of the seven-day soak's idle command traffic passes in under half a minute. Skips (exit 77) unless `CHAOS_SCENARIOS` names it or `CHAOS_PLATEAU_COMMANDS` is set, because of its length. | From the first snapshot after that table holds its 65,536 entries, a line fitted to each voter's resident memory rises by less than `CHAOS_PLATEAU_KIB_PER_10K` (1,024) KiB for every 10,000 commands committed. The largest single step is reported, with whether the voter took a snapshot in it. A run too short to judge fails. The whole series is logged and kept in `logs/meta-rss.tsv`. |
 | `37-meta-leader-diskfull` | Each metadata voter writes to a tmpfs of its own, and the leader's is filled to the last byte (#727) | The leader's process ends by itself, and its log names the cause and what to do; the other two voters elect a leader and commit; the same node, started again on the same directory once it has room, catches up with no repair. |
+| `38-inherited-record` | The order of leader changes behind an acknowledged-record loss (#727, Raft's figure 8), on three candidates and a v1 range, placed with `SIGKILL` alone. A leads and dies with a record r nobody else has. B leads with C's vote and dies with a record x at the same offset, which nobody else has. A leads again, with C, and r is sent again. `CHAOS_38_SEED` leaves x out in one run of four (`CHAOS_38_RIVAL` decides it instead). | While B may hold another record there: r is refused, retryably; `vtop_broker_boundary_pending` is 1 and the node stays ready; a reader gets what is below the mark and is then refused, not told that the log ends. One new record ends that, or, without x, B's return alone with nothing new written. Every acknowledged record then survives A's death and return, and reads back byte-exact; who led and every read are recorded, and both history checkers pass. If r is acknowledged at once, B is made to lead and the history is judged before the scenario fails. When a kill did not leave the logs as described, the scenario says which and exits 77 (SKIP). |
 | `29-leader-ahead-after-full-restart` | A whole replica set killed at once and restarted over a PLAINTEXT plane, on a range in the default (v1) format (#599): after a shared prefix both followers are `SIGKILL`ed, the leader alone appends and fsyncs one batch no quorum can acknowledge (the client is told `quorum not reached`), then the leader is `SIGKILL`ed and all three nodes restart, so the leader's log is strictly longer than both followers' and its retransmission buffer is empty. `CHAOS_AHEAD_SHARED`, `CHAOS_AHEAD_LEADER_ONLY` and `CHAOS_AHEAD_AFTER` (defaults 1,000, 100 and 1,000) size the three stretches and `CHAOS_AHEAD_RECOVERY_SECONDS` (default 60) bounds the wait. | A quorum produce succeeds within the bound with no operator action; every record, the batch only the leader held included, reads back byte-exact and in order; both followers' committed offset equals the whole log; all three sealed segments pass `vtopctl segment verify`. |
 
 Scenario 07 skews a Raft **voter**. Skew on a lease **proposer** (a data node)
@@ -525,7 +526,7 @@ The checker's own tests (`test_check_history.py`, run in the live-chaos job
 before the scenarios) build histories by hand, clean ones and ones shaped like
 #611, #261 and #641, and pin the verdict on each.
 
-Scenarios 04, 09, 14 and 23 record and check data-plane histories.
+Scenarios 04, 09, 14, 23 and 38 record and check data-plane histories.
 
 ### Who led: control-plane histories
 
@@ -573,7 +574,7 @@ revocation of a live lease is not modelled; no scenario does either.
 `stale_leader` compares a data node's deadline with the recorder's clock,
 which is sound on one host and not across hosts with skewed clocks.
 
-Scenarios 14 and 23 record the control plane from the moment the candidates
+Scenarios 14, 23 and 38 record the control plane from the moment the candidates
 start. In 23, should the candidate that lacks acknowledged records lead after
 all, the scenario reads what it serves into the history and runs the
 checkers before it fails, so the history is the first to judge the run.
@@ -596,6 +597,7 @@ change that moves a hunk fails there and not on the day someone runs them.
 | #641 | #649: a returning deposed leader's sessions open unfenced |
 | #261 | #263: a diverged replica is not reconciled at the fence, and acks the new leader's records over its own |
 | #640 | #648: a follower files caught-up records under its own adopted epoch |
+| `inherited` | #1142: a leader acknowledges a record an older epoch wrote although another leader may hold a different one there |
 
 **Deterministic runs (`run.sh --sweep <bug>`).** The shapes need a replica
 that has not learned a commit mark, a deposed leader returning with records
@@ -609,7 +611,10 @@ runs as client histories in the format `check_history.py` reads:
   storage operation and the death of every node after every step of the #611
   sequence. It writes its three runs with no fault, its reproductions and
   second-failover guard, and the first five failing runs of each full sweep
-  (`VTOP_SWEEP_HISTORY_FAILING`), never one file per swept run.
+  (`VTOP_SWEEP_HISTORY_FAILING`), never one file per swept run. A second
+  shape, `promotion_crash_sweep/inherited_record.rs`, runs the two failovers
+  of the `inherited` bug with the node's real broker as the leader, on a v1
+  and a v2 range.
 - The loopback tests of a returning deposed leader (in
   `crates/vtop-broker/tests/networked_replication.rs`). A leader drives two
   followers through the real `NetworkedReplicaSet` over local TLS; one
@@ -630,7 +635,7 @@ high-water mark, the final leader's last. A run in which no leader finished
 ends with an `unserved` read. `check_history.py` judges each file, and
 `run.sh` exits 0 when it flags any. The tests' own assertions fail on a
 patched build too; that is not the verdict. On the fixed code, `ci.yml` runs
-the same tests with the variable set and requires all nine histories they
+the same tests with the variable set and requires all eleven histories they
 write to be valid.
 
 What the deterministic runs showed, on 2026-12-22 (main at `61e6483d` with
@@ -663,6 +668,14 @@ that history is flagged in 30 of 30 runs with #641 put back and in none
 without it. #261 no longer shows in the same two timings, nor in the no-fault
 outvoted run; which change covers it there was not examined.
 
+`inherited` followed on 2026-12-22, in the
+[run](https://github.com/allamiro/vtop-engine/actions/runs/51170124165) that
+tested its fix: 6 of 15 histories flagged, all `lost`. They are the v1
+reproduction and the first five failing runs of the v1 shape. The v2 shape stays
+valid with this patch, because there the new leader's marker reaches a majority
+before the resend is answered; the v2 loss is held by a broker test instead,
+`v2_what_was_acknowledged_survives_the_rival`.
+
 What this does not show. These are not live processes. The sweep runs the
 real replica code on simulated disks with the network as in-process calls,
 and models the leader's write path, its session fence, the promotion probe
@@ -676,7 +689,8 @@ bug, not a campaign.
 
 **Live runs (`run.sh <bug> [runs]`).** The live mode builds `vtop-node` and
 `vtopctl` from the patched copy, runs the scenarios that can reach the bug's
-shape (23 for all four, and 14 for #640), and runs both checkers over each
+shape (23 for the four numbered bugs, 14 for #640 as well, and 38 for
+`inherited`), and runs both checkers over each
 run's histories whatever the scenario's own verdict. On 2026-11-22 (debug
 builds, in a two-CPU Linux container) **no live run reached a bug's shape**:
 
@@ -687,7 +701,14 @@ builds, in a two-CPU Linux container) **no live run reached a bug's shape**:
 | #261 | 12 of scenario 23 | As #641: the diverged suffix the patch leaves unreconciled never existed. |
 | #640 | 3 each of scenarios 14 and 23 | Every run passed. The shape needs a follower to catch up records an older epoch wrote after adopting a newer one, then a second failover; neither scenario produces that sequence. With `--stall-ms`, the control checker would report the stall it causes. |
 
-Reaching the shapes live would take a scenario that holds a follower's
+`inherited` is the first bug a live run reached, because scenario 38 places the
+leader changes instead of waiting for them. On 2026-12-22, in one
+[run](https://github.com/allamiro/vtop-engine/actions/runs/51170124165) on a
+GitHub-hosted runner with debug builds: with the bug put back, 3 of 3 runs were
+flagged `lost`; on the fixed build, scenario 38 passed 20 of 20 runs with seeds
+0 to 19, 15 with the second record at the offset and 5 without, and skipped none.
+
+Reaching the shapes of the other four live would take a scenario that holds a follower's
 commit marks back while the leader acknowledges (a delivery shim on the
 replica plane, for #611), one that returns the deposed leader with an
 in-flight suffix on purpose rather than by timing (#641, #261), and two
@@ -698,7 +719,7 @@ runs the live mode many times.
 
 `scripts/live-chaos/history/campaign.sh` runs the scenarios that hold a
 nemesis (04 and 09 kill, 05 fills a disk, 06 partitions, 07 skews a clock,
-14 kills, 23 kills and freezes) one after another with a fresh seed each,
+14 and 38 kill, 23 kills and freezes) one after another with a fresh seed each,
 until `CAMPAIGN_HOURS` (default 24) is up. Each run is judged by its own
 assertions and, where it records histories, by both checkers; the campaign
 writes one line per run to `runs.jsonl` and a `summary.json`, keeps the work

@@ -107,16 +107,16 @@ against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
 against the register on 2026-12-22, and A3's engine soak against #726 on
 2026-12-21. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 7 rows
+[data-safety register](data-safety-register.md): 24 labelled issues and 8 rows
 found and fixed in pull requests, the most recent found on 2026-12-22 (#1091,
-in promotion, and #1134, in the engine's restart position, each fixed in part);
+in promotion, and #1134, in the engine's restart position, each fixed in part,
+and #1142, in broker replication and promotion);
 before them, #1030 on 2026-12-08 (in the file
 source) and #937 and #957 on 2026-11-23. Every one is fixed, two in part: with
 #1091 a replica that holds some records again still counts in an election, and
 with #1134 a PostgreSQL ledger that an earlier release wrote across a clock step
-is found by a query, not read safely. One more was
-found on 2026-12-22 and is not fixed yet, so it is not in these counts (an
-acknowledged record after repeated leader changes, in `limitations.md`). A
+is found by a query, not read safely. #1142 is fixed unless a replica's disk was
+replaced or restored from an older copy. A
 component's are listed on its *Data-safety bugs*
 line, and they hold its *Open criteria* open only through A1, the quiet period
 counted from the most recent of them. An *Open criteria* line names only open
@@ -253,8 +253,8 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had four data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
-- **Open criteria:** A1, as for the engine (its own most recent, PR #1091, was found on 2026-12-22); a replica that holds some records again still counts in an election, so a lost or restored disk is covered only in part (`limitations.md`); an acknowledged record can be lost after repeated leader changes (`limitations.md`; a fix is in work, and no scenario of the campaign reaches it); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
-- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, #1091 found in a pull request and fixed in part. A fifth, the acknowledged record above, was found on 2026-12-22 and is not fixed yet; it enters the register with the pull request that fixes it.
+- **Open criteria:** A1, as for the engine (its own two most recent, PR #1091 and the loss after repeated leader changes, were found on 2026-12-22); a replica that holds some records again still counts in an election, so a lost or restored disk is covered only in part, and the fix for repeated leader changes (not in a release yet) does not cover it either (`limitations.md`); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
+- **Data-safety bugs:** five: #449, #611 and #641 labelled and fixed, #1091 found in a pull request and fixed in part, and #1142 found and fixed in a pull request, unless a replica's disk was replaced or restored from an older copy.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)

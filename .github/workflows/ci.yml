@@ -576,8 +576,8 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      # The patches that put back #611, #641, #261 and #640 for
-      # reintroduce/run.sh (#728) are applied by context to files that keep
+      # The patches that put back #611, #641, #261, #640 and the loss after two
+      # failovers (#727) for reintroduce/run.sh (#728) are applied by context to files that keep
       # changing. A change that moves a hunk fails here, not on the day
       # someone runs the re-introduction.
       - name: The re-introduction patches still apply
@@ -619,11 +619,11 @@ jobs:
             promotion_crash_sweep::a_second_failover
           cargo test --locked -p vtop-broker --test networked_replication deposed_leader
           histories=("$VTOP_SWEEP_HISTORY_DIR"/*.jsonl)
-          # Three shapes with no fault, two reproductions, the second
+          # Three shapes with no fault, four reproductions, the second
           # failover, and the deposed leader's return: to its successor
           # in two timings, and to a later one.
-          if [[ "${#histories[@]}" -ne 9 || ! -e "${histories[0]}" ]]; then
-            echo "::error::expected 9 client histories, found ${#histories[@]}: ${histories[*]}"
+          if [[ "${#histories[@]}" -ne 11 || ! -e "${histories[0]}" ]]; then
+            echo "::error::expected 11 client histories, found ${#histories[@]}: ${histories[*]}"
             exit 1
           fi
           for history in "${histories[@]}"; do

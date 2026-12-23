@@ -168,6 +168,7 @@ not keep publishing the follower lag it saw at the instant of the failover.
 | `vtop_broker_held_fencing_epoch{topic,range}` | gauge | Epoch this process was granted as leaseholder. |
 | `vtop_broker_meta_fencing_epoch{topic,range}` | gauge | Latest metadata-committed epoch observed. |
 | `vtop_broker_lease_active{topic,range}` | gauge | 1 while *this* broker holds the live lease (metadata epoch equals its granted epoch), 0 once fenced or stolen. `VtopRangeWithoutLeader` pages when no replica of a range reports 1 (#727). |
+| `vtop_broker_boundary_pending{topic,range}` | gauge | 1 while a new leader may not show all it holds yet (leader only). On a v2 range its epoch's marker is not on a majority, and every read is refused. On a v1 range a leader in between may hold another record at the same offset (#727): reads are served up to `vtop_broker_cluster_committed_offset` and refused from there, and a new record on the range ends it. `/readyz` stays 200 in that case, so that the record can reach the node. The rule *Promotion boundary stuck* fires after 2 minutes. |
 | `vtop_broker_follower_durable_offset{follower}` | gauge | Per-follower acknowledged offset (leader only). |
 | `vtop_broker_follower_below_catch_up_horizon{follower}` | gauge | 1 while the follower is durable only below the leader's log start, so the leader cannot catch it up from its log and it needs a rebuild (leader only, #881). |
 | `vtop_broker_follower_lag_records{follower}` | gauge | Records each follower trails the leader by. |

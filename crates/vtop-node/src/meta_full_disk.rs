@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use uuid::Uuid;
+use vtop_broker::inherited::Rival;
 use vtop_log::env::{DirEntryInfo, Env, OpenMode, RealStorage, Storage, StorageFile};
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::{
@@ -564,7 +565,7 @@ impl Published {
 }
 
 impl LeasePublisher for Published {
-    fn promote(&self, fencing_epoch: u64, _committed_offset: Option<u64>) {
+    fn promote(&self, fencing_epoch: u64, _: Option<u64>, _: &[Rival]) {
         *self.0.lock().unwrap() = Some(fencing_epoch);
     }
 
