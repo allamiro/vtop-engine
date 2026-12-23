@@ -92,14 +92,19 @@ USE_CASES: tuple[UseCase, ...] = (
     UseCase(
         "a", "Kafka topic to object storage",
         "How fast, and at what cost in CPU and store requests, does each tool move one pre-loaded Kafka topic into "
-        "the same bucket? Each tool's \"committed\" means something different, so only the work done is compared.",
+        "the same bucket, and how soon does a new record arrive there? Each tool's \"committed\" means something "
+        "different, so it is shown beside the time to the store, never as one figure.",
         (SummaryChart("summary-a-throughput", "(a) Drain throughput",
                       "Records and bytes of the source that are in the store when the backlog is drained.",
                       "archive", ("records", "mib")),
          SummaryChart("summary-a-cost", "(a) CPU and store requests per GiB archived",
                       "CPU-seconds from the tool container's cgroup counters; PUT and GET from the store's own "
                       "request counters. VTOP reads objects back by design.",
-                      "archive", ("cpu", "put", "get")))),
+                      "archive", ("cpu", "put", "get")),
+         SummaryChart("summary-a-latency", "(a) Time until a record is in the store",
+                      "A producer at half the slowest tool's median drain rate; p99 per record, two clocks: visible "
+                      "in the store, and committed at the source.",
+                      "archive", ("visible", "committed")))),
     UseCase(
         "b", "Files and a syslog spool to object storage",
         "How fast, and at what cost, does each tool drain a backlog of rotated, seeded RFC 5424 files into the "
@@ -139,8 +144,8 @@ USE_CASES: tuple[UseCase, ...] = (
         "speed: a tool that never reads back cannot notice a read-path corruption, and no ranking of speed is "
         "drawn from it.",
         (SummaryChart("summary-e-fault", "(e) A corrupted read-back",
-                      "The tap flips one bit in one read-back in ten. Corrupt objects the source cursor moved "
-                      "past; zero means every one was noticed first.", "archive", ("past",)),
+                      "The tap flips one bit in one read-back in {fault_one_in}. Corrupt objects the source cursor "
+                      "moved past; zero means every one was noticed first.", "archive", ("past",)),
          SummaryChart("summary-e-readback-cost", "(e) What reading back costs",
                       "GET requests per GiB archived: the extra requests of a tool that reads objects back.",
                       "archive", ("get",)))),
@@ -340,8 +345,10 @@ def source_line(m: Measured, doc_dir: str) -> str:
             f"VTOP `{str(c.get('vtop_commit'))[:12]}`{creport.harness_note(m.env)}.")
 
 
-def chart_spec(chart: SummaryChart, m: Measured) -> creport.Chart:
-    return creport.Chart(chart.name, chart.title, chart.subtitle,
+def chart_spec(chart: SummaryChart, m: Measured, parts: Sequence[Measured]) -> creport.Chart:
+    """The chart to draw from `m`; its subtitle takes the numbers the plans of the runs behind it (`parts`) say."""
+    return creport.Chart(chart.name, chart.title,
+                         creport.fill_params(chart.subtitle, [part.env["plan"] for part in parts]),
                          tuple(metric_of(m.spec, metric_id) for metric_id in chart.metrics))
 
 
@@ -462,16 +469,16 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
         for chart in case.charts:
             m = drawn_from.get(chart.name)
             if m is None:
-                parts += [f"### {chart.title}", "", chart.subtitle, "",
+                parts += [f"### {chart.title}", "", creport.fill_params(chart.subtitle, []), "",
                           f"{NOT_MEASURED.capitalize()}: no committed `{chart.kind}` run yet. Every cell below is "
                           "empty until one is committed; nothing is drawn and no number is implied.", "",
                           unmeasured_table(chart.kind, chart.metrics, reg), ""]
                 continue
-            drawn = chart_spec(chart, m)
+            drawn = chart_spec(chart, m, sources[chart.name])
             written += creport.draw_chart(plt, drawn, m.rows, m.spec.kind, m.systems, m.profiles, m.names,
                                           m.spec.group_label, m.footer, img_dir)
             image = os.path.relpath(os.path.join(img_dir, f"{chart.name}.png"), doc_dir)
-            parts += [f"### {chart.title}", "", chart.subtitle, "", f"![{chart.title}]({image})", ""]
+            parts += [f"### {chart.title}", "", drawn.subtitle, "", f"![{chart.title}]({image})", ""]
             for part in sources[chart.name]:
                 parts += [source_line(part, doc_dir), ""]
             for metric in drawn.metrics:

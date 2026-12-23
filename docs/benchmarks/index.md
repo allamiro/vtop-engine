@@ -16,6 +16,9 @@
 - [AWS plan, v0.11.0](aws-v0.11.0.md): the plan for the AWS round, the method and the
   limits of each benchmark, and what each result was to close. The round ran on
   v0.11.1, and its results are in [AWS results, v0.11.1](aws-v0.11.1.md).
+- [AWS results, v0.12.7](aws-v0.12.7.md): files, a syslog spool and a Kafka topic to
+  object storage, against Vector, Fluent Bit and Kafka Connect: drain rates, latency,
+  crashes, rotation and a corrupted read-back.
 - [Egress transport research](../EGRESS_TRANSPORT_RESEARCH.md): the upload
   path on long, lossy and policed links.
 - [Throughput research](../THROUGHPUT_RESEARCH.md): what the per-stage

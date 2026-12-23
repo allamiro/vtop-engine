@@ -123,7 +123,8 @@ so the tap's flipped GET reaches it. Its hosted run
 ([48893502204](https://github.com/allamiro/vtop-engine/actions/runs/48893502204), 100,000 records, the tap selecting
 one object in five) reached VTOP's read-back verification: 14 of 14 flipped data objects failed their batch on the
 read-back check, and 0 were committed past. That run is a correctness check on a hosted runner, not a committed
-result; the run on a dedicated AWS host is planned for January.
+result; the run on a dedicated AWS host followed in December, on v0.12.7
+([AWS results, v0.12.7](aws-v0.12.7.md#746-kafka-topic-to-object-storage-a-corrupted-read-back)).
 
 ### #747 upload over a policed link
 
@@ -140,19 +141,23 @@ No tool had a mismatched object. This is the policed cell only, run once.
 
 ### #748 files and a syslog spool to object storage
 
-[Crash](spool-comparison-crash.md) (run `spool-hosted-crash-v0111`) and
-[rotation](spool-comparison-rotation.md) (run `spool-hosted-rotation-v0111`).
+Runs `spool-hosted-crash-v0111` ([data](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/spool_compare/results/spool-hosted-crash-v0111)) and
+`spool-hosted-rotation-v0111` ([data](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/spool_compare/results/spool-hosted-rotation-v0111)).
+Every figure below is from these two. The same cells were measured again on v0.12.7, and the generated pages,
+[crash](spool-comparison-crash.md) and [rotation](spool-comparison-rotation.md), now draw those later runs
+([AWS results, v0.12.7](aws-v0.12.7.md#748-files-and-a-syslog-spool-crash-and-rotation)).
 
 **VTOP:** 0 lines lost, 0 torn and 0 orphan objects in every counted row, and no duplicates under any kill.
 
 **Finding (at-least-once, not a loss).** In the stopped-while-rotating cell, VTOP re-archived 2,031 already-committed
 lines per run (6,093 over three runs), with both rename and copytruncate rotation. Those bytes had moved to a
 rotated name while VTOP was down. Its object key includes the file path, so it archived them again rather than
-recognising them. The fix would be file identity that follows a rotation.
+recognising them. The fix would be file identity that follows a rotation. (v0.12.0 has it: #977, #980 and #984.)
 
 **Harness gap.** VTOP's crash-K2 cell did not run: in two of three runs no K2 kill fired, and in the third only one
 of three did. The S3 tap counts VTOP's bucket-create request, which gets a 409, as the first PUT, so a kill timed on
-the first successful PUT never lands. The cell needs a harness fix and a re-run.
+the first successful PUT never lands. The cell needs a harness fix and a re-run. (Both followed; the re-run is the
+one on v0.12.7.)
 
 **The other tools:**
 - Fluent Bit lost 44,825 lines across 9 crash runs.
@@ -213,8 +218,8 @@ after the round; the results above are unchanged, and a fix that changes a measu
 
 - The #746 verify-fault cell cannot exercise VTOP's checksum verification (above). Fixed in the harness: a tool the
   tap saw issue no object GET is now a `refused` row with the reason, not a "committed past" score. The
-  `verify-readback` cell (#1043) is the fault VTOP's checksum path sees; its run on a dedicated AWS host is planned
-  for January (above).
+  `verify-readback` cell (#1043) is the fault VTOP's checksum path sees; its run on a dedicated AWS host is in
+  [AWS results, v0.12.7](aws-v0.12.7.md).
 - In #597, the "p99 30 s before" column for VTOP tracks the fault's outage, about 12 s to 39 s, while its steady
   gap is about 30 ms. That column appears to include records acknowledged after the fault. It did: "before" was
   selected by each record's due time, and VTOP, acknowledging about 4,250 of the offered 5,000 records/s in the
@@ -223,7 +228,7 @@ after the round; the results above are unchanged, and a fix that changes a measu
   window closed. Needs a re-run; the offered rate above VTOP's capacity is a separate
   matrix decision.
 - In #748, crash-K2 never fires on VTOP: the bucket-create 409 is counted as a PUT. Fixed in the harness: the tap
-  counts object PUTs only. VTOP's crash-K2 cell needs a re-run.
+  counts object PUTs only. VTOP's crash-K2 cell ran again on v0.12.7 ([results](aws-v0.12.7.md)).
 - The #596 and #597 `environment.json` label says "Docker Desktop" on a native Linux Docker Engine. Fixed: the
   label is what Docker names its platform.
 - The overlay runs record the harness commit as `vtop_commit`. Fixed: `vtop_commit` is the engine's commit (or
@@ -241,8 +246,8 @@ after the round; the results above are unchanged, and a fix that changes a measu
 | [#597](https://github.com/allamiro/vtop-engine/issues/597) failover | Open: closed when #983 (the harness's cell matrix and `matched-timeouts` profile) merged on 2026-12-08, although #983 said it did not close it, and [reopened on 2026-12-11](https://github.com/allamiro/vtop-engine/issues/597#issuecomment-7638135105). Its run on a v0.12.0 release is in the January AWS round. This round: zero loss in all 30 failovers, but only three of the issue's faults, five repetitions, `defaults` only |
 | [#599](https://github.com/allamiro/vtop-engine/issues/599) whole-replica-set crash | Closed on 2026-12-08 by the maintainer's decision, on this round's evidence: 30 ok crashes per configuration, the per-crash CSV and the generated page and chart |
 | [#596](https://github.com/allamiro/vtop-engine/issues/596) throughput and latency | Open: the run was interrupted, and the issue's full matrix was not run |
-| [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run |
-| [#748](https://github.com/allamiro/vtop-engine/issues/748) | Open: closed on 2026-12-08 by mistake, by a closing keyword in the squash message of #980 (a file renamed while the engine runs resumes at its committed end), which said it did not close it, and [reopened on 2026-12-11](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7638133286). This round ran its correctness plan only; `drain`, `live` and the full plan were not run. Its closing condition, an AWS re-run against a v0.12.0 release ([comment of 2026-12-08](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7516486236)), is in the January AWS round |
+| [#746](https://github.com/allamiro/vtop-engine/issues/746), [#747](https://github.com/allamiro/vtop-engine/issues/747), [#744](https://github.com/allamiro/vtop-engine/issues/744) | Open: correctness plans only; `drain`, `live` and the full plans were not run. #746's `drain` and `live` ran later, [on v0.12.7](aws-v0.12.7.md) |
+| [#748](https://github.com/allamiro/vtop-engine/issues/748) | Open: closed on 2026-12-08 by mistake, by a closing keyword in the squash message of #980 (a file renamed while the engine runs resumes at its committed end), which said it did not close it, and [reopened on 2026-12-11](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7638133286). This round ran its correctness plan only; `drain`, `live` and the full plan were not run. Its closing condition, an AWS re-run against a v0.12.0 release ([comment of 2026-12-08](https://github.com/allamiro/vtop-engine/issues/748#issuecomment-7516486236)), ran in December [on v0.12.7](aws-v0.12.7.md) |
 | [#600](https://github.com/allamiro/vtop-engine/issues/600) charts and report | Closed on 2026-12-08: this round's crash, failover and cross-product pages are generated and drift-checked, and the refusals are tested. #596's run is not drawn, which belongs to #596 |
 | [#726](https://github.com/allamiro/vtop-engine/issues/726) soak | Closed later: the v0.11.1 soak ended on 2026-11-26 and did not pass (see [above](#722-and-726)); a new one, on v0.12.0-rc.3, passed on 2026-12-14 and closed the issue |
 | #923 stuck leader | Confirmed on v0.11.1 (already merged) |

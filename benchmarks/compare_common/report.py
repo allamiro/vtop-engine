@@ -27,6 +27,7 @@ timestamps in metadata).
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
@@ -59,7 +60,7 @@ class Metric(NamedTuple):
 class Chart(NamedTuple):
     name: str  # file stem
     title: str
-    subtitle: str
+    subtitle: str  # `{name}` stands for the run's own plan parameter (`fill_params`)
     metrics: tuple[Metric, ...]  # one panel each
 
 
@@ -80,6 +81,22 @@ class Value(NamedTuple):
     summary: stats.Summary | None
     stub: str | None
     reps: int
+
+
+def fill_params(text: str, plans: Sequence[dict[str, Any]]) -> str:
+    """`text` with each `{name}` as the cell parameter of that name in the plans, a small number in words; "N" when
+    no plan has it, or they differ: a chart never states a number its run did not use."""
+    words = ("two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+
+    def filled(match: re.Match[str]) -> str:
+        found = {cell["params"][match[1]] for plan in plans for cell in plan["cells"]
+                 if match[1] in (cell.get("params") or {})}
+        if len(found) != 1:
+            return "N"
+        number = found.pop()
+        return words[number - 2] if number in range(2, 11) else str(number)
+
+    return re.sub(r"\{(\w+)\}", filled, text)
 
 
 def primary_profile(plan: dict[str, Any], system: str) -> str:
@@ -367,6 +384,9 @@ def draw_chart(plt, chart: Chart, rows, kind, systems, profiles, names, group_la
         else:
             ax.set_xticklabels(labels, fontsize=7.5)
         ax.set_ylim(0, (top or 1.0) * 1.25)
+        if 1e5 <= ax.get_ylim()[1] < 1e6:
+            # Six-digit ticks pushed the axis label off the figure; from a million on matplotlib shortens them.
+            ax.tick_params(axis="y", labelsize=7.5)
         ax.set_ylabel(metric.label, fontsize=8)
         ax.grid(axis="y", zorder=0)
         for side in ("top", "right"):
@@ -424,8 +444,9 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     header = ["cell"] + [names[s] for s in systems] + [f"{names[s]} {p} (secondary)" for s, p in extra]
     # A plan may not run every cell (the hosted plans run the correctness cells only): a chart none of whose
     # cells ran is left out and named, not drawn empty with a table that has no rows.
-    drawn = [chart for chart in spec.charts if any(groups(rows, kind, metric) for metric in chart.metrics)]
-    skipped = [chart.title for chart in spec.charts if chart not in drawn]
+    charts = [chart._replace(subtitle=fill_params(chart.subtitle, [plan])) for chart in spec.charts]
+    drawn = [chart for chart in charts if any(groups(rows, kind, metric) for metric in chart.metrics)]
+    skipped = [chart.title for chart in charts if chart not in drawn]
     for chart in drawn:
         written += draw_chart(plt, chart, rows, kind, systems, profiles, names, spec.group_label, footer, img_dir)
         image = os.path.relpath(os.path.join(img_dir, f"{chart.name}.png"), doc_dir)
