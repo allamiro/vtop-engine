@@ -68,6 +68,16 @@ const HELD_EPOCH: &str = "this replica's held epoch";
 /// `network::names_a_producer`.
 const ONLY_THE_LEASE_HOLDER: &str = "only the lease holder writes to its replicas";
 
+/// How a replica refuses a write at another epoch than the one it serves.
+/// Usual right after a grant, until the replica has read it. It crosses the
+/// wire as text: a leader's log is silent about it for a while
+/// (`network::handle_response`).
+const ANOTHER_EPOCH: &str = "replica request fencing epoch does not match this follower's lease";
+
+/// The answer of a replica whose view of the lease is not active at the epoch
+/// of the write. Older releases say the same.
+const INACTIVE_VIEW: &str = "follower lease is inactive or fenced by a newer metadata grant";
+
 /// The epoch a replica said it holds when it refused a fence for being below
 /// it; `None` for any other refusal (#727). It is advice, for pacing: nothing
 /// is fenced, counted or truncated on the strength of it.
@@ -2145,6 +2155,37 @@ impl InProcessFollower {
         }
     }
 
+    /// [`check_follower_fencing`] for a replicated write from `writer`. A
+    /// refusal because this replica's view of the lease is inactive is counted
+    /// and logged (#727): the leader may be healthy and get no acknowledgement
+    /// for it, and a refused high-water mark is not answered at all. A write at
+    /// another epoch is neither. That is how a leadership change looks from
+    /// here, and a leader whose epoch stays refused says so in its own log.
+    fn check_write_fencing(
+        &self,
+        meta: &MetaLeaseState,
+        epoch: u64,
+        writer: Option<Uuid>,
+        what: &str,
+    ) -> Result<(), (ErrorCode, String)> {
+        let held = self.held_fencing_epoch();
+        let Err((code, message)) = check_follower_fencing(meta, held, epoch) else {
+            return Ok(());
+        };
+        if !meta.lease_active && meta.fencing_epoch == held && epoch == held {
+            let replica = format!(
+                "replica {} of range {}/{}",
+                self.node_id, self.range.topic, self.range.range_id
+            );
+            vtop_meta::transport::warn_rate_limited(
+                &format!("replica-write-view-inactive:{replica}"),
+                &inactive_view_refusal(&replica, meta, writer, what),
+            );
+            self.meta_fencing_epoch.count_refused_view_inactive(replica);
+        }
+        Err((code, message.to_owned()))
+    }
+
     pub fn fence(
         &self,
         epoch: u64,
@@ -2835,17 +2876,9 @@ impl InProcessFollower {
             ));
         }
         let meta = self.meta_fencing_epoch.lock();
-        if let Err((code, message)) =
-            check_follower_fencing(&meta, self.held_fencing_epoch(), request.fencing_epoch)
-        {
-            return Err((code, message.to_owned()));
-        }
-        self.check_lease_holder(
-            &meta,
-            request.fencing_epoch,
-            Some(sender.unwrap_or(request.leader_node_id)),
-            "replica append",
-        )?;
+        let writer = Some(sender.unwrap_or(request.leader_node_id));
+        self.check_write_fencing(&meta, request.fencing_epoch, writer, "replica append")?;
+        self.check_lease_holder(&meta, request.fencing_epoch, writer, "replica append")?;
         // Nothing lands that the epoch history cannot describe (#727).
         self.history_ready()?;
         // Before the duplicate check below can ack a record this replica
@@ -3104,11 +3137,12 @@ impl InProcessFollower {
                         "replica append range identity does not match this follower".to_owned(),
                     ));
                 }
-                if let Err((code, message)) =
-                    check_follower_fencing(&meta, self.held_fencing_epoch(), request.fencing_epoch)
-                {
-                    return Err((code, message.to_owned()));
-                }
+                self.check_write_fencing(
+                    &meta,
+                    request.fencing_epoch,
+                    Some(sender.unwrap_or(request.leader_node_id)),
+                    "replica append",
+                )?;
                 let tip = state.segment.next_offset();
                 if tip > request.expected_base_offset {
                     let batch_end = request
@@ -3272,11 +3306,7 @@ impl InProcessFollower {
             ));
         }
         let meta = self.meta_fencing_epoch.lock();
-        if let Err((code, message)) =
-            check_follower_fencing(&meta, self.held_fencing_epoch(), update.fencing_epoch)
-        {
-            return Err((code, message.to_owned()));
-        }
+        self.check_write_fencing(&meta, update.fencing_epoch, sender, "high-water mark")?;
         self.check_lease_holder(&meta, update.fencing_epoch, sender, "high-water mark")?;
         // A mark past a kept dispute's start discards the suffix first
         // (#611, #616 review). Applied over it, the mark would expose the
@@ -3404,9 +3434,7 @@ fn caller_tail(caller: &[crate::fencing_epochs::EpochStart], fencing_epoch: u64)
 
 fn check_follower_lease(meta: &MetaLeaseState, held_fencing_epoch: u64) -> Result<(), BrokerError> {
     if !meta.lease_active || meta.fencing_epoch != held_fencing_epoch {
-        return Err(BrokerError::InvalidConfig(
-            "follower lease is inactive or fenced by a newer metadata grant".to_owned(),
-        ));
+        return Err(BrokerError::InvalidConfig(INACTIVE_VIEW.to_owned()));
     }
     Ok(())
 }
@@ -3417,18 +3445,36 @@ fn check_follower_fencing(
     request_epoch: u64,
 ) -> Result<(), (ErrorCode, &'static str)> {
     if request_epoch != held_fencing_epoch {
-        return Err((
-            ErrorCode::Fenced,
-            "replica request fencing epoch does not match this follower's lease",
-        ));
+        return Err((ErrorCode::Fenced, ANOTHER_EPOCH));
     }
     if !meta.lease_active || meta.fencing_epoch != held_fencing_epoch {
-        return Err((
-            ErrorCode::Fenced,
-            "follower lease is inactive or fenced by a newer metadata grant",
-        ));
+        return Err((ErrorCode::Fenced, INACTIVE_VIEW));
     }
     Ok(())
+}
+
+/// What `replica` logs when it refuses a write because its view of the range's
+/// lease is inactive (#727).
+fn inactive_view_refusal(
+    replica: &str,
+    meta: &MetaLeaseState,
+    writer: Option<Uuid>,
+    what: &str,
+) -> String {
+    let writer = writer.map_or_else(|| "the leader".to_owned(), |writer| writer.to_string());
+    let epoch = meta.fencing_epoch;
+    let inactive_for = meta.inactive_since.map_or_else(
+        || "an unknown time".to_owned(),
+        |since| format!("{:.1?}", since.elapsed()),
+    );
+    format!(
+        "{replica}: refused a {what} from {writer} at fencing epoch {epoch}, because its view of \
+         the range's lease has been inactive for {inactive_for}: it has not read the lease yet or \
+         could not read it from metadata, the lease has ended, or metadata no longer has the \
+         range. Nothing was written, and the write counts no acknowledgement from this replica. \
+         It takes writes again after its next read of a live lease. If this goes on, look in this \
+         log for lease reads that fail, and check the connection to the metadata nodes (#727)"
+    )
 }
 
 fn records_from_wire(
