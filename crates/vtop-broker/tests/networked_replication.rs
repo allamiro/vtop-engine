@@ -428,10 +428,13 @@ fn harness_at(
         followers_by_name,
         gate_follower1,
         false,
+        None,
     )
 }
 
-/// [`harness_at`], with every replica's log in the v2 format when `v2`.
+/// [`harness_at`], with every replica's log in the v2 format when `v2`, and
+/// with `followers_view` as the followers' view of the lease, where the other
+/// harnesses give them the leader's.
 #[allow(clippy::too_many_arguments)]
 fn harness_in_format(
     epoch: u64,
@@ -442,6 +445,7 @@ fn harness_in_format(
     followers_by_name: FollowerAddressing,
     gate_follower1: Option<Arc<AtomicBool>>,
     v2: bool,
+    followers_view: Option<MetaFencingEpoch>,
 ) -> NetworkHarness {
     let open = if v2 { open_segment_v2 } else { open_segment };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -452,6 +456,7 @@ fn harness_in_format(
 
     let range = range_identity();
     let meta = MetaFencingEpoch::new(epoch);
+    let followers_view = followers_view.unwrap_or_else(|| meta.clone());
     let cluster_committed = ClusterCommittedOffset::new(0);
 
     let leader_cert = cert_for_cn(&LEADER.to_string());
@@ -483,7 +488,7 @@ fn harness_in_format(
                 epochs,
                 range.clone(),
                 epoch,
-                meta.clone(),
+                followers_view.clone(),
                 ClusterCommittedOffset::new(0),
             )
             .unwrap(),
@@ -1691,6 +1696,7 @@ fn a_deposed_leader_returning_to_a_later_successor_holds_what_was_acknowledged_m
         FollowerAddressing::Resolved,
         Some(Arc::clone(&down)),
         true,
+        None,
     );
     let journals = tempfile::tempdir().unwrap();
     let journal = |name: &str| FencingEpochJournal::open(journals.path().join(name)).unwrap();
@@ -2034,6 +2040,7 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         FollowerAddressing::Resolved,
         Some(Arc::clone(&down)),
         true,
+        None,
     );
     // Every replica keeps its epoch history, as a data node does.
     let journals = tempfile::tempdir().unwrap();
@@ -2220,6 +2227,7 @@ fn a_follower_below_the_leaders_log_start_is_flagged_behind_the_catch_up_horizon
         FollowerAddressing::Resolved,
         None,
         true,
+        None,
     );
     let behind = Arc::clone(&h.followers[0]);
     for sequence in 0..5 {
@@ -2387,6 +2395,7 @@ fn child_process_with_refusals() {
         Ok("takeover") => followers_adopt_an_epoch_late(),
         Ok("without the lease") => followers_know_another_holder(),
         Ok("session without the lease") => sessions_open_without_the_lease(),
+        Ok("blind followers") => followers_lose_sight_of_metadata(),
         _ => {}
     }
 }
@@ -2622,6 +2631,80 @@ fn a_leader_says_why_a_follower_refuses_a_stale_producer() {
     ] {
         assert!(lines[0].contains(&part), "{part}: {lines:?}");
     }
+}
+
+/// Both followers fail a read of the lease under a healthy leader, and refuse
+/// its write; then they read it again.
+fn followers_lose_sight_of_metadata() {
+    let view = MetaFencingEpoch::new(FENCING_EPOCH);
+    let h = harness_in_format(
+        FENCING_EPOCH,
+        FlowControlConfig::default(),
+        None,
+        None,
+        None,
+        FollowerAddressing::Resolved,
+        None,
+        false,
+        Some(view.clone()),
+    );
+    let _ = produce_ok(&h.leader, h.range.clone(), 0);
+    let all_hold = |records: u64| {
+        await_within(Duration::from_secs(10), || {
+            h.followers.iter().all(|f| f.next_offset() == records)
+        })
+    };
+    assert!(all_hold(1));
+    view.suspend(FENCING_EPOCH);
+    let answer = produce_as(&h.leader, &h.range, FENCING_EPOCH, 1, 1);
+    assert!(
+        matches!(answer, Message::Error(_)),
+        "no follower takes it: {answer:?}"
+    );
+    assert!(all_hold(1), "the append was refused");
+    assert!(
+        view.writes_refused_view_inactive() >= 2,
+        "one or more from each follower: {}",
+        view.writes_refused_view_inactive()
+    );
+    view.set(FENCING_EPOCH);
+    // The next write does not continue where the followers' logs end, so it is
+    // refused too, and that brings them what they missed.
+    let _ = produce_as(&h.leader, &h.range, FENCING_EPOCH, 1, 2);
+    assert!(all_hold(3), "the followers get both records");
+}
+
+/// A write that found no quorum, because the followers could not read the lease
+/// from metadata, left no trace of the reason: not at the leader, not at the
+/// followers (#727).
+#[test]
+fn a_refusal_for_an_inactive_lease_view_is_logged_on_both_sides_and_so_is_its_end() {
+    let lines = lines_with("replica ", "blind followers");
+    let said = |parts: &[&str]| {
+        lines
+            .iter()
+            .filter(|line| parts.iter().all(|part| line.contains(part)))
+            .count()
+    };
+    for follower in [FOLLOWER_1, FOLLOWER_2] {
+        let at_the_leader = format!("replica {follower}: it refused an append");
+        assert_eq!(
+            said(&[&at_the_leader, "follower lease is inactive"]),
+            1,
+            "{lines:?}"
+        );
+        assert!(
+            said(&[&at_the_leader, "The session is opened again"]) >= 1,
+            "{lines:?}"
+        );
+        let at_the_follower = format!("replica {follower} of range events.v1/");
+        assert_eq!(
+            said(&[&at_the_follower, "refused a", "has been inactive for"]),
+            1,
+            "{lines:?}"
+        );
+    }
+    assert_eq!(said(&["is active again", "It refused"]), 1, "{lines:?}");
 }
 
 #[test]

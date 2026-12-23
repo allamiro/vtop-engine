@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1335,10 +1335,10 @@ struct IdleMark {
 }
 
 /// How often an [`IdleMark`] is sent again while the epoch has no round. A
-/// mark has no answer, and a follower that has lost sight of metadata for a
-/// moment refuses it without a word; on a range nobody writes to nothing else
-/// would tell it. One small frame per follower, and none once a round's mark
-/// is out.
+/// mark has no answer, so when a follower that has lost sight of metadata for a
+/// moment refuses it, only that follower's log and metric say so, and on a range
+/// nobody writes to nothing else would bring it the mark. One small frame per
+/// follower, and none once a round's mark is out.
 const IDLE_MARK_REPEAT: Duration = Duration::from_secs(10);
 
 /// Networked RF=N replica set (leader is external).
@@ -1605,6 +1605,7 @@ impl NetworkedReplicaSet {
                 connected: AtomicBool::new(false),
                 below_catch_up_horizon: AtomicBool::new(false),
                 protocol: AtomicU16::new(0),
+                another_epoch_since: Mutex::new(None),
                 cmd_tx,
                 hwm_tx,
                 idle_mark: Mutex::new(None),
@@ -1894,6 +1895,9 @@ struct FollowerChannel {
     /// The replica protocol the current session negotiated (#634); 0 before
     /// the first session.
     protocol: AtomicU16,
+    /// The epoch for which this follower has refused every append, and since
+    /// when (#727); `None` after an ack. Only the log depends on it.
+    another_epoch_since: Mutex<Option<(u64, Instant)>>,
     cmd_tx: mpsc::Sender<FollowerCmd>,
     /// Newest committed high-water mark for this follower; see the construction
     /// site for why this is a cell rather than a queued command.
@@ -3243,6 +3247,99 @@ fn names_another_holder(refusal: &str) -> bool {
     refusal.contains(super::ONLY_THE_LEASE_HOLDER)
 }
 
+/// For how long a follower may refuse a leader's epoch before the leader says
+/// so (#727). It reads a grant within one poll of metadata, 2 s by default, and
+/// until then it refuses: that is every change of leader, and no fault.
+const EPOCH_CHANGE_TAKES: Duration = Duration::from_secs(10);
+
+/// For how long a follower has refused `epoch`, once that is longer than a
+/// change of leader takes. `since` is the first refusal after an ack. A new
+/// epoch counts anew: it is another change, however long ago the last one was.
+fn refused_for_too_long(
+    since: &mut Option<(u64, Instant)>,
+    epoch: u64,
+    now: Instant,
+) -> Option<Duration> {
+    let first = match *since {
+        Some((refused, first)) if refused == epoch => first,
+        _ => {
+            *since = Some((epoch, now));
+            now
+        }
+    };
+    let lasted = now.saturating_duration_since(first);
+    (lasted >= EPOCH_CHANGE_TAKES).then_some(lasted)
+}
+
+/// The leader's log line about an append that a follower refused, with its
+/// rate-limit key; `None` for one that says nothing new (#727).
+///
+/// The refusals that do not pass by themselves have a key of their own, so
+/// that one which does cannot keep them out of the log.
+fn refused_append(
+    requests: &[ReplicaAppendRequest],
+    channel: &FollowerChannel,
+    code: ErrorCode,
+    refusal: &str,
+    now: Instant,
+) -> Option<(String, String)> {
+    let first = requests.first()?;
+    let key = refusal_key(&first.range, channel.node_id);
+    let end = requests.last().map_or(first.expected_base_offset, |last| {
+        last.expected_base_offset
+            .saturating_add(last.records.len() as u64)
+    });
+    let said = format!(
+        "replica {}: it refused an append of range {}/{}, so the write is not acknowledged \
+         there ({refusal})",
+        channel.node_id, first.range.topic, first.range.range_id
+    );
+    let which = format!(
+        "offsets {} to {end}, fencing epoch {}",
+        first.expected_base_offset, first.fencing_epoch
+    );
+    if code != ErrorCode::Fenced {
+        return Some((
+            format!("{key}:resync"),
+            format!(
+                "{said}: {code:?}, {which}. The session is opened again, and the replica gets \
+                 what it lacks from where its log ends. If this repeats, look at that replica's \
+                 log and disk (#727)"
+            ),
+        ));
+    }
+    if names_a_producer(refusal) {
+        return Some((key, format!("{said} (#727)")));
+    }
+    if names_another_holder(refusal) {
+        return Some((key, format!("{said} (R8)")));
+    }
+    let lasting = if refusal == super::ANOTHER_EPOCH {
+        let mut since = channel
+            .another_epoch_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lasted = refused_for_too_long(&mut since, first.fencing_epoch, now)?;
+        format!(" It has refused every append at this epoch for {lasted:.0?}.")
+    } else {
+        String::new()
+    };
+    // Only the first of the two passes by itself for certain.
+    let advice = if refusal == super::INACTIVE_VIEW {
+        "The replica gets the records again with a later write. This passes once it has read from \
+         metadata that this node holds the range's lease. If it goes on, look at that replica's \
+         log and its connection to the metadata nodes"
+    } else {
+        "Either the replica has not read the newest grant yet, or this node no longer holds the \
+         range's lease, or the replica has no `lease` block. Compare the epoch here with the one \
+         metadata has granted"
+    };
+    Some((
+        format!("{key}:view"),
+        format!("{said}: {which}.{lasting} The session stays open. {advice} (#727)"),
+    ))
+}
+
 fn handle_response(
     frame: WireFrame,
     inflight: &mut HashMap<u64, Inflight>,
@@ -3260,6 +3357,10 @@ fn handle_response(
             channel
                 .durable_offset
                 .fetch_max(local_committed_offset, Ordering::SeqCst);
+            *channel
+                .another_epoch_since
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             // Acked as covering the round: the follower holds this leader's
             // records through the round's commit point, so its mark may
             // reach that far (#599). Here, not in the round's waiter, which
@@ -3305,29 +3406,20 @@ fn handle_response(
         // A follower also answers `Fenced` when it holds a newer epoch of the
         // record's producer. That does not pass, and nothing else says why
         // the write got no acknowledgement (#727). Nor does the answer to a
-        // sender it does not take for the lease holder (R8).
+        // sender it does not take for the lease holder (R8). And a follower
+        // that cannot read metadata answers `Fenced` at the right epoch: with a
+        // second replica down, that is the write that fails, and the log named
+        // only the replica that was down. So all are logged, except the one an
+        // epoch change always brings, for as long as one takes.
         Message::Error(ErrorResponse {
-            code: ErrorCode::Fenced,
+            code: code @ ErrorCode::Fenced,
             message,
             ..
         }) => {
-            let range = entry.requests.first().map(|request| &request.range);
-            let about = if names_a_producer(&message) {
-                Some("#727")
-            } else if names_another_holder(&message) {
-                Some("R8")
-            } else {
-                None
-            };
-            if let (Some(about), Some(range)) = (about, range) {
-                warn_rate_limited(
-                    &refusal_key(range, channel.node_id),
-                    &format!(
-                        "replica {}: it refused an append of range {}/{}, so the write is not \
-                         acknowledged there ({message}) ({about})",
-                        channel.node_id, range.topic, range.range_id
-                    ),
-                );
+            let now = Instant::now();
+            if let Some((key, line)) = refused_append(&entry.requests, channel, code, &message, now)
+            {
+                warn_rate_limited(&key, &line);
             }
             drop(entry.response_tx);
             ResponseOutcome::Continue
@@ -3338,7 +3430,19 @@ fn handle_response(
         // append fails the same check. That does not heal by waiting, which is
         // exactly how a replica ended up stranded at offset 0 for 124
         // consecutive batches while its session looked healthy.
-        _ => {
+        answer => {
+            let (code, refusal) = match answer {
+                Message::Error(ErrorResponse { code, message, .. }) => (code, message),
+                _ => (
+                    ErrorCode::InvalidRequest,
+                    "it answered with a message that is no answer to an append".to_owned(),
+                ),
+            };
+            let now = Instant::now();
+            if let Some((key, line)) = refused_append(&entry.requests, channel, code, &refusal, now)
+            {
+                warn_rate_limited(&key, &line);
+            }
             drop(entry.response_tx);
             ResponseOutcome::Resync
         }
@@ -4660,6 +4764,7 @@ mod tests {
             connected: AtomicBool::new(false),
             below_catch_up_horizon: AtomicBool::new(false),
             protocol: AtomicU16::new(0),
+            another_epoch_since: Mutex::new(None),
             cmd_tx,
             hwm_tx,
             idle_mark: Mutex::new(None),
@@ -4824,6 +4929,108 @@ mod tests {
             actual_epoch: 1,
         };
         assert!(names_a_producer(&refusal.to_string()));
+    }
+
+    /// A follower that has not read a new grant yet refuses every append for
+    /// its epoch. That is every change of leader and stays out of the log, but
+    /// not for ever: a follower that never reads the grant was refusing in
+    /// silence (#727). An ack ends it.
+    #[test]
+    fn a_refused_epoch_is_logged_once_it_lasts_longer_than_a_change_of_leader() {
+        let (channel, _queue) = test_channel();
+        let requests = test_batch(5, 100).requests;
+        let began = Instant::now();
+        let mut next_tenure = test_batch(6, 100).requests.to_vec();
+        for request in &mut next_tenure {
+            request.fencing_epoch += 1;
+        }
+        let refused = |requests: &[ReplicaAppendRequest], after: Duration| {
+            let said = crate::replication::ANOTHER_EPOCH;
+            refused_append(requests, &channel, ErrorCode::Fenced, said, began + after)
+                .map(|(_, line)| line)
+        };
+        let line = |after: Duration| refused(&requests, after);
+        assert_eq!(line(Duration::ZERO), None);
+        assert_eq!(line(EPOCH_CHANGE_TAKES - Duration::from_millis(1)), None);
+        let said = line(EPOCH_CHANGE_TAKES).expect("it lasts too long");
+        assert!(
+            said.contains("every append at this epoch for 10s"),
+            "{said}"
+        );
+        assert!(said.contains("no longer holds the range's lease"), "{said}");
+
+        let mut inflight = HashMap::new();
+        let batch = test_batch(5, 100);
+        let mut inflight_bytes = batch.bytes;
+        inflight.insert(
+            7,
+            Inflight {
+                requests: batch.requests,
+                leader_committed_offset: batch.leader_committed_offset,
+                bytes: batch.bytes,
+                response_tx: oneshot::channel().0,
+            },
+        );
+        let ack = WireFrame {
+            request_id: 7,
+            stream_id: 0,
+            message: Message::ReplicaAppendResponse(ReplicaAppendResponse {
+                local_committed_offset: 6,
+            }),
+        };
+        let outcome = handle_response(ack, &mut inflight, &mut inflight_bytes, &channel);
+        assert!(outcome == ResponseOutcome::Continue);
+        assert_eq!(line(EPOCH_CHANGE_TAKES * 2), None, "counted from the ack");
+
+        // An idle range, and another change of leader an hour later.
+        let later = Duration::from_secs(3_600);
+        assert_eq!(refused(&next_tenure, later), None, "a new epoch");
+        assert!(refused(&next_tenure, later + EPOCH_CHANGE_TAKES).is_some());
+    }
+
+    /// Every other refusal is logged at once, says which records it is about,
+    /// and does not share its rate limit with one that needs an operator.
+    #[test]
+    fn every_other_refused_append_is_logged_at_once_under_a_key_of_its_own() {
+        let (channel, _queue) = test_channel();
+        let requests = test_batch(5, 100).requests;
+        let logged = |code, refusal: &str| {
+            refused_append(&requests, &channel, code, refusal, Instant::now())
+                .unwrap_or_else(|| panic!("{refusal}: nothing is logged"))
+        };
+        let inactive = logged(ErrorCode::Fenced, crate::replication::INACTIVE_VIEW);
+        let superseded = logged(
+            ErrorCode::Fenced,
+            "a replica append at fencing epoch 5 is superseded: metadata has granted this range's \
+             lease to 7 at epoch 6",
+        );
+        let unknown = logged(ErrorCode::Fenced, "a text of another release");
+        let diverged = logged(
+            ErrorCode::InvalidRequest,
+            "follower next_offset 3 does not match expected_base_offset 5",
+        );
+        let producer = logged(ErrorCode::Fenced, "producer 7 epoch 1 is fenced");
+        for (_, line) in [&inactive, &superseded, &unknown, &diverged] {
+            assert!(line.contains("offsets 5 to 6"), "{line}");
+            assert!(line.contains(&channel.node_id.to_string()), "{line}");
+        }
+        assert!(
+            inactive.1.contains("connection to the metadata"),
+            "{inactive:?}"
+        );
+        assert!(
+            diverged.1.contains("The session is opened again"),
+            "{diverged:?}"
+        );
+        // Only a view that is not active is promised to pass.
+        assert!(inactive.1.contains("This passes"), "{inactive:?}");
+        for (_, line) in [&superseded, &unknown] {
+            assert!(!line.contains("This passes"), "{line}");
+            assert!(line.contains("no longer holds the range's lease"), "{line}");
+        }
+        assert_eq!([&superseded.0, &unknown.0], [&inactive.0; 2]);
+        let keys = std::collections::BTreeSet::from([inactive.0, diverged.0, producer.0]);
+        assert_eq!(keys.len(), 3, "{keys:?}");
     }
 
     #[test]

@@ -977,6 +977,19 @@ pub struct MetaFencingEpoch {
     /// every clone, so the count survives a candidate's role changes, which
     /// rebuild the follower over the same view.
     refused_not_holder: Arc<AtomicU64>,
+    /// Replicated writes refused because this view was inactive (#727).
+    /// Shared and outside the mutex for the same reasons.
+    refused_inactive: Arc<InactiveRefusals>,
+}
+
+/// See [`MetaFencingEpoch::writes_refused_view_inactive`].
+#[derive(Debug, Default)]
+struct InactiveRefusals {
+    total: AtomicU64,
+    /// Since the view was last active: the replica that refused, as its log
+    /// names it, and how many writes. Taken when the view is active again.
+    /// Locked after the view's state, never before it.
+    since_active: Mutex<Option<(String, u64)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1002,6 +1015,15 @@ pub(crate) struct MetaLeaseState {
     /// replica over such a view takes no write at an epoch whose holder it
     /// has not read (R8).
     pub(crate) reads_the_lease: bool,
+    /// Since when `lease_active` is false; `None` while it is true.
+    pub(crate) inactive_since: Option<Instant>,
+}
+
+impl MetaLeaseState {
+    fn deactivate(&mut self) {
+        self.lease_active = false;
+        self.inactive_since.get_or_insert_with(Instant::now);
+    }
 }
 
 impl MetaFencingEpoch {
@@ -1014,9 +1036,11 @@ impl MetaFencingEpoch {
                 released_through: 0,
                 holder: None,
                 reads_the_lease: false,
+                inactive_since: None,
             })),
             published: Arc::new(Mutex::new((epoch, true))),
             refused_not_holder: Arc::default(),
+            refused_inactive: Arc::default(),
         }
     }
 
@@ -1040,9 +1064,11 @@ impl MetaFencingEpoch {
                 released_through: 0,
                 holder: None,
                 reads_the_lease: true,
+                inactive_since: Some(Instant::now()),
             })),
             published: Arc::new(Mutex::new((epoch, false))),
             refused_not_holder: Arc::default(),
+            refused_inactive: Arc::default(),
         }
     }
 
@@ -1117,16 +1143,47 @@ impl MetaFencingEpoch {
     /// so concurrent/retried observer callbacks cannot rewind fencing. A grant
     /// whose epoch was already released (possibly out of order) stays inactive.
     pub fn set(&self, epoch: u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Printed with the view free again: the log must not hold up an append.
+        if let Some((replica, line)) = self.activate(epoch) {
+            vtop_meta::transport::warn_rate_limited(
+                &format!("replica-view-active:{replica}"),
+                &line,
+            );
+        }
+    }
+
+    /// [`Self::set`]. When this makes a view active that refused writes while
+    /// it was not, returns the replica that refused them and what its log says
+    /// now: the end of what the refusals reported (#727).
+    fn activate(&self, epoch: u64) -> Option<(String, String)> {
+        let mut state = self.lock();
         if epoch < state.fencing_epoch {
-            return;
+            return None;
         }
         state.fencing_epoch = epoch;
-        state.lease_active = epoch > state.released_through;
+        let ended = if epoch > state.released_through {
+            state.lease_active = true;
+            state.inactive_since.take()
+        } else {
+            state.deactivate();
+            None
+        };
         self.publish(&state);
+        let inactive_for = ended?.elapsed();
+        let (replica, refused) = self
+            .refused_inactive
+            .since_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        let line = format!(
+            "{replica}: its view of the range's lease is active again, at fencing epoch {epoch}, \
+             after {inactive_for:.1?}. It refused {refused} replicated write(s) in that time. \
+             If another node leads, that node sends it what it missed, with the next write at the \
+             latest. If `vtop_broker_follower_below_catch_up_horizon` is 1 there for this replica, \
+             it needs a rebuild instead (#727)"
+        );
+        Some((replica, line))
     }
 
     /// Locally suspend serving at `expected_epoch` WITHOUT recording a
@@ -1149,7 +1206,7 @@ impl MetaFencingEpoch {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.fencing_epoch == expected_epoch {
-            state.lease_active = false;
+            state.deactivate();
         }
         self.publish(&state);
     }
@@ -1173,10 +1230,10 @@ impl MetaFencingEpoch {
             state.released_through = expected_epoch;
         }
         if state.fencing_epoch == expected_epoch {
-            state.lease_active = false;
+            state.deactivate();
         } else if expected_epoch > state.fencing_epoch {
             state.fencing_epoch = expected_epoch;
-            state.lease_active = false;
+            state.deactivate();
         }
         self.publish(&state);
     }
@@ -1218,6 +1275,27 @@ impl MetaFencingEpoch {
 
     pub(crate) fn count_refused_not_holder(&self) {
         self.refused_not_holder.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many replicated writes were refused at the epoch they name because
+    /// this view was inactive (#727): the lease had been released, or metadata
+    /// could not be read, so nobody could say that the epoch is still current.
+    pub fn writes_refused_view_inactive(&self) -> u64 {
+        self.refused_inactive.total.load(Ordering::Relaxed)
+    }
+
+    /// Count one of [`Self::writes_refused_view_inactive`], refused by
+    /// `replica`. Called with the view held, so that the refusal falls into the
+    /// inactive time it is reported with.
+    pub(crate) fn count_refused_view_inactive(&self, replica: String) {
+        self.refused_inactive.total.fetch_add(1, Ordering::Relaxed);
+        let mut since_active = self
+            .refused_inactive
+            .since_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let refused = since_active.as_ref().map_or(0, |(_, refused)| *refused);
+        *since_active = Some((replica, refused + 1));
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, MetaLeaseState> {
@@ -4885,6 +4963,41 @@ mod tests {
             Some((6, false)),
             "a released epoch stays finished; only a newer grant serves again"
         );
+    }
+
+    /// A view that refused writes while it was inactive says when that is over,
+    /// once, and how many it refused (#727). One that refused none says
+    /// nothing: every read of the lease sets the view.
+    #[test]
+    fn a_view_says_that_it_is_active_again_only_after_it_refused_a_write() {
+        let lease = MetaFencingEpoch::new(5);
+        let refuse = || lease.count_refused_view_inactive("replica 7".to_owned());
+        assert_eq!(lease.activate(5), None, "it was active");
+        lease.suspend(5);
+        assert_eq!(lease.activate(5), None, "it refused nothing");
+
+        lease.suspend(5);
+        refuse();
+        lease.suspend(5);
+        refuse();
+        assert_eq!(lease.activate(4), None, "a stale grant changes nothing");
+        let (replica, line) = lease.activate(5).expect("two writes were refused");
+        assert_eq!(replica, "replica 7");
+        for part in [
+            "replica 7: ",
+            "active again, at fencing epoch 5",
+            "refused 2 ",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert_eq!(lease.activate(5), None, "said once");
+        assert_eq!(lease.writes_refused_view_inactive(), 2, "the total stays");
+
+        // An ended lease is not active again before a newer grant.
+        lease.clear_lease(5);
+        refuse();
+        assert_eq!(lease.activate(5), None, "a released epoch stays finished");
+        assert!(lease.activate(6).is_some());
     }
 
     struct TestAuthorizer {

@@ -2500,6 +2500,53 @@ fn a_view_that_reads_the_lease_takes_no_write_before_it_has_read_the_holder() {
     assert_eq!(h.meta.writes_refused_not_holder(), 2);
 }
 
+/// A replica that cannot read the lease refuses writes at the right epoch from
+/// the right node, and said and counted nothing: a range could lose its quorum
+/// to it with no trace (#727). Every refused write counts, a write at another
+/// epoch does not, and neither does one that is taken.
+#[test]
+fn writes_refused_while_the_lease_view_is_inactive_are_counted() {
+    let h = follower();
+    h.meta.observe_holder(OLD_EPOCH, OLD_LEADER);
+    h.meta.set(OLD_EPOCH);
+    append_at(&h, OLD_EPOCH, OLD_LEADER, 0).expect("the view is active");
+    assert_eq!(h.meta.writes_refused_view_inactive(), 0);
+
+    // What the lease agent does when it loses sight of metadata.
+    h.meta.suspend(OLD_EPOCH);
+    assert_eq!(
+        append_at(&h, OLD_EPOCH, OLD_LEADER, 1),
+        Err(ErrorCode::Fenced)
+    );
+    let group = [
+        append_request(&h.range, OLD_EPOCH, OLD_LEADER, 1),
+        append_request(&h.range, OLD_EPOCH, OLD_LEADER, 2),
+    ];
+    let refused = h.node.apply_append_batch_sent_by(Some(OLD_LEADER), &group);
+    assert_eq!(refused.unwrap_err().0, ErrorCode::Fenced);
+    let mark = CommittedHwmUpdate {
+        range: h.range.clone(),
+        fencing_epoch: OLD_EPOCH,
+        committed_high_watermark: 1,
+    };
+    let refused = h.node.observe_hwm_sent_by(Some(OLD_LEADER), &mark);
+    assert_eq!(refused.unwrap_err().0, ErrorCode::Fenced);
+    assert_eq!(h.meta.writes_refused_view_inactive(), 3);
+
+    assert_eq!(
+        append_at(&h, OLD_EPOCH + 1, OLD_LEADER, 1),
+        Err(ErrorCode::Fenced)
+    );
+    assert_eq!(h.meta.writes_refused_view_inactive(), 3, "another epoch");
+    assert_eq!(h.meta.writes_refused_not_holder(), 0, "another reason");
+    assert_eq!(h.node.next_offset(), 1, "nothing was written");
+
+    // The next read finds the same lease.
+    h.meta.set(OLD_EPOCH);
+    append_at(&h, OLD_EPOCH, OLD_LEADER, 1).expect("the view is active again");
+    assert_eq!(h.meta.writes_refused_view_inactive(), 3);
+}
+
 /// R8 across a lease handover: metadata grants the next epoch to another
 /// member. The follower learns the holder before the grant, so the old
 /// holder's write at its own epoch is superseded from that moment; after the
