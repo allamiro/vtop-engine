@@ -30,6 +30,27 @@ teardown() {
     [ "$status" -eq 0 ]
 }
 
+@test "a naming check that stops before its end is not a pass" {
+    # The planted fault: a copy of the script that ends with status 0 once the
+    # term list is read. bash 3.2 did that by itself, on an empty array.
+    seam='if [[ ! -s "$patterns" ]]; then'
+    [ "$(grep -cF "$seam" "$NAMING")" -eq 1 ]
+    awk -v seam="$seam" '$0 == seam { print "exit 0" } { print }' \
+        "$NAMING" > "$ROOT/cut-short.sh"
+    run bash "$ROOT/cut-short.sh" "$ROOT"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"NOT DONE"* ]]
+}
+
+@test "a bash too old for the naming check is refused, not passed" {
+    # Runs where an old bash is installed: macOS has 3.2 at /bin/bash.
+    old="$(/bin/bash -c 'echo $(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] ))' || echo 999)"
+    [ "$old" -lt 404 ] || skip "/bin/bash is not older than 4.4 here"
+    run /bin/bash "$NAMING" "$ROOT"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"bash 4.4 or later is needed"* ]]
+}
+
 @test "a term in a scanned file fails, naming the file" {
     printf 'pub mod %s_shim;\n' "$TERM" > "$ROOT/crates/demo/src/lib.rs"
     run bash "$NAMING" "$ROOT"

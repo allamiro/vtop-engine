@@ -1,8 +1,9 @@
 {{- if .Values.networkPolicy.enabled }}
 # Default-deny for vtop pods, then allow exactly what the topology needs.
 # This is the primary in-cluster control for the observability endpoint,
-# which is unauthenticated by design (#78) — mTLS protects every other plane
-# regardless of network policy.
+# which is unauthenticated by design (#78), and for the Kafka gateway, which
+# has no identity check of its own. The other planes demand mTLS as well,
+# unless transport.* sets one of them to plaintext.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -46,7 +47,8 @@ spec:
     # REPLICA plane — that command goes replica-to-replica over the
     # replication listener, not over HTTP or the admin endpoint, so omitting
     # this port made the documented workflow fail with the policy enabled.
-    # Every one of these planes still demands mTLS.
+    # These three planes also demand mTLS, unless transport.* sets one of them
+    # to plaintext; the Kafka gateway below does not.
     - from:
         {{- toYaml . | nindent 8 }}
       ports:

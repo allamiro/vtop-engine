@@ -173,11 +173,48 @@ class CheckTests(unittest.TestCase):
     def test_a_supported_version_behind_the_workspace_version_fails(self):
         # After a minor bump, a policy still naming the old minor is stale (review of #760).
         cargo = FILES["Cargo.toml"].replace('"0.9.1"', '"0.10.0"')
-        self.assertOneProblem(self.problems({"Cargo.toml": cargo}), "0.10.x", "Supported versions")
+        problems = self.problems({"Cargo.toml": cargo})
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn('no "| 0.10.x | yes |" row', problems[0])
+        self.assertIn("still says yes to 0.9.x", problems[1])
 
     def test_a_patch_release_keeps_the_supported_minor(self):
         cargo = FILES["Cargo.toml"].replace('"0.9.1"', '"0.9.7"')
         self.assertEqual(self.problems({"Cargo.toml": cargo}), [])
+
+    # The state SECURITY.md was left in when a minor's candidates became its
+    # release: the row for the minor is there, and the rest is overtaken.
+    STALE_TABLE = (
+        "| 0.9.x | yes: fixed in the next release candidate until 0.9.0 |\n"
+        "| 0.8.x | yes, until 0.9.0 is released |\n"
+        "| older than 0.8 | no: upgrade to 0.8.2 |\n"
+    )
+
+    def test_a_policy_still_waiting_for_a_release_that_is_out_fails(self):
+        problems = self.problems({"SECURITY.md": self.without("| 0.9.x | yes |\n", self.STALE_TABLE)})
+        self.assertEqual(len(problems), 4, problems)
+        self.assertEqual(sum("until 0.9.0" in p for p in problems), 2, problems)
+        self.assertTrue(any("still says yes to 0.8.x" in p for p in problems), problems)
+        self.assertTrue(any('advises "upgrade to 0.8"' in p for p in problems), problems)
+
+    def test_a_sentence_waiting_for_a_release_that_is_out_fails(self):
+        text = self.without("Only the latest minor release receives security fixes.",
+                            "Today that is v0.9.x, and v0.8.x until v0.9.0 is released.")
+        self.assertOneProblem(self.problems({"SECURITY.md": text}), "until v0.9.0", "is out")
+
+    def test_the_minor_before_a_candidate_may_still_be_supported(self):
+        cargo = FILES["Cargo.toml"].replace('"0.9.1"', '"0.9.0-rc.2"')
+        text = self.without("| 0.9.x | yes |\n", self.STALE_TABLE)
+        self.assertEqual(self.problems({"SECURITY.md": text, "Cargo.toml": cargo}), [])
+
+    def test_the_minor_before_a_patch_candidate_is_not_supported(self):
+        cargo = FILES["Cargo.toml"].replace('"0.9.1"', '"0.9.2-rc.1"')
+        text = self.without("| 0.9.x | yes |", "| 0.9.x | yes |\n| 0.8.x | yes |")
+        self.assertOneProblem(self.problems({"SECURITY.md": text, "Cargo.toml": cargo}), "still says yes to 0.8.x")
+
+    def test_waiting_for_a_later_release_is_allowed(self):
+        text = self.without("| 0.9.x | yes |", "| 0.9.x | yes, until 0.10.0 is released |")
+        self.assertEqual(self.problems({"SECURITY.md": text}), [])
 
     def test_a_readme_without_the_link_fails(self):
         self.assertOneProblem(self.problems({"README.md": "No link here.\n"}), "README.md")

@@ -16,7 +16,18 @@
 # where the terms are defined, and this script must simply never contain one.
 #
 # Usage: check-naming.sh [ROOT]   (default: the working directory)
+#
+# Exit 0: scanned to the end and clean. 1: a mark was found. 2: the check
+# could not be made.
 set -euo pipefail
+
+# The bash 3.2 that macOS ships reads an EMPTY array as an unset variable
+# under `set -u`, so it stopped halfway through this script. bash 4.4 fixed
+# that. With Homebrew's bash: "$(brew --prefix)/bin/bash" scripts/check-naming.sh
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404 )); then
+    echo "naming check: NOT DONE: bash 4.4 or later is needed, this is $BASH_VERSION" >&2
+    exit 2
+fi
 
 root="${1:-.}"
 denylist="$root/scripts/naming-denylist.txt"
@@ -93,7 +104,21 @@ content_list=""
 # One EXIT trap covers every temp file on every exit path (review): the
 # earlier code removed content_list only on its two normal paths, leaking
 # it whenever the scan exited early.
-trap 'rm -f "$patterns" "$content_list"' EXIT
+#
+# It also refuses a 0 that did not come from the last line: bash 3.2 ends a
+# script on an unset variable with the status of its EXIT trap, so the `rm`
+# here turned a scan that died early into a pass.
+finished=0
+on_exit() {
+    local status="$1"
+    rm -f "$patterns" "$content_list"
+    if (( status == 0 && finished == 0 )); then
+        echo "naming check: NOT DONE: the script stopped before its end" >&2
+        status=2
+    fi
+    exit "$status"
+}
+trap 'on_exit "$?"' EXIT
 # Carriage returns are stripped as the patterns are built (review, with a
 # repro): a denylist committed with CRLF endings would otherwise hand grep
 # terms ending in \r, and every mark would stop matching — the checker
@@ -249,4 +274,5 @@ if [[ -n "$filtered" ]]; then
     exit 1
 fi
 
+finished=1
 echo "naming check: clean"

@@ -125,7 +125,7 @@ Two examples that keep to one engine and restart it on failure:
   readiness probes on `/healthz` and `/readyz`, requests and limits, and the
   work directory as an `emptyDir`, so a replacement pod is the standby above.
   Its image tag is a placeholder: the engine needs a `vtopctl` built with the
-  `postgres` feature, which release images up to and including v0.10.2 do
+  `postgres` feature, which release images before v0.11.0 do
   not have ([Container image](../install/container.md)).
 
 Neither is deployed by CI; they are documented starting points, and the

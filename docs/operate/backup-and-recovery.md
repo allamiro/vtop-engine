@@ -46,7 +46,7 @@ vtop-engine` for that unit, or scale the Deployment to 0 and back to 1. The
 PostgreSQL commands need `VTOP_STATE_STORE` exported in your shell (the same
 value the engine's `engine.state_store: { env: VTOP_STATE_STORE }` resolves
 to), a `vtopctl` built with the `postgres` feature (the release binaries are not,
-and container images up to v0.10.2 are not; see
+and container images before v0.11.0 are not; see
 [Install](../install/index.md)), and, when a manifest MAC
 key is configured, that key in the environment for every `vtopctl` command
 below (`migrate`, `scrub` and `audit verify` need it).

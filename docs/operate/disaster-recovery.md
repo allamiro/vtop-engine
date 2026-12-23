@@ -57,7 +57,7 @@ The names in the commands mean this:
 
 | Name | What it is |
 |---|---|
-| `vtopctl` | A build with the `postgres` feature for every PostgreSQL step: release binaries and container images up to v0.10.2 are not ([Install](../install/index.md)). |
+| `vtopctl` | A build with the `postgres` feature for every PostgreSQL step: release binaries, and container images before v0.11.0, are not ([Install](../install/index.md)). |
 | `VTOP_STATE_STORE` | The PostgreSQL URL the engine's `engine.state_store: { env: VTOP_STATE_STORE }` resolves to, exported in your shell. Its database name is the one you create below: `vtop` in these steps. |
 | `ADMIN_URL` | A PostgreSQL URL for the same server's maintenance database (`postgres://<admin role>:<password>@<host>:<port>/postgres`), as a role that may create, rename and drop databases. Not the engine's role. |
 | `LEDGER_OWNER` | The role that will own the new database: the one in `VTOP_STATE_STORE`, or the migration owner when you run [two identities](../POSTGRES_DEPLOYMENT.md#identities). Since PostgreSQL 15 only a database's owner may create tables in its `public` schema, so in a database that belongs to the admin role `vtopctl migrate` and `pg_restore` stop with `permission denied for schema public`. An `ADMIN_URL` role that is not a superuser must be a member of this role to give a database to it, or to rename one it owns. |

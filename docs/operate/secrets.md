@@ -30,8 +30,8 @@ does not apply to it: a refused key must be fixed. The Helm chart mounts the
 node's Secrets at `0440` with `fsGroup`, which is accepted.
 
 Not checked yet: the other files `vtop-node` reads (its own
-`VTOP_AUDIT_LOG`), the engine's `VTOP_METRICS_TLS_KEY`, and `vtopctl`'s
-`client_key`.
+`VTOP_AUDIT_LOG`), the engine's `VTOP_METRICS_TLS_KEY` and its Kafka client key
+(`sources.kafka.ssl_key_location`), and `vtopctl`'s `client_key`.
 
 The checks need Unix permission bits. On other platforms nothing is checked
 and every file is accepted.

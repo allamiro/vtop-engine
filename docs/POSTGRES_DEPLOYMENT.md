@@ -60,15 +60,13 @@ are PostgreSQL's own [versioning policy](https://www.postgresql.org/support/vers
 read on 2026-11-14.
 
 From v0.12.0, PostgreSQL 15 is the oldest supported major. PostgreSQL 14
-left upstream support on 2026-11-12; v0.11.0 kept it, and v0.12.0 drops it:
-its CI leg and its row were removed together on `main`, and the v0.12.0
-upgrade notes say so. Until v0.12.0 is released, v0.11.x stays supported
-([support policy](SUPPORT.md)) and stays supported on PostgreSQL 14, which
-its release was tested on. For v0.12.0, PostgreSQL 14 and older are not
+left upstream support on 2026-11-12. v0.11.x was the last minor tested on it,
+and is itself out of support since v0.12.0 ([support policy](SUPPORT.md)). From
+v0.12.0, PostgreSQL 14 and older are not
 supported: no CI leg runs them. The engine does not check the server's major
 when it connects, so it does not refuse a PostgreSQL 14 server; it is
 untested there. Move such a ledger to a supported major before upgrading to
-v0.12.0 (outside the matrix, see below).
+v0.12.0 or later (outside the matrix, see below).
 
 A major is added to the CI matrix first and listed here once its leg passes.
 One is dropped in the first release after its upstream end of life, named in

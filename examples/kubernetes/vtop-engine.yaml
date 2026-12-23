@@ -6,7 +6,7 @@
 # docs/deploy/engine-host-loss.md for what happens then.
 #
 # The image must have a vtopctl built with the `postgres` feature. Release
-# images up to and including v0.10.2 do not (docs/install/container.md); set
+# images before v0.11.0 do not (docs/install/container.md); set
 # VERSION to a later release, or build docker/Dockerfile from a tree that
 # enables it, and push it to your registry. The ConfigMap holds config.yaml;
 # the Secret holds VTOP_STATE_STORE and the S3 credentials.
@@ -54,7 +54,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: engine
-          # VERSION: see the header. v0.10.2 and earlier cannot open a
+          # VERSION: see the header. Images before v0.11.0 cannot open a
           # PostgreSQL ledger.
           image: ghcr.io/allamiro/vtop-engine:VERSION
           args: ["run"]
