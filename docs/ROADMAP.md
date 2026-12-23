@@ -2481,6 +2481,23 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     `max_batch_age_seconds` keeps its meaning for everything read later.
   - **What it looks like.** The log says `batch_seal_caught_up` with the
     source, at INFO, where a threshold says `batch_seal_threshold`.
+- **A start holds no ledger row for each archived file (refs #736).** It read
+  the newest committed row of every file ever archived into memory before it
+  read the first source. It now takes them a path at a time: `vtopctl replay`
+  over 80,000 archived files peaks at 126 MB instead of 360, and at 126 MB
+  instead of 2.8 GB where ten files had been archived under each path. What is
+  resumed, and what is read again from byte 0, is as before. Memory still
+  grows with the number of files.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **A start that finds a new file takes longer.** It reads the ledger twice:
+    15.5 s instead of 8.7 with 800,000 batches of 80,000 files on SQLite, 2.7
+    instead of 2.0 with 80,000 batches. A log directory that rotates to new
+    names has a new file at almost every start. The seconds grow with the
+    batches in the ledger.
+  - **Nothing to configure.** With more than 64 new files, or one that changes
+    during the start, every row is held as before. The engine says so at INFO
+    (`recognition_reads_every_row`).
 
 ---
 

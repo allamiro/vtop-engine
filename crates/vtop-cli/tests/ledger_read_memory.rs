@@ -1,7 +1,7 @@
-//! What `status`, `list-batches`, `audit-coverage` and `scrub` take of memory
-//! for each ledger row (#736). They used to load every row before they printed
-//! anything. What they keep now still grows with the ledger, except in
-//! `status`, by a small part of a row.
+//! What `status`, `list-batches`, `audit-coverage`, `scrub` and a start of the
+//! engine (`replay`) take of memory for each ledger row (#736). They used to
+//! load every row before they printed anything. What they keep now still grows
+//! with the ledger, except in `status`, by a small part of a row.
 //!
 //! The batch ids here are 12 characters. Real ones are longer, up to 200
 //! bytes, and each command that keeps the ids takes that much more a batch.
@@ -107,7 +107,8 @@ fn peak(ledger: &Ledger, args: &[&str]) -> u64 {
 /// does not count; the distance between them is large enough that SQLite's
 /// caches, a few MB, are small beside what one more kilobyte a row would add.
 ///
-/// Before #736 each of these took 5 to 9 KB a row here.
+/// Before #736 `replay` took about 3 to 5 KB a row here, and each of the others
+/// 5 to 9.
 #[test]
 fn the_memory_a_run_takes_for_each_row_is_bounded() {
     match std::env::var(MEASURE) {
@@ -122,6 +123,7 @@ async fn compare() {
     let ledger = Ledger::new().await;
     ledger.committed(0, FEW).await;
     ledger.objects(0, FEW);
+    std::fs::write(ledger.dir.path().join("app.log"), "one line\n").unwrap();
     // A scrub that has nothing left to check: what it keeps of the ledger to
     // choose from. The rows of the batches it does check come and go by page.
     let cursor = ledger.dir.path().join("scrub.cursor");
@@ -132,7 +134,7 @@ async fn compare() {
         std::fs::write(&cursor, at_the_end).unwrap();
         peak(&ledger, args)
     };
-    let commands: [(&[&str], u64); 7] = [
+    let commands: [(&[&str], u64); 8] = [
         // Counts, nothing a row.
         (&["status"], 400),
         // The ids.
@@ -145,6 +147,9 @@ async fn compare() {
         (&["audit-coverage", "--check-storage"], 1_200),
         // The ids.
         (&scrub, 700),
+        // The cursor of each file. The rows come and go by path, and one file
+        // is new, so they are read twice.
+        (&["replay"], 2_000),
     ];
     let few: Vec<u64> = commands.iter().map(|(args, _)| peak(args)).collect();
     ledger.committed(FEW, MANY).await;

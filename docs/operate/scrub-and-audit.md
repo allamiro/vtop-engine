@@ -211,7 +211,9 @@ committed when it starts, from the ledger and then from the prune digests, and
 reads their rows 500 at a time as it comes to them. No read of the ledger is
 open while it asks the object store. Its memory grows with the ledger by the id
 of each committed batch, up to 200 bytes, and by the whole row of each batch in
-a prune digest.
+a prune digest. The ledger is so read twice; when a SQLite ledger is
+larger than the free memory, the second read comes from the disk, and how long
+that takes was not measured.
 
 What the paged reads mean for a run:
 

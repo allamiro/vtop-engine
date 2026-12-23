@@ -17,9 +17,10 @@
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
 use crate::models::{BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset};
-use crate::store::{BatchVisitor, StateStore};
+use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use vtop_core::errors::VtopError;
@@ -62,6 +63,31 @@ impl DeadlineStore {
         match tokio::time::timeout(limit, call).await {
             Ok(result) => result,
             Err(_) => Err(expired(operation, limit)),
+        }
+    }
+
+    /// A read that hands over what it finds as it goes, `visited` counting
+    /// it. Bounded by progress, not by its whole length: the read fails when
+    /// nothing arrived for one scan deadline. The time the visitor takes is
+    /// between two waits for the store, so a slow visitor does not expire it,
+    /// and a ledger that needs longer than one deadline to read is read while
+    /// its rows keep coming.
+    async fn while_rows_come(
+        &self,
+        operation: &'static str,
+        visited: &AtomicU64,
+        mut read: Pin<Box<dyn Future<Output = Result<(), VtopError>> + Send + '_>>,
+    ) -> Result<(), VtopError> {
+        let mut before = 0;
+        loop {
+            if let Ok(result) = tokio::time::timeout(self.scan, &mut read).await {
+                return result;
+            }
+            let now = visited.load(Ordering::Relaxed);
+            if now == before {
+                return Err(expired(operation, self.scan));
+            }
+            before = now;
         }
     }
 }
@@ -180,34 +206,36 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn for_each_committed_path(
+        &self,
+        source_type: SourceType,
+        visit: &mut CommittedPathVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let visited = AtomicU64::new(0);
+        let mut counted = |files: Vec<CommittedCursor>| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            visit(files)
+        };
+        let read = self
+            .inner
+            .for_each_committed_path(source_type, &mut counted);
+        self.while_rows_come("for_each_committed_path", &visited, read)
+            .await
+    }
+
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.within("list_batches", self.scan, self.inner.list_batches())
             .await
     }
 
-    /// Bounded by progress, not by its whole length: the read fails when no
-    /// row arrived for one scan deadline. The time `visit` takes is between
-    /// two waits for the store, so a slow visitor does not expire it, and a
-    /// ledger that needs longer than one deadline to read is read while its
-    /// rows keep coming.
     async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
         let visited = AtomicU64::new(0);
         let mut counted = |row: BatchRecord| {
             visited.fetch_add(1, Ordering::Relaxed);
             visit(row)
         };
-        let mut read = self.inner.for_each_batch(&mut counted);
-        let mut before = 0;
-        loop {
-            if let Ok(result) = tokio::time::timeout(self.scan, &mut read).await {
-                return result;
-            }
-            let now = visited.load(Ordering::Relaxed);
-            if now == before {
-                return Err(expired("for_each_batch", self.scan));
-            }
-            before = now;
-        }
+        let read = self.inner.for_each_batch(&mut counted);
+        self.while_rows_come("for_each_batch", &visited, read).await
     }
 
     async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
@@ -427,6 +455,17 @@ mod tests {
         ) -> Result<Vec<CommittedCursor>, VtopError> {
             never!()
         }
+        async fn for_each_committed_path(
+            &self,
+            _: SourceType,
+            visit: &mut CommittedPathVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            for _ in 0..self.rows {
+                tokio::time::sleep(self.every).await;
+                visit(Vec::new())?;
+            }
+            never!()
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
@@ -522,6 +561,12 @@ mod tests {
             store.committed_cursors_by_file(SourceType::File).await,
             "committed_cursors_by_file",
         );
+        assert_expired(
+            store
+                .for_each_committed_path(SourceType::File, &mut |_| Ok(()))
+                .await,
+            "for_each_committed_path",
+        );
         assert_expired(store.list_batches().await, "list_batches");
         assert_expired(
             store.for_each_batch(&mut |_| Ok(())).await,
@@ -573,21 +618,31 @@ mod tests {
         let every = Duration::from_secs(40);
         // Eight scan deadlines of rows, none of them a deadline apart.
         let store = DeadlineStore::new(Box::new(Silent { rows: 10, every }), point);
-        let started = tokio::time::Instant::now();
-        let mut seen = 0;
-        let result = store
-            .for_each_batch(&mut |_| {
-                seen += 1;
-                Ok(())
-            })
-            .await;
-        assert_expired(result, "for_each_batch");
-        assert_eq!(seen, 10, "a read whose rows keep coming was cut short");
-        let silent = started.elapsed() - every * 10;
-        assert!(
-            silent <= scan * 2,
-            "the read hung {silent:?} after its last row"
-        );
+        for by_path in [false, true] {
+            let started = tokio::time::Instant::now();
+            let mut seen = 0;
+            let result = if by_path {
+                let visit = &mut |_| {
+                    seen += 1;
+                    Ok(())
+                };
+                store.for_each_committed_path(SourceType::File, visit).await
+            } else {
+                let visit = &mut |_| {
+                    seen += 1;
+                    Ok(())
+                };
+                store.for_each_batch(visit).await
+            };
+            let name = ["for_each_batch", "for_each_committed_path"][usize::from(by_path)];
+            assert_expired(result, name);
+            assert_eq!(seen, 10, "a read whose rows keep coming was cut short");
+            let silent = started.elapsed() - every * 10;
+            assert!(
+                silent <= scan * 2,
+                "{name} hung {silent:?} after its last row"
+            );
+        }
     }
 
     /// The wrapper must be invisible to a store that answers.

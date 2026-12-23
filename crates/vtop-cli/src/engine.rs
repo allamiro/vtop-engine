@@ -6934,25 +6934,27 @@ impl Engine {
         if paths.is_empty() {
             return;
         }
-        let rows = match self.store.committed_cursors_by_file(SourceType::File).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(
-                    paths = ?paths,
-                    error = %e,
-                    "recovery could not read what is already archived of rotated files; their \
-                     failed ranges are re-read from their start, which may archive part of them \
-                     again"
-                );
-                return;
+        // Only the rows of those paths are kept (#736).
+        let mut archived: Vec<(String, Vec<ArchivedEnd>)> = Vec::new();
+        let keep = &mut |rows: Vec<vtop_state::CommittedCursor>| {
+            if paths.contains(&rows[0].path) {
+                let ends = rows.iter().map(archived_end).collect();
+                archived.push((rows[0].path.clone(), ends));
             }
+            Ok(())
         };
-        for path in paths {
-            let archived: Vec<ArchivedEnd> = rows
-                .iter()
-                .filter(|row| row.path == path)
-                .map(archived_end)
-                .collect();
+        let read = self.store.for_each_committed_path(SourceType::File, keep);
+        if let Err(e) = read.await {
+            tracing::warn!(
+                paths = ?paths,
+                error = %e,
+                "recovery could not read what is already archived of rotated files; their \
+                 failed ranges are re-read from their start, which may archive part of them \
+                 again"
+            );
+            return;
+        }
+        for (path, archived) in archived {
             files.raise_rotated_replay_floor(&path, &archived);
         }
     }
@@ -7342,10 +7344,10 @@ impl Engine {
         // file. The seed is then the row of the file at the path, when that
         // file is positively identified (`FileSource::seed_choice`); otherwise
         // the newest row, as before.
-        let file_rows = self
-            .store
-            .committed_cursors_by_file(SourceType::File)
-            .await?;
+        //
+        // Taken a path at a time, as the store reads them (#736): there is a
+        // row for every file ever archived, and holding them all took several
+        // times what the cursors they seed take.
         let spool_cursors = self
             .store
             .committed_cursors(SourceType::SyslogSpool)
@@ -7353,57 +7355,38 @@ impl Engine {
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();
-        if let Some(a) = self.adapters.get_mut(&SourceType::File) {
-            if let Some(fs) = a.as_any_mut().downcast_mut::<FileSource>() {
-                // The store answers each path's files together, newest first.
-                for files in file_rows.chunk_by(|a, b| a.path == b.path) {
-                    let archived: Vec<ArchivedEnd> = files.iter().map(archived_end).collect();
-                    let c = &files[FileSource::seed_choice(&files[0].path, &archived)];
-                    disagreements.extend(Disagreement::of_file(c));
-                    fs.seed_committed_from(
-                        &c.path,
-                        c.end_byte,
-                        c.inode,
-                        c.observed_size,
-                        c.content_fingerprint.clone(),
-                        c.tail_fingerprint.clone(),
-                    );
-                    // The digest of every byte below the seed (#748), carried
-                    // on by the first read once the file is proven to hold
-                    // them still.
-                    fs.seed_prefix_digest(&c.path, c.end_byte, c.prefix_digest.clone());
-                    // A file archived but not yet deleted before the restart
-                    // (#619): re-armed only if it still has the mtime and
-                    // the ctime the committed batch saw (a row from before
-                    // the ctime was recorded has none, and arms on the
-                    // mtime alone, as before).
-                    fs.arm_delete_from_seed(
-                        &c.path,
-                        c.observed_mtime.as_deref(),
-                        c.observed_ctime.as_deref(),
-                    );
-                }
-                // After every path's own seed (#748): a file renamed away
-                // from the path it was archived under while the engine was
-                // stopped, and matched under its new name, resumes at the
-                // end of what was archived of it, when it is proven to be
-                // that file; otherwise it is read from byte 0, as before.
-                let committed: Vec<CommittedFile<'_>> = file_rows
-                    .iter()
-                    .map(|row| CommittedFile {
-                        path: row.path.as_str(),
-                        archived: archived_end(row),
-                        observed_size: row.observed_size,
-                        prefix: row.prefix_digest.clone(),
+        if let Some(fs) = self
+            .adapters
+            .get_mut(&SourceType::File)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
+        {
+            self.store
+                .for_each_committed_path(SourceType::File, &mut |files| {
+                    disagreements.extend(seed_path(fs, files));
+                    Ok(())
+                })
+                .await?;
+            // After every path's own seed (#748): a file renamed away from
+            // the path it was archived under while the engine was stopped,
+            // and matched under its new name, resumes at the end of what was
+            // archived of it, when it is proven to be that file. So does a
+            // copy of a file archived under another path (`copytruncate`),
+            // when every byte below that end is proven the same. Otherwise
+            // the file is read from byte 0, as before.
+            //
+            // The ledger is read again for that, when a file that is not empty
+            // is there that no seed names, and only the rows that can be one of
+            // those files are kept (#736). If a file changed since they were
+            // picked, once more, for every row.
+            let mut wanted = fs.wanted_rows();
+            while let Some(mut picked) = wanted {
+                self.store
+                    .for_each_committed_path(SourceType::File, &mut |files| {
+                        picked.keep(files.into_iter().map(committed_file));
+                        Ok(())
                     })
-                    .collect();
-                fs.recognise_rotated(&committed);
-                // Then a copy of a file archived under another path, made
-                // while the engine was stopped (`copytruncate`, #748): resumed
-                // at the end of what was archived of the original when every
-                // byte below it is proven the same; otherwise read from byte
-                // 0, as before.
-                fs.recognise_copies(&committed).await;
+                    .await?;
+                (_, wanted) = fs.recognise(&picked).await;
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
@@ -8707,6 +8690,53 @@ fn source_for_marker(requested: &DiscoveredSource, marker: &ProgressMarker) -> D
             }
         }
         _ => requested.clone(),
+    }
+}
+
+/// Seed the cursor of a path from the files that have lived there, the newest
+/// first and never none, and give where its rows disagree (#714).
+fn seed_path(
+    fs: &mut FileSource,
+    mut files: Vec<vtop_state::CommittedCursor>,
+) -> Option<Disagreement> {
+    let archived: Vec<ArchivedEnd> = files.iter().map(archived_end).collect();
+    let c = files.swap_remove(FileSource::seed_choice(&files[0].path, &archived));
+    let disagreement = Disagreement::of_file(&c);
+    fs.seed_committed_from(
+        &c.path,
+        c.end_byte,
+        c.inode,
+        c.observed_size,
+        c.content_fingerprint,
+        c.tail_fingerprint,
+    );
+    // The digest of every byte below the seed (#748), carried on by the first
+    // read once the file is proven to hold them still.
+    fs.seed_prefix_digest(&c.path, c.end_byte, c.prefix_digest);
+    // A file archived but not yet deleted before the restart (#619): re-armed
+    // only if it still has the mtime and the ctime the committed batch saw (a
+    // row from before the ctime was recorded has none, and arms on the mtime
+    // alone, as before).
+    fs.arm_delete_from_seed(
+        &c.path,
+        c.observed_mtime.as_deref(),
+        c.observed_ctime.as_deref(),
+    );
+    disagreement
+}
+
+/// What the file source looks for a renamed or copied file in (#748).
+fn committed_file(row: vtop_state::CommittedCursor) -> CommittedFile {
+    CommittedFile {
+        path: row.path,
+        archived: ArchivedEnd {
+            inode: row.inode,
+            end_byte: row.end_byte,
+            content: row.content_fingerprint,
+            tail: row.tail_fingerprint,
+        },
+        observed_size: row.observed_size,
+        prefix: row.prefix_digest,
     }
 }
 
@@ -12993,6 +13023,161 @@ mod tests {
         );
     }
 
+    /// #736: a restart keeps the committed rows that a new file can have come
+    /// from, picked for the file as it was when they were read. A file that has
+    /// changed since is decided on every row: the only row that proves it, or
+    /// the second that forbids to choose, may not have been kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_file_that_changes_while_the_ledger_is_read_is_decided_on_every_row() {
+        struct Case {
+            name: &'static str,
+            /// Archived, then gone, each from a path of its own.
+            originals: &'static [&'static str],
+            /// The new file when the rows are picked, if there is one.
+            new: Option<&'static str>,
+            /// Whether an empty one is there too.
+            empty: bool,
+            /// Written to its end after that.
+            appended: &'static str,
+            /// Renamed over it after that: the first original, with a line more.
+            renamed_over: bool,
+            reads: usize,
+            resumes_at: Option<u64>,
+        }
+        let case = Case {
+            name: "",
+            originals: &["one\ntwo\n"],
+            new: Some("one\ntwo\nthree\n"),
+            empty: false,
+            appended: "",
+            renamed_over: false,
+            reads: 2,
+            resumes_at: Some(8),
+        };
+        let cases = [
+            Case {
+                name: "no new file",
+                new: None,
+                reads: 1,
+                resumes_at: None,
+                ..case
+            },
+            Case {
+                name: "an empty new file",
+                new: Some(""),
+                reads: 1,
+                resumes_at: None,
+                ..case
+            },
+            Case {
+                name: "a copy",
+                ..case
+            },
+            Case {
+                name: "a copy, and an empty file",
+                empty: true,
+                ..case
+            },
+            Case {
+                name: "a copy of one of two",
+                originals: &["one\n", "one\ntwo\n"],
+                resumes_at: Some(0),
+                ..case
+            },
+            Case {
+                name: "a copy still being written: its original was not kept",
+                new: Some("on"),
+                appended: "e\ntwo\nthree\n",
+                reads: 3,
+                ..case
+            },
+            Case {
+                name: "a copy still being written: one of two originals was not kept",
+                originals: &["one\n", "one\ntwo\n"],
+                new: Some("one\n"),
+                appended: "two\nthree\n",
+                reads: 3,
+                resumes_at: Some(0),
+                ..case
+            },
+            Case {
+                name: "a renamed file that came since",
+                new: Some("another\n"),
+                renamed_over: true,
+                reads: 3,
+                ..case
+            },
+        ];
+        for case in cases {
+            let name = case.name;
+            let dir = tempfile::tempdir().unwrap();
+            let (spool, gone) = (dir.path().join("spool"), dir.path().join("gone"));
+            std::fs::create_dir(&spool).unwrap();
+            std::fs::create_dir(&gone).unwrap();
+            let config = || {
+                file_config(
+                    dir.path().join("work").to_str().unwrap(),
+                    &format!("sqlite://{}", dir.path().join("state.db").display()),
+                    vec![spool.join("*.log").to_string_lossy().into_owned()],
+                    "mock",
+                )
+            };
+            let streams = || StreamsConfig { streams: vec![] };
+            for (n, text) in case.originals.iter().enumerate() {
+                std::fs::write(spool.join(format!("app{n}.log")), text).unwrap();
+            }
+            {
+                let mut engine = Engine::new(config(), streams()).await.unwrap();
+                engine.run_source(SourceType::File, true).await.unwrap();
+                let archived = committed_file_ranges(&engine).await;
+                assert_eq!(archived.len(), case.originals.len(), "{name}: {archived:?}");
+            }
+            // Out of the pattern's sight, so that no new file gets the inode.
+            for n in 0..case.originals.len() {
+                let file = format!("app{n}.log");
+                std::fs::rename(spool.join(&file), gone.join(&file)).unwrap();
+            }
+            let new = spool.join("new.log");
+            if let Some(text) = case.new {
+                std::fs::write(&new, text).unwrap();
+            }
+            if case.empty {
+                std::fs::write(spool.join("empty.log"), "").unwrap();
+            }
+
+            let mut engine = Engine::new(config(), streams()).await.unwrap();
+            let ledger = FaultyLedger::install(&mut engine, &[]).await;
+            let (at, from) = (new.clone(), gone.join("app0.log"));
+            *ledger.after_second.lock().unwrap() = Some(Box::new(move || {
+                if case.renamed_over {
+                    append_line(&from, "three");
+                    std::fs::rename(&from, &at).unwrap();
+                }
+                let mut file = std::fs::OpenOptions::new().append(true).open(&at).unwrap();
+                file.write_all(case.appended.as_bytes()).unwrap();
+            }));
+            engine.recover().await.unwrap();
+            let reads = ledger.paths_read.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(reads, case.reads, "{name}: reads of the ledger");
+
+            engine.run_source(SourceType::File, true).await.unwrap();
+            let new = new.to_string_lossy();
+            let ranges: Vec<(u64, u64)> = engine
+                .store
+                .list_batches()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|row| row.source_name == new)
+                .map(file_range)
+                .collect();
+            let want: Vec<(u64, u64)> =
+                case.resumes_at.map(|from| (from, 14)).into_iter().collect();
+            assert_eq!(ranges, want, "{name}");
+        }
+    }
+
     /// A ledger write [`FaultyLedger`] can refuse: a row's insert, or a
     /// transition to the named state. `mark_failed`, `mark_verified` and
     /// `mark_source_committed` count as transitions to theirs.
@@ -13008,19 +13193,27 @@ mod tests {
     struct FaultyLedger {
         inner: Arc<dyn StateStore>,
         armed: std::sync::Mutex<Vec<LedgerWrite>>,
+        /// How often the committed files were read path by path, and what to
+        /// do at the end of the second time (#736).
+        paths_read: std::sync::atomic::AtomicUsize,
+        after_second: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FaultyLedger {
         /// Put `engine`'s own store behind a ledger that refuses `writes`.
-        async fn install(engine: &mut Engine, writes: &[LedgerWrite]) {
+        async fn install(engine: &mut Engine, writes: &[LedgerWrite]) -> Arc<Self> {
             let stand_in = vtop_state::connect_state_store("sqlite::memory:")
                 .await
                 .unwrap();
             let inner = std::mem::replace(&mut engine.store, Arc::from(stand_in));
-            engine.store = Arc::new(FaultyLedger {
+            let ledger = Arc::new(FaultyLedger {
                 inner,
                 armed: std::sync::Mutex::new(writes.to_vec()),
+                paths_read: Default::default(),
+                after_second: Default::default(),
             });
+            engine.store = ledger.clone();
+            ledger
         }
 
         fn refuse(&self, write: LedgerWrite) -> Result<(), VtopError> {
@@ -13085,6 +13278,23 @@ mod tests {
             source_type: SourceType,
         ) -> Result<Vec<vtop_state::CommittedCursor>, VtopError> {
             self.inner.committed_cursors_by_file(source_type).await
+        }
+        async fn for_each_committed_path(
+            &self,
+            source_type: SourceType,
+            visit: &mut vtop_state::CommittedPathVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.inner
+                .for_each_committed_path(source_type, visit)
+                .await?;
+            let before = self
+                .paths_read
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let after_second = self.after_second.lock().unwrap().take_if(|_| before == 1);
+            if let Some(change) = after_second {
+                change();
+            }
+            Ok(())
         }
         async fn committed_kafka_offsets(
             &self,
@@ -13950,6 +14160,87 @@ mod tests {
         .expect("nothing was archived in 20 s: the first window waited for its age");
         result.unwrap();
         assert_eq!(committed_ranges(&engine).await.len(), 1);
+    }
+
+    /// What a start seals early of a file that was renamed or copied while the
+    /// engine was stopped begins where the file was archived to, also when the
+    /// ledger had to be read a second and a third time to know that (#736).
+    #[tokio::test]
+    async fn a_file_recognised_at_a_start_is_sealed_early_from_where_it_was_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, gone) = (dir.path().join("src"), dir.path().join("gone"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::write(src.join("a.log"), "line 1\nline 2\n").unwrap();
+        std::fs::write(src.join("b.log"), "one\ntwo\n").unwrap();
+        let cfg = restart_config(dir.path(), &src.join("*.log"), &SourceType::File);
+        let store = Arc::new(vtop_upload::MockBackend::new());
+        {
+            let mut first = just_started(&cfg, store.clone()).await;
+            let done = first.run_source(SourceType::File, true).await.unwrap();
+            assert!(
+                done.len() == 2 && done.iter().all(|b| b.committed),
+                "{done:?}"
+            );
+        }
+        std::fs::rename(src.join("a.log"), src.join("a-renamed.log")).unwrap();
+        append_line(&src.join("a-renamed.log"), "line 3");
+        std::fs::rename(src.join("b.log"), gone.join("b.log")).unwrap();
+        // Still being written when the rows are picked.
+        let copy = src.join("b-copy.log");
+        std::fs::write(&copy, "o").unwrap();
+
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = store.clone();
+        let ledger = FaultyLedger::install(&mut engine, &[]).await;
+        *ledger.after_second.lock().unwrap() = Some(Box::new(move || {
+            let mut file = std::fs::OpenOptions::new().append(true).open(copy).unwrap();
+            file.write_all(b"ne\ntwo\nthree\n").unwrap();
+        }));
+        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
+        let driver = async {
+            let manifests = || {
+                let uris = store.object_uris().into_iter();
+                uris.filter(|uri| uri.ends_with(".manifest.json")).count()
+            };
+            while manifests() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.send("test-stop").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(engine.run_until(ChannelShutdown(requests)), driver)
+        })
+        .await
+        .expect("nothing was archived in 20 s: the files waited for their age");
+        result.unwrap();
+        let reads = ledger.paths_read.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reads, 3, "reads of the ledger");
+        let mut ranges: Vec<_> = engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let name = row.source_name.rsplit('/').next().unwrap().to_string();
+                (name, file_range(row), row.state)
+            })
+            .collect();
+        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let done = BatchState::SourceCommitted;
+        let want = [
+            ("a-renamed.log", (14, 21), done),
+            ("a.log", (0, 14), done),
+            ("b-copy.log", (8, 14), done),
+            ("b.log", (0, 8), done),
+        ];
+        assert_eq!(
+            ranges,
+            want.map(|(name, range, state)| (name.to_string(), range, state))
+        );
     }
 
     /// A file with nothing new when the engine started, and one that appears

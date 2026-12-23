@@ -1284,9 +1284,9 @@ impl ArchivedEnd {
 /// from the ledger (#748): what [`FileSource::recognise_rotated`] looks for
 /// a rotated file's archived end in.
 #[derive(Debug, Clone)]
-pub struct CommittedFile<'a> {
+pub struct CommittedFile {
     /// The path the file was archived under.
-    pub path: &'a str,
+    pub path: String,
     pub archived: ArchivedEnd,
     /// The length the committing batch saw the file at.
     pub observed_size: Option<u64>,
@@ -1295,6 +1295,108 @@ pub struct CommittedFile<'a> {
     /// renamed file's chain is carried on from. `None` for a row written
     /// before the field.
     pub prefix: Option<PrefixDigest>,
+}
+
+/// How many files with no seed of their own [`FileSource::wanted_rows`] tells
+/// apart by their first page. With more, every row is wanted: each first page
+/// is up to 4 KiB, and is hashed once for each length a row's first page has.
+const MAX_TOLD_APART: usize = 64;
+
+/// The committed rows a restart needs to recognise the files that were
+/// renamed or copied while the engine was stopped (#736). There is a row for
+/// every file ever archived, and only the few that can be one of the new files
+/// are kept: [`FileSource::wanted_rows`] says what to look for,
+/// [`Self::keep`] picks the rows as they are read, and
+/// [`FileSource::recognise`] decides on them.
+///
+/// The files can change in between. A row left out could then be one that
+/// counts: the only one that proves a file, or the second that forbids to
+/// choose. So nothing is decided on rows that were not picked for the file as
+/// it is by then: [`FileSource::recognise`] asks for every row instead.
+#[derive(Debug, Default)]
+pub struct WantedRows {
+    /// Every row, whatever it says.
+    every: bool,
+    /// The inodes of the new files: what a renamed file is found by.
+    inodes: std::collections::HashSet<u64>,
+    /// The first page of each new file: what a copy is found by.
+    heads: Vec<Vec<u8>>,
+    /// The digest of the first bytes of each of `heads` that has as many, by
+    /// their number. Few rows differ in it, and there is a row a file.
+    digests: HashMap<u64, Vec<String>>,
+    /// The paths left to look at for a copy; `None` before any was.
+    left: Option<std::collections::HashSet<String>>,
+    /// The rows wanted, of those read.
+    kept: Vec<CommittedFile>,
+}
+
+impl WantedRows {
+    /// Every row, for the files at `left`.
+    fn every(left: Option<std::collections::HashSet<String>>) -> Self {
+        Self {
+            every: true,
+            left,
+            ..Self::default()
+        }
+    }
+
+    /// Take the rows that are wanted of `rows`, which are to be all there are
+    /// by the time [`FileSource::recognise`] decides.
+    pub fn keep(&mut self, rows: impl IntoIterator<Item = CommittedFile>) {
+        for row in rows {
+            if self.wants(&row) {
+                self.kept.push(row);
+            }
+        }
+    }
+
+    /// Whether to keep `row`. Looks at no file.
+    fn wants(&mut self, row: &CommittedFile) -> bool {
+        let archived = &row.archived;
+        if self.every || archived.inode.is_some_and(|i| self.inodes.contains(&i)) {
+            return true;
+        }
+        // What `copied_rows` asks of a row alone, and of the first page.
+        let Some(content) = &archived.content else {
+            return false;
+        };
+        if archived.tail.is_none() || row.prefix.is_none() || archived.end_byte == 0 {
+            return false;
+        }
+        let heads = &self.heads;
+        self.digests
+            .entry(content.len)
+            .or_insert_with(|| {
+                let len = usize::try_from(content.len).unwrap_or(usize::MAX);
+                heads
+                    .iter()
+                    .filter_map(|head| head.get(..len))
+                    .map(vtop_core::checksum::sha256_bytes)
+                    .collect()
+            })
+            .contains(&content.sha256)
+    }
+
+    /// Whether every row that names `inode` was wanted.
+    fn has_all_of_inode(&self, inode: u64) -> bool {
+        self.every || self.inodes.contains(&inode)
+    }
+
+    /// Whether every row that a file starting with `head` can be a copy of
+    /// was wanted. Of the very bytes: a file that has grown within its first
+    /// page can start like rows it did not start like before.
+    fn has_all_starting_like(&self, head: &[u8]) -> bool {
+        self.every || self.heads.iter().any(|wanted| wanted == head)
+    }
+}
+
+/// A matched file whose path's cursor does not name it: new to the source, or
+/// come to the path from another one.
+struct Unnamed {
+    path: String,
+    dev: u64,
+    inode: u64,
+    len: u64,
 }
 
 /// The rows [`FileSource::recognise_rotated`] tries to prove the file
@@ -1310,16 +1412,24 @@ pub struct CommittedFile<'a> {
 /// Only these are opened, and [`ArchivedEnd::proves_at`] then decides; it is
 /// a function of its own so this filter can be tested apart from the proof,
 /// which would reject most of what a looser filter let through.
-fn rotated_rows<'r, 'a: 'r>(
-    rows: impl IntoIterator<Item = &'r CommittedFile<'a>>,
+fn rotated_rows<'r>(
+    rows: impl IntoIterator<Item = &'r CommittedFile>,
     dev: u64,
     inode: u64,
-) -> impl Iterator<Item = &'r CommittedFile<'a>> {
+) -> impl Iterator<Item = &'r CommittedFile> {
     rows.into_iter().filter(move |row| {
         row.archived.inode == Some(inode)
-            && named_on_device(row.path, dev)
-            && !std::fs::metadata(row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
+            && named_on_device(&row.path, dev)
+            && !std::fs::metadata(&row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
     })
+}
+
+/// The regular file at `path`, opened, and its first page. `None` when it
+/// cannot be read.
+fn first_page(path: &str) -> Option<(std::fs::File, Vec<u8>)> {
+    let file = continuity::open_regular(Path::new(path)).ok()?;
+    let head = continuity::read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64).ok()?;
+    Some((file, head))
 }
 
 /// Whether the directory `path` is named in is on the filesystem `dev`
@@ -1347,13 +1457,13 @@ fn named_on_device(path: &str, dev: u64) -> bool {
 /// Only these are hashed ([`prove_copy`]). A function of its own so the
 /// filter can be tested apart from the proof, which would reject most of
 /// what a looser filter let through (#967).
-fn copied_rows<'r, 'a>(
-    committed: &'r [CommittedFile<'a>],
+fn copied_rows<'r>(
+    committed: &'r [CommittedFile],
     path: &'r str,
     inode: u64,
     len: u64,
     head: &'r [u8],
-) -> impl Iterator<Item = &'r CommittedFile<'a>> {
+) -> impl Iterator<Item = &'r CommittedFile> {
     // In this order: what the row says, then the file's first page, and only
     // then a look at the row's path - so a matched file that is no copy
     // costs no file access per row.
@@ -1370,7 +1480,7 @@ fn copied_rows<'r, 'a>(
                 .content
                 .as_ref()
                 .is_some_and(|content| content.matches_head(head))
-            && !row.archived.proves_at(Path::new(row.path))
+            && !row.archived.proves_at(Path::new(&row.path))
     })
 }
 
@@ -1619,6 +1729,122 @@ impl FileSource {
         Ok((out, seen))
     }
 
+    /// The matched files whose path's cursor does not name them: after every
+    /// path's own seed, the ones a restart may recognise. None with
+    /// `delete_after_commit`, which recognises nothing
+    /// ([`Self::recognise_rotated`]), and none for a bad pattern, which
+    /// discovery reports.
+    fn unnamed_files(&self) -> Vec<Unnamed> {
+        if self.delete_after_commit {
+            return Vec::new();
+        }
+        let Ok((matched, _)) = self.matched_files() else {
+            return Vec::new();
+        };
+        matched
+            .into_iter()
+            .filter_map(|Matched { path, id, len }| {
+                let (dev, inode) = id?;
+                let own_seed = self
+                    .cursors
+                    .get(&path)
+                    .and_then(|cursor| cursor.seen.as_ref())
+                    .and_then(|seen| seen.inode);
+                (own_seed != Some(inode)).then_some(Unnamed {
+                    path,
+                    dev,
+                    inode,
+                    len,
+                })
+            })
+            .collect()
+    }
+
+    /// The committed rows [`Self::recognise`] needs, once every path has its
+    /// own seed ([`Self::seed_committed_from`]). `None` when there is nothing to
+    /// recognise, and so no row to read: every matched file is the one its
+    /// path's seed names, as after a restart that nothing was rotated or
+    /// written before, or is empty, or nothing was archived yet.
+    ///
+    /// An empty file holds nothing that was archived of any file: every row
+    /// that proves one has a first page. One that is written to before the
+    /// decision was not looked for, and is decided on every row.
+    pub fn wanted_rows(&self) -> Option<WantedRows> {
+        if self.cursors.is_empty() {
+            return None;
+        }
+        let mut files = self.unnamed_files();
+        files.retain(|file| file.len > 0);
+        if files.is_empty() {
+            return None;
+        }
+        if files.len() > MAX_TOLD_APART {
+            tracing::info!(
+                event = "recognition_reads_every_row",
+                files = files.len(),
+                "{} files are new to the file source, more than the {MAX_TOLD_APART} it tells \
+                 apart while it reads the ledger: every committed row of the file source is held \
+                 in memory until these files are compared with what is archived",
+                files.len()
+            );
+            return Some(WantedRows::every(None));
+        }
+        let mut wanted = WantedRows::default();
+        for file in files {
+            wanted.inodes.insert(file.inode);
+            // A file that cannot be read now is not decided on later, unless
+            // every row is there.
+            wanted
+                .heads
+                .extend(first_page(&file.path).map(|(_, head)| head));
+        }
+        Some(wanted)
+    }
+
+    /// Resume the files that were renamed ([`Self::recognise_rotated`]) or
+    /// copied ([`Self::recognise_copies`]) while the engine was stopped, from
+    /// the rows of the ledger that `wanted` kept. Called once every path has
+    /// its own seed. Returns what it resumed and, when a file is no longer as
+    /// it was when `wanted` was made, the rows to read for what it left
+    /// undecided. Those are every row, so a second call leaves nothing.
+    pub async fn recognise(
+        &mut self,
+        wanted: &WantedRows,
+    ) -> (Vec<Recognised>, Option<WantedRows>) {
+        let mut recognised = Vec::new();
+        if wanted.left.is_none() {
+            match self.recognise_rotated(&wanted.kept, wanted) {
+                Some(renamed) => recognised = renamed,
+                None => {
+                    tracing::info!(
+                        event = "recognition_reads_every_row",
+                        "a file came to a path of the file source, or an empty one was written \
+                         to, while the ledger was read: the ledger is read again, and every \
+                         committed row of the file source held in memory until the new files are \
+                         compared with what is archived"
+                    );
+                    return (recognised, Some(WantedRows::every(None)));
+                }
+            }
+        }
+        let (copies, undecided) = self.recognise_copies(&wanted.kept, wanted).await;
+        recognised.extend(copies);
+        if undecided.is_empty() {
+            return (recognised, None);
+        }
+        tracing::info!(
+            event = "recognition_reads_every_row",
+            files = undecided.len(),
+            path = undecided.iter().min().map(String::as_str),
+            "{} new file(s) do not start with what was read of them before the ledger was: they \
+             were written to, came since, or could not be read then. The ledger is read again, and \
+             every committed row of the file source held in memory until they are compared with \
+             what is archived",
+            undecided.len()
+        );
+        (recognised, Some(WantedRows::every(Some(undecided))))
+    }
+
     /// Resume the files that were rotated away, by rename, from the path
     /// they were archived under while the engine was stopped (#748). Called
     /// once at startup, after every path's own seed
@@ -1660,45 +1886,48 @@ impl FileSource {
     /// fingerprints, and a row history pruning removed. A rotation by a
     /// running engine is resumed from what the engine knows in memory
     /// (`adopt_renamed`).
-    pub fn recognise_rotated(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
+    ///
+    /// `None`, and nothing resumed, when `committed` may lack a row of one of
+    /// the files: one that came since `wanted` was made.
+    fn recognise_rotated(
+        &mut self,
+        committed: &[CommittedFile],
+        wanted: &WantedRows,
+    ) -> Option<Vec<Recognised>> {
         let mut recognised = Vec::new();
-        if self.delete_after_commit {
-            return recognised;
+        // The paths a rotation can have renamed a file to.
+        let unseeded = self.unnamed_files();
+        if !unseeded
+            .iter()
+            .all(|f| f.len == 0 || wanted.has_all_of_inode(f.inode))
+        {
+            return None;
         }
-        let Ok((matched, _)) = self.matched_files() else {
-            // A bad pattern: discovery reports it. Nothing is skipped.
-            return recognised;
-        };
-        // The matched files whose own seed does not name them: the paths a
-        // rotation can have renamed a file to.
-        let unseeded: Vec<(String, u64, u64)> = matched
-            .into_iter()
-            .filter_map(|Matched { path, id, .. }| {
-                let (dev, inode) = id?;
-                let own_seed = self
-                    .cursors
-                    .get(&path)
-                    .and_then(|cursor| cursor.seen.as_ref())
-                    .and_then(|seen| seen.inode);
-                (own_seed != Some(inode)).then_some((path, dev, inode))
-            })
-            .collect();
         // How many of those name each file (review of #977).
         let mut names: HashMap<(u64, u64), usize> = HashMap::new();
-        for (_, dev, inode) in &unseeded {
-            *names.entry((*dev, *inode)).or_default() += 1;
+        for file in &unseeded {
+            *names.entry((file.dev, file.inode)).or_default() += 1;
         }
         // The rows by inode, so each file looks only at its own (review of
         // #977: not every row for every matched file).
-        let mut by_inode: HashMap<u64, Vec<&CommittedFile<'_>>> = HashMap::new();
+        let mut by_inode: HashMap<u64, Vec<&CommittedFile>> = HashMap::new();
         for row in committed {
             if let Some(inode) = row.archived.inode {
                 by_inode.entry(inode).or_default().push(row);
             }
         }
-        for (path, dev, inode) in unseeded {
+        for Unnamed {
+            path,
+            dev,
+            inode,
+            len,
+        } in unseeded
+        {
+            if len == 0 {
+                continue;
+            }
             let rows = by_inode.get(&inode).into_iter().flatten().copied();
-            let proven: Vec<&CommittedFile<'_>> = rotated_rows(rows, dev, inode)
+            let proven: Vec<&CommittedFile> = rotated_rows(rows, dev, inode)
                 .filter(|row| row.archived.proves_at(Path::new(&path)))
                 .collect();
             let Some(row) = proven
@@ -1717,7 +1946,7 @@ impl FileSource {
             // after all.
             if names.get(&(dev, inode)).is_some_and(|count| *count > 1) {
                 for from in &proven {
-                    if let Some(cursor) = self.cursors.get_mut(from.path) {
+                    if let Some(cursor) = self.cursors.get_mut(&from.path) {
                         if cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
                             cursor.set_handed_on(true);
                         }
@@ -1748,7 +1977,7 @@ impl FileSource {
             // The old path's seed names the file too, at a committed point
             // that is no longer the newest once this path archives more of
             // it: it is not offered when the file moves on again.
-            if let Some(from) = self.cursors.get_mut(row.path) {
+            if let Some(from) = self.cursors.get_mut(&row.path) {
                 if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
                     from.set_handed_on(true);
                 }
@@ -1765,11 +1994,11 @@ impl FileSource {
             );
             recognised.push(Recognised {
                 path,
-                from_path: row.path.to_string(),
+                from_path: row.path.clone(),
                 end_byte,
             });
         }
-        recognised
+        Some(recognised)
     }
 
     /// Resume the files that are copies of a file archived under another
@@ -1808,34 +2037,33 @@ impl FileSource {
     /// Not with `delete_after_commit`, for the reason `recognise_rotated`
     /// gives. A row written before the digest proves nothing: its copy is
     /// read from byte 0, as before.
-    pub async fn recognise_copies(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
+    ///
+    /// With them, the paths nothing was decided for, because `committed` may
+    /// lack a row their file is like: it does not start as it did when
+    /// `wanted` was made, or came since.
+    async fn recognise_copies(
+        &mut self,
+        committed: &[CommittedFile],
+        wanted: &WantedRows,
+    ) -> (Vec<Recognised>, std::collections::HashSet<String>) {
         let mut recognised = Vec::new();
-        if self.delete_after_commit {
-            return recognised;
-        }
-        let Ok((matched, _)) = self.matched_files() else {
-            return recognised;
-        };
-        for Matched { path, id, len } in matched {
-            let Some((_, inode)) = id else {
-                continue;
-            };
-            let cursor_inode = self
-                .cursors
-                .get(&path)
-                .and_then(|cursor| cursor.seen.as_ref())
-                .and_then(|seen| seen.inode);
-            if cursor_inode == Some(inode) {
+        let mut undecided = std::collections::HashSet::new();
+        for Unnamed {
+            path, inode, len, ..
+        } in self.unnamed_files()
+        {
+            let decided = |left: &std::collections::HashSet<String>| !left.contains(&path);
+            if len == 0 || wanted.left.as_ref().is_some_and(decided) {
                 continue;
             }
-            let Ok(file) = continuity::open_regular(Path::new(&path)) else {
+            let Some((file, head)) = first_page(&path) else {
                 continue;
             };
-            let Ok(head) = continuity::read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64)
-            else {
+            if !wanted.has_all_starting_like(&head) {
+                undecided.insert(path);
                 continue;
-            };
-            let rows: Vec<&CommittedFile<'_>> =
+            }
+            let rows: Vec<&CommittedFile> =
                 copied_rows(committed, &path, inode, len, &head).collect();
             let [row] = rows.as_slice() else {
                 if rows.len() > 1 {
@@ -1903,14 +2131,14 @@ impl FileSource {
                 row.path,
                 row.path
             );
-            let from_path = row.path.to_string();
+            let from_path = row.path.clone();
             recognised.push(Recognised {
                 path,
                 from_path,
                 end_byte: end,
             });
         }
-        recognised
+        (recognised, undecided)
     }
 
     /// Seed a committed byte offset (used by the replay engine on startup).
@@ -2011,7 +2239,9 @@ impl FileSource {
     /// without a match, the newest row stands: that costs a re-read of the
     /// current file, never a skip.
     pub fn seed_choice(path: &str, newest_first: &[ArchivedEnd]) -> usize {
-        let Some(newest) = newest_first.first() else {
+        // One file has lived there, as at most paths: nothing to choose from,
+        // and no reason to look at the path.
+        let [newest, _, ..] = newest_first else {
             return 0;
         };
         let Some(current_inode) = std::fs::metadata(path).ok().and_then(|md| inode_of(&md)) else {
@@ -15931,40 +16161,72 @@ mod tests {
         (row, Some(*file_size))
     }
 
+    /// What the source holds of every path, to compare two of them by.
+    #[cfg(unix)]
+    fn cursors_text(fs: &FileSource) -> std::collections::BTreeMap<&str, String> {
+        fs.cursors
+            .iter()
+            .map(|(path, cursor)| (path.as_str(), format!("{cursor:?}")))
+            .collect()
+    }
+
+    /// The rows of `committed` that a restart keeps, and what it asked for
+    /// (#736).
+    #[cfg(unix)]
+    fn picked(
+        fs: &FileSource,
+        committed: &[CommittedFile],
+    ) -> Option<(Vec<CommittedFile>, WantedRows)> {
+        let mut wanted = fs.wanted_rows()?;
+        wanted.keep(committed.iter().cloned());
+        Some((wanted.kept.clone(), wanted))
+    }
+
     /// A restart over `pattern`: every path's own seed from `rows` (one
     /// file per path here), as the engine's seed gives it, then the
-    /// recognition the engine runs after it.
+    /// recognition the engine runs after it. Recognised from the rows a
+    /// restart keeps, which must come to the same as every row (#736).
     #[cfg(unix)]
     fn restart_over(
         pattern: &str,
         rows: &[(String, ArchivedEnd, Option<u64>)],
         delete_after_commit: bool,
     ) -> (FileSource, Vec<Recognised>) {
-        let mut fs = FileSource::new(
-            vec![pattern.to_string()],
-            TelemetryFormat::Raw,
-            delete_after_commit,
-        );
-        for (path, row, size) in rows {
-            fs.seed_committed_from(
-                path,
-                row.end_byte,
-                row.inode,
-                *size,
-                row.content.clone(),
-                row.tail.clone(),
+        let seeded = || {
+            let mut fs = FileSource::new(
+                vec![pattern.to_string()],
+                TelemetryFormat::Raw,
+                delete_after_commit,
             );
-        }
-        let committed: Vec<CommittedFile<'_>> = rows
+            for (path, row, size) in rows {
+                fs.seed_committed_from(
+                    path,
+                    row.end_byte,
+                    row.inode,
+                    *size,
+                    row.content.clone(),
+                    row.tail.clone(),
+                );
+            }
+            fs
+        };
+        let committed: Vec<CommittedFile> = rows
             .iter()
             .map(|(path, archived, size)| CommittedFile {
-                path: path.as_str(),
+                path: path.clone(),
                 archived: archived.clone(),
                 observed_size: *size,
                 prefix: None,
             })
             .collect();
-        let recognised = fs.recognise_rotated(&committed);
+        let mut fs = seeded();
+        let recognised = picked(&fs, &committed).map_or_else(Vec::new, |(rows, wanted)| {
+            fs.recognise_rotated(&rows, &wanted).unwrap()
+        });
+        let mut whole = seeded();
+        let from_every_row = whole.recognise_rotated(&committed, &WantedRows::every(None));
+        assert_eq!(Some(&recognised), from_every_row.as_ref());
+        assert_eq!(cursors_text(&fs), cursors_text(&whole));
         (fs, recognised)
     }
 
@@ -16238,20 +16500,24 @@ mod tests {
         );
         let before = format!("{:?}", fs.cursors.get(&at));
         let gone = p("gone.log");
-        let recognised = fs.recognise_rotated(&[
+        let rows = [
             CommittedFile {
-                path: &at,
+                path: at.clone(),
                 archived: own,
                 observed_size: own_size,
                 prefix: None,
             },
             CommittedFile {
-                path: &gone,
+                path: gone,
                 archived: lower,
                 observed_size: lower_size,
                 prefix: None,
             },
-        ]);
+        ];
+        assert!(fs.wanted_rows().is_none(), "the seed names the only file");
+        let recognised = fs
+            .recognise_rotated(&rows, &WantedRows::every(None))
+            .unwrap();
         assert!(recognised.is_empty(), "{recognised:?}");
         assert_eq!(format!("{:?}", fs.cursors.get(&at)), before);
         assert_eq!(lines_of(&mut fs, &at).await, vec!["three"]);
@@ -16370,10 +16636,10 @@ mod tests {
             row(&gone, None),
             row(&in_gone_dir, Some(ia)),
         ];
-        let committed: Vec<CommittedFile<'_>> = rows
+        let committed: Vec<CommittedFile> = rows
             .iter()
             .map(|(path, inode)| CommittedFile {
-                path: path.as_str(),
+                path: path.clone(),
                 archived: ArchivedEnd {
                     inode: *inode,
                     end_byte: 1,
@@ -16386,7 +16652,7 @@ mod tests {
             .collect();
         let tried = |dev: u64| {
             rotated_rows(&committed, dev, ia)
-                .map(|row| (row.path, row.archived.inode))
+                .map(|row| (row.path.as_str(), row.archived.inode))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -16806,35 +17072,57 @@ mod tests {
         rows: &[CopyRow],
         delete_after_commit: bool,
     ) -> (FileSource, Vec<Recognised>) {
+        let committed = committed_files(rows);
+        let mut fs = seeded_from(pattern, &committed, delete_after_commit);
+        let copies = match picked(&fs, &committed) {
+            None => Vec::new(),
+            Some((rows, wanted)) => {
+                let renamed = fs.recognise_rotated(&rows, &wanted);
+                assert_eq!(renamed, Some(vec![]), "nothing here is renamed");
+                let (copies, undecided) = fs.recognise_copies(&rows, &wanted).await;
+                assert!(undecided.is_empty(), "nothing changed: {undecided:?}");
+                copies
+            }
+        };
+        (fs, copies)
+    }
+
+    #[cfg(unix)]
+    fn committed_files(rows: &[CopyRow]) -> Vec<CommittedFile> {
+        rows.iter()
+            .map(|(path, archived, size, prefix)| CommittedFile {
+                path: path.clone(),
+                archived: archived.clone(),
+                observed_size: *size,
+                prefix: prefix.clone(),
+            })
+            .collect()
+    }
+
+    /// A source over `pattern` with every path's own seed, one row a path.
+    #[cfg(unix)]
+    fn seeded_from(
+        pattern: &str,
+        committed: &[CommittedFile],
+        delete_after_commit: bool,
+    ) -> FileSource {
         let mut fs = FileSource::new(
             vec![pattern.to_string()],
             TelemetryFormat::Raw,
             delete_after_commit,
         );
-        for (path, row, size, prefix) in rows {
+        for row in committed {
             fs.seed_committed_from(
-                path,
-                row.end_byte,
-                row.inode,
-                *size,
-                row.content.clone(),
-                row.tail.clone(),
+                &row.path,
+                row.archived.end_byte,
+                row.archived.inode,
+                row.observed_size,
+                row.archived.content.clone(),
+                row.archived.tail.clone(),
             );
-            fs.seed_prefix_digest(path, row.end_byte, prefix.clone());
+            fs.seed_prefix_digest(&row.path, row.archived.end_byte, row.prefix.clone());
         }
-        let committed: Vec<CommittedFile<'_>> = rows
-            .iter()
-            .map(|(path, archived, size, prefix)| CommittedFile {
-                path: path.as_str(),
-                archived: archived.clone(),
-                observed_size: *size,
-                prefix: prefix.clone(),
-            })
-            .collect();
-        let renamed = fs.recognise_rotated(&committed);
-        assert!(renamed.is_empty(), "nothing here is renamed: {renamed:?}");
-        let copies = fs.recognise_copies(&committed).await;
-        (fs, copies)
+        fs
     }
 
     /// logrotate's `copytruncate`: copy `from` to `to`, then truncate `from`
@@ -17177,10 +17465,10 @@ mod tests {
             }),
             ("a path that still holds its bytes", still_held.clone()),
         ];
-        let committed: Vec<CommittedFile<'_>> = rows
+        let committed: Vec<CommittedFile> = rows
             .iter()
             .map(|(_, (path, archived, size, prefix))| CommittedFile {
-                path: path.as_str(),
+                path: path.clone(),
                 archived: archived.clone(),
                 observed_size: *size,
                 prefix: prefix.clone(),
@@ -17196,6 +17484,356 @@ mod tests {
             })
             .collect();
         assert_eq!(tried, vec!["the good row"]);
+
+        // What a restart keeps of them (#736): what the row alone rules out
+        // is left out, what takes a look at the file or a path is not. The
+        // row of the copy's own inode is kept for a rename.
+        let mut wanted = WantedRows {
+            inodes: [inode].into(),
+            heads: vec![head.clone()],
+            ..WantedRows::default()
+        };
+        let kept: Vec<&str> = rows
+            .iter()
+            .zip(&committed)
+            .filter(|(_, row)| wanted.wants(row))
+            .map(|((what, _), _)| *what)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "the good row",
+                "the file's own path",
+                "the file's own inode",
+                "no inode",
+                "ending past the file",
+                "seen longer than the file",
+                "a path that still holds its bytes",
+            ]
+        );
+    }
+
+    /// The row of `path` archived to `end` when it held `text`, by a source
+    /// that read it from byte 0.
+    #[cfg(unix)]
+    fn row_of(path: &str, text: &[u8], end: usize) -> CommittedFile {
+        CommittedFile {
+            path: path.to_string(),
+            archived: ArchivedEnd {
+                inode: std::fs::metadata(path).ok().as_ref().and_then(inode_of),
+                end_byte: end as u64,
+                content: ContentFingerprint::of(text),
+                tail: ContentFingerprint::of_tail(&text[..end]),
+            },
+            observed_size: Some(text.len() as u64),
+            prefix: Some(digest_of(&text[..end])),
+        }
+    }
+
+    /// #736: the rows kept for a new file are all that it can be a copy of,
+    /// whatever length it has by the time it is decided on, or it is not
+    /// decided on. A row's first page is shorter than the file's where the
+    /// original was read below 4 KiB, and longer where the file still is.
+    #[cfg(unix)]
+    #[test]
+    fn no_row_a_file_can_be_a_copy_of_is_left_out_at_any_length() {
+        const SIZES: [usize; 8] = [1, 2, 100, 4_095, 4_096, 4_097, 5_000, 9_000];
+        let dir = tempfile::tempdir().unwrap();
+        let text: Vec<u8> = (0..9_000u32).map(|i| b'a' + (i % 23) as u8).collect();
+        // Originals that are gone, archived at each size.
+        let rows: Vec<CommittedFile> = SIZES
+            .iter()
+            .map(|size| {
+                let gone = dir.path().join(format!("gone-{size}.log"));
+                let mut row = row_of(&gone.to_string_lossy(), &text[..*size], *size);
+                row.archived.inode = Some(1);
+                row
+            })
+            .collect();
+        let (mut shorter, mut longer, mut undecided) = (0, 0, 0);
+        for noted in SIZES {
+            let page = |size: usize| text[..size.min(ContentFingerprint::MAX_LEN)].to_vec();
+            let mut wanted = WantedRows {
+                heads: vec![b"another file\n".to_vec(), page(noted)],
+                ..WantedRows::default()
+            };
+            let kept: Vec<CommittedFile> = rows
+                .iter()
+                .filter(|row| wanted.wants(row))
+                .cloned()
+                .collect();
+            for size in SIZES {
+                let head = page(size);
+                let accepted = |rows: &[CommittedFile]| -> Vec<u64> {
+                    copied_rows(rows, "copy", 2, size as u64, &head)
+                        .map(|row| row.archived.end_byte)
+                        .collect()
+                };
+                let of_all = accepted(&rows);
+                assert_eq!(of_all.len(), SIZES.iter().filter(|s| **s <= size).count());
+                if !wanted.has_all_starting_like(&head) {
+                    assert_ne!(page(noted), head);
+                    undecided += 1;
+                    continue;
+                }
+                assert_eq!(
+                    accepted(&kept),
+                    of_all,
+                    "noted at {noted}, decided at {size}"
+                );
+                for end in of_all {
+                    let of_row = (end as usize).min(ContentFingerprint::MAX_LEN);
+                    shorter += usize::from(of_row < head.len());
+                }
+                longer += rows.len() - kept.len();
+            }
+        }
+        assert!(shorter > 0 && longer > 0 && undecided > 0);
+    }
+
+    /// Every row of `committed`, wanted or not.
+    #[cfg(unix)]
+    fn every_row(committed: &[CommittedFile]) -> WantedRows {
+        WantedRows {
+            kept: committed.to_vec(),
+            ..WantedRows::every(None)
+        }
+    }
+
+    /// Numbers for a generated case, the same at every run.
+    #[cfg(unix)]
+    struct Draw(u64);
+
+    #[cfg(unix)]
+    impl Draw {
+        fn below(&mut self, n: usize) -> usize {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = self.0;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((x ^ (x >> 31)) % n as u64) as usize
+        }
+
+        fn one_in(&mut self, n: usize) -> bool {
+            self.below(n) == 0
+        }
+
+        /// A file's content: the start of one of a few texts, which share
+        /// their first lines or their whole first page.
+        fn text(&mut self) -> Vec<u8> {
+            let page = "0123456789abcde\n".repeat(256);
+            let (whole, cuts): (String, &[usize]) = match self.below(4) {
+                0 => ("one\ntwo\nthree\nfour\n".into(), &[4, 8, 14, 19]),
+                1 => ("one\ntwo\nTHREE\nFOUR\n".into(), &[4, 8, 14, 19]),
+                2 => (page + "five\nsix\n", &[16, 4_080, 4_096, 4_101, 4_105]),
+                _ => (page + "FIVE\nSIX\n", &[16, 4_080, 4_096, 4_101, 4_105]),
+            };
+            whole.as_bytes()[..cuts[self.below(cuts.len())]].to_vec()
+        }
+    }
+
+    /// #736: what a restart decides on the rows it kept is what it decides on
+    /// every row, for generated ledgers and files: renamed, copied, copied and
+    /// truncated, grown, rewritten or gone while the engine was stopped, with
+    /// first pages that many share, and changed once more between the moment
+    /// the rows are picked and the decision.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_kept_rows_decide_what_every_row_decides() {
+        let (mut resumed, mut left_to_two, mut read_again, mut dropped) = (0, 0, 0, 0);
+        let mut changed_an_answer = 0;
+        for round in 0..3_000 {
+            let mut draw = Draw(round);
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: String| dir.path().join(name).to_string_lossy().into_owned();
+            // What was archived before the stop.
+            let mut committed = Vec::new();
+            for n in 0..1 + draw.below(4) {
+                let (path, text) = (p(format!("app{n}.log")), draw.text());
+                std::fs::write(&path, &text).unwrap();
+                let end = match draw.below(3) {
+                    0 => text.iter().position(|b| *b == b'\n').unwrap() + 1,
+                    _ => text.len(),
+                };
+                let mut row = row_of(&path, &text, end);
+                match draw.below(20) {
+                    0 => row.archived.inode = None,
+                    1 => row.archived.content = None,
+                    2 => row.archived.tail = None,
+                    3 => row.prefix = None,
+                    4 => row.archived.end_byte = 0,
+                    5 => row.observed_size = None,
+                    _ => {}
+                }
+                committed.push(row);
+            }
+            // What became of each file: `new` is a name nothing was archived
+            // under.
+            let step = |draw: &mut Draw, path: &str, new: &str| match draw.below(9) {
+                0 | 1 => drop(std::fs::rename(path, new)),
+                2 | 3 => {
+                    if std::fs::copy(path, new).is_ok() {
+                        std::fs::write(path, "").unwrap();
+                    }
+                }
+                4 => drop(std::fs::copy(path, new)),
+                5 => {
+                    let at = std::fs::OpenOptions::new().append(true).open(path);
+                    if let Ok(mut file) = at {
+                        file.write_all(b"three\nfour\n").unwrap();
+                    }
+                }
+                6 => std::fs::write(path, draw.text()).unwrap(),
+                7 => {
+                    // Another file at the path. The one it replaces is kept,
+                    // so that its inode is not used again at once.
+                    let _ = std::fs::rename(path, format!("{path}.kept"));
+                    std::fs::write(path, draw.text()).unwrap();
+                }
+                _ if draw.one_in(3) => std::fs::write(new, "").unwrap(),
+                _ => std::fs::write(new, draw.text()).unwrap(),
+            };
+            for (n, row) in committed.iter().enumerate() {
+                for turn in 0..1 + draw.below(2) {
+                    step(&mut draw, &row.path, &p(format!("new{n}{turn}.log")));
+                }
+            }
+            let pattern = p("*.log".into());
+            let mut fs = seeded_from(&pattern, &committed, false);
+            let mut whole = seeded_from(&pattern, &committed, false);
+            let first = picked(&fs, &committed);
+
+            // The files as they are when it is decided.
+            if first.is_some() && draw.one_in(2) {
+                let mut there: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path().to_string_lossy().into_owned())
+                    .filter(|path| path.ends_with(".log"))
+                    .collect();
+                there.sort();
+                let path = &there[draw.below(there.len())];
+                step(&mut draw, path, &p("late.log".into()));
+            }
+
+            let Some((rows, wanted)) = first else {
+                continue;
+            };
+            dropped += committed.len() - rows.len();
+            let (of_all, none) = whole.recognise(&every_row(&committed)).await;
+            assert!(none.is_none(), "every row was there");
+            let (mut of_kept, again) = fs.recognise(&wanted).await;
+            if let Some(mut wanted) = again {
+                read_again += 1;
+                // Would the rows at hand have come to the same?
+                let mut hasty = seeded_from(&pattern, &committed, false);
+                let at_hand = every_row(&rows);
+                changed_an_answer += usize::from(hasty.recognise(&at_hand).await.0 != of_all);
+                wanted.keep(committed.iter().cloned());
+                assert_eq!(wanted.kept.len(), committed.len());
+                let (rest, none) = fs.recognise(&wanted).await;
+                assert!(none.is_none(), "round {round}: every row was there");
+                of_kept.extend(rest);
+            }
+            let sorted = |mut found: Vec<Recognised>| {
+                found.sort_by(|a, b| a.path.cmp(&b.path));
+                found
+            };
+            let (of_kept, of_all) = (sorted(of_kept), sorted(of_all));
+            assert_eq!(of_kept, of_all, "round {round}");
+            assert_eq!(cursors_text(&fs), cursors_text(&whole), "round {round}");
+            resumed += of_all.len();
+            for file in whole.unnamed_files() {
+                let Some((_, head)) = first_page(&file.path) else {
+                    continue;
+                };
+                let rows = copied_rows(&committed, &file.path, file.inode, file.len, &head);
+                left_to_two += usize::from(rows.count() > 1);
+            }
+        }
+        let seen = [resumed, left_to_two, read_again, changed_an_answer, dropped];
+        println!(
+            "resumed, left to two originals, read again, of which with another answer, rows not \
+             kept: {seen:?}"
+        );
+        assert!(seen.iter().all(|n| *n >= 10), "{seen:?} shows too little");
+    }
+
+    /// #736: an empty new file is a copy of nothing, so no row is read for it,
+    /// however many there are. One that has grown by the time of the decision
+    /// is decided on every row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_row_is_read_for_an_empty_file_until_it_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let archived = |name: &str, text: &str| {
+            std::fs::write(p(name), text).unwrap();
+            let row = row_of(&p(name), text.as_bytes(), text.len());
+            std::fs::rename(p(name), p(&format!("{name}.kept"))).unwrap();
+            row
+        };
+        let committed = [archived("a.log", "\n"), archived("b.log", "one\n")];
+        let mut fs = seeded_from(&p("*.log"), &committed, false);
+        for n in 0..=MAX_TOLD_APART {
+            std::fs::write(p(&format!("empty{n}.log")), "").unwrap();
+        }
+        assert!(fs.wanted_rows().is_none(), "every new file is empty");
+
+        std::fs::write(p("copy-of-a.log"), "\n").unwrap();
+        let (rows, wanted) = picked(&fs, &committed).unwrap();
+        assert_eq!(rows.len(), 1, "one byte is enough to be looked for");
+        assert!(!wanted.every, "the empty files do not count");
+        let mut other = seeded_from(&p("*.log"), &committed, false);
+        let (found, again) = other.recognise(&wanted).await;
+        assert!(again.is_none(), "nothing is left to decide: {again:?}");
+        let found: Vec<(String, u64)> = found.into_iter().map(|f| (f.path, f.end_byte)).collect();
+        assert_eq!(found, [(p("copy-of-a.log"), 1)]);
+
+        std::fs::write(p("empty0.log"), "one\ntwo\n").unwrap();
+        // Another file renamed over one of them.
+        std::fs::rename(p("a.log.kept"), p("empty1.log")).unwrap();
+        let (mut found, again) = fs.recognise(&wanted).await;
+        let mut wanted = again.expect("two files have grown");
+        assert!(wanted.every);
+        wanted.keep(committed.iter().cloned());
+        let (rest, none) = fs.recognise(&wanted).await;
+        assert!(none.is_none());
+        found.extend(rest);
+        let mut found: Vec<(String, u64)> =
+            found.into_iter().map(|f| (f.path, f.end_byte)).collect();
+        found.sort();
+        let want = [("copy-of-a.log", 1), ("empty0.log", 4), ("empty1.log", 1)];
+        assert_eq!(found, want.map(|(name, end)| (p(name), end)));
+    }
+
+    /// #736: with more new files than are told apart every row is kept, and
+    /// the files are recognised as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn many_new_files_are_recognised_from_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: String| dir.path().join(name).to_string_lossy().into_owned();
+        for new in [MAX_TOLD_APART, MAX_TOLD_APART + 1] {
+            let committed: Vec<CommittedFile> = (0..new)
+                .map(|n| {
+                    let (path, text) = (p(format!("a{n}")), format!("file {new} {n}\n"));
+                    std::fs::write(&path, &text).unwrap();
+                    let row = row_of(&path, text.as_bytes(), text.len());
+                    std::fs::rename(&path, p(format!("b{n}"))).unwrap();
+                    row
+                })
+                .collect();
+            let mut fs = seeded_from(&p("*".into()), &committed, false);
+            let (rows, wanted) = picked(&fs, &committed).unwrap();
+            assert_eq!(wanted.every, new > MAX_TOLD_APART);
+            assert_eq!(rows.len(), new);
+            let (renamed, again) = fs.recognise(&wanted).await;
+            assert_eq!((renamed.len(), again.is_none()), (new, true));
+            for n in 0..new {
+                std::fs::remove_file(p(format!("b{n}"))).unwrap();
+            }
+        }
     }
 
     /// #748: every read records the digest of every byte below its end,

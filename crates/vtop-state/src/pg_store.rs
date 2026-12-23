@@ -30,7 +30,7 @@ use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
 };
-use crate::store::{BatchVisitor, StateStore};
+use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
@@ -990,9 +990,23 @@ impl StateStore for PgStateStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError> {
+        let mut cursors = Vec::new();
+        self.for_each_committed_path(source_type, &mut |files| {
+            cursors.extend(files);
+            Ok(())
+        })
+        .await?;
+        Ok(cursors)
+    }
+
+    async fn for_each_committed_path(
+        &self,
+        source_type: SourceType,
+        visit: &mut CommittedPathVisitor<'_>,
+    ) -> Result<(), VtopError> {
         // See the SQLite implementation (#621): `committed_cursors`,
         // partitioned by path and inode instead of by path.
-        let rows = sqlx::query(
+        let mut rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT progress_end_json::jsonb ->> 'path' AS path, \
                         progress_end_json::jsonb ->> 'inode' AS inode, \
@@ -1016,10 +1030,23 @@ impl StateStore for PgStateStore {
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        Ok(rows.iter().filter_map(committed_cursor_of).collect())
+        .fetch(&self.pool);
+        // A path's rows are together (`ORDER BY path`). One that cannot be
+        // read as a cursor is passed over.
+        let mut files: Vec<CommittedCursor> = Vec::new();
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let Some(cursor) = committed_cursor_of(&row) else {
+                continue;
+            };
+            if files.first().is_some_and(|first| first.path != cursor.path) {
+                visit(std::mem::take(&mut files))?;
+            }
+            files.push(cursor);
+        }
+        if !files.is_empty() {
+            visit(files)?;
+        }
+        Ok(())
     }
 
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {

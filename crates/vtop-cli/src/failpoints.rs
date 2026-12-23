@@ -351,6 +351,13 @@ pub(crate) mod wrap {
         ) -> Result<Vec<CommittedCursor>, VtopError> {
             self.0.committed_cursors_by_file(source_type).await
         }
+        async fn for_each_committed_path(
+            &self,
+            source_type: SourceType,
+            visit: &mut vtop_state::CommittedPathVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.0.for_each_committed_path(source_type, visit).await
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
         }
