@@ -28,7 +28,7 @@ notifications tools cannot rely on):
 
 `POST /setup {"source", "rotation", "seed", "tag", "line_bytes", "rotate_bytes"}`,
 `POST /backlog {"count": N}`, `POST /rotate`, `POST /live {"rate": R, "seconds": T}`,
-`GET /state`, `GET /written` (one `seq,epoch_seconds` line per line written live).
+`POST /probe` (what the live writer can write on this volume, flat out), `GET /state`, `GET /written` (one `seq,epoch_seconds` line per line written live).
 """
 from __future__ import annotations
 
@@ -43,6 +43,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from compare_common import capacity
+
 ACTIVE = "app.log"
 STYLES = ("rename", "copytruncate")
 SOURCES = ("file", "syslog-spool")
@@ -55,7 +57,7 @@ BASE_EPOCH = 1_795_000_000  # 2026-11-17, fixed so the backlog's timestamps do n
 
 def make_id(tag: str, seq: int) -> str:
     # The same token compare_common.checker.make_id writes (and its regex reads); repeated here so the
-    # generator runs in the harness container from this file and its package alone.
+    # generator does not load the checker in the harness container.
     return f"vtb-{tag}-{seq:010d}"
 
 
@@ -179,7 +181,30 @@ def live(spool: Spool, rate: float, seconds: float, stop: threading.Event, sleep
         if due > 0:
             spool.write(due, record_times=True)
             sent += due
-        sleep(0.01)
+        sleep(capacity.PAUSE)
+
+
+PROBE_DIRECTORY = ".capacity-probe"  # beside the sources on the spool volume; no tool's pattern reaches it
+PROBE_BURST = 10_000  # lines: `write` syncs once a burst, as it does when a live writer near its limit catches up
+
+
+def probe(root: str, like: Spool, *, settle: float = 1.0, seconds: float = 4.0, clock=time.time,
+          sleep=time.sleep) -> dict[str, float]:
+    """The lines a second the live writer can write: the same `write`, line size, rotation and volume as `like`, flat
+    out into a directory of its own that is removed afterwards. `like` itself is not touched."""
+    directory = os.path.join(root, PROBE_DIRECTORY)
+    shutil.rmtree(directory, ignore_errors=True)
+    try:
+        spool = Spool(directory, like.rotation, seed=like.seed, tag="probe000", line_bytes=like.line_bytes,
+                      rotate_bytes=like.rotate_bytes)
+
+        def burst() -> int:
+            spool.write(PROBE_BURST, record_times=True)
+            return PROBE_BURST
+
+        return capacity.measure(burst, settle=settle, seconds=seconds, clock=clock, sleep=sleep)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 # ------------------------------------------------------------------- service
@@ -233,6 +258,8 @@ def _handler(state: _State):
                     written = state.spool.write(int(spec["count"]))
                     self._answer(200, {"bytes": written, "next_seq": state.spool.next_seq,
                                        "seconds": round(time.time() - started, 3)})
+                elif self.path == "/probe":
+                    self._answer(200, probe(state.root, state.spool))
                 elif self.path == "/rotate":
                     self._answer(200, state.spool.rotate())
                 elif self.path == "/live":

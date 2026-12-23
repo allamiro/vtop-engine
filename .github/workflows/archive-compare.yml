@@ -7,7 +7,9 @@ name: archive comparison (VTOP, Vector, Kafka Connect S3)
 # benchmarks/archive_compare/plans.json that a hosted runner is valid for:
 # `smoke` (the default, and the nightly run: every tool, 2,000 records read back byte for byte, one K2 kill; about
 # 25 minutes with the image builds), `hosted-store-kills` (smoke, then crash-K1 and crash-K2: 9 kills per kind per
-# tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault) or `hosted-verify-readback` (smoke, then one
+# tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault), `hosted-live` (smoke, then live-check: a
+# producer beside each tool at a small fixed rate, and at a rate no producer can write; the job fails unless
+# `compare_common.assert_live` finds the first `ok` and the second refused) or `hosted-verify-readback` (smoke, then one
 # verify-fault run with VTOP's `verify-readback` profile, which is designed to read every object back; the job then
 # fails unless `archive_compare.assert_readback` finds VTOP read a corrupted object back, failed its batch on the
 # read-back check and committed none of it). Each tool gets 1 CPU, as #746 asks of a hosted run. Durations are the
@@ -26,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-store-kills, hosted-time-kills-fault or hosted-verify-readback"
+        description: "smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live or hosted-verify-readback"
         required: false
         default: "smoke"
   schedule:
@@ -54,8 +56,8 @@ jobs:
       - name: The plan input is one a hosted runner is valid for
         run: |
           case "${PLAN}" in
-            smoke|hosted-store-kills|hosted-time-kills-fault|hosted-verify-readback) ;;
-            *) echo "::error::plan must be smoke, hosted-store-kills, hosted-time-kills-fault or hosted-verify-readback, got '${PLAN}'"; exit 1 ;;
+            smoke|hosted-store-kills|hosted-time-kills-fault|hosted-live|hosted-verify-readback) ;;
+            *) echo "::error::plan must be smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live or hosted-verify-readback, got '${PLAN}'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -84,6 +86,13 @@ jobs:
         working-directory: benchmarks
         run: |
           python3 -m archive_compare.assert_readback \
+            "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: The low rate was offered and the impossible one refused
+        if: env.PLAN == 'hosted-live'
+        working-directory: benchmarks
+        run: |
+          python3 -m compare_common.assert_live \
             "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Upload the run directory

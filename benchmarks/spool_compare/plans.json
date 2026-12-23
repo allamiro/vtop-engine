@@ -1,7 +1,7 @@
 {
   "kind": "spool",
   "plan_version": 1,
-  "_comment": "What each spool run owes (#748). `minutes_per_run` is an estimate per system run, not a measurement; `python3 -m compare_common.plan spool_compare/plans.json <name>` prints the projection. Variant keys other than source and rotation are per-variant parameters. Lines are 200 bytes plus the newline.",
+  "_comment": "What each spool run owes (#748). `minutes_per_run` is an estimate per system run, not a measurement; `python3 -m compare_common.plan spool_compare/plans.json <name>` prints the projection. A plan that states `expected_rows` and `projected_hours` is refused when its cells no longer add up to them. Variant keys other than source and rotation are per-variant parameters. Lines are 200 bytes plus the newline.",
   "plans": {
     "smoke": {
       "_comment": "Minutes on a laptop or a hosted runner: proves the stack, the generator's rotations, the checker, a rotation kill and a kill through the S3 tap (K2, after the first PUT) end to end on small data. Correctness only.",
@@ -491,6 +491,10 @@
             {
               "source": "file",
               "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
             }
           ],
           "params": {
@@ -608,7 +612,7 @@
       ]
     },
     "full-spool": {
-      "_comment": "The dedicated Linux host: the cells `full` runs on VTOP's File source only, at the same sizes, on its Syslog-spool source. VTOP alone, as in hosted-spool; `full` itself holds the drain of a syslog spool.",
+      "_comment": "The dedicated Linux host: the kill and rotation cells `full` runs on VTOP's File source only, at the same sizes, on its Syslog-spool source. VTOP alone, as in hosted-spool; `full` itself holds the drain and the live cell of a syslog spool.",
       "host_class": "dedicated",
       "systems": [
         "vtop"
@@ -632,24 +636,6 @@
           "params": {
             "records": 10000,
             "rotate_bytes": 524288,
-            "seed": 748
-          }
-        },
-        {
-          "cell": "live",
-          "repetitions": 3,
-          "minutes_per_run": 14,
-          "variants": [
-            {
-              "source": "syslog-spool",
-              "rotation": "rename"
-            }
-          ],
-          "params": {
-            "live_fraction": 0.5,
-            "warmup_seconds": 120,
-            "measure_seconds": 600,
-            "rotate_bytes": 67108864,
             "seed": 748
           }
         },
@@ -755,6 +741,701 @@
             "records": 1500000,
             "rotate_bytes": 16777216,
             "seed": 748
+          }
+        }
+      ]
+    },
+    "hosted-live": {
+      "_comment": "Does a live cell accept the rate its generator can write and refuse the one it cannot, on both sources? `live-check` at a small fixed rate with rotations under load, and at a rate far above any generator's, on a hosted runner: correctness only, no latency. The refused variants are seconds long, so that a refusal that did not happen ends too. `compare_common.assert_live` reads `expect`.",
+      "host_class": "hosted",
+      "systems": [
+        "fluent-bit",
+        "vtop",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable"
+        ],
+        "vtop": [
+          "strong"
+        ],
+        "vector": [
+          "acks"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "live-check",
+          "repetitions": 1,
+          "minutes_per_run": 4,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename",
+              "rate": 2000,
+              "warmup_seconds": 60,
+              "measure_seconds": 120,
+              "expect": "ok"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename",
+              "rate": 2000,
+              "warmup_seconds": 60,
+              "measure_seconds": 120,
+              "expect": "ok"
+            },
+            {
+              "source": "file",
+              "rotation": "copytruncate",
+              "rate": 2000000,
+              "warmup_seconds": 1,
+              "measure_seconds": 4,
+              "expect": "refused"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate",
+              "rate": 2000000,
+              "warmup_seconds": 1,
+              "measure_seconds": 4,
+              "expect": "refused"
+            }
+          ],
+          "params": {
+            "rotate_bytes": 8388608,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "jan-drain-spool": {
+      "_comment": "January 2027, the dedicated host: `full`'s drain of a file backlog and of a syslog spool, the three tools. `minutes_per_run` is the mean over the tools of spool-v0127-drain's wall times, with a tool that failed there counted as finishing.",
+      "host_class": "dedicated",
+      "expected_rows": 32,
+      "projected_hours": 4.0,
+      "systems": [
+        "fluent-bit",
+        "vtop",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable"
+        ],
+        "vtop": [
+          "strong"
+        ],
+        "vector": [
+          "acks",
+          "disk-buffer"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "drain",
+          "repetitions": 3,
+          "minutes_per_run": 9,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 21474836,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "timeout_minutes": 90
+          }
+        }
+      ]
+    },
+    "jan-spool-correct": {
+      "_comment": "January 2027, the dedicated host: full-spool's kills and rotations at full size on VTOP's Syslog-spool source.",
+      "host_class": "dedicated",
+      "expected_rows": 22,
+      "projected_hours": 2.9,
+      "systems": [
+        "vtop"
+      ],
+      "profiles": {
+        "vtop": [
+          "strong"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "crash-K1",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 6000000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748,
+            "n_range": [
+              2,
+              8
+            ]
+          }
+        },
+        {
+          "cell": "crash-K2",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 6000000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748,
+            "n_range": [
+              2,
+              8
+            ]
+          }
+        },
+        {
+          "cell": "crash-K3",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748
+          }
+        },
+        {
+          "cell": "crash-K4-rotation",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 16777216,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748
+          }
+        },
+        {
+          "cell": "down-while-rotating",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 16777216,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "jan-files-correct-vtop": {
+      "_comment": "January 2027, the dedicated host: `full`'s kills and rotations at full size on VTOP's File source.",
+      "host_class": "dedicated",
+      "expected_rows": 22,
+      "projected_hours": 2.9,
+      "systems": [
+        "vtop"
+      ],
+      "profiles": {
+        "vtop": [
+          "strong"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "crash-K1",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 6000000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748,
+            "n_range": [
+              2,
+              8
+            ]
+          }
+        },
+        {
+          "cell": "crash-K2",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 6000000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748,
+            "n_range": [
+              2,
+              8
+            ]
+          }
+        },
+        {
+          "cell": "crash-K3",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748
+          }
+        },
+        {
+          "cell": "crash-K4-rotation",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "file",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 16777216,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748
+          }
+        },
+        {
+          "cell": "down-while-rotating",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "file",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 16777216,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "jan-files-correct-others": {
+      "_comment": "January 2027, the dedicated host: jan-files-correct-vtop's cells for the other two tools, Vector in both profiles.",
+      "host_class": "dedicated",
+      "expected_rows": 66,
+      "projected_hours": 8.6,
+      "systems": [
+        "fluent-bit",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable"
+        ],
+        "vector": [
+          "acks",
+          "disk-buffer"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "crash-K1",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 6000000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748,
+            "n_range": [
+              2,
+              8
+            ]
+          }
+        },
+        {
+          "cell": "crash-K2",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 6000000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748,
+            "n_range": [
+              2,
+              8
+            ]
+          }
+        },
+        {
+          "cell": "crash-K3",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748
+          }
+        },
+        {
+          "cell": "crash-K4-rotation",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "file",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 16777216,
+            "seed": 748,
+            "kills_per_run": 3,
+            "kill_seed": 748
+          }
+        },
+        {
+          "cell": "down-while-rotating",
+          "repetitions": 3,
+          "minutes_per_run": 8,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "file",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "rotate_bytes": 16777216,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "jan-live": {
+      "_comment": "January 2027, the dedicated host: `full`'s live cell on both sources, the three tools. Each `rate` is half the slowest tool's (Fluent Bit's) median drain rate for that source in spool-v0127-drain, so the plan needs no drain of its own.",
+      "host_class": "dedicated",
+      "expected_rows": 24,
+      "projected_hours": 4.8,
+      "systems": [
+        "fluent-bit",
+        "vtop",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable"
+        ],
+        "vtop": [
+          "strong"
+        ],
+        "vector": [
+          "acks"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "live",
+          "repetitions": 3,
+          "minutes_per_run": 15,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename",
+              "rate": 16492.3
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename",
+              "rate": 16247.4
+            }
+          ],
+          "params": {
+            "warmup_seconds": 120,
+            "measure_seconds": 600,
+            "rotate_bytes": 67108864,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "dec-drain": {
+      "_comment": "December 2026, as it was run: results/spool-v0127-drain, docs/benchmarks/spool-comparison-drain.md. A record, not a plan to change.",
+      "host_class": "dedicated",
+      "systems": [
+        "fluent-bit",
+        "vtop",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable"
+        ],
+        "vtop": [
+          "strong"
+        ],
+        "vector": [
+          "acks",
+          "disk-buffer"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "drain",
+          "repetitions": 3,
+          "minutes_per_run": 12,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 21474836,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "timeout_minutes": 90
           }
         }
       ]

@@ -26,7 +26,9 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
+import sys
 from collections.abc import Iterable
 from typing import Any
 
@@ -126,6 +128,18 @@ def worktree_dirty(repo: str = REPO) -> bool:
             continue
         return True
     return False
+
+
+# The variables that change what a run is; a command line without them would not repeat it.
+COMMAND_VARIABLES = ("VTOP_ENGINE_REF", "VTOP_SOURCE_CPUS", "VTOP_SOURCE_MEMORY", "VTOP_LAB_SUBNET")
+
+
+def command_line(script: str, argv: list[str] | None) -> str:
+    """The command that started this run, from the repository root: the variables above that are set, the script and
+    its arguments as they were given. environment.json's `commands` holds it, and one more for each `--resume`, so a
+    published run can be repeated from its own record. Outside the fingerprint: a resume has another command."""
+    given = [f"{name}={os.environ[name]}" for name in COMMAND_VARIABLES if os.environ.get(name)]
+    return shlex.join([*given, "python3", script, *(sys.argv[1:] if argv is None else argv)])
 
 
 def host_label(docker_platform: str) -> str:
