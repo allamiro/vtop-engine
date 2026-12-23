@@ -55,8 +55,9 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
 | `verify-fault` | correctness | the tap flips one bit in the body of a read-back for one object in ten (one in five in the `verify-readback` plans; a seeded hash of the key). Per run: objects selected, read back, noticed, and committed past ([`faults.py`](faults.py)). A tool the tap saw issue no object GET in the run is a `refused` row whose note gives its HEAD and PUT counts, not a score: it was shown nothing corrupt (VTOP `strong` verifies with the store's own SHA-256 over HEAD, so it is refused here). VTOP's `verify-readback` profile is designed to read every object back, so that the flip reaches its read-back check (the SDK's check of the checksum the store sent with the body, or, when the store sent none, VTOP's own BLAKE3 over it): the batch is designed to fail, its range to be replayed, and the replay to go under a fresh attempt key while the corrupt-looking key is left as it is. Its row's `note` carries the evidence from VTOP's own log (`read-back evidence: gets=... readback_failures=... object_readback_failures=... readback_verified=... key_fallbacks=... failed_then_committed=... flipped_data_keys=... ranges_short=... flipped_attempts_accepted=...`): each data object the tap flipped must have failed its own verification, so a replay's second copy of the records is not taken for a refusal, and `duplicates` above 0 is expected there: the failed batch's object and its replay hold the same records |
 
 The kill schedule (the Nth PUT, the seconds) comes from a recorded seed and the run number, never from the tool, so
-every tool meets the same schedule. `kills.csv` records each kill, its trigger and the time to the first object after
-the restart.
+every tool meets the same schedule. `kills.csv` records each kill, its trigger and the seconds from
+its restart to the first object the tool wrote before the next kill, or that there was none. The CSV's
+`seconds_to_first_object_after_restart` is the median over a run's restarts, one with no object counted as the longest.
 
 ## Run it
 

@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import csv
 import json
 import os
 import re
@@ -344,23 +343,12 @@ def down_while_rotating(running: Callable[[], bool], stop: Callable[[], None], r
     return rotations
 
 
-def first_object_after(listing: list[dict[str, Any]], times: list[float]) -> str:
-    """The median seconds from each restart to the first object whose LastModified follows it."""
-    stamps = sorted(checker.parse_time(e["lastModified"]) for e in listing if e.get("lastModified"))
-    gaps = []
-    for at in times:
-        later = [s for s in stamps if s >= at]
-        if later:
-            gaps.append(later[0] - at)
-    return f"{stats.median(gaps):.1f}" if gaps else ""
-
-
 class Runner:
     def __init__(self, args: argparse.Namespace, env: dict[str, Any], run_dir: str, vtop_image: str):
         self.args, self.env, self.run_dir, self.vtop_image = args, env, run_dir, vtop_image
         self.tag = lab.run_tag(env["run_id"])
         self.index = 0
-        self.kills_path = os.path.join(run_dir, "kills.csv")
+        self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"])
 
     def describe(self, item: plans.Planned) -> dict[str, str]:
         reg = registry.load()
@@ -371,18 +359,6 @@ class Runner:
         return {"system_version": version,
                 "image_digest": self.env["comparable"]["images"].get(item.system, image),
                 "config_sha256": recorded.get("sha256", "")}
-
-    def record_kill(self, item: plans.Planned, point: kills.KillPoint, trigger: str, killed_at: float,
-                    delay_ms: Any, restarted_at: float, last_line: str) -> None:
-        new = not os.path.exists(self.kills_path)
-        with open(self.kills_path, "a", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            if new:
-                writer.writerow(kills.KILLS_COLUMNS)
-            writer.writerow([self.env["run_id"], item.system, item.profile, item.cell, item.repetition,
-                             point.index, point.kind, trigger, point.n or "", point.at_seconds or "",
-                             point.window_ms if point.window_ms is not None else "", f"{killed_at:.3f}",
-                             delay_ms, f"{restarted_at:.3f}", "", last_line])
 
     def execute(self, item: plans.Planned) -> dict[str, Any]:
         config = require_config(item.system, item.profile)
@@ -407,6 +383,7 @@ class Runner:
                                 "rotate_bytes": int(p.get("rotate_bytes", 64 * 2**20))})
             return self._cell(item, tool, logs)
         finally:
+            self.kill_log.write()  # a failed run's kills too, with no gap
             try:
                 tool.save_logs(logs)
             except (OSError, RuntimeError) as exc:  # best effort: never hide the run's own error
@@ -453,7 +430,6 @@ class Runner:
         timeout = float(p.get("timeout_minutes", 30)) * 60
         prefix = PREFIX[item.system]
         out: dict[str, Any] = {}
-        restarts: list[float] = []
         rotations_by_harness = 0
         if item.cell != "live":
             preload = records if item.cell != "down-while-rotating" else records // 3
@@ -508,9 +484,9 @@ class Runner:
                         tool.tap_ctl("/reset", {})
                         if index + 1 < len(points):
                             tool.tap_ctl("/arm", {"kind": kind, "n": points[index + 1].n, "container": container})
+                    starting = time.time()
                     life = tool.restart_tool()
-                    restarts.append(life)
-                    self.record_kill(item, point, kind, killed_at, delay, life, last)
+                    self.kill_log.add(item, point, kind, killed_at, delay, starting, life, last)
                 if fired == 0:
                     raise runner.ToolFailed(f"no {kind} kill fired: the tool went idle before the first trigger")
                 out["kills"] = fired
@@ -548,8 +524,8 @@ class Runner:
                     "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
         if item.cell in ("crash-K4-rotation", "down-while-rotating"):
             out["rotations"] = len(state.get("rotations", []))
-        if restarts:
-            out["seconds_to_first_object_after_restart"] = first_object_after(entries, restarts)
+        if self.kill_log.lives:
+            out["seconds_to_first_object_after_restart"] = self.kill_log.first_object(entries)
         if item.cell == "smoke" and (result.gaps or result.duplicates or result.torn_objects or result.unexpected):
             raise runner.ToolFailed(f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, "
                                     f"{result.torn_objects} torn, {result.unexpected} unexpected; the tool is not "
@@ -836,6 +812,7 @@ def main(argv: list[str] | None = None) -> int:
         env = recorded
         try:
             runner.check_resume(env, comparable)
+            kills.check_resume(env)
         except schema.RunRefused as exc:
             print(f"resume refused: {exc}", file=sys.stderr)
             return 2
@@ -845,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(run_dir)
         env = environment.new_environment(KIND.name, run_id, plan, comparable, configs, telemetry={
             s: TELEMETRY[s] for s in plan["systems"]}, private=args.private,
-            extra={"durability": durability, "deviations": DEVIATIONS})
+            extra={"durability": durability, "deviations": DEVIATIONS, **kills.RECORDED})
         environment.save(run_dir, env)
     driver = Runner(args, env, run_dir, vtop_image)
     outcome = runner.run_plan(run_dir, KIND, env, driver.describe, driver.execute,

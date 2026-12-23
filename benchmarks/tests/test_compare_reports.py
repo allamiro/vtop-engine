@@ -194,3 +194,39 @@ def test_a_refused_verify_fault_row_is_drawn_as_a_refusal_not_a_score(tmp_path):
     line = next(row for row in scoreboard.splitlines() if row.startswith("| corrupt objects committed past"))
     assert "| refused |" in line and line.rstrip().endswith("| no comparison |"), line
     assert "behind on: corrupt objects committed past" not in page
+
+
+@pytest.mark.parametrize("kind", ["archive", "spool"])
+def test_a_page_says_how_its_run_measured_the_first_object_after_a_restart(kind, tmp_path):
+    from compare_common import kills
+
+    fixture = importlib.import_module(f"{kind}_compare.fixture")
+    spec = importlib.import_module(f"{kind}_compare.report").REPORT
+    run = fixture.write_run(str(tmp_path / "runs"))
+    path = os.path.join(run, "environment.json")
+    with open(path) as handle:
+        env = json.load(handle)
+    pages = {}
+    for name, marks in (("old", {}), ("new", kills.RECORDED)):
+        with open(path, "w") as handle:
+            json.dump({**{k: v for k, v in env.items() if k not in kills.RECORDED}, **marks}, handle)
+        creport.build(run, spec, str(tmp_path), doc_path=str(tmp_path / f"{name}.md"),
+                      img_dir=str(tmp_path / "img"))
+        pages[name] = (tmp_path / f"{name}.md").read_text()
+    assert kills.OLD_MEASURE in pages["old"] and kills.NEW_MEASURE not in pages["old"]
+    assert kills.NEW_MEASURE in pages["new"] and kills.OLD_MEASURE not in pages["new"]
+    # Nothing else on the page depends on it.
+    assert pages["old"].replace(kills.OLD_MEASURE, "") == pages["new"].replace(kills.NEW_MEASURE, "")
+
+
+def test_every_committed_crash_run_carries_the_note_of_the_old_measure():
+    from compare_common import kills
+
+    for kind in ("archive", "spool"):
+        for run in regenerate.committed_runs(kind):
+            with open(os.path.join(run, "environment.json")) as handle:
+                env = json.load(handle)
+            with open(os.path.join(run, "report.json")) as handle:
+                page = os.path.join(regenerate.REPO, json.load(handle)["doc"])
+            with open(page) as handle:
+                assert kills.measure_note(env) in handle.read(), page
