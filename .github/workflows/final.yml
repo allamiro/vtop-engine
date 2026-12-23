@@ -1,0 +1,137 @@
+name: spool pass, the reviewed head (throwaway)
+'on':
+  push:
+    branches:
+    - bench/736-try-spool-final
+permissions:
+  contents: read
+env:
+  BASE: 4b38c76f6cf116c9873ed58baf72b2845d8c46e5
+jobs:
+  image:
+    name: image ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        build:
+        - before
+        - after
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: v0.12.9's engine
+      if: matrix.build == 'before'
+      run: 'set -euo pipefail
+
+        git checkout -q "$BASE" -- crates Cargo.toml Cargo.lock
+
+        git diff --cached --stat
+
+        [[ "$(git rev-parse "$BASE:crates")" == "$(git write-tree | xargs -I{} git rev-parse {}:crates)" ]]
+
+        '
+    - name: Build
+      run: 'set -euo pipefail
+
+        docker build -q -f docker/Dockerfile -t "spool:${{ matrix.build }}" .
+
+        docker run --rm --entrypoint vtopctl "spool:${{ matrix.build }}" --version
+
+        docker save "spool:${{ matrix.build }}" | gzip -1 > image.tgz
+
+        '
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: image-${{ matrix.build }}
+        path: image.tgz
+        retention-days: 7
+  proof:
+    name: ${{ matrix.mode }}
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+        - drain
+        - once
+        - numbered
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        path: images
+    - name: Load both builds and start the lab's MinIO
+      run: 'set -euo pipefail
+
+        for b in before after; do gunzip -c "images/image-$b/image.tgz" | docker load; done
+
+        rm -rf images
+
+        docker compose build -q minio
+
+        docker compose up -d --wait minio
+
+        sudo apt-get install -y -q python3-numpy >/dev/null
+
+        df -h / /mnt; free -h; nproc; sudo swapoff -a
+
+        '
+    - name: Run
+      env:
+        AWS_ACCESS_KEY_ID: minioadmin
+        AWS_SECRET_ACCESS_KEY: minioadmin
+        AWS_DEFAULT_REGION: us-east-1
+      run: "set -euo pipefail\nsudo mkdir -p /mnt/spool; sudo chown \"$(id -u)\" /mnt/spool\n/usr/bin/python3 -u spool_proof.py \"${{ matrix.mode }}\" --image v0129=spool:before --image fixed=spool:after \\\n  --out \"$RUNNER_TEMP/out\" --work /mnt/spool\n"
+    - name: What the kernel killed
+      if: always()
+      run: sudo dmesg | grep -iE 'oom|killed process' | tee "$RUNNER_TEMP/out/dmesg.txt" || true
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      if: always()
+      with:
+        name: proof-${{ matrix.mode }}
+        path: ${{ runner.temp }}/out
+        retention-days: 30
+  k4:
+    name: K4, room ${{ matrix.room }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+        - after
+        room:
+        - 2x4MiB
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - name: The build, the room and the plan, as commits (the runner refuses a changed tree)
+      run: "set -euo pipefail\ngit config user.name scratch; git config user.email scratch@example.invalid\n[[ \"${{ matrix.build }}\" == after ]] || git checkout -q \"$BASE\" -- crates Cargo.toml Cargo.lock\nif [[ \"${{ matrix.room }}\" == 2x4MiB ]];\
+        \ then\n  f=$(ls benchmarks/spool_compare/tools/vtop/*)\n  sed -i 's/max_bytes: 33554432/max_bytes: 4194304/; s/max_concurrent_batches: 8/max_concurrent_batches: 2/' $f\n  grep -nE 'max_bytes: |max_concurrent_batches: ' $f\nfi\npython3 spool_plan.py\n\
+        python3 - <<'PY'\nimport json\nP='benchmarks/spool_compare/plans.json'; d=json.load(open(P)); h=d['plans']['hosted-spool']\nh['cells']=[c for c in h['cells'] if c['cell'] in ('smoke','crash-K4-rotation')]\njson.dump(d,open(P,'w'),indent=2)\nPY\n\
+        git add -A; git commit -qm cells; git show --stat | tail -20\n"
+    - name: Run
+      run: "set -o pipefail\npython3 benchmarks/spool_compare/run.py --plan hosted-spool --host-class hosted --tool-cpus 1 \\\n  --no-disk-probe --run-id \"spool-${{ matrix.build }}-${{ matrix.room }}\" --max-hours 5 2>&1 | tee run.log\n"
+    - name: The counts
+      if: always()
+      run: "python3 - <<'PY'\nimport csv, glob\nkeep = (\"cell\", \"rotation\", \"repetition\", \"status\", \"kills\", \"records_expected\", \"records_present\", \"gaps\",\n        \"duplicates\", \"torn_objects\", \"orphan_objects\", \"unexpected\")\n\
+        for path in glob.glob(\"benchmarks/spool_compare/results/spool-*/spool.csv\"):\n    for row in csv.DictReader(open(path)):\n        if row[\"source\"] == \"syslog-spool\":\n            print(\" \".join(f\"{k}={row.get(k)}\" for k in keep), row.get(\"\
+        note\", \"\")[:200])\nPY\ngrep -rhc file_pass_bounded benchmarks/spool_compare/results/*/logs/*/ 2>/dev/null | paste -sd' ' || true\ngrep -rlE file_pass_bounded benchmarks/spool_compare/results/ | sed 's/^/bounded pass in /' || true\n"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      if: always()
+      with:
+        name: cells-${{ matrix.build }}-${{ matrix.room }}
+        path: 'benchmarks/spool_compare/results/spool-${{ matrix.build }}-${{ matrix.room }}
+
+          run.log
+
+          '
+        retention-days: 30
