@@ -19,7 +19,9 @@
 //!    [`Case::found_within`] of T, or of the time by which all have been asked.
 //!    Fair exceptions:
 //!    - Every first answer is in before that. Then nobody is asked again, and
-//!      the caller, who hears that nobody leads, asks anew.
+//!      the caller, who hears that nobody leads, asks anew. Unless the latest
+//!      redirect until then named that leader: then it is asked, and serves
+//!      the request.
 //!    - A voter that hung, was down, or lost the connection earlier in the same
 //!      request is not asked again, so none of those is drawn as the leader.
 //! 3. A read or a proposal that ends unserved has reached every voter, or it
@@ -28,7 +30,7 @@
 //!    anything but redirect gets one under the same entry. Every copy is the
 //!    same bytes, so the same request id, which metadata applies once. A
 //!    membership change reaches no second voter, unless the first redirected or
-//!    was not reached.
+//!    was not reached, and no entry gets it twice.
 //!
 //! What this does not cover: a lease request's age and a refusal of a proposal,
 //! which have tests of their own; wrong or stale addresses; and any pace but the
@@ -146,6 +148,8 @@ struct Copied {
     entry: usize,
     voter: u64,
     fate: Fate,
+    /// Whom its redirect names.
+    named: Option<u64>,
     request: VtpmFrame,
 }
 
@@ -293,6 +297,7 @@ impl Case {
                 entry,
                 voter,
                 fate,
+                named,
                 request: request.clone(),
             });
             Box::pin(async move {
@@ -374,6 +379,36 @@ impl Case {
         Err(told)
     }
 
+    /// Whether the latest redirect to a voter, up to `over`, names `leader`
+    /// when that one leads and has no copy pending. `over` is when the last
+    /// first answer is in; a voter asked again that answers at that very moment
+    /// may come before or after it, and nothing is held then.
+    fn names(&self, leader: u64, over: Duration, copies: &[Copied]) -> bool {
+        let voters = 1..=self.voters.len() as u64;
+        let named = |copy: &&Copied| {
+            let named = copy.named.filter(|named| voters.contains(named));
+            copy.over <= over && named.is_some_and(|named| named != copy.voter)
+        };
+        let Some(latest) = copies.iter().filter(named).map(|copy| copy.over).max() else {
+            return false;
+        };
+        let asked_again = |(index, copy): (usize, &Copied)| {
+            copy.over == over && copies[..index].iter().any(|it| it.entry == copy.entry)
+        };
+        if copies.iter().enumerate().any(asked_again) {
+            return false;
+        }
+        self.leader().is_some_and(|(_, from)| latest >= from)
+            && copies
+                .iter()
+                .filter(|copy| copy.over == latest && named(copy))
+                .all(|copy| copy.named == Some(leader))
+            && copies
+                .iter()
+                .filter(|copy| copy.voter == leader && copy.at < latest)
+                .all(|copy| copy.over < latest)
+    }
+
     fn faults(
         &self,
         copies: &[Copied],
@@ -413,6 +448,9 @@ impl Case {
             if once && may_have_it && index + 1 < copies.len() {
                 faults.push("a membership change goes to another voter".to_owned());
             }
+            if once && copies[..index].iter().any(|it| it.entry == copy.entry) {
+                faults.push("a membership change goes to one entry twice".to_owned());
+            }
         }
         if let Some((leader, from)) = self.leader().filter(|_| !once) {
             let all_asked = S * (self.entries.len() as u32 - 1);
@@ -421,6 +459,9 @@ impl Case {
                 .filter_map(|entry| copies.iter().find(|copy| copy.entry == entry))
                 .map(|first| first.over)
                 .max();
+            if !served && first_answers_over.is_some_and(|over| self.names(leader, over, copies)) {
+                faults.push(format!("voter {leader} leads and was named last"));
+            }
             let waited = first_answers_over.is_some_and(|over| over > by);
             if waited && !(served && took <= by) {
                 faults.push(format!(

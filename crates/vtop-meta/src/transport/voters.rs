@@ -58,9 +58,10 @@
 //! While a voter that has not answered at all is still waited for, those that
 //! redirected are asked again after `S` to `1.5 * S`, since one of them may lead
 //! by now. Voters that are only being asked again do not count: with nobody
-//! else left to answer, the request ends. That interval doubles with each
-//! request in a row that was not served, so that in a long outage a request
-//! asks each voter once, as it always did.
+//! else left to answer, at most one more is asked, the one that a redirect named
+//! after it had redirected itself, and then the request ends. That interval
+//! doubles with each request in a row that was not served, so that in a long
+//! outage a request asks each voter once, and that one a second time.
 
 use std::net::SocketAddr;
 use std::time::Duration;
