@@ -558,6 +558,38 @@ pub async fn dispatch(cli: Cli) -> i32 {
     code
 }
 
+/// `discover`: the sources, one after the other (#736). The array is not built
+/// first, which took several times the memory of the list itself.
+fn print_sources(
+    sources: Vec<vtop_adapters::base::DiscoveredSource>,
+    json: bool,
+) -> Result<(), VtopError> {
+    let mut rows = crate::report::JsonRows::top_level();
+    let mut out = crate::report::Printer::stdout();
+    if !json {
+        out.line(&format!("{:<14} {:<8} SOURCE", "TYPE", "FORMAT"))?;
+    }
+    for s in sources {
+        if json {
+            let row = serde_json::json!({
+                "source_type": s.source_type.as_str(),
+                "source_name": s.source_name,
+                "format": s.format.as_str(),
+            });
+            out.text(&rows.row(&row)?)?;
+        } else {
+            out.line(&format!(
+                "{:<14} {:<8} {}",
+                s.source_type, s.format, s.source_name
+            ))?;
+        }
+    }
+    if json {
+        out.line(rows.end())?;
+    }
+    out.flush()
+}
+
 /// Rows `list-batches` reads and prints at a time.
 const LIST_PAGE: usize = 500;
 
@@ -714,26 +746,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            let sources = engine.discover().await?;
-            if cli.json {
-                let v: Vec<_> = sources
-                    .iter()
-                    .map(|s| {
-                        serde_json::json!({
-                            "source_type": s.source_type.as_str(),
-                            "source_name": s.source_name,
-                            "format": s.format.as_str(),
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&v)?);
-            } else {
-                println!("{:<14} {:<8} SOURCE", "TYPE", "FORMAT");
-                for s in sources {
-                    println!("{:<14} {:<8} {}", s.source_type, s.format, s.source_name);
-                }
-            }
-            Ok(())
+            print_sources(engine.discover().await?, cli.json)
         }
         Command::ProcessOnce { source, config } => {
             let (cfg, streams) = load(config)?;

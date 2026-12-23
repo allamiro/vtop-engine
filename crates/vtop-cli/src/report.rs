@@ -162,15 +162,15 @@ pub const NOT_STAMPED: &[(&str, usize, &str, &str)] = &[
     ),
     (
         "commands.rs",
-        2,
-        "discover --json, process-once --json",
-        "arrays of rows: a row gains fields, the array has nowhere to put one",
+        1,
+        "process-once --json",
+        "an array of rows: a row gains fields, the array has nowhere to put one",
     ),
     (
         "commands.rs",
         0,
-        "list-batches --json, whose rows `JsonRows` prints",
-        "an array of rows, as the two above",
+        "discover --json and list-batches --json, whose rows `JsonRows` prints",
+        "arrays of rows, as the one above",
     ),
     (
         "commands.rs",
