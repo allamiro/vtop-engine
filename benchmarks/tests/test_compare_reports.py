@@ -219,6 +219,51 @@ def test_a_page_says_how_its_run_measured_the_first_object_after_a_restart(kind,
     assert pages["old"].replace(kills.OLD_MEASURE, "") == pages["new"].replace(kills.NEW_MEASURE, "")
 
 
+@pytest.mark.parametrize("plan, share", [("full", "ten"), ("verify-readback", "five")])
+def test_the_fault_chart_names_the_share_of_objects_its_own_plan_corrupted(plan, share, tmp_path, monkeypatch):
+    # `verify-readback` corrupts one object in five (#746), the other plans one in ten.
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    drawn, draw = {}, creport.draw_chart
+    monkeypatch.setattr(creport, "draw_chart", lambda plt, chart, *rest: (
+        drawn.update({chart.name: chart.subtitle}), draw(plt, chart, *rest))[1])
+    run = fixture.write_run(str(tmp_path), plan_name=plan)
+    creport.build(run, REPORT, str(tmp_path), doc_path=str(tmp_path / "page.md"), img_dir=str(tmp_path / "img"))
+    assert f"a read-back of one object in {share}." in (tmp_path / "page.md").read_text()
+    assert f"a read-back of one object in {share}." in drawn["archive-verify-fault"]
+
+
+def test_the_axis_label_stays_inside_the_chart_beside_six_digit_ticks(tmp_path):
+    # The fixture's Fluent Bit drains 180,000 lines/s: the ticks pushed "lines/s" off the left edge.
+    from spool_compare import fixture
+    from spool_compare.report import REPORT
+
+    run = fixture.write_run(str(tmp_path), plan_name="full")
+    rows, env = schema.load_run(run, REPORT.kind)
+    systems = env["plan"]["systems"]
+    plt = creport.setup_matplotlib("test")
+    kept = []
+
+    class Keep:
+        """pyplot, except that a chart stays open to be measured."""
+        close = staticmethod(kept.append)
+
+        def __getattr__(self, name):
+            return getattr(plt, name)
+
+    chart = next(c for c in REPORT.charts if c.name == "spool-drain-throughput")
+    creport.draw_chart(Keep(), chart, rows, REPORT.kind, systems,
+                       {s: creport.primary_profile(env["plan"], s) for s in systems}, {s: s for s in systems},
+                       REPORT.group_label, "footer", str(tmp_path))
+    (fig,) = kept
+    try:
+        assert max(fig.axes[0].get_yticks()) >= 100_000
+        assert all(ax.yaxis.label.get_window_extent().x0 >= 0 for ax in fig.axes)
+    finally:
+        plt.close(fig)
+
+
 def test_every_committed_crash_run_carries_the_note_of_the_old_measure():
     from compare_common import kills
 

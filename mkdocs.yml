@@ -243,12 +243,17 @@ nav:
       - Comparison summary: benchmarks/comparison-summary.md
       - Kafka comparison: benchmarks/kafka-comparison.md
       - Kafka failover: benchmarks/kafka-failover.md
+      - AWS results, v0.12.7: benchmarks/aws-v0.12.7.md
       - AWS results, v0.11.1: benchmarks/aws-v0.11.1.md
       - Kafka whole-replica-set crash: benchmarks/kafka-crash.md
       - Group commit crash, v0.12.0-rc.3: benchmarks/kafka-crash-group-commit-v0.12.0-rc.3.md
+      - Archive comparison, drain: benchmarks/archive-comparison-drain.md
+      - Archive comparison, live: benchmarks/archive-comparison-live.md
       - Archive comparison, store kills: benchmarks/archive-comparison-store-kills.md
       - Archive comparison, time kills and fault: benchmarks/archive-comparison-time-kills-fault.md
+      - Archive comparison, read-back fault: benchmarks/archive-comparison-readback.md
       - Link comparison: benchmarks/link-comparison.md
+      - Spool comparison, drain: benchmarks/spool-comparison-drain.md
       - Spool comparison, crash: benchmarks/spool-comparison-crash.md
       - Spool comparison, rotation: benchmarks/spool-comparison-rotation.md
       - AWS plan, v0.11.0: benchmarks/aws-v0.11.0.md

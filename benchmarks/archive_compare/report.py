@@ -78,8 +78,8 @@ REPORT = creport.Report(
                        M("orphans", "orphan objects", "orphan_objects", "lower", CRASH, reduce="sum",
                          digits=0))),
         creport.Chart("archive-verify-fault", "A corrupted read-back",
-                      "The tap flips one bit in the body of a read-back of one object in ten. A tool that never "
-                      "reads back cannot notice it: that is by design, and no speed ranking is drawn from it.",
+                      "The tap flips one bit in the body of a read-back of one object in {fault_one_in}. A tool that "
+                      "never reads back cannot notice it: that is by design, and no speed ranking is drawn from it.",
                       (M("past", "corrupt objects committed past", "corrupted_committed_past", "lower",
                          ("verify-fault",), reduce="sum", digits=0),)),
     ),

@@ -6,7 +6,7 @@
 > The exact text each tool ran with is recorded verbatim in the run's `environment.json` (linked below). These are the committed files it was taken from, and a file can have changed since the run:
 >
 > - Kafka Connect S3 (Lenses): files [`benchmarks/archive_compare/tools/connect-lenses/exactly-once.properties`](../../benchmarks/archive_compare/tools/connect-lenses/exactly-once.properties); and everything in [`benchmarks/archive_compare/tools/connect-lenses/`](../../benchmarks/archive_compare/tools/connect-lenses/)
-> - VTOP: files [`benchmarks/archive_compare/tools/vtop/strong.yaml`](../../benchmarks/archive_compare/tools/vtop/strong.yaml), [`benchmarks/archive_compare/tools/vtop/verify-off.yaml`](../../benchmarks/archive_compare/tools/vtop/verify-off.yaml), [`benchmarks/link_compare/tools/vtop/config.yaml.in`](../../benchmarks/link_compare/tools/vtop/config.yaml.in), [`benchmarks/spool_compare/tools/vtop/strong.yaml`](../../benchmarks/spool_compare/tools/vtop/strong.yaml); and everything in [`benchmarks/archive_compare/tools/vtop/`](../../benchmarks/archive_compare/tools/vtop/), [`benchmarks/link_compare/tools/vtop/`](../../benchmarks/link_compare/tools/vtop/), [`benchmarks/spool_compare/tools/vtop/`](../../benchmarks/spool_compare/tools/vtop/)
+> - VTOP: files [`benchmarks/archive_compare/tools/vtop/strong.yaml`](../../benchmarks/archive_compare/tools/vtop/strong.yaml), [`benchmarks/archive_compare/tools/vtop/verify-off.yaml`](../../benchmarks/archive_compare/tools/vtop/verify-off.yaml), [`benchmarks/archive_compare/tools/vtop/verify-readback.yaml`](../../benchmarks/archive_compare/tools/vtop/verify-readback.yaml), [`benchmarks/link_compare/tools/vtop/config.yaml.in`](../../benchmarks/link_compare/tools/vtop/config.yaml.in), [`benchmarks/spool_compare/tools/vtop/strong.yaml`](../../benchmarks/spool_compare/tools/vtop/strong.yaml); and everything in [`benchmarks/archive_compare/tools/vtop/`](../../benchmarks/archive_compare/tools/vtop/), [`benchmarks/link_compare/tools/vtop/`](../../benchmarks/link_compare/tools/vtop/), [`benchmarks/spool_compare/tools/vtop/`](../../benchmarks/spool_compare/tools/vtop/)
 > - Vector: files [`benchmarks/archive_compare/tools/vector/acks.yaml`](../../benchmarks/archive_compare/tools/vector/acks.yaml), [`benchmarks/archive_compare/tools/vector/disk-buffer.yaml`](../../benchmarks/archive_compare/tools/vector/disk-buffer.yaml), [`benchmarks/spool_compare/tools/vector/acks.yaml`](../../benchmarks/spool_compare/tools/vector/acks.yaml), [`benchmarks/spool_compare/tools/vector/disk-buffer.yaml`](../../benchmarks/spool_compare/tools/vector/disk-buffer.yaml); and everything in [`benchmarks/archive_compare/tools/vector/`](../../benchmarks/archive_compare/tools/vector/), [`benchmarks/spool_compare/tools/vector/`](../../benchmarks/spool_compare/tools/vector/)
 > - Fluent Bit: files [`benchmarks/spool_compare/tools/fluent-bit/durable.conf`](../../benchmarks/spool_compare/tools/fluent-bit/durable.conf); and everything in [`benchmarks/spool_compare/tools/fluent-bit/`](../../benchmarks/spool_compare/tools/fluent-bit/)
 > - aws-cli: files [`benchmarks/link_compare/tools/aws-cli/config`](../../benchmarks/link_compare/tools/aws-cli/config); and everything in [`benchmarks/link_compare/tools/aws-cli/`](../../benchmarks/link_compare/tools/aws-cli/)
@@ -22,22 +22,30 @@ How does VTOP's actual job, archiving telemetry to object storage under the comm
 |---|---|---|---|---|---|---|
 | archive | (a), (d), (e) | `archive-store-kills-v0111` | dedicated | hosted-store-kills | 2026-11-23 | [full report](archive-comparison-store-kills.md) |
 | archive | (a), (d), (e) | `archive-time-kills-fault-v0111` | dedicated | hosted-time-kills-fault | 2026-11-23 | [full report](archive-comparison-time-kills-fault.md) |
-| spool | (b), (d) | `spool-hosted-crash-v0111` | dedicated | hosted-crash | 2026-11-23 | [full report](spool-comparison-crash.md) |
-| spool | (b), (d) | `spool-hosted-rotation-v0111` | dedicated | hosted-rotation | 2026-11-23 | [full report](spool-comparison-rotation.md) |
+| archive | (a), (d), (e) | `archive-v0127-drain` | dedicated | dec-drain | 2026-12-23 | [full report](archive-comparison-drain.md) |
+| archive | (a), (d), (e) | `archive-v0127-live` | dedicated | dec-live | 2026-12-23 | [full report](archive-comparison-live.md) |
+| spool | (b), (d) | `spool-v0127-crash` | dedicated | hosted-crash | 2026-12-23 | [full report](spool-comparison-crash.md) |
+| spool | (b), (d) | `spool-v0127-drain` | dedicated | dec-drain | 2026-12-23 | [full report](spool-comparison-drain.md) |
+| spool | (b), (d) | `spool-v0127-rotation` | dedicated | hosted-rotation | 2026-12-23 | [full report](spool-comparison-rotation.md) |
 | link | (c) | `link-hosted-v0111` | hosted | hosted | 2026-11-23 | [full report](link-comparison.md) |
+
+Committed and not drawn on this page, because a chart here holds one profile per product:
+
+- `archive-v0127-readback` ran VTOP in `verify-readback`: [full report](archive-comparison-readback.md).
 
 ## Where VTOP is behind, level and ahead
 
 Generated from the scoreboards below; "level" is within 5% of the best other system.
 
 - **(a) Kafka topic to object storage**
-    - archive: VTOP is behind on no metric.
-    - archive: VTOP is level on no metric.
-    - archive: VTOP is ahead on no metric.
+    - archive: VTOP is behind on: records/s, drain, 100 B (24,483 (24,280-24,488) against Vector's 26,569); MiB/s of source bytes, drain, 100 B (2.3 (2.3-2.3) against Vector's 2.5); CPU-seconds per GiB archived, drain, 1 KiB (71.0 (69.9-71.8) against Vector's 55.0); PUT per GiB, drain, 1 KiB (77.6 (75.5-77.6) against Kafka Connect S3 (Lenses)'s 44.0); store-visible p99, ms, live, 1 KiB (56,148 (55,540-56,162) against Vector's 5,170); source-committed p99, ms, live, 1 KiB (56,361 (55,764-56,514) against Vector's 9,582).
+    - archive: VTOP is level on: records/s, drain, 1 KiB (10,220 (10,007-10,381) against Vector's 10,495); MiB/s of source bytes, drain, 1 KiB (10.0 (9.8-10.1) against Vector's 10.2); GET per GiB, drain, 1 KiB (0.0 against Vector's 0.0); GET per GiB, drain, 100 B (0.0 against Vector's 0.0).
+    - archive: VTOP is ahead on: CPU-seconds per GiB archived, drain, 100 B (57.4 (57.3-57.6)); PUT per GiB, drain, 100 B (96.6 (85.9-96.6)).
 - **(b) Files and a syslog spool to object storage**
-    - spool: VTOP is behind on no metric.
+    - spool: VTOP is behind on: peak RSS (sampled), bytes, drain, file, rename (438,718,464 (435,449,856-439,029,760) against Fluent Bit's 54,398,976).
     - spool: VTOP is level on no metric.
-    - spool: VTOP is ahead on no metric.
+    - spool: VTOP is ahead on: lines/s, drain, file, rename (190,725 (190,585-191,486)); MiB/s of source bytes, drain, file, rename (36.6 (36.5-36.7)); CPU-seconds per GiB, drain, file, rename (25.7 (25.6-25.8)).
+    - spool: No comparison (a system had no usable value): lines/s, drain, syslog-spool, rename; MiB/s of source bytes, drain, syslog-spool, rename; CPU-seconds per GiB, drain, syslog-spool, rename; peak RSS (sampled), bytes, drain, syslog-spool, rename.
 - **(c) Upload over a long, lossy or policed link**
     - link: VTOP is behind on no metric.
     - link: VTOP is level on: objects committed, wan100-policed (48 against aws-cli's 48).
@@ -46,19 +54,18 @@ Generated from the scoreboards below; "level" is within 5% of the best other sys
     - archive: VTOP is behind on no metric.
     - archive: VTOP is level on: records lost (gaps), crash-K1, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); records lost (gaps), crash-K2, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); records lost (gaps), crash-K3, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); duplicate records, crash-K1, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); duplicate records, crash-K2, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0); duplicate records, crash-K3, 1 KiB (0 against Kafka Connect S3 (Lenses)'s 0).
     - archive: VTOP is ahead on no metric.
-    - spool: VTOP is behind on: duplicate lines, down-while-rotating, file, rename (6,093 against Fluent Bit's 0).
-    - spool: VTOP is level on: lines lost (gaps), crash-K1, file, rename (0 against Vector's 0); lines lost (gaps), crash-K3, file, rename (0 against Vector's 0); lines lost (gaps), crash-K4-rotation, file, rename (0 against Fluent Bit's 0); lines lost (gaps), crash-K4-rotation, file, copytruncate (0 against Fluent Bit's 0); lines lost (gaps), down-while-rotating, file, rename (0 against Fluent Bit's 0); lines lost (gaps), down-while-rotating, file, copytruncate (0 against Fluent Bit's 0); duplicate lines, crash-K3, file, rename (0 against Vector's 0); duplicate lines, crash-K4-rotation, file, rename (0 against Fluent Bit's 0); duplicate lines, down-while-rotating, file, copytruncate (6,093 against Fluent Bit's 6,093).
-    - spool: VTOP is ahead on: duplicate lines, crash-K1, file, rename (0); duplicate lines, crash-K4-rotation, file, copytruncate (0).
-    - spool: No comparison (a system had no usable value): lines lost (gaps), crash-K2, file, rename; duplicate lines, crash-K2, file, rename.
+    - spool: VTOP is behind on no metric.
+    - spool: VTOP is level on: lines lost (gaps), crash-K1, file, rename (0 against Vector's 0); lines lost (gaps), crash-K2, file, rename (0 against Vector's 0); lines lost (gaps), crash-K3, file, rename (0 against Vector's 0); lines lost (gaps), crash-K4-rotation, file, rename (0 against Fluent Bit's 0); lines lost (gaps), crash-K4-rotation, file, copytruncate (0 against Fluent Bit's 0); lines lost (gaps), down-while-rotating, file, rename (0 against Fluent Bit's 0); lines lost (gaps), down-while-rotating, file, copytruncate (0 against Fluent Bit's 0); duplicate lines, crash-K3, file, rename (0 against Vector's 0); duplicate lines, crash-K4-rotation, file, rename (0 against Fluent Bit's 0); duplicate lines, down-while-rotating, file, rename (0 against Fluent Bit's 0).
+    - spool: VTOP is ahead on: duplicate lines, crash-K1, file, rename (0); duplicate lines, crash-K2, file, rename (0); duplicate lines, crash-K4-rotation, file, copytruncate (0); duplicate lines, down-while-rotating, file, copytruncate (0).
 - **(e) Verification**
     - archive: VTOP is behind on no metric.
-    - archive: VTOP is level on no metric.
+    - archive: VTOP is level on: GET per GiB, drain, 1 KiB (0.0 against Vector's 0.0); GET per GiB, drain, 100 B (0.0 against Vector's 0.0).
     - archive: VTOP is ahead on no metric.
     - archive: No comparison (a system had no usable value): corrupt objects committed past, verify-fault, 1 KiB.
 
 ## (a) Kafka topic to object storage
 
-How fast, and at what cost in CPU and store requests, does each tool move one pre-loaded Kafka topic into the same bucket? Each tool's "committed" means something different, so only the work done is compared.
+How fast, and at what cost in CPU and store requests, does each tool move one pre-loaded Kafka topic into the same bucket, and how soon does a new record arrive there? Each tool's "committed" means something different, so it is shown beside the time to the store, never as one figure.
 
 ### (a) Drain throughput
 
@@ -66,22 +73,30 @@ Records and bytes of the source that are in the store when the backlog is draine
 
 ![(a) Drain throughput](summary/img/summary-a-throughput.png)
 
-Source: `archive-store-kills-v0111` ([archive.csv](../../benchmarks/archive_compare/results/archive-store-kills-v0111/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-store-kills-v0111/environment.json)), the `archive` kind, plan `hosted-store-kills`, host class `dedicated`, 2026-11-23, VTOP `14edf8bc9519`.
+Source: `archive-v0127-drain` ([archive.csv](../../benchmarks/archive_compare/results/archive-v0127-drain/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-drain/environment.json)), the `archive` kind, plan `dec-drain`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
 **records/s** (median, min-max of the repetitions)
 
-| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
-|---|---|---|---|---|
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| drain, 1 KiB | 7,702 (7,655-7,723) | 10,220 (10,007-10,381) | 10,495 (10,494-10,496) | 10,464 (10,248-10,492) | 10,171 (10,161-10,189) |
+| drain, 100 B | 15,460 (15,448-15,475) | 24,483 (24,280-24,488) | 26,569 (26,564-26,569) | 24,487 (24,230-25,072) | 20,308 (20,306-20,543) |
 
 **MiB/s of source bytes** (median, min-max of the repetitions)
 
-| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
-|---|---|---|---|---|
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| drain, 1 KiB | 7.5 (7.5-7.5) | 10.0 (9.8-10.1) | 10.2 | 10.2 (10.0-10.2) | 9.9 (9.9-9.9) |
+| drain, 100 B | 1.5 (1.5-1.5) | 2.3 (2.3-2.3) | 2.5 | 2.3 (2.3-2.4) | 1.9 (1.9-2.0) |
 
 Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 | metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
 |---|---|---|---|---|---|---|
+| records/s | drain, 1 KiB | Vector | 10,495 | 10,220 (10,007-10,381) | 0.97 | level |
+| records/s | drain, 100 B | Vector | 26,569 | 24,483 (24,280-24,488) | 0.92 | behind |
+| MiB/s of source bytes | drain, 1 KiB | Vector | 10.2 | 10.0 (9.8-10.1) | 0.97 | level |
+| MiB/s of source bytes | drain, 100 B | Vector | 2.5 | 2.3 (2.3-2.3) | 0.92 | behind |
 
 ### (a) CPU and store requests per GiB archived
 
@@ -89,27 +104,66 @@ CPU-seconds from the tool container's cgroup counters; PUT and GET from the stor
 
 ![(a) CPU and store requests per GiB archived](summary/img/summary-a-cost.png)
 
-Source: `archive-store-kills-v0111` ([archive.csv](../../benchmarks/archive_compare/results/archive-store-kills-v0111/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-store-kills-v0111/environment.json)), the `archive` kind, plan `hosted-store-kills`, host class `dedicated`, 2026-11-23, VTOP `14edf8bc9519`.
+Source: `archive-v0127-drain` ([archive.csv](../../benchmarks/archive_compare/results/archive-v0127-drain/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-drain/environment.json)), the `archive` kind, plan `dec-drain`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
 **CPU-seconds per GiB archived** (median, min-max of the repetitions)
 
-| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
-|---|---|---|---|---|
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| drain, 1 KiB | 117.0 (112.5-120.8) | 71.0 (69.9-71.8) | 55.0 (54.7-55.1) | 70.1 (69.5-70.3) | 80.5 (79.9-80.7) |
+| drain, 100 B | 313.0 (304.3-318.4) | 57.4 (57.3-57.6) | 136.8 (135.2-137.4) | 57.3 (55.7-57.7) | 410.5 (398.3-410.6) |
 
 **PUT per GiB** (median, min-max of the repetitions)
 
-| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
-|---|---|---|---|---|
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| drain, 1 KiB | 44.0 | 77.6 (75.5-77.6) | 61.9 | 75.5 (75.5-77.6) | 61.9 |
+| drain, 100 B | 128.8 | 96.6 (85.9-96.6) | 332.9 | 96.6 | 332.9 |
 
 **GET per GiB** (median, min-max of the repetitions)
 
-| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
-|---|---|---|---|---|
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| drain, 1 KiB | 6.3 | 0.0 | 0.0 | 0.0 | 0.0 |
+| drain, 100 B | 32.2 | 0.0 | 0.0 | 0.0 | 0.0 |
 
 Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 | metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
 |---|---|---|---|---|---|---|
+| CPU-seconds per GiB archived | drain, 1 KiB | Vector | 55.0 | 71.0 (69.9-71.8) | 1.29 | behind |
+| CPU-seconds per GiB archived | drain, 100 B | VTOP | 57.4 | 57.4 (57.3-57.6) | 1.00 | ahead |
+| PUT per GiB | drain, 1 KiB | Kafka Connect S3 (Lenses) | 44.0 | 77.6 (75.5-77.6) | 1.76 | behind |
+| PUT per GiB | drain, 100 B | VTOP | 96.6 | 96.6 (85.9-96.6) | 1.00 | ahead |
+| GET per GiB | drain, 1 KiB | Vector | 0.0 | 0.0 |  | level |
+| GET per GiB | drain, 100 B | Vector | 0.0 | 0.0 |  | level |
+
+### (a) Time until a record is in the store
+
+A producer at half the slowest tool's median drain rate; p99 per record, two clocks: visible in the store, and committed at the source.
+
+![(a) Time until a record is in the store](summary/img/summary-a-latency.png)
+
+Source: `archive-v0127-live` ([archive.csv](../../benchmarks/archive_compare/results/archive-v0127-live/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-live/environment.json)), the `archive` kind, plan `dec-live`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
+
+**store-visible p99, ms** (median, min-max of the repetitions)
+
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| live, 1 KiB | 112,164 (112,162-112,347) | 56,148 (55,540-56,162) | 5,170 (5,169-5,170) | 56,609 (55,497-56,794) | not measured yet |
+
+**source-committed p99, ms** (median, min-max of the repetitions)
+
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| live, 1 KiB | 117,439 (117,430-117,606) | 56,361 (55,764-56,514) | 9,582 (9,578-9,598) | 57,068 (55,726-57,076) | not measured yet |
+
+Scoreboard (each system in its primary profile; VTOP's row is always present):
+
+| metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
+|---|---|---|---|---|---|---|
+| store-visible p99, ms | live, 1 KiB | Vector | 5,170 | 56,148 (55,540-56,162) | 10.86 | behind |
+| source-committed p99, ms | live, 1 KiB | Vector | 9,582 | 56,361 (55,764-56,514) | 5.88 | behind |
 
 ## (b) Files and a syslog spool to object storage
 
@@ -121,22 +175,30 @@ A pre-written backlog across rotated files, drained to quiescence.
 
 ![(b) Drain throughput](summary/img/summary-b-throughput.png)
 
-Source: `spool-hosted-crash-v0111` ([spool.csv](../../benchmarks/spool_compare/results/spool-hosted-crash-v0111/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-hosted-crash-v0111/environment.json)), the `spool` kind, plan `hosted-crash`, host class `dedicated`, 2026-11-23, VTOP `a7b4491e5b60`.
+Source: `spool-v0127-drain` ([spool.csv](../../benchmarks/spool_compare/results/spool-v0127-drain/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-v0127-drain/environment.json)), the `spool` kind, plan `dec-drain`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
 **lines/s** (median, min-max of the repetitions)
 
 | cell | Fluent Bit | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
+| drain, file, rename | 32,985 (32,506-32,986) | 190,725 (190,585-191,486) | failed | 118,641 (118,525-119,065) |
+| drain, syslog-spool, rename | 32,495 (32,456-35,883) | failed | failed | 118,144 (117,850-118,292) |
 
 **MiB/s of source bytes** (median, min-max of the repetitions)
 
 | cell | Fluent Bit | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
+| drain, file, rename | 6.3 (6.2-6.3) | 36.6 (36.5-36.7) | failed | 22.7 (22.7-22.8) |
+| drain, syslog-spool, rename | 6.2 (6.2-6.9) | failed | failed | 22.6 (22.6-22.7) |
 
 Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 | metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
 |---|---|---|---|---|---|---|
+| lines/s | drain, file, rename | VTOP | 190,725 | 190,725 (190,585-191,486) | 1.00 | ahead |
+| lines/s | drain, syslog-spool, rename | Fluent Bit | 32,495 | failed |  | no comparison |
+| MiB/s of source bytes | drain, file, rename | VTOP | 36.6 | 36.6 (36.5-36.7) | 1.00 | ahead |
+| MiB/s of source bytes | drain, syslog-spool, rename | Fluent Bit | 6.2 | failed |  | no comparison |
 
 ### (b) CPU and memory
 
@@ -144,22 +206,30 @@ The tool container's cgroup counters over the drain window; RSS is the sampled p
 
 ![(b) CPU and memory](summary/img/summary-b-cost.png)
 
-Source: `spool-hosted-crash-v0111` ([spool.csv](../../benchmarks/spool_compare/results/spool-hosted-crash-v0111/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-hosted-crash-v0111/environment.json)), the `spool` kind, plan `hosted-crash`, host class `dedicated`, 2026-11-23, VTOP `a7b4491e5b60`.
+Source: `spool-v0127-drain` ([spool.csv](../../benchmarks/spool_compare/results/spool-v0127-drain/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-v0127-drain/environment.json)), the `spool` kind, plan `dec-drain`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
 **CPU-seconds per GiB** (median, min-max of the repetitions)
 
 | cell | Fluent Bit | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
+| drain, file, rename | 31.1 (31.1-31.3) | 25.7 (25.6-25.8) | failed | 60.8 (60.6-61.1) |
+| drain, syslog-spool, rename | 31.6 (31.5-31.9) | failed | failed | 61.5 (61.3-61.5) |
 
 **peak RSS (sampled), bytes** (median, min-max of the repetitions)
 
 | cell | Fluent Bit | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
+| drain, file, rename | 54,398,976 (53,837,824-55,279,616) | 438,718,464 (435,449,856-439,029,760) | failed | 1,201,455,104 (1,200,807,936-1,206,411,264) |
+| drain, syslog-spool, rename | 54,939,648 (54,079,488-55,230,464) | failed | failed | 1,197,010,944 (1,194,205,184-1,203,961,856) |
 
 Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 | metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
 |---|---|---|---|---|---|---|
+| CPU-seconds per GiB | drain, file, rename | VTOP | 25.7 | 25.7 (25.6-25.8) | 1.00 | ahead |
+| CPU-seconds per GiB | drain, syslog-spool, rename | Fluent Bit | 31.6 | failed |  | no comparison |
+| peak RSS (sampled), bytes | drain, file, rename | Fluent Bit | 54,398,976 | 438,718,464 (435,449,856-439,029,760) | 8.06 | behind |
+| peak RSS (sampled), bytes | drain, syslog-spool, rename | Fluent Bit | 54,939,648 | failed |  | no comparison |
 
 ## (c) Upload over a long, lossy or policed link
 
@@ -273,19 +343,19 @@ Summed over the runs; K1 to K3 as above, K4 inside a seeded window after a rotat
 
 ![(d) Spool to object storage: what a kill -9 and a rotation cost](summary/img/summary-d-spool-crash.png)
 
-Source: `spool-hosted-crash-v0111` ([spool.csv](../../benchmarks/spool_compare/results/spool-hosted-crash-v0111/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-hosted-crash-v0111/environment.json)), the `spool` kind, plan `hosted-crash`, host class `dedicated`, 2026-11-23, VTOP `a7b4491e5b60`.
+Source: `spool-v0127-crash` ([spool.csv](../../benchmarks/spool_compare/results/spool-v0127-crash/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-v0127-crash/environment.json)), the `spool` kind, plan `hosted-crash`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
-Source: `spool-hosted-rotation-v0111` ([spool.csv](../../benchmarks/spool_compare/results/spool-hosted-rotation-v0111/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-hosted-rotation-v0111/environment.json)), the `spool` kind, plan `hosted-rotation`, host class `dedicated`, 2026-11-23, VTOP `a7b4491e5b60`.
+Source: `spool-v0127-rotation` ([spool.csv](../../benchmarks/spool_compare/results/spool-v0127-rotation/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-v0127-rotation/environment.json)), the `spool` kind, plan `hosted-rotation`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
 **lines lost (gaps)** (sum over the repetitions)
 
 | cell | Fluent Bit | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
-| crash-K1, file, rename | 10,106 | 0 | 0 | 0 |
-| crash-K2, file, rename | 17,930 | failed | 0 | 0 |
-| crash-K3, file, rename | 16,789 | 0 | 0 | 0 |
-| crash-K4-rotation, file, rename | 0 | 0 | 0 | 25,250 |
-| crash-K4-rotation, file, copytruncate | 0 | 0 | 30,000 | 39,074 |
+| crash-K1, file, rename | 8,965 | 0 | 0 | 0 |
+| crash-K2, file, rename | 19,234 | 0 | 0 | 0 |
+| crash-K3, file, rename | 13,366 | 0 | 0 | 0 |
+| crash-K4-rotation, file, rename | 0 | 0 | 0 | 25,648 |
+| crash-K4-rotation, file, copytruncate | 0 | 0 | 30,000 | 38,451 |
 | down-while-rotating, file, rename | 0 | 0 | 0 | 0 |
 | down-while-rotating, file, copytruncate | 0 | 0 | 6,093 | 6,093 |
 
@@ -293,32 +363,32 @@ Source: `spool-hosted-rotation-v0111` ([spool.csv](../../benchmarks/spool_compar
 
 | cell | Fluent Bit | VTOP | Vector | Vector disk-buffer (secondary) |
 |---|---|---|---|---|
-| crash-K1, file, rename | 158,925 | 0 | 411,752 | 1,305,872 |
-| crash-K2, file, rename | 265,690 | failed | 636,344 | 1,517,281 |
-| crash-K3, file, rename | 55,583 | 0 | 0 | 837 |
-| crash-K4-rotation, file, rename | 0 | 0 | 0 | 2,407 |
-| crash-K4-rotation, file, copytruncate | 63,492 | 0 | 30,000 | 26,150 |
-| down-while-rotating, file, rename | 0 | 6,093 | 0 | 0 |
-| down-while-rotating, file, copytruncate | 6,093 | 6,093 | 6,093 | 6,093 |
+| crash-K1, file, rename | 153,546 | 0 | 411,752 | 1,583,314 |
+| crash-K2, file, rename | 204,565 | 0 | 636,344 | 1,682,302 |
+| crash-K3, file, rename | 40,261 | 0 | 0 | 1,316 |
+| crash-K4-rotation, file, rename | 0 | 0 | 0 | 2,803 |
+| crash-K4-rotation, file, copytruncate | 58,056 | 0 | 30,000 | 25,526 |
+| down-while-rotating, file, rename | 0 | 0 | 0 | 0 |
+| down-while-rotating, file, copytruncate | 6,093 | 0 | 6,093 | 6,093 |
 
 Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 | metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
 |---|---|---|---|---|---|---|
 | lines lost (gaps) | crash-K1, file, rename | Vector | 0 | 0 |  | level |
-| lines lost (gaps) | crash-K2, file, rename | Vector | 0 | failed |  | no comparison |
+| lines lost (gaps) | crash-K2, file, rename | Vector | 0 | 0 |  | level |
 | lines lost (gaps) | crash-K3, file, rename | Vector | 0 | 0 |  | level |
 | lines lost (gaps) | crash-K4-rotation, file, rename | Fluent Bit | 0 | 0 |  | level |
 | lines lost (gaps) | crash-K4-rotation, file, copytruncate | Fluent Bit | 0 | 0 |  | level |
 | lines lost (gaps) | down-while-rotating, file, rename | Fluent Bit | 0 | 0 |  | level |
 | lines lost (gaps) | down-while-rotating, file, copytruncate | Fluent Bit | 0 | 0 |  | level |
 | duplicate lines | crash-K1, file, rename | VTOP | 0 | 0 |  | ahead |
-| duplicate lines | crash-K2, file, rename | Fluent Bit | 265,690 | failed |  | no comparison |
+| duplicate lines | crash-K2, file, rename | VTOP | 0 | 0 |  | ahead |
 | duplicate lines | crash-K3, file, rename | Vector | 0 | 0 |  | level |
 | duplicate lines | crash-K4-rotation, file, rename | Fluent Bit | 0 | 0 |  | level |
 | duplicate lines | crash-K4-rotation, file, copytruncate | VTOP | 0 | 0 |  | ahead |
-| duplicate lines | down-while-rotating, file, rename | Fluent Bit | 0 | 6,093 |  | behind |
-| duplicate lines | down-while-rotating, file, copytruncate | Fluent Bit | 6,093 | 6,093 | 1.00 | level |
+| duplicate lines | down-while-rotating, file, rename | Fluent Bit | 0 | 0 |  | level |
+| duplicate lines | down-while-rotating, file, copytruncate | VTOP | 0 | 0 |  | ahead |
 
 ## (e) Verification
 
@@ -350,24 +420,28 @@ GET requests per GiB archived: the extra requests of a tool that reads objects b
 
 ![(e) What reading back costs](summary/img/summary-e-readback-cost.png)
 
-Source: `archive-store-kills-v0111` ([archive.csv](../../benchmarks/archive_compare/results/archive-store-kills-v0111/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-store-kills-v0111/environment.json)), the `archive` kind, plan `hosted-store-kills`, host class `dedicated`, 2026-11-23, VTOP `14edf8bc9519`.
+Source: `archive-v0127-drain` ([archive.csv](../../benchmarks/archive_compare/results/archive-v0127-drain/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-drain/environment.json)), the `archive` kind, plan `dec-drain`, host class `dedicated`, 2026-12-23, VTOP `3f355e0a40ab`.
 
 **GET per GiB** (median, min-max of the repetitions)
 
-| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | Vector disk-buffer (secondary) |
-|---|---|---|---|---|
+| cell | Kafka Connect S3 (Lenses) | VTOP | Vector | VTOP verify-off (secondary) | Vector disk-buffer (secondary) |
+|---|---|---|---|---|---|
+| drain, 1 KiB | 6.3 | 0.0 | 0.0 | 0.0 | 0.0 |
+| drain, 100 B | 32.2 | 0.0 | 0.0 | 0.0 | 0.0 |
 
 Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 | metric | cell | best | best value | VTOP | VTOP / best | VTOP is |
 |---|---|---|---|---|---|---|
+| GET per GiB | drain, 1 KiB | Vector | 0.0 | 0.0 |  | level |
+| GET per GiB | drain, 100 B | Vector | 0.0 | 0.0 |  | level |
 
 ## Products, versions and licences
 
 | product | role | licence | version | profile drawn (what its commit means) | use cases | evidence |
 |---|---|---|---|---|---|---|
 | Kafka Connect S3 (Lenses) | comparand | Apache-2.0 | 12.1.2 | `exactly-once` | (a), (d), (e) | [licence](https://github.com/lensesio/stream-reactor/blob/master/LICENSE), read 2026-11-14; publish_ok true |
-| VTOP | subject | AGPL-3.0-only (MIT through v0.12.0-rc.1) | commit 14edf8bc9519, commit a7b4491e5b60 | `strong` | (a), (b), (c), (d), (e) | [licence](https://github.com/allamiro/vtop-engine/blob/main/LICENSE), read 2026-12-10; publish_ok true |
+| VTOP | subject | AGPL-3.0-only (MIT through v0.12.0-rc.1) | commit 14edf8bc9519, commit 3f355e0a40ab, commit a7b4491e5b60 | `strong` | (a), (b), (c), (d), (e) | [licence](https://github.com/allamiro/vtop-engine/blob/main/LICENSE), read 2026-12-10; publish_ok true |
 | Vector | comparand | MPL-2.0 | 0.61.0 | `acks` | (a), (b), (d), (e) | [licence](https://github.com/vectordotdev/vector/blob/master/LICENSE), read 2026-11-14; publish_ok true |
 | Fluent Bit | comparand | Apache-2.0 | 5.2.0 | `durable` | (b), (d) | [licence](https://github.com/fluent/fluent-bit/blob/master/LICENSE), read 2026-11-14; publish_ok true |
 | OpenTelemetry Collector | comparand | Apache-2.0 | 0.165.0 (pinned, not run yet) |  | (b), (d) | [licence](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/LICENSE), read 2026-11-14; publish_ok true |
@@ -412,8 +486,11 @@ Rules 1 to 10 are the Kafka comparison's (#595) with "Kafka" read as "every othe
 - **Power-cut survival, other brokers, and other limit classes** are not measured here.
 - **The `archive` run `archive-store-kills-v0111`:** plan `hosted-store-kills`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
 - **The `archive` run `archive-time-kills-fault-v0111`:** plan `hosted-time-kills-fault`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
-- **The `spool` run `spool-hosted-crash-v0111`:** plan `hosted-crash`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
-- **The `spool` run `spool-hosted-rotation-v0111`:** plan `hosted-rotation`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
+- **The `archive` run `archive-v0127-drain`:** plan `dec-drain`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
+- **The `archive` run `archive-v0127-live`:** plan `dec-live`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
+- **The `spool` run `spool-v0127-crash`:** plan `hosted-crash`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
+- **The `spool` run `spool-v0127-drain`:** plan `dec-drain`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
+- **The `spool` run `spool-v0127-rotation`:** plan `hosted-rotation`, host class `dedicated`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
 - **The `link` run `link-hosted-v0111`:** plan `hosted`, host class `hosted`, store MinIO (lab build, upstream archived), host Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz (16 logical CPUs), per tool 2 CPUs, 2g, no swap.
 
 ## Regenerating this page

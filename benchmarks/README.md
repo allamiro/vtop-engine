@@ -1229,6 +1229,19 @@ README quotes; the AWS runs sit beside them. A `report.json` is
 `{"doc": "docs/benchmarks/<page>.md", "img_dir": "docs/benchmarks/<kind's image directory>/<dir>"}` and is the one
 file added to a run by hand.
 
+The December 2026 round on v0.12.7 ([results](../docs/benchmarks/aws-v0.12.7.md)) added these. A plan cut from `full`
+so that each part is a complete run (`dec-drain` and `dec-live`: its `smoke` cell with `drain` or `live`) is a run like any other: its
+`environment.json` holds the plan.
+
+| issue | run | `report.json` (`doc` / `img_dir` under `docs/benchmarks/`) | `supersedes` |
+|---|---|---|---|
+| #748 spool, rotation | `spool-v0127-rotation` | `spool-comparison-rotation.md` / `spool/img/rotation` | `spool-hosted-rotation-v0111` |
+| #748 spool, crash | `spool-v0127-crash` | `spool-comparison-crash.md` / `spool/img/crash` | `spool-hosted-crash-v0111` |
+| #748 spool, drain | `spool-v0127-drain` | `spool-comparison-drain.md` / `spool/img/drain` | none: no earlier run measured `drain` |
+| #746 archive, read-back fault | `archive-v0127-readback` | `archive-comparison-readback.md` / `archive/img/readback` | none: another VTOP profile, not drawn on the summary |
+| #746 archive, drain | `archive-v0127-drain` | `archive-comparison-drain.md` / `archive/img/drain` | none: no earlier run measured `drain` |
+| #746 archive, live | `archive-v0127-live` | `archive-comparison-live.md` / `archive/img/live` | none: no earlier run measured `live` |
+
 To REPLACE a committed Kafka comparison run (throughput, failover or crash) with a newer one of the same kind, the
 newer run's `report.json` says so instead: `{"supersedes": "<the earlier run's id>"}`, with no `doc` or `img_dir`, so
 it writes the kind's default page and images (it may still name its own, both or neither). The earlier run stays
@@ -1262,8 +1275,8 @@ git status --porcelain -- docs/benchmarks/           # must print nothing: that 
 ```
 
 Then add each new page under Benchmarks in `mkdocs.yml` (a page missing from the nav fails `mkdocs build
---strict`), write the round's results page with links to the new pages (as `docs/benchmarks/aws-v0.11.1.md` does
-for the v0.11.1 round; `docs/benchmarks/aws-v0.11.0.md` is the plan and stays one), and run `mkdocs build --strict`.
+--strict`), write the round's results page with links to the new pages (as `docs/benchmarks/aws-v0.12.7.md` does
+for the December round; `docs/benchmarks/aws-v0.11.0.md` is the plan and stays one), and run `mkdocs build --strict`.
 
 What a refusal means on the day:
 

@@ -48,6 +48,23 @@ def test_the_headline_metrics_are_all_drawn():
     assert wanted <= drawn
 
 
+def test_a_subtitle_names_a_plan_s_number_and_n_where_no_run_or_two_numbers_say_it():
+    def plan(value):
+        return {"cells": [{"cell": "smoke", "params": {}}, {"cell": "verify-fault", "params": {"fault_one_in": value}}]}
+
+    text = "one in {fault_one_in}, {fault_one_in}"
+    assert creport.fill_params(text, [plan(5)]) == "one in five, five"
+    assert creport.fill_params(text, [{"cells": [{"cell": "smoke", "params": {}}]}, plan(10)]) == "one in ten, ten"
+    assert creport.fill_params(text, [plan(40)]) == "one in 40, 40"
+    assert creport.fill_params(text, []) == "one in N, N"
+    assert creport.fill_params(text, [plan(5), plan(10)]) == "one in N, N"
+
+
+def test_the_fault_chart_names_no_share_when_nothing_is_measured(tmp_path):
+    page, _ = _page(tmp_path)
+    assert "one read-back in N." in page and "{fault_one_in}" not in page
+
+
 def test_chart_names_are_unique_and_prefixed():
     names = [chart.name for case in summary.USE_CASES for chart in case.charts]
     assert len(names) == len(set(names)) and all(n.startswith("summary-") for n in names)
