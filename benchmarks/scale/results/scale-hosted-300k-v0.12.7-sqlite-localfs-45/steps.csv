@@ -1,0 +1,13 @@
+point,files,file_bytes,step,outcome,wall_seconds,peak_rss_bytes,floor_rss_bytes,user_cpu_seconds,sys_cpu_seconds,exit_code,timeout_seconds,detail
+0,100000,4096,discover,ok,0.535,86564864,9756672,0.214,0.233,0,300,100000 of 100000 sources discovered
+0,100000,4096,archive,ok,532.383,566915072,9793536,294.806,313.939,0,8400,"all 100000 files committed to their end (poll every 1 s); stopped 3.4 s after SIGTERM, exit 0"
+0,100000,4096,idle_pass,ok,13.209,608382976,9785344,11.160,9.561,0,300,nothing new to archive
+0,100000,4096,audit_coverage,ok,3.048,869855232,9773056,2.067,1.190,0,300,"100000 ledger rows, 100000 of 100000 source units"
+0,100000,4096,audit_coverage_storage,ok,3.808,884142080,9793536,2.839,3.000,0,300,"100000 ledger rows, 100000 of 100000 source units; every object and manifest present"
+0,100000,4096,scrub,ok,12.928,789696512,9777152,11.447,6.401,0,300,scrubbed 100000 of 100000 committed batches
+1,300000,4096,discover,ok,1.473,234147840,9785344,0.732,0.700,0,300,300000 of 300000 sources discovered
+1,300000,4096,archive,ok,1898.103,1566044160,9793536,1136.795,1103.901,0,8400,"all 300000 files committed to their end (poll every 3 s); stopped 8.5 s after SIGTERM, exit 0"
+1,300000,4096,idle_pass,ok,86.439,1762877440,9785344,35.861,41.066,0,300,nothing new to archive
+1,300000,4096,audit_coverage,ok,10.088,2586402816,9818112,6.101,4.281,0,300,"300000 ledger rows, 300000 of 300000 source units"
+1,300000,4096,audit_coverage_storage,ok,43.143,2584825856,9768960,10.231,28.026,0,300,"300000 ledger rows, 300000 of 300000 source units; every object and manifest present"
+1,300000,4096,scrub,ok,67.399,2327818240,9789440,40.665,36.165,0,300,scrubbed 300000 of 300000 committed batches

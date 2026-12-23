@@ -5,6 +5,7 @@ runs in CI's `scale smoke` job. A refusal must exit 2 and leave no run directory
 and schema-valid (`schema.load_run`) whether its points passed or failed.
 """
 
+import csv
 import json
 import os
 import sqlite3
@@ -196,9 +197,10 @@ def test_space_needed_counts_each_sources_partition_directories():
     # block. Five files' worth of inodes (source, object, manifest, two sidecars) plus six directories.
     files = 1_000_000
     need_bytes, need_inodes = harness.space_needed(files, 4096, 1000)
-    assert "source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/" in open(
-        os.path.join(harness.REPO, "crates", "vtop-core", "src", "partitioning.rs"), encoding="utf-8"
-    ).read(), "the default template changed: recount the per-source directories"
+    assert (
+        "source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/"
+        in open(os.path.join(harness.REPO, "crates", "vtop-core", "src", "partitioning.rs"), encoding="utf-8").read()
+    ), "the default template changed: recount the per-source directories"
     assert "partitioning: {}" in harness.engine_config("/w"), "the harness no longer runs the default template"
     assert need_inodes >= files * (5 + 6)
     assert need_bytes >= 2 * files * 4096 + files * 4 * 4096 + files * 6 * 4096
@@ -632,3 +634,36 @@ def test_check_refuses_an_incomplete_run(tmp_path, vtopctl, monkeypatch, capsys)
         handle.writelines(kept)
     assert harness.check(run_dir) == 2
     assert "has no scrub row" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ two releases on one machine (pair.py)
+
+
+def test_a_pair_runs_both_releases_in_turn_and_records_every_run(tmp_path, vtopctl):
+    (tmp_path / "work").mkdir()
+    out = tmp_path / "out"
+    argv = ["--bin", f"v1={vtopctl}", "--bin", f"v2={vtopctl}", "--work", str(tmp_path / "work"), "--out", str(out)]
+    sizes = ["--files", "4", "--large", "6", "--warm-up", "2", "--keep-cache"]
+    done = subprocess.run(
+        [sys.executable, os.path.join(os.path.dirname(HERE), "scale", "pair.py"), *argv, *sizes],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    with open(out / "runs.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert {row["outcome"] for row in rows} == {"ok"}
+    archives = [(row["phase"], row["version"], row["files"]) for row in rows if row["step"] == "archive"]
+    assert archives == [
+        ("warm-up", "v1", "2"),
+        ("warm-up", "v2", "2"),
+        *[("pair", version, "4") for version in ("v1", "v2", "v2", "v1", "v1", "v2")],
+        ("passes", "v2", "4"),
+        ("large", "v1", "6"),
+        ("large", "v2", "6"),
+    ]
+    assert len([row for row in rows if row["step"] == "idle_pass"]) == 6 * 3 + 2 * 8
+    machine = json.loads((out / "machine.json").read_text())
+    assert machine["order"][:2] == ["v1", "v2"]
+    assert len(machine["sha256"]["v1"]) == 64

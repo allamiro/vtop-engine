@@ -340,7 +340,7 @@ The limits that matter most when evaluating it:
   it. A group's membership is not carried across a failover; its members
   rejoin.
 - **Not built yet:** public-key manifest signatures. **Not measured yet:**
-  a million files archived to their end. The committed runs reach 100,000
+  a million files archived to their end. The committed runs reach 300,000
   files; the one that tried a million (v0.12.0-rc.4) ran out of memory
   ([sizing](docs/operate/sizing.md)).
 

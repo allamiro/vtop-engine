@@ -96,6 +96,24 @@ servers run on it too. The workflow's header has the time, memory and disk each 
 a commit, to check a change before a release; the run and the artifact are then marked unreleased. `open_files`
 sets a low limit on purpose, and the run's name says which.
 
+## Two releases compared
+
+```bash
+python3 benchmarks/scale/pair.py --bin v0.12.5=/path/to/vtopctl --bin v0.12.7=/path/to/vtopctl --work DIR --out DIR
+```
+
+Runs on two machines do not say which release is faster. [`pair.py`](pair.py) runs both in one job, in the order old,
+new, new, old, old, new at `--files` (100,000) and once each at `--large` (300,000), and measures the archive and the
+idle pass. Every archive starts with a new ledger, source and store, and with only its source files in the page cache;
+emptying the cache needs `sudo` on Linux. `runs.csv` has a row for each run, `machine.json` the CPU, the order and the
+binaries' sha256, and `passes-N.csv` the new release's own log of its bounded passes, from a run at INFO that is not
+compared. Commit those files, without `logs/`, to `pairs/<old>-<new>-<ledger>-<store>-<job>/`: the page draws the
+archives, and refuses a pair with a failed run.
+
+The pair of v0.12.5 and v0.12.7 ran on a GitHub-hosted runner before the script recorded checksums. Its v0.12.5
+binary has the sha256 `1fadc611c3cee9fc2a225240ec44396e4da9523d8a2455611376fd5a7709e9ff`, its v0.12.7 binary
+`8bff5f548ce664fb91523819aea46c738d58234703ab039fb8eb7a4c07e4841e`, both from the published x86_64 archives.
+
 ## Output
 
 `results/<run-id>/` holds `environment.json` (host, CPU, memory, kernel, filesystem, the ledger and store, the binary's
@@ -114,7 +132,7 @@ python3 benchmarks/scale/report.py                 # docs/operate/sizing.md from
 python3 benchmarks/scale/report.py --check-run DIR # what rows an uncommitted run would draw; writes nothing
 ```
 
-The page is drawn from committed runs only. A committed run missing a file, edited on disk, or incomplete is
+The page is drawn from committed runs and pairs only. A committed run missing a file, edited on disk, or incomplete is
 refused, and so is a run of an unreleased build, or one whose limit on open files was low; an uncommitted run is ignored; with no run the page says nothing is
 measured. A failed step is kept on
 the page, under a warning and in its own "Failures" list: a SIGKILL the harness did not send (no deadline, no kill

@@ -525,11 +525,86 @@ def test_check_run_reads_an_uncommitted_run_and_writes_nothing(repo, capsys):
 # ------------------------------------------------------------------ the committed page and its wiring
 
 
+def test_the_gap_below_a_failure_starts_at_the_largest_point_any_run_finished(repo):
+    write_run(repo, "scale-files-a", fail_from=2, fail_step="archive")
+    write_run(repo, "scale-files-b", points=((1000, 4096), (30000, 4096)))
+    commit(repo)
+    gap = report.scale_gap(report.load_committed(repo))
+    assert "nothing between 30,000 and 100,000 files of 4.0 KiB is measured" in gap
+
+
+def write_pair(repo, runs, order=("v1", "v2", "v2", "v1")):
+    """A pair in pair.py's format, from (phase, version, files, step, wall seconds, outcome)."""
+    pair_dir = os.path.join(repo, report.PAIRS, "v1-v2")
+    os.makedirs(pair_dir)
+    columns = ("run", "phase", "version", "files", "step", "outcome", "wall_seconds")
+    with open(os.path.join(pair_dir, report.PAIR_RUNS), "w") as handle:
+        handle.write(",".join([*columns, "user_cpu_seconds", "sys_cpu_seconds", "peak_rss_bytes"]) + "\n")
+        for number, (phase, version, files, step, wall, outcome) in enumerate(runs, 1):
+            handle.write(f"{number},{phase},{version},{files},{step},{outcome},{wall},3.0,1.0,{2 * 1024**2}\n")
+    harness.write_json(os.path.join(pair_dir, report.PAIR_MACHINE), {"cpu": "Test CPU", "cpus": 4, "order": order})
+    return pair_dir
+
+
+PAIR = (
+    ("warm-up", "v1", 10, "archive", 999, "ok"),
+    ("pair", "v1", 1000, "archive", 100, "ok"),
+    ("pair", "v1", 1000, "idle_pass", 999, "ok"),
+    ("pair", "v2", 1000, "archive", 90, "ok"),
+    ("pair", "v2", 1000, "archive", 92, "ok"),
+    ("pair", "v1", 1000, "archive", 102, "ok"),
+    ("passes", "v2", 1000, "archive", 999, "ok"),
+    ("large", "v1", 3000, "archive", 200, "ok"),
+    ("large", "v2", 3000, "archive", 250, "ok"),
+)
+
+
+def test_a_committed_pair_states_its_archives_and_the_difference(repo):
+    write_run(repo)
+    commit(repo)
+    before = report.main(["--repo", repo]), open(os.path.join(repo, report.PAGE)).read()
+    write_pair(repo, PAIR)
+    assert report.load_pairs(repo) == []  # not committed yet
+    commit(repo)
+    assert report.main(["--repo", repo]) == 0
+    page = open(os.path.join(repo, report.PAGE)).read()
+    assert "Two releases on one machine" not in before[1]
+    assert "| 1,000 | v1 | 100.0, 102.0 s | 101.0 s | 4.0 s | 2.0 MiB |" in page
+    assert "| 1,000 | v2 | 90.0, 92.0 s | 91.0 s | 4.0 s | 2.0 MiB |" in page
+    assert "At 1,000 files v2 took 10% less time than v1, over 2 runs each." in page
+    assert "At 3,000 files v2 took 25% more time than v1, from a single run of each, which shows no spread." in page
+    assert "[`v1-v2/runs.csv`](../../benchmarks/scale/pairs/v1-v2/runs.csv)" in page
+    assert "999" not in page  # the warm-up, the idle passes and the INFO run are not part of the comparison
+
+
+def test_a_size_only_one_release_ran_at_is_not_compared(repo):
+    write_pair(repo, PAIR[:-1])
+    commit(repo)
+    text = "\n".join(report.pair_lines(report.load_pairs(repo)[0]))
+    assert "| 1,000 |" in text and "3,000" not in text
+
+
+def test_refuses_a_pair_with_a_failed_run_an_edit_or_a_missing_file(repo):
+    pair_dir = write_pair(repo, (*PAIR, ("large", "v2", 3000, "archive", 1, "failed")))
+    commit(repo)
+    with pytest.raises(report.Refused, match="run 10 failed"):
+        report.load_pairs(repo)
+    with open(os.path.join(pair_dir, report.PAIR_RUNS), "a") as handle:
+        handle.write("\n")
+    with pytest.raises(report.Refused, match=report.PAIR_RUNS):
+        report.load_pairs(repo)
+    git(repo, "checkout", "--", ".")
+    os.remove(os.path.join(pair_dir, report.PAIR_MACHINE))
+    commit(repo)
+    with pytest.raises(report.Refused, match="without machine.json"):
+        report.load_pairs(repo)
+
+
 def test_the_committed_page_is_what_the_committed_runs_produce():
     with open(os.path.join(REPO, report.PAGE), encoding="utf-8") as handle:
         committed = handle.read()
     runs = report.load_committed(REPO)
-    expected = report.render(runs, set(report.committed_names(REPO)))
+    expected = report.render(runs, set(report.committed_names(REPO)), report.load_pairs(REPO))
     assert committed == expected, "docs/operate/sizing.md is stale: run `python3 benchmarks/scale/report.py`"
 
 
