@@ -89,11 +89,15 @@ struct Waiting {
 
 impl Waiting {
     fn of(md: &std::fs::Metadata) -> Self {
-        let (dev, inode) = dev_ino(md).unwrap_or_default();
+        Self::known(dev_ino(md), md.len())
+    }
+
+    fn known(id: Option<(u64, u64)>, size: u64) -> Self {
+        let (dev, inode) = id.unwrap_or_default();
         Self {
             dev,
             inode,
-            size: md.len(),
+            size,
             pass: 0,
         }
     }
@@ -1385,12 +1389,19 @@ type PassRead = (
     Option<Waiting>,
 );
 
+/// A regular file a source pattern matches, with what its stat said that
+/// anything asks for later. There is one for every file at once, so the
+/// `Metadata` itself, several times this size, is not kept (#736).
+struct Matched {
+    path: String,
+    /// `None` on a platform without inodes ([`dev_ino`]).
+    id: Option<(u64, u64)>,
+    len: u64,
+}
+
 /// What the source's patterns match ([`FileSource::matched_files`]): each
-/// regular file once, with its metadata, and the spellings taken.
-type MatchedFiles = (
-    Vec<(String, std::fs::Metadata)>,
-    std::collections::HashSet<PathBuf>,
-);
+/// regular file once, and the spellings taken.
+type MatchedFiles = (Vec<Matched>, std::collections::HashSet<PathBuf>);
 
 #[cfg(test)]
 type DeleteHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
@@ -1484,7 +1495,7 @@ impl FileSource {
     }
 
     /// The regular files the source's patterns match, each once, with the
-    /// metadata that told them apart (one stat per file): what discovery
+    /// identity that tells them apart (one stat per file): what discovery
     /// lists, and what [`Self::recognise_rotated`] looks at. In pattern
     /// order, each pattern's matches in `glob`'s (sorted) order. With them,
     /// the spellings already taken ([`without_dot_components`]), so
@@ -1511,7 +1522,11 @@ impl FileSource {
                 if !seen.insert(without_dot_components(&p)) {
                     continue;
                 }
-                out.push((p.to_string_lossy().into_owned(), md));
+                out.push(Matched {
+                    path: p.to_string_lossy().into_owned(),
+                    id: dev_ino(&md),
+                    len: md.len(),
+                });
             }
         }
         Ok((out, seen))
@@ -1571,8 +1586,8 @@ impl FileSource {
         // rotation can have renamed a file to.
         let unseeded: Vec<(String, u64, u64)> = matched
             .into_iter()
-            .filter_map(|(path, md)| {
-                let (dev, inode) = dev_ino(&md)?;
+            .filter_map(|Matched { path, id, .. }| {
+                let (dev, inode) = id?;
                 let own_seed = self
                     .cursors
                     .get(&path)
@@ -1714,8 +1729,8 @@ impl FileSource {
         let Ok((matched, _)) = self.matched_files() else {
             return recognised;
         };
-        for (path, md) in matched {
-            let Some(inode) = inode_of(&md) else {
+        for Matched { path, id, len } in matched {
+            let Some((_, inode)) = id else {
                 continue;
             };
             let cursor_inode = self
@@ -1734,7 +1749,7 @@ impl FileSource {
                 continue;
             };
             let rows: Vec<&CommittedFile<'_>> =
-                copied_rows(committed, &path, inode, md.len(), &head).collect();
+                copied_rows(committed, &path, inode, len, &head).collect();
             let [row] = rows.as_slice() else {
                 if rows.len() > 1 {
                     tracing::info!(
@@ -3645,7 +3660,10 @@ impl FileSource {
                 .matched_files()
                 .map(|(files, _)| files)
                 .unwrap_or_default();
-            let there = look_up(&lost, listed.iter().map(|(_, md)| Waiting::of(md)));
+            let there = look_up(
+                &lost,
+                listed.iter().map(|file| Waiting::known(file.id, file.len)),
+            );
             let before = lost.len();
             lost.retain(|(path, was, why)| {
                 let moved = is_there(&there, was, why);
@@ -4584,24 +4602,33 @@ fn without_dot_components(path: &std::path::Path) -> std::path::PathBuf {
 /// without inode identity (or after a raced deletion) "unknown" must not
 /// alias with "unknown", because a false alias warning teaches operators to
 /// ignore the true ones.
-fn alias_groups(entries: &[(String, Option<(u64, u64)>)]) -> Vec<((u64, u64), Vec<String>)> {
-    let mut by_id: HashMap<(u64, u64), Vec<String>> = HashMap::new();
-    let mut order: Vec<(u64, u64)> = Vec::new();
+///
+/// Two walks over the entries: nearly every file has one name, and a group
+/// for each of them, with a copy of the name, was memory for every file
+/// (#736). The first walk finds the files with more than one.
+fn alias_groups<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<(u64, u64)>)> + Clone,
+) -> Vec<((u64, u64), Vec<String>)> {
+    let mut once = std::collections::HashSet::new();
+    let shared: std::collections::HashSet<(u64, u64)> = entries
+        .clone()
+        .filter_map(|(_, id)| id)
+        .filter(|id| !once.insert(*id))
+        .collect();
+    drop(once);
+    let mut groups: Vec<((u64, u64), Vec<String>)> = Vec::new();
+    let mut at: HashMap<(u64, u64), usize> = HashMap::new();
     for (path, id) in entries {
-        let Some(id) = id else { continue };
-        let group = by_id.entry(*id).or_insert_with(|| {
-            order.push(*id);
-            Vec::new()
+        let Some(id) = id.filter(|id| shared.contains(id)) else {
+            continue;
+        };
+        let group = *at.entry(id).or_insert_with(|| {
+            groups.push((id, Vec::new()));
+            groups.len() - 1
         });
-        group.push(path.clone());
+        groups[group].1.push(path.to_owned());
     }
-    order
-        .into_iter()
-        .filter_map(|id| {
-            let group = by_id.remove(&id)?;
-            (group.len() > 1).then_some((id, group))
-        })
-        .collect()
+    groups
 }
 
 /// Which of this pass's alias groups deserve a warning line, given what
@@ -4634,7 +4661,7 @@ fn alias_groups(entries: &[(String, Option<(u64, u64)>)]) -> Vec<((u64, u64), Ve
 fn alias_groups_to_warn(
     warned: &mut HashMap<(u64, u64), BTreeSet<String>>,
     groups: Vec<((u64, u64), Vec<String>)>,
-    identities: &[(String, Option<(u64, u64)>)],
+    identities: impl Iterator<Item = Option<(u64, u64)>>,
 ) -> Vec<Vec<String>> {
     let mut to_warn = Vec::new();
     for (id, group) in groups {
@@ -4649,8 +4676,7 @@ fn alias_groups_to_warn(
         // Skipped entirely while the map is empty — the common alias-free
         // process never pays for it, and indexing every file seen this pass
         // would tax back part of what #363 reclaimed.
-        let live: std::collections::HashSet<(u64, u64)> =
-            identities.iter().filter_map(|(_, id)| *id).collect();
+        let live: std::collections::HashSet<(u64, u64)> = identities.flatten().collect();
         // A pass that discovered nothing proves nothing about any single
         // identity: an unmounted directory or a burst of stat failures looks
         // exactly like a mass delete, and forgetting on the former turns
@@ -5214,7 +5240,6 @@ impl Drop for Turn<'_> {
 #[async_trait]
 impl SourceAdapter for FileSource {
     async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
-        let mut out = Vec::new();
         // ONE ENTRY PER FILE, not one per pattern that matched it (#376).
         //
         // Two globs can name the same path — `*.log` and a service prefix is
@@ -5253,18 +5278,7 @@ impl SourceAdapter for FileSource {
         // costs storage; a merge risks data. `canonicalize` looks like it
         // settles this and does not: it merges symlinks, cannot see hard
         // links at all, and has exactly the first failure above.
-        // Surviving spellings with their (device, inode), for the alias
-        // warning below (#378).
-        let mut identities: Vec<(String, Option<(u64, u64)>)> = Vec::new();
         let (matched, mut seen) = self.matched_files()?;
-        for (name, md) in matched {
-            identities.push((name.clone(), dev_ino(&md)));
-            out.push(DiscoveredSource {
-                source_type: SourceType::File,
-                source_name: name,
-                format: self.format.clone(),
-            });
-        }
         // Two surviving entries for ONE inode are archived as two sources,
         // by ruling (#378, above) — and never silently. Warned once per
         // alias-group COMPOSITION per process (#388): the duplication is
@@ -5273,7 +5287,9 @@ impl SourceAdapter for FileSource {
         // that named it no longer says what to go look at.
         let to_warn = {
             let mut warned = self.warned_aliases.lock().expect("alias map lock poisoned");
-            alias_groups_to_warn(&mut warned, alias_groups(&identities), &identities)
+            let names = matched.iter().map(|file| (file.path.as_str(), file.id));
+            let ids = matched.iter().map(|file| file.id);
+            alias_groups_to_warn(&mut warned, alias_groups(names), ids)
         };
         for group in to_warn {
             tracing::warn!(
@@ -5284,6 +5300,14 @@ impl SourceAdapter for FileSource {
                  source is meant"
             );
         }
+        let mut out: Vec<DiscoveredSource> = matched
+            .into_iter()
+            .map(|file| DiscoveredSource {
+                source_type: SourceType::File,
+                source_name: file.path,
+                format: self.format.clone(),
+            })
+            .collect();
         // A range being re-read from a rotated file is read under its source
         // path (#621), and a path with nothing at it right now - rotated away
         // with no new file created yet - matches no pattern. It stays a source
@@ -5369,6 +5393,9 @@ impl SourceAdapter for FileSource {
                 }
             }
         }
+        // Kept for the whole cycle, and it may sit in the room of the larger
+        // list it was made from.
+        out.shrink_to_fit();
         Ok(out)
     }
 
@@ -6274,6 +6301,20 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// [`super::alias_groups`] of a list.
+    fn alias_groups(entries: &[(String, Option<(u64, u64)>)]) -> Vec<((u64, u64), Vec<String>)> {
+        super::alias_groups(entries.iter().map(|(path, id)| (path.as_str(), *id)))
+    }
+
+    /// [`super::alias_groups_to_warn`] of a list.
+    fn alias_groups_to_warn(
+        warned: &mut HashMap<(u64, u64), BTreeSet<String>>,
+        groups: Vec<((u64, u64), Vec<String>)>,
+        identities: &[(String, Option<(u64, u64)>)],
+    ) -> Vec<Vec<String>> {
+        super::alias_groups_to_warn(warned, groups, identities.iter().map(|(_, id)| *id))
+    }
+
     fn write_log(lines: &[&str]) -> tempfile::NamedTempFile {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         for l in lines {
@@ -6607,6 +6648,89 @@ mod tests {
             "the group carries every spelling, in first-seen order, because \
              the warning is only useful if it names what to go look at"
         );
+    }
+
+    /// Several groups at once, their names in turn: each group is in the place
+    /// of its first name, with its names in the order they were found.
+    #[test]
+    fn alias_groups_are_in_the_order_they_were_first_seen() {
+        let entries: Vec<(String, Option<(u64, u64)>)> = [
+            ("one", Some((1, 9))),
+            ("two", Some((1, 3))),
+            ("alone", Some((1, 5))),
+            ("unknown", None),
+            ("two-b", Some((1, 3))),
+            ("other-device", Some((2, 9))),
+            ("one-b", Some((1, 9))),
+            ("two-c", Some((1, 3))),
+        ]
+        .map(|(path, id)| (path.to_owned(), id))
+        .to_vec();
+        assert_eq!(
+            alias_groups(&entries),
+            [
+                ((1, 9), ["one", "one-b"].map(str::to_owned).to_vec()),
+                (
+                    (1, 3),
+                    ["two", "two-b", "two-c"].map(str::to_owned).to_vec()
+                ),
+            ]
+        );
+    }
+
+    /// What discovery lists over a tree with every kind of second name: the
+    /// same file under two patterns and two spellings (once, by its first), a
+    /// hard link and a symlink (sources of their own, named as aliases), and
+    /// a directory whose name matches (nothing).
+    #[tokio::test]
+    async fn discovery_lists_files_in_pattern_order_and_names_their_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| format!("{}/{name}", dir.path().display());
+        for name in ["logs/z.log", "more"] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        for name in ["logs/a.log", "logs/b.log", "logs/c.log", "more/w.log"] {
+            std::fs::write(at(name), name).unwrap();
+        }
+        std::fs::hard_link(at("logs/a.log"), at("logs/d.log")).unwrap();
+        std::os::unix::fs::symlink(at("logs/b.log"), at("logs/e.log")).unwrap();
+        std::fs::hard_link(at("logs/c.log"), at("more/x.log")).unwrap();
+        let patterns = ["logs/./b*", "logs/*.log", "more/*.log", "logs/a*"].map(at);
+        let fs = FileSource::new(patterns.to_vec(), TelemetryFormat::Raw, false);
+
+        for _ in 0..2 {
+            let found = fs.discover_sources().await.unwrap();
+            let found: Vec<String> = found.into_iter().map(|s| s.source_name).collect();
+            let expected = [
+                "logs/./b.log",
+                "logs/a.log",
+                "logs/c.log",
+                "logs/d.log",
+                "logs/e.log",
+                "more/w.log",
+                "more/x.log",
+            ];
+            assert_eq!(found, expected.map(at));
+
+            let id = |name: &str| dev_ino(&std::fs::metadata(at(name)).unwrap()).unwrap();
+            let aliases = [
+                ("logs/a.log", ["logs/a.log", "logs/d.log"]),
+                ("logs/b.log", ["logs/./b.log", "logs/e.log"]),
+                ("logs/c.log", ["logs/c.log", "more/x.log"]),
+            ];
+            let aliases: HashMap<_, BTreeSet<String>> = aliases
+                .into_iter()
+                .map(|(file, names)| (id(file), names.map(at).into()))
+                .collect();
+            assert_eq!(*fs.warned_aliases.lock().unwrap(), aliases);
+        }
+
+        // A file that is gone under all its names is forgotten, and only it.
+        for name in ["logs/c.log", "more/x.log"] {
+            std::fs::remove_file(at(name)).unwrap();
+        }
+        assert_eq!(fs.discover_sources().await.unwrap().len(), 5);
+        assert_eq!(fs.warned_aliases.lock().unwrap().len(), 2);
     }
 
     /// An entry whose identity is unknown must never alias with another
