@@ -137,10 +137,10 @@ failover.
   `networkPolicy.enabled` where your CNI enforces NetworkPolicy, or give it
   TLS with `observability.tls.secretName`.
 - `metrics.serviceMonitor.enabled` for the Prometheus Operator.
-- `metrics.prometheusRule.enabled` installs the engine's alert rules as a
+- `metrics.prometheusRule.enabled` installs the alert rules as a
   `PrometheusRule` (it needs the Operator's CRDs, like the ServiceMonitor).
-  This chart runs the cluster plane, not the engine: the rules fire only for
-  engines your Prometheus also scrapes. `metrics.prometheusRule.labels` adds
+  They cover the metadata and data nodes this chart runs. The rules about the
+  archive engine fire only if your Prometheus also scrapes one. `metrics.prometheusRule.labels` adds
   the labels your Prometheus's rule selector matches, and
   `metrics.prometheusRule.runbookBaseUrl` points the `runbook_url` links at
   your own copy of the [alert runbooks](../operate/runbooks.md).

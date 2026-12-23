@@ -721,6 +721,632 @@ tests:
   - eval_time: 45m
     alertname: VtopStateStoreWritesSlow
     exp_alerts: []
+- name: 'VtopSourceReadErrors: fires once errors have gone on for 15 minutes, for the engine and the source type that has them'
+  interval: 1m
+  input_series:
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file"}
+    values: '0x5 1+1x40'
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka"}
+    values: '0x50'
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-2:9090",tenant="default",source_type="file"}
+    values: '0x50'
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopSourceReadErrors
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+      exp_annotations:
+        summary: 'Reads of file sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
+- name: 'VtopSourceReadErrors: fires for a syslog spool and a Kafka source too, and for a series that is not primed'
+  interval: 1m
+  input_series:
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka"}
+    values: '_x5 1+1x40'
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="syslog_spool"}
+    values: '0x5 1+1x40'
+  alert_rule_test:
+  - eval_time: 24m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopSourceReadErrors
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: kafka
+      exp_annotations:
+        summary: 'Reads of kafka sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: syslog_spool
+      exp_annotations:
+        summary: 'Reads of syslog_spool sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
+- name: 'VtopSourceReadErrors: a restart of the engine in the middle does not start the wait again'
+  interval: 1m
+  input_series:
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file"}
+    values: '0x5 1+1x9 stale _ 1+1x30'
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopSourceReadErrors
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+      exp_annotations:
+        summary: 'Reads of file sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
+- name: 'VtopSourceReadErrors: quiet for errors that end after 10 minutes, and for single ones'
+  interval: 1m
+  input_series:
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file"}
+    values: '0x5 1+1x9 10x40'
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka"}
+    values: '0x5 1x24 2x24'
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 33m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 50m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+- name: 'VtopSourceReadErrors: fires for a source that recovers between its errors, and for several that fail in turn'
+  interval: 1m
+  input_series:
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file"}
+    values: '0x5 1x2 2x2 3x2 4x2 5x2 6x2 7x2 8x2'
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopSourceReadErrors
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+      exp_annotations:
+        summary: 'Reads of file sources of tenant default have kept failing on engine-1:9090 for over 15 minutes'
+        description: 'Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines "source read failed; skipping this cycle" or "adapter read pass failed; skipping this cycle", and fix it before the source''s own rotation or retention removes the data.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors'
+- name: 'VtopSourceReadErrors: quiet for errors 6 minutes apart: the limit when passes are far apart'
+  interval: 1m
+  input_series:
+  - series: vtop_source_read_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file"}
+    values: '0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 26m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 33m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: VtopSourceReadErrors
+    exp_alerts: []
+- name: 'VtopKafkaTopicRecreated: fires on the first event, when the series first appears, for the engine that saw it'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="recreated_or_truncated"}
+    values: '_x10 1x60'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-2:9090",event="grew"}
+    values: '_x10 1x60'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        event: recreated_or_truncated
+      exp_annotations:
+        summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
+  - eval_time: 24m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        event: recreated_or_truncated
+      exp_annotations:
+        summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
+  - eval_time: 25m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+- name: 'VtopKafkaTopicRecreated: fires on a later event, and two engines are two alerts'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="recreated_or_truncated"}
+    values: '1x30 2x60'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-2:9090",event="recreated_or_truncated"}
+    values: '1x30 3x60'
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+  - eval_time: 31m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        event: recreated_or_truncated
+      exp_annotations:
+        summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-2:9090
+        event: recreated_or_truncated
+      exp_annotations:
+        summary: 'A Kafka topic engine-2:9090 reads was recreated or its log was cut short'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
+  - eval_time: 50m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+- name: 'VtopKafkaTopicRecreated: an event right after a restart, at the count the old process had, comes late and is not missed'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="recreated_or_truncated"}
+    values: '1x19 stale _x3 1x60'
+  alert_rule_test:
+  - eval_time: 18m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        event: recreated_or_truncated
+      exp_annotations:
+        summary: 'A Kafka topic engine-1:9090 reads was recreated or its log was cut short'
+        description: 'The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine''s old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated'
+  - eval_time: 45m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+- name: 'VtopKafkaTopicRecreated: quiet for the changes the engine handles by itself'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="grew"}
+    values: '0x5 1+1x40'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="no_partitions"}
+    values: '0x5 1+1x40'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="lookup_failed"}
+    values: '0x5 1+1x40'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="new_partition_from_beginning"}
+    values: '0x5 1+1x40'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="start_deferred"}
+    values: '0x5 1+1x40'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopKafkaTopicRecreated
+    exp_alerts: []
+- name: 'VtopRecordedObjectRejected: fires on the first rejection, when the series first appears, and on a later one'
+  interval: 1m
+  input_series:
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka",format="jsonl",decision="adopt_rejected"}
+    values: '_x10 1x140'
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-2:9090",tenant="default",source_type="file",format="jsonl",decision="adopt_rejected"}
+    values: '1x80 2x70'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-2:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+        decision: adopt_rejected
+      exp_annotations:
+        summary: 'An object engine-2:9090 had uploaded did not verify when it was read back (default/file/jsonl)'
+        description: 'A replay found that the object an earlier attempt uploaded for the same range is damaged, gone, unreadable, confirmed by size only, or outside the configured bucket and prefix. It wrote the batch as a second object and left the first as it is, so nothing is lost. Read the object_key_adopt_rejected WARN line for the key and the reason, then run vtopctl scrub to see whether a committed batch names that key.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecordedobjectrejected'
+  - eval_time: 10m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: kafka
+        format: jsonl
+        decision: adopt_rejected
+      exp_annotations:
+        summary: 'An object engine-1:9090 had uploaded did not verify when it was read back (default/kafka/jsonl)'
+        description: 'A replay found that the object an earlier attempt uploaded for the same range is damaged, gone, unreadable, confirmed by size only, or outside the configured bucket and prefix. It wrote the batch as a second object and left the first as it is, so nothing is lost. Read the object_key_adopt_rejected WARN line for the key and the reason, then run vtopctl scrub to see whether a committed batch names that key.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecordedobjectrejected'
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-2:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+        decision: adopt_rejected
+      exp_annotations:
+        summary: 'An object engine-2:9090 had uploaded did not verify when it was read back (default/file/jsonl)'
+        description: 'A replay found that the object an earlier attempt uploaded for the same range is damaged, gone, unreadable, confirmed by size only, or outside the configured bucket and prefix. It wrote the batch as a second object and left the first as it is, so nothing is lost. Read the object_key_adopt_rejected WARN line for the key and the reason, then run vtopctl scrub to see whether a committed batch names that key.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecordedobjectrejected'
+  - eval_time: 69m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: kafka
+        format: jsonl
+        decision: adopt_rejected
+      exp_annotations:
+        summary: 'An object engine-1:9090 had uploaded did not verify when it was read back (default/kafka/jsonl)'
+        description: 'A replay found that the object an earlier attempt uploaded for the same range is damaged, gone, unreadable, confirmed by size only, or outside the configured bucket and prefix. It wrote the batch as a second object and left the first as it is, so nothing is lost. Read the object_key_adopt_rejected WARN line for the key and the reason, then run vtopctl scrub to see whether a committed batch names that key.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecordedobjectrejected'
+  - eval_time: 75m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts: []
+  - eval_time: 81m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-2:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+        decision: adopt_rejected
+      exp_annotations:
+        summary: 'An object engine-2:9090 had uploaded did not verify when it was read back (default/file/jsonl)'
+        description: 'A replay found that the object an earlier attempt uploaded for the same range is damaged, gone, unreadable, confirmed by size only, or outside the configured bucket and prefix. It wrote the batch as a second object and left the first as it is, so nothing is lost. Read the object_key_adopt_rejected WARN line for the key and the reason, then run vtopctl scrub to see whether a committed batch names that key.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecordedobjectrejected'
+- name: 'VtopRecordedObjectRejected: quiet for an object that was adopted, and for the other decisions'
+  interval: 1m
+  input_series:
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka",format="jsonl",decision="adopted"}
+    values: '_x10 1+1x100'
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka",format="jsonl",decision="derived"}
+    values: '_x10 1+1x100'
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka",format="jsonl",decision="reused"}
+    values: '_x10 1+1x100'
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka",format="jsonl",decision="fallback_differs"}
+    values: '_x10 1+1x100'
+  - series: vtop_object_key_decisions_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="kafka",format="jsonl",decision="per_attempt"}
+    values: '_x10 1+1x100'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts: []
+  - eval_time: 90m
+    alertname: VtopRecordedObjectRejected
+    exp_alerts: []
+- name: 'VtopFileOpenedAtDelete: fires on the first one, when the series first appears, and on a later one of another engine'
+  interval: 1m
+  input_series:
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="opened_at_unlink"}
+    values: '_x20 1x60'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-2:9090",outcome="opened_at_unlink"}
+    values: '1x30 2x50'
+  alert_rule_test:
+  - eval_time: 19m
+    alertname: VtopFileOpenedAtDelete
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopFileOpenedAtDelete
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        outcome: opened_at_unlink
+      exp_annotations:
+        summary: 'engine-1:9090 deleted an archived file that a process had just opened'
+        description: 'delete_after_commit removed a file at the moment another process opened it. Everything the file held before that is archived. What that process writes to it now is not. The ERROR line names the path. If it says that the file still has another name, the lines stay there: add a pattern for that name. Otherwise they are gone when the process closes the file: find it now (lsof +L1 on Linux lists deleted files that are still open) and copy out what it wrote. Then have the writer keep the file open or stay off it until the quiet period has passed.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfileopenedatdelete'
+  - eval_time: 31m
+    alertname: VtopFileOpenedAtDelete
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        outcome: opened_at_unlink
+      exp_annotations:
+        summary: 'engine-1:9090 deleted an archived file that a process had just opened'
+        description: 'delete_after_commit removed a file at the moment another process opened it. Everything the file held before that is archived. What that process writes to it now is not. The ERROR line names the path. If it says that the file still has another name, the lines stay there: add a pattern for that name. Otherwise they are gone when the process closes the file: find it now (lsof +L1 on Linux lists deleted files that are still open) and copy out what it wrote. Then have the writer keep the file open or stay off it until the quiet period has passed.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfileopenedatdelete'
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-2:9090
+        outcome: opened_at_unlink
+      exp_annotations:
+        summary: 'engine-2:9090 deleted an archived file that a process had just opened'
+        description: 'delete_after_commit removed a file at the moment another process opened it. Everything the file held before that is archived. What that process writes to it now is not. The ERROR line names the path. If it says that the file still has another name, the lines stay there: add a pattern for that name. Otherwise they are gone when the process closes the file: find it now (lsof +L1 on Linux lists deleted files that are still open) and copy out what it wrote. Then have the writer keep the file open or stay off it until the quiet period has passed.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfileopenedatdelete'
+  - eval_time: 60m
+    alertname: VtopFileOpenedAtDelete
+    exp_alerts: []
+- name: 'VtopFileOpenedAtDelete: quiet for ordinary deletes and for files that are kept'
+  interval: 1m
+  input_series:
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="deleted"}
+    values: '_x5 1+1x60'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="open"}
+    values: '_x5 1+1x60'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="deleted_unchecked"}
+    values: '_x5 1+1x60'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="leftover_archived"}
+    values: '_x5 1+1x60'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopFileOpenedAtDelete
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopFileOpenedAtDelete
+    exp_alerts: []
+- name: 'VtopRecoverySizeOnly: fires on the value, which stands still, until a restart that finds none'
+  interval: 1m
+  input_series:
+  - series: vtop_recovery_rechecks_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl",verification_class="strong",result="size_only"}
+    values: '_x2 3x20 stale _x30'
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: VtopRecoverySizeOnly
+    exp_alerts: []
+  - eval_time: 2m
+    alertname: VtopRecoverySizeOnly
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+        verification_class: strong
+        result: size_only
+      exp_annotations:
+        summary: 'Recovery on engine-1:9090 could confirm only the size of 3 strongly verified batch(es) (default/file/jsonl)'
+        description: 'The content of these batches was verified when they were uploaded, and at this start the store could no longer show that it still matches. They were allowed to commit because upload.require_strong_verification is false. Restore checksum support on the backend (checksums enabled, a tool that can hash the stored bytes), then run vtopctl scrub. The batch ids are in the WARN lines. The alert clears at a restart that finds none.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecoverysizeonly'
+  - eval_time: 20m
+    alertname: VtopRecoverySizeOnly
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+        verification_class: strong
+        result: size_only
+      exp_annotations:
+        summary: 'Recovery on engine-1:9090 could confirm only the size of 3 strongly verified batch(es) (default/file/jsonl)'
+        description: 'The content of these batches was verified when they were uploaded, and at this start the store could no longer show that it still matches. They were allowed to commit because upload.require_strong_verification is false. Restore checksum support on the backend (checksums enabled, a tool that can hash the stored bytes), then run vtopctl scrub. The batch ids are in the WARN lines. The alert clears at a restart that finds none.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecoverysizeonly'
+  - eval_time: 30m
+    alertname: VtopRecoverySizeOnly
+    exp_alerts: []
+- name: 'VtopRecoverySizeOnly: quiet when the re-check finds what was recorded, or fails'
+  interval: 1m
+  input_series:
+  - series: vtop_recovery_rechecks_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl",verification_class="strong",result="strong"}
+    values: '4x40'
+  - series: vtop_recovery_rechecks_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl",verification_class="size_only",result="size_only"}
+    values: '4x40'
+  - series: vtop_recovery_rechecks_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl",verification_class="strong",result="failed"}
+    values: '1x40'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopRecoverySizeOnly
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopRecoverySizeOnly
+    exp_alerts: []
+- name: 'VtopManifestAuthenticationFailed: fires on a failed check, and on an unknown key that recovery counted before the first scrape'
+  interval: 1m
+  input_series:
+  - series: vtop_manifest_authentications_total{job="vtop-engine",instance="engine-1:9090",key_id="key-2026",result="failed"}
+    values: '0x10 1x60'
+  - series: vtop_manifest_authentications_total{job="vtop-engine",instance="engine-2:9090",key_id="other",result="unknown_key"}
+    values: '_x20 3x60'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopManifestAuthenticationFailed
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopManifestAuthenticationFailed
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        key_id: key-2026
+        result: failed
+      exp_annotations:
+        summary: 'A stored manifest did not authenticate on engine-1:9090 (key key-2026: failed)'
+        description: 'failed: the engine holds the key, and the stored manifest''s MAC is wrong or missing, so the manifest was changed in the store or signed with other key material under the same id. unknown_key: a key this engine does not hold signed it; the manifest may be intact. Nothing was committed on it: the batch is replayed. For unknown_key, add the key to manifest.mac.keys as verify-only on every engine. For failed, find out who can write to the bucket, and run vtopctl scrub.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmanifestauthenticationfailed'
+  - eval_time: 20m
+    alertname: VtopManifestAuthenticationFailed
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        key_id: key-2026
+        result: failed
+      exp_annotations:
+        summary: 'A stored manifest did not authenticate on engine-1:9090 (key key-2026: failed)'
+        description: 'failed: the engine holds the key, and the stored manifest''s MAC is wrong or missing, so the manifest was changed in the store or signed with other key material under the same id. unknown_key: a key this engine does not hold signed it; the manifest may be intact. Nothing was committed on it: the batch is replayed. For unknown_key, add the key to manifest.mac.keys as verify-only on every engine. For failed, find out who can write to the bucket, and run vtopctl scrub.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmanifestauthenticationfailed'
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-2:9090
+        key_id: other
+        result: unknown_key
+      exp_annotations:
+        summary: 'A stored manifest did not authenticate on engine-2:9090 (key other: unknown_key)'
+        description: 'failed: the engine holds the key, and the stored manifest''s MAC is wrong or missing, so the manifest was changed in the store or signed with other key material under the same id. unknown_key: a key this engine does not hold signed it; the manifest may be intact. Nothing was committed on it: the batch is replayed. For unknown_key, add the key to manifest.mac.keys as verify-only on every engine. For failed, find out who can write to the bucket, and run vtopctl scrub.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmanifestauthenticationfailed'
+  - eval_time: 50m
+    alertname: VtopManifestAuthenticationFailed
+    exp_alerts: []
+- name: 'VtopManifestAuthenticationFailed: quiet while manifests authenticate, and for a key that was retired'
+  interval: 1m
+  input_series:
+  - series: vtop_manifest_authentications_total{job="vtop-engine",instance="engine-1:9090",key_id="key-2026",result="ok"}
+    values: '0+5x60'
+  - series: vtop_manifest_authentications_total{job="vtop-engine",instance="engine-1:9090",key_id="key-2025",result="retired_key"}
+    values: '0x5 1x55'
+  - series: vtop_manifest_authentications_total{job="vtop-engine",instance="engine-1:9090",key_id="key-2026",result="failed"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: VtopManifestAuthenticationFailed
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopManifestAuthenticationFailed
+    exp_alerts: []
+- name: 'VtopAuditWriteFailed: fires on a node whose sink keeps failing and on an engine that failed once, when the series first appear'
+  interval: 1m
+  input_series:
+  - series: vtop_audit_write_failures_total{job="vtop-node",instance="meta-1:9601",sink="file"}
+    values: '_x10 1+6x200'
+  - series: vtop_audit_write_failures_total{job="vtop-engine",instance="engine-1:9090",sink="file"}
+    values: '_x20 1x190'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopAuditWriteFailed
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopAuditWriteFailed
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+        sink: file
+      exp_annotations:
+        summary: 'meta-1:9601 could not write audit records (sink file)'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
+  - eval_time: 20m
+    alertname: VtopAuditWriteFailed
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+        sink: file
+      exp_annotations:
+        summary: 'meta-1:9601 could not write audit records (sink file)'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        sink: file
+      exp_annotations:
+        summary: 'engine-1:9090 could not write audit records (sink file)'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
+  - eval_time: 120m
+    alertname: VtopAuditWriteFailed
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+        sink: file
+      exp_annotations:
+        summary: 'meta-1:9601 could not write audit records (sink file)'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
+- name: 'VtopAuditWriteFailed: quiet an hour after the last failure, and while records are written'
+  interval: 1m
+  input_series:
+  - series: vtop_audit_write_failures_total{job="vtop-node",instance="meta-1:9601",sink="file"}
+    values: '2x200'
+  - series: vtop_audit_events_total{job="vtop-engine",instance="engine-1:9090",action="ledger.prune",outcome="success"}
+    values: '0+1x200'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopAuditWriteFailed
+    exp_alerts: []
+  - eval_time: 150m
+    alertname: VtopAuditWriteFailed
+    exp_alerts: []
 - name: 'VtopMetaRaftStopped: one scrape of a node on its way out is enough, and it clears once the node is back'
   interval: 1m
   input_series:
@@ -3980,3 +4606,564 @@ tests:
   - expr: min by (namespace, follower) ( clamp_max( vtop_broker_follower_connected * ( min_over_time(vtop_broker_follower_connected[90s]) + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5) > bool 0 ) + ( (delta(vtop_broker_follower_lag_records[1m]) < bool 0) or vtop_broker_follower_connected * 0 ), 1 ) ) < 1
     eval_time: 12m
     exp_samples: []
+- name: 'VtopAuditRecordsMissing: fires on a gap, also on one found before the first scrape, for the node that has it'
+  interval: 1m
+  input_series:
+  - series: vtop_audit_gaps_total{job="vtop-node",instance="meta-1:9601",reason="log_purged"}
+    values: '0x70 1x140'
+  - series: vtop_audit_gaps_total{job="vtop-node",instance="meta-2:9601",reason="log_purged"}
+    values: '_x30 1x180'
+  - series: vtop_audit_gaps_total{job="vtop-node",instance="meta-3:9601",reason="log_purged"}
+    values: '0x210'
+  alert_rule_test:
+  - eval_time: 29m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-2:9601
+        reason: log_purged
+      exp_annotations:
+        summary: 'Metadata node meta-2:9601 has a hole in its audit trail'
+        description: 'This node''s audit sink failed for so long that the metadata log was purged past records it had not written. It cannot produce them any more. Its audit.gap record names the range of log indexes. Copy the audit files of the other metadata nodes for that range before they are rotated away, and fix the sink (VtopAuditWriteFailed).'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditrecordsmissing'
+  - eval_time: 71m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+        reason: log_purged
+      exp_annotations:
+        summary: 'Metadata node meta-1:9601 has a hole in its audit trail'
+        description: 'This node''s audit sink failed for so long that the metadata log was purged past records it had not written. It cannot produce them any more. Its audit.gap record names the range of log indexes. Copy the audit files of the other metadata nodes for that range before they are rotated away, and fix the sink (VtopAuditWriteFailed).'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditrecordsmissing'
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-2:9601
+        reason: log_purged
+      exp_annotations:
+        summary: 'Metadata node meta-2:9601 has a hole in its audit trail'
+        description: 'This node''s audit sink failed for so long that the metadata log was purged past records it had not written. It cannot produce them any more. Its audit.gap record names the range of log indexes. Copy the audit files of the other metadata nodes for that range before they are rotated away, and fix the sink (VtopAuditWriteFailed).'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditrecordsmissing'
+  - eval_time: 100m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+        reason: log_purged
+      exp_annotations:
+        summary: 'Metadata node meta-1:9601 has a hole in its audit trail'
+        description: 'This node''s audit sink failed for so long that the metadata log was purged past records it had not written. It cannot produce them any more. Its audit.gap record names the range of log indexes. Copy the audit files of the other metadata nodes for that range before they are rotated away, and fix the sink (VtopAuditWriteFailed).'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditrecordsmissing'
+  - eval_time: 150m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts: []
+- name: 'VtopAuditRecordsMissing: quiet for the gaps a snapshot brings'
+  interval: 1m
+  input_series:
+  - series: vtop_audit_gaps_total{job="vtop-node",instance="meta-1:9601",reason="snapshot_install"}
+    values: '0x10 1x100'
+  - series: vtop_audit_gaps_total{job="vtop-node",instance="meta-1:9601",reason="tail_evicted"}
+    values: '0x10 1x100'
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts: []
+  - eval_time: 60m
+    alertname: VtopAuditRecordsMissing
+    exp_alerts: []
+- name: 'VtopWriteWithoutLease: fires on the first refused write, for the replica that refused it'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="not_lease_holder"}
+    values: '0x10 1x40'
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="not_lease_holder"}
+    values: '0x50'
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0x50'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopWriteWithoutLease
+    exp_alerts: []
+  - eval_time: 11m
+    alertname: VtopWriteWithoutLease
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        reason: not_lease_holder
+      exp_annotations:
+        summary: 'A node without the lease tried to write to range r1 (telemetry); data-2:9612 refused'
+        description: 'A member of the replica set sent a write at an epoch that metadata granted to another node. This replica refused it, so nothing was written here. The sender has a stale or wrong role, or a replica certificate whose CN is not its node UUID, or it is compromised. The WARN line on this replica names the sender and the holder. Compare the sender''s node id, certificate and role with the metadata record; if you cannot explain it, isolate that node.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopwritewithoutlease'
+  - eval_time: 24m
+    alertname: VtopWriteWithoutLease
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        reason: not_lease_holder
+      exp_annotations:
+        summary: 'A node without the lease tried to write to range r1 (telemetry); data-2:9612 refused'
+        description: 'A member of the replica set sent a write at an epoch that metadata granted to another node. This replica refused it, so nothing was written here. The sender has a stale or wrong role, or a replica certificate whose CN is not its node UUID, or it is compromised. The WARN line on this replica names the sender and the holder. Compare the sender''s node id, certificate and role with the metadata record; if you cannot explain it, isolate that node.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopwritewithoutlease'
+  - eval_time: 30m
+    alertname: VtopWriteWithoutLease
+    exp_alerts: []
+- name: 'VtopWriteWithoutLease: fires when the count is there at the first scrape'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="not_lease_holder"}
+    values: '_x5 2x40'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopWriteWithoutLease
+    exp_alerts: []
+  - eval_time: 5m
+    alertname: VtopWriteWithoutLease
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        reason: not_lease_holder
+      exp_annotations:
+        summary: 'A node without the lease tried to write to range r1 (telemetry); data-2:9612 refused'
+        description: 'A member of the replica set sent a write at an epoch that metadata granted to another node. This replica refused it, so nothing was written here. The sender has a stale or wrong role, or a replica certificate whose CN is not its node UUID, or it is compromised. The WARN line on this replica names the sender and the holder. Compare the sender''s node id, certificate and role with the metadata record; if you cannot explain it, isolate that node.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopwritewithoutlease'
+  - eval_time: 25m
+    alertname: VtopWriteWithoutLease
+    exp_alerts: []
+- name: 'VtopWriteWithoutLease: quiet while a replica refuses because it cannot read the lease'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="not_lease_holder"}
+    values: '0x40'
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0+6x40'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopWriteWithoutLease
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: VtopWriteWithoutLease
+    exp_alerts: []
+- name: 'VtopReplicaLeaseUnread: fires after 15 minutes of refusals, at the pace of an idle range'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0x5 6+6x40'
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0x50'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        reason: lease_view_inactive
+      exp_annotations:
+        summary: 'Replica data-2:9612 of range r1 (telemetry) refuses writes because it cannot confirm the lease'
+        description: 'For 15 minutes this replica has refused replicated writes because its view of the range''s lease is not active: it cannot read it from the metadata nodes, or the lease has ended. It acknowledges nothing meanwhile, so the range has one replica fewer than it seems. Check the network path, certificates and addresses from this node to every metadata node. Its log says since when.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicaleaseunread'
+- name: 'VtopReplicaLeaseUnread: quiet for the few refusals of one failed read, for a wait of 10 minutes, and for the other reason'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0x5 3x45'
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-3:9613",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0x5 6+6x4 30x40'
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="not_lease_holder"}
+    values: '0+1x50'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+- name: 'VtopReplicaLeaseUnread: clears when the writes stop, although the replica may still refuse: the limit of a range that falls quiet'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_replica_writes_refused_total{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="lease_view_inactive"}
+    values: '0x5 3+3x17 54x40'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+  - eval_time: 21m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        reason: lease_view_inactive
+      exp_annotations:
+        summary: 'Replica data-2:9612 of range r1 (telemetry) refuses writes because it cannot confirm the lease'
+        description: 'For 15 minutes this replica has refused replicated writes because its view of the range''s lease is not active: it cannot read it from the metadata nodes, or the lease has ended. It acknowledges nothing meanwhile, so the range has one replica fewer than it seems. Check the network path, certificates and addresses from this node to every metadata node. Its log says since when.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicaleaseunread'
+  - eval_time: 26m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        reason: lease_view_inactive
+      exp_annotations:
+        summary: 'Replica data-2:9612 of range r1 (telemetry) refuses writes because it cannot confirm the lease'
+        description: 'For 15 minutes this replica has refused replicated writes because its view of the range''s lease is not active: it cannot read it from the metadata nodes, or the lease has ended. It acknowledges nothing meanwhile, so the range has one replica fewer than it seems. Check the network path, certificates and addresses from this node to every metadata node. Its log says since when.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicaleaseunread'
+  - eval_time: 28m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+  - eval_time: 50m
+    alertname: VtopReplicaLeaseUnread
+    exp_alerts: []
+- name: 'VtopRetentionBlocked: fires after 15 minutes, for the node and the reason'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_retention_blocked{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",reason="committed_floor"}
+    values: '0 0 1x30'
+  - series: vtop_broker_retention_blocked{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",reason="active_segment"}
+    values: '0x32'
+  - series: vtop_broker_retention_blocked{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",reason="committed_floor"}
+    values: '0x32'
+  alert_rule_test:
+  - eval_time: 16m
+    alertname: VtopRetentionBlocked
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopRetentionBlocked
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+        reason: committed_floor
+      exp_annotations:
+        summary: 'Range r1 (telemetry) stays above its retention bound on data-1:9611 (committed_floor)'
+        description: 'For 15 minutes retention could not bring the range under its bound on this node. committed_floor: the oldest segment holds records that a follower or the quorum mark has not passed, so the disk fills until replication catches up; see which follower lags. It is the result of the last pass, and a pass needs a write, so on a range without writes it stays after the follower has caught up. active_segment: the bound is smaller than one segment. producer_state: the records fit the bound and the producer sidecars beside them do not. For the last two, raise the bound or use segments that suit it.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopretentionblocked'
+- name: 'VtopRetentionBlocked: quiet when a pass brings the range under its bound in between'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_retention_blocked{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",reason="producer_state"}
+    values: '0 1x13 0 1x13 0'
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: VtopRetentionBlocked
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopRetentionBlocked
+    exp_alerts: []
+  - eval_time: 28m
+    alertname: VtopRetentionBlocked
+    exp_alerts: []
+- name: 'VtopRetentionFailing: fires when no pass has succeeded for 10 minutes, on an idle range after one failure'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_retention_last_pass_failed{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 0 1x30'
+  - series: vtop_broker_retention_last_pass_failed{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x32'
+  alert_rule_test:
+  - eval_time: 11m
+    alertname: VtopRetentionFailing
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRetentionFailing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: 'Retention of range r1 (telemetry) fails on data-1:9611'
+        description: 'The last retention pass on this node failed and none has succeeded for 10 minutes, so old segments are not removed and the disk fills. The node''s log names the error: usually the disk or the permissions of the range''s directory. A pass runs after each append, so on a range nobody writes to the alert stays until the next record.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopretentionfailing'
+- name: 'VtopRetentionFailing: quiet when a later pass succeeds'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_retention_last_pass_failed{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 0 1x8 0x20'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopRetentionFailing
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopRetentionFailing
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopRetentionFailing
+    exp_alerts: []
+- name: 'VtopFollowerBelowCatchUpHorizon: fires after 5 minutes, also when the range changes its leader meanwhile, for the one cluster'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_follower_below_catch_up_horizon{job="vtop-node",namespace="prod",instance="data-1:9611",follower="node-3"}
+    values: '0 0 1x3 stale _x20'
+  - series: vtop_broker_follower_below_catch_up_horizon{job="vtop-node",namespace="prod",instance="data-2:9612",follower="node-3"}
+    values: '_x5 1x20'
+  - series: vtop_broker_follower_below_catch_up_horizon{job="vtop-node",namespace="prod",instance="data-2:9612",follower="node-1"}
+    values: '_x5 0x20'
+  - series: vtop_broker_follower_below_catch_up_horizon{job="vtop-node",namespace="test",instance="data-1:9611",follower="node-3"}
+    values: '0x25'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: VtopFollowerBelowCatchUpHorizon
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: VtopFollowerBelowCatchUpHorizon
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        namespace: prod
+        follower: node-3
+      exp_annotations:
+        summary: 'Follower node-3 is too far behind for its leader to catch it up'
+        description: 'Retention on the leader has removed records this follower still lacks, so the leader cannot send them and the follower never rejoins by itself. The range runs a replica short until the follower is rebuilt from the leader with vtopctl node repair --seal-tail into a new, empty directory. If this happens again, the range''s retention bound is too small for the longest time a follower is away.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerbelowcatchuphorizon'
+- name: 'VtopFollowerBelowCatchUpHorizon: quiet for a follower that a session brings above the log start'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_follower_below_catch_up_horizon{job="vtop-node",namespace="prod",instance="data-1:9611",follower="node-3"}
+    values: '0 0 1x3 0x20'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopFollowerBelowCatchUpHorizon
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: VtopFollowerBelowCatchUpHorizon
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopFollowerBelowCatchUpHorizon
+    exp_alerts: []
+- name: 'VtopPromotionBoundaryStuck: fires after 2 minutes, also when the lease moves meanwhile, for the one cluster'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_boundary_pending{job="vtop-node",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 0 1 1 0x20'
+  - series: vtop_broker_boundary_pending{job="vtop-node",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0 0 0 1x20'
+  - series: vtop_broker_boundary_pending{job="vtop-node",namespace="test",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x25'
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: VtopPromotionBoundaryStuck
+    exp_alerts: []
+  - eval_time: 4m
+    alertname: VtopPromotionBoundaryStuck
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        namespace: prod
+        topic: telemetry
+        range: r1
+      exp_annotations:
+        summary: 'The new leader of range r1 (telemetry) refuses reads: it cannot prove its newest records'
+        description: 'For 2 minutes the range''s leader has not been able to show all the records it holds. On a v2 range every read is refused, on a v1 range those of the newest records. No record is lost. First check that a majority of the replicas is connected. If it is, one new record written to the topic ends the wait; the leader''s WARN line says whether the return of a node (rival_node) does too.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionboundarystuck'
+- name: 'VtopPromotionBoundaryStuck: quiet for an ordinary promotion'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_boundary_pending{job="vtop-node",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0 0 1 1 0x20'
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: VtopPromotionBoundaryStuck
+    exp_alerts: []
+  - eval_time: 4m
+    alertname: VtopPromotionBoundaryStuck
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopPromotionBoundaryStuck
+    exp_alerts: []
+- name: 'VtopMetaLeaderWithoutQuorum: fires for a leader whose voters stopped answering'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_millis_since_quorum_ack{job="vtop-node",instance="meta-1:9601"}
+    values: '200x4 60000+60000x20'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9601",state="leader"}
+    values: '1x25'
+  - series: vtop_meta_raft_millis_since_quorum_ack{job="vtop-node",instance="meta-2:9601"}
+    values: '-1x25'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9601",state="leader"}
+    values: '0x25'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9601",state="follower"}
+    values: '1x25'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9601
+      exp_annotations:
+        summary: 'Metadata leader meta-1:9601 has lost its quorum'
+        description: 'This node says it leads the metadata group, and no majority of the voters has answered it for over 10 seconds, or ever. Leases cannot be renewed through it, so ranges stop taking writes when their leases run out, unless another node has been elected. Check whether the other voters are up and whether this node reaches them on the peer port (network, certificates).'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaleaderwithoutquorum'
+- name: 'VtopMetaLeaderWithoutQuorum: fires for a leader that no quorum has ever answered'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_millis_since_quorum_ack{job="vtop-node",instance="meta-1:9601"}
+    values: '-1x20'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9601",state="leader"}
+    values: '0 0 1x18'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9601",state="follower"}
+    values: '1 1 0x18'
+  alert_rule_test:
+  - eval_time: 2m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts: []
+  - eval_time: 3m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9601
+      exp_annotations:
+        summary: 'Metadata leader meta-1:9601 has lost its quorum'
+        description: 'This node says it leads the metadata group, and no majority of the voters has answered it for over 10 seconds, or ever. Leases cannot be renewed through it, so ranges stop taking writes when their leases run out, unless another node has been elected. Check whether the other voters are up and whether this node reaches them on the peer port (network, certificates).'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaleaderwithoutquorum'
+- name: 'VtopMetaLeaderWithoutQuorum: quiet for a leader that is answered, for followers, and for one slow moment'
+  interval: 1m
+  input_series:
+  - series: vtop_meta_raft_millis_since_quorum_ack{job="vtop-node",instance="meta-1:9601"}
+    values: '200x5 12000 200x20'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-1:9601",state="leader"}
+    values: '1x26'
+  - series: vtop_meta_raft_millis_since_quorum_ack{job="vtop-node",instance="meta-2:9601"}
+    values: '-1x26'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9601",state="leader"}
+    values: '0x26'
+  - series: vtop_meta_raft_state{job="vtop-node",instance="meta-2:9601",state="follower"}
+    values: '1x26'
+  alert_rule_test:
+  - eval_time: 6m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts: []
+  - eval_time: 7m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts: []
+  - eval_time: 20m
+    alertname: VtopMetaLeaderWithoutQuorum
+    exp_alerts: []
+- name: 'VtopGroupCursorBelowLogStart: fires for the group that retention passed, with metadata and data nodes under two jobs'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_log_start_offset{job="vtop-data",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '100x4 500x25'
+  - series: vtop_broker_lease_active{job="vtop-data",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x30'
+  - series: vtop_broker_boundary_pending{job="vtop-data",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_broker_log_start_offset{job="vtop-data",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '900x30'
+  - series: vtop_broker_lease_active{job="vtop-data",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_broker_boundary_pending{job="vtop-data",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_meta_group_cursor_offset{job="vtop-meta",namespace="prod",instance="meta-1:9601",topic="telemetry",range="r1",group="late"}
+    values: '200x30'
+  - series: vtop_meta_group_cursor_offset{job="vtop-meta",namespace="prod",instance="meta-1:9601",topic="telemetry",range="r1",group="current"}
+    values: '800x30'
+  alert_rule_test:
+  - eval_time: 9m
+    alertname: VtopGroupCursorBelowLogStart
+    exp_alerts: []
+  - eval_time: 10m
+    alertname: VtopGroupCursorBelowLogStart
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        namespace: prod
+        topic: telemetry
+        range: r1
+        group: late
+      exp_annotations:
+        summary: 'Consumer group late lost 300 offsets of range r1 (telemetry) to retention'
+        description: 'The next record this group would read has been removed by the range''s retention, so its next fetch is told OffsetOutOfRange and the records between are gone from the broker. Find out why the group stopped or fell behind, and raise the range''s retention bound above its worst lag. If nobody uses the group any more, silence the alert for it.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopgroupcursorbelowlogstart'
+- name: 'VtopGroupCursorBelowLogStart: quiet at the log start, below that of a replica that does not serve, while the boundary is pending, and in another cluster'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_log_start_offset{job="vtop-data",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '200x30'
+  - series: vtop_broker_lease_active{job="vtop-data",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x30'
+  - series: vtop_broker_boundary_pending{job="vtop-data",namespace="prod",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_broker_log_start_offset{job="vtop-data",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '900x30'
+  - series: vtop_broker_lease_active{job="vtop-data",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_broker_boundary_pending{job="vtop-data",namespace="prod",instance="data-2:9612",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_meta_group_cursor_offset{job="vtop-meta",namespace="prod",instance="meta-1:9601",topic="telemetry",range="r1",group="late"}
+    values: '200x30'
+  - series: vtop_broker_log_start_offset{job="vtop-data",namespace="pending",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '500x30'
+  - series: vtop_broker_lease_active{job="vtop-data",namespace="pending",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x30'
+  - series: vtop_broker_boundary_pending{job="vtop-data",namespace="pending",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x30'
+  - series: vtop_meta_group_cursor_offset{job="vtop-meta",namespace="pending",instance="meta-1:9601",topic="telemetry",range="r1",group="late"}
+    values: '200x30'
+  - series: vtop_broker_log_start_offset{job="vtop-data",namespace="other",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '100x30'
+  - series: vtop_broker_lease_active{job="vtop-data",namespace="other",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x30'
+  - series: vtop_broker_boundary_pending{job="vtop-data",namespace="other",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '0x30'
+  - series: vtop_meta_group_cursor_offset{job="vtop-meta",namespace="other",instance="meta-1:9601",topic="telemetry",range="r1",group="late"}
+    values: '150x30'
+  alert_rule_test:
+  - eval_time: 10m
+    alertname: VtopGroupCursorBelowLogStart
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: VtopGroupCursorBelowLogStart
+    exp_alerts: []

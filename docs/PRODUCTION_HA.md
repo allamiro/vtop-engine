@@ -1291,7 +1291,9 @@ path needed by the distributed options is already implemented (§6.3).
   while data waits, replay-rate spike, Kafka lag growth (from kafka-exporter),
   size-only verification, failed Object Lock checks, retention loss, refused
   replays, a state store refusing recovery's replay decisions, piling
-  multipart sessions, and slow state-store writes. Each has a promtool unit test and a
+  multipart sessions, slow state-store writes, a source that stays unreadable, a
+  recreated Kafka topic, a manifest that does not authenticate, audit records that
+  cannot be written, and the state of the metadata and data nodes. Each has a promtool unit test and a
   section in [Alert runbooks](operate/runbooks.md); the objectives are on
   [Service level objectives](operate/slos.md).
 

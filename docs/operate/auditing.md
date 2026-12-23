@@ -475,13 +475,15 @@ and the same to the maintenance role that runs `prune-ledger`. See
 
 On the engine's `/metrics` (`vtopctl run` with `VTOP_METRICS_ADDR`) and every
 node's. A one-shot `vtopctl` command has no registry: its records are in the
-log, the file and the table. Alert on any increase of
-`vtop_audit_write_failures_total`, and look at a rising
-`vtop_audit_events_total{outcome="refused"}`. On metadata nodes, alert when
-`vtop_audit_delivery_lag_entries` stays above 0 for more than a minute (a
-failing sink), and on any increase of `vtop_audit_gaps_total{reason="log_purged"}`
-(copy the other replicas' audit files for the range the `audit.gap` record
-names). `reason="snapshot_install"` is routine: a node added or replaced
+log, the file and the table. The [shipped rules](monitoring.md#alerts) fire on any
+increase of `vtop_audit_write_failures_total`
+([VtopAuditWriteFailed](runbooks.md#vtopauditwritefailed)) and of
+`vtop_audit_gaps_total{reason="log_purged"}`
+([VtopAuditRecordsMissing](runbooks.md#vtopauditrecordsmissing): copy the other
+replicas' audit files for the range the `audit.gap` record names). Look at a rising
+`vtop_audit_events_total{outcome="refused"}`. On metadata nodes,
+`vtop_audit_delivery_lag_entries` above 0 for more than a minute is a failing sink,
+which the first alert reports too. `reason="snapshot_install"` is routine: a node added or replaced
 catches up by snapshot, and its gap names entries it never applied. It is
 worth a look only when no node was added or replaced.
 

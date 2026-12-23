@@ -40,6 +40,13 @@
 #   state_write_slow_share       0.05     VtopStateStoreWritesSlow (more than 5% of batches over it...)
 #   state_write_window           15m      VtopStateStoreWritesSlow
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
+#   read_errors_window           5m       VtopSourceReadErrors (an error in this window...)
+#   read_errors_hold             20m      VtopSourceReadErrors (...at every check for this long: 15 min from first to last)
+#   topic_recreated_window       15m      VtopKafkaTopicRecreated
+#   object_rejected_window       1h       VtopRecordedObjectRejected
+#   opened_at_delete_window      15m      VtopFileOpenedAtDelete
+#   manifest_auth_window         15m      VtopManifestAuthenticationFailed
+#   audit_failure_window         1h       VtopAuditWriteFailed
 #   raft_stopped_window          10m      VtopMetaRaftStopped (one scrape in this window is enough)
 #   meta_voter_missing_hold      10m      VtopMetaVoterMissing (a rolling restart of the group fits in it)
 #   follower_disconnected_hold   2m       VtopFollowerDisconnected (as the lab's Grafana rule)
@@ -62,6 +69,17 @@
 #   meta_records_recent          100/1h   VtopMetaStateGrowing (...and still growing: this many in the last hour)
 #   meta_snapshot_bytes          64 MiB   VtopMetaStateGrowing (a quarter of the 256 MiB a snapshot may hold)
 #   meta_growth_hold             2h       VtopMetaStateGrowing
+#   audit_gap_window             1h       VtopAuditRecordsMissing
+#   write_without_lease_window   15m      VtopWriteWithoutLease
+#   lease_unread_window          5m       VtopReplicaLeaseUnread (a refusal in this window...)
+#   lease_unread_hold            15m      VtopReplicaLeaseUnread (...at every check for this long)
+#   retention_blocked_hold       15m      VtopRetentionBlocked
+#   retention_failing_hold       10m      VtopRetentionFailing
+#   catch_up_horizon_hold        5m       VtopFollowerBelowCatchUpHorizon
+#   boundary_stuck_hold          2m       VtopPromotionBoundaryStuck
+#   quorum_ack_age               10s      VtopMetaLeaderWithoutQuorum
+#   quorum_ack_hold              1m       VtopMetaLeaderWithoutQuorum
+#   group_cursor_hold            5m       VtopGroupCursorBelowLogStart
 #
 # Severity: `page` wakes someone (data is missing, at risk, or not being
 # archived); `ticket` is for working hours (degraded, or a setting to fix).
@@ -319,6 +337,139 @@ groups:
           summary: "State-store writes on {{ $labels.instance }} are slow: more than 5% of batches spend over a second on them"
           description: "Over 15 minutes, more than 5% of the committed batches spent more than a second in their ledger writes, for 15 minutes on end. Every batch waits for its writes before the next stage, so archiving slows and the source falls behind. Check the state store: the disk under the SQLite ledger, or the PostgreSQL server's load, locks and network."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstatestorewritesslow"
+
+      # A source the engine cannot read. Every source counts here: file (in
+      # whole-file mode too), syslog_spool and kafka. The engine tries again
+      # on every pass, so one error means little. An error in every 5 minutes,
+      # held for 20: the last one is then at least 15 minutes after the first.
+      # The counter does not name the source, so it can be one that fails all
+      # the time, one that recovers in between, or several in turn. The hold
+      # also makes a second branch for a new series needless. The series is
+      # primed at zero, and one that is not still rises at the next pass.
+      # What it does not see: passes more than 5 minutes apart, from a large
+      # batching.idle_poll_interval_ms or a pass over a large backlog. Raise
+      # both numbers then, the window to twice that time and the hold to the
+      # window plus 15 minutes. Nor a source that cannot be listed at all: a
+      # Kafka cluster nobody can reach, or a directory the engine may not open.
+      - alert: VtopSourceReadErrors
+        expr: |
+          increase(vtop_source_read_errors_total[5m]) > 0
+        for: 20m
+        labels:
+          severity: page
+        annotations:
+          summary: "Reads of {{ $labels.source_type }} sources of tenant {{ $labels.tenant }} have kept failing on {{ $labels.instance }} for over 15 minutes"
+          description: "Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines \"source read failed; skipping this cycle\" or \"adapter read pass failed; skipping this cycle\", and fix it before the source's own rotation or retention removes the data."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors"
+
+      # A Kafka topic deleted and recreated, or a log cut short, under a
+      # running engine (#675). Kafka only. If the new log is past the old
+      # position when the engine next reads it, the records below are skipped
+      # without an error, and nothing reads them later: a restart goes on
+      # after what was committed, and audit-coverage does not show the gap.
+      # Only a second read, before the topic's retention, brings them in,
+      # hence a page. The counter is not primed, so the second branch catches
+      # its first event.
+      - alert: VtopKafkaTopicRecreated
+        expr: |
+          increase(vtop_kafka_partition_events_total{event="recreated_or_truncated"}[15m]) > 0
+          or
+          (vtop_kafka_partition_events_total{event="recreated_or_truncated"} > 0 unless vtop_kafka_partition_events_total{event="recreated_or_truncated"} offset 15m)
+        labels:
+          severity: page
+        annotations:
+          summary: "A Kafka topic {{ $labels.instance }} reads was recreated or its log was cut short"
+          description: "The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine's old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated"
+
+      # A replay on a backend that cannot report an absent key (awscli, minio,
+      # s3cmd) read back the object an earlier attempt had uploaded, and it
+      # did not verify (#773). Any source can have the replay. The batch is
+      # written again as a second object, so nothing is lost and this is a
+      # ticket; but an object in the bucket is damaged, gone or unreadable.
+      # Not primed, so the second branch catches the first.
+      - alert: VtopRecordedObjectRejected
+        expr: |
+          increase(vtop_object_key_decisions_total{decision="adopt_rejected"}[1h]) > 0
+          or
+          (vtop_object_key_decisions_total{decision="adopt_rejected"} > 0 unless vtop_object_key_decisions_total{decision="adopt_rejected"} offset 1h)
+        labels:
+          severity: ticket
+        annotations:
+          summary: "An object {{ $labels.instance }} had uploaded did not verify when it was read back ({{ $labels.tenant }}/{{ $labels.source_type }}/{{ $labels.format }})"
+          description: "A replay found that the object an earlier attempt uploaded for the same range is damaged, gone, unreadable, confirmed by size only, or outside the configured bucket and prefix. It wrote the batch as a second object and left the first as it is, so nothing is lost. Read the object_key_adopt_rejected WARN line for the key and the reason, then run vtopctl scrub to see whether a committed batch names that key."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecordedobjectrejected"
+
+      # delete_after_commit removed a file that a process had opened after the
+      # final check (#619). The file source only, whole-file mode included: no
+      # other source deletes. What that process writes is not archived, and
+      # while it holds the file open the data can still be copied out, hence a
+      # page. The counter cannot tell a writer from a reader, nor a file that
+      # another source still names; the log line can. Not primed.
+      - alert: VtopFileOpenedAtDelete
+        expr: |
+          increase(vtop_file_delete_decisions_total{outcome="opened_at_unlink"}[15m]) > 0
+          or
+          (vtop_file_delete_decisions_total{outcome="opened_at_unlink"} > 0 unless vtop_file_delete_decisions_total{outcome="opened_at_unlink"} offset 15m)
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} deleted an archived file that a process had just opened"
+          description: "delete_after_commit removed a file at the moment another process opened it. Everything the file held before that is archived. What that process writes to it now is not. The ERROR line names the path. If it says that the file still has another name, the lines stay there: add a pattern for that name. Otherwise they are gone when the process closes the file: find it now (lsof +L1 on Linux lists deleted files that are still open) and copy out what it wrote. Then have the writer keep the file open or stay off it until the quiet period has passed."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfileopenedatdelete"
+
+      # Recovery re-checked a batch that had been verified strongly and could
+      # confirm only its size (#664). Only at startup, for a row of any
+      # source, and only with upload.require_strong_verification: false; under
+      # the default such a row fails the re-check and is replayed. The series
+      # is born at startup and then stands still, so increase() would never
+      # see it: fire on the value, which a restart that finds none clears.
+      - alert: VtopRecoverySizeOnly
+        expr: |
+          vtop_recovery_rechecks_total{verification_class="strong", result="size_only"} > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Recovery on {{ $labels.instance }} could confirm only the size of {{ $value }} strongly verified batch(es) ({{ $labels.tenant }}/{{ $labels.source_type }}/{{ $labels.format }})"
+          description: "The content of these batches was verified when they were uploaded, and at this start the store could no longer show that it still matches. They were allowed to commit because upload.require_strong_verification is false. Restore checksum support on the backend (checksums enabled, a tool that can hash the stored bytes), then run vtopctl scrub. The batch ids are in the WARN lines. The alert clears at a restart that finds none."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecoverysizeonly"
+
+      # A stored manifest that does not authenticate: `failed`, the key is
+      # held and the MAC is wrong or missing, or `unknown_key`, signed by a
+      # key this engine does not hold (#685). Counted at the read-back of each
+      # new manifest and at recovery's re-check, for every source. Primed at
+      # zero for the configured keys, but recovery can count before the first
+      # scrape, which then sees no zero: the second branch is for that.
+      # `retired_key` is left out: it is what withdrawing a key asks for.
+      - alert: VtopManifestAuthenticationFailed
+        expr: |
+          increase(vtop_manifest_authentications_total{result=~"failed|unknown_key"}[15m]) > 0
+          or
+          (vtop_manifest_authentications_total{result=~"failed|unknown_key"} > 0 unless vtop_manifest_authentications_total{result=~"failed|unknown_key"} offset 15m)
+        labels:
+          severity: page
+        annotations:
+          summary: "A stored manifest did not authenticate on {{ $labels.instance }} (key {{ $labels.key_id }}: {{ $labels.result }})"
+          description: "failed: the engine holds the key, and the stored manifest's MAC is wrong or missing, so the manifest was changed in the store or signed with other key material under the same id. unknown_key: a key this engine does not hold signed it; the manifest may be intact. Nothing was committed on it: the batch is replayed. For unknown_key, add the key to manifest.mac.keys as verify-only on every engine. For failed, find out who can write to the bucket, and run vtopctl scrub."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmanifestauthenticationfailed"
+
+      # An audit record a sink could not take, on an engine or a node. Not
+      # archive data, so a ticket. One-shot vtopctl commands serve no metrics
+      # and are not covered. Not primed, so the second branch catches the
+      # first. A metadata node keeps trying the same record, so for it the
+      # alert lasts as long as the fault, and an alert on
+      # vtop_audit_delivery_lag_entries would say the same thing twice.
+      - alert: VtopAuditWriteFailed
+        expr: |
+          increase(vtop_audit_write_failures_total[1h]) > 0
+          or
+          (vtop_audit_write_failures_total > 0 unless vtop_audit_write_failures_total offset 1h)
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} could not write audit records (sink {{ $labels.sink }})"
+          description: "At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed"
 
       # A metadata voter whose Raft core stopped (#727): any failed write to
       # its log or state, a full disk above all. The node exits on it at once
@@ -651,3 +802,171 @@ groups:
           summary: "The metadata state on {{ $labels.instance }} keeps growing, or its snapshot is over 64 MiB"
           description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
+
+      # Applied audit records a metadata node can no longer produce: its sink
+      # failed for so long that the log was purged past them (#706). The other
+      # nodes' audit files have them until those are rotated away. Primed at
+      # zero; the second branch is for a gap found before the first scrape.
+      # The other two reasons are left out. snapshot_install and tail_evicted
+      # come with a snapshot, which every node that is added, replaced or far
+      # behind gets.
+      - alert: VtopAuditRecordsMissing
+        expr: |
+          increase(vtop_audit_gaps_total{reason="log_purged"}[1h]) > 0
+          or
+          (vtop_audit_gaps_total{reason="log_purged"} > 0 unless vtop_audit_gaps_total{reason="log_purged"} offset 1h)
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Metadata node {{ $labels.instance }} has a hole in its audit trail"
+          description: "This node's audit sink failed for so long that the metadata log was purged past records it had not written. It cannot produce them any more. Its audit.gap record names the range of log indexes. Copy the audit files of the other metadata nodes for that range before they are rotated away, and fix the sink (VtopAuditWriteFailed)."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditrecordsmissing"
+
+      # The two reasons a replica refuses a replicated write (R8, #727) are
+      # two alerts. This one a healthy cluster never counts, not even during a
+      # change of leader: a deposed leader writes at its own older epoch,
+      # which is refused without being counted. What is counted is a member of
+      # the replica set that writes at an epoch metadata granted to another
+      # node. One is enough, hence no hold and a page.
+      - alert: VtopWriteWithoutLease
+        expr: |
+          increase(vtop_broker_replica_writes_refused_total{reason="not_lease_holder"}[15m]) > 0
+          or
+          (vtop_broker_replica_writes_refused_total{reason="not_lease_holder"} > 0 unless vtop_broker_replica_writes_refused_total{reason="not_lease_holder"} offset 15m)
+        labels:
+          severity: page
+        annotations:
+          summary: "A node without the lease tried to write to range {{ $labels.range }} ({{ $labels.topic }}); {{ $labels.instance }} refused"
+          description: "A member of the replica set sent a write at an epoch that metadata granted to another node. This replica refused it, so nothing was written here. The sender has a stale or wrong role, or a replica certificate whose CN is not its node UUID, or it is compromised. The WARN line on this replica names the sender and the holder. Compare the sender's node id, certificate and role with the metadata record; if you cannot explain it, isolate that node."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopwritewithoutlease"
+
+      # The other reason: the replica cannot read the range's lease, so it
+      # acknowledges nothing. One failed read counts a few, so only a count
+      # that goes on is reported. A range nobody has written to since its
+      # leader took over counts about one in 10 seconds, because the leader
+      # repeats its mark until the first write. After that only writes count:
+      # a range that falls quiet lets the alert clear while the replica still
+      # cannot read the lease. A ticket: the range goes on
+      # while it has a majority, and VtopRangeShortOfReplicas pages when no
+      # replica is left to spare. This one says why.
+      - alert: VtopReplicaLeaseUnread
+        expr: |
+          increase(vtop_broker_replica_writes_refused_total{reason="lease_view_inactive"}[5m]) > 0
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) refuses writes because it cannot confirm the lease"
+          description: "For 15 minutes this replica has refused replicated writes because its view of the range's lease is not active: it cannot read it from the metadata nodes, or the lease has ended. It acknowledges nothing meanwhile, so the range has one replica fewer than it seems. Check the network path, certificates and addresses from this node to every metadata node. Its log says since when."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopreplicaleaseunread"
+
+      # The next six have been in the lab's Grafana rules, and only there.
+      # Same conditions and holds. They keep job and namespace, as the rules
+      # above do, so that one cluster does not answer for another.
+
+      # Retention cannot bring a range under its bound on this node (#561).
+      # Per instance, because the disk that fills is that node's.
+      - alert: VtopRetentionBlocked
+        expr: |
+          vtop_broker_retention_blocked == 1
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Range {{ $labels.range }} ({{ $labels.topic }}) stays above its retention bound on {{ $labels.instance }} ({{ $labels.reason }})"
+          description: "For 15 minutes retention could not bring the range under its bound on this node. committed_floor: the oldest segment holds records that a follower or the quorum mark has not passed, so the disk fills until replication catches up; see which follower lags. It is the result of the last pass, and a pass needs a write, so on a range without writes it stays after the follower has caught up. active_segment: the bound is smaller than one segment. producer_state: the records fit the bound and the producer sidecars beside them do not. For the last two, raise the bound or use segments that suit it."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopretentionblocked"
+
+      # A retention pass runs after an append, and the gauge holds the last
+      # pass's result: on an idle range one failure is enough to fire, and it
+      # stays until somebody writes and a pass succeeds (#561).
+      - alert: VtopRetentionFailing
+        expr: |
+          vtop_broker_retention_last_pass_failed == 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Retention of range {{ $labels.range }} ({{ $labels.topic }}) fails on {{ $labels.instance }}"
+          description: "The last retention pass on this node failed and none has succeeded for 10 minutes, so old segments are not removed and the disk fills. The node's log names the error: usually the disk or the permissions of the range's directory. A pass runs after each append, so on a range nobody writes to the alert stays until the next record."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopretentionfailing"
+
+      # A follower whose newest record is older than anything the leader still
+      # holds (#881): no append can catch it up. Five minutes for a session
+      # that starts just above the leader's log start. The follower series
+      # carry no topic or range (one node serves one range). A ticket, as
+      # VtopFollowerDisconnected is; VtopRangeShortOfReplicas pages when no
+      # replica is left to spare.
+      - alert: VtopFollowerBelowCatchUpHorizon
+        expr: |
+          max by (job, namespace, follower) (vtop_broker_follower_below_catch_up_horizon) == 1
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Follower {{ $labels.follower }} is too far behind for its leader to catch it up"
+          description: "Retention on the leader has removed records this follower still lacks, so the leader cannot send them and the follower never rejoins by itself. The range runs a replica short until the follower is rebuilt from the leader with vtopctl node repair --seal-tail into a new, empty directory. If this happens again, the range's retention bound is too small for the longest time a follower is away."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerbelowcatchuphorizon"
+
+      # A new leader that may not show all it holds: consumers are refused
+      # (every read on a v2 range, the newest records on a v1 range) (#561,
+      # #727). It ends in about one replication round trip; two minutes is
+      # many leases. By range, so that a change of leader meanwhile does not
+      # start the wait again.
+      - alert: VtopPromotionBoundaryStuck
+        expr: |
+          max by (job, namespace, topic, range) (vtop_broker_boundary_pending) == 1
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "The new leader of range {{ $labels.range }} ({{ $labels.topic }}) refuses reads: it cannot prove its newest records"
+          description: "For 2 minutes the range's leader has not been able to show all the records it holds. On a v2 range every read is refused, on a v1 range those of the newest records. No record is lost. First check that a majority of the replicas is connected. If it is, one new record written to the topic ends the wait; the leader's WARN line says whether the return of a node (rival_node) does too."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoppromotionboundarystuck"
+
+      # A metadata leader no quorum has acknowledged for 10 seconds (#561). No
+      # lease can be renewed through it. -1 is a leader that never heard from
+      # a quorum when the node says it leads, and an ordinary follower when it
+      # does not, so the second branch asks for the state. All voters can be
+      # running, which is why VtopMetaVoterMissing does not see it.
+      - alert: VtopMetaLeaderWithoutQuorum
+        expr: |
+          vtop_meta_raft_millis_since_quorum_ack > 10000
+          or
+          (
+            vtop_meta_raft_millis_since_quorum_ack == -1
+            and on (job, namespace, instance)
+            vtop_meta_raft_state{state="leader"} == 1
+          )
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Metadata leader {{ $labels.instance }} has lost its quorum"
+          description: "This node says it leads the metadata group, and no majority of the voters has answered it for over 10 seconds, or ever. Leases cannot be renewed through it, so ranges stop taking writes when their leases run out, unless another node has been elected. Check whether the other voters are up and whether this node reaches them on the peer port (network, certificates)."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetaleaderwithoutquorum"
+
+      # A consumer group whose next record retention has already removed
+      # (#571). The log start is that of the replica that serves: the one with
+      # the lease and no boundary pending, since replicas reclaim on their
+      # own. The metadata and the data nodes may be scraped under two jobs, so
+      # the join is on namespace, topic and range only. A ticket, where the
+      # lab's rule pages: the records are gone already, and a group nobody
+      # uses any more keeps its cursor and would page for ever.
+      - alert: VtopGroupCursorBelowLogStart
+        expr: |
+          max by (namespace, topic, range) (
+            vtop_broker_log_start_offset
+            and on (job, namespace, instance, topic, range) vtop_broker_lease_active == 1
+            unless on (job, namespace, instance, topic, range) vtop_broker_boundary_pending == 1
+          )
+          - on (namespace, topic, range) group_right ()
+          max by (namespace, topic, range, group) (vtop_meta_group_cursor_offset)
+          > 0
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Consumer group {{ $labels.group }} lost {{ $value }} offsets of range {{ $labels.range }} ({{ $labels.topic }}) to retention"
+          description: "The next record this group would read has been removed by the range's retention, so its next fetch is told OffsetOutOfRange and the records between are gone from the broker. Find out why the group stopped or fell behind, and raise the range's retention bound above its worst lag. If nobody uses the group any more, silence the alert for it."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopgroupcursorbelowlogstart"

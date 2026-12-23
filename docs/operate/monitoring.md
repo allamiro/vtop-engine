@@ -87,6 +87,13 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopBucketVersioningPaused](runbooks.md#vtopbucketversioningpaused) | page | `vtop_bucket_versioning_paused` above zero for 5 minutes: with `upload.require_object_versioning` set, a bucket stopped keeping object versions and the engine stopped writing to it |
 | [VtopMultipartSessionsPiling](runbooks.md#vtopmultipartsessionspiling) | ticket | A session kept 30 to 36 hours ago (past the 24 h abandon window and the 6 h sweep interval), and none resumed or swept for 36 hours |
 | [VtopStateStoreWritesSlow](runbooks.md#vtopstatestorewritesslow) | ticket | More than 5% of the batches committed in 15 minutes spent over a second in their ledger writes (`vtop_stage_duration_seconds{stage="state_write"}`), held for 15 minutes |
+| [VtopSourceReadErrors](runbooks.md#vtopsourcereaderrors) | page | `vtop_source_read_errors_total` rises in every 5 minutes for 20 minutes: reads of one source, or of several in turn, have failed for over 15 minutes. All source types. With passes more than 5 minutes apart, raise the window and the hold |
+| [VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated) | page | Any `vtop_kafka_partition_events_total{event="recreated_or_truncated"}`: a topic was deleted and recreated, or its log cut short, and records of the new log can be skipped. Kafka only |
+| [VtopRecordedObjectRejected](runbooks.md#vtoprecordedobjectrejected) | ticket | Any `vtop_object_key_decisions_total{decision="adopt_rejected"}` over an hour: an object an earlier attempt uploaded is damaged, gone or unconfirmed. Backends `awscli`, `minio` and `s3cmd`, all source types |
+| [VtopFileOpenedAtDelete](runbooks.md#vtopfileopenedatdelete) | page | Any `vtop_file_delete_decisions_total{outcome="opened_at_unlink"}`: a process opened a file as `delete_after_commit` removed it, and what it writes is not archived. The file source only |
+| [VtopRecoverySizeOnly](runbooks.md#vtoprecoverysizeonly) | ticket | `vtop_recovery_rechecks_total{verification_class="strong", result="size_only"}` above zero: at this start the store could confirm only the size of batches verified strongly. Fires on the value, until a restart that finds none. All source types |
+| [VtopManifestAuthenticationFailed](runbooks.md#vtopmanifestauthenticationfailed) | page | Any `vtop_manifest_authentications_total` with `result` `failed` or `unknown_key`. `retired_key` is left out: it is expected after a key is withdrawn. All source types |
+| [VtopAuditWriteFailed](runbooks.md#vtopauditwritefailed) | ticket | Any `vtop_audit_write_failures_total` over an hour, on an engine or a node |
 | [VtopMetaRaftStopped](runbooks.md#vtopmetaraftstopped) | page | `vtop_meta_raft_running` was 0 at a scrape in the last 10 minutes: a metadata node hit an error its Raft core cannot continue from, a full disk above all, and ends its process. A node that ends between two scrapes leaves no 0: the next alert has that |
 | [VtopMetaVoterMissing](runbooks.md#vtopmetavotermissing) | page | For 10 minutes fewer nodes had `vtop_meta_raft_running` at 1 than `vtop_meta_raft_voters` says the group has, learners left out. It needs all voters of a group scraped under one `job`. It does not see a restart loop that scrapes now and then find up, so alert on restarts too |
 | [VtopEpochHistoryBroken](runbooks.md#vtopepochhistorybroken) | page | A data node replica's epoch history is broken (`vtop_broker_epoch_history_broken` is 1) for a minute: it may have a hole, so the replica gets no replication session until it is repaired |
@@ -98,14 +105,36 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) | page | `vtop_broker_promotion_refusals_total` still rising after 10 minutes: no replica can take the range over, so it has no leader |
 | [VtopFencingEpochChurn](runbooks.md#vtopfencingepochchurn) | page | More than 30 new fencing epochs for a range in an hour (`vtop_broker_meta_fencing_epoch`), held for 5 minutes |
 | [VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing) | ticket | `vtop_meta_state_records` up by more than 1,000 in 6 hours and still rising, or `vtop_meta_snapshot_bytes` over 64 MiB, for 2 hours |
+| [VtopMetaLeaderWithoutQuorum](runbooks.md#vtopmetaleaderwithoutquorum) | page | A metadata node leads and no quorum has answered it for 10 seconds (`vtop_meta_raft_millis_since_quorum_ack`), or ever, for a minute |
+| [VtopPromotionBoundaryStuck](runbooks.md#vtoppromotionboundarystuck) | page | `vtop_broker_boundary_pending` is 1 for 2 minutes: the range's new leader refuses reads |
+| [VtopWriteWithoutLease](runbooks.md#vtopwritewithoutlease) | page | Any `vtop_broker_replica_writes_refused_total{reason="not_lease_holder"}`: a node without the lease tried to write. A healthy cluster never counts one |
+| [VtopReplicaLeaseUnread](runbooks.md#vtopreplicaleaseunread) | ticket | `vtop_broker_replica_writes_refused_total{reason="lease_view_inactive"}` rising for 15 minutes: the replica cannot confirm the lease and acknowledges nothing. It clears when the leader sends nothing more |
+| [VtopFollowerBelowCatchUpHorizon](runbooks.md#vtopfollowerbelowcatchuphorizon) | ticket | `vtop_broker_follower_below_catch_up_horizon` is 1 for 5 minutes: the follower has to be rebuilt |
+| [VtopRetentionBlocked](runbooks.md#vtopretentionblocked) | ticket | `vtop_broker_retention_blocked` is 1 for 15 minutes: the range stays above its retention bound on a node. The value of the last pass: without writes it stays |
+| [VtopRetentionFailing](runbooks.md#vtopretentionfailing) | ticket | `vtop_broker_retention_last_pass_failed` is 1 for 10 minutes |
+| [VtopGroupCursorBelowLogStart](runbooks.md#vtopgroupcursorbelowlogstart) | ticket | A consumer group's cursor is below the log start of the replica that serves the range, for 5 minutes. The lab's rule for the same thing pages |
+| [VtopAuditRecordsMissing](runbooks.md#vtopauditrecordsmissing) | ticket | Any `vtop_audit_gaps_total{reason="log_purged"}` over an hour. `snapshot_install` and `tail_evicted` are left out: every added or replaced node has them |
+
+Left out on purpose, because they would mostly be noise: read errors that end
+within 15 minutes (the next pass reads the source again),
+`vtop_recovery_held_total{reason="newer_manifest"}` (an engine that is older than
+the one that wrote the batch: an upgrade question), a re-check that `failed` at
+startup (the batch is replayed), and `vtop_audit_delivery_lag_entries` (the write
+that fails behind it is counted by `VtopAuditWriteFailed`).
+
+The rules watch `vtopctl run` and the nodes. One-shot `vtopctl` commands,
+`process-once` and `replay` among them, serve no metrics, so no rule sees them:
+use their exit codes and logs. Two faults have no metric yet. A Kafka cluster
+that no broker answers for fails when the engine lists the topics, with the ERROR
+line `process cycle error`. A directory or file the engine cannot look up while it
+lists a pattern is left out without a line.
 
 The thresholds are defaults, listed at the top of the file. The rules route
 nowhere by themselves: point Prometheus at your Alertmanager and route on the
 `severity` label (`page` or `ticket`).
 
-Three pages show further rules that are examples, not part of the shipped
-file, with no unit test or runbook section here: `VtopManifestKeyUnknown` on
-[Manifest key rotation](manifest-key-rotation.md#metrics),
+Two pages show further rules that are examples, not part of the shipped
+file, with no unit test or runbook section here:
 `VtopVerificationReceiptsFailing` on
 [Verification receipts](verification-receipts.md), and the three
 `VtopArchiveScrub*` rules in the
@@ -120,20 +149,20 @@ holds the Grafana rules the optional observability stack loads:
 | Rule | Fires on |
 |---|---|
 | Records lost to retention | Any increase of `vtop_retention_lost_records_total` |
-| Range retention blocked | `vtop_broker_retention_blocked` for 15 minutes |
-| Range retention failing | `vtop_broker_retention_last_pass_failed` for 10 minutes |
+| Range retention blocked | `vtop_broker_retention_blocked` for 15 minutes. As `VtopRetentionBlocked` |
+| Range retention failing | `vtop_broker_retention_last_pass_failed` for 10 minutes. As `VtopRetentionFailing` |
 | Follower disconnected | A follower without a lasting replication stream for 2 minutes. The same condition and wait as `VtopFollowerDisconnected` |
 | Follower lag growing | Rising `vtop_broker_follower_lag_records` for 15 minutes |
-| Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` at 1 for 5 minutes |
+| Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` at 1 for 5 minutes. As `VtopFollowerBelowCatchUpHorizon` |
 | Fencing epoch churn | A range's fencing epoch rising by more than 3 within 30 minutes: an earlier, lower-severity sign than `VtopFencingEpochChurn` |
-| Promotion boundary stuck | `vtop_broker_boundary_pending` for 2 minutes. [What to do](https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#promotion-boundary-stuck) |
-| Metadata leader lost its quorum | `vtop_meta_raft_millis_since_quorum_ack` on the leader past its threshold, for 1 minute |
-| Consumer group cursor below log start | A group's committed cursor below the serving replica's log start, for 5 minutes |
+| Promotion boundary stuck | `vtop_broker_boundary_pending` for 2 minutes. [What to do](https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#promotion-boundary-stuck). As `VtopPromotionBoundaryStuck` |
+| Metadata leader lost its quorum | `vtop_meta_raft_millis_since_quorum_ack` on the leader past its threshold, for 1 minute. As `VtopMetaLeaderWithoutQuorum` |
+| Consumer group cursor below log start | A group's committed cursor below the serving replica's log start, for 5 minutes. As `VtopGroupCursorBelowLogStart`, which is a ticket |
 | Consumer group near eviction | A group's cursor close to log start, for 15 minutes |
 
 The first rule is about the engine, and overlaps `VtopRetentionLoss`; the rest
-are about the cluster plane, and only the two marked above have a counterpart
-in the Prometheus rules.
+are about the cluster plane. Only *Follower lag growing* and *Consumer group near
+eviction* have no counterpart in the Prometheus rules.
 
 **For the scrub.** `vtopctl scrub` writes its own metrics to a file, and the
 [observability README](../../observability/README.md#archive-scrub) has an

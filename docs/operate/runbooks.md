@@ -429,6 +429,301 @@ still keeps up with its sources (no `VtopSourceLagGrowing`, no
 `VtopNoCommits`): raise the second, or the 5%, in the rule to what that store
 does.
 
+## VtopSourceReadErrors
+
+**What it means.** Reads have failed in every 5 minutes for over 15 minutes. It
+can be one source all the time, or several in turn, or one that fails and
+recovers again and again: the counter does not name the source. What a source
+holds is not archived while its reads fail.
+
+**Which sources it covers.** All of them: `file` (whole-file mode too),
+`syslog_spool` and `kafka`. The labels name the type and the tenant, not the
+source, because a path in a label would make a series for each file.
+
+**What the engine already did.** It skipped the source for that pass, went on with
+the others and tries again on every pass. It committed nothing for the failed
+reads, so nothing is skipped for good.
+
+**What to check.** The WARN lines `source read failed; skipping this cycle`
+(they name the source) and `adapter read pass failed; skipping this cycle` (a
+whole pass of one source type failed). Usual reasons:
+
+- a file or its directory that the engine's user may not read;
+- a mount that is gone, or a disk with read errors;
+- one record longer than `batching.max_bytes`, or, in whole-file mode, a file
+  over it;
+- a Kafka access rule that refuses the topic or the consumer group, or brokers
+  that list the topics and then do not answer a read.
+
+**What to do.** Fix that reason. The engine picks the source up where it
+stopped, with no restart. Do it before the source's rotation or retention
+removes the data ([VtopRetentionLoss](#vtopretentionloss)). A file that is not
+meant to be archived should not match a pattern: narrow the pattern.
+
+**What it does not see.** A source that cannot be listed at all. If no Kafka
+broker can be reached, the listing fails first and this counter does not move:
+look for the ERROR line `process cycle error`. A directory or file the engine
+cannot look up while it lists a pattern is left out without a line. The one-shot
+commands `process-once` and `replay` serve no metrics.
+
+It also misses a source whose passes are more than 5 minutes apart, because the
+time between two errors is then longer than the rule's window. Passes are normally
+seconds apart, and up to a minute while batches fail. They are further apart with a
+large `batching.idle_poll_interval_ms`, or when one pass over a large backlog takes
+minutes. Then raise both numbers of the rule: the window to at least twice the
+longest time between two passes, and `for` to that window plus 15 minutes.
+
+**When it is safe to ignore.** During planned work on the source, such as a mount
+that is away for longer than 15 minutes, while the source keeps its data until it
+is back.
+
+## VtopKafkaTopicRecreated
+
+**What it means.** A topic the engine reads was deleted and created again, or its
+log was cut short by an unclean leader election. The engine saw one of these: the
+topic's id changed, it lists fewer partitions, it lists partitions again after
+listing none, or a partition ends before the position already read.
+
+**Which sources it covers.** `kafka` only. No other source has topics or
+partitions. A file that is replaced or cut short has its own handling
+([VtopSourceReplayRefused](#vtopsourcereplayrefused)).
+
+**What the engine already did.** It counted the event, wrote a WARN line that
+names the topic, and went on. It does not move its position by itself. What
+happens then depends on how long the new log is when the engine next reads it:
+
+- shorter than the old position: Kafka answers out of range, `auto_offset_reset`
+  applies, and with `earliest` (the default) the new topic is read from its start;
+- as long as the old position or longer: the engine goes on at the old position,
+  and the records below it are skipped without an error. A producer that goes on
+  writing while the topic is recreated is enough for that.
+
+The alert cannot tell the two apart.
+
+Recreating a topic while the engine is stopped is safe with `earliest`: Kafka
+deletes the group's offsets with the topic, and the engine starts at the
+beginning. With `auto_offset_reset: latest` it starts at the end and skips what
+was written before its start. The counter does not rise then, so this alert does
+not fire. The start logs a WARN line, `the ledger holds committed ranges for this
+partition, but of another topic id`.
+
+**What to check.** Whether records were skipped. For each partition of the topic,
+look at the first object or manifest archived after the topic was recreated. Its
+name has the partition and the first and last offset (`-p0-20-29-`). If it starts
+at the first offset of the new topic, usually 0, nothing was skipped. If it starts
+higher, the records before it are not in the archive. Write down each such
+partition and that offset (20 here): step 2 needs them. `kafka-get-offsets.sh
+--bootstrap-server BROKER --topic TOPIC --time earliest` prints the first offsets.
+
+Two things that look like a check or a remedy are neither:
+
+- `vtopctl audit-coverage` passes. It counts both topics as one partition, so the
+  old topic's ranges cover the gap.
+- A restart does not read the records again, with `auto_offset_reset: earliest`
+  either. The engine continues after what it has committed. Some of its own log
+  lines advise this restart.
+
+**What to do.** If records were skipped, read the new topic once more with a second
+engine, before the topic's own retention removes them. The first engine can go on
+running.
+
+1. Copy the engine's configuration and change what is shown here. Keep the
+   connection and security settings of `sources.kafka`. Leave no other source in
+   it, above all not a `file` source with `delete_after_commit`, which would delete
+   files.
+
+    ```yaml
+    engine:
+      name: reread-orders
+      state_store: 'sqlite:///var/lib/vtop-reread/state.db'  # its own ledger
+      work_dir: /var/lib/vtop-reread/work                    # its own directory
+    sources:
+      kafka:                                  # no other source
+        enabled: true
+        bootstrap_servers: ['kafka:9092']
+        consumer_group: vtop-reread-orders    # a name never used before
+        topic_include_regex: '^orders$'       # only this topic
+        auto_offset_reset: earliest
+    ```
+
+    Leave `upload` as it is. If the brokers use access rules, allow the new
+    group. If `VTOP_METRICS_ADDR` is set, give it another address.
+
+2. Start `vtopctl run` with that file and look at the group:
+   `kafka-consumer-groups.sh --bootstrap-server BROKER --describe --group vtop-reread-orders`.
+   Every partition you wrote down needs a line there with a `CURRENT-OFFSET` equal
+   to its offset or higher. Then stop the second engine. Do not go by `LAG`: a
+   partition the engine has committed nothing for has no line at all, and on a
+   topic that is being written to `LAG` does not reach 0.
+3. Run `vtopctl audit-coverage` with the second configuration. It has to list each
+   of those partitions, with a range that begins at the partition's first offset.
+   Keep the second ledger with its configuration. The first one does not know these
+   objects.
+
+Records that were not skipped are then in the archive twice. Do not delete objects
+as duplicates: both ledgers can name the same one.
+
+This was tried with Kafka 4.3.1, SQLite ledgers and the local directory backend, on
+topics with [one](https://github.com/allamiro/vtop-engine/actions/runs/51396315247)
+and [three](https://github.com/allamiro/vtop-engine/actions/runs/51403861677)
+partitions. It was not tried with S3, with a first engine on PostgreSQL or with
+Kafka access rules.
+
+If the log was cut short instead, the records that are gone from Kafka may be only
+in the archive: keep it as it is. New records at offsets the engine had already
+read can be missing there too. The steps above were tried for a recreated topic
+only.
+
+**When it is safe to ignore.** When the first range of the new topic starts at its
+beginning. A topic that lists no partitions for a moment and then the same ones,
+for example while brokers restart, is counted too: if the topic's id did not change
+and no partition's end fell, nothing happened.
+
+## VtopRecordedObjectRejected
+
+**What it means.** A replay looked at the object an earlier attempt had uploaded
+for the same range, and could not use it: it is damaged, gone, unreadable,
+confirmed by its size only, or outside the configured bucket and prefix.
+
+**Which sources it covers.** All of them, since any source can have a replay. It
+is a matter of the upload backend: only `awscli`, `minio` and `s3cmd` make this
+check. The other backends name objects by their content and count a damaged one
+as `fallback_differs` or `fallback_unreadable`, which has no alert.
+
+**What the engine already did.** It wrote the batch as a second object, verified
+that one, and left the first as it is. Nothing is lost.
+
+**What to check.** The WARN event `object_key_adopt_rejected`: `key` is the
+object, `reason` says what was wrong with it, `earlier_batch_id` the attempt.
+
+**What to do.** Run [`vtopctl scrub`](scrub-and-audit.md#scrub). It says whether
+a committed batch names that key, and whether other objects are damaged too. If
+the object is damaged or gone, find out what writes to or deletes from the
+bucket. If the reason is the size only, the backend cannot hash what is stored:
+see [VtopSizeOnlyVerification](#vtopsizeonlyverification).
+
+**When it is safe to ignore.** Right after the bucket or the prefix in the
+configuration was changed: objects of earlier attempts are then outside it.
+
+## VtopFileOpenedAtDelete
+
+**What it means.** `sources.file.delete_after_commit` removed a file, and a
+process opened it between the engine's last check and the delete. All the file held
+until then is archived. What that process writes to it now is not.
+
+**Which sources it covers.** `file` only, in whole-file mode too. The spool and
+Kafka sources never delete what they read. It needs `delete_after_commit`.
+
+**What the engine already did.** It deleted that name of the file, because an open
+cannot be undone, and logged the path. The log line says which of three cases it
+is:
+
+| Log line | What the process writes | What to do |
+|---|---|---|
+| ERROR, `it was unlinked anyway` | Is gone when the process closes the file | Save it now, as below |
+| ERROR, `the file still has N other name(s)` | Stays in the file under its other name (a hard link), and is not archived | Add a pattern that matches the other name. Lines archived before can then be archived again |
+| WARN, `is still named ...` | Is archived from the other name | Nothing |
+
+**What to check.** The log line for the path. For the first case, the process:
+`lsof +L1` on Linux lists files that have no name left and are still open.
+
+**What to do.** In the first case act now, because the data is there only while
+the process holds the file. Copy the file from `/proc/<pid>/fd/<number>` to a
+place that no source pattern matches. The new lines are at its end: put only those
+in a file that a pattern matches, or the lines before them are archived twice. In
+every case, have the writer keep the file open while it uses it, or stay off it
+until `delete_quiet_seconds` has passed.
+
+**When it is safe to ignore.** When the process only read the file (a backup, a
+virus scanner, `tail`), or when the line is the WARN described above. The counter
+cannot tell these apart.
+
+## VtopRecoverySizeOnly
+
+**What it means.** At the last start, recovery looked again at batches that had
+been verified by their content but not yet committed. For this many of them the
+store could now confirm only the size.
+
+**Which sources it covers.** All of them: recovery re-checks the rows of every
+source, on both ledgers. It fires only with
+`upload.require_strong_verification: false`, so
+[VtopSizeOnlyVerification](#vtopsizeonlyverification) fires beside it. Under the
+default, such a batch fails the re-check and is replayed instead.
+
+**What the engine already did.** It let the batches commit, as the setting asks,
+and logged a WARN with each batch id.
+
+**What to check.** What changed on the store between the upload and the start:
+checksums switched off, another tool or endpoint, or an object that was written
+again without a checksum.
+
+**What to do.** Restore checksum support on the backend, then run
+[`vtopctl scrub`](scrub-and-audit.md#scrub), which makes the same check over
+committed batches. The alert shows the value counted at the start and clears at
+the next start that finds none.
+
+**When it is safe to ignore.** When you moved to a backend without checksums on
+purpose and a scrub with a tool that has them has passed.
+
+## VtopManifestAuthenticationFailed
+
+**What it means.** A manifest in the store did not authenticate. The `result`
+label says how:
+
+- `failed`: the engine holds the key, and the MAC is wrong or missing. Somebody
+  changed the manifest, or another process signs with other key material under
+  the same id.
+- `unknown_key`: a key this engine does not hold signed it, or it names no key
+  and no key is marked `legacy`. The manifest may be intact.
+
+**Which sources it covers.** All of them. The check is made when each new
+manifest is read back, and by recovery at startup. It needs a manifest key
+(`manifest.mac` or `manifest_mac_key_env`). `vtopctl scrub` makes the same check
+over the whole archive but reports it in its own output.
+
+**What the engine already did.** It did not commit on that manifest. The batch is
+replayed, so its records are archived again and nothing is lost.
+
+**What to check.** The log line for the batch and the key id. For `failed`: who
+can write to the bucket, and whether all engines hold the same secret for that
+id. A failure at the read-back fires
+[VtopVerificationFailures](#vtopverificationfailures) as well.
+
+**What to do.** For `unknown_key`, add the key to `manifest.mac.keys` as
+verify-only on every engine, before the next restart; see
+[Manifest key rotation](manifest-key-rotation.md). For `failed`, treat it as
+tampering until you can explain it: keep the object, run
+[`vtopctl scrub`](scrub-and-audit.md#scrub), and check the bucket's access log.
+
+**When it is safe to ignore.** Never for `failed`. A key that was retired on
+purpose counts as `retired_key`, which does not fire this alert.
+
+## VtopAuditWriteFailed
+
+**What it means.** A process could not write an audit record to one of its sinks.
+`sink` is `file` (`VTOP_AUDIT_LOG`), `ledger` or `log`. The audit trail in that
+place is behind or has a hole. Archived data is not affected.
+
+**Which processes it covers.** `vtopctl run` and every metadata and data node. It
+does not depend on the source. One-shot `vtopctl` commands serve no metrics: they
+print the failure, and a command that deletes from the ledger refuses to run.
+
+**What the process already did.** It went on working and wrote an ERROR line. For
+`file`, the record is still in the log stream. A metadata node keeps the record
+and tries again about every 10 seconds, so there the count rises until the sink
+works.
+
+**What to check.** Free space, permissions and mount of the audit file's
+directory.
+
+**What to do.** Fix that. A metadata node then delivers what it kept by itself,
+marked `replayed`. For an engine or a data node, copy the missing records from the
+log stream. Do not leave a metadata node like this for long:
+[VtopAuditRecordsMissing](#vtopauditrecordsmissing) is what follows.
+
+**When it is safe to ignore.** Never where the audit trail is required. The alert
+stays for an hour after the last failure.
+
 ## VtopMetaRaftStopped
 
 **What it means.** A metadata node hit an error its Raft core cannot continue
@@ -1032,3 +1327,226 @@ times the snapshot's size on top of what they use.
 
 **When it is safe to ignore.** After you created that many topics or groups on
 purpose, over several hours. A bulk creation that has ended does not raise it.
+
+## VtopAuditRecordsMissing
+
+**What it means.** A metadata node's audit sink failed for so long that the
+metadata log was purged past records the node had not written. It cannot produce
+those records any more.
+
+**What the node already did.** It wrote an `audit.gap` record that names the range
+of log indexes, and a warning in its log, and goes on from there.
+
+**What to check.** The `audit.gap` record (`vtopctl audit list` shows it), and
+whether [VtopAuditWriteFailed](#vtopauditwritefailed) is still firing.
+
+**What to do.** Copy the other metadata nodes' audit files that cover the range,
+before they are rotated away. Every node records the same applied entries, so
+remove duplicates by engine and log index. Fix the sink. See
+[Auditing](auditing.md).
+
+**When it is safe to ignore.** Never where the audit trail is required. A node
+that was added, replaced or far behind gets a snapshot and has a gap for that
+(`snapshot_install`, `tail_evicted`). Those are routine and do not fire this alert.
+
+## VtopWriteWithoutLease
+
+**What it means.** A node of the replica set sent this replica a write (records,
+a high-water mark or a fence) at an epoch that the metadata granted to another
+node. A healthy cluster never does that, and a change of leader does not cause it:
+an old leader writes at its own older epoch, which is refused but not counted here.
+
+**What the node already did.** It refused the write. Nothing was stored here, and
+the real leader is not affected. `instance` is the replica that refused, not the
+sender.
+
+**What to check.** The WARN line on this replica. It names the sender and the
+node that holds the lease. Then, on the sender:
+
+- its role: `role: leader` in a range whose leader is elected, or an old copy of a
+  configuration;
+- its replica certificate: the CN has to be its own node UUID;
+- whether it is a node you know at all.
+
+**What to do.** Correct the role or the certificate and restart that node. If you
+cannot explain the sender, take it off the network and treat its certificate as
+stolen. Do not restart the replicas that refuse: they are what protects the range.
+
+**When it is safe to ignore.** Never. One refused write is enough to look.
+
+## VtopReplicaLeaseUnread
+
+**What it means.** For 15 minutes this replica has refused the leader's writes,
+because it cannot confirm that the range's lease is still valid. It acknowledges
+nothing, so the range runs with one replica fewer than it seems.
+
+**What the node already did.** It refuses rather than accept a write from a leader
+that may have been replaced. It takes writes again as soon as it can read the
+lease. Its log says since when, and says so when it ends.
+
+**What to check.** Whether this node reaches every metadata node: addresses,
+network, certificates. Whether the metadata group has a leader
+([VtopMetaLeaderWithoutQuorum](#vtopmetaleaderwithoutquorum),
+[VtopMetaVoterMissing](#vtopmetavotermissing)). If several replicas show this at
+once, the fault is on the metadata side.
+
+**What to do.** Restore the connection. Nothing has to be repaired: the leader
+catches the replica up. Until then do not stop another replica of the range.
+
+**What it does not see.** Only what a leader sends can be refused. On a range that
+nobody has written to since its leader took over, the leader repeats its mark every
+10 seconds, and the refusals go on. After the first write it does not, so a range
+that is written to and then falls quiet counts nothing more, and the alert clears
+while the replica still cannot read the lease. A replica that has also missed a
+change of leader refuses without counting, and then
+[VtopFollowerDisconnected](#vtopfollowerdisconnected) shows it. So a count that
+stops is not proof that the replica is well. The replica's log is: the line `its view
+of the range's lease is active again` ends it.
+
+**When it is safe to ignore.** While the metadata group is down for planned work.
+
+## VtopRetentionBlocked
+
+**What it means.** The range has been above its retention bound on this node for
+15 minutes, and retention cannot remove its oldest segment. The `reason` label:
+
+| `reason` | What it means | What to do |
+|---|---|---|
+| `committed_floor` | The oldest segment holds records that a follower whose acknowledgement counts, or the quorum mark, has not passed. The disk fills until replication catches up | Find the follower behind (`vtop_broker_follower_lag_records`) and bring it back |
+| `active_segment` | The bound is smaller than one segment | Raise the bound, or use smaller segments |
+| `producer_state` | The records fit the bound, and the producer files beside them do not | Raise the bound, or use larger segments |
+
+**What the node already did.** It keeps the records: retention never removes one
+that a majority does not hold. It tries again after each append.
+
+**What to check.** The free space on this node's data disk, and how fast it goes
+down. A full disk stops the replica
+([VtopEpochHistoryWritePending](#vtopepochhistorywritepending)).
+
+**What to do.** As in the table. Do not delete segment files by hand.
+
+The value is that of the last retention pass, and a pass runs only after an
+append. On a range without writes the alert therefore stays after the follower has
+caught up. It clears after the next writes.
+
+**When it is safe to ignore.** With `committed_floor`, when no follower lags any
+more and nobody writes to the range. With `active_segment` or `producer_state`, if
+the disk has room for the range at this size: the bound is not met, and nothing else
+is wrong. More in the
+[observability README](../../observability/README.md#retention-blocked).
+
+## VtopRetentionFailing
+
+**What it means.** The last retention pass on this node failed, and none has
+succeeded for 10 minutes. Old segments stay, and the disk fills.
+
+**What the node already did.** It logged the error and tries again after the next
+append. The records are not affected.
+
+**What to check.** The error in the node's log. Then the disk (read-only, full, or
+failing) and the permissions of the range's directory.
+
+**What to do.** Fix the cause. The alert clears at the first pass that succeeds,
+which needs a new record on the range.
+
+**When it is safe to ignore.** On a range nobody writes to, once the cause is
+fixed: no pass runs, so the last failure stays shown until the next record.
+
+## VtopFollowerBelowCatchUpHorizon
+
+**What it means.** The leader's retention has removed records that this follower
+still lacks. The leader sends from its own log, so it cannot fill that gap, and
+the follower never rejoins by itself.
+
+**What the node already did.** The leader keeps serving with the other replicas
+and logs a WARN with the follower, its last offset and the leader's log start.
+
+**What to check.** Whether the range has another replica to spare
+([VtopRangeShortOfReplicas](#vtoprangeshortofreplicas) pages when it does not).
+Whether the follower's disk was replaced: then follow
+[a replica's disk was lost](lost-replica-disk.md) instead.
+
+**What to do.** Stop the follower, rebuild its range from the leader into a new,
+empty directory with `vtopctl node repair --seal-tail`
+([`PRODUCTION_HA.md`](../PRODUCTION_HA.md)), and start it on that. If this
+happens again, raise the range's retention bound: it is shorter than the time a
+follower can be away.
+
+**When it is safe to ignore.** Never for long: it does not end by itself. A
+follower that was removed from the range is no longer reported once the leader
+runs with the new replica set.
+
+## VtopPromotionBoundaryStuck
+
+**What it means.** The range has a new leader, and for 2 minutes it has not been
+able to prove its newest records. On a v2 range every read is refused. On a v1
+range reads work up to a point and are refused from there. This normally takes one
+round trip to the followers.
+
+**What the node already did.** It refuses rather than show a record that could
+still be replaced. No record is lost.
+
+**What to check.** Is a majority of the replicas connected
+([VtopFollowerDisconnected](#vtopfollowerdisconnected),
+[VtopRangeShortOfReplicas](#vtoprangeshortofreplicas))? Then the leader's WARN line
+that begins "records an older epoch wrote are on a quorum". It has the offset and
+the node (`rival_node`) that may hold another record there.
+
+**What to do.** Bring the followers back if they are missing. If they are there,
+one new record ends the wait: a topic with traffic needs nothing, on another one
+send a record that waits for all replicas. Consumers read that record like any
+other, so agree on its content with them. The
+[observability README](../../observability/README.md#promotion-boundary-stuck)
+says when starting `rival_node` ends the wait instead.
+
+**When it is safe to ignore.** On a v1 range that nobody writes to and whose
+consumers have read all below the point. It stays until the next record.
+
+## VtopMetaLeaderWithoutQuorum
+
+**What it means.** A metadata node says it leads, and for more than 10 seconds no
+majority of the voters has answered it, or none ever has. It cannot renew a lease.
+The other voters can be running and still not be reached, so
+[VtopMetaVoterMissing](#vtopmetavotermissing) may be quiet.
+
+**What the node already did.** It commits nothing without a majority, so no
+metadata is wrong. If the other voters reach each other, they elect a new leader
+and ranges go on. If not, every lease runs out and the ranges stop taking writes.
+
+**What to check.** `vtop_meta_raft_state{state="leader"}` on the other voters: is
+there a second leader with a higher `vtop_meta_raft_term`? Then only this node is
+cut off. Otherwise the whole group has no majority. Check that the voters are up,
+and the network and certificates of the peer port between them.
+
+**What to do.** Restore the connection, or start the voters that are down, each on
+the disk it had. Never start one empty under the same node id. Do not change the
+membership to get a majority.
+
+**When it is safe to ignore.** Never, except for a group that was just started and
+whose other voters are not up yet.
+
+## VtopGroupCursorBelowLogStart
+
+**What it means.** The next record this consumer group would read is no longer on
+the broker: the range's retention removed it. The number in the alert is how many
+offsets lie between the group and the oldest record.
+
+**What the node already did.** It answers the group's next fetch with
+`OffsetOutOfRange`. It does not move the group.
+
+**What to check.** Whether the group is running, and why it fell behind. Whether
+the lost records are needed, and whether another copy has them, such as an archive
+of the topic.
+
+**What to do.** Have the group commit a newer position, or let its own
+out-of-range setting do it. Write down which offsets it missed. Raise the range's
+retention bound above the longest time the group can be behind.
+
+**What it does not see.** A running consumer that is told `OffsetOutOfRange`, jumps
+ahead and commits within 5 minutes: it lost records too, and only its own log says
+so. Nor a range without a leader. Two clusters need different `namespace` labels if they use the same topic
+and range ids.
+
+**When it is safe to ignore.** For a group nobody uses any more. Its cursor stays
+where it is, so silence the alert for that group. This is why it is a ticket: the
+records are gone when it fires, and waking somebody does not bring them back.
