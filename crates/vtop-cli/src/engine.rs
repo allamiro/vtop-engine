@@ -21,6 +21,7 @@ use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
 use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
+use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
 use vtop_adapters::{FileSource, SyslogSpoolSource};
@@ -75,6 +76,10 @@ const LEASE_TTL_SECS: i64 = 600;
 /// now, with no config key; the pass also stops at the in-flight byte budget
 /// (review of #1046, S4).
 const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
+
+/// How many sources that cannot be read one pass names at WARN; one line more
+/// gives the number of the others, which are named a minute later.
+const MAX_UNREAD_NAMED: usize = 100;
 
 /// The sources a pass of [`Engine::process_once`] did not finish with.
 #[derive(Default)]
@@ -3517,6 +3522,9 @@ pub struct Engine {
     /// last [`Engine::process_once`], for `process-once` to report: such a
     /// source may hold data nothing archived (#736).
     sources_not_read: usize,
+    /// Per source type, which sources' failed reads were logged lately: one
+    /// that cannot be read fails on every pass.
+    read_warnings: HashMap<SourceType, WarnLimiter>,
     /// What the same passes found of files that had changed before their
     /// turn (#736). The lost ones are among the sources not read.
     lost_while_left: LostWhileLeft,
@@ -4137,6 +4145,7 @@ impl Engine {
             shutting_down: false,
             files_left: 0,
             sources_not_read: 0,
+            read_warnings: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
             settled_before_error: Vec::new(),
             left: None,
@@ -4820,11 +4829,25 @@ impl Engine {
         // is reported, as when one pass read every file.
         let only = self.only.take();
         // Whether `sources` is every live source, or a part of them.
-        #[cfg(feature = "kafka")]
         let listed_all = only.is_none();
         let sources = match only {
             Some(left) => left,
-            None => adapter.discover_sources().await?,
+            None => match adapter.discover_sources().await {
+                Ok(sources) => sources,
+                Err(e) => {
+                    // Nothing was read of any source, as when the pass fails
+                    // below: one error event. The caller logs it.
+                    if let Some(mx) = telemetry::metrics() {
+                        mx.source_read_errors_total
+                            .with_label_values(&[
+                                self.config.engine.tenant.as_str(),
+                                source_type.as_str(),
+                            ])
+                            .inc();
+                    }
+                    return Err(e);
+                }
+            },
         };
         let discovery_ms = discovery_started.elapsed().as_millis() as u64;
         // How long ONE PASS may wait for data. Whether that is paid once or
@@ -4869,6 +4892,7 @@ impl Engine {
         let mut productive_sources: usize = 0;
         let mut empty_sources: usize = 0;
         let mut failed_sources: usize = 0;
+        let mut unnamed = 0;
         let mut records_read: usize = 0;
         let mut retention_lost: u64 = 0;
 
@@ -4962,21 +4986,63 @@ impl Engine {
                             .inc_by(loss.records);
                     }
                 }
+                let warnings = self.read_warnings.entry(source_type.clone()).or_default();
+                if !warnings.is_empty() {
+                    // One that a bounded pass left for a later one comes
+                    // without a read: whether it can be read is not known.
+                    let read: std::collections::HashSet<&str> = report
+                        .outcomes
+                        .iter()
+                        .filter(|o| o.result.as_ref().is_ok_and(|reads| !reads.is_empty()))
+                        .filter_map(|outcome| sources.get(outcome.source_index))
+                        .map(|source| source.source_name.as_str())
+                        .collect();
+                    let listed: Option<std::collections::HashSet<&str>> = listed_all
+                        .then(|| sources.iter().map(|s| s.source_name.as_str()).collect());
+                    warnings.retain(|source| {
+                        !read.contains(source)
+                            && listed.as_ref().is_none_or(|listed| listed.contains(source))
+                    });
+                }
+                // Once a minute for each source while it lasts: a pattern can
+                // name many directories that this user may not list.
+                let failed: Vec<(&str, &VtopError)> = report
+                    .outcomes
+                    .iter()
+                    .filter_map(|o| Some((sources.get(o.source_index)?, o.result.as_ref().err()?)))
+                    .map(|(source, e)| (source.source_name.as_str(), e))
+                    .collect();
+                let names: Vec<&str> = failed.iter().map(|(name, _)| *name).collect();
+                let said = warnings.allow_some(&names, MAX_UNREAD_NAMED, Instant::now());
+                for ((source, e), said) in failed.iter().zip(said) {
+                    match said {
+                        Said::Now(suppressed) => {
+                            tracing::warn!(source = %source, error = %e, suppressed, "source read failed; skipping this cycle")
+                        }
+                        Said::Crowded => {
+                            unnamed += 1;
+                            tracing::debug!(source = %source, error = %e, "source read failed; skipping this cycle")
+                        }
+                        Said::Lately => {
+                            tracing::debug!(source = %source, error = %e, "source read failed again; skipping this cycle")
+                        }
+                    }
+                }
                 for outcome in report.outcomes {
                     let Some(source) = sources.get(outcome.source_index) else {
                         debug_assert!(false, "adapter returned out-of-range source index");
                         continue;
                     };
                     // A single source failing must not abort the other sources'
-                    // results — log and skip it.
+                    // results: it is logged above and skipped.
                     let reads = match outcome.result {
                         Ok(r) => r,
-                        Err(e) => {
+                        Err(_) => {
                             if let Some(mx) = telemetry::metrics() {
                                 // No source_name label: file/syslog source names
                                 // are full paths, so a rotated file set would
                                 // mint a series per file. The path is in the
-                                // warning below instead. Resolve tenant the same
+                                // warning above instead. Resolve tenant the same
                                 // way the pipeline does (stream override first,
                                 // engine default second) so read errors line up
                                 // with the batch metrics for the same source
@@ -4992,7 +5058,6 @@ impl Engine {
                                     .inc();
                             }
                             failed_sources += 1;
-                            tracing::warn!(source = %source.source_name, error = %e, "source read failed; skipping this cycle");
                             continue;
                         }
                     };
@@ -5097,6 +5162,15 @@ impl Engine {
                     }
                 }
             }
+        }
+        if unnamed > 0 {
+            tracing::warn!(
+                source_type = %source_type,
+                unnamed,
+                "more sources of this type could not be read than one pass names; while they \
+                 cannot be read, the next lines, a minute later, name these first. A debug \
+                 level log names each"
+            );
         }
         self.sources_not_read = failed_sources;
         // A range handed back to a file rotated away that its re-read then had
@@ -8633,6 +8707,11 @@ pub(crate) fn sources_not_read_note(failed: usize, unnamed: usize) -> String {
          says which and why: look for \"skipping this cycle\" at WARN. Fix the cause and run \
          process-once again"
     );
+    if failed - unnamed.min(failed) > MAX_UNREAD_NAMED {
+        note.push_str(&format!(
+            ". One pass names at most {MAX_UNREAD_NAMED} of them there; a debug level log names each"
+        ));
+    }
     if unnamed > 0 {
         note.push_str(&format!(
             ". {unnamed} of them changed before their turn and are named at DEBUG only, as \
@@ -10407,6 +10486,9 @@ mod tests {
         a_backlog_seals_only_the_files_its_pass_took_in,
         a_stop_mid_backlog_archives_every_file_once_after_the_restart,
         one_process_once_takes_in_a_backlog_of_several_passes,
+        a_source_that_cannot_be_read_is_named_once_a_minute_through_a_backlog,
+        many_sources_that_cannot_be_read_are_named_up_to_a_limit,
+        a_source_that_was_read_is_named_at_once_when_it_fails_again,
         a_batch_that_fails_does_not_keep_the_files_of_later_passes_out,
         with_the_store_down_every_file_is_tried_once_and_no_records_are_kept,
         a_run_reads_the_files_its_first_pass_left_as_they_are_then_and_no_others,
@@ -10965,6 +11047,124 @@ mod tests {
             "(left, not read)"
         );
         assert!(engine.process_once(of.clone()).await.unwrap().is_empty());
+    }
+
+    /// The lines of `logs` about a source that could not be read.
+    fn unread_lines(logs: &CapturedLogs) -> Vec<String> {
+        let mut lines = logs.lines();
+        lines.retain(|line| line.contains("source read failed"));
+        lines
+    }
+
+    /// While a backlog lasts, a pass can leave a file that cannot be read for
+    /// a later one, which says nothing about it: the line stays one a minute.
+    /// A directory that cannot be listed waits for no turn, and nothing is
+    /// lost when it is opened.
+    async fn a_source_that_cannot_be_read_is_named_once_a_minute_through_a_backlog(of: SourceType) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("in.log"), "line\n").unwrap();
+        let (mut engine, _store, src) = backlog_engine(&of, dir.path(), 30, |cfg| {
+            let pattern = closed.join("*.log").to_string_lossy().into_owned();
+            match (&mut cfg.sources.file, &mut cfg.sources.syslog_spool) {
+                (Some(file), _) => file.paths.push(pattern),
+                (_, Some(spool)) => spool.paths.push(pattern),
+                _ => unreachable!("one of the two is configured"),
+            }
+        })
+        .await;
+        let unreadable = src.join("f00.log");
+        mode(&unreadable, 0o000);
+        mode(&closed, 0o000);
+        if std::fs::read(&unreadable).is_ok() {
+            return; // root reads everything
+        }
+        let (logs, _guard) = CapturedLogs::start();
+        for _ in 0..3 {
+            engine.run_source(of.clone(), true).await.unwrap();
+        }
+        assert!(engine.files_left > 0, "the backlog is not worked off yet");
+        let named = |path: &std::path::Path| {
+            let path = path.to_string_lossy().into_owned();
+            let lines = unread_lines(&logs);
+            lines.iter().filter(|line| line.contains(&path)).count()
+        };
+        assert_eq!(named(&closed), 1, "{:?}", logs.lines());
+        mode(&closed, 0o755);
+        for _ in 0..20 {
+            engine.run_source(of.clone(), true).await.unwrap();
+        }
+        let mut expected = names(1..30);
+        expected.push("in.log".into());
+        assert_eq!(committed_names(&engine).await, expected);
+        assert_eq!(
+            (named(&unreadable), named(&closed)),
+            (1, 1),
+            "{:?}",
+            logs.lines()
+        );
+        assert!(
+            !logs.lines().iter().any(|l| l.contains("before its turn")),
+            "{:?}",
+            logs.lines()
+        );
+    }
+
+    /// One pass names 100 of the sources it could not read, and gives the
+    /// number of the others.
+    async fn many_sources_that_cannot_be_read_are_named_up_to_a_limit(of: SourceType) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, src) = backlog_engine(&of, dir.path(), 1, |_| {}).await;
+        for n in 0..150 {
+            let path = src.join(format!("n{n:03}.log"));
+            std::fs::write(&path, "line\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&path).is_ok() {
+                return; // root reads everything
+            }
+        }
+        let (logs, _guard) = CapturedLogs::start();
+        for _ in 0..3 {
+            engine.run_source(of.clone(), true).await.unwrap();
+            assert_eq!(engine.sources_not_read(), 150);
+        }
+        assert_eq!(unread_lines(&logs).len(), 100);
+        let rest = logs.line("more sources of this type could not be read");
+        assert!(rest.contains("unnamed=50"), "{rest}");
+    }
+
+    /// A read that finds no whole line is a good read too: the next failure is
+    /// a new one, and is logged at once.
+    async fn a_source_that_was_read_is_named_at_once_when_it_fails_again(of: SourceType) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut engine, _store, src) = backlog_engine(&of, dir.path(), 1, |_| {}).await;
+        let part = src.join("part.log");
+        let mode = |mode| {
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (logs, _guard) = CapturedLogs::start();
+        for text in ["a line still", "a line still being written"] {
+            std::fs::write(&part, text).unwrap();
+            mode(0o000);
+            if std::fs::read(&part).is_ok() {
+                return; // root reads everything
+            }
+            for _ in 0..2 {
+                engine.run_source(of.clone(), true).await.unwrap();
+                assert_eq!(engine.sources_not_read(), 1);
+            }
+            mode(0o644);
+            engine.run_source(of.clone(), true).await.unwrap();
+            assert_eq!(engine.sources_not_read(), 0);
+        }
+        assert_eq!(unread_lines(&logs).len(), 2, "{:?}", logs.lines());
     }
 
     /// A batch that fails is reported as failed and does not end the run: a
@@ -13907,6 +14107,9 @@ mod tests {
         }
         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
         assert!(sources_not_read_note(7, 3).contains("3 of them"));
+        assert!(!sources_not_read_note(100, 0).contains("at most"));
+        assert!(!sources_not_read_note(101, 1).contains("at most"));
+        assert!(sources_not_read_note(101, 0).contains("at most 100 of them"));
     }
 
     /// Delegates to the real adapter but never rewinds: the running engine as
