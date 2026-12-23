@@ -96,6 +96,15 @@ loop, so alert on restarts; the runbook of
 [VtopMetaRaftStopped](../operate/runbooks.md#vtopmetaraftstopped) says what to
 look for.
 
+A node that does not hold the range's lease refuses the leader's writes until it
+has read who leads, and again from a read that gets no answer until the next one
+that does. So after such a read it looks again sooner than `poll_interval_ms`:
+after at most 250 ms, then 500 ms and 1 s, as long as that is shorter, each wait
+shortened at random by up to half. Then it reads every `poll_interval_ms` as
+before. At the default of 2 s that is three reads more for each such node in a
+whole outage, however long it lasts. A candidate that finds the lease free in
+such a look campaigns when it would have without it.
+
 The ports the Helm chart uses for each plane:
 
 | Port (chart default) | Plane |
