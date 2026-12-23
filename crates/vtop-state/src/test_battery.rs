@@ -101,6 +101,27 @@ pub async fn run_all(store: &dyn StateStore) {
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
 
+/// `newest_created_at` reads every row, whatever its state (#714): an engine
+/// stamps its rows above it. For an empty ledger of its own.
+pub async fn newest_created_at_is_the_latest_of_all_rows(store: &dyn StateStore) {
+    assert_eq!(store.newest_created_at().await.unwrap(), None);
+    for (id, created_at) in [
+        ("stamp-1", "2020-01-01T00:00:00Z"),
+        ("stamp-3", "2020-01-01T00:00:00.000000002+00:00"),
+        ("stamp-2", "2020-01-01T01:00:00.000000001+01:00"),
+    ] {
+        let mut rec = sample_record(id);
+        rec.created_at = created_at.into();
+        rec.updated_at = "2020-01-01T00:00:00Z".into();
+        store.save_batch_state(&rec).await.unwrap();
+    }
+    store.mark_failed("stamp-3", "of any state").await.unwrap();
+    assert_eq!(
+        store.newest_created_at().await.unwrap(),
+        Some("2020-01-01T00:00:00.000000002Z".parse().unwrap())
+    );
+}
+
 /// #557: the claim fence. Two handles onto ONE ledger stand for two engines
 /// (or one engine before and after a stall); each backend runs this with two
 /// connections to the same database.
@@ -1117,6 +1138,7 @@ fn kafka_answer(
         topic_id: topic_id.map(str::to_owned),
         end_offset: end,
         newest_end,
+        passed_over: None,
     }
 }
 
@@ -1188,6 +1210,7 @@ async fn committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_
         topic_id: None,
         end_offset: end,
         newest_end: Some(end),
+        passed_over: None,
     };
     assert_eq!(
         got,
@@ -1969,6 +1992,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             tail_fingerprint: tail(5000),
             observed_ctime: Some("2026-01-01T00:00:01.000005000+00:00".into()),
             prefix_digest: None,
+            passed_over: None,
         })
     );
     let spools = store
@@ -1987,6 +2011,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             tail_fingerprint: None,
             observed_ctime: None,
             prefix_digest: None,
+            passed_over: None,
         }),
         "the newest row predates the fields: unknown, not an older row's values"
     );
@@ -2206,6 +2231,7 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         tail_fingerprint: None,
         observed_ctime: None,
         prefix_digest: None,
+        passed_over: None,
     };
     assert_eq!(
         got,
@@ -2368,6 +2394,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         tail_fingerprint: None,
         observed_ctime: None,
         prefix_digest: None,
+        passed_over: None,
     };
     assert_eq!(
         got,
@@ -2431,6 +2458,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
             tail_fingerprint: None,
             observed_ctime: None,
             prefix_digest: None,
+            passed_over: None,
         }],
         "the spool answers with the newest inode and that inode's maximum"
     );

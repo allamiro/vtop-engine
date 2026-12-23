@@ -176,6 +176,7 @@ pub fn pipeline<'a>(
         versioning_pauses: std::sync::Arc::default(),
         provisioned_buckets: std::sync::Arc::default(),
         key_notices: std::sync::Arc::default(),
+        row_stamps: std::sync::Arc::default(),
         locked_buckets: std::sync::Arc::default(),
         lock_fallbacks: std::sync::Arc::default(),
         active_multipart: std::sync::Arc::default(),

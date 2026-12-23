@@ -51,6 +51,224 @@ entrypoint or the chart prints. Build and library-loading errors are on
 `vtopctl status` and `vtopctl list-batches --json` show where each batch is in
 its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
 
+## The host's clock was set back
+
+The engine resumes a source from the ledger row created last. Releases v0.7.0
+to v0.12.6 stamp a row with the host's clock alone, so after an NTP step, a
+reset hardware clock or a restored VM a new row can look older than the rows
+before it, and the next restart resumes at the wrong one. For a source that is
+only appended to, that archives lines twice. For a file cut short and written
+again in place (`copytruncate`), a path or inode number used again, or a Kafka
+log whose offsets started again lower down, it can skip lines.
+
+From v0.12.7 on, no row is created below an older one, whatever the clock does.
+The rows an earlier release wrote stay as they are: on PostgreSQL, run the query
+below before the first start of the new release.
+
+| Message | What it means and what to do |
+|---|---|
+| `this host's clock is ... s behind the newest row in the ledger` | Said once when the clock falls behind, and at each start while it is; a further step back in the meantime is not said again. Archiving goes on, and restarts resume where they should from rows that v0.12.7 or later wrote: for those there is nothing to repair. **If an earlier release wrote to a PostgreSQL ledger, run the query below**, with the engine stopped, unless it was done before this start: such a ledger can make a start skip lines. This message is not the test for it. A clock that has caught up again gives no message, and the rows are still in the wrong order. Until the clock has passed the newest row, new rows are created at that row's time: only `created_at` in the ledger shows it. Object keys, manifests, `updated_at` and leases follow the clock as it is, so an hour's objects can sit under the wrong hour, and pruning keeps rows stamped ahead of the clock for that much longer. Fix the time synchronisation. A clock that was years ahead leaves the ledger behind it for years, without harm. |
+| `the ledger holds two newest rows for ...` | An earlier release archived this source while the clock was set back. The engine resumes where it can only archive lines twice, not skip them: at the lower of the two ends, or, where they are of two files or two contents of one file, at the end of the one archived last, and at the start of any other file. It ends with the source's next batch. SQLite ledgers only. |
+
+**Was I hit?** With the engine stopped, run the query for your ledger before the
+first start of the new release, and on PostgreSQL before the next
+`vtopctl prune-ledger`. **On PostgreSQL this is a required step**, whether or not
+the engine warns. Use `sqlite3 -header state.db < query.sql`, or `psql -f`; it
+only reads. No output means that the ledger shows nothing. It cannot show a row that pruning has
+deleted. On PostgreSQL it takes the order of the rows from the transaction that
+changed each one last (`xmin`): rows restored from a dump have none, and on a
+server that has run more than two billion transactions since a row was written
+it can be wrong.
+
+- `skipped`: a restart resumed too high. What lies between `from_byte` and
+  `to_byte` was not archived.
+- `next restart`: releases to v0.12.6 will do so at the next restart. So will
+  a later release on PostgreSQL, where the engine has no second order of the
+  rows to go by, and a prune can also delete the row that shows it. On SQLite a
+  later release skips nothing.
+- `next restart if its inode is N`: the same, but only if the file now at the
+  path has that inode number (`ls -i`), because the number was used again. Any
+  other file is read from its start.
+
+On SQLite, a Kafka partition that such rows show as cut short resumes at the end
+of its newest row. Where that row filled a gap below others, a range is archived
+twice without a message; none is skipped.
+
+`vtopctl audit-coverage` does not find these stretches: it puts a file's rows in
+the order they were created too.
+
+```sql
+-- SQLite
+WITH done AS (
+  SELECT CASE source_type
+           WHEN 'kafka' THEN json_extract(progress_end_json, '$.topic') || '/'
+             || json_extract(progress_end_json, '$.partition') || ' '
+             || json_extract(progress_end_json, '$.consumer_group') || ' '
+             || COALESCE(json_extract(progress_end_json, '$.topic_id'), '')
+           ELSE json_extract(progress_end_json, '$.path') END AS source,
+         COALESCE(json_extract(progress_start_json, '$.start_byte'),
+                  json_extract(progress_start_json, '$.start_offset')) AS starts,
+         COALESCE(json_extract(progress_end_json, '$.end_byte'),
+                  json_extract(progress_end_json, '$.end_offset') + 1) AS ends,
+         json_extract(progress_end_json, '$.inode') AS inode,
+         json_extract(progress_end_json, '$.content_fingerprint.len') AS page_len,
+         json_extract(progress_end_json, '$.content_fingerprint.sha256') AS page,
+         created_at, rowid AS written
+  FROM batches WHERE state = 'source_committed'
+), ranked AS (
+  SELECT *, LAG(ends) OVER w AS last_end, LAG(inode) OVER w AS last_inode,
+         LAG(page_len) OVER w AS last_page_len, LAG(page) OVER w AS last_page,
+         LAG(created_at) OVER w AS last_created, LAG(written) OVER w AS last_written,
+         ROW_NUMBER() OVER (PARTITION BY source ORDER BY created_at DESC) AS by_time,
+         ROW_NUMBER() OVER (PARTITION BY source ORDER BY written DESC) AS by_writing
+  FROM done WINDOW w AS (PARTITION BY source ORDER BY written)
+), found AS (
+  -- s: the first row after a restart; its "last" is the row written before it,
+  -- which was stamped below an older row, t. "other": the two rows compared
+  -- are of two files, or of two contents of one file.
+  SELECT 'skipped' AS what, s.source, s.last_end, s.starts AS to_byte, s.inode,
+         CASE WHEN s.last_inode <> s.inode
+                OR (s.last_page_len = s.page_len AND s.last_page <> s.page)
+              THEN 1 ELSE 0 END AS other
+  FROM ranked s JOIN done t ON t.source = s.source AND t.ends = s.starts
+    AND t.written < s.last_written AND t.created_at > s.last_created
+  WHERE s.starts <> s.last_end
+  UNION
+  SELECT 'next restart', l.source, l.ends, t.ends, t.inode,
+         CASE WHEN l.inode <> t.inode OR (l.page_len = t.page_len AND l.page <> t.page)
+              THEN 1 ELSE 0 END
+  FROM ranked t JOIN ranked l ON l.source = t.source
+  WHERE t.by_time = 1 AND l.by_writing = 1 AND l.written > t.written
+)
+SELECT CASE WHEN what = 'next restart' AND other = 1
+            THEN 'next restart if its inode is ' || COALESCE(CAST(inode AS TEXT), 'unknown')
+            ELSE what END AS what,
+       source, CASE other WHEN 1 THEN 0 ELSE last_end END AS from_byte, to_byte
+FROM found
+WHERE to_byte > CASE other WHEN 1 THEN 0 ELSE last_end END;
+```
+
+```sql
+-- PostgreSQL
+WITH done AS (
+  SELECT CASE source_type
+           WHEN 'kafka' THEN concat(progress_end_json::jsonb ->> 'topic', '/',
+             progress_end_json::jsonb ->> 'partition', ' ',
+             progress_end_json::jsonb ->> 'consumer_group', ' ',
+             progress_end_json::jsonb ->> 'topic_id')
+           ELSE progress_end_json::jsonb ->> 'path' END AS source,
+         COALESCE((progress_start_json::jsonb ->> 'start_byte')::bigint,
+                  (progress_start_json::jsonb ->> 'start_offset')::bigint) AS starts,
+         COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint,
+                  (progress_end_json::jsonb ->> 'end_offset')::bigint + 1) AS ends,
+         progress_end_json::jsonb ->> 'inode' AS inode,
+         progress_end_json::jsonb #>> '{content_fingerprint,len}' AS page_len,
+         progress_end_json::jsonb #>> '{content_fingerprint,sha256}' AS page,
+         created_at, -age(xmin)::bigint AS written
+  FROM batches WHERE state = 'source_committed'
+), ranked AS (
+  SELECT *, LAG(ends) OVER w AS last_end, LAG(inode) OVER w AS last_inode,
+         LAG(page_len) OVER w AS last_page_len, LAG(page) OVER w AS last_page,
+         LAG(created_at) OVER w AS last_created, LAG(written) OVER w AS last_written,
+         ROW_NUMBER() OVER (PARTITION BY source ORDER BY created_at DESC) AS by_time,
+         ROW_NUMBER() OVER (PARTITION BY source ORDER BY written DESC) AS by_writing
+  FROM done WINDOW w AS (PARTITION BY source ORDER BY written)
+), found AS (
+  -- s: the first row after a restart; its "last" is the row written before it,
+  -- which was stamped below an older row, t. "other": the two rows compared
+  -- are of two files, or of two contents of one file.
+  SELECT 'skipped' AS what, s.source, s.last_end, s.starts AS to_byte, s.inode,
+         CASE WHEN s.last_inode <> s.inode
+                OR (s.last_page_len = s.page_len AND s.last_page <> s.page)
+              THEN 1 ELSE 0 END AS other
+  FROM ranked s JOIN done t ON t.source = s.source AND t.ends = s.starts
+    AND t.written < s.last_written AND t.created_at > s.last_created
+  WHERE s.starts <> s.last_end
+  UNION
+  SELECT 'next restart', l.source, l.ends, t.ends, t.inode,
+         CASE WHEN l.inode <> t.inode OR (l.page_len = t.page_len AND l.page <> t.page)
+              THEN 1 ELSE 0 END
+  FROM ranked t JOIN ranked l ON l.source = t.source
+  WHERE t.by_time = 1 AND l.by_writing = 1 AND l.written > t.written
+)
+SELECT CASE WHEN what = 'next restart' AND other = 1
+            THEN 'next restart if its inode is ' || COALESCE(CAST(inode AS TEXT), 'unknown')
+            ELSE what END AS what,
+       source, CASE other WHEN 1 THEN 0 ELSE last_end END AS from_byte, to_byte
+FROM found
+WHERE to_byte > CASE other WHEN 1 THEN 0 ELSE last_end END;
+```
+
+**What to do for a file or a spool.** If it has not been cut short or replaced
+since, copy the stretch into a new file that the source's `paths` match, and the
+engine archives it. Do this with the engine stopped, before its start, on
+PostgreSQL for each `next restart`, and wherever `delete_after_commit` is on. In
+the file's directory, with `FROM_BYTE` and `TO_BYTE` set to the numbers of the
+row (`paths` must not match `recovered.part`):
+
+```bash
+rm -f recovered.part
+if [ "$(wc -c < app.log)" -ge "$TO_BYTE" ]; then
+  { tail -c +$((FROM_BYTE + 1)) app.log | head -c $((TO_BYTE - FROM_BYTE - 1))
+    tail -c +$((TO_BYTE)) app.log | head -n 1; } > recovered.part
+fi
+if [ -s recovered.part ] && [ -z "$(tail -c 1 recovered.part)" ]; then
+  mv recovered.part app.log.recovered
+else
+  rm -f recovered.part
+  echo "nothing copied: app.log does not reach the end of the line at TO_BYTE yet"
+fi
+```
+
+- **The file must have reached `to_byte`** when it is copied, and the copy must
+  have at least `to_byte` - `from_byte` bytes. What is written into the stretch
+  after a shorter copy is in no object: the engine resumes behind it. If nothing
+  was copied, leave the engine stopped and copy again when the file is long
+  enough. If it is still far from that, start the engine instead: a file shorter
+  than `to_byte` is read from its start, and lines are archived twice.
+- **`to_byte` can be inside a line** of the new content. The commands copy on to
+  the end of that line, because the engine does not archive a last line without
+  its newline. The end of that line is archived once more on its own, where the
+  restart resumed.
+- Lines of the copy that were archived after all are then archived twice.
+
+**What to do for Kafka.** `from_byte` and `to_byte` are offsets: the first that
+was not archived, and the first after it that was read or will be. The engine
+has no command that reads a committed range again (`vtopctl replay` takes
+unfinished batches only), and on PostgreSQL a start goes past a `next restart`
+row. While the topic still retains the offsets, a second engine can read them:
+
+1. Give it a configuration of its own: another `engine.name`, `engine.work_dir`
+   and `engine.state_store` (a new SQLite file), and in `sources.kafka` another
+   `consumer_group`, a `topic_include_regex` for this topic alone and
+   `auto_offset_reset: latest`. No other source.
+2. Set that group's offset before its first start:
+   `kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset FROM_BYTE --execute`.
+3. Run it until the group's committed offset for the partition
+   (`kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --describe`)
+   is `to_byte` or higher, then stop it for good. An engine commits an offset
+   only once the records below it are archived and verified. What it read from
+   `to_byte` on is archived twice.
+
+The first engine need not wait for this. It works because an engine takes a
+partition's position from the ledger rows of its own `consumer_group`, and
+without any from the group's committed offset. The steps were
+[run](https://github.com/allamiro/vtop-engine/actions/runs/51199628808) against
+Kafka 3.7.2 and 4.4.0. The first engine's ledger was changed by hand so that it
+skipped 120 offsets; the second engine archived each of them once, and no record
+of the topic was missing. Offsets the topic no longer retains cannot be recovered
+from Kafka.
+
+**On a release to v0.12.6, after a step back:** do not restart the engine until
+the clock has passed the time it showed before the step and each source has
+archived something since. The running engine holds the right position in memory,
+and a row created later than all others makes the ledger agree with it.
+
+**Going back to v0.12.6 or earlier** brings all of this back. Do not do it while
+the clock is behind the ledger (the first message above): every source's next
+rows then sort below its older ones, and after a clock that was years ahead that
+lasts for years.
+
 ## Stopping
 
 - **`shutdown flush incomplete`, exit 1.** The engine could not archive

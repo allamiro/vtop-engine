@@ -340,6 +340,11 @@ pub(crate) mod wrap {
         async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
             self.0.committed_kafka_offsets().await
         }
+        async fn newest_created_at(
+            &self,
+        ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+            self.0.newest_created_at().await
+        }
         async fn committed_cursors_by_file(
             &self,
             source_type: SourceType,

@@ -507,8 +507,22 @@ Written down so the evidence is not read as more than it is.
   speaks to a replicated Kafka cluster, to TLS, to another S3
   implementation, or to the PostgreSQL ledger (the ledger is SQLite).
 - **The clock step is taken at a restart.** The engine's clock is moved by
-  starting it into a skewed one, not by moving it under a running process. A
-  clock that steps while the engine runs is not tested.
+  starting it into a skewed one, not by moving it under a running process. No
+  soak has stepped the clock under a running engine. One short
+  [run](https://github.com/allamiro/vtop-engine/actions/runs/51160005386)
+  did: a hosted runner's clock was set back an hour under `vtopctl run`, with a
+  file source that was cut short in place and a SQLite ledger. v0.12.5 then
+  skipped 704 lines at its next restart; a build with the fix skipped none, as
+  a restart or as an upgrade from v0.12.5. The batch that was open at the step
+  waited too: v0.12.5 had not archived it after 40 s, with an age limit of 6 s,
+  and did so only when it was stopped. With the age measured on the monotonic
+  clock (#1128) it took 4.8 s. A test covers more cases in one
+  process, with a stand-in for the clock and the real engine,
+  file and spool sources and SQLite and PostgreSQL ledgers
+  (`crates/vtop-cli/tests/clock_steps.rs`): what a restart reads after the
+  clock was set back an hour, set forward and then right, or set back while
+  the engine was stopped. Kafka is tested there up to the offset the ledger
+  answers, without a broker.
 - **The payload is not numbered.** Kafka's producer tool generates random
   records, so the soak does not count each produced record in the archive. The
   hole check is the engine's own: `audit-coverage --check-storage` (the

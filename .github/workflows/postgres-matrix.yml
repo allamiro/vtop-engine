@@ -211,6 +211,15 @@ jobs:
             --test integration_state_recovery -- --exact \
             on_postgres_a_recovered_commit_is_counted_by_its_stored_class 2>&1 | tee recovery.log
           grep -q 'test result: ok. 1 passed' recovery.log
+      # What a restart reads after the host's clock was set back (#714): the
+      # cases skip without a database, so the count is checked here too.
+      - name: Clock steps on PostgreSQL
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres \
+            --test clock_steps -- postgres:: 2>&1 | tee clock.log
+          grep -Eq 'test result: ok\. [1-9][0-9]+ passed' clock.log
+          ! grep -q 'not set; skipping' clock.log
 
   # The ledger's backup and restore, drilled (#734): scripts/restore-drill.sh
   # starts a server from the leg's pinned image, runs an engine against it,

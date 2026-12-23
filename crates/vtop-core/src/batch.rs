@@ -5,6 +5,7 @@ use crate::state_machine::{transition, BatchState};
 use crate::types::{ProgressMarker, SourceType, TelemetryFormat};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use uuid::Uuid;
 
 /// A sealed or in-progress collection of telemetry records bound to a source
@@ -122,7 +123,10 @@ pub struct AdaptiveBatcher {
     pub limits: BatchLimits,
     records: Vec<Vec<u8>>,
     bytes: usize,
-    started_at: Option<chrono::DateTime<Utc>>,
+    /// When the first buffered record arrived, on the monotonic clock: the
+    /// age of a batch is time that passed, so setting the host's clock
+    /// neither holds a batch back nor seals it early (#714).
+    started_at: Option<Instant>,
     first_timestamp: Option<String>,
     last_timestamp: Option<String>,
     progress_start: Option<ProgressMarker>,
@@ -181,7 +185,7 @@ impl AdaptiveBatcher {
     ) {
         if self.progress_start.is_none() {
             self.progress_start = Some(start_marker.clone());
-            self.started_at = Some(now_or_epoch());
+            self.started_at = Some(Instant::now());
             self.first_timestamp = timestamp.clone();
         }
         self.last_timestamp = timestamp.or_else(|| self.last_timestamp.clone());
@@ -190,7 +194,7 @@ impl AdaptiveBatcher {
     }
 
     /// Check whether any sealing threshold is met based on the buffered state.
-    pub fn should_seal(&self, now: chrono::DateTime<Utc>) -> Option<SealReason> {
+    pub fn should_seal(&self, now: Instant) -> Option<SealReason> {
         if self.records.is_empty() {
             return None;
         }
@@ -201,7 +205,7 @@ impl AdaptiveBatcher {
             return Some(SealReason::MaxBytes);
         }
         if let Some(started) = self.started_at {
-            let age = (now - started).num_seconds().max(0) as u64;
+            let age = now.saturating_duration_since(started).as_secs();
             if age >= self.limits.max_batch_age_seconds {
                 return Some(SealReason::MaxAge);
             }
@@ -253,10 +257,6 @@ impl AdaptiveBatcher {
         batch.seal()?;
         Ok(batch)
     }
-}
-
-fn now_or_epoch() -> chrono::DateTime<Utc> {
-    Utc::now()
 }
 
 /// Build a filesystem-safe batch id of the form
@@ -420,6 +420,7 @@ pub fn sanitize_token(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn kafka_marker(start: i64, end: i64) -> ProgressMarker {
         ProgressMarker::Kafka {
@@ -756,7 +757,7 @@ mod tests {
         for i in 0..3 {
             b.push(b"rec".to_vec(), &kafka_marker(i, i), None);
         }
-        assert_eq!(b.should_seal(Utc::now()), Some(SealReason::MaxRecords));
+        assert_eq!(b.should_seal(Instant::now()), Some(SealReason::MaxRecords));
         let batch = b.seal(kafka_marker(0, 2)).unwrap();
         assert_eq!(batch.record_count, 3);
         assert_eq!(batch.state, BatchState::Sealed);
@@ -778,7 +779,7 @@ mod tests {
             limits,
         );
         b.push(vec![0u8; 20], &kafka_marker(0, 0), None);
-        assert_eq!(b.should_seal(Utc::now()), Some(SealReason::MaxBytes));
+        assert_eq!(b.should_seal(Instant::now()), Some(SealReason::MaxBytes));
     }
 
     #[test]
@@ -797,10 +798,25 @@ mod tests {
         );
         b.push(b"rec".to_vec(), &kafka_marker(0, 0), None);
         // Fresh buffer: well within the age window.
-        assert_eq!(b.should_seal(Utc::now()), None);
+        assert_eq!(b.should_seal(Instant::now()), None);
         // Past the age window: must seal on age (records/bytes never trip here).
-        let later = Utc::now() + chrono::Duration::seconds(31);
+        let later = Instant::now() + Duration::from_secs(31);
         assert_eq!(b.should_seal(later), Some(SealReason::MaxAge));
+        // The next batch's age starts with its own first record, and a later
+        // record does not start it again.
+        b.seal(kafka_marker(0, 0)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let first = Instant::now();
+        b.push(b"rec".to_vec(), &kafka_marker(1, 1), None);
+        let first_is_in = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        b.push(b"rec".to_vec(), &kafka_marker(2, 2), None);
+        let limit = Duration::from_secs(30);
+        assert_eq!(
+            b.should_seal(first + limit - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(b.should_seal(first_is_in + limit), Some(SealReason::MaxAge));
     }
 
     #[test]
@@ -829,7 +845,7 @@ mod tests {
             TelemetryFormat::Raw,
             BatchLimits::default(),
         );
-        assert_eq!(b.should_seal(Utc::now()), None);
+        assert_eq!(b.should_seal(Instant::now()), None);
     }
 
     #[test]
