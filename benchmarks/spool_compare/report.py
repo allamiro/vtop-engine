@@ -59,7 +59,9 @@ REPORT = creport.Report(
                       "The generator at half the slowest tool's median drain rate, 10 minutes after a 2 minute "
                       "warm-up; per line.",
                       (M("p50", "write-to-visible p50, ms", "visible_p50_ms", "lower", ("live",), digits=0),
-                       M("p99", "write-to-visible p99, ms", "visible_p99_ms", "lower", ("live",), digits=0))),
+                       M("p99", "write-to-visible p99, ms", "visible_p99_ms", "lower", ("live",), digits=0),
+                       M("twice", "lines archived twice, % of the lines written", "duplicates", "lower", ("live",),
+                         share_of="records_expected", unsustained=True))),
         creport.Chart("spool-crash", "What a kill -9 and a rotation cost",
                       "Summed over the runs, three kills planned per run; a run whose later triggers never fired is "
                       "left out of the totals and named. K1: at the start of the Nth PUT; K2: right after "

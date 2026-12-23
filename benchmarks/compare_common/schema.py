@@ -85,6 +85,13 @@ def fingerprint(comparable: dict[str, Any]) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def recorded_config(configs: dict[str, Any], system: str, profile: str, cell: str) -> dict[str, Any]:
+    """The configuration a run recorded for a row: the profile's file for this cell when it has one (its record's
+    `cells`), else the profile's own. Empty when none is recorded."""
+    recorded = (configs.get(system) or {}).get(profile) or {}
+    return (recorded.get("cells") or {}).get(cell) or recorded
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -198,14 +205,14 @@ def check_rows(rows: Sequence[dict[str, str]], kind: Kind, env: dict[str, Any],
             reason = kind.forbidden(system, profile, cell)
             if reason:
                 problems.append(f"{where}: {reason}")
-        recorded = (configs.get(system) or {}).get(profile)
+        recorded = recorded_config(configs, system, profile, cell)
         if row["status"] != "refused" or row["config_sha256"]:
             if not recorded:
                 problems.append(f"{where}: environment.json records no configuration for {system} {profile}")
             elif row["config_sha256"] != recorded.get("sha256") or sha256_text(recorded.get("text", "")) != \
                     recorded.get("sha256"):
                 problems.append(f"{where}: config_sha256 {row['config_sha256'][:12]}... is not the hash of the "
-                                f"configuration the run recorded for {system} {profile}")
+                                f"configuration the run recorded for {system} {profile} in {cell}")
         if kind.check_row:
             problems.extend(f"{where}: {problem}" for problem in kind.check_row(row))
     return problems
