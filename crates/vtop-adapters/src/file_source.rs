@@ -131,8 +131,8 @@ impl FileCursor {
 
 /// The file a pass found at a path, kept for one it left unread (#736) to
 /// tell when its turn comes whether it is still there
-/// ([`FileSource::note_lost_while_left`]). There can be a million of these,
-/// so it holds no path: 32 bytes.
+/// ([`FileSource::settle_waiting`]). There can be a million of these, so it
+/// holds no path: 32 bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Waiting {
     dev: u64,
@@ -1014,7 +1014,11 @@ pub struct FileSource {
     /// Runs in each pass once every read is done, before any is applied: when
     /// the most descriptors are open (#736).
     #[cfg(test)]
-    after_reads: Option<Box<dyn Fn() + Send + Sync>>,
+    after_reads: Option<AfterReads>,
+    /// How long what a read gave is kept back in a pass, by its path: the
+    /// order in which the reads end is then not the one they started in.
+    #[cfg(test)]
+    read_delay: Option<ReadDelay>,
     /// Files left under a delete's hidden name that discovery has warned
     /// about (#619), so the warning is said once per file.
     warned_leftovers: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1065,9 +1069,9 @@ pub struct FileSource {
     /// [`MAX_DEPARTED`].
     departed: std::collections::VecDeque<Departed>,
     /// Which paths' cursors last saw each inode, built when a pass first
-    /// needs it and dropped at the start of the next ([`Self::holders_of`]):
-    /// a pass that reads thousands of new files looks each one up instead
-    /// of scanning every cursor for each (#748).
+    /// needs it and dropped once its outcomes are applied
+    /// ([`Self::holders_of`]): a pass that reads thousands of new files looks
+    /// each one up instead of scanning every cursor for each (#748).
     holders: Option<HashMap<u64, Vec<String>>>,
     /// How many files the next read pass may read (#736), set by the engine
     /// before each pass ([`Self::limit_next_pass`]) and used up by it. `None`
@@ -1574,18 +1578,31 @@ pub struct Recognised {
     pub end_byte: u64,
 }
 
-/// One file's outcome in a pass: its place in the list, its turn, path and
-/// start, what came of it, and the rest of what [`FileSource::run_job`] gives.
-type PassRead = (
-    usize,
-    usize,
-    String,
-    u64,
-    PassOutcome,
-    bool,
-    bool,
-    Option<Waiting>,
-);
+/// What one file's read in a pass came to, kept until the last read of the
+/// pass has ended.
+struct KeptOutcome {
+    /// Where the read was to start.
+    start: u64,
+    outcome: PassOutcome,
+    /// The re-read of a rotated file has reached its end (#621).
+    drained: bool,
+}
+
+/// What a pass has found out so far about the files that wait for their turn
+/// ([`FileSource::settle_waiting`]).
+struct PassWaits {
+    /// How many files wait after this pass.
+    still: usize,
+    /// The paths whose file is no longer there, that file, and why.
+    lost: Vec<(String, Waiting, &'static str)>,
+    /// Every file of the pass, when a lost one may be among them.
+    found: Vec<Waiting>,
+}
+
+/// Why a file that waited for its turn is lost.
+const REPLACED: &str = "another file is at its path";
+const CUT: &str = "it was cut short";
+const GONE: &str = "it is gone from its path";
 
 /// A regular file a source pattern matches, with what its stat said that
 /// anything asks for later. There is one for every file at once, so the
@@ -1600,6 +1617,13 @@ struct Matched {
 /// What the source's patterns match ([`FileSource::matched_files`]): each
 /// regular file once, and the spellings taken.
 type MatchedFiles = (Vec<Matched>, std::collections::HashSet<PathBuf>);
+
+/// What a test looks at once every read of a pass is done.
+#[cfg(test)]
+type AfterReads = Box<dyn Fn(&FileSource) + Send + Sync>;
+/// How long a test keeps back what the read of a path gave.
+#[cfg(test)]
+type ReadDelay = Box<dyn Fn(&str) -> Duration + Send + Sync>;
 
 #[cfg(test)]
 type DeleteHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
@@ -1661,6 +1685,8 @@ impl FileSource {
             notices: Vec::new(),
             #[cfg(test)]
             after_reads: None,
+            #[cfg(test)]
+            read_delay: None,
             warned_leftovers: std::sync::Mutex::new(std::collections::HashSet::new()),
             // Off by default. Except in this crate's own tests off Linux
             // (#619): no platform but Linux has a check that no process holds
@@ -3100,8 +3126,8 @@ impl FileSource {
 
     /// The paths other than `path` whose cursors last saw `inode`, from an
     /// index built the first time a pass asks (one walk of the cursors) and
-    /// dropped when the next pass starts. Without it, a pass over thousands
-    /// of new files walked every cursor for each one (review of #748).
+    /// dropped when the pass ends. Without it, a pass over thousands of new
+    /// files walked every cursor for each one (review of #748).
     ///
     /// Within a pass the index can be stale, and callers check each cursor
     /// again. A cursor that moved to another file since is filtered out
@@ -3814,11 +3840,12 @@ impl FileSource {
     /// 4 KiB files were killed for memory on a 16 GiB host before the first
     /// batch committed.
     ///
-    /// A file over the bound is not opened. It reports an empty read at its
-    /// cursor, as a file skipped unchanged does, and nothing about it changes:
-    /// it is read by a later pass. A read holds a slot, sized at the bytes it
-    /// may return (`max_bytes` at most), while it runs, and keeps it only if
-    /// it returned records: a file that gives nothing (a last line with no
+    /// A file over the bound is not opened. It reports no read, as a file
+    /// skipped unchanged does, and nothing about it changes: it is read by a
+    /// later pass ([`Self::deferred_last_pass`] tells the two apart). A read
+    /// holds a slot, sized at the bytes it may return (`max_bytes` at most),
+    /// while it runs, and keeps it only if it returned records: a file that
+    /// gives nothing (a last line with no
     /// newline, a `whole_file` file over `max_bytes`, a read that fails)
     /// gives its slot back (review of #1046), so such files cannot use the
     /// bound up and keep new files out. Slots are handed out in the order the
@@ -3899,6 +3926,80 @@ impl FileSource {
         std::mem::take(&mut self.lost_while_left)
     }
 
+    /// A pass over `sources` files begins: what it is to find out about the
+    /// files that wait for their turn ([`Self::settle_waiting`]).
+    fn start_waiting(&mut self, sources: usize) -> PassWaits {
+        self.pass_no = self.pass_no.wrapping_add(1);
+        // Only a file that waits can be found lost, and only a lost one is
+        // looked for.
+        let room = if self.waiting > 0 { sources } else { 0 };
+        PassWaits {
+            still: 0,
+            lost: Vec::new(),
+            found: Vec::with_capacity(room),
+        }
+    }
+
+    /// One read of the pass has ended: compare what is at `path` with the file
+    /// that waited there, and note the one that waits there now. `found` is
+    /// what the stat before the read found.
+    ///
+    /// This and [`Self::start_waiting`] write to the source while the pass is
+    /// still reading. Whoever puts a timeout around a pass and goes on with its
+    /// source has to settle what is noted here: files found lost so far would
+    /// not be reported, and [`Self::waiting`] would count those of the pass
+    /// before. Today a pass that is dropped takes its source with it.
+    fn note_waiting(
+        &mut self,
+        path: &str,
+        outcome: &PassOutcome,
+        found: Option<Waiting>,
+        waits: &mut PassWaits,
+    ) {
+        // The file the path held in this pass: the one read, through its own
+        // descriptor, or else the one the stat before it found.
+        let now = match outcome {
+            PassOutcome::Read(Ok(slice)) => found.map(|found| Waiting {
+                inode: slice.identity.inode.unwrap_or_default(),
+                size: slice.identity.file_size,
+                ..found
+            }),
+            _ => found,
+        };
+        // `self.waiting` is what the last pass left, until this one is over.
+        if self.waiting > 0 {
+            waits.found.extend(now);
+        }
+        let deferred = matches!(outcome, PassOutcome::Deferred);
+        if self.waiting == 0 && !deferred {
+            return;
+        }
+        let Some(cursor) = self.cursors.get_mut(path) else {
+            return;
+        };
+        let was = cursor.waiting.take().map(|was| *was);
+        if let (Some(was), Some(now)) = (was, now) {
+            let named = matches!(outcome, PassOutcome::Read(Err(_)));
+            if !named && was.file() != now.file() {
+                waits.lost.push((path.to_string(), was, REPLACED));
+            } else if !named && now.size < was.size {
+                waits.lost.push((path.to_string(), was, CUT));
+            }
+        }
+        // A rotated file's range is read before the path itself, whose turn is
+        // then still to come.
+        let left = deferred
+            || was.is_some()
+                && matches!(outcome, PassOutcome::Rotated(_) | PassOutcome::Rewound(_));
+        if let Some(file) = now.or(was).filter(|_| left) {
+            cursor.waiting = Some(Box::new(Waiting {
+                pass: self.pass_no,
+                ..file
+            }));
+            waits.still += 1;
+        }
+    }
+
     /// A pass's reads are done: say which of the files that an earlier pass
     /// left unread (#736) were replaced or cut short since, or have gone from
     /// the list. A read of the path succeeds then, on what is there now, and
@@ -3920,55 +4021,12 @@ impl FileSource {
     /// was, and a deleted file whose inode went to a new file, at the same
     /// path or any other a pattern matches, that is no shorter. A file cut
     /// short is always named: whether a copy of it was archived is not known.
-    fn note_lost_while_left(&mut self, results: &[PassRead]) {
-        const REPLACED: &str = "another file is at its path";
-        const CUT: &str = "it was cut short";
-        const GONE: &str = "it is gone from its path";
-        // The file a path held in this pass: the one read, through its own
-        // descriptor, or else the one the stat before it found.
-        let held = |(.., outcome, _, _, found): &PassRead| match outcome {
-            PassOutcome::Read(Ok(slice)) => found.map(|found| Waiting {
-                inode: slice.identity.inode.unwrap_or_default(),
-                size: slice.identity.file_size,
-                ..found
-            }),
-            _ => *found,
-        };
-        self.pass_no = self.pass_no.wrapping_add(1);
-        let mut still = 0;
-        let mut lost: Vec<(String, Waiting, &str)> = Vec::new();
-        for read in results {
-            let (_, _, path, _, outcome, ..) = read;
-            let deferred = matches!(outcome, PassOutcome::Deferred);
-            if self.waiting == 0 && !deferred {
-                continue;
-            }
-            let Some(cursor) = self.cursors.get_mut(path) else {
-                continue;
-            };
-            let was = cursor.waiting.take().map(|was| *was);
-            let now = held(read);
-            if let (Some(was), Some(now)) = (was, now) {
-                let named = matches!(outcome, PassOutcome::Read(Err(_)));
-                if !named && was.file() != now.file() {
-                    lost.push((path.clone(), was, REPLACED));
-                } else if !named && now.size < was.size {
-                    lost.push((path.clone(), was, CUT));
-                }
-            }
-            // A rotated file's range is read before the path itself, whose
-            // turn is then still to come.
-            let waits = deferred
-                || was.is_some()
-                    && matches!(outcome, PassOutcome::Rotated(_) | PassOutcome::Rewound(_));
-            if let Some(file) = now.or(was).filter(|_| waits) {
-                cursor.waiting = Some(Box::new(Waiting {
-                    pass: self.pass_no,
-                    ..file
-                }));
-                still += 1;
-            }
-        }
+    fn settle_waiting(&mut self, waits: PassWaits) {
+        let PassWaits {
+            still,
+            mut lost,
+            found,
+        } = waits;
         if self.waiting > 0 {
             for (path, cursor) in &mut self.cursors {
                 if let Some(was) = cursor.waiting.take_if(|was| was.pass != self.pass_no) {
@@ -4000,7 +4058,7 @@ impl FileSource {
             why != CUT && found.get(&was.file()).is_some_and(|size| *size >= was.size)
         };
         if lost.iter().any(|(_, _, why)| *why != CUT) {
-            let here = look_up(&lost, results.iter().filter_map(held));
+            let here = look_up(&lost, found.into_iter());
             lost.retain(|(_, was, why)| !is_there(&here, was, why));
         }
         if lost.iter().any(|(_, _, why)| *why != CUT) {
@@ -4458,7 +4516,7 @@ impl FileSource {
             }
             // A deferred file reports nothing, and its cursor is untouched: it
             // is read by a later pass from where it stands (#736).
-            PassOutcome::Nothing | PassOutcome::Deleted | PassOutcome::Deferred => Ok(Vec::new()),
+            PassOutcome::Nothing | PassOutcome::Deferred => Ok(Vec::new()),
         }
     }
 
@@ -5383,9 +5441,6 @@ enum PassOutcome {
     /// Nothing to read: the path is gone, and a rotated file's re-read has
     /// reached its end.
     Nothing,
-    /// Deleted by `delete_after_commit` before the pass (#619): fully
-    /// archived, so there was nothing left to read.
-    Deleted,
     /// Not read: the pass had read as many files as it was allowed to
     /// (#736, [`FileSource::limit_next_pass`]). A later pass reads it.
     Deferred,
@@ -5861,12 +5916,6 @@ impl SourceAdapter for FileSource {
         }
         self.reached_cut.clear();
         self.holders = None;
-        let mut jobs: Vec<(usize, ReadJob)> = sources
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !deleted.contains(i))
-            .map(|(i, s)| (i, self.read_job(&s.source_name)))
-            .collect();
         // A bounded pass (#736) starts where the last one stopped, so every
         // file with something new gets its turn however many there are. The
         // outcomes are put back in source order below, so only the order the
@@ -5877,23 +5926,43 @@ impl SourceAdapter for FileSource {
         // first one whose name sorts after it (review of #1046, N2), so the
         // pass does not fall back to the top of the list.
         let resume_at = self.pass_resume.take().and_then(|resume| {
-            jobs.iter()
-                .position(|(i, _)| sources[*i].source_name == resume)
-                .or_else(|| {
-                    jobs.iter()
-                        .position(|(i, _)| sources[*i].source_name > resume)
-                })
+            let first = |wanted: &dyn Fn(&String) -> bool| {
+                (0..sources.len())
+                    .find(|i| !deleted.contains(i) && wanted(&sources[*i].source_name))
+            };
+            first(&|name| *name == resume).or_else(|| first(&|name| *name > resume))
         });
-        if let Some(at) = resume_at {
-            jobs.rotate_left(at);
-        }
+        let first = resume_at.unwrap_or(0);
+        // The turns are numbered without the deleted files: a number that no
+        // job has would never pass, and every later job would wait for it.
+        let mut turns = (first..sources.len())
+            .chain(0..first)
+            .filter(|i| !deleted.contains(i))
+            .enumerate();
         let budget = limit.map(PassBudget::new);
         let budget = budget.as_ref();
         let keep = self.room_to_keep();
         let keep = Some(&keep);
 
-        let results: Vec<PassRead> =
-            futures::stream::iter(jobs.into_iter().enumerate().map(|(order, (i, job))| {
+        // Each job is made when its read can start, and what came of it is
+        // looked at when the read ends (#736): an unchanged file, and one left
+        // for a later pass, leave next to nothing until the end of the pass.
+        // Everything that changes a cursor or the adapter is applied only
+        // after the last read, below, so a job is made of the same state
+        // whenever that is.
+        let mut kept: Vec<(usize, Box<KeptOutcome>)> = Vec::new();
+        let mut waits = self.start_waiting(sources.len());
+        let mut deferred: Vec<usize> = Vec::new();
+        let mut resume: Option<(usize, usize)> = None;
+        let mut admitted_files = std::collections::HashSet::new();
+        let mut skipped_count = 0_usize;
+        let mut running = futures::stream::FuturesUnordered::new();
+        loop {
+            while running.len() < FILE_READ_CONCURRENCY {
+                let Some((order, i)) = turns.next() else {
+                    break;
+                };
+                let job = self.read_job(&sources[i].source_name);
                 // Every job of a bounded pass has a turn, in start order. A
                 // file whose buffer the engine already counts takes no file
                 // of the bound, only bytes (Codex review of #1046): unbounded,
@@ -5905,81 +5974,86 @@ impl SourceAdapter for FileSource {
                     passed: false,
                     file: !continuing.contains(&job.path),
                 });
-                async move {
-                    let (path, start) = (job.path.clone(), job.start);
-                    let (outcome, drained, admitted, found) =
+                #[cfg(test)]
+                let delay = self.read_delay.as_ref().map(|delay| delay(&job.path));
+                running.push(async move {
+                    let start = job.start;
+                    let read =
                         Self::run_job(job, max_records, max_bytes, whole_file, turn, keep).await;
-                    (i, order, path, start, outcome, drained, admitted, found)
+                    #[cfg(test)]
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    (i, order, start, read)
+                });
+            }
+            let Some((i, order, start, read)) = running.next().await else {
+                break;
+            };
+            let (outcome, drained, admitted, found) = read;
+            let path = &sources[i].source_name;
+            self.note_waiting(path, &outcome, found, &mut waits);
+            if admitted {
+                admitted_files.insert(path.clone());
+            }
+            match outcome {
+                PassOutcome::Deferred => {
+                    deferred.push(i);
+                    if resume.is_none_or(|(first, _)| order < first) {
+                        resume = Some((order, i));
+                    }
                 }
-            }))
-            .buffer_unordered(FILE_READ_CONCURRENCY)
-            .collect()
-            .await;
+                PassOutcome::SkippedUnchanged(_) => skipped_count += 1,
+                _ => {}
+            }
+            // With `drained` there is something to apply whatever the outcome.
+            let nothing_to_apply = matches!(
+                outcome,
+                PassOutcome::Deferred | PassOutcome::SkippedUnchanged(_)
+            );
+            if drained || !nothing_to_apply {
+                let outcome = KeptOutcome {
+                    start,
+                    outcome,
+                    drained,
+                };
+                kept.push((i, Box::new(outcome)));
+            }
+        }
+        drop(running);
         #[cfg(test)]
         if let Some(hook) = &self.after_reads {
-            hook();
+            hook(self);
         }
-        self.note_lost_while_left(&results);
+        self.settle_waiting(waits);
         // The first file, in the order the reads were started, that the bound
         // left unread: the next pass starts with it.
-        self.pass_deferred = results
-            .iter()
-            .filter(|(.., outcome, _, _, _)| matches!(outcome, PassOutcome::Deferred))
-            .map(|(i, ..)| *i)
-            .collect();
-        self.pass_deferred.sort_unstable();
-        let deferred = self.pass_deferred.len();
-        self.pass_resume = results
-            .iter()
-            .filter(|(.., outcome, _, _, _)| matches!(outcome, PassOutcome::Deferred))
-            .min_by_key(|(_, order, ..)| *order)
-            .map(|(_, _, path, ..)| path.clone());
-        self.pass_admitted = results
-            .iter()
-            .filter(|(.., admitted, _)| *admitted)
-            .map(|(_, _, path, ..)| path.clone())
-            .collect();
-        if deferred > 0 {
+        self.pass_resume = resume.map(|(_, i)| sources[i].source_name.clone());
+        deferred.sort_unstable();
+        self.pass_deferred = deferred;
+        self.pass_admitted = admitted_files;
+        if !self.pass_deferred.is_empty() {
             tracing::debug!(
-                deferred,
+                deferred = self.pass_deferred.len(),
                 admitted = self.pass_admitted.len(),
                 "file_cycle_deferred: files with new data left for a later pass, which bounds \
                  what one pass holds in memory"
             );
         }
-        let mut results: Vec<(usize, String, u64, PassOutcome, bool)> = results
-            .into_iter()
-            .map(|(i, _, path, start, outcome, drained, ..)| (i, path, start, outcome, drained))
-            .collect();
-        results.extend(deleted.into_iter().map(|i| {
-            (
-                i,
-                sources[i].source_name.clone(),
-                0,
-                PassOutcome::Deleted,
-                false,
-            )
-        }));
-        // buffer_unordered completes in I/O order; report in source order.
-        results.sort_by_key(|(i, ..)| *i);
         // COUNTED, not silent. The issue asks for deferred work to be visible,
         // and a cycle that skipped nine files out of ten is a very different
         // cycle from one that read all ten and found them empty — they look
         // identical in every other metric.
-        let skipped_count = results
-            .iter()
-            .filter(|(_, _, _, outcome, _)| matches!(outcome, PassOutcome::SkippedUnchanged(_)))
-            .count();
         if skipped_count > 0 {
             tracing::debug!(
                 skipped = skipped_count,
-                read = results.len() - skipped_count,
+                read = sources.len() - skipped_count,
                 "file_cycle_skipped_unchanged"
             );
         }
 
         let mut report = AdapterReadReport {
-            outcomes: Vec::with_capacity(results.len()),
+            outcomes: Vec::with_capacity(sources.len()),
             productive_ms: 0,
             empty_ms: 0,
             failed_ms: 0,
@@ -5990,18 +6064,32 @@ impl SourceAdapter for FileSource {
         // What the reads on after cuts may take (#736): the byte room less
         // what the pass's reads kept.
         let mut room = budget.map_or(usize::MAX, PassBudget::bytes_left);
-        // One loop in source order — the sort above already restored it, and
-        // a skipped file reports an empty read at the cursor it already
-        // holds, so the caller sees one outcome per source however the cycle
-        // got there.
-        for (source_index, path, start, outcome, drained) in results {
-            let mut result = self.apply_outcome(&path, start, outcome, drained);
-            if let Ok(reads) = &mut result {
-                self.read_on_after_cuts(&path, reads, max_records, max_bytes, &mut room)
-                    .await;
+        // The reads ended in I/O order; they are applied, and reported, in
+        // source order. The caller sees one outcome per source, however the
+        // pass got there: an empty one for each that gave no records.
+        kept.sort_unstable_by_key(|(i, _)| *i);
+        let mut kept = kept.into_iter().peekable();
+        for (source_index, source) in sources.iter().enumerate() {
+            let mut result = Ok(Vec::new());
+            if let Some((_, read)) = kept.next_if(|(i, _)| *i == source_index) {
+                let path = &source.source_name;
+                let KeptOutcome {
+                    start,
+                    outcome,
+                    drained,
+                } = *read;
+                result = self.apply_outcome(path, start, outcome, drained);
+                if let Ok(reads) = &mut result {
+                    self.read_on_after_cuts(path, reads, max_records, max_bytes, &mut room)
+                        .await;
+                    if reads.iter().all(ReadResult::is_empty) {
+                        // Nothing asks for the markers of an empty read.
+                        *reads = Vec::new();
+                    }
+                }
             }
             match &result {
-                Ok(reads) => any_records |= reads.iter().any(|read| !read.is_empty()),
+                Ok(reads) => any_records |= !reads.is_empty(),
                 Err(_) => any_failed = true,
             }
             report.outcomes.push(SourceReadOutcome {
@@ -6009,6 +6097,8 @@ impl SourceAdapter for FileSource {
                 result,
             });
         }
+        // Only applying an outcome asks for it, and it names every file.
+        self.holders = None;
         // The reads overlapped, so the pass's wall-clock is one shared bucket
         // (splitting per source would double-count it): productive if ANY file
         // yielded, else failed if ANY file errored, else empty. File reads
@@ -6670,6 +6760,11 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
     }
 }
 
+#[cfg(all(test, unix))]
+mod pass_as_it_was;
+#[cfg(all(test, unix))]
+mod pass_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6760,7 +6855,7 @@ mod tests {
         fs.notices.iter().any(|n| n.contains(needle))
     }
 
-    fn src(path: &str) -> DiscoveredSource {
+    pub(super) fn src(path: &str) -> DiscoveredSource {
         DiscoveredSource {
             source_type: SourceType::File,
             source_name: path.to_string(),
@@ -8368,7 +8463,7 @@ mod tests {
         for o in &report2.outcomes {
             let reads = o.result.as_ref().unwrap();
             assert!(
-                reads[0].records.is_empty(),
+                reads.iter().all(ReadResult::is_empty),
                 "no re-read after cursor advance"
             );
         }
@@ -17634,11 +17729,11 @@ mod tests {
 
     /// Numbers for a generated case, the same at every run.
     #[cfg(unix)]
-    struct Draw(u64);
+    pub(super) struct Draw(pub(super) u64);
 
     #[cfg(unix)]
     impl Draw {
-        fn below(&mut self, n: usize) -> usize {
+        pub(super) fn below(&mut self, n: usize) -> usize {
             // SplitMix64.
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut x = self.0;
@@ -17647,7 +17742,7 @@ mod tests {
             ((x ^ (x >> 31)) % n as u64) as usize
         }
 
-        fn one_in(&mut self, n: usize) -> bool {
+        pub(super) fn one_in(&mut self, n: usize) -> bool {
             self.below(n) == 0
         }
 
@@ -17981,7 +18076,7 @@ mod tests {
     fn count_after_reads(fs: &mut FileSource, dir: &Path) -> Arc<std::sync::Mutex<Vec<usize>>> {
         let counts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (dir, into) = (dir.to_path_buf(), counts.clone());
-        fs.after_reads = Some(Box::new(move || {
+        fs.after_reads = Some(Box::new(move |_| {
             into.lock().unwrap().push(open_under(&dir));
         }));
         counts

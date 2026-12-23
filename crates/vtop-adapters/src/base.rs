@@ -211,12 +211,16 @@ pub trait SourceAdapter: Send + Sync {
     /// Returns a Vec because a single source can yield SEVERAL independently
     /// committable units: a Kafka topic interleaves partitions, and each
     /// partition needs its own progress marker and its own batch. Adapters with
-    /// only one unit per source (file, syslog spool) return exactly one entry.
+    /// only one unit per source (file, syslog spool) return at most one entry,
+    /// but for one read on past a recorded window's end (#626).
     /// The budgets apply across the whole call, not per returned entry.
     ///
     /// "Nothing to read" may be signalled EITHER as an empty Vec or as entries
     /// whose `records` are empty — Kafka returns the former (no partition
     /// yielded anything), file and syslog the latter (one unit, no new bytes).
+    /// A pass over all files returns an empty Vec for each file that gave
+    /// nothing, also for one it left for a later pass; a pass over all spools
+    /// does so only for one it left (#736).
     /// Callers must tolerate both; `Engine::run_cycle` does, by skipping any
     /// entry for which `ReadResult::is_empty()` holds. Adapters are not required
     /// to normalise, because doing so would mean inventing a progress marker for
