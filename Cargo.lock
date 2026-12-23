@@ -4046,6 +4046,7 @@ dependencies = [
  "chrono",
  "futures",
  "glob",
+ "hex",
  "libc",
  "rdkafka",
  "regex",

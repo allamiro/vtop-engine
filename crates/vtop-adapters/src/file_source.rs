@@ -14,13 +14,14 @@ use crate::continuity::{self, Discontinuity, Observed};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use vtop_core::checksum::PrefixChain;
+use vtop_core::checksum::{PrefixChain, PREFIX_BLOCK};
 use vtop_core::errors::VtopError;
 use vtop_core::types::{
     ContentFingerprint, PrefixDigest, ProgressMarker, SourceType, TelemetryFormat,
@@ -49,20 +50,8 @@ struct FileCursor {
     seen: Option<FileIdentity>,
     /// Which generation of the file each handed-out range was read in.
     generations: continuity::Generations,
-    /// `(inode, read_byte)` recorded when a replay rewound this cursor: which
-    /// file the rewound position belongs to, valid only while `read_byte` is
-    /// still where the rewind put it (a later read supersedes it with `seen`).
-    rewound_for: Option<(u64, u64)>,
-    /// A committed range that covers the whole file, waiting out the quiet
-    /// period before `delete_after_commit` may remove it (#619).
-    delete_candidate: Option<DeleteCandidate>,
-    /// The file this cursor last saw has been taken over by another path's
-    /// cursor (#748): it was renamed there, and is read there from this
-    /// cursor's committed point. This cursor's committed point for it is no
-    /// longer the newest, so it is not offered again
-    /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
-    /// another file.
-    handed_on: bool,
+    /// What few cursors have; `None` when this one has none of it.
+    rare: Option<Box<Rare>>,
     /// The digest of every byte of the cursor's file below a position (#748),
     /// which its reads carry on and record in their end markers: what proves
     /// a `copytruncate` copy of the file holds exactly what was archived.
@@ -72,6 +61,72 @@ struct FileCursor {
     /// (#736); taken when the path is read, or found gone. Boxed: a cursor
     /// with nothing waiting pays a pointer.
     waiting: Option<Box<Waiting>>,
+}
+
+/// What a cursor has only for a while, or never. Boxed, so that the cursor of
+/// every other file pays a pointer for it (#736).
+#[derive(Debug, Clone, Default)]
+struct Rare {
+    /// `(inode, read_byte)` recorded when a replay rewound this cursor: which
+    /// file the rewound position belongs to, valid only while `read_byte` is
+    /// still where the rewind put it (a later read supersedes it with `seen`).
+    rewound_for: Option<(u64, u64)>,
+    /// A committed range that covers the whole file, waiting out the quiet
+    /// period before `delete_after_commit` may remove it (#619). Boxed again:
+    /// after an outage many cursors can be rewound at once.
+    delete_candidate: Option<Box<DeleteCandidate>>,
+    /// The file this cursor last saw has been taken over by another path's
+    /// cursor (#748): it was renamed there, and is read there from this
+    /// cursor's committed point. This cursor's committed point for it is no
+    /// longer the newest, so it is not offered again
+    /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
+    /// another file.
+    handed_on: bool,
+}
+
+impl FileCursor {
+    fn rewound_for(&self) -> Option<(u64, u64)> {
+        self.rare.as_ref()?.rewound_for
+    }
+
+    fn set_rewound_for(&mut self, rewound_for: Option<(u64, u64)>) {
+        self.set_rare(rewound_for.is_some(), |rare| rare.rewound_for = rewound_for);
+    }
+
+    fn delete_candidate(&self) -> Option<&DeleteCandidate> {
+        self.rare.as_ref()?.delete_candidate.as_deref()
+    }
+
+    fn delete_candidate_mut(&mut self) -> Option<&mut DeleteCandidate> {
+        self.rare.as_mut()?.delete_candidate.as_deref_mut()
+    }
+
+    fn set_delete_candidate(&mut self, candidate: Option<DeleteCandidate>) {
+        self.set_rare(candidate.is_some(), |rare| {
+            rare.delete_candidate = candidate.map(Box::new);
+        });
+    }
+
+    fn handed_on(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.handed_on)
+    }
+
+    fn set_handed_on(&mut self, handed_on: bool) {
+        self.set_rare(handed_on, |rare| rare.handed_on = handed_on);
+    }
+
+    /// Change [`Self::rare`]. The box is made only for something to keep in
+    /// it (`keeps`), and dropped with the last thing in it.
+    fn set_rare(&mut self, keeps: bool, change: impl FnOnce(&mut Rare)) {
+        if self.rare.is_none() && !keeps {
+            return;
+        }
+        let rare = self.rare.get_or_insert_default();
+        change(rare);
+        if rare.rewound_for.is_none() && rare.delete_candidate.is_none() && !rare.handed_on {
+            self.rare = None;
+        }
+    }
 }
 
 /// The file a pass found at a path, kept for one it left unread (#736) to
@@ -119,7 +174,39 @@ enum PrefixState {
     /// first read from `at` re-reads the bytes after the last whole block
     /// below it and, when they give that digest, carries the chain on from
     /// the row's chain value ([`PrefixChain::resume`]).
-    Seeded { at: u64, digest: PrefixDigest },
+    Seeded { at: u64, digest: SeededDigest },
+}
+
+/// The two digests of a [`PrefixDigest`], as [`continuity::Page`] keeps one:
+/// after a restart every cursor has them until its file is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeededDigest {
+    chain: [u8; 32],
+    sha256: [u8; 32],
+}
+
+impl SeededDigest {
+    /// `None` for a digest this build could not have written
+    /// ([`PrefixDigest::is_plausible`]), another block size included: no
+    /// chain can be carried on from it.
+    fn of(digest: &PrefixDigest) -> Option<Self> {
+        if !digest.is_plausible() {
+            return None;
+        }
+        Some(Self {
+            chain: continuity::digest_of(&digest.chain)?,
+            sha256: continuity::digest_of(&digest.sha256)?,
+        })
+    }
+
+    /// The digest as the committed row recorded it.
+    fn recorded(&self) -> PrefixDigest {
+        PrefixDigest {
+            block: PREFIX_BLOCK,
+            chain: hex::encode(self.chain),
+            sha256: hex::encode(self.sha256),
+        }
+    }
 }
 
 impl PrefixState {
@@ -175,10 +262,9 @@ impl PrefixState {
 struct DeleteCandidate {
     /// The identity the committed range was read from.
     inode: Option<u64>,
-    content: Option<ContentFingerprint>,
-    /// The fingerprint of the bytes ending at `end_byte` the committed range
-    /// was read with (#620); `None` for a legacy marker.
-    tail: Option<ContentFingerprint>,
+    /// The first page, and the one ending at `end_byte` that the committed
+    /// range was read with (#620), which a legacy marker has none of.
+    pages: continuity::Pages,
     /// Where the committed range ends: the file's whole length.
     end_byte: u64,
     /// The file's mtime when the candidate was recorded.
@@ -213,12 +299,10 @@ fn ctime_of(md: &std::fs::Metadata) -> Option<(i64, i64)> {
     }
 }
 
-/// A ctime as a marker records it (#619): RFC 3339 in UTC, up to nanosecond
-/// precision, the form `mtime` takes. `None` without one.
-fn ctime_text(md: &std::fs::Metadata) -> Option<String> {
+/// The ctime a marker records (#619), as `mtime` is: `None` without one.
+fn ctime_at(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
     let (secs, nanos) = ctime_of(md)?;
-    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, u32::try_from(nanos).ok()?)?;
-    Some(at.to_rfc3339())
+    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?)
 }
 
 /// A marker's ctime as `(seconds, nanoseconds)`, to compare with
@@ -397,16 +481,16 @@ impl DeleteCandidate {
     /// on the inode and the length alone, and so deleted a same-inode,
     /// same-length rewrite unread.
     fn proves(&self, file: &std::fs::File) -> bool {
-        let (Some(inode), Some(content)) = (self.inode, self.content.as_ref()) else {
+        let (Some(inode), Some(content)) = (self.inode, self.pages.content()) else {
             return false;
         };
-        let tail = continuity::Tail::at(self.end_byte, self.tail.clone());
+        let tail = self.pages.tail();
         let tails: Vec<&continuity::Tail> = tail.iter().collect();
         continuity::proves(
             file,
             &continuity::Identity {
                 inode,
-                contents: &[content],
+                contents: &[&content],
                 tails: &tails,
                 min_len: self.end_byte,
             },
@@ -421,7 +505,7 @@ impl DeleteCandidate {
             return Compared::Kept(Kept::Gone);
         };
         let inode = inode_of(&md);
-        if self.inode.is_none() || self.content.is_none() {
+        if self.inode.is_none() || self.pages.content().is_none() {
             // A file still growing is simply not covered yet, which needs no
             // warning on every commit - a platform without inode numbers
             // would otherwise say "unprovable" for each one.
@@ -1074,18 +1158,18 @@ impl Departed {
         // The read's own evidence first (the first page and the page below
         // where it stopped), else what the last commit confirmed against the
         // file at the path (the page below the committed point).
-        let (content, tail) = match (&seen.content, &seen.tail) {
-            (Some(content), Some(tail)) if tail.end >= committed => (content.clone(), tail.clone()),
+        let (content, tail) = match (seen.pages.content(), seen.pages.tail()) {
+            (Some(content), Some(tail)) if tail.end >= committed => (content, tail),
             _ => {
                 let confirmed = cursor
                     .confirmed_for
                     .as_ref()
                     .filter(|confirmed| confirmed.inode == inode)?;
                 (
-                    confirmed.content.clone()?,
+                    confirmed.pages.content()?,
                     confirmed
-                        .tail
-                        .clone()
+                        .pages
+                        .tail()
                         .filter(|tail| tail.end >= committed)?,
                 )
             }
@@ -1632,7 +1716,7 @@ impl FileSource {
                 for from in &proven {
                     if let Some(cursor) = self.cursors.get_mut(from.path) {
                         if cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
-                            cursor.handed_on = true;
+                            cursor.set_handed_on(true);
                         }
                     }
                 }
@@ -1663,7 +1747,7 @@ impl FileSource {
             // it: it is not offered when the file moves on again.
             if let Some(from) = self.cursors.get_mut(row.path) {
                 if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
-                    from.handed_on = true;
+                    from.set_handed_on(true);
                 }
             }
             tracing::info!(
@@ -1832,7 +1916,7 @@ impl FileSource {
         c.committed_byte = committed_byte;
         c.confirmed_for = None;
         c.read_byte = committed_byte;
-        c.handed_on = false;
+        c.set_handed_on(false);
         c.prefix = None;
     }
 
@@ -1846,6 +1930,7 @@ impl FileSource {
         if let Some(cursor) = self.cursors.get_mut(path) {
             cursor.prefix = digest
                 .filter(|_| cursor.read_byte == at && cursor.committed_byte == at)
+                .and_then(|digest| SeededDigest::of(&digest))
                 .map(|digest| PrefixState::Seeded { at, digest });
         }
     }
@@ -1889,15 +1974,17 @@ impl FileSource {
     ) {
         self.seed_committed(path, committed_byte);
         if inode.is_some() || observed_size.is_some() || content.is_some() || tail.is_some() {
-            // The size feeds the truncation test; the empty mtime keeps
+            // The size feeds the truncation test; the unknown mtime keeps
             // `can_skip` false, so a seeded cursor always reads first.
             self.cursors.get_mut(path).expect("seeded above").seen = Some(FileIdentity {
                 inode,
                 file_size: observed_size.unwrap_or(0),
-                mtime: String::new(),
+                mtime: None,
                 ctime: None,
-                content,
-                tail: continuity::Tail::at(committed_byte, tail),
+                pages: continuity::Pages::new(
+                    content.as_ref(),
+                    continuity::Tail::at(committed_byte, tail).as_ref(),
+                ),
             });
         }
     }
@@ -1996,21 +2083,21 @@ impl FileSource {
         let Some(seen) = cursor.seen.as_ref() else {
             return;
         };
-        if seen.inode.is_none() || seen.content.is_none() || seen.file_size != committed_byte {
+        if seen.inode.is_none()
+            || seen.pages.content().is_none()
+            || seen.file_size != committed_byte
+        {
             return;
         }
         let Ok(md) = std::fs::metadata(path) else {
             return;
         };
         // The seed's tail, when it is the one ending at the committed offset.
-        let tail = seen
-            .tail
-            .as_ref()
-            .filter(|tail| tail.end == committed_byte)
-            .map(|tail| tail.fingerprint.clone());
-        let (inode, content) = (seen.inode, seen.content.clone());
+        let tail = seen.pages.tail().filter(|tail| tail.end == committed_byte);
+        let pages = continuity::Pages::new(seen.pages.content().as_ref(), tail.as_ref());
+        let inode = seen.inode;
         let now = Self::identity_of(&md);
-        let same_mtime = archived_mtime.is_some_and(|archived| now.mtime == archived);
+        let same_mtime = archived_mtime.is_some_and(|archived| now.mtime_text() == archived);
         let same_ctime = archived_ctime.is_none_or(|archived| ctime_of(&md) == Some(archived));
         if now.inode != inode || now.file_size != committed_byte {
             return;
@@ -2037,17 +2124,16 @@ impl FileSource {
         let Some(cursor) = self.cursors.get_mut(path) else {
             return;
         };
-        cursor.delete_candidate = Some(DeleteCandidate {
+        cursor.set_delete_candidate(Some(DeleteCandidate {
             inode,
-            content,
-            tail,
+            pages,
             end_byte: committed_byte,
             mtime: md.modified().ok(),
             ctime: archived_ctime.or_else(|| ctime_of(&md)),
             nlink: nlink_of(&md),
             since: Instant::now(),
             told: false,
-        });
+        }));
     }
 
     /// The delete `path`'s cursor is due for: a [`DeleteCandidate`] that has
@@ -2057,7 +2143,7 @@ impl FileSource {
         if !self.delete_after_commit {
             return None;
         }
-        let candidate = self.cursors.get(path)?.delete_candidate.clone()?;
+        let candidate = self.cursors.get(path)?.delete_candidate()?.clone();
         if candidate.since.elapsed() < self.delete_quiet {
             return None;
         }
@@ -2124,7 +2210,7 @@ impl FileSource {
         let Some(candidate) = self
             .cursors
             .get(path)
-            .and_then(|c| c.delete_candidate.clone())
+            .and_then(|c| c.delete_candidate().cloned())
         else {
             return false;
         };
@@ -2150,7 +2236,7 @@ impl FileSource {
             let first = fs
                 .cursors
                 .get_mut(path)
-                .and_then(|c| c.delete_candidate.as_mut())
+                .and_then(FileCursor::delete_candidate_mut)
                 .is_some_and(|c| !std::mem::replace(&mut c.told, true));
             if first {
                 level
@@ -2288,7 +2374,7 @@ impl FileSource {
                 // again. A later commit that covers the file records a new
                 // one.
                 if let Some(c) = self.cursors.get_mut(path) {
-                    c.delete_candidate = None;
+                    c.set_delete_candidate(None);
                 }
                 let (level, mut message) = why.message(path, archived);
                 if why == Kept::MetadataMoved {
@@ -2307,7 +2393,7 @@ impl FileSource {
                 if let Some(c) = self
                     .cursors
                     .get_mut(path)
-                    .and_then(|c| c.delete_candidate.as_mut())
+                    .and_then(FileCursor::delete_candidate_mut)
                 {
                     c.since = Instant::now();
                     if ctime.is_some() {
@@ -2342,7 +2428,7 @@ impl FileSource {
                 // and said once per covering commit: the candidate is
                 // dropped because the next pass would get the same answer.
                 if let Some(c) = self.cursors.get_mut(path) {
-                    c.delete_candidate = None;
+                    c.set_delete_candidate(None);
                 }
                 self.notify(
                     "no_open_check",
@@ -2370,7 +2456,7 @@ impl FileSource {
                 if let Some(c) = self
                     .cursors
                     .get_mut(path)
-                    .and_then(|c| c.delete_candidate.as_mut())
+                    .and_then(FileCursor::delete_candidate_mut)
                 {
                     c.since = Instant::now();
                 }
@@ -2400,7 +2486,7 @@ impl FileSource {
                 if let (Some(c), Some(_)) = (
                     self.cursors
                         .get_mut(path)
-                        .and_then(|c| c.delete_candidate.as_mut()),
+                        .and_then(FileCursor::delete_candidate_mut),
                     ctime,
                 ) {
                     c.ctime = ctime;
@@ -2464,8 +2550,8 @@ impl FileSource {
         seen.inode == current.inode
             && seen.file_size == current.file_size
             // An UNKNOWN mtime never matches (#411): the identity records
-            // the empty string when the filesystem cannot report a modified
-            // time, and letting "" equal "" would park this file on a skip
+            // none when the filesystem cannot report a modified time, and
+            // letting none equal none would park this file on a skip
             // no evidence justifies. The claim is exactly that narrow
             // (review): falling through opens the file and applies the
             // adapter's append-only rules — it does not re-read content an
@@ -2473,7 +2559,7 @@ impl FileSource {
             // WITH an mtime either (the changed-mtime rewrite reads nothing
             // at EOF too). Unknown evidence forfeits the fast path; the
             // append-only contract is unchanged.
-            && !seen.mtime.is_empty()
+            && seen.mtime.is_some()
             && seen.mtime == current.mtime
             // EQUALITY, not `>=` (review). A cursor beyond the file's end is
             // not a caught-up cursor, it is an inconsistency — the file shrank
@@ -2499,17 +2585,9 @@ impl FileSource {
         FileIdentity {
             inode: inode_of(md),
             file_size: md.len(),
-            mtime: md
-                .modified()
-                .ok()
-                .map(|t| {
-                    let dt: chrono::DateTime<chrono::Utc> = t.into();
-                    dt.to_rfc3339()
-                })
-                .unwrap_or_default(),
-            ctime: ctime_text(md),
-            content: None,
-            tail: None,
+            mtime: md.modified().ok().map(DateTime::from),
+            ctime: ctime_at(md),
+            pages: continuity::Pages::default(),
         }
     }
 
@@ -2557,12 +2635,12 @@ impl FileSource {
             start_byte: start,
             end_byte: end,
             file_size: id.file_size,
-            mtime: id.mtime.clone(),
-            content_fingerprint: id.content.clone(),
+            mtime: id.mtime_text(),
+            content_fingerprint: id.pages.content(),
             tail_fingerprint: tail
                 .filter(|tail| tail.end == end)
                 .map(|tail| tail.fingerprint.clone()),
-            ctime: id.ctime.clone(),
+            ctime: id.ctime.map(|at| at.to_rfc3339()),
             prefix_digest: None,
         }
     }
@@ -2603,7 +2681,7 @@ impl FileSource {
                 cursor.seen.is_none()
                     && cursor.read_byte == 0
                     && cursor.committed_byte == 0
-                    && cursor.rewound_for.is_none()
+                    && cursor.rewound_for().is_none()
             });
         if renamed_in {
             self.note_departed(path);
@@ -2615,8 +2693,8 @@ impl FileSource {
             cursor.committed_byte = 0;
             cursor.confirmed_for = None;
             cursor.generations.discontinuity();
-            cursor.delete_candidate = None;
-            cursor.handed_on = false;
+            cursor.set_delete_candidate(None);
+            cursor.set_handed_on(false);
         }
         // A path with a window to rebuild (#626) reads it as recorded.
         if (renamed_in || first_read) && !self.cuts.contains_key(path) {
@@ -2662,8 +2740,14 @@ impl FileSource {
         self.hold(path, descriptor, &identity, start, end);
         ReadResult {
             progress_start: Self::marker_from(path, &identity, start, start, start_tail.as_ref()),
-            progress_end: Self::marker_from(path, &identity, start, end, identity.tail.as_ref())
-                .with_prefix_digest(prefix_digest),
+            progress_end: Self::marker_from(
+                path,
+                &identity,
+                start,
+                end,
+                identity.pages.tail().as_ref(),
+            )
+            .with_prefix_digest(prefix_digest),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -2694,8 +2778,8 @@ impl FileSource {
             cursor.confirmed_for = None;
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
-            cursor.delete_candidate = None;
-            cursor.handed_on = false;
+            cursor.set_delete_candidate(None);
+            cursor.set_handed_on(false);
             cursor.seen = Some(opened);
             // Another file, nothing of it read: the next read, from byte 0,
             // starts its digest afresh.
@@ -2735,7 +2819,7 @@ impl FileSource {
         let Some(departed) = self
             .cursors
             .get(path)
-            .filter(|cursor| !cursor.handed_on)
+            .filter(|cursor| !cursor.handed_on())
             .and_then(|cursor| Departed::of_cursor(path, cursor))
         else {
             return;
@@ -2840,7 +2924,8 @@ impl FileSource {
             .iter()
             .filter_map(|from| self.cursors.get(from).map(|cursor| (from, cursor)))
             .filter(|(_, cursor)| {
-                !cursor.handed_on && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
+                !cursor.handed_on()
+                    && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
             })
             .filter_map(|(from, cursor)| Departed::of_cursor(from, cursor))
             .chain(
@@ -2872,7 +2957,7 @@ impl FileSource {
             .min_by_key(|known| known.committed)?;
         if let Some(from) = self.cursors.get_mut(&chosen.from_path) {
             if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
-                from.handed_on = true;
+                from.set_handed_on(true);
             }
         }
         self.departed.retain(|known| known.inode != inode);
@@ -2884,20 +2969,19 @@ impl FileSource {
         cursor.read_byte = at;
         cursor.committed_byte = at;
         cursor.confirmed_for = None;
-        cursor.delete_candidate = None;
-        cursor.handed_on = false;
+        cursor.set_delete_candidate(None);
+        cursor.set_handed_on(false);
         // The old cursor's digest is of its own read position, not of `at`:
         // this one records none until it reads the file from byte 0 (#748).
         cursor.prefix = None;
         // The evidence it was proven by is what the next read checks: an
-        // empty mtime, so it is read rather than skipped.
+        // unknown mtime, so it is read rather than skipped.
         cursor.seen = Some(FileIdentity {
             inode: Some(inode),
             file_size: chosen.min_len,
-            mtime: String::new(),
+            mtime: None,
             ctime: None,
-            content: Some(chosen.content),
-            tail: Some(chosen.tail),
+            pages: continuity::Pages::new(Some(&chosen.content), Some(&chosen.tail)),
         });
         tracing::info!(
             path,
@@ -2969,7 +3053,7 @@ impl FileSource {
         start: u64,
         end: u64,
     ) {
-        let (Some(inode), Some(content)) = (identity.inode, identity.content.clone()) else {
+        let (Some(inode), Some(content)) = (identity.inode, identity.pages.content()) else {
             return;
         };
         if end <= start {
@@ -2986,8 +3070,8 @@ impl FileSource {
             if held.inode == inode && descriptor.is_none() {
                 held.read_end = held.read_end.max(end);
                 held.seen_len(identity.file_size);
-                if identity.tail.is_some() {
-                    held.tail = identity.tail.clone();
+                if let Some(tail) = identity.pages.tail() {
+                    held.tail = Some(tail);
                 }
                 held.content = content;
                 held.touched = std::time::Instant::now();
@@ -3008,7 +3092,7 @@ impl FileSource {
         }
         let committed = self.cursors.get(path).map_or(0, |c| c.committed_byte);
         let mut held = HeldFile::new(file, inode, content, end, committed, identity.file_size);
-        held.tail = identity.tail.clone();
+        held.tail = identity.pages.tail();
         self.held.insert(path.to_string(), held);
     }
 
@@ -3166,8 +3250,8 @@ impl FileSource {
             });
             rotated.held.read_end = rotated.held.read_end.max(slice.end);
             rotated.held.seen_len(slice.identity.file_size);
-            if slice.identity.tail.is_some() {
-                rotated.held.tail = slice.identity.tail.clone();
+            if let Some(tail) = slice.identity.pages.tail() {
+                rotated.held.tail = Some(tail);
             }
             rotated.held.touched = std::time::Instant::now();
         }
@@ -3184,7 +3268,7 @@ impl FileSource {
                 &slice.identity,
                 slice.start,
                 slice.end,
-                slice.identity.tail.as_ref(),
+                slice.identity.pages.tail().as_ref(),
             ),
             records: slice.records,
             first_timestamp: None,
@@ -3251,7 +3335,7 @@ impl FileSource {
         whole_file: bool,
     ) -> Result<SliceRead, VtopError> {
         let mut file = tokio::fs::File::from_std(read.file);
-        let mut identity = Self::identity_of(&file.metadata().await?);
+        let identity = Self::identity_of(&file.metadata().await?);
         if identity.file_size < read.min_len || read.start > identity.file_size {
             return Err(VtopError::Source(format!(
                 "cannot re-read {path} from the file it was rotated to: that file is now {} \
@@ -3278,8 +3362,7 @@ impl FileSource {
                 )));
             }
         }
-        identity.content = ContentFingerprint::of(&head);
-        let content = identity.content.clone();
+        let content = ContentFingerprint::of(&head);
         // The page below the re-read's start, for its markers' tails (#620),
         // exactly as a read of the path takes it.
         let below_len = read.start.min(ContentFingerprint::MAX_LEN as u64);
@@ -3298,12 +3381,12 @@ impl FileSource {
             None,
         )
         .await?;
-        slice.identity.content = content;
         slice.start_tail = continuity::Tail::at(read.start, ContentFingerprint::of_tail(&below));
-        slice.identity.tail = continuity::Tail::at(
+        let tail = continuity::Tail::at(
             slice.end,
             tail_of_read(&below, &slice.records, !slice.verbatim),
         );
+        slice.identity.pages = continuity::Pages::new(content.as_ref(), tail.as_ref());
         Ok(slice)
     }
 
@@ -4161,7 +4244,8 @@ impl FileSource {
         let head = continuity::read_head(&mut file)
             .await
             .map_err(SliceError::before_judged)?;
-        opened.content = ContentFingerprint::of(&head);
+        let content = ContentFingerprint::of(&head);
+        opened.pages.set_content(content.as_ref());
         let mut discontinuity = continuity::check(
             last_seen.as_ref(),
             opened.inode,
@@ -4252,7 +4336,9 @@ impl FileSource {
             Some(PrefixState::Seeded { at, digest }) if at == start => {
                 let from = PrefixChain::block_start(at);
                 match continuity::read_ending_at(&mut file, at, at - from).await {
-                    Ok(bytes) => PrefixChain::resume(&digest, at, &bytes).map(PrefixState::Hashed),
+                    Ok(bytes) => {
+                        PrefixChain::resume(&digest.recorded(), at, &bytes).map(PrefixState::Hashed)
+                    }
                     Err(_) => None,
                 }
             }
@@ -4277,9 +4363,6 @@ impl FileSource {
             slice
         })
         .map(|mut slice| {
-            // The size and mtime are the descriptor's after the read; the
-            // content is what it held at open, which an append cannot change.
-            slice.identity.content = opened.content;
             // Only a read that returned records leaves a range to re-read
             // (#621). One that returned none - every file of an idle restart -
             // closes its duplicate here, and takes no room from one that did.
@@ -4293,10 +4376,13 @@ impl FileSource {
             // read of the file after it: one rewritten in between must not
             // be fingerprinted as what was archived (#620).
             slice.start_tail = continuity::Tail::at(start, ContentFingerprint::of_tail(&below));
-            slice.identity.tail = continuity::Tail::at(
+            let tail = continuity::Tail::at(
                 slice.end,
                 tail_of_read(&below, &slice.records, !slice.verbatim),
             );
+            // The size and mtime are the descriptor's after the read; the
+            // content is what it held at open, which an append cannot change.
+            slice.identity.pages = continuity::Pages::new(content.as_ref(), tail.as_ref());
             // And the digest of every byte below the end is carried on over
             // the same bytes, where the chain stands (#748).
             slice.prefix = match prefix {
@@ -4536,29 +4622,36 @@ fn carry_prefix(chain: &mut PrefixChain, records: &[Vec<u8>], newline_terminated
 struct FileIdentity {
     inode: Option<u64>,
     file_size: u64,
-    mtime: String,
+    /// `None` where the filesystem reports none, and for a cursor that must
+    /// read the file next rather than skip it.
+    mtime: Option<DateTime<Utc>>,
     /// The ctime from the same fstat as `mtime` (#619): for a read, the one
     /// AFTER it, so a file that stopped growing during the read still
     /// matches it. `None` without one, and for a cursor seeded from the
     /// ledger, which compares the marker's instead.
-    ctime: Option<String>,
-    /// `None` from a stat (which reads no content), for an empty file, and
-    /// for a cursor seeded from a row that recorded none.
-    content: Option<ContentFingerprint>,
-    /// What the bytes below the cursor's position were (#620). `None` from a
+    ctime: Option<DateTime<Utc>>,
+    /// The first page: none from a stat (which reads no content), for an
+    /// empty file, and for a cursor seeded from a row that recorded none. And
+    /// what the bytes below the cursor's position were (#620): none from a
     /// stat, for a read that ended at byte 0, and for a cursor seeded from a
     /// row that recorded none.
-    tail: Option<continuity::Tail>,
+    pages: continuity::Pages,
 }
 
 impl FileIdentity {
+    /// The mtime as a marker records it: RFC 3339 in UTC, up to nanosecond
+    /// precision; empty when there is none.
+    fn mtime_text(&self) -> String {
+        self.mtime.map_or_else(String::new, |at| at.to_rfc3339())
+    }
+
     /// What the next read is judged against.
     fn observed(&self) -> Observed {
         Observed {
             inode: self.inode,
             size: self.file_size,
-            content: self.content.clone(),
-            tail: self.tail.clone(),
+            content: self.pages.content(),
+            tail: self.pages.tail(),
         }
     }
 }
@@ -5806,13 +5899,17 @@ impl SourceAdapter for FileSource {
                 c.seen = Some(FileIdentity {
                     inode,
                     file_size: *marker_file_size,
-                    mtime: String::new(),
+                    mtime: None,
                     ctime: None,
-                    content: marker_content
-                        .clone()
-                        .or_else(|| kept.and_then(|seen| seen.content.clone())),
-                    tail: continuity::Tail::at(*end_byte, marker_tail.clone())
-                        .or_else(|| kept.and_then(|seen| seen.tail.clone())),
+                    pages: continuity::Pages::new(
+                        marker_content
+                            .clone()
+                            .or_else(|| kept.and_then(|seen| seen.pages.content()))
+                            .as_ref(),
+                        continuity::Tail::at(*end_byte, marker_tail.clone())
+                            .or_else(|| kept.and_then(|seen| seen.pages.tail()))
+                            .as_ref(),
+                    ),
                 });
             }
             tracing::info!(path, end_byte, "file source progress committed");
@@ -5844,8 +5941,10 @@ impl SourceAdapter for FileSource {
             // delete (#619) records as the file's state at this commit.
             let mut candidate = DeleteCandidate {
                 inode: *marker_inode,
-                content: marker_content.clone(),
-                tail: marker_tail.clone(),
+                pages: continuity::Pages::new(
+                    marker_content.as_ref(),
+                    continuity::Tail::at(*end_byte, marker_tail.clone()).as_ref(),
+                ),
                 end_byte: *end_byte,
                 mtime: None,
                 ctime: None,
@@ -5888,7 +5987,7 @@ impl SourceAdapter for FileSource {
                             Compared::Unchanged
                                 if marker_mtime.is_empty()
                                     || md.as_ref().is_none_or(|md| {
-                                        Self::identity_of(md).mtime != *marker_mtime
+                                        Self::identity_of(md).mtime_text() != *marker_mtime
                                             || marker_ctime
                                                 .as_deref()
                                                 .and_then(parse_ctime)
@@ -5970,7 +6069,7 @@ impl SourceAdapter for FileSource {
                     self.cursors
                         .entry(path.clone())
                         .or_default()
-                        .delete_candidate = Some(candidate);
+                        .set_delete_candidate(Some(candidate));
                     if !self.delete_quiet.is_zero() {
                         tracing::debug!(
                             path,
@@ -6076,7 +6175,7 @@ impl SourceAdapter for FileSource {
         }
         let c = self.cursors.entry(path.clone()).or_default();
         c.read_byte = (*start_byte).max(c.committed_byte);
-        c.rewound_for = current_inode.map(|inode| (inode, c.read_byte));
+        c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
         tracing::warn!(
@@ -6122,12 +6221,12 @@ impl SourceAdapter for FileSource {
             return Some(i128::from(replay.read_byte));
         }
         let c = self.cursors.get(path)?;
-        let (identity, content) = match c.rewound_for {
+        let (identity, content) = match c.rewound_for() {
             // A rewind checked the marker against the file it rewound.
             Some((inode, at)) if at == c.read_byte => (Some(inode), None),
             _ => (
                 c.seen.as_ref().and_then(|seen| seen.inode),
-                c.seen.as_ref().and_then(|seen| seen.content.as_ref()),
+                c.seen.as_ref().and_then(|seen| seen.pages.content()),
             ),
         };
         if marker_inode.is_some() && identity != *marker_inode {
@@ -6138,6 +6237,7 @@ impl SourceAdapter for FileSource {
         // page fingerprints a different length as it grows): unverified is
         // answered as unknown, the conservative answer (review of #578).
         if content
+            .as_ref()
             .zip(marker_content.as_ref())
             .is_some_and(|(seen, marker)| seen.same_content(marker) != Some(true))
         {
@@ -6198,7 +6298,7 @@ impl SourceAdapter for FileSource {
         if seen.inode != Some(*marker_inode) {
             return None;
         }
-        let seen_content = seen.content.as_ref()?;
+        let seen_content = &seen.pages.content()?;
         if seen_content.same_content(marker_content) == Some(false) {
             return None;
         }
@@ -6215,7 +6315,8 @@ impl SourceAdapter for FileSource {
         // - the marker's tail, and the cursor's own, must still be where they
         //   were taken.
         let marker_tail = continuity::Tail::at(*end_byte, marker_tail.clone());
-        let tails: Vec<&continuity::Tail> = marker_tail.iter().chain(seen.tail.as_ref()).collect();
+        let seen_tail = seen.pages.tail();
+        let tails: Vec<&continuity::Tail> = marker_tail.iter().chain(&seen_tail).collect();
         let proven = continuity::proves_at_path(
             Path::new(path),
             &continuity::Identity {
@@ -7024,8 +7125,8 @@ mod tests {
     }
 
     /// A file whose mtime the filesystem cannot report is never skipped
-    /// (#411): the identity records the empty string there, and letting ""
-    /// match "" would skip an in-place rewrite that preserved inode and
+    /// (#411): the identity records none there, and letting none match none
+    /// would skip an in-place rewrite that preserved inode and
     /// size — indefinitely, on exactly the filesystems that give the check
     /// the least to work with. Unknown must fall through to a real read.
     /// Review of #753: sources may span filesystems, and an inode number is
@@ -7039,10 +7140,9 @@ mod tests {
             seen: Some(FileIdentity {
                 inode: Some(inode),
                 file_size: 0,
-                mtime: String::new(),
+                mtime: None,
                 ctime: None,
-                content: None,
-                tail: None,
+                pages: continuity::Pages::default(),
             }),
             ..FileCursor::default()
         };
@@ -7074,15 +7174,162 @@ mod tests {
         );
     }
 
+    /// #736: the engine keeps a cursor for every file it has ever matched, in
+    /// a table whose empty places are as large. What each keeps on the heap
+    /// is measured in `tests/cursor_memory.rs`.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_cursor_is_small() {
+        let size = std::mem::size_of::<FileCursor>();
+        assert!(size <= 456, "a cursor is {size} bytes, at most 456");
+    }
+
+    /// #736: the box is there only while something is in it.
+    #[test]
+    fn a_cursor_has_a_box_only_for_what_is_in_it() {
+        let mut cursor = FileCursor::default();
+        cursor.set_rewound_for(None);
+        cursor.set_delete_candidate(None);
+        cursor.set_handed_on(false);
+        assert!(cursor.rare.is_none(), "nothing was set");
+        assert!(cursor.delete_candidate_mut().is_none());
+
+        let candidate = DeleteCandidate {
+            inode: Some(7),
+            pages: continuity::Pages::default(),
+            end_byte: 8,
+            mtime: None,
+            ctime: None,
+            nlink: None,
+            since: Instant::now(),
+            told: false,
+        };
+        cursor.set_handed_on(true);
+        cursor.set_rewound_for(Some((7, 3)));
+        cursor.set_delete_candidate(Some(candidate));
+        cursor.delete_candidate_mut().unwrap().told = true;
+        assert!(cursor.handed_on());
+        assert_eq!(cursor.rewound_for(), Some((7, 3)));
+        assert!(cursor.delete_candidate().unwrap().told);
+
+        // Each is let go without the others.
+        cursor.set_handed_on(false);
+        assert!(!cursor.handed_on());
+        assert_eq!(cursor.rewound_for(), Some((7, 3)));
+        cursor.set_delete_candidate(None);
+        assert!(cursor.delete_candidate().is_none());
+        assert_eq!(cursor.rewound_for(), Some((7, 3)));
+        cursor.set_rewound_for(None);
+        assert!(cursor.rare.is_none(), "nothing is left in it");
+    }
+
+    /// #736: a cursor keeps the times as instants. The marker must still hold
+    /// the very text it held when the cursor kept that, and two times are the
+    /// same instant exactly when they are the same text.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_has_the_text_of_the_times_it_always_had() {
+        fn text(at: impl Into<chrono::DateTime<chrono::Utc>>) -> String {
+            at.into().to_rfc3339()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "one\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let day = 86_400;
+        let mut seen: Vec<(FileIdentity, String)> = Vec::new();
+        for seconds in [0, 1, 59, day, 366 * day, 1_766_448_000, 2_147_483_648] {
+            for nanos in [0, 1, 1_000, 1_000_000, 120_000_000, 999_999_999] {
+                for before_1970 in [false, true] {
+                    let apart = Duration::new(seconds, nanos);
+                    let at = if before_1970 {
+                        SystemTime::UNIX_EPOCH - apart
+                    } else {
+                        SystemTime::UNIX_EPOCH + apart
+                    };
+                    file.set_modified(at).unwrap();
+                    let md = std::fs::metadata(&path).unwrap();
+                    let (secs, nanos) = ctime_of(&md).unwrap();
+                    let changed = SystemTime::UNIX_EPOCH
+                        + Duration::new(secs as u64, u32::try_from(nanos).unwrap());
+                    let identity = FileSource::identity_of(&md);
+                    // As the filesystem keeps it, which may be coarser.
+                    let mtime = text(md.modified().unwrap());
+                    let ProgressMarker::File {
+                        mtime: recorded,
+                        ctime,
+                        ..
+                    } = FileSource::marker_from("/a", &identity, 0, 4, None)
+                    else {
+                        unreachable!("a file's marker");
+                    };
+                    assert_eq!(recorded, mtime);
+                    assert_eq!(ctime, Some(text(changed)));
+                    assert_eq!(
+                        ctime.as_deref().and_then(parse_ctime),
+                        ctime_of(&md),
+                        "the ctime reads back as the same instant"
+                    );
+                    seen.push((identity, mtime));
+                }
+            }
+        }
+        for (a, a_text) in &seen {
+            for (b, b_text) in &seen {
+                assert_eq!(a.mtime == b.mtime, a_text == b_text, "{a_text} {b_text}");
+            }
+        }
+        let unknown = FileIdentity {
+            mtime: None,
+            ctime: None,
+            ..seen[0].0.clone()
+        };
+        let ProgressMarker::File { mtime, ctime, .. } =
+            FileSource::marker_from("/a", &unknown, 0, 4, None)
+        else {
+            unreachable!("a file's marker");
+        };
+        assert_eq!((mtime.as_str(), ctime), ("", None), "unknown stays unknown");
+    }
+
+    /// #736: a seeded cursor keeps the row's two digests as bytes, and proves
+    /// the file against the very digest the row recorded.
+    #[test]
+    fn a_seeded_digest_is_the_one_the_row_recorded() {
+        let mut chain = PrefixChain::new();
+        for n in 0..10_000u32 {
+            chain.update(&n.wrapping_mul(2_654_435_761).to_le_bytes());
+            let recorded = chain.digest();
+            let seeded = SeededDigest::of(&recorded).expect("a digest this build wrote");
+            assert_eq!(seeded.recorded(), recorded);
+        }
+        let good = chain.digest();
+        for bad in [
+            PrefixDigest {
+                block: PREFIX_BLOCK * 2,
+                ..good.clone()
+            },
+            PrefixDigest {
+                chain: good.chain.to_uppercase(),
+                ..good.clone()
+            },
+            PrefixDigest {
+                sha256: good.sha256[..62].to_string(),
+                ..good.clone()
+            },
+        ] {
+            assert_eq!(SeededDigest::of(&bad), None, "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_file_whose_mtime_cannot_be_read_is_never_skipped() {
         let identity = FileIdentity {
             inode: Some(42),
             file_size: 7,
-            mtime: String::new(),
+            mtime: None,
             ctime: None,
-            content: None,
-            tail: None,
+            pages: continuity::Pages::default(),
         };
         let cursor = FileCursor {
             read_byte: 7,
@@ -10537,7 +10784,7 @@ mod tests {
         fs.commit_progress(&read[0].progress_end).await.unwrap();
         assert!(Path::new(&path).exists());
         assert!(
-            fs.cursors[&path].delete_candidate.is_some(),
+            fs.cursors[&path].delete_candidate().is_some(),
             "a failed rename dropped the candidate"
         );
         assert!(
@@ -10651,7 +10898,7 @@ mod tests {
             .await
             .unwrap();
         fs.commit_progress(&read[0].progress_end).await.unwrap();
-        assert!(fs.cursors[&path].delete_candidate.is_some());
+        assert!(fs.cursors[&path].delete_candidate().is_some());
 
         std::fs::remove_file(&path).unwrap();
         std::thread::sleep(quiet * 2);
@@ -10663,7 +10910,7 @@ mod tests {
         assert!(
             fs.cursors
                 .get(&path)
-                .is_none_or(|c| c.delete_candidate.is_none()),
+                .is_none_or(|c| c.delete_candidate().is_none()),
             "the file is gone, yet its delete candidate is kept to be retried"
         );
     }
@@ -10815,7 +11062,7 @@ mod tests {
                 "{name}: touched after the commit, and deleted"
             );
             assert!(
-                fs.cursors[&path].delete_candidate.is_none(),
+                fs.cursors[&path].delete_candidate().is_none(),
                 "{name}: kept for good, not retried every pass"
             );
             assert!(
@@ -11153,7 +11400,7 @@ mod tests {
         );
         after.arm_delete_from_seed(&path, Some(&mtime), None);
         assert!(
-            after.cursors[&path].delete_candidate.is_some(),
+            after.cursors[&path].delete_candidate().is_some(),
             "a row with no ctime arms the delete, as before"
         );
         pass_after(&mut after, &path, quiet).await;
@@ -11796,7 +12043,7 @@ mod tests {
              open"
         );
         assert!(
-            fs.cursors[&path].delete_candidate.is_none(),
+            fs.cursors[&path].delete_candidate().is_none(),
             "a refusal that cannot change is not retried on every pass"
         );
         assert!(
@@ -12257,7 +12504,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
         assert!(!other.path().join("aside").exists());
         assert!(
-            fs.cursors[&path].delete_candidate.is_some(),
+            fs.cursors[&path].delete_candidate().is_some(),
             "kept to be tried again once the cause is fixed"
         );
         assert!(
@@ -13379,8 +13626,10 @@ mod tests {
         let candidate = |content: Option<ContentFingerprint>, tail: Option<ContentFingerprint>| {
             DeleteCandidate {
                 inode: Some(inode),
-                content,
-                tail,
+                pages: continuity::Pages::new(
+                    content.as_ref(),
+                    continuity::Tail::at(end, tail).as_ref(),
+                ),
                 end_byte: end,
                 mtime: None,
                 ctime: None,
@@ -13619,8 +13868,7 @@ mod tests {
         let content = ContentFingerprint::of(b"one\ntwo\n");
         let candidate = |inode, content: Option<ContentFingerprint>, end_byte| DeleteCandidate {
             inode,
-            content,
-            tail: None,
+            pages: continuity::Pages::new(content.as_ref(), None),
             end_byte,
             mtime: None,
             ctime: None,
@@ -13770,11 +14018,14 @@ mod tests {
         assert_eq!(seeded(Some(7), None, None, None).unwrap().inode, Some(7));
         assert_eq!(seeded(None, Some(40), None, None).unwrap().file_size, 40);
         assert_eq!(
-            seeded(None, None, page.clone(), None).unwrap().content,
+            seeded(None, None, page.clone(), None)
+                .unwrap()
+                .pages
+                .content(),
             page
         );
         assert_eq!(
-            seeded(None, None, None, page.clone()).unwrap().tail,
+            seeded(None, None, None, page.clone()).unwrap().pages.tail(),
             continuity::Tail::at(8, page)
         );
     }
@@ -13886,7 +14137,7 @@ mod tests {
                 tail.clone(),
             );
             fs.arm_delete_from_seed(&path, Some(&mtime), ctime);
-            fs.cursors[&path].delete_candidate.is_some()
+            fs.cursors[&path].delete_candidate().is_some()
         };
         assert!(
             armed(inode, size, content.clone(), ctime.as_deref()),
@@ -13925,7 +14176,7 @@ mod tests {
             // A row from before the ctime was recorded: the mtime is what
             // is compared, and it is put back below.
             fs.arm_delete_from_seed(path, Some(&mtime), None);
-            fs.cursors[path].delete_candidate.is_some()
+            fs.cursors[path].delete_candidate().is_some()
         };
         let set_mtime = |path: &str| {
             std::fs::File::options()
@@ -14097,10 +14348,9 @@ mod tests {
         let identity = |inode| FileIdentity {
             inode: Some(inode),
             file_size: 8,
-            mtime: String::new(),
+            mtime: None,
             ctime: None,
-            content: ContentFingerprint::of(b"one\ntwo\n"),
-            tail: None,
+            pages: continuity::Pages::new(ContentFingerprint::of(b"one\ntwo\n").as_ref(), None),
         };
         let inode = held.inode;
         let run = |held: HeldFile, read_inode: u64| {
@@ -14132,10 +14382,9 @@ mod tests {
         let identity = |inode: u64, size: u64| FileIdentity {
             inode: Some(inode),
             file_size: size,
-            mtime: String::new(),
+            mtime: None,
             ctime: None,
-            content: ContentFingerprint::of(b"one\ntwo\n"),
-            tail: None,
+            pages: continuity::Pages::new(ContentFingerprint::of(b"one\ntwo\n").as_ref(), None),
         };
         let fresh = |read_end| {
             let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
@@ -14289,10 +14538,9 @@ mod tests {
             identity: FileIdentity {
                 inode: Some(inode),
                 file_size: 30,
-                mtime: String::new(),
+                mtime: None,
                 ctime: None,
-                content: None,
-                tail: None,
+                pages: continuity::Pages::default(),
             },
             discontinuity: None,
             start_tail: None,
@@ -15027,7 +15275,11 @@ mod tests {
         fs.commit_progress(&marker).await.unwrap();
         let seen = fs.cursors[&path].seen.as_ref().unwrap();
         assert_eq!(seen.inode, Some(inode));
-        assert_eq!(seen.content, page, "a legacy row names none of its own");
+        assert_eq!(
+            seen.pages.content(),
+            page,
+            "a legacy row names none of its own"
+        );
     }
 
     /// A batch read in a generation the file has left is stale even when the
@@ -15420,14 +15672,16 @@ mod tests {
             "/a".to_owned(),
             FileCursor {
                 read_byte: 9,
-                rewound_for: Some((41, 5)),
+                rare: Some(Box::new(Rare {
+                    rewound_for: Some((41, 5)),
+                    ..Rare::default()
+                })),
                 seen: Some(FileIdentity {
                     inode: Some(42),
                     file_size: 9,
-                    mtime: String::new(),
+                    mtime: None,
                     ctime: None,
-                    content: None,
-                    tail: None,
+                    pages: continuity::Pages::default(),
                 }),
                 ..FileCursor::default()
             },
@@ -15523,10 +15777,46 @@ mod tests {
             row.tail.clone(),
         );
         fs.arm_delete_from_seed(&path, Some(&row.mtime), row.ctime.as_deref());
-        let candidate = fs.cursors[&path].delete_candidate.as_ref().unwrap();
-        assert_eq!(candidate.tail, row.tail);
+        let candidate = fs.cursors[&path].delete_candidate().unwrap();
+        assert_eq!(
+            candidate.pages.tail(),
+            continuity::Tail::at(row.end, row.tail.clone())
+        );
         assert_eq!(candidate.end_byte, row.end);
-        assert_eq!(candidate.content, row.content);
+        assert_eq!(candidate.pages.content(), row.content);
+    }
+
+    /// A commit arms it with both pages of its marker, for the check the
+    /// delete makes when the quiet period is over.
+    #[tokio::test]
+    async fn a_delete_armed_by_a_commit_carries_both_pages_of_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        // Longer than a page, so that the first and the last are not the same.
+        std::fs::write(&path, header() + &body("old", 0..50)).unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, true)
+            .with_delete_quiet_period(Duration::from_secs(3600));
+        let read = fs
+            .read_batch_candidates(&src(&path), 1_000, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        fs.commit_progress(&read[0].progress_end).await.unwrap();
+        let ProgressMarker::File {
+            end_byte,
+            content_fingerprint: Some(first),
+            tail_fingerprint: Some(last),
+            ..
+        } = &read[0].progress_end
+        else {
+            panic!("a marker with both pages: {:?}", read[0].progress_end);
+        };
+        assert_ne!(first, last);
+        let candidate = fs.cursors[&path].delete_candidate().unwrap();
+        assert_eq!(candidate.pages.content().as_ref(), Some(first));
+        assert_eq!(
+            candidate.pages.tail(),
+            continuity::Tail::at(*end_byte, Some(last.clone()))
+        );
     }
 
     /// A path whose file cannot be opened - for a reason other than being
