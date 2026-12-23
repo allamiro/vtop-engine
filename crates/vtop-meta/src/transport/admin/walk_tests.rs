@@ -164,6 +164,27 @@ struct Case {
     voters: Vec<Does>,
 }
 
+/// The leader's answer to a request of this `kind`.
+fn served(kind: u16) -> VtpmFrame {
+    if kind != KIND_ADMIN_READ_RANGE_LEASE_REQ {
+        return VtpmFrame {
+            kind: KIND_ADMIN_STATUS_RESP,
+            payload: Vec::new(),
+        };
+    }
+    let view = AdminReadRangeLeaseResponse {
+        found: true,
+        range_generation: 0,
+        fencing_epoch: 7,
+        lease: None,
+        read_at_applied_index: 1,
+    };
+    VtpmFrame {
+        kind: KIND_ADMIN_READ_RANGE_LEASE_RESP,
+        payload: view.encode(),
+    }
+}
+
 impl Case {
     fn draw(number: u64) -> Self {
         let mut draw = Draw(SEED.wrapping_mul(1 << 32).wrapping_add(number));
@@ -287,8 +308,15 @@ impl Case {
             .collect();
         let mut client = AdminClient::plaintext(candidates).unwrap();
         client.voters.lock().unwrap().served(self.start, began);
+        client.answers = Some(self.answers(copies, began));
+        client
+    }
+
+    /// The voters of this case, for [`AdminClient::answers`].
+    fn answers(self: &Arc<Self>, copies: &Arc<Mutex<Vec<Copied>>>, began: Instant) -> Answers {
         let (case, copies) = (Arc::clone(self), Arc::clone(copies));
-        let answers: Answers = Box::new(move |entry: usize, request: &VtpmFrame| {
+        Box::new(move |entry: usize, request: &VtpmFrame| {
+            let served = served(request.kind);
             let (voter, at) = (case.entries[entry].1, began.elapsed());
             let (fate, after, named) = case.treat(voter, at);
             copies.lock().unwrap().push(Copied {
@@ -318,10 +346,7 @@ impl Case {
                     leader: named.map(MetaNodeId),
                 };
                 match fate {
-                    Fate::Served => Ok(VtpmFrame {
-                        kind: KIND_ADMIN_STATUS_RESP,
-                        payload: Vec::new(),
-                    }),
+                    Fate::Served => Ok(served),
                     Fate::Redirected => error("not the metadata leader", Some(hint)),
                     Fate::Failed => error("raft stopped", None),
                     Fate::Silent => std::future::pending().await,
@@ -335,9 +360,7 @@ impl Case {
                     }),
                 }
             })
-        });
-        client.answers = Some(answers);
-        client
+        })
     }
 
     /// Run the case. What is wrong with what the client did, if anything.
@@ -496,4 +519,145 @@ async fn random_tiers_are_served_or_given_up_in_time() {
         served > CASES / 3 && served < CASES * 9 / 10,
         "{served} of {CASES} were served"
     );
+}
+
+const REDIRECTS: Does = Does::Redirects {
+    after: Duration::ZERO,
+    names: Names::Nobody,
+};
+
+const STOPPED: Does = Does::SaysItsCoreStopped {
+    after: Duration::ZERO,
+};
+
+/// Redirects until `from` and serves after it.
+fn elected(from: Duration) -> Does {
+    Does::Leads {
+        from,
+        serves_after: Duration::ZERO,
+        redirects_after: Duration::ZERO,
+        names: Names::Nobody,
+    }
+}
+
+/// Three voters, asked in this order, of which the last only redirects.
+fn three_voters(first: Does, second: Does) -> Arc<Case> {
+    Arc::new(Case {
+        number: 0,
+        kind: KIND_ADMIN_READ_RANGE_LEASE_REQ,
+        entries: (1..=3).map(|voter| (Some(voter), voter)).collect(),
+        start: 0,
+        voters: vec![first, second, REDIRECTS],
+    })
+}
+
+/// What the client's next request finds: how soon it asks a voter again, and
+/// whether it has to wait before it asks at all.
+fn next_request(client: &AdminClient) -> (Duration, bool) {
+    let voters = client.voters.lock().unwrap();
+    (
+        voters.ask_again_after(0),
+        voters.begin(Instant::now()).is_err(),
+    )
+}
+
+/// A lease read, or a look at it, that is cancelled after `patience`.
+async fn read_or_look(client: &AdminClient, looks: bool, patience: Duration) -> bool {
+    let (topic, range) = (uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(8));
+    let read = async {
+        if looks {
+            client.look_at_range_lease(topic, range).await
+        } else {
+            client.read_range_lease(topic, range).await
+        }
+    };
+    matches!(tokio::time::timeout(patience, read).await, Ok(Ok(_)))
+}
+
+/// The looks of a node between two rounds must not make the client of its next
+/// round slower (#727): not when each voter says that it does not lead, and not
+/// when a voter hangs and the caller gives up.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_nobody_serves_leaves_the_next_request_as_it_was() {
+    // Every voter answers; a read of the same kind is followed by a pause.
+    for (first, pauses) in [(STOPPED, true), (Does::Hangs, false)] {
+        let client = three_voters(first, REDIRECTS).client(&Arc::default(), Instant::now());
+        for _ in 0..3 {
+            assert!(!read_or_look(&client, true, S * 3 / 2).await);
+            assert_eq!(next_request(&client), (S, false), "{first:?}: a look");
+        }
+        assert!(!read_or_look(&client, false, S * 3 / 2).await);
+        assert_eq!(next_request(&client), (S * 2, pauses), "{first:?}: a read");
+        assert!(!read_or_look(&client, true, S * 3 / 2).await);
+        assert_eq!(next_request(&client).0, S * 2, "{first:?}: a look after it");
+    }
+}
+
+/// A look that is served ends what the reads before it counted, as a read does.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_is_served_ends_the_counts() {
+    for looks in [true, false] {
+        let copies = Arc::default();
+        let mut client = three_voters(STOPPED, REDIRECTS).client(&copies, Instant::now());
+        assert!(!read_or_look(&client, false, S).await);
+        assert_eq!(next_request(&client), (S * 2, true));
+        let leads = three_voters(STOPPED, elected(Duration::ZERO));
+        client.answers = Some(leads.answers(&copies, Instant::now()));
+        assert!(read_or_look(&client, looks, S).await, "looks: {looks}");
+        assert_eq!(next_request(&client), (S, false), "looks: {looks}");
+    }
+}
+
+/// The pace of a data node's client at the default lease, renewal and poll.
+fn node_pace() -> VoterPace {
+    VoterPace::of_lease(S * 15, S * 5, S * 2)
+}
+
+/// The metadata leader hangs, and another is elected after 8 s. The read at 7 s
+/// asks the two others at once and again after 2 to 3 s, so it is served by
+/// 10 s. Had the look before it counted, it would ask them again after 4 to 6 s,
+/// at 11 s at the earliest.
+#[tokio::test(start_paused = true)]
+async fn a_look_does_not_put_off_the_read_that_finds_a_late_leader() {
+    for draw in [0, 1_000] {
+        voters::DRAWN.set(Some(Box::new(move || draw)));
+        let began = Instant::now();
+        let case = three_voters(Does::Hangs, elected(S * 8));
+        let client = case.client(&Arc::default(), began).paced(node_pace());
+        assert!(!read_or_look(&client, false, S * 5).await);
+        tokio::time::sleep_until(began + S * 21 / 4).await;
+        assert!(!read_or_look(&client, true, S * 7 / 4).await);
+        tokio::time::sleep_until(began + S * 7).await;
+        let served = read_or_look(&client, false, S * 5).await;
+        let at = began.elapsed();
+        assert!(
+            served && at <= S * 10 + ROUNDING,
+            "{draw}: {served}, {at:?}"
+        );
+    }
+}
+
+/// The metadata leader cannot serve and says so, then hangs, and another is
+/// elected after 4.9 s. The read at 2 s waits 1 s for it, asks the two others,
+/// and again after 2 to 3 s, so it is served by 6 s. Had the three looks before
+/// it counted, it would not ask them again before its caller gives up.
+#[tokio::test(start_paused = true)]
+async fn looks_that_were_refused_do_not_put_off_the_next_read_either() {
+    for draw in [0, 1_000] {
+        voters::DRAWN.set(Some(Box::new(move || draw)));
+        let (began, copies) = (Instant::now(), Arc::default());
+        let case = three_voters(STOPPED, REDIRECTS);
+        let mut client = case.client(&copies, began).paced(node_pace());
+        assert!(!read_or_look(&client, false, S * 5).await);
+        for quarters in [1, 3, 6] {
+            tokio::time::sleep_until(began + S * quarters / 4).await;
+            assert!(!read_or_look(&client, true, S / 4).await);
+        }
+        let hangs = three_voters(Does::Hangs, elected(S * 49 / 10));
+        client.answers = Some(hangs.answers(&copies, began));
+        tokio::time::sleep_until(began + S * 2).await;
+        let served = read_or_look(&client, false, S * 5).await;
+        let at = began.elapsed();
+        assert!(served && at <= S * 6 + ROUNDING, "{draw}: {served}, {at:?}");
+    }
 }

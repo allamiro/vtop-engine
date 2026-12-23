@@ -1398,12 +1398,13 @@ impl Failure {
 /// a caller's deadline cancels it, and only a drop sees that.
 struct Unserved<'a> {
     client: &'a AdminClient,
+    counts: bool,
     served: bool,
 }
 
 impl Drop for Unserved<'_> {
     fn drop(&mut self) {
-        if self.served {
+        if self.served || !self.counts {
             return;
         }
         if let Ok(mut voters) = self.client.voters.lock() {
@@ -1645,16 +1646,36 @@ impl AdminClient {
         topic_uuid: uuid::Uuid,
         range_uuid: uuid::Uuid,
     ) -> TransportResult<AdminReadRangeLeaseResponse> {
-        let frame = self
-            .round_trip(VtpmFrame {
-                kind: KIND_ADMIN_READ_RANGE_LEASE_REQ,
-                payload: AdminReadRangeLeaseRequest {
-                    topic_uuid,
-                    range_uuid,
-                }
-                .encode(),
-            })
-            .await?;
+        self.lease_read(topic_uuid, range_uuid, true).await
+    }
+
+    /// [`Self::read_range_lease`], for a read that a caller makes besides its
+    /// regular requests. If nobody serves it, it does not count among the
+    /// requests that were not served, and so it neither slows down the caller's
+    /// next one nor puts off when that one asks a voter again (#727).
+    pub async fn look_at_range_lease(
+        &self,
+        topic_uuid: uuid::Uuid,
+        range_uuid: uuid::Uuid,
+    ) -> TransportResult<AdminReadRangeLeaseResponse> {
+        self.lease_read(topic_uuid, range_uuid, false).await
+    }
+
+    async fn lease_read(
+        &self,
+        topic_uuid: uuid::Uuid,
+        range_uuid: uuid::Uuid,
+        counts: bool,
+    ) -> TransportResult<AdminReadRangeLeaseResponse> {
+        let request = VtpmFrame {
+            kind: KIND_ADMIN_READ_RANGE_LEASE_REQ,
+            payload: AdminReadRangeLeaseRequest {
+                topic_uuid,
+                range_uuid,
+            }
+            .encode(),
+        };
+        let (_, frame) = self.round_trip_counted(request, counts).await?;
         match frame.kind {
             KIND_ADMIN_READ_RANGE_LEASE_RESP => {
                 Ok(AdminReadRangeLeaseResponse::decode(&frame.payload)?)
@@ -2287,6 +2308,18 @@ impl AdminClient {
 
     /// [`Self::round_trip`], also naming WHICH candidate gave the answer.
     async fn round_trip_indexed(&self, request: VtpmFrame) -> TransportResult<(usize, VtpmFrame)> {
+        self.round_trip_counted(request, true).await
+    }
+
+    /// [`Self::round_trip_indexed`]. Unless it `counts`, a request that nobody
+    /// serves leaves the counts of [`voters::Voters`] as they were. What it
+    /// learns about the voters it keeps, and one that is served ends the counts
+    /// like any other.
+    async fn round_trip_counted(
+        &self,
+        request: VtpmFrame,
+        counts: bool,
+    ) -> TransportResult<(usize, VtpmFrame)> {
         let repeat = if request.kind == KIND_ADMIN_PROPOSE_REQ {
             Repeat::Proposal
         } else if is_write(request.kind) {
@@ -2298,6 +2331,7 @@ impl AdminClient {
         let (mut current, failed_before, mut late) = self.wait_out_pause().await;
         let mut unserved = Unserved {
             client: self,
+            counts,
             served: false,
         };
         let mut walk = Walk::over(self.candidates.len());
@@ -2524,11 +2558,13 @@ impl AdminClient {
             self.served(index);
             return failure.0.expect("a refusal was noted").1;
         }
-        self.voters.lock().expect("voters").nobody_served(
-            failed_before,
-            tokio::time::Instant::now(),
-            voters::random(),
-        );
+        if counts {
+            self.voters.lock().expect("voters").nobody_served(
+                failed_before,
+                tokio::time::Instant::now(),
+                voters::random(),
+            );
+        }
         failure.0.map_or_else(
             || {
                 Err(TransportError::Protocol(

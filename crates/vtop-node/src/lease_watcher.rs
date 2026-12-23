@@ -42,7 +42,7 @@
 //! a follower that stops accepting appends — never one that accepts the wrong
 //! ones.
 
-use crate::lease_agent::LeasePublisher;
+use crate::lease_agent::{follower_retry, random, LeaseMetadata, LeasePublisher};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -106,6 +106,8 @@ impl LeasePublisher for FollowerLeasePublisher {
 }
 
 pub struct LeaseWatcherConfig {
+    /// How often the lease is read. After a read that got no answer it is read
+    /// again sooner: [`follower_retry`].
     pub poll_interval: Duration,
     /// How long a single admin read may take before it is abandoned.
     ///
@@ -128,9 +130,27 @@ impl LeaseWatcherConfig {
     }
 }
 
+/// Why a read of the lease told this follower nothing it can serve under.
+#[derive(Debug)]
+enum NotObserved {
+    /// Metadata could not be asked, or could not say.
+    NoAnswer(String),
+    /// It answered, and does not know the range.
+    UnknownRange(Uuid),
+}
+
+impl std::fmt::Display for NotObserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer(why) => f.write_str(why),
+            Self::UnknownRange(range) => write!(f, "range {range} is unknown to metadata"),
+        }
+    }
+}
+
 /// Polls the committed range lease and publishes it into a follower.
 pub struct LeaseWatcher {
-    admin: AdminClient,
+    admin: Arc<dyn LeaseMetadata>,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     config: LeaseWatcherConfig,
@@ -156,6 +176,19 @@ impl LeaseWatcher {
         publisher: Arc<dyn LeasePublisher>,
         ready: Option<ReadinessGate>,
     ) -> Result<Self, String> {
+        let admin = Arc::new(admin);
+        Self::over(admin, topic_uuid, range_uuid, config, publisher, ready)
+    }
+
+    /// [`Self::new`] over any metadata plane.
+    pub fn over(
+        admin: Arc<dyn LeaseMetadata>,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        config: LeaseWatcherConfig,
+        publisher: Arc<dyn LeasePublisher>,
+        ready: Option<ReadinessGate>,
+    ) -> Result<Self, String> {
         config.validate()?;
         Ok(Self {
             admin,
@@ -173,6 +206,11 @@ impl LeaseWatcher {
         // and the atomics quiet — correctness does not depend on it, because
         // publishing is idempotent.
         let mut published: Option<u64> = None;
+        // Reads in a row that got no answer: see `follower_retry`.
+        let mut failed_reads: u32 = 0;
+        // Whether the next read comes after a short wait: see
+        // `LeaseMetadata::look_at_range_lease`.
+        let mut looks = false;
         // Consumed on the first observation of ANY outcome that tells us what
         // metadata thinks — a grant or a definite "no lease". Both are answers;
         // only an unreachable metadata plane leaves this follower ignorant.
@@ -190,10 +228,10 @@ impl LeaseWatcher {
             // watcher that is stopping has no business acting on whatever
             // that read eventually says.
             let observed = if watch_closed {
-                self.observe().await
+                self.observe(looks).await
             } else {
                 tokio::select! {
-                    observed = self.observe() => observed,
+                    observed = self.observe(looks) => observed,
                     changed = shutdown.changed() => {
                         // The VALUE decides before the closure does
                         // (review): a sender that published `true` and was
@@ -204,12 +242,17 @@ impl LeaseWatcher {
                         }
                         if changed.is_err() {
                             watch_closed = true;
-                            self.observe().await
+                            self.observe(looks).await
                         } else {
                             continue;
                         }
                     }
                 }
+            };
+            let mut wait = self.config.poll_interval;
+            failed_reads = match &observed {
+                Err(NotObserved::NoAnswer(_)) => failed_reads.saturating_add(1),
+                Ok(_) | Err(NotObserved::UnknownRange(_)) => 0,
             };
             match observed {
                 Ok(Some((epoch, holder))) => {
@@ -263,14 +306,20 @@ impl LeaseWatcher {
                     if let Some(epoch) = published {
                         self.publisher.suspend(epoch);
                     }
+                    // Also with no grant to suspend: after a restart it refuses
+                    // its leader's writes until the first answer.
+                    if failed_reads > 0 {
+                        wait = follower_retry(failed_reads, wait, random());
+                    }
                 }
             }
+            looks = wait < self.config.poll_interval;
             if watch_closed {
-                tokio::time::sleep(self.config.poll_interval).await;
+                tokio::time::sleep(wait).await;
                 continue;
             }
             tokio::select! {
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
+                _ = tokio::time::sleep(wait) => {}
                 changed = shutdown.changed() => {
                     // A closed watch completes instantly forever; without
                     // the flag this select would never sleep again and the
@@ -290,22 +339,25 @@ impl LeaseWatcher {
 
     /// `Ok(Some((epoch, holder)))` when a live lease exists, `Ok(None)` when
     /// none does.
-    async fn observe(&self) -> Result<Option<(u64, Uuid)>, String> {
-        let view = tokio::time::timeout(
-            self.config.request_timeout,
+    async fn observe(&self, looks: bool) -> Result<Option<(u64, Uuid)>, NotObserved> {
+        let read = if looks {
             self.admin
-                .read_range_lease(self.topic_uuid, self.range_uuid),
-        )
-        .await
-        .map_err(|_| "read range lease timed out".to_owned())?
-        .map_err(|error| error.to_string())?;
+                .look_at_range_lease(self.topic_uuid, self.range_uuid)
+        } else {
+            self.admin
+                .read_range_lease(self.topic_uuid, self.range_uuid)
+        };
+        let view = tokio::time::timeout(self.config.request_timeout, read)
+            .await
+            .map_err(|_| NotObserved::NoAnswer("read range lease timed out".to_owned()))?
+            .map_err(|error| NotObserved::NoAnswer(error.to_string()))?;
 
         if !view.found {
             // The range is not in metadata at all. Distinct from "exists with
             // no lease": this is a configuration fault, not a leaderless
             // range, and treating it as a release would quietly fence a
             // follower whose range uuid is simply wrong.
-            return Err(format!("range {} is unknown to metadata", self.range_uuid));
+            return Err(NotObserved::UnknownRange(self.range_uuid));
         }
         Ok(view
             .lease

@@ -119,8 +119,17 @@ one lost round is what they are checked for at start, and settings that leave
 nothing are refused. Before v0.13.0 the first two columns were a lost lease when
 the voter that hung was the one the node asked first.
 
-While its lease may still be valid, a node asks again as often as before. Once
-no voter has served it for a whole lease duration it also pauses between
+While its lease may still be valid, a node asks again as often as before. A node
+that does not hold the lease refuses the leader's writes until it has read who
+leads, and again from a read that gets no answer until the next one that does.
+So after such a read it looks again sooner: after at most 250 ms, then 500 ms and
+1 s, as long as that is shorter than `poll_interval_ms`, each wait shortened at
+random by up to half. Then it reads every `poll_interval_ms` as before. At the
+default of 2 s that is three reads more for each such node in a whole outage,
+however long it lasts. A candidate that finds the lease free in such a look
+campaigns when it would have without it.
+
+Once no voter has served it for a whole lease duration it also pauses between
 requests, at random up to twice `poll_interval_ms` and at most three seconds. A
 lease request that waited so long that metadata would refuse it as too old is
 made again with the current time.
