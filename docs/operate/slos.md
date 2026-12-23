@@ -22,6 +22,13 @@ section in [Alert runbooks](runbooks.md) says what to do.
 | Versioned buckets written to | No bucket's writes paused because it stopped keeping object versions (`upload.require_object_versioning`) | Held for 5 minutes (the engine rechecks at most every 60 s) | `vtop_bucket_versioning_paused` | [VtopBucketVersioningPaused](runbooks.md#vtopbucketversioningpaused) (page) |
 | Incomplete multipart uploads | Kept sessions resumed or swept within the abandon window plus one sweep interval | a session kept 30 to 36 hours ago and nothing resumed or swept for 36 hours, held for 1 | `vtop_multipart_sessions_total{outcome}` | [VtopMultipartSessionsPiling](runbooks.md#vtopmultipartsessionspiling) (ticket) |
 | State-store write latency | At least 95% of committed batches spend under 1 s in their ledger writes | 15 minutes, held for 15 | `vtop_stage_duration_seconds{stage="state_write"}` | [VtopStateStoreWritesSlow](runbooks.md#vtopstatestorewritesslow) (ticket) |
+| Sources read | No 15 minutes with a failed read in every 5 | An error in every 5 minutes, held for 20 | `vtop_source_read_errors_total` | [VtopSourceReadErrors](runbooks.md#vtopsourcereaderrors) (page) |
+| Kafka topics stay the same topics | No topic recreated or cut short under a running engine | Any 15 minutes, and a series that first appears non-zero | `vtop_kafka_partition_events_total{event}` (`recreated_or_truncated`) | [VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated) (page) |
+| Uploaded objects still verify on replay | Zero objects an earlier attempt uploaded that do not verify | Any hour, and a series that first appears non-zero | `vtop_object_key_decisions_total{decision}` (`adopt_rejected`) | [VtopRecordedObjectRejected](runbooks.md#vtoprecordedobjectrejected) (ticket) |
+| Files unused when they are deleted | No file opened while `delete_after_commit` removes it | Any 15 minutes, and a series that first appears non-zero | `vtop_file_delete_decisions_total{outcome}` (`opened_at_unlink`) | [VtopFileOpenedAtDelete](runbooks.md#vtopfileopenedatdelete) (page) |
+| Strong batches stay confirmed | No strongly verified batch that recovery can confirm by size only | From the start that found them until the next start | `vtop_recovery_rechecks_total{verification_class,result}` | [VtopRecoverySizeOnly](runbooks.md#vtoprecoverysizeonly) (ticket) |
+| Manifests authenticate | Zero manifests with a wrong MAC or an unknown key | Any 15 minutes, and a series that first appears non-zero | `vtop_manifest_authentications_total{result}` | [VtopManifestAuthenticationFailed](runbooks.md#vtopmanifestauthenticationfailed) (page) |
+| Audit records written | Zero records a sink could not take | Any hour, and a series that first appears non-zero | `vtop_audit_write_failures_total{sink}` | [VtopAuditWriteFailed](runbooks.md#vtopauditwritefailed) (ticket) |
 | Metadata nodes running | No metadata node's Raft core stops on an error | Any scrape at 0 in the last 10 minutes | `vtop_meta_raft_running` | [VtopMetaRaftStopped](runbooks.md#vtopmetaraftstopped) (page) |
 | Metadata voter margin | As many metadata voters running as the group's membership has | Held for 10 minutes | `vtop_meta_raft_voters`, `vtop_meta_raft_running`, `vtop_meta_raft_state{state}` | [VtopMetaVoterMissing](runbooks.md#vtopmetavotermissing) (page) |
 | Intact epoch histories | Zero replicas whose epoch history is marked broken | Held for 1 minute | `vtop_broker_epoch_history_broken` | [VtopEpochHistoryBroken](runbooks.md#vtopepochhistorybroken) (page) |
@@ -33,6 +40,15 @@ section in [Alert runbooks](runbooks.md) says what to do.
 | Takeover | A range that loses its leader has another within 10 minutes | A refusal every 5 minutes, held for 10 | `vtop_broker_promotion_refusals_total{reason}` | [VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) (page) |
 | Stable leadership | At most 30 fencing epochs an hour per range | 1 hour, held for 5 minutes | `vtop_broker_meta_fencing_epoch` | [VtopFencingEpochChurn](runbooks.md#vtopfencingepochchurn) (page) |
 | Bounded metadata state | At most 1,000 new records in 6 hours, and a snapshot under 64 MiB | 6 hours, held for 2 | `vtop_meta_state_records`, `vtop_meta_snapshot_bytes` | [VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing) (ticket) |
+| Metadata leader with a quorum | A metadata leader is answered by a quorum at least every 10 seconds | Held for 1 minute | `vtop_meta_raft_millis_since_quorum_ack`, `vtop_meta_raft_state{state}` | [VtopMetaLeaderWithoutQuorum](runbooks.md#vtopmetaleaderwithoutquorum) (page) |
+| Reads after a change of leader | A new leader proves its newest records within 2 minutes | Held for 2 minutes | `vtop_broker_boundary_pending` | [VtopPromotionBoundaryStuck](runbooks.md#vtoppromotionboundarystuck) (page) |
+| Only the lease holder writes | Zero writes from a node without the lease | Any 15 minutes | `vtop_broker_replica_writes_refused_total{reason}` (`not_lease_holder`) | [VtopWriteWithoutLease](runbooks.md#vtopwritewithoutlease) (page) |
+| Replicas can read the lease | No replica refuses writes for want of the lease for 15 minutes | A refusal in every 5 minutes, held for 15 | `vtop_broker_replica_writes_refused_total{reason}` (`lease_view_inactive`) | [VtopReplicaLeaseUnread](runbooks.md#vtopreplicaleaseunread) (ticket) |
+| Followers can catch up | No follower further behind than the leader's log reaches | Held for 5 minutes | `vtop_broker_follower_below_catch_up_horizon` | [VtopFollowerBelowCatchUpHorizon](runbooks.md#vtopfollowerbelowcatchuphorizon) (ticket) |
+| Ranges within their bound | Retention brings each range under its bound | Held for 15 minutes | `vtop_broker_retention_blocked{reason}` | [VtopRetentionBlocked](runbooks.md#vtopretentionblocked) (ticket) |
+| Retention works | The last retention pass of each range succeeded | Held for 10 minutes | `vtop_broker_retention_last_pass_failed` | [VtopRetentionFailing](runbooks.md#vtopretentionfailing) (ticket) |
+| Consumers ahead of retention | No consumer group's next record already removed | Held for 5 minutes | `vtop_meta_group_cursor_offset`, `vtop_broker_log_start_offset`, `vtop_broker_lease_active`, `vtop_broker_boundary_pending` | [VtopGroupCursorBelowLogStart](runbooks.md#vtopgroupcursorbelowlogstart) (ticket) |
+| Complete audit trail | Zero applied records a metadata node can no longer write | Any hour, and a series that first appears non-zero | `vtop_audit_gaps_total{reason}` (`log_purged`) | [VtopAuditRecordsMissing](runbooks.md#vtopauditrecordsmissing) (ticket) |
 
 ## How to read them
 
@@ -69,5 +85,9 @@ docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /
 ```
 
 Counters are per engine process and restart at zero, so a restart inside a
-window can hide an event from an `increase()`. The durable record of each
-event is the engine's log line beside the count.
+window can hide an event from an `increase()`. Most of the zero-tolerance
+rules also fire on a series that is above zero now and was absent one window ago.
+That catches a counter that first appears with its first event. It also catches
+an event soon after a restart, but up to one window late, and not at all if the
+restart fell between two scrapes and the count came back to what it was. The
+durable record of each event is the engine's log line beside the count.

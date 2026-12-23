@@ -331,7 +331,9 @@ While running, the partition list changes in ways a restart never sees, and
   restart resumes the new topic from its own rows.
   Where the new log is shorter than the old position, the broker answers out
   of range and `auto.offset.reset` applies; where it already reaches past it,
-  the records below are skipped without an error, which the warning says.
+  the records below are skipped without an error, which the warning says. A
+  restart does not read them either, and the coverage audit does not show them:
+  see [VtopKafkaTopicRecreated](operate/runbooks.md#vtopkafkatopicrecreated).
 
 Each of these logs what happened, what the engine did and what the operator
 should check, with the topic, partition and offsets as fields, and counts in

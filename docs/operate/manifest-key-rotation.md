@@ -218,18 +218,12 @@ result: they are all `unauthenticated`, and the detail names the key.
 | `vtop_scrub_manifest_keys_total` | `key_id` | In the scrub's `--metrics-file`: manifests the scrub authenticated, by the configured key that verified them. |
 
 `key_id` is never an id read from a manifest: that comes from storage and
-would be unbounded. Alert on any `result="unknown_key"`: it means a process
-is missing a key that signed part of the archive. The rule below is an
-example; it is not in the [shipped rule set](monitoring.md#alerts).
-
-```yaml
-- alert: VtopManifestKeyUnknown
-  expr: increase(vtop_manifest_authentications_total{result="unknown_key"}[15m]) > 0
-  labels: {severity: page}
-  annotations:
-    summary: "A manifest names a MAC key this engine does not hold"
-    description: "Add the key to manifest.mac.keys as verify-only on every engine; until then recovery replays those batches."
-```
+would be unbounded. The [shipped rules](monitoring.md#alerts) have
+[VtopManifestAuthenticationFailed](runbooks.md#vtopmanifestauthenticationfailed),
+which fires on `result="unknown_key"` (a process is missing a key that signed part
+of the archive) and on `result="failed"`. Earlier versions of this page showed an
+example rule, `VtopManifestKeyUnknown`. If you loaded it, remove it, or an unknown
+key pages twice.
 
 ## Engines that do not have the keyring
 
