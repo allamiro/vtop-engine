@@ -22,6 +22,88 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.8 to v0.12.9
+
+> **A scheduled check that passed by mistake now fails.** With a SQLite ledger,
+> `vtopctl scrub`, `audit-coverage`, `audit verify` and `prune-ledger` exit 1
+> when there is no file at the path that `engine.state_store` names. Before,
+> they created an empty ledger there, and the checks said PASSED of it. If one
+> of them now says `there is no ledger at ...` on an engine that has been
+> running, its earlier passes said nothing about the archive.
+
+A patch release with two fixes for SQLite ledgers (PR #1155), two for
+the cluster plane (PRs #1148 and #1151) and one for the macOS release build (PR
+#1154). There is no config, format, schema, frame, default or
+feature-level step, no marker, and no one-way change. Nodes and engines can be
+upgraded in any order. The image's `latest` tag moves to 0.12.9. The Helm chart
+is 0.7.16: nothing in it changed but the versions.
+
+> **Coming from v0.12.7 or earlier, upgrade every data node before it leads a
+> range again.** Only a leader on v0.12.8 or later has the fix for the loss of an
+> acknowledged record after repeated leader changes. Follow the steps for
+> [v0.12.8](#upgrading-from-v0127-to-v0128) and for every release in between:
+> those for v0.12.7 have one that a PostgreSQL ledger needs before the first
+> start.
+
+1. **Look once at what your scheduled checks print, before the upgrade or after
+   it** (SQLite ledgers only). On an engine that has archived something, 0 ledger
+   rows mean that the check reads another ledger than the engine:
+   `0 ledger row(s)` in the first line of the scrub and of the coverage audit, or
+   `total batches: 0` from `vtopctl status`. With `--json` it is
+   `sources.ledger_rows` at 0 for the scrub and `ledger_rows` at 0 for the
+   coverage audit. Correct the path or mount the volume, and run both again. A
+   container job without the ledger's volume began with a new ledger at every
+   run.
+2. **Look for an empty ledger that is already there.** It counts as a ledger, so
+   the checks still pass on it. An earlier release may have left one at a wrong
+   path. `vtopctl status`, `verify-manifest`, `audit list` and other commands
+   still create one where there is none. Do not start an engine on it: its file
+   and spool sources are read again from the beginning.
+3. **Start the schedule of the checks after the engine's first start**, which
+   creates the ledger. A check that runs before it exits 1 now.
+4. **Do not trust an old metrics file.** A refused run leaves the file as it was,
+   so it can go on showing `vtop_coverage_audit_passed 1` and an old success of
+   the scrub, also one that an empty ledger gave. Watch the exit status of the
+   job, or alert on the age of `vtop_scrub_last_run_timestamp_seconds` and
+   `vtop_coverage_audit_last_run_timestamp_seconds`.
+5. **`scrub` and `audit-coverage` with `--digest-dir` need the ledger too.** With
+   the SQLite ledger lost they used to check the batches in the prune digests
+   alone. They are refused now. Restore the ledger from its backup first. If only
+   the digests are left, copy the config, set `engine.state_store` in the copy to
+   a new file that no engine uses, and run `vtopctl migrate --config <copy>`,
+   which creates an empty ledger there. Then run both commands with
+   `--config <copy> --digest-dir <dir>`. They check the pruned batches alone and
+   report 0 ledger rows. A batch that was still in the lost ledger is in no
+   digest, so it is not checked.
+6. **Upgrade the data nodes one at a time.** Start each again and let it catch up
+   before you stop the next. On a `segment_format: v1` range (the default) that
+   nobody writes to, stop each node in order (SIGTERM) and restart the one that
+   leads last, as for v0.12.8.
+7. **Expect a few more reads when metadata does not answer.** Each node that does
+   not hold the lease reads it three times more in a whole outage. With three
+   voters its busiest second has about 12 requests instead of about 3.
+
+**Known open in v0.12.9.**
+
+- A replica's lost disk is covered only in part, as in v0.12.8. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- After repeated leader changes a range can stay without a leader until the
+  first leader returns, as in v0.12.8. No record is lost by it.
+- Do not put back an older copy of the metadata nodes' directories: it can lose
+  acknowledged records, and there is no tested procedure for it.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+- An empty SQLite ledger that is already at the path still passes the checks:
+  see step 2.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.8 reads everything this release leaves behind, and its
+checks again pass on a SQLite ledger that is missing.
+
 ## Upgrading from v0.12.7 to v0.12.8
 
 > **Upgrade every data node that can lead a range.** This release fixes the loss
@@ -95,7 +177,7 @@ Helm chart is 0.7.15: nothing in it changed but the versions.
   coverage audit's): 0 means that nothing in the ledger was checked. Do not
   start an engine on such an empty ledger: it reads its file and spool sources
   again from the beginning. PostgreSQL ledgers are not affected. This comes from
-  reading the code. The fix is planned for the next patch release.
+  reading the code. Fixed in v0.12.9.
 
 **Downgrade.** Only what the
 [compatibility matrix](../reference/compatibility.md#downgrade) records for the
