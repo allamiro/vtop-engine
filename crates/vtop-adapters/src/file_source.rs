@@ -10675,6 +10675,96 @@ mod tests {
         assert_eq!(lines(&next), ["new 1"], "the new file is read as before");
     }
 
+    /// One read of a rotated file fails with an I/O error and the next would
+    /// not: the range is still in the file, so a later read returns it.
+    /// `rotated_first` is whether the file left its path before the range was
+    /// handed back or after.
+    #[cfg(unix)]
+    async fn a_rotated_re_read_that_fails_once(rotated_first: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "old 1\nold 2\n").unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        let first = read_one(&mut fs, &path).await;
+        assert_eq!(lines(&first), ["old 1", "old 2"]);
+        let rotate = || {
+            std::fs::rename(&path, format!("{path}.1")).unwrap();
+            std::fs::write(&path, "new 1\n").unwrap();
+        };
+        if rotated_first {
+            rotate();
+        }
+        fs.replay_from_marker(&first[0].progress_start)
+            .await
+            .expect("the range is handed back");
+        if !rotated_first {
+            rotate();
+        }
+
+        fs.failing_rotated_reads.store(1, SeqCst);
+        let (mut errors, mut got) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let report = fs
+                .read_all_batch_candidates(&[src(&path)], 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            for outcome in report.outcomes {
+                match outcome.result {
+                    Ok(reads) => {
+                        got.extend(lines(&reads));
+                        for read in reads.iter().filter(|read| !read.is_empty()) {
+                            fs.commit_progress(&read.progress_end).await.unwrap();
+                        }
+                    }
+                    Err(error) => errors.push(error.to_string()),
+                }
+            }
+        }
+        assert_eq!(fs.failing_rotated_reads.load(SeqCst), 0, "one read failed");
+        assert_eq!(
+            got,
+            ["old 1", "old 2", "new 1"],
+            "the range handed back, then the new file; refused: {:?}, errors: {errors:?}",
+            fs.take_refused_rereads()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_handed_back_from_a_rotated_file_survives_a_failed_read() {
+        a_rotated_re_read_that_fails_once(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_handed_back_before_a_rotation_survives_a_failed_read() {
+        a_rotated_re_read_that_fails_once(false).await;
+    }
+
+    /// No descriptor is held and the file does not open: the answer may not be
+    /// that the file was truncated, which nobody looked at.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_does_not_open_at_the_hand_back_is_not_called_truncated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "old 1\n").unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false)
+            .with_hold_limits(0, Duration::from_secs(3600));
+        let start = read_one(&mut fs, &path).await[0].progress_start.clone();
+        assert!(fs.held.is_empty(), "no descriptor is held");
+        let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o000);
+        assert!(std::fs::File::open(&path).is_err(), "not run as root");
+        let error = fs.replay_from_marker(&start).await.unwrap_err().to_string();
+        assert!(!error.contains("truncat"), "{error}");
+        mode(0o644);
+        fs.replay_from_marker(&start).await.expect("it opens again");
+        assert_eq!(lines(&read_one(&mut fs, &path).await), ["old 1"]);
+    }
+
     /// #621: the descriptors are bounded. Past the limit a file is not held,
     /// and a rotated file's descriptor with no re-read in progress is closed
     /// once unused for the hold time - after which a range of a rotated file

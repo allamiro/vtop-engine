@@ -8917,6 +8917,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use vtop_core::config::StreamsConfig;
 
+    /// A failed range whose hand-back could not be decided.
+    #[cfg(unix)]
+    mod owed_hand_back;
+
     /// #559: a buffered window spans several reads; its event-time range is
     /// the earliest and latest of theirs, not the first read's start and the
     /// last read's end (producer timestamps arrive out of order).
