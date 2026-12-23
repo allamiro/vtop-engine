@@ -3842,6 +3842,30 @@ pub(crate) fn check_sqlite_files(
     }
 }
 
+/// Refuse a SQLite ledger whose file is not there, for a command that judges
+/// or prunes what a ledger holds: opening the ledger creates it, and the
+/// command would then report on the empty one. Nothing for PostgreSQL, where
+/// a missing table is an error, and for an in-memory ledger.
+pub(crate) fn require_ledger_file(state_store: &ResolvedStateStore) -> Result<(), VtopError> {
+    let Some(file) = vtop_core::config::sqlite_ledger_file(state_store.expose_secret()) else {
+        return Ok(());
+    };
+    // A link whose target is gone, as with a volume that is not mounted.
+    let leads_to = std::fs::read_link(&file)
+        .map(|target| format!(" (a link to {})", target.display()))
+        .unwrap_or_default();
+    match std::fs::metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(VtopError::Other(format!(
+            "there is no ledger at {}{leads_to}. Nothing was run and no ledger was created. \
+             The engine creates it when it first starts: check engine.state_store in the \
+             config, and whether the file was moved",
+            file.display()
+        ))),
+        // Another error is for the open to report, with its own message.
+        _ => Ok(()),
+    }
+}
+
 /// The state store, every request bounded by `engine.state_store_timeout_seconds`
 /// (#556). One function for every path that opens the ledger - the engine and
 /// `vtopctl prune-ledger` alike - so none can fall back to the default bound
@@ -3940,11 +3964,29 @@ impl Engine {
     /// cannot perform the recovery/commit races the lock exists to prevent.
     /// Anything that mutates goes through [`Engine::new_exclusive`].
     pub async fn new(config: VtopConfig, streams: StreamsConfig) -> Result<Self, VtopError> {
-        config.validate()?;
-        streams.validate(&config)?;
-        preflight_secret_files(&config)?;
-        let state_store = config.resolve_state_store()?;
+        let state_store = Self::checked(&config, &streams)?;
         Self::new_with_state_store(config, streams, state_store).await
+    }
+
+    /// [`Engine::new`], refused when the SQLite ledger's file is missing
+    /// ([`require_ledger_file`]).
+    pub async fn new_on_existing_ledger(
+        config: VtopConfig,
+        streams: StreamsConfig,
+    ) -> Result<Self, VtopError> {
+        let state_store = Self::checked(&config, &streams)?;
+        require_ledger_file(&state_store)?;
+        Self::new_with_state_store(config, streams, state_store).await
+    }
+
+    fn checked(
+        config: &VtopConfig,
+        streams: &StreamsConfig,
+    ) -> Result<ResolvedStateStore, VtopError> {
+        config.validate()?;
+        streams.validate(config)?;
+        preflight_secret_files(config)?;
+        config.resolve_state_store()
     }
 
     async fn new_with_state_store(
@@ -8753,6 +8795,47 @@ mod tests {
         };
         assert_eq!(received_time_start.as_deref(), Some("2026-11-14T09:00:00Z"));
         assert_eq!(received_time_end.as_deref(), Some("2026-11-14T10:30:00Z"));
+    }
+
+    /// Only a SQLite ledger has a file to miss: PostgreSQL and an in-memory
+    /// ledger are opened as ever, whatever way the config spells them.
+    #[test]
+    fn a_missing_ledger_file_is_refused_and_no_other_ledger_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let check = |store: &str| {
+            let cfg = crate::testkit::file_config("work", store, vec!["in.log".into()], "mock");
+            require_ledger_file(&cfg.resolve_state_store().unwrap())
+        };
+        let refused = |store: &str| check(store).is_err();
+        let spellings = [
+            format!("sqlite://{}", db.display()),
+            format!("sqlite:{}", db.display()),
+            db.display().to_string(),
+            format!("file:{}?mode=rwc", db.display()),
+        ];
+        for store in &spellings {
+            assert!(refused(store), "{store}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("gone/state.db", &db).unwrap();
+            let error = check(&spellings[0]).unwrap_err().to_string();
+            assert!(error.contains("(a link to gone/state.db)"), "{error}");
+            std::fs::remove_file(&db).unwrap();
+        }
+        std::fs::write(&db, "").unwrap();
+        for store in &spellings {
+            assert!(!refused(store), "{store}, there");
+        }
+        for store in [
+            "postgres://vtop:vtop@localhost:5432/vtop",
+            "postgresql://localhost/vtop",
+            "sqlite::memory:",
+            ":memory:",
+        ] {
+            assert!(!refused(store), "{store}");
+        }
     }
 
     /// #66: a mutating engine is single-instance per state store AND work dir;
