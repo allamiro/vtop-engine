@@ -1104,11 +1104,38 @@ r_produce() { # <ordinal> <fencing-epoch> <producer-epoch> <records>
   # would hang this attempt forever while the loop below never got another
   # chance to check the clock (review).
   local rc=0
-  timeout 60 vtop-node produce --client-config "$WORK/r-client.yaml" \
-    --addr "127.0.0.1:${pport}" --records "$records" --batch 10 \
+  # One count per shape and producer epoch: each starts its sequences at 0.
+  produce_rest "$records" "$WORK/r-acked-$R_NS-$producer" \
+    timeout 60 vtop-node produce --client-config "$WORK/r-client.yaml" \
+    --addr "127.0.0.1:${pport}" --batch 10 \
     --durability quorum > "$WORK/r-produce.log" 2>&1 || rc=$?
   kill "$fwd" 2>/dev/null || true
   return "$rc"
+}
+
+dump_range_evidence() { # what the engine says about a produce that failed
+  # THE ENGINE'S OWN ACCOUNT, not just the client's error. This failure has
+  # now been diagnosed twice from the outside and misattributed twice, both
+  # times because the only evidence was `tls handshake eof` — which says the
+  # holder is not serving and nothing about why. The decisions that matter
+  # are the engine's: whether it refused promotion, whether its quorum probe
+  # answered, whether it stood aside, whether it restarted. Dumping them here
+  # costs nothing on a passing run and is the difference between a diagnosis
+  # and a guess on a failing one.
+  for o in 0 1 2; do
+    echo "--- $(data_pod "$o") (last 120 lines) ---"
+    # ONE bounded fetch per container, filtered from the copy (review):
+    # an unbounded `kubectl logs` against a wedged API path is how a
+    # failure report never arrives.
+    view="$(bounded_logs "$(data_pod "$o")" 120)"
+    printf '%s\n' "$view" \
+      | grep -iE 'promot|quorum|lease|epoch|fenc|stand|slot|listener|panic|error' \
+      || printf '%s\n' "$view" | tail -40
+    echo "--- $(data_pod "$o") previous container, if it restarted ---"
+    bounded_logs "$(data_pod "$o")" 60 --previous | tail -20
+  done
+  echo "--- lease as metadata sees it ---"
+  lease_state || true
 }
 
 # THE ASSERTION THIS VARIANT EXISTS FOR. Quorum durability is refused
@@ -1118,8 +1145,19 @@ r_produce() { # <ordinal> <fencing-epoch> <producer-epoch> <records>
 # in CI establishes that.
 R_EXPECTED=60
 log "producing with QUORUM durability, which a standalone range refuses"
-r_produce "$holder_ordinal" "$EPOCH" 1 "$R_EXPECTED" \
-  || fail "quorum produce failed; the range is not actually replicated"
+# RETRIED WHILE THE HOLDER IS NOT SERVING YET (#727), never one-shot. The lease
+# names a holder from the moment of the grant, and the holder leads one
+# data.lease.pollIntervalMs later (2s here): it must fence a follower first,
+# and a follower refuses the fence until its own next poll has read the grant.
+# A produce in between finds nobody serving. This step passed for months only
+# because the gates above usually take longer than that, and failed the first
+# time they did not. The limit is thirty times the wait.
+produce_until_served 60 1 "$WORK/r-produce.log" \
+  r_produce "$holder_ordinal" "$EPOCH" 1 "$R_EXPECTED" \
+  || {
+    dump_range_evidence
+    fail "quorum produce failed at candidate $holder_ordinal, epoch $EPOCH; what the client was told is above"
+  }
 log "quorum produce accepted $R_EXPECTED records on candidate $holder_ordinal"
 
 # Every pod converges on the same offset — the holder because it acked, the
@@ -1277,28 +1315,7 @@ while :; do
   r_produce "$new_ordinal" "$NEW_EPOCH" 2 30 && break
   [ "$SECONDS" -lt "$produce_deadline" ] || {
     kubectl -n "$R_NS" get pods || true
-    # THE ENGINE'S OWN ACCOUNT, not just the client's error. This failure has
-    # now been diagnosed twice from the outside and misattributed twice, both
-    # times because the only evidence was `tls handshake eof` — which says the
-    # holder is not serving and nothing about why. The decisions that matter
-    # are the engine's: whether it refused promotion, whether its quorum probe
-    # answered, whether it stood aside, whether it restarted. Dumping them here
-    # costs nothing on a passing run and is the difference between a diagnosis
-    # and a guess on a failing one.
-    for o in 0 1 2; do
-      echo "--- $(data_pod "$o") (last 120 lines) ---"
-      # ONE bounded fetch per container, filtered from the copy (review):
-      # an unbounded `kubectl logs` against a wedged API path is how a
-      # failure report never arrives.
-      view="$(bounded_logs "$(data_pod "$o")" 120)"
-      printf '%s\n' "$view" \
-        | grep -iE 'promot|quorum|lease|epoch|fenc|stand|slot|listener|panic|error' \
-        || printf '%s\n' "$view" | tail -40
-      echo "--- $(data_pod "$o") previous container, if it restarted ---"
-      bounded_logs "$(data_pod "$o")" 60 --previous | tail -20
-    done
-    echo "--- lease as metadata sees it ---"
-    lease_state || true
+    dump_range_evidence
     fail "produce never resumed against candidate $new_ordinal within 180s of the \
 failover, last aimed at epoch $NEW_EPOCH: $(tail -3 "$WORK/r-produce.log" 2>/dev/null)"
   }

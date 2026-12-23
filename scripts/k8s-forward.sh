@@ -135,3 +135,68 @@ retry_for() { # seconds pause command...
     sleep "$pause"
   done
 }
+
+# Runs a produce of <records> records, from the first one that no earlier
+# attempt got acknowledged; <acked-file> is where the client keeps that count.
+# Never again from the start: the broker answers a batch it already holds with
+# the range's present end, and the client refuses an answer that does not
+# advance by one batch, so two batches sent again fail for good.
+produce_rest() { # records acked-file command...
+  local records="$1" acked="$2" floor
+  shift 2
+  floor="$(cat "$acked" 2>/dev/null)" || floor=0
+  [ "$floor" -lt "$records" ] || return 0
+  "$@" --first-sequence "$floor" --records "$((records - floor))" --acked-file "$acked"
+}
+
+# True when what the client was told means "the holder is not serving yet",
+# which passes with time, and nothing else (#727). Two answers do:
+#
+#   the peer closed the handshake unanswered
+#       the holder has the lease but does not lead yet, and a candidate that
+#       does not lead closes the connection. The client adds this sentence to
+#       every handshake that was cut short.
+#   quorum not reached
+#       it leads, and too few followers acknowledged in time.
+#
+# Anything else, such as a bad certificate, a wrong epoch or a range with no
+# replica set, stays wrong however often it is asked.
+holder_not_serving_yet() { # client-log
+  grep -qE 'the peer closed the handshake unanswered|quorum not reached' "$1"
+}
+
+# Runs a produce until it is accepted, retrying only while the holder is not
+# serving yet and only for <seconds>: a range that never replicates still
+# fails. Returns 1, after printing what the client was told, when a refusal is
+# of another kind or the window has passed. <client-log> is where the command
+# writes the client's output; it is emptied before every attempt, so an attempt
+# that never reached the client cannot be judged by the one before it.
+produce_until_served() { # seconds pause client-log command...
+  local seconds="$1" pause="$2" log="$3" begin=$SECONDS attempts=0 told="" why
+  shift 3
+  while :; do
+    attempts=$((attempts + 1))
+    : >"$log"
+    if "$@"; then
+      [ "$attempts" -eq 1 ] || printf \
+        '[k8s-smoke] the produce was accepted on attempt %s, %ss after the first; the holder was not serving before that: %s\n' \
+        "$attempts" "$((SECONDS - begin))" "$told"
+      return 0
+    fi
+    told="$(tail -n 1 "$log")"
+    if ! holder_not_serving_yet "$log"; then
+      why="this does not pass with time, so it was not tried again"
+    elif [ $((SECONDS - begin)) -ge "$seconds" ]; then
+      why="the holder did not serve within ${seconds}s"
+    else
+      sleep "$pause"
+      continue
+    fi
+    {
+      printf '[k8s-smoke] the produce was refused on attempt %s, %ss after the first: %s. The client said:\n' \
+        "$attempts" "$((SECONDS - begin))" "$why"
+      sed 's/^/[k8s-smoke]   /' "$log"
+    } >&2
+    return 1
+  done
+}

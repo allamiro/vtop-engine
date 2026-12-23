@@ -153,3 +153,105 @@ tries() {
     [ $((SECONDS - begin)) -ge 2 ]
     [ $((SECONDS - begin)) -lt 10 ]
 }
+
+# The first quorum produce of the replicated shapes was a single attempt, made
+# as soon as metadata named a holder. The holder leads one poll interval later,
+# so the job failed with "the range is not actually replicated" about a range
+# that was about to serve (#727). `produce_until_served` waits that out, and
+# nothing else. The client's words below are vtop-node's own.
+CLOSED="error: tls 127.0.0.1:19705: tls handshake eof (the peer closed the handshake unanswered, as a plaintext plane does to a TLS client; if that plane is plaintext, dial it with \`transport: plaintext\`)"
+NO_QUORUM="error: produce rejected: Overloaded quorum not reached: 0 follower ack(s), need majority of 3"
+NO_REPLICAS="error: produce rejected: InvalidRequest Quorum durability requires a configured replica set"
+
+# A client that says $2 until it has been called $1 times.
+client_until() {
+    fail_until "$1" && { echo "produce_done acked_total=60"; return 0; } >"$WORK/client.log"
+    echo "$2" >"$WORK/client.log"
+    return 1
+}
+
+@test "a produce the new holder is not serving yet is tried again until it lands" {
+    call produce_until_served 30 1 "$WORK/client.log" client_until 3 "$CLOSED"
+    [ "$status" -eq 0 ]
+    [ "$(tries)" -eq 3 ]
+}
+
+@test "a produce that found too few followers is tried again until it lands" {
+    call produce_until_served 30 1 "$WORK/client.log" client_until 2 "$NO_QUORUM"
+    [ "$status" -eq 0 ]
+    [ "$(tries)" -eq 2 ]
+}
+
+@test "a range that never replicates still fails, within the limit, with the client's words" {
+    begin=$SECONDS
+    call produce_until_served 3 1 "$WORK/client.log" client_until 1000 "$NO_QUORUM"
+    [ "$status" -eq 1 ]
+    [ $((SECONDS - begin)) -ge 3 ]
+    [ $((SECONDS - begin)) -lt 10 ]
+    [[ "$output" == *"did not serve within 3s"* ]]
+    [[ "$output" == *"$NO_QUORUM"* ]]
+}
+
+@test "a refusal of any other kind fails at once, with the client's words" {
+    call produce_until_served 30 1 "$WORK/client.log" client_until 1000 "$NO_REPLICAS"
+    [ "$status" -eq 1 ]
+    [ "$(tries)" -eq 1 ]
+    [[ "$output" == *"was not tried again"* ]]
+    [[ "$output" == *"$NO_REPLICAS"* ]]
+}
+
+@test "an attempt that never reached the client is not judged by an earlier answer" {
+    echo "$CLOSED" >"$WORK/client.log"
+    call produce_until_served 30 1 "$WORK/client.log" fail_until 1000
+    [ "$status" -eq 1 ]
+    [ "$(tries)" -eq 1 ]
+}
+
+# vtop-node's produce in batches of 10, against a broker whose quorum is lost
+# once, at sequence 20. The broker answers a batch it already holds with the
+# range's present end; the client takes its first answer as it comes and
+# refuses every later one that does not advance by one batch.
+batch_client() {
+    local first=0 records=0 acked="" end next expected=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --first-sequence) first="$2" ;;
+            --records) records="$2" ;;
+            --acked-file) acked="$2" ;;
+        esac
+        shift 2
+    done
+    echo "$first" >>"$WORK/firsts"
+    for ((next = first; next < first + records; next += 10)); do
+        end="$(cat "$WORK/range-end" 2>/dev/null || echo 0)"
+        if [ "$next" -eq 20 ] && [ ! -e "$WORK/lost" ]; then
+            touch "$WORK/lost"
+            echo "$NO_QUORUM" >"$WORK/client.log"
+            return 1
+        fi
+        [ "$next" -lt "$end" ] || end=$((next + 10))
+        echo "$end" >"$WORK/range-end"
+        if [ -n "$expected" ] && [ "$end" -ne "$expected" ]; then
+            echo "error: committed_next_offset $end after acking 10 records; expected $expected" >"$WORK/client.log"
+            return 1
+        fi
+        expected=$((end + 10))
+        [ -z "$acked" ] || echo "$((next + 10))" >"$acked"
+    done
+    echo "produce_done acked_total=$next" >"$WORK/client.log"
+}
+
+@test "a produce that loses its quorum half way goes on from the last acknowledged record" {
+    call produce_until_served 30 1 "$WORK/client.log" produce_rest 60 "$WORK/acked" batch_client
+    [ "$status" -eq 0 ]
+    [ "$(tr '\n' ' ' <"$WORK/firsts")" = "0 20 " ]
+    [ "$(cat "$WORK/range-end")" -eq 60 ]
+    [ "$(cat "$WORK/acked")" -eq 60 ]
+}
+
+@test "a produce with every record acknowledged sends nothing more" {
+    echo 60 >"$WORK/acked"
+    call produce_rest 60 "$WORK/acked" batch_client
+    [ "$status" -eq 0 ]
+    [ ! -e "$WORK/firsts" ]
+}
