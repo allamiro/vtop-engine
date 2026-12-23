@@ -3850,6 +3850,7 @@ impl NativeServer {
                     || listener.accept(),
                 ) => {
                     let (socket, peer) = accepted;
+                    vtop_meta::transport::no_delay("native listener", socket.set_nodelay(true));
                     let Ok(permit) = Arc::clone(&self.sessions).try_acquire_owned() else {
                         // Explicit overload: refuse the socket rather than queue
                         // unbounded accept work. No request was accepted.

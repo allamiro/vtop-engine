@@ -199,6 +199,7 @@ impl PeerServer {
                 || listener.accept(),
             )
             .await;
+            super::no_delay("metadata peer listener", tcp.set_nodelay(true));
             // Over the cap: closed now, before the handshake, and counted.
             let Some(slot) = self.limit.admit(peer_addr) else {
                 drop(tcp);
@@ -614,6 +615,7 @@ impl PeerClient {
 
     async fn connect(&self, addr: SocketAddr) -> TransportResult<MaybeTls<TcpStream>> {
         let tcp = TcpStream::connect(addr).await?;
+        super::no_delay("metadata peer client", tcp.set_nodelay(true));
         let stream = match self.connector.as_ref() {
             Some(connector) => {
                 let name = server_name(&self.server_name)?;
