@@ -1598,10 +1598,11 @@ impl Lab {
         })
     }
 
-    async fn state_of(&self, batch_id: &str) -> vtop_core::state_machine::BatchState {
+    async fn row(&self, batch_id: &str) -> vtop_state::BatchRecord {
         let rows = self.rows().await;
-        let row = rows.iter().find(|row| row.batch_id == batch_id);
-        row.unwrap().state
+        rows.into_iter()
+            .find(|row| row.batch_id == batch_id)
+            .unwrap()
     }
 }
 
@@ -1631,9 +1632,16 @@ async fn a_failed_range_of_a_spool_written_again_is_not_called_archived(ledger: 
         drop(engine);
         lab.restart_and_read(None).await;
         assert_eq!(lab.outcome(HEADER), Outcome::Once);
+        let row = lab.row(&failed).await;
         assert_eq!(
-            lab.state_of(&failed).await,
+            row.state,
             vtop_core::state_machine::BatchState::ReplayRequired
+        );
+        // Later starts know the row by this text, and ledgers hold it: it must
+        // not change between releases.
+        assert_eq!(
+            row.error_message.as_deref(),
+            Some("the spool no longer holds this range")
         );
     }
 }
@@ -1650,7 +1658,7 @@ async fn a_verified_range_of_a_spool_written_again_does_not_move_it(ledger: Ledg
         lab.restart_and_read(None).await;
         assert_eq!(lab.outcome(HEADER), Outcome::Once);
         assert_eq!(
-            lab.state_of(&verified).await,
+            lab.row(&verified).await.state,
             vtop_core::state_machine::BatchState::SourceCommitted,
             "its object is in the archive"
         );

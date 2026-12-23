@@ -7121,7 +7121,9 @@ impl Engine {
             start = start_position(&rec.progress_start),
             end = end_position(&rec.progress_end),
             "a range of {} is not archived by its batch and will not be handed back: \
-             {RANGE_NOT_IN_ITS_SPOOL}",
+             {RANGE_NOT_IN_ITS_SPOOL} (it was replaced or written again, or the compression \
+             settings or the compressor changed). It is read from byte 0, and the range is \
+             archived only if it is still in it",
             rec.source_name
         );
     }
@@ -8629,11 +8631,10 @@ fn source_for_marker(requested: &DiscoveredSource, marker: &ProgressMarker) -> D
     }
 }
 
-/// Why a range of a spool stays REPLAY_REQUIRED, as its ledger row says it
-/// and as a later start knows it by ([`Engine::leave_unarchived`]).
-const RANGE_NOT_IN_ITS_SPOOL: &str = "the spool no longer holds the bytes the ledger has for it \
-     (it was replaced or written again, or the compression settings or the compressor changed); \
-     it is read from byte 0, and this range is archived only if it is still in it";
+/// The `error_message` of a range that [`Engine::leave_unarchived`] left, and
+/// how a later start knows it. Ledgers hold this text: another one here would
+/// let those starts call the range archived.
+const RANGE_NOT_IN_ITS_SPOOL: &str = "the spool no longer holds this range";
 
 /// What the file adapter needs of a committed row to judge which file it was
 /// read from (#621): its inode, end, first page and the page below its end.
