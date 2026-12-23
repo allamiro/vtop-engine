@@ -22,6 +22,127 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.9 to v0.12.10
+
+> **For the syslog spool source, check two things first.**
+>
+> - **Memory:** about 2.5 times `batching.max_concurrent_batches` times
+>   `batching.max_bytes`, plus about 50 MB, has to fit in the engine's memory
+>   limit. The defaults need about 2 GiB.
+> - **Rotated names:** if a pattern matches the names your spools are rotated to,
+>   use names that do not change after the rename, such as logrotate's
+>   `dateext`. Numbered names are archived again at every rotation.
+>
+> **For file and spool sources, `process-once` can now log a WARN on an ordinary
+> run.** An alert on WARN, or cron's mail, can come for it. It is not a fault.
+
+A patch release with one fix for the archive engine (PR #1169). The cluster plane
+is unchanged. There is no config, format, schema, frame, default or feature-level
+step, no marker, and no one-way change. Engines and nodes can be upgraded in any
+order. The image's `latest` tag moves to 0.12.10. The Helm chart is 0.7.17:
+nothing in it changed but the versions.
+
+> **Coming from v0.12.7 or earlier, upgrade every data node before it leads a
+> range again.** Only a leader on v0.12.8 or later has the fix for the loss of an
+> acknowledged record after repeated leader changes. Follow the steps for every
+> release in between: those for v0.12.7 have one that a PostgreSQL ledger needs
+> before the first start, and since
+> [v0.12.9](#upgrading-from-v0128-to-v0129) a scheduled check of a SQLite ledger
+> that is missing fails.
+
+1. **A large syslog spool backlog no longer has to fit in memory.** Up to
+   v0.12.9 one pass of the syslog spool source read up to `batching.max_bytes`
+   from every spool with new data. With a memory limit below that, the kernel
+   killed each start in its first pass and nothing was archived. No data was
+   lost by it. A pass now takes in what fits in `max_concurrent_batches` times
+   `max_bytes`, as the file source does since v0.12.6. With the file and the
+   spool source both enabled, each has that much.
+   The memory limit still has to be above that: set the two values so that
+   about 2.5 times their product, plus about 50 MB, fits in it. The defaults
+   multiply to 800 MiB, so a host with 1 GiB on the defaults can still be
+   killed. Lower either value there. This was measured on the syslog spool
+   source with lines of 201 bytes; shorter lines cost more memory per byte,
+   and with both sources enabled the product counts twice.
+2. **If a pattern matches the names your spools are rotated to, expect more
+   lines archived twice while a backlog drains.** The syslog spool source reads
+   a renamed spool again from its start, so what was archived before the
+   rename, up to the whole spool, is archived again. That is not new, but the
+   engine now reads the active spool more often during a backlog and archives
+   more of it before the rename. In our test (a backlog of 1.25 GiB, 40 times
+   the room, and a rename every 3 s) 64 to 83 % of the live lines were archived
+   twice in six runs, against 14 to 19 % with v0.12.9 in three.
+   **If your rotation renumbers old files** (logrotate's default: `.1` becomes
+   `.2`), every matched rotated file is read again at every rotation, in this
+   release and earlier ones: with `rotate 7` and `app.log*` a line can be
+   archived up to eight times. Use names that do not change after the rename,
+   such as logrotate's `dateext`. We measured both: eight times with numbered
+   names and twice with `dateext`, the same on v0.12.9 and v0.12.10.
+   Matching loses nothing only if the rotated file stays as it is until it has
+   been read, not if it is compressed or deleted first.
+   Not matching the rotated names avoids the duplicates, at a price: what the
+   engine had not read by the rename is lost to the archive. In the backlog test
+   that was 17 to 34 % of the live lines (78 to 84 % with v0.12.9). With no
+   backlog the gap is what was written since the last read, up to about one
+   `batching.idle_poll_interval_ms` (2 s by default; a lower value makes it
+   smaller). With a backlog or a stopped engine it can be the whole spool.
+   Choose by which of the two you can carry, and rename less often if you can.
+   This is the syslog spool source only. The file source follows a renamed
+   file: in the renumbering test it archived every line once. It was not in the
+   backlog runs above
+   ([Known limitations](../reference/limitations.md#known-limitations)).
+3. **`process-once` says when a file or spool holds more than one run reads.**
+   A run archives at most `max_records` lines and `max_bytes` of each. The new
+   line, `source(s) hold more than one run reads of each`, comes after the
+   batches, on stdout, or on stderr with `--json`. A WARN event, with the count
+   in `sources_read_in_part`, goes to stderr with and without `--json`. Both now
+   come from every run that leaves complete lines unread, an ordinary run over
+   plain files included. So a run that wrote nothing to stderr with
+   `engine.log_level: WARN` can write there now: cron sends mail for it, and an
+   alert on WARN fires. Exit codes and what a run archives are the same.
+4. **The time for a syslog spool backlog is about the same.** In five pairs of
+   runs each: 40 spools of 32 MiB in 24.7 s against 24.9 s with v0.12.9, and
+   3,000 spools of 128 KiB in 17.7 s against 17.8 s, with about a third of the
+   memory in the first case (517 MB against 1,802 MB). Eight spools of 64 MiB
+   took 11.0 s against 9.3 s. That difference is at the end of the drain: the
+   last batches are read later now, and wait 1 to 3 s for their age
+   (`batching.max_batch_age_seconds`, 1 s in this test) and an idle pause. It
+   comes once in a drain and does not grow with the backlog. With a rename
+   every 3 s on one CPU, a backlog of 1.25 GiB took 58 to 60 s against 52 to
+   53 s, because more small batches of the active spool are archived meanwhile.
+
+**Known open in v0.12.10.**
+
+- A syslog spool that is renamed while it is being archived costs duplicates or
+  a gap: see step 2.
+- A Kafka topic that is deleted and created again while the engine runs can lose
+  the first records of the new topic to the archive, as in earlier releases, and
+  a restart does not bring them. The steps are in the
+  [runbook on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/runbooks.md#vtopkafkatopicrecreated).
+- An engine that is killed again and again before its batches reach
+  `batching.max_batch_age_seconds` (60 s by default) archives nothing from a
+  source that does not fill a batch, for as long as that goes on, as in earlier
+  releases. The data is late, not lost, while the source still has it. An orderly
+  stop archives what was read. A lower value shortens the wait. For files and
+  spools, but not with `whole_file`, the fix (#1162) comes with v0.13.0.
+- An empty SQLite ledger that is already at the path still passes the checks, as
+  in v0.12.9.
+- A replica's lost disk is covered only in part, as in v0.12.9. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- After repeated leader changes a range can stay without a leader until the
+  first leader returns, as in v0.12.9. No record is lost by it.
+- Do not put back an older copy of the metadata nodes' directories: it can lose
+  acknowledged records, and there is no tested procedure for it.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.9 reads everything this release leaves behind. A large
+syslog spool backlog then has to fit in memory again.
+
 ## Upgrading from v0.12.8 to v0.12.9
 
 > **A scheduled check that passed by mistake now fails.** With a SQLite ledger,
