@@ -541,6 +541,42 @@ pub fn sqlite_ledger_file(conn: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// The name the SQLite store hands SQLite for a connection string, for a
+/// connection that must not create the file: a `file:` URI's `mode=rwc`
+/// becomes `mode=rw`. SQLite refuses `rwc` on a connection opened without
+/// the right to create. Each parameter is read as [`sqlite_ledger_file`]
+/// reads it, and any other is left as it is written. A plain name has no
+/// parameters, a `?` in it included.
+pub fn sqlite_name_without_create(conn: &str) -> String {
+    let name = conn
+        .strip_prefix("sqlite://")
+        .or_else(|| conn.strip_prefix("sqlite:"))
+        .unwrap_or(conn);
+    let uri = name.split('#').next().unwrap_or_default();
+    let Some((path, query)) = uri
+        .split_once('?')
+        .filter(|(path, _)| path.starts_with("file:"))
+    else {
+        return name.to_owned();
+    };
+    let creates = |parameter: &str| {
+        parameter
+            .split_once('=')
+            .is_some_and(|(key, value)| c_decode(key) == b"mode" && c_decode(value) == b"rwc")
+    };
+    let query: Vec<&str> = query
+        .split('&')
+        .map(|parameter| {
+            if creates(parameter) {
+                "mode=rw"
+            } else {
+                parameter
+            }
+        })
+        .collect();
+    format!("{path}?{}", query.join("&"))
+}
+
 /// A URI component as SQLite reads it: percent-decoded, then ended at the
 /// first NUL, since SQLite keeps it as a C string (review: `%00`).
 fn c_decode(text: &str) -> Vec<u8> {
@@ -4089,6 +4125,35 @@ upload:
             use std::os::unix::ffi::OsStrExt;
             let path = sqlite_ledger_file("sqlite:file:/data/state%FF.db").unwrap();
             assert_eq!(path.as_os_str().as_bytes(), b"/data/state\xFF.db");
+        }
+    }
+
+    /// Only what SQLite reads as `mode=rwc` changes, however it is written.
+    #[test]
+    fn sqlite_name_without_create_asks_for_no_new_file() {
+        for (conn, want) in [
+            ("sqlite:///data/state.db", "/data/state.db"),
+            ("/data/state.db?mode=rwc", "/data/state.db?mode=rwc"),
+            ("sqlite:///data/a#b.db", "/data/a#b.db"),
+            ("sqlite:file:/data/state.db", "file:/data/state.db"),
+            (
+                "sqlite:file:/data/state.db?mode=rwc",
+                "file:/data/state.db?mode=rw",
+            ),
+            (
+                "file:///data/a%20b%3Fmode=rwc.db?cache=private&mode=rwc#part?mode=rwc",
+                "file:///data/a%20b%3Fmode=rwc.db?cache=private&mode=rw",
+            ),
+            (
+                "file:s.db?mode=rwc&m%6Fde=rw%63&mode%00x=rwc%00y",
+                "file:s.db?mode=rw&mode=rw&mode=rw",
+            ),
+            (
+                "file:s.db?mode=ro&x=mode=rwc&mode=memory&MODE=rwc&mode",
+                "file:s.db?mode=ro&x=mode=rwc&mode=memory&MODE=rwc&mode",
+            ),
+        ] {
+            assert_eq!(sqlite_name_without_create(conn), want, "{conn}");
         }
     }
 

@@ -857,6 +857,8 @@ process can afford once per run. Run the command on a schedule instead, under
 an identity that can read the state store and the bucket (and nothing more):
 size `--limit` so that hourly runs cover the archive within the pass window,
 e.g. 1,000,000 committed batches once a week is about 6,000 per hourly run.
+Start the schedule after the engine's first start, which creates a SQLite
+ledger: a scrub that finds no file at the path exits 1.
 
 crontab ends a command at the newline (a trailing `\` does not continue it), so
 keep the options in a script and schedule the script on one line:

@@ -15,6 +15,22 @@ fails visibly. Neither repairs anything: the remedy for a finding is a restore
 from a replica or backup, or recording the loss. The steps, and what each
 finding costs, are in [Disaster recovery](disaster-recovery.md).
 
+A SQLite ledger that is not at the path `engine.state_store` names is an error
+too, for both and for `vtopctl audit verify` and `prune-ledger`: the command
+names the path, exits 1 and creates no ledger, and the metrics file and the
+cursor stay as they were. So a metrics file can go on saying that the last run
+passed: watch the exit status, or the age of the file's timestamps. The engine
+creates the ledger at its first start.
+
+A ledger that is there and empty is checked, and passes. `vtopctl status`,
+`verify-manifest`, `audit list` and other commands still create one at a path
+that has none, and a release before this check may have left one behind. On an
+engine that has archived something, these say that the path or the file is
+wrong: `total batches: 0` from `status`, `0 ledger row(s)` in the first line of
+the scrub and the coverage audit, and `0 row(s)` from `audit verify` once the
+ledger has been pruned, migrated or replayed. With `--json` the scrub's report
+has `sources.ledger_rows` at 0, and the coverage audit's has `ledger_rows` at 0.
+
 ## Coverage audit
 
 ```bash
@@ -203,7 +219,9 @@ The scrub writes no receipt. What a receipt proves is in
 ## Schedule them
 
 There is no periodic mode inside the engine. Run both on a schedule, under an
-identity that can read the state store and the bucket and nothing more. Size
+identity that can read the state store and the bucket and nothing more, and
+start the schedule after the engine's first start: with a SQLite ledger, a run
+before it exits 1. Size
 `--limit` so the hourly runs cover the archive within your pass window: for
 example, 1,000,000 committed batches once a week is about 6,000 per hourly run.
 
