@@ -2136,6 +2136,394 @@ async fn a_read_records_the_topic_id_and_a_recreated_topic_has_another() {
     );
 }
 
+/// A topic of `partitions` partitions; deleted when the guard is dropped.
+async fn create_topic_of(topic: &str, partitions: usize) -> TopicCleanup {
+    let cleanup = create_topic(topic).await;
+    if partitions > 1 {
+        add_partitions(topic, partitions).await;
+    }
+    wait_for_partitions(topic, partitions);
+    cleanup
+}
+
+/// Delete `topic` and create it again under its name with as many partitions
+/// as `records` names, each filled with its number of records from offset 0.
+async fn recreate_topic(topic: &str, old: TopicCleanup, records: &[usize]) -> TopicCleanup {
+    drop(old);
+    wait_for_partitions_gone(topic);
+    let cleanup = create_topic_of(topic, records.len()).await;
+    fill(topic, records);
+    cleanup
+}
+
+fn fill(topic: &str, records: &[usize]) {
+    for (partition, &n) in (0..).zip(records) {
+        if n > 0 {
+            produce_to(topic, partition, n);
+        }
+    }
+}
+
+/// How often each offset is in a committed range read under topic id `id`,
+/// per partition.
+async fn archived_of(
+    engine: &vtop_cli::Engine,
+    id: &str,
+) -> std::collections::BTreeMap<i32, std::collections::BTreeMap<i64, usize>> {
+    let mut archived = std::collections::BTreeMap::new();
+    for row in engine.store.list_batches().await.unwrap() {
+        if row.state != vtop_core::state_machine::BatchState::SourceCommitted {
+            continue;
+        }
+        let (
+            ProgressMarker::Kafka { start_offset, .. },
+            ProgressMarker::Kafka {
+                partition,
+                end_offset,
+                topic_id,
+                ..
+            },
+        ) = (&row.progress_start, &row.progress_end)
+        else {
+            panic!("Kafka markers: {row:?}");
+        };
+        if topic_id.as_deref() != Some(id) {
+            continue;
+        }
+        let of_partition: &mut std::collections::BTreeMap<i64, usize> =
+            archived.entry(*partition).or_default();
+        for offset in *start_offset..=*end_offset {
+            *of_partition.entry(offset).or_default() += 1;
+        }
+    }
+    archived
+}
+
+/// Every committed range as `partition[start-end] of <topic id>`, in the order
+/// it was read: with a missing record it shows where the engine went on.
+async fn all_archived(engine: &vtop_cli::Engine) -> Vec<String> {
+    let mut rows = engine.store.list_batches().await.unwrap();
+    rows.retain(|row| row.state == vtop_core::state_machine::BatchState::SourceCommitted);
+    rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    rows.iter()
+        .map(|row| match (&row.progress_start, &row.progress_end) {
+            (
+                ProgressMarker::Kafka { start_offset, .. },
+                ProgressMarker::Kafka {
+                    partition,
+                    end_offset,
+                    topic_id,
+                    ..
+                },
+            ) => format!("{partition}[{start_offset}-{end_offset}] of {topic_id:?}"),
+            other => panic!("Kafka markers: {other:?}"),
+        })
+        .collect()
+}
+
+/// Run passes until the ledger holds every one of `records` (a number per
+/// partition, from offset 0) as archived from the topic with id `id`. Two
+/// minutes and a half: an engine that saw nothing of the recreation asks for
+/// the id once a minute.
+async fn archive_all_of(engine: &mut vtop_cli::Engine, id: &str, records: &[usize]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+    loop {
+        // A pass can fail while the topic is being replaced, or on a store
+        // the test broke; `run` goes on, and so does this.
+        if let Err(e) = engine.process_once(SOURCE).await {
+            eprintln!("a pass failed: {e}");
+        }
+        let archived = archived_of(engine, id).await;
+        let missing: Vec<(i32, Vec<i64>)> = (0..)
+            .zip(records)
+            .map(|(partition, &n)| {
+                let of_partition = archived.get(&partition);
+                let not_there =
+                    |offset: &i64| of_partition.is_none_or(|have| !have.contains_key(offset));
+                let n = i64::try_from(n).unwrap();
+                (partition, (0..n).filter(not_there).collect())
+            })
+            .filter(|(_, missing): &(i32, Vec<i64>)| !missing.is_empty())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "records of the topic with id {id} are not archived, by partition: {missing:?}; \
+             archived are {:?}",
+            all_archived(engine).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// The id of `topic` now; it needs a record.
+async fn id_of(topic: &str) -> String {
+    let (id, _) = read_topic_id(topic).await;
+    id.expect("the broker gave the topic an id")
+}
+
+/// An engine as [`engine_on`] makes it, with `auto.offset.reset` and a batch
+/// size of its own, over a store that outlives it.
+async fn engine_over(
+    dir: &std::path::Path,
+    topic: &str,
+    group: &str,
+    reset: &str,
+    mock: &std::sync::Arc<vtop_upload::MockBackend>,
+) -> vtop_cli::Engine {
+    capture_adapter_warnings();
+    let db = format!("sqlite://{}", dir.join("state.db").display());
+    let mut cfg =
+        vtop_cli::testkit::file_config(dir.join("work").to_str().unwrap(), &db, vec![], "mock");
+    cfg.sources.file = None;
+    let mut kafka = kafka_cfg(&bootstrap(), group);
+    kafka.topic_include_regex = format!("^{topic}$");
+    kafka.auto_offset_reset = reset.into();
+    cfg.sources.kafka = Some(kafka);
+    cfg.batching.source_poll_wait_ms = 1_000;
+    cfg.batching.max_records = 10;
+    let mut engine =
+        vtop_cli::Engine::new(cfg, vtop_core::config::StreamsConfig { streams: vec![] })
+            .await
+            .expect("the engine starts");
+    engine.backend = mock.clone();
+    engine.recover().await.expect("recovery");
+    engine
+}
+
+/// #727: a topic is deleted and created again while the engine runs, and the
+/// new log is already longer than the old one's position when the engine next
+/// reads it. The broker answers the old position without any error, so the
+/// engine went on there: partition 0's first 20 records were never read, and
+/// nothing said so. Partition 1's new log is shorter than its old position,
+/// and partition 2 was empty before: all three must be archived from their
+/// beginning. A restart then reads on, and reads nothing again.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_topic_recreated_under_a_running_engine_is_read_from_its_beginning() {
+    let topic = fresh_topic_name("recreated_running");
+    let old = create_topic_of(&topic, 3).await;
+    fill(&topic, &[20, 5, 0]);
+    let old_id = id_of(&topic).await;
+    let group = unique_group("recreated-running");
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+    let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+    archive_all_of(&mut engine, &old_id, &[20, 5, 0]).await;
+
+    let records = [30, 3, 10];
+    let _new = recreate_topic(&topic, old, &records).await;
+    let new_id = id_of(&topic).await;
+    archive_all_of(&mut engine, &new_id, &records).await;
+    drop(engine);
+
+    let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+    fill(&topic, &[5, 0, 0]);
+    archive_all_of(&mut engine, &new_id, &[35, 3, 10]).await;
+    let archived = archived_of(&engine, &new_id).await;
+    assert!(
+        archived.values().flat_map(|p| p.values()).all(|&n| n == 1),
+        "the new topic is archived once under its own id: {archived:?}"
+    );
+}
+
+/// #727: the same while the engine is stopped, with more partitions than
+/// before, with fewer, and with each `auto.offset.reset`. The group's offset
+/// is the old log's (20), so a start that followed it skipped the new log's
+/// first records; one that followed `latest` skipped all of them. The
+/// partition the old topic did not have is not at its end either.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_topic_recreated_while_the_engine_is_stopped_is_read_from_its_beginning() {
+    let cases: [(&str, &[usize]); 3] = [
+        ("earliest", &[30, 3, 10]),
+        ("latest", &[30, 3, 10]),
+        ("latest", &[30]),
+    ];
+    for (reset, records) in cases {
+        let topic = fresh_topic_name("recreated_stopped");
+        let old = create_topic_of(&topic, 2).await;
+        fill(&topic, &[20, 5]);
+        let old_id = id_of(&topic).await;
+        let group = unique_group("recreated-stopped");
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+        archive_all_of(&mut engine, &old_id, &[20, 5]).await;
+        drop(engine);
+        assert_eq!(group_offset(&topic, &group), 20, "precondition");
+
+        let _new = recreate_topic(&topic, old, records).await;
+        let new_id = id_of(&topic).await;
+        eprintln!(
+            "auto.offset.reset={reset}, now {} partitions",
+            records.len()
+        );
+        let mut engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+        archive_all_of(&mut engine, &new_id, records).await;
+    }
+}
+
+/// #727: the group's offset is gone when the engine starts again (the group
+/// was deleted, or the offset expired), and records came since. Under `latest`
+/// the engine started at the end of the log and never read them. It goes on
+/// from the ledger. Under `earliest` it reads the log from its start, which is
+/// what deleting the group asks for.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_restart_without_the_groups_offset_skips_nothing() {
+    use rdkafka::admin::{AdminClient, AdminOptions};
+    for (reset, copies) in [("latest", 1), ("earliest", 2)] {
+        let topic = fresh_topic_name("group_gone");
+        let _topic = create_topic_of(&topic, 1).await;
+        fill(&topic, &[20]);
+        let id = id_of(&topic).await;
+        let group = unique_group("group-gone");
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+        archive_all_of(&mut engine, &id, &[20]).await;
+        drop(engine);
+        assert_eq!(group_offset(&topic, &group), 20, "precondition");
+
+        let admin: AdminClient<_> = build_client_config(&kafka_cfg(&bootstrap(), &group))
+            .unwrap()
+            .create()
+            .unwrap();
+        let deleted = admin.delete_groups(&[&group], &AdminOptions::new()).await;
+        assert!(deleted.expect("delete_groups")[0].is_ok());
+        assert_eq!(group_offset_if_any(&topic, &group), None, "precondition");
+        fill(&topic, &[30]);
+
+        let mut engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+        archive_all_of(&mut engine, &id, &[50]).await;
+        let archived = archived_of(&engine, &id).await;
+        for (offset, n) in &archived[&0] {
+            let expected = if *offset < 20 { copies } else { 1 };
+            assert_eq!(*n, expected, "{reset}, offset {offset}: {archived:?}");
+        }
+        if reset == "earliest" {
+            continue;
+        }
+
+        // Whoever wants the end of the log takes a group that was never used.
+        drop(engine);
+        let group = unique_group("never-used");
+        let mut engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+        for _ in 0..8 {
+            engine.process_once(SOURCE).await.expect("a pass");
+        }
+        assert_eq!(archived_of(&engine, &id).await, archived, "nothing old");
+        fill(&topic, &[5]);
+        archive_all_of(&mut engine, &id, &[55]).await;
+        let archived = archived_of(&engine, &id).await;
+        assert!(archived[&0].values().all(|n| *n == 1), "{archived:?}");
+    }
+}
+
+/// #727: a topic is recreated while the engine is down, its group's offset goes
+/// with it, and the ledger's rows have no topic id. The new log is far shorter
+/// than the ledger's position. Under `latest` the engine must not start at the
+/// new log's end, and a range whose upload fails must be read again.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_restart_with_a_ledger_past_the_end_of_the_log_skips_nothing() {
+    for reset in ["latest", "earliest"] {
+        let topic = fresh_topic_name("ledger_past");
+        let _topic = create_topic_of(&topic, 1).await;
+        fill(&topic, &[50]);
+        let id = id_of(&topic).await;
+        let group = unique_group("ledger-past");
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+        let (store, end) = (&*engine.store, 4_999_999);
+        ledger_batch(store, "of-the-old-topic", &topic, &group, (0, end), true).await;
+        drop(engine);
+
+        let mut engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+        let throttled = vtop_upload::MockBackend::new().with_throttled_manifest_puts(1);
+        let throttled = std::sync::Arc::new(throttled);
+        let (start, end, _) = fail_first_window(&mut engine, &throttled).await;
+        assert_eq!((start, end), (0, 9), "{reset}");
+        archive_all_of(&mut engine, &id, &[50]).await;
+        fill(&topic, &[10]);
+        archive_all_of(&mut engine, &id, &[60]).await;
+        let archived = archived_of(&engine, &id).await;
+        assert!(
+            archived[&0].values().all(|n| *n == 1),
+            "{reset}: {archived:?}"
+        );
+        assert_eq!(group_offset(&topic, &group), 60, "{reset}: committed");
+    }
+}
+
+/// #727: the engine dies while a recreated topic is only partly read again,
+/// with a low window failed and higher ones of the same partition archived.
+/// The restart must not go on above the ones that are not: also when the
+/// topic was deleted and recreated once more in the meantime.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_restart_while_a_recreated_topic_is_read_again_skips_nothing() {
+    for once_more in [false, true] {
+        let topic = fresh_topic_name("recreated_twice");
+        let old = create_topic_of(&topic, 2).await;
+        fill(&topic, &[20, 20]);
+        let old_id = id_of(&topic).await;
+        let group = unique_group("recreated-twice");
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+        archive_all_of(&mut engine, &old_id, &[20, 20]).await;
+
+        let new = recreate_topic(&topic, old, &[60, 60]).await;
+        let new_id = id_of(&topic).await;
+        // Every third manifest is refused from here on, so windows settle
+        // out of order, until a part of the new topic is archived.
+        let flaky = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+        let mut passes = 0;
+        loop {
+            engine.backend = if passes % 3 == 0 {
+                std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1))
+            } else {
+                flaky.clone()
+            };
+            passes += 1;
+            if let Err(e) = engine.process_once(SOURCE).await {
+                eprintln!("a pass failed: {e}");
+            }
+            let archived = archived_of(&engine, &new_id).await;
+            if archived.values().map(|p| p.len()).sum::<usize>() >= 20 {
+                assert!(
+                    archived.values().map(|p| p.len()).sum::<usize>() < 120,
+                    "precondition: only a part of the new topic is archived"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "nothing of the new topic (id {new_id}) is read from its beginning; archived \
+                 are {:?}",
+                all_archived(&engine).await
+            );
+        }
+        // Dropped as it stands: nothing is flushed or handed over.
+        drop(engine);
+
+        let (records, id, _last) = if once_more {
+            let last = recreate_topic(&topic, new, &[70, 15]).await;
+            (vec![70, 15], id_of(&topic).await, last)
+        } else {
+            (vec![60, 60], new_id, new)
+        };
+        let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+        archive_all_of(&mut engine, &id, &records).await;
+    }
+}
+
 // ---- #624: VERIFIED rows the running engine settles without a restart ------
 
 /// The group's committed offset for partition 0 of `topic`, or `None` while
@@ -2337,6 +2725,9 @@ impl vtop_adapters::SourceAdapter for FailingCommits {
     }
     fn committed_through(&self, marker: &ProgressMarker) -> Option<i128> {
         self.inner.committed_through(marker)
+    }
+    fn source_replaced(&self, marker: &ProgressMarker) -> bool {
+        self.inner.source_replaced(marker)
     }
     fn source_type(&self) -> vtop_core::types::SourceType {
         self.inner.source_type()

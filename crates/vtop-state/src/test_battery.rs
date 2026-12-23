@@ -91,6 +91,7 @@ pub async fn run_all(store: &dyn StateStore) {
     a_kafka_range_committed_below_a_newer_one_never_lowers_the_resume_point(store).await;
     a_recreated_topic_resumes_from_its_own_incarnation(store).await;
     rows_with_no_topic_id_are_never_compared_with_rows_of_a_known_one(store).await;
+    the_first_committed_offset_is_answered_for_each_topic_id(store).await;
     the_newest_rows_own_end_is_carried_when_it_ends_below_an_older_row_of_its_id(store).await;
     a_truncated_log_under_one_topic_id_falls_back_to_the_newest_row(store).await;
     claims_respect_live_leases_and_take_over_expired_ones(store).await;
@@ -1251,6 +1252,16 @@ async fn commit_kafka_row(store: &dyn StateStore, rec: &BatchRecord) {
     }
 }
 
+/// `answer` as far as a restart resumes by it. A prune keeps that and may move
+/// `first_start`, which
+/// [`the_first_committed_offset_is_answered_for_each_topic_id`] checks.
+fn resume_only(answer: CommittedKafkaOffset) -> CommittedKafkaOffset {
+    CommittedKafkaOffset {
+        first_start: None,
+        ..answer
+    }
+}
+
 /// The ledger's resume answers for one partition of group "g" of `topic`,
 /// sorted by topic id (no id first).
 async fn kafka_answers(
@@ -1264,6 +1275,7 @@ async fn kafka_answers(
         .unwrap()
         .into_iter()
         .filter(|o| o.topic == topic && o.partition == partition && o.consumer_group == "g")
+        .map(resume_only)
         .collect();
     answers.sort_by(|a, b| a.topic_id.cmp(&b.topic_id));
     answers
@@ -1283,6 +1295,7 @@ fn kafka_answer(
         topic_id: topic_id.map(str::to_owned),
         end_offset: end,
         newest_end,
+        first_start: None,
         passed_over: None,
     }
 }
@@ -1346,6 +1359,7 @@ async fn committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_
         .unwrap()
         .into_iter()
         .filter(|o| o.topic == topic)
+        .map(resume_only)
         .collect();
     got.sort_by(|a, b| (a.partition, &a.consumer_group).cmp(&(b.partition, &b.consumer_group)));
     let want = |partition: i32, group: &str, end: i64| CommittedKafkaOffset {
@@ -1355,6 +1369,7 @@ async fn committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_
         topic_id: None,
         end_offset: end,
         newest_end: Some(end),
+        first_start: None,
         passed_over: None,
     };
     assert_eq!(
@@ -1533,6 +1548,37 @@ async fn the_newest_rows_own_end_is_carried_when_it_ends_below_an_older_row_of_i
         kafka_answers(store, topic, 0).await,
         vec![kafka_answer(topic, 0, Some("inc-old"), 500, Some(7))],
         "the answer of the id is its highest end, and it carries the newest row's own end"
+    );
+}
+
+/// Where the committed ranges of each incarnation begin: a recreated topic
+/// whose own ranges begin where the old one's end was not read from its
+/// beginning. The lowest start the ledger holds, whatever the order the rows
+/// were written in, and per topic id.
+async fn the_first_committed_offset_is_answered_for_each_topic_id(store: &dyn StateStore) {
+    let topic = "kafka_first_start";
+    for (id, topic_id, range, at) in [
+        ("fs-old", "inc-old", (0, 19), "2030-04-01T00:00:01Z"),
+        ("fs-new-2", "inc-new", (30, 39), "2030-04-01T00:00:02Z"),
+        ("fs-new-1", "inc-new", (20, 29), "2030-04-01T00:00:03Z"),
+    ] {
+        commit_kafka_row(store, &kafka_row(topic, 0, Some(topic_id), id, range, at)).await;
+    }
+    let mut starts: Vec<(Option<String>, Option<i64>)> = store
+        .committed_kafka_offsets()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.topic == topic)
+        .map(|o| (o.topic_id, o.first_start))
+        .collect();
+    starts.sort();
+    assert_eq!(
+        starts,
+        vec![
+            (Some("inc-new".to_owned()), Some(20)),
+            (Some("inc-old".to_owned()), Some(0)),
+        ]
     );
 }
 
@@ -2834,7 +2880,13 @@ async fn prune_preserves_cursor_seeds_and_bounds_deletion(store: &dyn StateStore
         }
     }
     let kafka_offsets = || async {
-        let mut offsets = store.committed_kafka_offsets().await.unwrap();
+        let mut offsets: Vec<CommittedKafkaOffset> = store
+            .committed_kafka_offsets()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(resume_only)
+            .collect();
         offsets.sort_by(|a, b| {
             (&a.topic, a.partition, &a.consumer_group, &a.topic_id).cmp(&(
                 &b.topic,

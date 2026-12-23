@@ -3139,6 +3139,20 @@ impl PendingBuffer {
                     ..
                 },
             ) => end_id == start_id,
+            // One of them names no id. Within one log a later read starts
+            // higher; a lower start is another log's.
+            (
+                ProgressMarker::Kafka {
+                    topic_id: end_id,
+                    end_offset,
+                    ..
+                },
+                ProgressMarker::Kafka {
+                    topic_id: start_id,
+                    start_offset,
+                    ..
+                },
+            ) => end_id == start_id || start_offset > end_offset,
             _ => true,
         }
     }
@@ -4725,7 +4739,10 @@ impl Engine {
                 return false;
             }
         };
+        // Nothing below a range of a recreated topic is read again, so it has
+        // nothing to wait for.
         if row.held_back
+            && !adapter.source_replaced(&rec.progress_end)
             && !held_row_may_settle(
                 adapter.committed_through(&rec.progress_end),
                 row.committed_at_hold,
@@ -5919,11 +5936,14 @@ impl Engine {
             // file keeps its own rewind, since the old content's rewind is
             // refused once its bytes are gone (review of #891).
             let unit = queue[i].unit.clone();
-            let content = queue[i].window.start.content_fingerprint().cloned();
+            let content = generation_of(&queue[i].window.start);
             let failed_at = start_position(&queue[i].window.start);
             for later in queue.iter_mut().skip(i + 1) {
                 if later.unit == unit
-                    && !proven_other(content.as_ref(), later.window.start.content_fingerprint())
+                    && !proven_other(
+                        content.as_ref(),
+                        generation_of(&later.window.start).as_ref(),
+                    )
                 {
                     // Recorded once, when first superseded: its re-read is
                     // cut where it was and sealed at its instant, so if it
@@ -6067,14 +6087,14 @@ impl Engine {
         // clamped to that commit, so it was never archived. The rewind to the
         // lowest start re-reads the higher windows too.
         let (rewinds, covered) = lowest_rewind_per_unit(rewinds);
-        let mut refused_units = std::collections::HashSet::new();
+        let mut refused_units: Vec<&ProgressMarker> = Vec::new();
         for (at, (marker, result)) in rewinds
             .iter()
             .zip(adapter.replay_from_markers(&rewinds).await)
             .enumerate()
         {
             if result.is_err() {
-                refused_units.insert(unit_key(marker));
+                refused_units.push(marker);
             }
             match result {
                 Ok(()) => {
@@ -6113,7 +6133,10 @@ impl Engine {
         // The windows read again above a failed one, recorded only where the
         // rewind landed: a refused rewind re-reads none of them.
         for window in read_again {
-            if !refused_units.contains(&unit_key(&window.start)) {
+            if !refused_units.iter().any(|refused| {
+                unit_key(refused) == unit_key(&window.start)
+                    && !other_topic_incarnation(refused, &window.start)
+            }) {
                 self.recorded.remember(window.clone());
                 handed_back.push(window);
             }
@@ -6152,7 +6175,11 @@ impl Engine {
             let Some(first) = buf.batcher.first_marker() else {
                 return true;
             };
-            let above = unit_key(first) == unit && start_position(first) >= from;
+            // Of the same log only: a recreated topic's records are not read
+            // again by a rewind in the old one, nor the other way round.
+            let above = unit_key(first) == unit
+                && start_position(first) >= from
+                && !other_topic_incarnation(first, rewound);
             if above {
                 tracing::debug!(
                     source = %buf.source.source_name,
@@ -6275,6 +6302,7 @@ impl Engine {
                 "the source read past the recorded end".to_owned(),
             ));
         }
+        self.forget_replaced_windows(&*adapter, source_type);
         for (source, partition, start, end, why) in gone {
             for buf in self.pending.values_mut() {
                 // A topic's partitions are buffered apart and can rebuild
@@ -6300,6 +6328,28 @@ impl Engine {
                     suppressed,
                 );
             }
+        }
+    }
+
+    /// Forget the windows handed back to a topic that was recreated before it
+    /// read them again: nothing rebuilds them any more. Each is reported and
+    /// counted as a refused replay, but for one that is held VERIFIED, which
+    /// is archived and settles by itself.
+    fn forget_replaced_windows(&mut self, adapter: &dyn SourceAdapter, source_type: &SourceType) {
+        let replaced = self
+            .recorded
+            .take_where(|window| adapter.source_replaced(&window.start));
+        for window in replaced.iter().filter(|window| !window.above_replay) {
+            self.count_refused_replay(source_type, &window.start);
+            tracing::error!(
+                source_type = %source_type,
+                source = window.source(),
+                range = %window.range(),
+                "a failed range of {} was to be read again, and its topic was deleted and \
+                 recreated first. It is gone with the old topic, unless it was read shortly \
+                 after that: it is then of the new topic, which is read from its beginning",
+                window.source()
+            );
         }
     }
 
@@ -6722,6 +6772,13 @@ impl Engine {
                     verified.push((rec, recheck));
                 }
                 RecoveryAction::None => spans::decide(&row, "none"),
+                _ if self.source_replaced(&rec) => {
+                    // Its topic was deleted and recreated: no start can read
+                    // the range again, so it is reported once and retired,
+                    // not refused at every start.
+                    self.retire_replaced(&rec, &mut summary).await;
+                    spans::decide(&row, "source_replaced");
+                }
                 _ if self.committed_past(&rec) => {
                     // Its source has committed past it (#567): a rewind would
                     // land at or above its end and read nothing again, so
@@ -6913,7 +6970,7 @@ impl Engine {
         // rewinds for it (#639).
         for (rec, recheck) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
-            if rewinds.holds_back(&rec.progress_start) {
+            if rewinds.holds_back(&rec.progress_start) && !self.source_replaced(&rec) {
                 spans::decide(&commit_span, "held_back");
                 tracing::warn!(
                     batch_id = %rec.batch_id,
@@ -7120,6 +7177,54 @@ impl Engine {
                 .committed_through(marker)
                 .is_some_and(|committed| committed >= range_end)
         })
+    }
+
+    /// Whether what `rec` was read from was replaced since, so that nothing
+    /// of its range can be read again ([`SourceAdapter::source_replaced`]).
+    fn source_replaced(&self, rec: &BatchRecord) -> bool {
+        self.adapters
+            .get(&rec.source_type)
+            .is_some_and(|adapter| adapter.source_replaced(&rec.progress_end))
+    }
+
+    /// Retire a range that was not archived and is gone with its source:
+    /// counted as a refused replay, reported, and SUPERSEDED, which
+    /// `vtopctl audit-coverage` judges as a failed range. A failed write
+    /// leaves the row as it was, and the next start reports it again.
+    async fn retire_replaced(&self, rec: &BatchRecord, summary: &mut RecoverySummary) {
+        self.count_refused_replay(&rec.source_type, &rec.progress_start);
+        summary.not_handed_back.push(rec.source_type.clone());
+        let range = ProgressMarker::spanning(&rec.progress_start, &rec.progress_end).range_token();
+        tracing::error!(
+            batch_id = %rec.batch_id,
+            source = %rec.source_name,
+            range = %range,
+            "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
+             recreated since. It is gone with the old topic, unless it was read shortly after \
+             that: it is then of the new topic, which is read from its beginning. It is retired, \
+             so this line is not repeated",
+            rec.batch_id,
+            rec.source_name,
+        );
+        match self.retire_superseded(rec).await {
+            Ok(()) => {
+                summary.superseded += 1;
+                if let Some(mx) = telemetry::metrics() {
+                    mx.batches_total
+                        .with_label_values(&[
+                            rec.tenant.as_str(),
+                            rec.source_type.as_str(),
+                            rec.format.extension(),
+                            BatchState::Superseded.as_str(),
+                        ])
+                        .inc();
+                }
+            }
+            Err(e) => {
+                tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not retire the range; the next start reports it again");
+                summary.still_pending += 1;
+            }
+        }
     }
 
     /// Retire a VERIFIED row whose manifest is from a newer release and whose
@@ -7521,6 +7626,12 @@ impl Engine {
                     newest_end: c.newest_end,
                 }
             }));
+            if let Some(cfg) = &self.config.sources.kafka {
+                let current = |topic: &str| k.topic_id_of(topic);
+                for topic in recreated_topics(&committed, &cfg.consumer_group, current) {
+                    topic.report();
+                }
+            }
         }
         warn_of_disagreements(&disagreements);
         Ok(())
@@ -8091,11 +8202,27 @@ pub(crate) fn proven_other(a: Option<&ContentFingerprint>, b: Option<&ContentFin
         .is_some_and(|(a, b)| a.same_content(b) == Some(false))
 }
 
+/// Which generation of its unit a marker was read from: the fingerprint of the
+/// file's first bytes, or the id of the Kafka topic. A topic deleted and
+/// created again keeps its name and numbers its offsets from zero, as a file
+/// replaced at the same inode does its bytes, so the two are told apart by one
+/// rule ([`proven_other`]): two ids are of the same length and differ, and a
+/// marker without an id proves nothing. No fingerprint has the length 0.
+pub(crate) fn generation_of(marker: &ProgressMarker) -> Option<ContentFingerprint> {
+    match marker {
+        ProgressMarker::Kafka { topic_id, .. } => topic_id.as_ref().map(|id| ContentFingerprint {
+            len: 0,
+            sha256: id.clone(),
+        }),
+        _ => marker.content_fingerprint().cloned(),
+    }
+}
+
 /// Which rewind a landing belongs to: the unit, and the content its marker
 /// carries when it carries one - distinct per generation of a unit (see
 /// [`RewindPlan`]).
 fn rewind_key(marker: &ProgressMarker) -> String {
-    match marker.content_fingerprint() {
+    match generation_of(marker) {
         Some(content) => format!("{}#{}:{}", unit_key(marker), content.len, content.sha256),
         None => unit_key(marker),
     }
@@ -8111,7 +8238,7 @@ struct PendingGroup {
 
 impl PendingGroup {
     fn is(&self, marker: &ProgressMarker) -> bool {
-        self.inode == marker_inode(marker) && self.content.as_ref() == marker.content_fingerprint()
+        self.inode == marker_inode(marker) && self.content == generation_of(marker)
     }
 
     /// Whether this group's content is proven to differ from `content`:
@@ -8131,7 +8258,7 @@ fn note_pending(groups: &mut HashMap<String, Vec<PendingGroup>>, start: &Progres
         Some(group) => group.lowest = group.lowest.min(position),
         None => groups.push(PendingGroup {
             inode: marker_inode(start),
-            content: start.content_fingerprint().cloned(),
+            content: generation_of(start),
             lowest: position,
         }),
     }
@@ -8176,7 +8303,8 @@ impl RewindPlan {
         let position = start_position(start);
         note_pending(&mut self.by_source, start);
         self.added += 1;
-        let content = start.content_fingerprint();
+        let content = generation_of(start);
+        let content = content.as_ref();
         let generations = self.lowest.entry(unit_key(start)).or_default();
         match generations
             .iter_mut()
@@ -8292,7 +8420,8 @@ impl RewindPlan {
     /// re-read, with the same inode and content rules.
     fn holds_back(&self, start: &ProgressMarker) -> bool {
         let from = start_position(start);
-        let content = start.content_fingerprint();
+        let content = generation_of(start);
+        let content = content.as_ref();
         [&self.by_source, &self.held].into_iter().any(|pending| {
             lowest_pending_below(pending, start, from, |group| group.proven_other(content))
                 .is_some()
@@ -8594,7 +8723,7 @@ fn is_committed_copy(rec: &BatchRecord, row: &BatchRecord) -> bool {
 /// Whether two Kafka markers are proven to be of different incarnations of
 /// their topic: both carry a topic id, and the ids differ. A marker without
 /// one (written before the id was recorded) proves nothing.
-fn other_topic_incarnation(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+pub(crate) fn other_topic_incarnation(a: &ProgressMarker, b: &ProgressMarker) -> bool {
     match (a, b) {
         (
             ProgressMarker::Kafka {
@@ -8641,7 +8770,7 @@ fn lowest_rewind_per_unit(
     let mut covered = Vec::new();
     for marker in rewinds {
         let unit = unit_key(&marker);
-        let content = marker.content_fingerprint().cloned();
+        let content = generation_of(&marker);
         let generation = (0..lowest.len()).find(|&i| {
             unit_key(&lowest[i]) == unit
                 && !contents[i]
@@ -8784,6 +8913,98 @@ fn source_for_marker(requested: &DiscoveredSource, marker: &ProgressMarker) -> D
         }
         _ => requested.clone(),
     }
+}
+
+/// A topic the ledger holds committed ranges of under several ids, the current
+/// one among them: it was deleted and recreated, and archived again since.
+#[cfg(feature = "kafka")]
+#[derive(Debug, PartialEq, Eq)]
+struct RecreatedTopic {
+    topic: String,
+    id: String,
+    /// The partitions whose ranges of the current id begin exactly where
+    /// those of another id end, with that offset. A release that did not
+    /// start a recreated topic from its beginning leaves this: the records
+    /// below it were skipped, or are recorded under the old id.
+    skipped: Vec<(i32, i64)>,
+}
+
+#[cfg(feature = "kafka")]
+impl RecreatedTopic {
+    /// Once per start and topic, however many partitions it has.
+    fn report(&self) {
+        let Self { topic, id, skipped } = self;
+        if skipped.is_empty() {
+            tracing::info!(
+                topic,
+                topic_id = %id,
+                "the ledger holds ranges of the kafka topic {topic} from before it was deleted \
+                 and recreated; the new topic resumes by its own. Nothing to do"
+            );
+            return;
+        }
+        const NAMED: usize = 20;
+        let named: Vec<String> = skipped
+            .iter()
+            .take(NAMED)
+            .map(|(partition, end)| format!("{partition}: 0..{end}"))
+            .collect();
+        tracing::warn!(
+            topic,
+            topic_id = %id,
+            partitions = skipped.len(),
+            ranges = %named.join(", "),
+            "records of the kafka topic {topic} are probably missing from the archive. It was \
+             deleted and recreated, and an earlier release went on in the new topic where it \
+             stood in the old one: the ledger has nothing of the new topic below these offsets \
+             (partition: range; the first {NAMED} partitions). A restart does not read them. \
+             While the topic still holds them, read it once with a second engine: see \
+             VtopKafkaTopicRecreated in the runbooks. This line stays after that, because the \
+             second engine has its own ledger"
+        );
+    }
+}
+
+/// The topics of `group` in `committed` that were recreated and have ranges of
+/// their current id, given by `current`.
+#[cfg(feature = "kafka")]
+fn recreated_topics(
+    committed: &[vtop_state::CommittedKafkaOffset],
+    group: &str,
+    current: impl Fn(&str) -> Option<String>,
+) -> Vec<RecreatedTopic> {
+    let mut of_topic: std::collections::BTreeMap<&str, Vec<&vtop_state::CommittedKafkaOffset>> =
+        std::collections::BTreeMap::new();
+    for row in committed.iter().filter(|c| c.consumer_group == group) {
+        of_topic.entry(row.topic.as_str()).or_default().push(row);
+    }
+    let mut found = Vec::new();
+    for (topic, rows) in of_topic {
+        let Some(id) = current(topic) else { continue };
+        let (now, before): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .filter(|row| row.topic_id.is_some())
+            .partition(|row| row.topic_id.as_deref() == Some(id.as_str()));
+        if now.is_empty() || before.is_empty() {
+            continue;
+        }
+        let mut skipped: Vec<(i32, i64)> = now
+            .iter()
+            .filter_map(|row| Some((row.partition, row.first_start.filter(|start| *start > 0)?)))
+            .filter(|(partition, start)| {
+                before
+                    .iter()
+                    .any(|old| old.partition == *partition && old.end_offset + 1 == *start)
+            })
+            .collect();
+        skipped.sort_unstable();
+        found.push(RecreatedTopic {
+            topic: topic.to_owned(),
+            id,
+            skipped,
+        });
+    }
+    found
 }
 
 /// Seed the cursor of a path from the files that have lived there, the newest
@@ -12983,6 +13204,103 @@ mod tests {
         let (lowest, covered) = lowest_rewind_per_unit(vec![k(0, 40), k(1, 5), k(0, 30), k(0, 50)]);
         assert_eq!(lowest, vec![k(0, 30), k(1, 5)]);
         assert_eq!(covered, vec![(0, k(0, 40)), (0, k(0, 50))]);
+    }
+
+    fn kafka_range(id: Option<&str>, start: i64, end: i64) -> ProgressMarker {
+        ProgressMarker::Kafka {
+            topic: "t".into(),
+            partition: 0,
+            start_offset: start,
+            end_offset: end,
+            consumer_group: "g".into(),
+            topic_id: id.map(str::to_owned),
+        }
+    }
+
+    /// The ranges of a deleted topic and of the one created in its place are
+    /// two units: the old one's rewind is refused, and one rewind for both
+    /// would go to the wrong offset or be refused with it.
+    #[test]
+    fn a_recreated_topic_has_a_rewind_of_its_own() {
+        let old = |start| kafka_range(Some("old"), start, start + 9);
+        let new = |start| kafka_range(Some("new"), start, start + 9);
+        let (lowest, covered) =
+            lowest_rewind_per_unit(vec![old(40), new(20), old(30), new(10), new(50)]);
+        assert_eq!(lowest, vec![old(30), new(10)]);
+        assert_eq!(covered.len(), 3, "{covered:?}");
+
+        let mut plan = RewindPlan::default();
+        plan.add(&old(0));
+        assert_eq!(plan.markers(), vec![old(0)]);
+        assert!(
+            !plan.holds_back(&new(10)),
+            "nothing below the new topic's range is read again"
+        );
+        assert!(plan.holds_back(&old(10)));
+        assert!(
+            plan.holds_back(&kafka_range(None, 10, 19)),
+            "a range without an id can be the old topic's"
+        );
+    }
+
+    #[cfg(feature = "kafka")]
+    fn committed_kafka(
+        topic: &str,
+        partition: i32,
+        id: Option<&str>,
+        (first_start, end_offset): (i64, i64),
+    ) -> vtop_state::CommittedKafkaOffset {
+        vtop_state::CommittedKafkaOffset {
+            topic: topic.into(),
+            partition,
+            consumer_group: "g".into(),
+            topic_id: id.map(str::to_owned),
+            end_offset,
+            newest_end: Some(end_offset),
+            first_start: Some(first_start),
+            passed_over: None,
+        }
+    }
+
+    /// What a start says about a topic the ledger holds under two ids: that
+    /// records are probably missing only where the new topic's ranges begin
+    /// exactly where the old one's end. Retention, or a consumer that began
+    /// later, leaves another offset and proves nothing.
+    #[cfg(feature = "kafka")]
+    #[test]
+    fn a_ledger_with_a_skipped_beginning_is_named_and_another_is_not() {
+        let row = committed_kafka;
+        let ledger = [
+            row("skipped", 0, Some("old"), (0, 59)),
+            row("skipped", 0, Some("new"), (60, 79)),
+            row("skipped", 1, Some("old"), (0, 9)),
+            row("skipped", 1, Some("new"), (0, 79)),
+            row("whole", 0, Some("old"), (0, 59)),
+            row("whole", 0, Some("new"), (0, 99)),
+            row("expired", 0, Some("old"), (0, 59)),
+            row("expired", 0, Some("new"), (70, 99)),
+            row("once", 0, Some("new"), (5, 99)),
+            row("unread", 0, Some("old"), (0, 59)),
+            row("legacy", 0, None, (0, 59)),
+            row("legacy", 0, Some("new"), (60, 99)),
+            row("unknown", 0, Some("old"), (0, 59)),
+            row("unknown", 0, Some("new"), (60, 99)),
+        ];
+        let current = |topic: &str| (topic != "unknown").then(|| "new".to_string());
+        let found = recreated_topics(&ledger, "g", current);
+        let named: Vec<(&str, &[(i32, i64)])> = found
+            .iter()
+            .map(|t| (t.topic.as_str(), t.skipped.as_slice()))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("expired", &[][..]),
+                ("skipped", &[(0, 60)][..]),
+                ("whole", &[][..]),
+            ]
+        );
+        assert!(recreated_topics(&ledger, "another", current).is_empty());
     }
 
     /// Every committed file batch as (inode, start byte, end byte, records).
@@ -17283,6 +17601,10 @@ mod tests {
             !buf.continues(&kafka(Some("new"), 5, 5)),
             "another incarnation of the topic"
         );
+        assert!(
+            !buf.continues(&kafka(None, 0, 0)),
+            "within one log a later read starts higher"
+        );
     }
 
     /// A stop request fed by the test instead of the process's signals, so
@@ -18927,6 +19249,8 @@ mod tests {
         next: i64,
         /// One past the highest committed offset.
         committed: i64,
+        /// The topic was deleted and recreated since every range was read.
+        replaced: bool,
     }
 
     impl LedgerFrontierPartition {
@@ -18954,6 +19278,7 @@ mod tests {
                 log_end,
                 next: committed,
                 committed,
+                replaced: false,
             }
         }
     }
@@ -19010,11 +19335,17 @@ mod tests {
             let ProgressMarker::Kafka { start_offset, .. } = marker else {
                 return Err(VtopError::Source("not a kafka marker".into()));
             };
+            if self.replaced {
+                return Err(VtopError::Source("the topic was recreated".into()));
+            }
             self.next = (*start_offset).max(self.committed);
             Ok(())
         }
         fn read_position(&self, _marker: &ProgressMarker) -> Option<i128> {
             Some(i128::from(self.next))
+        }
+        fn source_replaced(&self, _marker: &ProgressMarker) -> bool {
+            self.replaced
         }
         fn source_type(&self) -> SourceType {
             SourceType::Kafka
@@ -19106,6 +19437,186 @@ mod tests {
             BatchState::SourceCommitted,
             "the hold on offset 1 is released once offset 0 is archived"
         );
+    }
+
+    /// A start after the topic was deleted and recreated: the range that was
+    /// not archived is gone, so it is reported once and retired, and the
+    /// verified one above it does not wait for its re-read. Neither is met
+    /// again at the next start.
+    #[tokio::test]
+    async fn the_ranges_of_a_deleted_topic_are_finished_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let backend = Arc::new(vtop_upload::MockBackend::new());
+        let log_end = Arc::new(std::sync::atomic::AtomicI64::new(1)); // A: offset 0
+        let engine = |work: &str, replaced: bool| {
+            let mut cfg = file_config(
+                dir.path().join(work).to_str().unwrap(),
+                &url,
+                Vec::new(),
+                "mock",
+            );
+            cfg.batching.max_batch_age_seconds = 3_600;
+            cfg.sources.file = None;
+            let backend = backend.clone();
+            let log_end = log_end.clone();
+            async move {
+                let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                    .await
+                    .unwrap();
+                engine.backend = backend;
+                let mut partition =
+                    LedgerFrontierPartition::seeded(engine.store.as_ref(), log_end).await;
+                partition.replaced = replaced;
+                engine
+                    .adapters
+                    .insert(SourceType::Kafka, Box::new(partition));
+                engine
+            }
+        };
+        let mut first = engine("work-1", false).await;
+        leave_a_lower_range_and_a_verified_one_above_it(
+            &mut first,
+            SourceType::Kafka,
+            LostDecision::DecisionFailed,
+            || log_end.store(2, std::sync::atomic::Ordering::SeqCst), // B: offset 1
+        )
+        .await;
+        drop(first);
+
+        let mut second = engine("work-2", true).await;
+        let summary = second.recover().await.unwrap();
+        assert_eq!(
+            (
+                summary.superseded,
+                summary.committed,
+                summary.replay_required
+            ),
+            (1, 1, 0),
+            "{summary:?}"
+        );
+        assert_eq!(
+            summary.not_handed_back,
+            vec![SourceType::Kafka],
+            "the lost range is reported"
+        );
+        assert_eq!(row_at(&second, 0).await.state, BatchState::Superseded);
+        assert_eq!(row_at(&second, 1).await.state, BatchState::SourceCommitted);
+        drop(second);
+
+        let mut third = engine("work-3", true).await;
+        let summary = third.recover().await.unwrap();
+        assert_eq!(
+            (summary.superseded, summary.not_handed_back.len()),
+            (0, 0),
+            "said once: {summary:?}"
+        );
+    }
+
+    /// A topic whose id changed while a window of the old one was in flight:
+    /// hands out the reads it was given and refuses to rewind in the old one.
+    struct RecreatedInFlight {
+        reads: Vec<ReadResult>,
+        committed: Arc<std::sync::Mutex<Vec<ProgressMarker>>>,
+    }
+
+    impl RecreatedInFlight {
+        fn is_old(marker: &ProgressMarker) -> bool {
+            matches!(marker, ProgressMarker::Kafka { topic_id: Some(id), .. } if id == "old")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for RecreatedInFlight {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            Ok(vec![DiscoveredSource {
+                source_type: SourceType::Kafka,
+                source_name: "t".into(),
+                format: vtop_core::types::TelemetryFormat::Raw,
+            }])
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            _source: &DiscoveredSource,
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            Ok(std::mem::take(&mut self.reads))
+        }
+        async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            self.committed.lock().unwrap().push(marker.clone());
+            Ok(())
+        }
+        async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if Self::is_old(marker) {
+                return Err(VtopError::Source("the topic was recreated".into()));
+            }
+            Ok(())
+        }
+        fn source_replaced(&self, marker: &ProgressMarker) -> bool {
+            Self::is_old(marker)
+        }
+        fn source_type(&self) -> SourceType {
+            SourceType::Kafka
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A window of the old topic fails while one of the new topic, at higher
+    /// offsets, is in flight behind it. The new one is not the old one's
+    /// follower: superseded by it, it would wait for a re-read the refused
+    /// rewind never makes, and its records would be lost.
+    #[tokio::test]
+    async fn a_failed_window_of_the_old_topic_does_not_supersede_one_of_the_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            Vec::new(),
+            "mock",
+        );
+        cfg.batching.max_batch_age_seconds = 3_600;
+        cfg.sources.file = None;
+        // One at a time, in the order they were read: the fault below is the
+        // old topic's.
+        cfg.batching.max_concurrent_batches = 1;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+        let read = |id: &str, start: i64, end: i64| ReadResult {
+            records: (start..=end)
+                .map(|n| format!("{id}{n}").into_bytes())
+                .collect(),
+            progress_start: kafka_range(Some(id), start, start),
+            progress_end: kafka_range(Some(id), start, end),
+            first_timestamp: None,
+            last_timestamp: None,
+            verbatim: false,
+        };
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        engine.adapters.insert(
+            SourceType::Kafka,
+            Box::new(RecreatedInFlight {
+                reads: vec![read("old", 5, 9), read("new", 10, 14)],
+                committed: committed.clone(),
+            }),
+        );
+        for _ in 0..5 {
+            let _ = engine.run_source(SourceType::Kafka, true).await;
+        }
+        let old = row_at(&engine, 5).await;
+        let new = row_at(&engine, 10).await;
+        assert_ne!(old.state, BatchState::SourceCommitted, "{old:?}");
+        assert_eq!(new.state, BatchState::SourceCommitted, "{new:?}");
+        assert_eq!(
+            *committed.lock().unwrap(),
+            vec![kafka_range(Some("new"), 10, 14)]
+        );
+        assert!(engine.recorded.is_empty(), "nothing waits for a re-read");
     }
 
     /// #782: a rewind that starts above a HELD start of the same unit is
