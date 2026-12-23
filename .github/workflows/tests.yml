@@ -1,0 +1,58 @@
+name: spool pass tests (throwaway)
+on:
+  push:
+    branches: ["bench/736-try-spool", "bench/736-try-spool-main"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  tests:
+    name: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [after, faults]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Format and clippy
+        if: matrix.engine == 'after'
+        run: |
+          cargo fmt --all --check
+          cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+      - name: Test
+        if: (success() || failure()) && matrix.engine == 'after'
+        run: cargo test -p vtop-adapters -p vtop-cli --locked --no-fail-fast
+      # Every fault must turn at least one of the new tests red.
+      - name: Planted faults
+        if: matrix.engine == 'faults'
+        run: |
+          set +e -uo pipefail
+          missed=0
+          for fault in $(python3 faults.py); do
+            echo "::group::$fault"
+            git checkout -q crates; python3 faults.py "$fault" || exit 1
+            { cargo test -p vtop-adapters --lib --locked --no-fail-fast -- syslog_spool a_file_that_is_gone
+              cargo test -p vtop-cli --lib --locked --no-fail-fast -- over_spools over_files
+              [[ "$fault" != left-behind* && "$fault" != more-* && "$fault" != engine-* ]] ||
+                cargo test -p vtop-cli --test process_once_backlog --locked --no-fail-fast; } > out.txt 2>&1
+            grep -E '^error|test result|FAILED|timed out' out.txt
+            echo "::endgroup::"
+            if grep -q '^error\[' out.txt; then echo "$fault: DOES NOT BUILD"; missed=1
+            elif grep -q '\.\.\. FAILED' out.txt; then
+              echo "$fault: seen by $(grep -E '\.\.\. FAILED' out.txt | sed 's/^test //; s/ \.\.\. FAILED//' | sort -u | tr '\n' ' ')"
+            else echo "$fault: NOT SEEN"; missed=1; fi
+          done | tee summary.txt
+          echo; echo SUMMARY; grep -E ': (seen by|NOT SEEN|DOES NOT)' summary.txt
+          ! grep -qE 'NOT SEEN|DOES NOT' summary.txt
