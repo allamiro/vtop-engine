@@ -1139,7 +1139,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .clone()
                 .unwrap_or_else(|| crate::coverage::default_digest_dir(&cfg));
             // Read-only construction: an audit may run beside a live engine.
-            let engine = Engine::new(cfg, streams).await?;
+            let engine = Engine::new_on_existing_ledger(cfg, streams).await?;
             let (mut report, storage) = crate::coverage::audit_ledger(
                 engine.store.as_ref(),
                 &digest_dir,
@@ -1232,7 +1232,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .min(crate::scrub::LEDGER_PATIENCE);
                 // Read-only construction, as for audit-coverage: a scrub may run
                 // beside a live engine.
-                let engine = Engine::new(cfg, streams).await?;
+                let engine = Engine::new_on_existing_ledger(cfg, streams).await?;
                 let batches =
                     crate::scrub::CommittedBatches::read(engine.store.as_ref(), &digest_dir)
                         .await?
@@ -1449,6 +1449,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 command: "prune-ledger",
                 keyring: crate::audit::ledger_keyring(&cfg, "prune-ledger")?,
             };
+            // Before the audit chain gets a row: none starts in a new ledger.
+            crate::engine::require_ledger_file(&state_store)?;
             // The configured bound, as the engine uses (review of #568).
             let store = crate::engine::connect_configured_store(&cfg, &state_store).await?;
             let cutoff = (chrono::Utc::now() - chrono::Duration::days(i64::from(*older_than_days)))

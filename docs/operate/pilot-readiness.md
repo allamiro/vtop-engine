@@ -204,7 +204,9 @@ startup, so it can only understate the total.
 
 ## Day 0: the baseline
 
-Run these on the day the pilot starts, keep the outputs, and note the time.
+Run these on the day the pilot starts, once the engine has started for the
+first time: its first start creates the SQLite ledger that they read. Keep the
+outputs, and note the time.
 The report compares the last day with them.
 
 - [ ] `vtopctl --version`.

@@ -183,7 +183,8 @@ When your plan asks for the stored bytes to be re-read and re-hashed:
   egress below.
 
 A schedule that walks the whole archive about once a month and keeps every
-result as a dated log:
+result as a dated log. Start it after the engine's first start: before that
+there is no SQLite ledger, and both checks exit 1.
 
 ```bash
 #!/bin/sh

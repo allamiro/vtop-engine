@@ -2,6 +2,7 @@
 //! what an operator and an auditor read is the binary's output, its log
 //! stream, the audit file and the state store's `audit_events` table.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use vtop_core::state_machine::BatchState;
@@ -437,6 +438,7 @@ async fn audit_verify_finds_an_edited_row() {
 async fn a_scrub_that_keeps_a_cursor_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path());
+    empty_ledger(dir.path()).await;
     let audit_log = dir.path().join("audit.jsonl");
     let cursor = dir.path().join("scrub.cursor");
     let out = vtopctl(
@@ -479,6 +481,146 @@ async fn a_scrub_that_keeps_a_cursor_is_recorded() {
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(records(&audit_log).len(), 1);
+}
+
+/// Run a command whose SQLite ledger is not at the configured path. It is
+/// refused: the error names the path and what to check, nothing is printed,
+/// and no ledger is created. `dir` keeps the files it had, and gains `new`.
+fn refused_without_a_ledger(dir: &Path, args: &[&str], audit_log: Option<&Path>, new: &[&str]) {
+    let files = || -> BTreeMap<String, String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                (name, text)
+            })
+            .collect()
+    };
+    let before = files();
+    let out = vtopctl(args, audit_log);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let missing = format!("there is no ledger at {}", dir.join("state.db").display());
+    assert!(
+        stderr.contains(&missing) && stderr.contains("check engine.state_store in the config"),
+        "{stderr}"
+    );
+    assert_eq!(text(&out.stdout), "");
+    let mut after = files();
+    for name in new {
+        assert!(after.remove(*name).is_some(), "no {name}: {after:?}");
+    }
+    assert_eq!(after, before);
+}
+
+/// Create the ledger, with no batch in it.
+async fn empty_ledger(dir: &Path) {
+    SqliteStateStore::connect(&state_url(dir)).await.unwrap();
+}
+
+/// With the ledger created on the way, the scrub would find no batch wrong,
+/// pass, stamp the last success and complete the cursor's pass.
+#[tokio::test]
+async fn a_scrub_without_a_ledger_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let at = |name: &str| dir.path().join(name);
+    let (audit_log, cursor, metrics) = (at("audit.jsonl"), at("scrub.cursor"), at("scrub.prom"));
+    let mid_pass = r#"{"vtop_scrub_cursor": 1, "after": "batch-7", "passes_completed": 3,
+        "pass_started_at": null, "updated_at": ""}"#;
+    std::fs::write(&cursor, mid_pass).unwrap();
+    std::fs::write(&metrics, "vtop_scrub_last_success_timestamp_seconds 41\n").unwrap();
+    let args = [
+        "scrub",
+        "--config",
+        config.to_str().unwrap(),
+        "--cursor-file",
+        cursor.to_str().unwrap(),
+        "--metrics-file",
+        metrics.to_str().unwrap(),
+    ];
+    refused_without_a_ledger(dir.path(), &args, Some(&audit_log), &["audit.jsonl"]);
+    let record = records(&audit_log).pop().unwrap();
+    assert_eq!(record["outcome"], "failure", "{record:#}");
+    assert_eq!(record["after"]["cursor_moved"], false, "{record:#}");
+
+    // A ledger that is there and holds nothing is checked, as before.
+    empty_ledger(dir.path()).await;
+    let out = vtopctl(&args, Some(&audit_log));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("scrub PASSED"));
+}
+
+/// With the ledger created on the way, the audit would find no hole in it and
+/// put `passed 1` with the time of the run in the metrics file.
+#[tokio::test]
+async fn a_coverage_audit_without_a_ledger_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let metrics = dir.path().join("coverage.prom");
+    std::fs::write(&metrics, "vtop_coverage_audit_passed 0\n").unwrap();
+    let args = [
+        "audit-coverage",
+        "--config",
+        config.to_str().unwrap(),
+        "--metrics-file",
+        metrics.to_str().unwrap(),
+    ];
+    refused_without_a_ledger(dir.path(), &args, None, &[]);
+
+    empty_ledger(dir.path()).await;
+    let out = vtopctl(&args, None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("coverage audit PASSED"));
+    let published = std::fs::read_to_string(&metrics).unwrap();
+    assert!(
+        published.contains("vtop_coverage_audit_passed 1\n"),
+        "{published}"
+    );
+}
+
+/// With the ledger created on the way, the chain would have no row to doubt.
+#[tokio::test]
+async fn audit_verify_without_a_ledger_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let args = ["audit", "verify", "--config", config.to_str().unwrap()];
+    refused_without_a_ledger(dir.path(), &args, None, &[]);
+
+    empty_ledger(dir.path()).await;
+    let out = vtopctl(&args, None);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("audit chain: 0 row(s)") && stdout.contains("verdict: PASSED"),
+        "{stdout}"
+    );
+}
+
+/// With the ledger created on the way, the prune would start an audit chain
+/// in it, and an engine that then starts there archives everything again.
+#[tokio::test]
+async fn a_prune_without_a_ledger_is_refused_and_starts_no_audit_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let audit_log = dir.path().join("audit.jsonl");
+    let args = [
+        "prune-ledger",
+        "--config",
+        config.to_str().unwrap(),
+        "--older-than-days",
+        "0",
+    ];
+    refused_without_a_ledger(dir.path(), &args, Some(&audit_log), &["audit.jsonl"]);
+    assert!(records(&audit_log).is_empty(), "nothing was attempted");
+
+    empty_ledger(dir.path()).await;
+    let out = vtopctl(&args, Some(&audit_log));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("pruned 0 committed ledger row(s)"));
+    assert_eq!(ledger_records(&config).len(), 2);
 }
 
 /// `node repair` and `node reconfigure-range` record the local actor and

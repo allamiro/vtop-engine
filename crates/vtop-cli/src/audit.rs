@@ -579,22 +579,26 @@ async fn run_inner(command: AuditCommand, json: bool) -> Result<i32, VtopError> 
 
 /// The state store a config names, and, for `audit verify`, its keyring.
 /// `audit list` reads without the key (review of #705): reading the trail
-/// must not need the secret that keys it.
+/// must not need the secret that keys it. `audit verify` needs a ledger that
+/// is there: the chain of a new one has no row, and passes.
 async fn open_store(
     config: &Path,
-    with_keyring: bool,
+    to_verify: bool,
 ) -> Result<(Box<dyn StateStore>, ManifestKeyring), VtopError> {
     let cfg = vtop_core::config::VtopConfig::from_path(config)?;
     cfg.validate()?;
     // Before any file is read: a key, secret or ledger file accepted under
     // the override is recorded in the audit file as well as the log (#733).
     init_sink(&cfg.secret_policy())?;
-    let keyring = if with_keyring {
+    let keyring = if to_verify {
         cfg.resolve_manifest_keyring()?
     } else {
         ManifestKeyring::default()
     };
     let state_store = cfg.resolve_state_store()?;
+    if to_verify {
+        crate::engine::require_ledger_file(&state_store)?;
+    }
     let store = crate::engine::connect_configured_store(&cfg, &state_store).await?;
     Ok((store, keyring))
 }

@@ -176,10 +176,12 @@ copy with your umask's mode.
 **Restore.** Stop every engine first (a crashed one is already stopped;
 `systemctl status vtop-engine` says which), and every `vtopctl` command that
 reads this ledger, a scheduled `scrub` or `audit-coverage` and its timer or
-CronJob included. Do the same before you move a ledger. A command that finds no
-file at the path creates an empty ledger there, and a scrub opens the ledger
-again while it runs. An engine that starts on the empty one knows nothing of
-what is archived and archives the files again.
+CronJob included. Do the same before you move a ledger. With no file at the
+path, `scrub`, `audit-coverage`, `audit verify` and `prune-ledger` exit 1 and
+create none, and in a program that already runs each new connection fails and
+creates none. An engine, `vtopctl status` and the other commands that start then
+still create an empty ledger there. An engine that starts on the empty one knows
+nothing of what is archived and archives the files again.
 
 ```bash
 rm -f /var/lib/vtop/state.db /var/lib/vtop/state.db-wal /var/lib/vtop/state.db-shm
