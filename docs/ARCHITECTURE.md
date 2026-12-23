@@ -443,7 +443,7 @@ What follows from that, in the engine:
   marker records no such page; its seed is checked against the object of its
   last range instead (next item).
 - **A spool's seed is checked against the object of its last range** (from
-  v0.12.11). The inode, the length and the first page can all agree with
+  v0.12.12). The inode, the length and the first page can all agree with
   another spool: an inode number used again, or a `copytruncate` while the
   engine was stopped, with content that starts alike. The engine then resumed
   at the old spool's position and never read what the new one holds below it.
