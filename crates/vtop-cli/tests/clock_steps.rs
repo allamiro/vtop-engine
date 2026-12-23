@@ -602,6 +602,19 @@ on_each_ledger!(
     a_stretch_that_ends_inside_a_line,
     rows_put_back_in_another_order,
     the_newest_row_is_read,
+    a_spool_written_again_while_the_engine_was_stopped,
+    a_failed_range_of_a_spool_written_again_is_not_called_archived,
+    a_verified_range_of_a_spool_written_again_does_not_move_it,
+    the_only_range_of_a_spool_written_again_does_not_move_it,
+    a_failed_range_of_a_spool_not_read_at_the_start_is_not_called_archived,
+    the_checks_of_changed_spools_are_said,
+    a_stop_between_two_checks_of_spools_changes_nothing,
+    a_stop_while_recovery_records_its_decisions_on_spools_waits_for_all,
+    recovery_without_a_spool_to_check_is_not_stopped,
+    a_spool_that_only_changed_is_read_on,
+    a_spool_whose_range_compresses_to_another_object_is_archived_again_once,
+    a_spool_archived_without_checksums_is_judged_as_before,
+    a_spool_written_again_at_the_same_length_and_time_is_not_told_apart,
 );
 
 /// Run the common course and say what became of the second content.
@@ -1067,6 +1080,13 @@ impl Logs {
             .filter(|fields| fields["event"] == event)
             .collect()
     }
+
+    /// How many lines hold `words`.
+    fn count(&self, words: &str) -> usize {
+        let bytes = self.0.lock().unwrap();
+        let log = String::from_utf8_lossy(&bytes);
+        log.lines().filter(|line| line.contains(words)).count()
+    }
 }
 
 /// One WARN for a step, however many batches are archived behind it, one at a
@@ -1402,8 +1422,14 @@ async fn an_inode_number_used_again(ledger: LedgerKind) {
             assert_eq!((outcome, said), (Outcome::Once, 1), "{name}");
             continue;
         }
-        // PostgreSQL has no second order: the query finds it after the fact
-        // as well, and the file made of the stretch is archived.
+        // PostgreSQL has no second order. A spool is checked against the
+        // object of the row's range all the same. For a file the query finds
+        // it after the fact as well, and the file made of the stretch is
+        // archived.
+        if kind == SourceType::SyslogSpool {
+            assert_eq!((outcome, said), (Outcome::Once, 0), "{name}");
+            continue;
+        }
         assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
         assert_eq!(
             lab.ledger.clock_query().await,
@@ -1542,4 +1568,496 @@ async fn rows_put_back_in_another_order(ledger: LedgerKind) {
     let outcome = lab.outcome(BOTH_SAME);
     eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}");
     assert_eq!(outcome, Outcome::Once);
+}
+
+/// Another content in a spool, at the same inode number and with the same
+/// first 4 KiB: what `copytruncate`, or an inode number used again, leaves at
+/// a path while the engine is stopped. No clock steps in these.
+const HEADER: Same = Same {
+    first_page: true,
+    page_at_old_end: false,
+};
+
+impl Lab {
+    /// A lab whose spool is archived whole, and whose engine is stopped.
+    async fn archived_spool(ledger: LedgerKind, name: &str) -> Option<Self> {
+        let lab = Lab::new(ledger, SourceType::SyslogSpool, name).await?;
+        std::fs::write(&lab.input, lines(false, 0..OLD, HEADER)).unwrap();
+        lab.restart_and_read(None).await;
+        Some(lab)
+    }
+
+    /// The same, with a second range archived by a row that is then put in
+    /// `state`.
+    async fn with_a_last_range(ledger: LedgerKind, name: &str, state: &str) -> Option<Self> {
+        let lab = Lab::archived_spool(ledger, name).await?;
+        lab.append(&lines(false, OLD..OLD + 100, HEADER));
+        lab.restart_and_read(None).await;
+        lab.set_last(&format!("state = '{state}'")).await;
+        Some(lab)
+    }
+
+    /// Change columns of the row written last.
+    async fn set_last(&self, columns: &str) {
+        let last = self.ledger.written().await.pop().unwrap();
+        self.ledger
+            .rewrite(format!(
+                "UPDATE batches SET {columns} WHERE batch_id = '{last}'"
+            ))
+            .await;
+    }
+
+    /// How many of these lines are not archived, and how many more than once.
+    fn missing_and_twice(&self, new: bool, range: std::ops::Range<usize>) -> (usize, usize) {
+        let archived = self.archived();
+        let copies = |i| archived.get(&line(new, i, HEADER)).copied().unwrap_or(0);
+        let own = range.map(copies).skip(PAGE);
+        own.fold((0, 0), |(missing, twice), n| {
+            (missing + usize::from(n == 0), twice + usize::from(n > 1))
+        })
+    }
+
+    async fn row(&self, batch_id: &str) -> vtop_state::BatchRecord {
+        let rows = self.rows().await;
+        rows.into_iter()
+            .find(|row| row.batch_id == batch_id)
+            .unwrap()
+    }
+}
+
+async fn a_spool_written_again_while_the_engine_was_stopped(ledger: LedgerKind) {
+    let Some(lab) = Lab::archived_spool(ledger, "written_again").await else {
+        return;
+    };
+    lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+    // The second start finds what the first one archived.
+    for _ in 0..2 {
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.outcome(HEADER), Outcome::Once);
+    }
+}
+
+/// The range that failed is gone with the content it was in. The spool's later
+/// commits end above it, and do not archive it.
+async fn a_failed_range_of_a_spool_written_again_is_not_called_archived(ledger: LedgerKind) {
+    let lab = Lab::with_a_last_range(ledger, "failed_range", "replay_required").await;
+    let Some(lab) = lab else {
+        return;
+    };
+    let failed = lab.ledger.written().await.pop().unwrap();
+    lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+    for _ in 0..3 {
+        let engine = lab.start(None).await;
+        drop(engine);
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.outcome(HEADER), Outcome::Once);
+        let row = lab.row(&failed).await;
+        assert_eq!(
+            row.state,
+            vtop_core::state_machine::BatchState::ReplayRequired
+        );
+        // Later starts know the row by this text, and ledgers hold it: it must
+        // not change between releases.
+        assert_eq!(
+            row.error_message.as_deref(),
+            Some("the spool is not known to hold this range any more")
+        );
+    }
+}
+
+/// The engine stopped between verifying the range and committing it.
+async fn a_verified_range_of_a_spool_written_again_does_not_move_it(ledger: LedgerKind) {
+    let lab = Lab::with_a_last_range(ledger, "verified_range", "verified").await;
+    let Some(lab) = lab else {
+        return;
+    };
+    let verified = lab.ledger.written().await.pop().unwrap();
+    lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+    for _ in 0..2 {
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.outcome(HEADER), Outcome::Once);
+        assert_eq!(
+            lab.row(&verified).await.state,
+            vtop_core::state_machine::BatchState::SourceCommitted,
+            "its object is in the archive"
+        );
+    }
+}
+
+/// The same with no committed row for the spool: nothing but the range itself
+/// can say whose it is.
+async fn the_only_range_of_a_spool_written_again_does_not_move_it(ledger: LedgerKind) {
+    let Some(lab) = Lab::archived_spool(ledger, "only_range").await else {
+        return;
+    };
+    lab.set_last("state = 'verified'").await;
+    lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+    for _ in 0..2 {
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.outcome(HEADER), Outcome::Once);
+    }
+}
+
+/// The start could not ask the spool, and another one is read there later in
+/// the same run. The next start finds that one archived above the failed range.
+async fn a_failed_range_of_a_spool_not_read_at_the_start_is_not_called_archived(
+    ledger: LedgerKind,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    for gone in [true, false] {
+        let name = if gone {
+            "gone_at_start"
+        } else {
+            "unread_at_start"
+        };
+        let lab = Lab::with_a_last_range(ledger, name, "replay_required").await;
+        let Some(lab) = lab else {
+            return;
+        };
+        let failed = lab.ledger.written().await.pop().unwrap();
+        lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+        let aside = lab.dir.path().join("aside");
+        let mode = |bits| {
+            let mode = std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(&lab.input, mode).unwrap();
+        };
+        if gone {
+            std::fs::rename(&lab.input, &aside).unwrap();
+        } else {
+            mode(0);
+            if std::fs::File::open(&lab.input).is_ok() {
+                return; // Run as root: nothing is unreadable.
+            }
+        }
+        let mut engine = lab.start(None).await;
+        if gone {
+            std::fs::rename(&aside, &lab.input).unwrap();
+        } else {
+            mode(0o600);
+        }
+        lab.pass(&mut engine).await;
+        lab.pass(&mut engine).await;
+        drop(engine);
+        for _ in 0..2 {
+            assert_eq!(lab.outcome(HEADER), Outcome::Once, "{name}");
+            assert_eq!(
+                lab.row(&failed).await.state,
+                vtop_core::state_machine::BatchState::ReplayRequired,
+                "{name}"
+            );
+            lab.restart_and_read(None).await;
+        }
+    }
+}
+
+/// A spool that grew, or only got a new ctime, holds what was archived of it.
+/// So does one whose last range is committed by the start itself.
+async fn a_spool_that_only_changed_is_read_on(ledger: LedgerKind) {
+    for (name, state) in [
+        ("only_changed", "source_committed"),
+        ("only_changed_verified", "verified"),
+        ("only_changed_failed", "replay_required"),
+    ] {
+        let Some(lab) = Lab::with_a_last_range(ledger, name, state).await else {
+            return;
+        };
+        let mode = std::fs::metadata(&lab.input).unwrap().permissions();
+        std::fs::set_permissions(&lab.input, mode).unwrap();
+        lab.restart_and_read(None).await;
+        lab.append(&lines(false, OLD + 100..GROWN, HEADER));
+        lab.restart_and_read(None).await;
+        let (missing, twice) = lab.missing_and_twice(false, 0..GROWN);
+        // The range that is said to have failed may be archived again.
+        let may = if state == "replay_required" { 100 } else { 0 };
+        assert!(missing == 0 && twice <= may, "{name}: {missing}, {twice}");
+    }
+}
+
+/// The checks can take long, so the log says when they begin and end. A start
+/// with nothing to check says nothing.
+async fn the_checks_of_changed_spools_are_said(ledger: LedgerKind) {
+    const BEGIN: &str = "checking the spools that changed";
+    const END: &str = "checked the spools that changed";
+    const RECOVERY: &str = "recovery checks the spools";
+    const RECOVERED: &str = "recovery checked the spools";
+    for (name, state) in [
+        ("said", "source_committed"),
+        ("said_verified", "verified"),
+        ("said_failed", "replay_required"),
+    ] {
+        let Some(lab) = Lab::with_a_last_range(ledger, name, state).await else {
+            return;
+        };
+        let committed = state == "source_committed";
+        if committed {
+            let (logs, _guard) = Logs::capture();
+            lab.restart_and_read(None).await;
+            assert_eq!(
+                [BEGIN, END, RECOVERY, RECOVERED].map(|w| logs.count(w)),
+                [0; 4]
+            );
+        }
+        lab.append(&lines(false, OLD + 100..GROWN, HEADER));
+        let (logs, _guard) = Logs::capture();
+        lab.restart_and_read(None).await;
+        let said = [BEGIN, END, RECOVERY, RECOVERED].map(|words| logs.count(words));
+        if committed {
+            assert_eq!(said, [1, 1, 0, 0], "{name}");
+        } else {
+            assert_eq!(said[2..], [1, 1], "{name}");
+            assert_eq!(said[0], said[1], "{name}");
+        }
+    }
+}
+
+/// A stop that is asked for once `when` says so.
+struct StopWhen<F>(F, bool);
+
+#[async_trait::async_trait]
+impl<F: FnMut() -> bool + Send> vtop_cli::engine::ShutdownRequests for StopWhen<F> {
+    async fn next_request(&mut self) -> &'static str {
+        loop {
+            if let Some(stop) = self.pending_request() {
+                return stop;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    fn pending_request(&mut self) -> Option<&'static str> {
+        (!self.1 && (self.0)()).then(|| {
+            self.1 = true;
+            "test"
+        })
+    }
+}
+
+const STOPPED_IN_THE_CHECKS: &str = "while recovery checked the spools";
+const HANDED_BACK: &str = "recovered: REPLAY_REQUIRED";
+
+impl Lab {
+    /// A stopped engine's source with a committed range, one that failed and
+    /// one that was verified and not committed, and more lines after them.
+    /// `again`: other content that starts alike is in its place.
+    async fn with_two_unfinished(
+        ledger: LedgerKind,
+        kind: SourceType,
+        name: &str,
+        again: bool,
+    ) -> Option<Self> {
+        let lab = Lab::new(ledger, kind, name).await?;
+        std::fs::write(&lab.input, lines(false, 0..OLD, HEADER)).unwrap();
+        lab.restart_and_read(None).await;
+        for from in [OLD, OLD + 50] {
+            lab.append(&lines(false, from..from + 50, HEADER));
+            lab.restart_and_read(None).await;
+        }
+        let rows = lab.ledger.written().await;
+        assert_eq!(rows.len(), 3);
+        // The failed one never got to the archive.
+        let failed = lab.row(&rows[1]).await;
+        for uri in [failed.object_uri, failed.manifest_uri] {
+            lab.remove_from_store(&uri.unwrap());
+        }
+        for (id, state) in [(&rows[1], "replay_required"), (&rows[2], "verified")] {
+            let set = format!("UPDATE batches SET state = '{state}' WHERE batch_id = '{id}'");
+            lab.ledger.rewrite(set).await;
+        }
+        if again {
+            lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+        } else {
+            lab.append(&lines(false, OLD + 100..GROWN, HEADER));
+        }
+        Some(lab)
+    }
+
+    fn remove_from_store(&self, uri: &str) {
+        fn walk(dir: &Path, name: &str) -> usize {
+            let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+            entries
+                .map(|path| {
+                    if path.is_dir() {
+                        return walk(&path, name);
+                    }
+                    let found = path.file_name().unwrap() == name;
+                    if found {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                    usize::from(found)
+                })
+                .sum()
+        }
+        let name = uri.rsplit('/').next().unwrap();
+        assert_eq!(walk(&self.store(), name), 1, "{uri}");
+    }
+
+    /// Every row's state and reason, as the ledger has them.
+    async fn decided(&self) -> Vec<(String, String, Option<String>)> {
+        let engine = Engine::new(self.config(None), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let mut rows: Vec<_> = engine
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.batch_id, row.state.to_string(), row.error_message))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// `run` until `when` asks for a stop; what it logged.
+    async fn run_until(&self, mut when: impl FnMut(&Logs) -> bool + Send) -> Logs {
+        let (logs, _guard) = Logs::capture();
+        let seen = logs.clone();
+        let mut engine = Engine::new(self.config(None), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let clock = self.clock.clone();
+        engine.set_seal_clock(move || clock.now());
+        let stop = StopWhen(move || when(&seen), false);
+        let limit = std::time::Duration::from_secs(60);
+        let ended = tokio::time::timeout(limit, engine.run_until(stop)).await;
+        ended.expect("the stop must end the run").unwrap();
+        logs
+    }
+
+    /// The next start archives everything that is still there.
+    async fn nothing_is_lost(&self, again: bool, name: &str) {
+        for _ in 0..2 {
+            self.restart_and_read(None).await;
+        }
+        if again {
+            assert_eq!(self.outcome(HEADER), Outcome::Once, "{name}");
+        } else {
+            let (missing, twice) = self.missing_and_twice(false, 0..GROWN);
+            // The verified range may be read again with the one below it.
+            assert!(missing == 0 && twice <= 50, "{name}: {missing}, {twice}");
+        }
+    }
+}
+
+/// Recovery had begun its checks and written nothing.
+async fn a_stop_between_two_checks_of_spools_changes_nothing(ledger: LedgerKind) {
+    for (name, again) in [("stop_in_checks", false), ("stop_in_checks_again", true)] {
+        let lab = Lab::with_two_unfinished(ledger, SourceType::SyslogSpool, name, again).await;
+        let Some(lab) = lab else {
+            return;
+        };
+        let (before, archived) = (lab.decided().await, lab.archived());
+        let mut asked = 0;
+        // Asked before each of the two checks.
+        let logs = lab
+            .run_until(move |_| {
+                asked += 1;
+                asked == 2
+            })
+            .await;
+        assert_eq!(logs.count(STOPPED_IN_THE_CHECKS), 1, "{name}");
+        assert_eq!(lab.decided().await, before, "{name}");
+        assert_eq!(lab.archived(), archived, "{name}");
+        lab.nothing_is_lost(again, name).await;
+    }
+}
+
+/// The checks are over and the first decision is in the ledger when the stop
+/// comes: recovery finishes, and then the engine stops as at any other time.
+async fn a_stop_while_recovery_records_its_decisions_on_spools_waits_for_all(ledger: LedgerKind) {
+    for (name, again) in [("stop_in_writes", false), ("stop_in_writes_again", true)] {
+        let lab = Lab::with_two_unfinished(ledger, SourceType::SyslogSpool, name, again).await;
+        let Some(lab) = lab else {
+            return;
+        };
+        let first = if again {
+            "will not be re-read"
+        } else {
+            HANDED_BACK
+        };
+        let logs = lab.run_until(move |logs| logs.count(first) > 0).await;
+        assert_eq!(logs.count(STOPPED_IN_THE_CHECKS), 0, "{name}");
+        assert_eq!(logs.count("shutdown flush complete"), 1, "{name}");
+        if again {
+            // The verified range is decided after the failed one.
+            let committed = vtop_core::state_machine::BatchState::SourceCommitted.to_string();
+            let rows = lab.decided().await;
+            let committed = rows.iter().filter(|row| row.1 == committed).count();
+            assert_eq!((rows.len(), committed), (3, 2), "{name}");
+        }
+        lab.nothing_is_lost(again, name).await;
+    }
+}
+
+/// A file is not checked, so its recovery is not asked to stop.
+async fn recovery_without_a_spool_to_check_is_not_stopped(ledger: LedgerKind) {
+    let name = "stop_with_a_file";
+    let lab = Lab::with_two_unfinished(ledger, SourceType::File, name, false).await;
+    let Some(lab) = lab else {
+        return;
+    };
+    let logs = lab.run_until(|_| true).await;
+    assert_eq!(logs.count(STOPPED_IN_THE_CHECKS), 0);
+    assert_eq!(logs.count(HANDED_BACK), 1);
+    lab.nothing_is_lost(false, name).await;
+}
+
+/// Another codec, level or compressor version than when the range was
+/// archived: that the bytes are the same cannot be shown any more.
+async fn a_spool_whose_range_compresses_to_another_object_is_archived_again_once(
+    ledger: LedgerKind,
+) {
+    let Some(lab) = Lab::archived_spool(ledger, "another_object").await else {
+        return;
+    };
+    let other = "0".repeat(64);
+    lab.set_last(&format!("object_sha256 = '{other}'")).await;
+    // Not changed: nothing to check.
+    lab.restart_and_read(None).await;
+    assert_eq!(lab.missing_and_twice(false, 0..OLD), (0, 0));
+    for end in [OLD + 50, OLD + 100] {
+        lab.append(&lines(false, end - 50..end, HEADER));
+        lab.restart_and_read(None).await;
+        assert_eq!(lab.missing_and_twice(false, 0..end), (0, OLD - PAGE));
+    }
+}
+
+/// Known limit: without a digest there is nothing to check the range by. It is
+/// not taken for replaced, or every growing spool would be archived again at
+/// every start.
+async fn a_spool_archived_without_checksums_is_judged_as_before(ledger: LedgerKind) {
+    let Some(lab) = Lab::archived_spool(ledger, "no_checksum").await else {
+        return;
+    };
+    lab.set_last("object_sha256 = ''").await;
+    lab.append(&lines(false, OLD..OLD + 50, HEADER));
+    lab.restart_and_read(None).await;
+    assert_eq!(lab.missing_and_twice(false, 0..OLD + 50), (0, 0));
+    lab.set_last("object_sha256 = ''").await;
+    lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+    lab.restart_and_read(None).await;
+    let skipped = Outcome::Skipped {
+        count: OLD + 50 - PAGE,
+        first: PAGE,
+        last: OLD + 49,
+    };
+    assert_eq!(lab.outcome(HEADER), skipped);
+}
+
+/// Known limit: new content of exactly the length the archived one had, and
+/// written before the row was created: in the time a batch waits after its
+/// read, or by a clock behind the ledger's.
+async fn a_spool_written_again_at_the_same_length_and_time_is_not_told_apart(ledger: LedgerKind) {
+    for (name, as_if_before) in [("same_length", false), ("same_length_and_time", true)] {
+        let Some(lab) = Lab::archived_spool(ledger, name).await else {
+            return;
+        };
+        lab.truncate_and_write(&lines(true, 0..OLD, HEADER));
+        if as_if_before {
+            lab.set_last("created_at = '2999-01-01T00:00:00.000000000+00:00'")
+                .await;
+        }
+        lab.restart_and_read(None).await;
+        let missing = if as_if_before { OLD - PAGE } else { 0 };
+        assert_eq!(lab.missing_and_twice(true, 0..OLD), (missing, 0), "{name}");
+    }
 }

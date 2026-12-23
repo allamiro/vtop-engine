@@ -280,6 +280,12 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
             .and_then(crate::models::parse_prefix_digest),
         // No order but `created_at` is kept here (#714).
         passed_over: None,
+        // Not in every cursor query.
+        range: crate::models::ArchivedRange::of_row(
+            r.try_get("start_byte").ok().flatten(),
+            r.try_get("created_at").ok().flatten(),
+            r.try_get("digest").ok().flatten(),
+        ),
     })
 }
 
@@ -925,14 +931,18 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                        (progress_end_json::jsonb ->> 'start_byte')::bigint AS start_byte, \
+                        object_sha256 AS digest, \
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, ROW_NUMBER() OVER ( \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                        start_byte, digest, created_at, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest WHERE rn = 1",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                    start_byte, digest, created_at FROM latest WHERE rn = 1",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())

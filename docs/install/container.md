@@ -49,7 +49,7 @@ docker run --rm \
   -v "$PWD/config:/app/examples:ro" -v vtop-data:/data \
   ghcr.io/allamiro/vtop-engine:0.12.10 validate
 
-docker run -d --name vtop-engine \
+docker run -d --name vtop-engine --stop-timeout 120 \
   -v "$PWD/config:/app/examples:ro" -v vtop-data:/data \
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION \
   -e VTOP_METRICS_ADDR=0.0.0.0:9090 \
@@ -61,7 +61,8 @@ config file. The variables the engine reads are listed in
 [Config basics](../configure/basics.md#environment-variables).
 
 `docker stop` sends SIGTERM, which is an orderly stop: the engine finishes the
-current source pass and flushes what it has buffered. Give it enough time with
+current source pass and flushes what it has buffered. Docker kills it after
+10 s unless it is given more time, here with `--stop-timeout`, or later with
 `docker stop --time`; see [Stopping `vtopctl run`](../reference/cli.md#stopping-vtopctl-run).
 
 ## Run another command

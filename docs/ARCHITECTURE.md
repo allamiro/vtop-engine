@@ -439,7 +439,33 @@ What follows from that, in the engine:
   their length and fingerprint since #578; a spool seeded from an older row
   has the inode and the offset only. File markers also record, since #620,
   the fingerprint of the page that ends at their `end_byte`, so the seed
-  catches a rewrite that kept the first page as well (below).
+  catches a rewrite that kept the first page as well (below). A spool
+  marker records no such page; its seed is checked against the object of its
+  last range instead (next item).
+- **A spool's seed is checked against the object of its last range** (from
+  v0.12.12). The inode, the length and the first page can all agree with
+  another spool: an inode number used again, or a `copytruncate` while the
+  engine was stopped, with content that starts alike. The engine then resumed
+  at the old spool's position and never read what the new one holds below it.
+  Now a spool that can have changed since its last committed batch (another
+  length than that batch's read saw, or a `ctime` later than the batch's
+  `created_at`) is not read from the seed until its range
+  `start_byte..end_byte` has been read again, compressed as the engine is
+  configured now, and hashed. The digest the ledger has for the object proves
+  it; any other restarts the spool at byte 0, with one WARN. The object itself
+  is not read, and no marker, format or ledger schema changes. The first read
+  of the spool does it, one range at a time, and what it reads counts as bytes
+  of the pass. A spool that cannot be read keeps its seed, unused, until it
+  can be. Recovery settles this before it decides on a row. A `VERIFIED`
+  range is checked itself, against its own object, since its commit moves the
+  position; if the spool does not hold it, it is committed in the ledger only.
+  Any other range rests on the seed: when that is refused, or the spool cannot
+  be read or is gone, the range stays `REPLAY_REQUIRED`, at this start and the
+  later ones, with the reason in its row (`error_message`), and is never
+  retired as `SUPERSEDED`. A start that cannot write the reason ends before it
+  reads anything, since the next one could no longer tell. What the check
+  cannot tell is in
+  [the limitations](reference/limitations.md#known-limitations).
 - **The bytes below the read position are evidence too** (#620). Every file
   read fingerprints the page (at most 4 KiB) that ends where it stopped,
   from the bytes it consumed, and the next read - and a seed after a

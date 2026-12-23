@@ -78,8 +78,20 @@ after a batch verifies, so the next start recovers or re-reads whatever the
 flush did not finish. Only a signal sent after the flush begins counts as the
 second: any signals already queued when the engine observes the first, of
 either kind, count as that one stop. A signal that arrives during startup
-recovery is honoured before any processing starts. Give the engine's
-termination grace period enough time for one source pass plus one flush.
+recovery is honoured before any processing starts. From v0.12.12, one that
+arrives while recovery checks changed syslog spools is honoured after the check
+in progress, before recovery has decided anything: the engine exits 0, and the
+next start begins these checks again.
+
+Give the engine's termination grace period enough time for one source pass plus
+one flush. A pass takes in up to `batching.max_concurrent_batches` x
+`batching.max_bytes`. When it checks syslog spools that changed while the engine
+was stopped, it reads and compresses that much on one core: allow at least
+those bytes divided by what one core compresses in a second. At the defaults
+(8 x 100 MiB) and about 27 MiB/s, measured with gzip level 6 on a hosted
+runner, that is 30 s. Docker's default of 10 s is too short for it. A stop
+that is cut off loses nothing, but the next start does that pass again, so an
+engine that is always stopped too early never gets past it.
 
 ## PostgreSQL migrations
 

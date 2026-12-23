@@ -358,6 +358,36 @@ pub struct CommittedCursor {
     /// last. `None` where the orders agree, and always on a store that keeps
     /// no order of writing (PostgreSQL).
     pub passed_over: Option<u64>,
+    /// The range the row archived, which ends at `end_byte`: what tells
+    /// whether a spool that changed since still holds it. Only
+    /// [`StateStore::committed_cursors`](crate::StateStore::committed_cursors)
+    /// answers it. `None` for a row whose object was not checksummed. Read
+    /// from columns every ledger has: no migration.
+    pub range: Option<ArchivedRange>,
+}
+
+/// See [`CommittedCursor::range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedRange {
+    pub start_byte: u64,
+    /// The row's `created_at`: when the batch was queued, after its read.
+    pub created_at: String,
+    /// The digest of the compressed object, SHA-256 or BLAKE3.
+    pub object_digest: String,
+}
+
+impl ArchivedRange {
+    pub(crate) fn of_row(
+        start_byte: Option<i64>,
+        created_at: Option<String>,
+        object_digest: Option<String>,
+    ) -> Option<Self> {
+        Some(Self {
+            start_byte: u64::try_from(start_byte?).ok()?,
+            created_at: created_at?,
+            object_digest: object_digest.filter(|digest| !digest.is_empty())?,
+        })
+    }
 }
 
 /// Where the ledger says a Kafka partition resumes, for one consumer group and

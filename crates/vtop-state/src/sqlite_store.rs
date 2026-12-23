@@ -523,6 +523,12 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
         passed_over: None,
+        // Not in every cursor query.
+        range: crate::models::ArchivedRange::of_row(
+            r.try_get("start_byte").ok().flatten(),
+            r.try_get("created_at").ok().flatten(),
+            r.try_get("digest").ok().flatten(),
+        ),
     })
 }
 
@@ -1321,16 +1327,20 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
+                        CAST(json_extract(progress_end_json, '$.start_byte') AS INTEGER) AS start_byte, \
+                        object_sha256 AS digest, \
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
                  SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                        start_byte, digest, created_at, \
                         written, MAX(written) OVER (PARTITION BY path) AS last_written, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                    start_byte, digest, created_at, written \
              FROM latest WHERE rn = 1 OR written = last_written ORDER BY path, rn",
         )
         .bind(BatchState::SourceCommitted.as_str())
