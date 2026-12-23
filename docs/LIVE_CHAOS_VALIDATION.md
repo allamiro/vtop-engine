@@ -777,11 +777,11 @@ run`: a source, batches, the object store, the ledger) has its own harness,
 kills the engine with `SIGKILL` at every failpoint, against a real source
 (a Kafka broker, a file, or a syslog spool file), the lab's MinIO and a
 ledger (SQLite, or PostgreSQL), restarts it and checks what the restart made
-of it. Seven legs
+of it. Ten legs
 run the same script with different knobs (see "The legs" below).
 
 **System model.** One crash-recovery engine process; a partially synchronous
-network; honest processes. The fault is the `SIGKILL`; two legs also hold a
+network; honest processes. The fault is the `SIGKILL`; four legs also hold a
 second fault (the store down, the work directory full) while the engine runs
 towards the failpoint.
 
@@ -833,9 +833,11 @@ every leg is held to every invariant below.
 | `sqlite-spool` | SQLite | one spool file, read through the syslog spool source (its own adapter: cursor, markers, replay); its commit rule is read from the ledger's cursor, as for a file | none |
 | `sqlite-kafka-store-outage` | SQLite | Kafka | MinIO is stopped (`docker stop`) for up to `ENGINE_SWEEP_FAULT_SECONDS` (12), then started again; the engine is not restarted in between |
 | `sqlite-kafka-enospc` | SQLite | Kafka | the engine's work directory is a 16 KiB tmpfs with no free page, for the same time, then the filler is deleted; the engine is not restarted in between |
+| `sqlite-spool-store-outage`, `sqlite-spool-enospc` | SQLite | one spool file | the same two faults: the batches that fail are handed back to the spool source, which has replay code of its own |
+| `postgres-spool` | PostgreSQL | one spool file, its cursor in PostgreSQL | none |
 | `postgres-kafka-host-loss` | PostgreSQL | Kafka | none; the kill takes the host (#739): the dead engine's work directory is deleted and the restart is a standby with a new one, on the same ledger, group and bucket ([Losing the engine's host](deploy/engine-host-loss.md)) |
 
-In the two fault legs a point the engine reaches while the fault is on is
+In the four fault legs a point the engine reaches while the fault is on is
 killed there (a kill with the store down, or the disk full); a point that
 waits on the store or the disk is reached after the fault lifts, so the
 engine has to recover from the failed attempts without a restart, and then
@@ -930,6 +932,9 @@ on one laptop. Every leg passed, with no duplicate at any point:
 | `postgres-kafka-host-loss` | 244 s | 10 to 15 s; 8 to 12 s from the kill to every record committed by the standby (measured later, Kafka, MinIO and PostgreSQL 18 at under a CPU each) |
 | `sqlite-kafka-store-outage` | 616 s | 22 s for a point reached before the store is touched, 33 to 35 s for the rest (12 s of outage, then the recovery) |
 | `sqlite-kafka-enospc` | 495 s | 12 to 13 s, then 25 to 28 s once the staging write needs space |
+| `sqlite-spool-store-outage` | 432 s | 13 to 14 s, then 24 to 26 s once the store is needed (this row and the next two: measured later, on GitHub-hosted runners) |
+| `sqlite-spool-enospc` | 291 s | 2 to 3 s, then 15 to 18 s once the staging write needs space |
+| `postgres-spool` | 75 s | 3 to 4 s |
 
 The five pull-request points of the `sqlite-kafka` leg take about 55 s.
 
@@ -960,9 +965,9 @@ offset comparison could not.
 `kill -9` does not model (the page cache survives it), stays with
 `crates/vtop-cli/tests/ledger_power_loss.rs`; PostgreSQL with the file source
 (the two knobs are independent, but the nightly runs the PostgreSQL ledger
-only with Kafka); a PostgreSQL outage while the engine runs; and a kill with
-the store down or the disk full combined with the file source or PostgreSQL
-(the fault legs run the `sqlite-kafka` shape).
+only with Kafka and a spool); a PostgreSQL outage while the engine runs; and a
+kill with the store down or the disk full combined with the file source or
+PostgreSQL (the fault legs run Kafka and a spool, on SQLite).
 
 ## Engine upgrade under load (#743)
 

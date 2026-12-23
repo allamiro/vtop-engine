@@ -1,0 +1,2068 @@
+//! Every source through the same faults: one table, scenario by source.
+//!
+//! WHY. A limit on what one read pass holds was added for files (#736) and
+//! not for syslog spools, which kept the fault for two more releases. Nothing
+//! asked the question of the other sources. Here every pair of a source and a
+//! scenario has an answer ([`cell`]), and the matches that give it have no
+//! `_` arm: a new source, a new mode or a new scenario does not compile until
+//! someone has said what is expected of it.
+//!
+//! WHAT IS OBSERVED. A scenario drives the real engine on a SQLite ledger and
+//! returns what it saw ([`Outcome`]). Lost and doubled lines are read back
+//! from the objects that COMMITTED rows name, not from the engine's counters
+//! or its report. What the engine told its operator is part of the result: the
+//! ranges it counted as refused, whether a line names the loss, and any warning
+//! or error a cell does not declare.
+//!
+//! LOSSES. A [`Cell::Runs`] never loses a line, nor archives one twice; a
+//! [`Cell::Repeats`] archives lines twice and gives the reason. Where nothing
+//! could have been archived, the cell is a [`Cell::AcceptedLoss`], and the
+//! engine says so.
+//!
+//! KNOWN GAPS. A [`Cell::KnownGap`] names the exact wrong result, so it fails
+//! when the gap is closed (then the cell becomes `Runs`) and when the result
+//! changes. A broken setup cannot pass for a gap: the same steps without the
+//! fault must archive every line once, with no refused range and no warning, on
+//! the same source, in the same test.
+//!
+//! System model: one engine at a time, stopped and started between passes; a
+//! local filesystem; an honest store that refuses or delays a put. "Nothing is
+//! lost" is a safety property, asked after the engine has settled and again
+//! after a restart.
+//!
+//! NOT HERE. What a source costs in time or memory where no bound is broken:
+//! that spools are looked at one after another, what is held for each path that
+//! is skipped, and the cursors of paths that are gone. A directory that
+//! cannot be read when sources are looked for: no range is at stake yet. A
+//! spool range recorded without a fingerprint, by an older release: no engine
+//! of this build writes such a row.
+//!
+//! The Kafka column needs a broker and is ignored without one:
+//!
+//! ```bash
+//! VTOP_TEST_KAFKA=localhost:9092 cargo test -p vtop-cli --lib source_matrix -- --ignored
+//! ```
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Every way the engine reads: each `SourceAdapter`, and each mode of one
+/// that reads differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    File,
+    WholeFile,
+    SyslogSpool,
+    Kafka,
+}
+
+/// The rows of the table for each source type. One list makes the match and
+/// [`SOURCE_TYPES`]: a new [`SourceType`] does not compile until it is here,
+/// and once it is here every test below asks about it.
+macro_rules! source_types {
+    ($($source_type:ident => [$($source:ident),+],)+) => {
+        const SOURCE_TYPES: &[SourceType] = &[$(SourceType::$source_type,)+];
+
+        impl Source {
+            fn of(source_type: &SourceType) -> &'static [Source] {
+                match source_type {
+                    $(SourceType::$source_type => &[$(Source::$source,)+],)+
+                }
+            }
+        }
+    };
+}
+
+source_types! {
+    File => [File, WholeFile],
+    SyslogSpool => [SyslogSpool],
+    Kafka => [Kafka],
+}
+
+impl Source {
+    fn source_type(self) -> SourceType {
+        match self {
+            Source::File | Source::WholeFile => SourceType::File,
+            Source::SyslogSpool => SourceType::SyslogSpool,
+            Source::Kafka => SourceType::Kafka,
+        }
+    }
+
+    /// Whether its cells need a broker, and run in a test of their own.
+    fn is_live(self) -> bool {
+        match self {
+            Source::File | Source::WholeFile | Source::SyslogSpool => false,
+            Source::Kafka => true,
+        }
+    }
+}
+
+/// The scenarios, and one test for each over the sources that need no broker.
+macro_rules! scenarios {
+    ($($(#[$doc:meta])* $variant:ident => $test:ident,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Scenario {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl Scenario {
+            const ALL: &'static [Scenario] = &[$(Scenario::$variant,)*];
+        }
+
+        $(
+            #[tokio::test]
+            async fn $test() {
+                let mut wrong = Vec::new();
+                for source in SOURCE_TYPES.iter().flat_map(Source::of) {
+                    if !source.is_live() {
+                        wrong.extend(check(*source, Scenario::$variant).await);
+                    }
+                }
+                assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+            }
+        )*
+    };
+}
+
+scenarios! {
+    /// A batch is on the wire when its file is renamed to a name no pattern
+    /// matches, and then fails.
+    RenamedWhileUploading => a_failed_range_renamed_away_while_it_uploaded,
+    /// A batch fails, its range is handed back, and its file is renamed to a
+    /// name no pattern matches before it is read again.
+    RenamedAfterHandBack => a_failed_range_renamed_away_after_it_was_handed_back,
+    /// The same for [`CROWD`] files at once, more than the file source keeps
+    /// descriptors on.
+    CrowdRenamedAfterHandBack => many_failed_ranges_renamed_away_after_they_were_handed_back,
+    /// [`CROWD`] batches failed, and all their files are renamed to names no
+    /// pattern matches while the engine is stopped.
+    CrowdRenamedWhileStopped => many_failed_ranges_renamed_away_while_stopped,
+    /// As [`Scenario::RenamedWhileUploading`], to a name a pattern matches.
+    RenamedToMatchedName => a_failed_range_renamed_to_a_matched_name,
+    /// A batch fails while its file cannot be opened; later it can again.
+    UnreadableAtHandBack => a_failed_range_whose_file_cannot_be_opened_once,
+    /// The same, and it is the directory of the file that is closed.
+    DirectoryClosedAtHandBack => a_failed_range_whose_directory_is_closed_once,
+    /// A batch fails while its file cannot be opened, for [`CROWD`] files at
+    /// once.
+    CrowdUnreadableAtHandBack => many_failed_ranges_whose_files_cannot_be_opened_once,
+    /// A batch fails, the engine stops, its file is renamed to a name no
+    /// pattern matches, and cannot be opened while the engine starts.
+    RotatedAndUnreadableAtStart => a_failed_range_whose_rotated_file_cannot_be_opened_at_a_start,
+    /// One read of a file that was renamed away fails while a failed range is
+    /// read again from it.
+    ReadErrorOnReRead => a_failed_range_whose_file_fails_one_read,
+    /// A batch fails and the engine stops; the next one stops again once it
+    /// has recovered and before it has read anything.
+    StoppedAfterRecovery => a_failed_range_and_a_second_stop_before_it_is_read_again,
+    /// A batch is on the wire when its file is copied and truncated, and then
+    /// fails: its bytes are gone from the file.
+    CopyTruncated => a_failed_range_whose_file_is_copied_and_truncated,
+    /// An archived file is written over with a longer one that keeps the
+    /// inode and the first page.
+    RewrittenKeepingFirstPage => a_file_rewritten_in_place_with_the_same_first_page,
+    /// An archived file is renamed to a name a pattern matches while the
+    /// engine runs.
+    RenamedWhileRunning => an_archived_file_renamed_while_running,
+    /// The same while the engine is stopped.
+    RenamedWhileStopped => an_archived_file_renamed_while_stopped,
+    /// An archived file is copied to a name a pattern matches and truncated
+    /// while the engine is stopped.
+    CopiedWhileStopped => an_archived_file_copied_and_truncated_while_stopped,
+    /// Two patterns match one file.
+    TwoPatterns => a_file_that_two_patterns_match,
+    /// Two names, hard links, of one file.
+    HardLink => a_file_with_two_names,
+    /// Two windows of one unit are on the wire, and both fail, the lower one
+    /// first.
+    LowerWindowFailsFirst => two_failed_windows_of_one_source_the_lower_one_first,
+    /// The same, and the upper one fails and is read again before the lower
+    /// one fails.
+    UpperWindowFailsFirst => two_failed_windows_of_one_source_the_upper_one_first,
+    /// A batch fails and its source grows before the range is read again.
+    GrownBeforeReRead => a_failed_range_whose_source_grows_before_it_is_read_again,
+    /// More is waiting than the engine may hold, and the store is stalled.
+    BacklogOverBound => a_backlog_over_what_the_engine_may_hold,
+    /// The same, all of it failed ranges whose files were renamed away.
+    ManyRotatedReReads => many_rotated_re_reads_over_what_the_engine_may_hold,
+    /// `process-once` over more than one pass takes in.
+    ProcessOnceDrain => a_backlog_process_once_drains,
+    /// The first `process-once` of an engine whose source is slow to answer.
+    ProcessOnceSlowSource => what_a_first_process_once_makes_of_a_slow_source,
+    /// What waits at a start is archived without waiting for its age.
+    SealedAtStart => what_waits_at_a_start,
+    /// The source is deleted and made again under its name, longer than it
+    /// was, while the engine runs.
+    ReplacedWhileRunning => a_source_deleted_and_made_again_while_running,
+    /// The same while the engine is stopped, and nothing but the content past
+    /// the first page tells the two apart: a file is made again at the inode
+    /// it had.
+    ReplacedWhileStopped => a_source_deleted_and_made_again_while_stopped,
+    /// A batch fails, its range is handed back, and the source is deleted and
+    /// made again under its name, longer than it was, before it is read again.
+    ReplacedAfterHandBack => a_failed_range_whose_source_is_deleted_and_made_again,
+    /// The rest of a file that was renamed to a name no pattern matches: a
+    /// failed range of it has been read again and archived, and the engine is
+    /// restarted before it has read what follows.
+    RestOfRotatedAfterRestart => the_rest_of_a_rotated_file_after_a_restart,
+    /// A file grows and is renamed to a name no pattern matches before the
+    /// engine has read the new lines.
+    RenamedBeforeItWasRead => lines_renamed_away_before_they_were_read,
+    /// The same while the engine is stopped. For a topic: the broker removes
+    /// the records, as retention does.
+    RemovedWhileStopped => lines_removed_while_stopped_before_they_were_read,
+    /// One unit cannot be positioned; the others have data.
+    SeekFails => a_unit_that_cannot_be_positioned,
+}
+
+/// More files than the file source keeps descriptors on (128).
+const CROWD: usize = 130;
+
+/// What a scenario saw. Groups of lines are named as the scenario wrote them;
+/// "failed (2 of 130)" is two lines of the group `failed`.
+/// The WARN and ERROR lines that are more than the ordinary course of a batch
+/// that failed ([`ROUTINE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Told {
+    /// A range is given up.
+    GivenUp,
+    /// Records were gone before they were read.
+    Removed,
+    /// A file is not what it was, and is read from its start. Nothing about
+    /// lines that are missing.
+    ReadFromStart,
+    /// A range cannot be read again as it was. The line adds that nothing is
+    /// lost, which is not so when the range never was archived.
+    NotAsCut,
+    /// Two names of one file are archived twice.
+    TwoNames,
+    /// A topic was made again. Nothing about records that are missing.
+    TopicMadeAgain,
+}
+
+impl Told {
+    const ALL: &'static [Told] = &[
+        Told::GivenUp,
+        Told::Removed,
+        Told::ReadFromStart,
+        Told::NotAsCut,
+        Told::TwoNames,
+        Told::TopicMadeAgain,
+    ];
+
+    /// Words its lines have and no others.
+    fn phrases(self) -> &'static [&'static str] {
+        match self {
+            Told::GivenUp => &[
+                "it will not be re-read",
+                "found the file a failed range was rotated to, but every descriptor",
+                "and its topic was deleted and recreated",
+            ],
+            Told::Removed => &["retention removed records this source had not read"],
+            Told::ReadFromStart => &[
+                "file replaced (inode",
+                "file content replaced at the same inode",
+                "rewritten at the same inode",
+                "file truncated (length",
+            ],
+            Told::NotAsCut => &["cannot be rebuilt as first cut"],
+            Told::TwoNames => &["two directory entries name one file"],
+            Told::TopicMadeAgain => &[
+                "was deleted and recreated (its id changed)",
+                "was deleted and recreated since the engine last committed",
+            ],
+        }
+    }
+
+    /// Whether it tells the operator that records are missing.
+    fn names_a_loss(self) -> bool {
+        match self {
+            Told::GivenUp | Told::Removed => true,
+            Told::ReadFromStart | Told::NotAsCut | Told::TwoNames | Told::TopicMadeAgain => false,
+        }
+    }
+}
+
+/// What an engine logs of a batch that failed and is read again, wherever its
+/// file is by then.
+const ROUTINE: &[&str] = &[
+    "batch failed",
+    "its range was handed back to the source and will be re-read",
+    "recovered: REPLAY_REQUIRED",
+    "rewound for replay",
+    "file rotated away since the range was read; the range is re-read",
+    "has left its path; re-reading the range",
+    "committed batch belongs to a",
+    "is VERIFIED, but an earlier range of the same source failed",
+    "is waiting for the source to commit past it",
+    "read does not continue the buffered window",
+];
+
+/// What the engine told its operator. A line that is neither [`ROUTINE`] nor
+/// [`Told`] is kept whole, so a cell that says nothing of it fails.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Heard {
+    /// Ranges counted in `vtop_source_replay_refused_total`, which pages.
+    refused: u64,
+    told: BTreeSet<Told>,
+    other: Vec<String>,
+}
+
+impl Heard {
+    fn is_nothing(&self) -> bool {
+        self == &Self::default()
+    }
+    fn names_a_loss(&self) -> bool {
+        self.told.iter().any(|told| told.names_a_loss())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Outcome {
+    /// Lines in no committed object once the engine had settled.
+    lost: Vec<String>,
+    /// Lines in no committed object after a restart as well.
+    lost_after_restart: Vec<String>,
+    /// Lines in more than one committed object, at the end.
+    twice: Vec<String>,
+    /// What the engine told its operator until it had settled.
+    heard: Heard,
+    /// And after a restart.
+    heard_after_restart: Heard,
+    /// How many sources' worth of records it held, where that was over the
+    /// bound.
+    over_bound: Option<usize>,
+    /// Anything else the scenario declares.
+    note: &'static str,
+}
+
+impl Outcome {
+    fn once() -> Self {
+        Self::default()
+    }
+    fn lost(mut self, groups: &[&str]) -> Self {
+        self.lost = groups.iter().map(|g| g.to_string()).collect();
+        self
+    }
+    /// Lost, and a restart does not bring it back.
+    fn lost_for_good(self, groups: &[&str]) -> Self {
+        let mut seen = self.lost(groups);
+        seen.lost_after_restart.clone_from(&seen.lost);
+        seen
+    }
+    fn twice(mut self, groups: &[&str]) -> Self {
+        self.twice = groups.iter().map(|g| g.to_string()).collect();
+        self
+    }
+    /// `ranges` were counted as refused, and lines say that they are given up.
+    fn refused(mut self, ranges: u64) -> Self {
+        self.heard.refused = ranges;
+        self.told(Told::GivenUp)
+    }
+    fn told(mut self, told: Told) -> Self {
+        self.heard.told.insert(told);
+        self
+    }
+    /// The same after a restart.
+    fn then_refused(mut self, ranges: u64) -> Self {
+        self.heard_after_restart.refused = ranges;
+        self.then_told(Told::GivenUp)
+    }
+    fn then_told(mut self, told: Told) -> Self {
+        self.heard_after_restart.told.insert(told);
+        self
+    }
+    fn held(mut self, sources: usize) -> Self {
+        self.over_bound = Some(sources);
+        self
+    }
+    fn note(mut self, note: &'static str) -> Self {
+        self.note = note;
+        self
+    }
+    /// Every line archived once, within the bound, and no operator called.
+    fn is_clean(&self) -> bool {
+        self.lost.is_empty()
+            && self.lost_after_restart.is_empty()
+            && self.twice.is_empty()
+            && self.over_bound.is_none()
+            && self.heard.is_nothing()
+            && self.heard_after_restart.is_nothing()
+    }
+}
+
+#[derive(Debug)]
+enum Cell {
+    /// The scenario runs, and this is the right result. No line is lost.
+    Runs(Outcome),
+    /// It runs as it should, and lines are in more than one object: why.
+    Repeats(&'static str, Outcome),
+    /// Lines are lost that no engine could have archived, and it says so.
+    AcceptedLoss(&'static str, Outcome),
+    /// The source has no such case.
+    NotApplicable(&'static str),
+    /// The source could, and by decision does not.
+    ByDecision(&'static str),
+    /// The case cannot arise before the known gap of that scenario is closed.
+    /// Then this needs an answer, and the table fails until it has one.
+    Behind(Scenario),
+    /// A known fault: exactly this wrong result, until it is fixed.
+    KnownGap {
+        finding: &'static str,
+        wrong: Outcome,
+    },
+    /// The source has the case, and no test here can make it happen yet.
+    NotShown(&'static str),
+}
+use Cell::{AcceptedLoss, Behind, ByDecision, KnownGap, NotApplicable, NotShown, Repeats, Runs};
+
+const NO_PATHS: &str = "a partition has no path, name or descriptor";
+const BROKER_AWAY: &str = "a range is handed back by setting the partition's cursor, which asks \
+                           the broker nothing: read in the code, not run with a broker away";
+const AS_CUT: &str = "the failed range is rebuilt as first cut";
+/// Files only. Of 130 rows still to be read again, a start hands back 128, and
+/// which ones is chance: the rows of ranges read again from a renamed file stay
+/// as they are, so a later start may or may not choose the two that are missing.
+const ONE_RUN: &str = "not looked at after another restart, whose result is chance";
+
+const PAGE_IN_BOTH: &str = "the first page is in the old content and in the new, once in each";
+
+const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
+
+const FILE_DROPPED: &str = "a range handed back to a file not held is dropped when the file is \
+                            renamed first, and no line names the loss";
+const SPOOL_DROPPED: &str = "a spool range handed back is dropped when its file is renamed or \
+                             replaced first, and the engine says that nothing is lost until it \
+                             is started again";
+
+/// [`SPOOL_DROPPED`], for so many spools.
+fn dropped(ranges: u64) -> Outcome {
+    Outcome::once()
+        .lost_for_good(&["failed"])
+        .told(Told::ReadFromStart)
+        .told(Told::NotAsCut)
+        .then_refused(ranges)
+}
+
+const NEVER_READ: &str = "lines never read are lost with their file's name and nothing says so";
+
+fn never_read() -> Outcome {
+    Outcome::once()
+        .lost_for_good(&["unread"])
+        .told(Told::ReadFromStart)
+}
+
+fn gap(finding: &'static str, wrong: Outcome) -> Cell {
+    KnownGap { finding, wrong }
+}
+
+/// What is expected of `source` in `scenario`.
+fn cell(source: Source, scenario: Scenario) -> Cell {
+    use Scenario::*;
+    use Source::*;
+    match scenario {
+        RenamedWhileUploading => match source {
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => gap(
+                "a spool range is not looked for under the name its file was renamed to",
+                Outcome::once()
+                    .lost_for_good(&["failed"])
+                    .refused(1)
+                    .told(Told::ReadFromStart)
+                    .then_refused(1),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        RenamedAfterHandBack => match source {
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        CrowdRenamedAfterHandBack => match source {
+            File => gap(
+                FILE_DROPPED,
+                Outcome::once()
+                    .lost(&["failed (2 of 130)"])
+                    .told(Told::ReadFromStart)
+                    .told(Told::NotAsCut)
+                    .note(ONE_RUN),
+            ),
+            WholeFile => gap(
+                FILE_DROPPED,
+                Outcome::once()
+                    .lost(&["failed (2 of 130)"])
+                    .told(Told::ReadFromStart)
+                    .note(ONE_RUN),
+            ),
+            SyslogSpool => gap(SPOOL_DROPPED, dropped(130)),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        CrowdRenamedWhileStopped => match source {
+            File | WholeFile => gap(
+                "a failed range whose file is found is given up when 128 others are read again",
+                Outcome::once()
+                    .lost(&["failed (2 of 130)"])
+                    .refused(2)
+                    .note(ONE_RUN),
+            ),
+            SyslogSpool => gap(
+                "a spool range is not looked for under the name its file was renamed to",
+                Outcome::once()
+                    .lost_for_good(&["failed"])
+                    .refused(130)
+                    .then_refused(130),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        RenamedToMatchedName => match source {
+            File | WholeFile => Repeats(
+                "the range is read again from the file it was read from, and that file is a \
+                 source of its own under its new name",
+                Outcome::once().twice(&["failed"]).told(Told::ReadFromStart),
+            ),
+            SyslogSpool => gap(
+                "a false alarm: a spool range archived under its new name is counted as given up",
+                Outcome::once()
+                    .refused(1)
+                    .told(Told::ReadFromStart)
+                    .then_refused(1),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        // The file has grown by the time it is read again.
+        UnreadableAtHandBack | DirectoryClosedAtHandBack => match source {
+            File => Runs(Outcome::once().told(Told::NotAsCut)),
+            WholeFile => Runs(Outcome::once()),
+            SyslogSpool => gap(
+                "a spool that cannot be opened once is taken for one that is gone",
+                Outcome::once().lost_for_good(&["failed"]).refused(1),
+            ),
+            Kafka => NotShown(BROKER_AWAY),
+        },
+        CrowdUnreadableAtHandBack => match source {
+            File => gap(
+                "a file not held that cannot be opened once is taken for one that is gone",
+                Outcome::once()
+                    .lost_for_good(&["failed (2 of 130)"])
+                    .refused(2)
+                    .told(Told::NotAsCut),
+            ),
+            WholeFile => gap(
+                "a file not held that cannot be opened once is taken for one that is gone",
+                Outcome::once()
+                    .lost_for_good(&["failed (2 of 130)"])
+                    .refused(2),
+            ),
+            SyslogSpool => gap(
+                "a spool that cannot be opened once is taken for one that is gone",
+                Outcome::once().lost_for_good(&["failed"]).refused(130),
+            ),
+            Kafka => NotShown(BROKER_AWAY),
+        },
+        RotatedAndUnreadableAtStart => match source {
+            File | WholeFile => gap(
+                "a rotated file that cannot be opened at a start is given up for that run",
+                Outcome::once().lost(&["failed"]).refused(1),
+            ),
+            SyslogSpool => Behind(RenamedWhileUploading),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        ReadErrorOnReRead => match source {
+            File | WholeFile => NotShown(
+                "one failed read of a rotated file gives the range up; no file system here can be \
+                 made to fail a read",
+            ),
+            SyslogSpool => Behind(RenamedWhileUploading),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        StoppedAfterRecovery => match source {
+            File | WholeFile | SyslogSpool | Kafka => Runs(Outcome::once()),
+        },
+        CopyTruncated => match source {
+            File | WholeFile | SyslogSpool => AcceptedLoss(
+                "the bytes are gone from the file, and a copy is not proof of them",
+                Outcome::once()
+                    .lost_for_good(&["failed"])
+                    .refused(1)
+                    .told(Told::ReadFromStart)
+                    .then_refused(1),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        RewrittenKeepingFirstPage => match source {
+            File | WholeFile => Repeats(
+                PAGE_IN_BOTH,
+                Outcome::once().twice(&["page"]).told(Told::ReadFromStart),
+            ),
+            SyslogSpool => gap(
+                "a spool rewritten in place behind its first page is read on from the old position",
+                Outcome::once().lost_for_good(&["fresh (4 of 8)"]),
+            ),
+            Kafka => NotApplicable("a log is only appended to; a topic made again is its own row"),
+        },
+        RenamedWhileRunning | RenamedWhileStopped => match source {
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => gap(
+                "a spool renamed to a matched name is read again from its first byte",
+                Outcome::once()
+                    .twice(&["archived"])
+                    .told(Told::ReadFromStart),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        CopiedWhileStopped => match source {
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => gap(
+                "a copy of a spool made while the engine was stopped is archived again (#984)",
+                Outcome::once()
+                    .twice(&["archived"])
+                    .told(Told::ReadFromStart),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        TwoPatterns => match source {
+            File | WholeFile => Runs(Outcome::once()),
+            SyslogSpool => gap(
+                "a spool that two patterns match is read once for each",
+                Outcome::once().twice(&["archived", "later"]),
+            ),
+            Kafka => NotApplicable("one pattern selects the topics"),
+        },
+        HardLink => match source {
+            File | WholeFile => Repeats(
+                "two names are two sources by ruling (#378), and the engine says so",
+                Outcome::once()
+                    .twice(&["archived"])
+                    .told(Told::TwoNames)
+                    .then_told(Told::TwoNames),
+            ),
+            SyslogSpool => gap(
+                "two names of one spool are archived twice and nothing says so",
+                Outcome::once().twice(&["archived"]),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        LowerWindowFailsFirst => match source {
+            File | WholeFile | SyslogSpool | Kafka => Runs(Outcome::once()),
+        },
+        UpperWindowFailsFirst => match source {
+            File | SyslogSpool | Kafka => Runs(Outcome::once()),
+            WholeFile => Repeats(
+                "the upper window is archived when the lower one is handed back, and the re-read \
+                 of a whole file is not cut where that window started: it holds both",
+                Outcome::once().twice(&["second"]),
+            ),
+        },
+        // A whole file is one record and cannot stop at a recorded end (#626).
+        GrownBeforeReRead => match source {
+            File | SyslogSpool | Kafka => Runs(Outcome::once().note(AS_CUT)),
+            WholeFile => Runs(Outcome::once()),
+        },
+        BacklogOverBound => match source {
+            File | WholeFile | SyslogSpool => Runs(Outcome::once()),
+            Kafka => gap(
+                "what is buffered over all topics has no bound",
+                Outcome::once().held(BACKLOG),
+            ),
+        },
+        ManyRotatedReReads => match source {
+            File | WholeFile => gap(
+                "re-reads of rotated files take nothing from a pass's bound",
+                Outcome::once().held(BACKLOG),
+            ),
+            // A spool is not read under another name yet.
+            SyslogSpool => Behind(RenamedWhileUploading),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        ProcessOnceDrain => match source {
+            File | WholeFile | SyslogSpool | Kafka => Runs(Outcome::once()),
+        },
+        ProcessOnceSlowSource => match source {
+            File | WholeFile | SyslogSpool => {
+                NotApplicable("a file has no first answer to wait for: it is opened and read")
+            }
+            Kafka => gap(
+                "process-once takes a first poll that came back empty for a drained topic",
+                Outcome::once().note(NOTHING_THERE),
+            ),
+        },
+        SealedAtStart => match source {
+            File | SyslogSpool => Runs(Outcome::once()),
+            WholeFile => ByDecision("a file still being written would become two objects (#736)"),
+            Kafka => ByDecision("a poll does not tell that a partition has nothing more (#736)"),
+        },
+        ReplacedWhileStopped => match source {
+            File | WholeFile => Repeats(
+                PAGE_IN_BOTH,
+                Outcome::once().twice(&["page"]).told(Told::ReadFromStart),
+            ),
+            SyslogSpool => gap(
+                "a spool made again at the inode it had, with the same first page, is read on",
+                Outcome::once().lost_for_good(&["fresh (4 of 8)"]),
+            ),
+            Kafka => Repeats(
+                PAGE_IN_BOTH,
+                Outcome::once().twice(&["page"]).told(Told::TopicMadeAgain),
+            ),
+        },
+        ReplacedWhileRunning => match source {
+            File | WholeFile | SyslogSpool => Runs(Outcome::once().told(Told::ReadFromStart)),
+            Kafka => Repeats(
+                "what is read of the new topic before the engine finds out is read again",
+                Outcome::once()
+                    .twice(&["fresh (4 of 8)"])
+                    .told(Told::TopicMadeAgain),
+            ),
+        },
+        // The file source has the old file open and archives the range from it.
+        ReplacedAfterHandBack => match source {
+            File | WholeFile => gap(
+                "a false alarm: the row of a range archived from a file that is gone stays \
+                 failed, and the next start counts it as given up",
+                Outcome::once().told(Told::ReadFromStart).then_refused(1),
+            ),
+            SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
+            // The new topic is read under the old id until the engine asks
+            // again, so the range passes for read again.
+            Kafka => gap(
+                "a failed range that went with its topic is named by the next start only",
+                Outcome::once()
+                    .lost_for_good(&["failed"])
+                    .twice(&["fresh"])
+                    .told(Told::TopicMadeAgain)
+                    .then_refused(1),
+            ),
+        },
+        RestOfRotatedAfterRestart => match source {
+            File => Runs(Outcome::once().told(Told::ReadFromStart)),
+            WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => Behind(RenamedAfterHandBack),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        RenamedBeforeItWasRead => match source {
+            File | WholeFile | SyslogSpool => gap(NEVER_READ, never_read()),
+            Kafka => NotShown(
+                "retention is looked for once a minute, so records removed and passed between two \
+                 looks may go unsaid: read in the code. A running consumer fetches new records \
+                 before a test can remove them",
+            ),
+        },
+        RemovedWhileStopped => match source {
+            File | WholeFile | SyslogSpool => gap(NEVER_READ, never_read()),
+            Kafka => AcceptedLoss(
+                "the broker removed the records before they were read (#361)",
+                Outcome::once()
+                    .lost_for_good(&["unread"])
+                    .told(Told::Removed),
+            ),
+        },
+        SeekFails => match source {
+            File | WholeFile | SyslogSpool => {
+                NotApplicable("each file is opened and positioned by its own read")
+            }
+            Kafka => NotShown(
+                "one seek that fails ends the pass for every topic; nothing outside the adapter \
+                 can make a seek fail",
+            ),
+        },
+    }
+}
+
+/// How many sources a backlog scenario has.
+const BACKLOG: usize = 8;
+
+/// Run one cell and compare. What is wrong with it, or nothing.
+async fn check(source: Source, scenario: Scenario) -> Option<String> {
+    let expected = cell(source, scenario);
+    let at = format!("{scenario:?} / {source:?}");
+    let (gap, want) = match &expected {
+        NotApplicable(why) => {
+            println!("source_matrix | {at} | not applicable: {why}");
+            return None;
+        }
+        ByDecision(why) => {
+            println!("source_matrix | {at} | by decision: {why}");
+            return None;
+        }
+        Behind(gap) => {
+            println!("source_matrix | {at} | behind the gap of {gap:?}");
+            return None;
+        }
+        NotShown(why) => {
+            println!("source_matrix | {at} | NOT SHOWN: {why}");
+            return None;
+        }
+        Runs(want) | Repeats(_, want) | AcceptedLoss(_, want) => (None, want),
+        KnownGap { finding, wrong } => (Some(*finding), wrong),
+    };
+    if scenario.closes_a_path() && no_mode_stops_us() {
+        println!("source_matrix | {at} | NOT RUN: this user opens a file whatever its mode");
+        return None;
+    }
+    let started = Instant::now();
+    // Boxed: the future of a whole engine is large, and a test's stack is not.
+    let got = Box::pin(observe(source, scenario, true)).await;
+    let took = started.elapsed().as_millis();
+    println!("source_matrix | {at} | {got:?} | gap: {gap:?} | {took} ms");
+    if &got != want {
+        return Some(match gap {
+            Some(finding) => format!(
+                "{at}: the known gap ({finding}) no longer gives the result it is declared with. \
+                 If it is fixed, make the cell `Runs`.\n  declared {want:?}\n  observed {got:?}"
+            ),
+            None => format!("{at}:\n  expected {want:?}\n  observed {got:?}"),
+        });
+    }
+    if gap.is_some() {
+        let control = Box::pin(observe(source, scenario, false)).await;
+        println!("source_matrix | {at} | without the fault: {control:?}");
+        if !control.is_clean() {
+            return Some(format!(
+                "{at}: the steps without the fault do not archive every line once, so what the \
+                 gap shows may be the setup's: {control:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// An engine on one source, what was written to that source, and the store.
+struct Rig {
+    source: Source,
+    dir: tempfile::TempDir,
+    cfg: VtopConfig,
+    engine: Option<Engine>,
+    store: Arc<GatedObjects>,
+    /// Every line written that has to be archived, by group.
+    written: Vec<(&'static str, String)>,
+    logs: CapturedLogs,
+    /// How much of `logs`, and of the count of refused ranges, a look has
+    /// already told of.
+    seen: (usize, u64),
+    _capturing: tracing::subscriber::DefaultGuard,
+    #[cfg(feature = "kafka")]
+    topics: live::Topics,
+}
+
+impl Rig {
+    /// `patterns` are names in the rig's directory.
+    async fn new(
+        source: Source,
+        tag: &str,
+        patterns: &[&str],
+        adjust: impl FnOnce(&mut VtopConfig),
+    ) -> Self {
+        telemetry::init().unwrap();
+        let (logs, _capturing) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let paths: Vec<String> = patterns
+            .iter()
+            .map(|p| {
+                dir.path()
+                    .join("src")
+                    .join(p)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            &format!("sqlite://{}", dir.path().join("state.db").display()),
+            paths.clone(),
+            "mock",
+        );
+        // The objects are read back as text.
+        cfg.compression.kind = vtop_core::types::CompressionType::None;
+        // Nothing is sealed for its age: a scenario seals.
+        cfg.batching.max_batch_age_seconds = 3_600;
+        cfg.engine.tenant = format!("matrix-{source:?}-{tag}").to_lowercase();
+        #[cfg(feature = "kafka")]
+        let topics = live::Topics::new();
+        match source {
+            Source::File => {}
+            Source::WholeFile => cfg.sources.file.as_mut().unwrap().whole_file = true,
+            Source::SyslogSpool => {
+                cfg.sources.file = None;
+                cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+                    enabled: true,
+                    paths,
+                });
+            }
+            Source::Kafka => {
+                cfg.sources.file = None;
+                cfg.batching.source_poll_wait_ms = 500;
+                #[cfg(feature = "kafka")]
+                {
+                    cfg.sources.kafka = Some(topics.source_config());
+                }
+            }
+        }
+        adjust(&mut cfg);
+        let mut rig = Self {
+            source,
+            dir,
+            cfg,
+            engine: None,
+            store: GatedObjects::new(),
+            written: Vec::new(),
+            logs,
+            seen: (0, 0),
+            _capturing,
+            #[cfg(feature = "kafka")]
+            topics,
+        };
+        rig.start().await;
+        rig
+    }
+
+    async fn start(&mut self) {
+        assert!(self.engine.is_none(), "one engine at a time");
+        let mut engine = Box::pin(Engine::new(
+            self.cfg.clone(),
+            StreamsConfig { streams: vec![] },
+        ))
+        .await
+        .unwrap();
+        engine.backend = self.store.clone();
+        Box::pin(engine.recover()).await.unwrap();
+        self.engine = Some(engine);
+    }
+
+    fn stop(&mut self) {
+        drop(self.engine.take().expect("running"));
+    }
+
+    fn engine(&mut self) -> &mut Engine {
+        self.engine.as_mut().expect("running")
+    }
+
+    /// The path `name` in the source directory.
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join("src").join(name)
+    }
+
+    /// Append `lines` new lines of `len` bytes, newline included, to `name`: a
+    /// file, or the topic that stands for it.
+    async fn write_lines(&mut self, name: &str, group: &'static str, lines: usize, len: usize) {
+        let from = self.written.len();
+        for n in from..from + lines {
+            let line = format!("{group} {n:04} ");
+            let line = format!("{line}{}", "x".repeat((len - 1).saturating_sub(line.len())));
+            self.written.push((group, line));
+        }
+        let new: Vec<String> = self.written[from..]
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect();
+        if self.source == Source::Kafka {
+            #[cfg(feature = "kafka")]
+            self.topics.produce(name, &new).await;
+        } else {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.path(name))
+                .unwrap();
+            writeln!(file, "{}", new.join("\n")).unwrap();
+        }
+    }
+
+    async fn write(&mut self, name: &str, group: &'static str, lines: usize) {
+        self.write_lines(name, group, lines, 20).await;
+    }
+
+    async fn rows(&self) -> Vec<BatchRecord> {
+        self.engine
+            .as_ref()
+            .expect("running")
+            .store
+            .list_batches()
+            .await
+            .unwrap()
+    }
+
+    async fn failed_rows(&self) -> usize {
+        self.rows()
+            .await
+            .iter()
+            .filter(|r| matches!(r.state, BatchState::Failed | BatchState::ReplayRequired))
+            .count()
+    }
+
+    /// The store refuses `batches` puts, and a pass seals exactly that many
+    /// batches. `change` is made once all of them have been read and none has
+    /// settled, or not at all; the last thing before it returns, every one of
+    /// them has failed and been handed back.
+    async fn fail_batches(&mut self, batches: usize, change: Option<Box<dyn FnOnce() + '_>>) {
+        assert_eq!(self.failed_rows().await, 0, "the first failure of the rig");
+        let before = self.rows().await.len();
+        for _ in 0..batches {
+            self.store.refuse_once("");
+        }
+        let gate = change.is_some().then(|| self.store.gate(""));
+        let source_type = self.source.source_type();
+        let ledger = self.engine().store.clone();
+        let sealed = ledger.clone();
+        let changing = async {
+            let (Some(gate), Some(change)) = (gate, change) else {
+                return;
+            };
+            while ledger.list_batches().await.unwrap().len() < before + batches {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            change();
+            gate.add_permits(1_000_000);
+        };
+        let engine = self.engine.as_mut().expect("running");
+        let running = async {
+            // A Kafka poll may come back empty before the first records do.
+            while sealed.list_batches().await.unwrap().len() < before + batches {
+                let _ = Box::pin(engine.run_source(source_type.clone(), true)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(running, changing)
+        })
+        .await
+        .expect("the batches were not sealed and settled");
+        assert_eq!(
+            self.failed_rows().await,
+            batches,
+            "every batch of the pass failed"
+        );
+    }
+
+    /// Forced passes until nothing more is to come. Errors are passed over, as
+    /// the run loop does.
+    async fn settle(&mut self) {
+        let source_type = self.source.source_type();
+        // Files answer at once, and eight passes are more than a scenario
+        // needs. A broker does not: until every line is there, and a little
+        // longer for what may come twice, or for as long as it may take. A
+        // topic made again is left alone for five seconds first.
+        let (least, longest) = match self.source {
+            Source::File | Source::WholeFile | Source::SyslogSpool => (8, Duration::ZERO),
+            Source::Kafka => (3, Duration::from_secs(30)),
+        };
+        let began = Instant::now();
+        let mut passes = 0;
+        while passes < least || (began.elapsed() < longest && !self.lines_lost().await.is_empty()) {
+            let _ = Box::pin(self.engine().run_source(source_type.clone(), true)).await;
+            passes += 1;
+        }
+    }
+
+    /// The lines of the objects that committed rows name, and how many
+    /// objects each is in.
+    async fn archived(&self) -> BTreeMap<String, usize> {
+        let mut objects = BTreeSet::new();
+        for row in self.rows().await {
+            if row.state == BatchState::SourceCommitted {
+                objects.insert(row.object_uri.expect("a committed row names its object"));
+            }
+        }
+        let mut lines = BTreeMap::new();
+        for uri in objects {
+            let body = self.store.get_object(&uri).await.unwrap();
+            for line in String::from_utf8(body).unwrap().lines() {
+                *lines.entry(line.to_owned()).or_insert(0) += 1;
+            }
+        }
+        for line in lines.keys() {
+            assert!(
+                self.written.iter().any(|(_, written)| written == line),
+                "archived, and never written: {line:?}"
+            );
+        }
+        lines
+    }
+
+    /// The groups with a line whose number of copies `is` true for.
+    async fn groups(&self, is: impl Fn(usize) -> bool) -> Vec<String> {
+        let archived = self.archived().await;
+        let mut groups: Vec<(&str, usize, usize)> = Vec::new();
+        for (group, line) in &self.written {
+            let hit = usize::from(is(archived.get(line).copied().unwrap_or(0)));
+            match groups.iter_mut().find(|(g, ..)| g == group) {
+                Some((_, hits, of)) => {
+                    *hits += hit;
+                    *of += 1;
+                }
+                None => groups.push((group, hit, 1)),
+            }
+        }
+        groups
+            .into_iter()
+            .filter(|(_, hits, _)| *hits > 0)
+            .map(|(group, hits, of)| {
+                if hits == of {
+                    group.to_owned()
+                } else {
+                    format!("{group} ({hits} of {of})")
+                }
+            })
+            .collect()
+    }
+
+    async fn lines_lost(&self) -> Vec<String> {
+        self.groups(|copies| copies == 0).await
+    }
+
+    /// Replays of this rig's source the engine has counted as refused.
+    fn refused(&self) -> u64 {
+        counter_value(
+            "vtop_source_replay_refused_total",
+            &[("tenant", self.cfg.engine.tenant.as_str())],
+        )
+    }
+
+    /// What the engine told its operator since this was last asked.
+    fn heard(&mut self) -> Heard {
+        let (lines, refused) = (self.logs.lines(), self.refused());
+        let (from, counted) = std::mem::replace(&mut self.seen, (lines.len(), refused));
+        let mut heard = Heard {
+            refused: refused - counted,
+            ..Heard::default()
+        };
+        for line in &lines[from..] {
+            let has = |phrases: &[&str]| phrases.iter().any(|phrase| line.contains(phrase));
+            let mut told = Told::ALL.iter().filter(|told| has(told.phrases()));
+            if let Some(told) = told.next() {
+                heard.told.insert(*told);
+            } else if !has(ROUTINE) {
+                heard.other.push(line.clone());
+            }
+        }
+        heard
+    }
+
+    /// What this run of the engine leaves.
+    async fn look(&mut self) -> Outcome {
+        Outcome {
+            lost: self.lines_lost().await,
+            twice: self.groups(|copies| copies > 1).await,
+            heard: self.heard(),
+            ..Outcome::default()
+        }
+    }
+
+    /// Let the engine settle, look; restart it, let it settle, look again.
+    async fn outcome(mut self) -> Outcome {
+        self.settle().await;
+        let first = self.look().await;
+        self.stop();
+        self.start().await;
+        self.settle().await;
+        let last = self.look().await;
+        Outcome {
+            lost: first.lost,
+            lost_after_restart: last.lost,
+            twice: last.twice,
+            heard: first.heard,
+            heard_after_restart: last.heard,
+            ..Outcome::default()
+        }
+    }
+
+    /// Passes against a store that takes nothing, until the engine reads no
+    /// more or holds everything: how many sources' worth of records it held at
+    /// most, when that is over its budget and the one read a pass always takes.
+    async fn held_over_bound(&mut self, sources: usize) -> Option<usize> {
+        let source_type = self.source.source_type();
+        let each = self.written.iter().map(|(_, l)| l.len()).sum::<usize>() / sources;
+        let gate = self.store.gate("");
+        let mut most = 0;
+        for _ in 0..20 {
+            // A pass over a full engine waits for a batch, and none ends here.
+            if self.engine().inflight_is_full(&source_type) || most >= sources {
+                break;
+            }
+            let _ = Box::pin(self.engine().run_source(source_type.clone(), false)).await;
+            let engine = self.engine();
+            let buffered: usize = engine.pending.values().map(|b| b.batcher.byte_len()).sum();
+            let held = buffered + engine.inflight_bytes(&source_type);
+            most = most.max((held + each / 2) / each);
+        }
+        assert!(most > 0, "the passes read nothing");
+        let bound = self.engine().inflight_byte_budget() / each + 1;
+        gate.add_permits(1_000_000);
+        (most > bound).then_some(most)
+    }
+}
+
+impl Scenario {
+    /// Whether it takes a path's mode away ([`lock_out`]).
+    fn closes_a_path(self) -> bool {
+        use Scenario::*;
+        matches!(
+            self,
+            UnreadableAtHandBack
+                | DirectoryClosedAtHandBack
+                | CrowdUnreadableAtHandBack
+                | RotatedAndUnreadableAtStart
+        )
+    }
+}
+
+/// Whether this user may open a file of mode 000, as root may in a container:
+/// a path cannot be closed to it. A scenario that is not in
+/// [`Scenario::closes_a_path`] fails in [`lock_out`] then.
+fn no_mode_stops_us() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::File::open(file.path()).is_ok()
+}
+
+/// Make `path` unreadable, and prove it.
+fn lock_out(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let error = std::fs::File::open(path).expect_err("this user opens a path of mode 000");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+fn let_in(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if path.is_dir() { 0o755 } else { 0o644 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Rename `path` to `path.1`, as rotation does.
+fn rotate(path: &Path) {
+    std::fs::rename(path, format!("{}.1", path.display())).unwrap();
+}
+
+/// The name of the `n`th source of a scenario with many.
+fn nth(n: usize) -> String {
+    format!("app-{n:03}.log")
+}
+
+/// Run `scenario` on `source` and say what became of the lines. Without
+/// `fault` the steps are the same but for the one the scenario is named after.
+async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
+    let tag = format!("{scenario:?}-{fault}");
+    let none = |_: &mut VtopConfig| {};
+    const APP: &str = "app.log";
+    match scenario {
+        Scenario::RenamedWhileUploading | Scenario::RenamedToMatchedName => {
+            let pattern = match scenario {
+                Scenario::RenamedToMatchedName => "app.log*",
+                _ => APP,
+            };
+            let mut rig = Rig::new(source, &tag, &[pattern], none).await;
+            rig.write(APP, "failed", 2).await;
+            let path = rig.path(APP);
+            let change = Box::new(move || {
+                if fault {
+                    rotate(&path);
+                }
+            });
+            rig.fail_batches(1, Some(change)).await;
+            rig.write(APP, "new", 2).await;
+            rig.outcome().await
+        }
+        Scenario::RenamedAfterHandBack => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            assert_eq!(rig.refused(), 0, "the range was handed back");
+            if fault {
+                rotate(&rig.path(APP));
+            }
+            rig.write(APP, "new", 2).await;
+            rig.outcome().await
+        }
+        Scenario::CrowdRenamedAfterHandBack | Scenario::CrowdRenamedWhileStopped => {
+            let stopped = scenario == Scenario::CrowdRenamedWhileStopped;
+            let mut rig = Rig::new(source, &tag, &["app-*.log"], none).await;
+            for n in 0..CROWD {
+                rig.write(&nth(n), "failed", 1).await;
+            }
+            rig.fail_batches(CROWD, None).await;
+            assert_eq!(rig.refused(), 0, "every range was handed back");
+            if stopped {
+                rig.stop();
+            }
+            for n in 0..CROWD {
+                if fault {
+                    rotate(&rig.path(&nth(n)));
+                }
+                rig.write(&nth(n), "new", 1).await;
+            }
+            if stopped {
+                rig.start().await;
+            }
+            if source == Source::SyslogSpool {
+                return rig.outcome().await;
+            }
+            rig.settle().await;
+            rig.look().await.note(ONE_RUN)
+        }
+        Scenario::UnreadableAtHandBack
+        | Scenario::DirectoryClosedAtHandBack
+        | Scenario::CrowdUnreadableAtHandBack => {
+            let files = match scenario {
+                Scenario::CrowdUnreadableAtHandBack => CROWD,
+                _ => 1,
+            };
+            let mut rig = Rig::new(source, &tag, &["app-*.log"], none).await;
+            for n in 0..files {
+                rig.write(&nth(n), "failed", 1).await;
+            }
+            let paths: Vec<PathBuf> = match scenario {
+                Scenario::DirectoryClosedAtHandBack => vec![rig.dir.path().join("src")],
+                _ => (0..files).map(|n| rig.path(&nth(n))).collect(),
+            };
+            let locked = paths.clone();
+            let change = Box::new(move || {
+                if fault {
+                    locked.iter().for_each(|path| lock_out(path));
+                }
+            });
+            rig.fail_batches(files, Some(change)).await;
+            paths.iter().for_each(|path| let_in(path));
+            for n in 0..files {
+                rig.write(&nth(n), "later", 1).await;
+            }
+            rig.outcome().await
+        }
+        Scenario::RotatedAndUnreadableAtStart => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 4).await;
+            rig.fail_batches(1, None).await;
+            rig.stop();
+            let rotated = rig.path("app.log.1");
+            if fault {
+                rotate(&rig.path(APP));
+                lock_out(&rotated);
+            }
+            rig.start().await;
+            if fault {
+                let_in(&rotated);
+            }
+            rig.write(APP, "new", 2).await;
+            rig.outcome().await
+        }
+        Scenario::StoppedAfterRecovery => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            for _ in 0..if fault { 2 } else { 1 } {
+                rig.stop();
+                rig.start().await;
+            }
+            rig.write(APP, "new", 2).await;
+            rig.outcome().await
+        }
+        Scenario::CopyTruncated => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 2).await;
+            let path = rig.path(APP);
+            let change = Box::new(move || {
+                if fault {
+                    std::fs::copy(&path, format!("{}.1", path.display())).unwrap();
+                    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    file.set_len(0).unwrap();
+                }
+            });
+            rig.fail_batches(1, Some(change)).await;
+            rig.write(APP, "new", 1).await;
+            rig.outcome().await
+        }
+        Scenario::RewrittenKeepingFirstPage => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            // 4,200 bytes, over the page a fingerprint covers.
+            rig.write_lines(APP, "page", 42, 100).await;
+            let page = std::fs::read(rig.path(APP)).unwrap();
+            assert!(page.len() > ContentFingerprint::MAX_LEN);
+            rig.write(APP, "old", 4).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            if fault {
+                use std::os::unix::fs::MetadataExt;
+                let inode = std::fs::metadata(rig.path(APP)).unwrap().ino();
+                std::fs::write(rig.path(APP), page).unwrap();
+                assert_eq!(std::fs::metadata(rig.path(APP)).unwrap().ino(), inode);
+            }
+            rig.write(APP, "fresh", 8).await;
+            rig.outcome().await
+        }
+        Scenario::RenamedWhileRunning | Scenario::RenamedWhileStopped => {
+            let stopped = scenario == Scenario::RenamedWhileStopped;
+            let mut rig = Rig::new(source, &tag, &["app.log*"], none).await;
+            rig.write(APP, "archived", 2).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            if stopped {
+                rig.stop();
+            }
+            if fault {
+                rotate(&rig.path(APP));
+            }
+            rig.write(APP, "new", 2).await;
+            if stopped {
+                rig.start().await;
+            }
+            rig.outcome().await
+        }
+        Scenario::CopiedWhileStopped => {
+            let mut rig = Rig::new(source, &tag, &["app.log*"], none).await;
+            rig.write(APP, "archived", 4).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            rig.stop();
+            rig.write(APP, "unread", 2).await;
+            if fault {
+                std::fs::copy(rig.path(APP), rig.path("app.log.1")).unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(rig.path(APP))
+                    .unwrap();
+                file.set_len(0).unwrap();
+            }
+            rig.write(APP, "new", 1).await;
+            rig.start().await;
+            rig.outcome().await
+        }
+        Scenario::TwoPatterns => {
+            let patterns: &[&str] = if fault { &[APP, "*.log"] } else { &[APP] };
+            let mut rig = Rig::new(source, &tag, patterns, none).await;
+            // Two passes over a file that grows, and nothing sealed between
+            // them: windows cut apart. Two equal windows would be one object.
+            rig.write(APP, "archived", 2).await;
+            let _ = Box::pin(rig.engine().run_source(source.source_type(), false)).await;
+            rig.write(APP, "later", 2).await;
+            rig.outcome().await
+        }
+        Scenario::HardLink => {
+            let mut rig = Rig::new(source, &tag, &["*.log"], none).await;
+            rig.write(APP, "archived", 2).await;
+            if fault {
+                std::fs::hard_link(rig.path(APP), rig.path("link.log")).unwrap();
+            }
+            rig.outcome().await
+        }
+        Scenario::LowerWindowFailsFirst | Scenario::UpperWindowFailsFirst => {
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                // A whole file's read is one record.
+                cfg.batching.max_records = if source == Source::WholeFile { 1 } else { 2 };
+            })
+            .await;
+            // Each window's puts, by where it starts in the object's name: two
+            // lines of 20 bytes, or two records. Which failure settles first
+            // decides what is read again, so the test says which.
+            let starts = match source {
+                Source::File | Source::WholeFile | Source::SyslogSpool => ["-b0-", "-b40-"],
+                Source::Kafka => ["-p0-0-", "-p0-2-"],
+            };
+            let [lower, upper] = starts.map(|start| {
+                if fault {
+                    rig.store.refuse_once(start);
+                }
+                rig.store.gate(start)
+            });
+            for (window, group) in ["first", "second"].into_iter().enumerate() {
+                rig.write(APP, group, 2).await;
+                rig.passes_until("a window is sealed", |rows| rows.len() == window + 1)
+                    .await;
+            }
+            let failed = |rows: &[BatchRecord]| {
+                let failed = |r: &&BatchRecord| {
+                    matches!(r.state, BatchState::Failed | BatchState::ReplayRequired)
+                };
+                rows.iter().filter(failed).count()
+            };
+            if !fault {
+                lower.add_permits(1_000_000);
+                upper.add_permits(1_000_000);
+                return rig.outcome().await;
+            }
+            if scenario == Scenario::LowerWindowFailsFirst {
+                lower.add_permits(1_000_000);
+                // The row says FAILED before the engine has the failure: only
+                // a third row shows that the lower window went back first.
+                rig.passes_until("the lower window failed and is read again", |rows| {
+                    failed(rows) == 1 && rows.len() > 2
+                })
+                .await;
+                upper.add_permits(1_000_000);
+            } else {
+                upper.add_permits(1_000_000);
+                rig.passes_until("the upper window failed and is read again", |rows| {
+                    failed(rows) == 1 && rows.len() == 3
+                })
+                .await;
+                lower.add_permits(1_000_000);
+            }
+            rig.passes_until("both windows failed", |rows| failed(rows) == 2)
+                .await;
+            rig.outcome().await
+        }
+        Scenario::GrownBeforeReRead => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            rig.write(APP, "later", 2).await;
+            rig.settle().await;
+            // One object holds the failed range and nothing else.
+            let as_cut = rig.has_object_of("failed").await;
+            let outcome = rig.outcome().await;
+            if as_cut {
+                outcome.note(AS_CUT)
+            } else {
+                outcome
+            }
+        }
+        Scenario::BacklogOverBound => {
+            let mut rig = Rig::new(source, &tag, &["app-*.log"], |cfg| {
+                cfg.batching.max_bytes = 2_000;
+                cfg.batching.max_concurrent_batches = if fault { 1 } else { BACKLOG };
+            })
+            .await;
+            for n in 0..BACKLOG {
+                rig.write_lines(&nth(n), "waiting", 10, 100).await;
+            }
+            let over_bound = rig.held_over_bound(BACKLOG).await;
+            Outcome {
+                over_bound,
+                ..rig.outcome().await
+            }
+        }
+        Scenario::ManyRotatedReReads => {
+            let mut rig = Rig::new(source, &tag, &["app-*.log"], |cfg| {
+                cfg.batching.max_bytes = 2_000;
+                cfg.batching.max_concurrent_batches = BACKLOG;
+            })
+            .await;
+            for n in 0..BACKLOG {
+                rig.write_lines(&nth(n), "failed", 10, 100).await;
+            }
+            rig.fail_batches(BACKLOG, None).await;
+            if fault {
+                for n in 0..BACKLOG {
+                    rotate(&rig.path(&nth(n)));
+                }
+            }
+            // Room for two of them from here.
+            rig.engine().config.batching.max_concurrent_batches = 1;
+            let over_bound = rig.held_over_bound(BACKLOG).await;
+            Outcome {
+                over_bound,
+                ..rig.outcome().await
+            }
+        }
+        Scenario::ProcessOnceDrain => {
+            let mut rig = Rig::new(source, &tag, &["app-*.log"], |cfg| {
+                if source != Source::Kafka {
+                    cfg.batching.source_poll_wait_ms = 5_000;
+                }
+                cfg.batching.max_records = 4;
+            })
+            .await;
+            rig.engine().file_sources_per_pass = 4;
+            let source_type = source.source_type();
+            if source == Source::Kafka {
+                // One topic of several batches. A Kafka run is one poll, and
+                // may find nothing before the first records are there.
+                rig.write(APP, "waiting", 11).await;
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !rig.lines_lost().await.is_empty() && Instant::now() < deadline {
+                    Box::pin(rig.engine().process_once(source_type.clone()))
+                        .await
+                        .unwrap();
+                }
+            } else {
+                for n in 0..11 {
+                    rig.write(&nth(n), "waiting", 1).await;
+                }
+                Box::pin(rig.engine().process_once(source_type))
+                    .await
+                    .unwrap();
+            }
+            let lost = rig.lines_lost().await;
+            Outcome {
+                lost,
+                ..rig.outcome().await
+            }
+        }
+        Scenario::ProcessOnceSlowSource => {
+            // Less than a broker takes for a first fetch, as a rule: the
+            // requests before the poll can take so long that the records are
+            // there by then. The source was not slow then, and it is asked
+            // again, on a topic of its own.
+            let tries = if fault && source.is_live() { 10 } else { 1 };
+            for n in 1.. {
+                let mut rig = Rig::new(source, &format!("{tag}-{n}"), &[APP], |cfg| {
+                    if fault {
+                        cfg.batching.source_poll_wait_ms = 1;
+                    }
+                })
+                .await;
+                rig.write(APP, "waiting", 2).await;
+                let archived = Box::pin(rig.engine().process_once(source.source_type()))
+                    .await
+                    .unwrap();
+                let nothing = archived.is_empty();
+                if !nothing && n < tries {
+                    println!("source_matrix | {tag} | try {n}: the source was not slow");
+                    continue;
+                }
+                rig.engine().config.batching.source_poll_wait_ms = 500;
+                let outcome = rig.outcome().await;
+                return if fault && nothing {
+                    outcome.note(NOTHING_THERE)
+                } else {
+                    outcome
+                };
+            }
+            unreachable!("the last try returns")
+        }
+        Scenario::SealedAtStart => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.stop();
+            rig.write(APP, "waiting", 2).await;
+            rig.start().await;
+            rig.engine().start_catch_up();
+            // Unforced, and an hour from any threshold.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !rig.lines_lost().await.is_empty() && Instant::now() < deadline {
+                let _ = Box::pin(rig.engine().run_source(source.source_type(), false)).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let lost = rig.lines_lost().await;
+            Outcome {
+                lost,
+                ..rig.outcome().await
+            }
+        }
+        Scenario::ReplacedWhileRunning => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "old", 4).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            if fault {
+                rig.delete(APP).await;
+            }
+            rig.write(APP, "fresh", 8).await;
+            if source == Source::Kafka && fault {
+                rig.passes_until_logged("id changed").await;
+            }
+            rig.outcome().await
+        }
+        Scenario::ReplacedWhileStopped => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write_lines(APP, "page", 42, 100).await;
+            rig.write(APP, "old", 4).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            rig.stop();
+            if fault {
+                rig.make_again(APP, "page").await;
+            }
+            rig.write(APP, "fresh", 8).await;
+            rig.start().await;
+            rig.outcome().await
+        }
+        Scenario::ReplacedAfterHandBack => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 4).await;
+            rig.fail_batches(1, None).await;
+            if fault {
+                rig.delete(APP).await;
+            }
+            rig.write(APP, "fresh", 8).await;
+            if source == Source::Kafka && fault {
+                rig.passes_until_logged("id changed").await;
+            }
+            rig.outcome().await
+        }
+        Scenario::RestOfRotatedAfterRestart => {
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                // A read ends with the failed range. A whole file is one record.
+                cfg.batching.max_records = if source == Source::WholeFile { 1 } else { 2 };
+            })
+            .await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            rig.write(APP, "rest", 2).await;
+            if fault {
+                rotate(&rig.path(APP));
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while rig.lines_lost().await.iter().any(|group| group == "failed") {
+                assert!(
+                    Instant::now() < deadline,
+                    "the failed range is not archived"
+                );
+                let _ = Box::pin(rig.engine().run_source(source.source_type(), true)).await;
+            }
+            let left = rig.lines_lost().await;
+            assert_eq!(
+                left.is_empty(),
+                source == Source::WholeFile,
+                "the engine stops before it has read the rest: {left:?}"
+            );
+            rig.stop();
+            rig.write(APP, "new", 2).await;
+            rig.start().await;
+            rig.outcome().await
+        }
+        Scenario::RenamedBeforeItWasRead | Scenario::RemovedWhileStopped => {
+            let stopped = scenario == Scenario::RemovedWhileStopped;
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "read", 2).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            if stopped {
+                rig.stop();
+            }
+            rig.write(APP, "unread", 4).await;
+            if fault {
+                match source {
+                    Source::File | Source::WholeFile | Source::SyslogSpool => {
+                        rotate(&rig.path(APP));
+                    }
+                    Source::Kafka => {
+                        #[cfg(feature = "kafka")]
+                        rig.topics.remove_below(APP, 6).await;
+                    }
+                }
+            }
+            rig.write(APP, "new", 2).await;
+            if stopped {
+                rig.start().await;
+            }
+            rig.outcome().await
+        }
+        Scenario::ReadErrorOnReRead | Scenario::SeekFails => unreachable!("no cell of it runs"),
+    }
+}
+
+impl Rig {
+    /// Unforced passes until the ledger's rows are as `done` wants them.
+    async fn passes_until(&mut self, what: &str, done: impl Fn(&[BatchRecord]) -> bool) {
+        let source_type = self.source.source_type();
+        for _ in 0..500 {
+            if done(&self.rows().await) {
+                return;
+            }
+            let _ = Box::pin(self.engine().run_source(source_type.clone(), false)).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let states: Vec<_> = self.rows().await.iter().map(|r| r.state).collect();
+        panic!("{what}: not after 500 passes, the rows are {states:?}");
+    }
+
+    /// Forced passes until the engine logs `phrase`, for two minutes.
+    async fn passes_until_logged(&mut self, phrase: &str) {
+        let source_type = self.source.source_type();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !self.logs.lines().iter().any(|line| line.contains(phrase)) {
+            assert!(
+                Instant::now() < deadline,
+                "the engine did not log {phrase:?} in two minutes; it logged:\n{}",
+                self.logs.lines().join("\n")
+            );
+            let _ = Box::pin(self.engine().run_source(source_type.clone(), true)).await;
+        }
+    }
+
+    /// Whether a committed object holds the lines of `group` and no others.
+    async fn has_object_of(&self, group: &str) -> bool {
+        let want: String = self
+            .written
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .map(|(_, line)| format!("{line}\n"))
+            .collect();
+        for row in self.rows().await {
+            if row.state == BatchState::SourceCommitted {
+                let uri = row.object_uri.expect("a committed row names its object");
+                if self.store.get_object(&uri).await.unwrap() == want.as_bytes() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// While the engine is stopped: `name` is gone and there again with the
+    /// lines of `group`, a file at the inode it had. Whether a file system
+    /// gives an inode out again, and to whom, is not the test's to decide
+    /// (APFS never does), so the file is written over in place. To an engine
+    /// that starts afterwards the two differ in the birth time alone, which no
+    /// source reads.
+    async fn make_again(&mut self, name: &str, group: &str) {
+        let lines: Vec<String> = self
+            .written
+            .iter()
+            .filter(|(g, _)| *g == group)
+            .map(|(_, line)| line.clone())
+            .collect();
+        if self.source == Source::Kafka {
+            self.delete(name).await;
+            #[cfg(feature = "kafka")]
+            self.topics.produce(name, &lines).await;
+            return;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let path = self.path(name);
+        let had = std::fs::metadata(&path).unwrap().ino();
+        let content = lines.join("\n") + "\n";
+        assert!(content.len() > ContentFingerprint::MAX_LEN);
+        std::fs::write(&path, content).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), had);
+    }
+
+    async fn delete(&mut self, name: &str) {
+        if self.source == Source::Kafka {
+            #[cfg(feature = "kafka")]
+            self.topics.delete(name).await;
+        } else {
+            std::fs::remove_file(self.path(name)).unwrap();
+        }
+    }
+}
+
+/// Every pair has an answer, and the answer fits its kind: no `Runs` cell
+/// loses a line or archives one twice, a `Repeats` cell says why it does, an
+/// accepted loss is told as one, and a gap is wrong.
+#[test]
+fn every_cell_is_what_it_says_it_is() {
+    for source_type in SOURCE_TYPES {
+        for source in Source::of(source_type) {
+            assert_eq!(&source.source_type(), source_type);
+            for scenario in Scenario::ALL {
+                let at = format!("{scenario:?} / {source:?}");
+                match cell(*source, *scenario) {
+                    cell @ (Runs(_) | Repeats(..)) => {
+                        let (why, outcome) = match cell {
+                            Repeats(why, outcome) => (why, outcome),
+                            Runs(outcome) => ("", outcome),
+                            _ => unreachable!("one of the two"),
+                        };
+                        assert_eq!(!outcome.twice.is_empty(), !why.is_empty(), "{at} says why");
+                        assert!(outcome.lost.is_empty(), "{at}: a loss is not `Runs`");
+                        assert!(outcome.lost_after_restart.is_empty(), "{at}");
+                        assert_eq!(outcome.over_bound, None, "{at}");
+                        for heard in [outcome.heard, outcome.heard_after_restart] {
+                            assert_eq!(heard.refused, 0, "{at}: a false alarm is a gap");
+                            assert!(!heard.names_a_loss(), "{at}: a false alarm is a gap");
+                        }
+                    }
+                    AcceptedLoss(why, outcome) => {
+                        assert!(!why.is_empty(), "{at} says why");
+                        assert!(!outcome.lost_after_restart.is_empty(), "{at} loses nothing");
+                        assert!(outcome.heard.names_a_loss(), "{at}: nobody is told");
+                    }
+                    KnownGap { finding, wrong } => {
+                        assert!(!finding.is_empty(), "{at} names its finding");
+                        assert!(
+                            !wrong.is_clean() || !wrong.note.is_empty(),
+                            "{at}: not wrong"
+                        );
+                    }
+                    Behind(gap) => assert!(
+                        matches!(cell(*source, gap), KnownGap { .. }),
+                        "{at} waited for the gap of {gap:?}, which is closed: it can happen now"
+                    ),
+                    NotApplicable(why) | ByDecision(why) | NotShown(why) => {
+                        assert!(!why.is_empty(), "{at} says why");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The Kafka column. One test, so the whole column is reported whatever fails
+/// in it, and without a broker it fails.
+#[cfg(feature = "kafka")]
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn the_kafka_column() {
+    live::require_broker();
+    let mut wrong = Vec::new();
+    for scenario in Scenario::ALL {
+        wrong.extend(check(Source::Kafka, *scenario).await);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// Where the broker is, as the other live tests read it.
+#[cfg(feature = "kafka")]
+#[path = "../../../../../tests/kafka_broker_env.rs"]
+mod broker_env;
+
+/// The topics of a live cell.
+#[cfg(feature = "kafka")]
+mod live {
+    use super::broker_env;
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::client::DefaultClientContext;
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    use rdkafka::{Offset, TopicPartitionList};
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+    use vtop_adapters::kafka_source::build_client_config;
+    use vtop_core::config::KafkaSourceConfig;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn config(group: &str, topics: String) -> KafkaSourceConfig {
+        let mut cfg = KafkaSourceConfig {
+            enabled: true,
+            bootstrap_servers: vec![broker_env::bootstrap()],
+            consumer_group: group.to_owned(),
+            topic_include_regex: topics,
+            topic_exclude_regex: "^__.*".into(),
+            auto_offset_reset: "earliest".into(),
+            enable_auto_commit: false,
+            security_protocol: None,
+            sasl_mechanism: None,
+            sasl_username: None,
+            sasl_password_env: None,
+            ssl_ca_location: None,
+            ssl_certificate_location: None,
+            ssl_key_location: None,
+            ssl_key_password_env: None,
+        };
+        broker_env::apply(&mut cfg);
+        cfg
+    }
+
+    /// Fail, rather than have every cell time out, when no broker answers.
+    pub(super) fn require_broker() {
+        let consumer: BaseConsumer = build_client_config(&config("vtop-matrix-probe", ".*".into()))
+            .unwrap()
+            .create()
+            .unwrap();
+        consumer
+            .fetch_metadata(None, TIMEOUT)
+            .expect("no broker answers at VTOP_TEST_KAFKA; this test needs one");
+    }
+
+    /// Single-partition topics under a prefix of their own, deleted on drop.
+    pub(super) struct Topics {
+        prefix: String,
+        made: BTreeSet<String>,
+    }
+
+    impl Topics {
+        pub(super) fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            Self {
+                prefix: format!("it_matrix_{nanos}_"),
+                made: BTreeSet::new(),
+            }
+        }
+
+        pub(super) fn source_config(&self) -> KafkaSourceConfig {
+            config(
+                &format!("vtop-{}", self.prefix),
+                format!("^{}.*$", self.prefix),
+            )
+        }
+
+        fn admin() -> AdminClient<DefaultClientContext> {
+            build_client_config(&config("vtop-matrix-admin", ".*".into()))
+                .unwrap()
+                .create()
+                .unwrap()
+        }
+
+        /// Append `lines` to the topic that stands for `name`, made if it is
+        /// not there, and wait until the broker has them.
+        pub(super) async fn produce(&mut self, name: &str, lines: &[String]) {
+            let topic = format!("{}{name}", self.prefix);
+            if !self.made.contains(&topic) {
+                // A topic just deleted under this name may still be going.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    let made = Self::admin()
+                        .create_topics(
+                            &[NewTopic::new(&topic, 1, TopicReplication::Fixed(1))],
+                            &AdminOptions::new().operation_timeout(Some(TIMEOUT)),
+                        )
+                        .await
+                        .expect("create_topics")
+                        .remove(0);
+                    match made {
+                        Ok(_) => break,
+                        Err(e) if Instant::now() < deadline => {
+                            println!("creating {topic}: {e:?}; trying again");
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        Err(e) => panic!("creating {topic}: {e:?}"),
+                    }
+                }
+                self.made.insert(topic.clone());
+            }
+            let producer: BaseProducer =
+                build_client_config(&config("vtop-matrix-producer", ".*".into()))
+                    .unwrap()
+                    .create()
+                    .unwrap();
+            for line in lines {
+                producer
+                    .send(BaseRecord::<(), str>::to(&topic).payload(line))
+                    .expect("enqueue produce");
+            }
+            producer.flush(TIMEOUT).expect("flush produce");
+        }
+
+        /// Remove the records of `name` below `offset`, as retention does.
+        pub(super) async fn remove_below(&self, name: &str, offset: i64) {
+            let mut below = TopicPartitionList::new();
+            below
+                .add_partition_offset(&format!("{}{name}", self.prefix), 0, Offset::Offset(offset))
+                .unwrap();
+            let removed = Self::admin()
+                .delete_records(
+                    &below,
+                    &AdminOptions::new().operation_timeout(Some(TIMEOUT)),
+                )
+                .await
+                .expect("delete_records");
+            removed.elements()[0]
+                .error()
+                .expect("the records are removed");
+        }
+
+        pub(super) async fn delete(&mut self, name: &str) {
+            let topic = format!("{}{name}", self.prefix);
+            assert!(self.made.remove(&topic));
+            Self::admin()
+                .delete_topics(
+                    &[topic.as_str()],
+                    &AdminOptions::new().operation_timeout(Some(TIMEOUT)),
+                )
+                .await
+                .expect("delete_topics")
+                .remove(0)
+                .expect("the topic is deleted");
+        }
+    }
+
+    impl Drop for Topics {
+        fn drop(&mut self) {
+            let made: Vec<&str> = self.made.iter().map(String::as_str).collect();
+            if made.is_empty() {
+                return;
+            }
+            let options = AdminOptions::new().operation_timeout(Some(TIMEOUT));
+            // Driven by the client's own thread, so no runtime is needed.
+            let deleted = futures::executor::block_on(Self::admin().delete_topics(&made, &options));
+            if let Err(e) = deleted {
+                eprintln!("deleting {made:?} failed: {e}");
+            }
+        }
+    }
+}
