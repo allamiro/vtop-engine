@@ -608,6 +608,9 @@ on_each_ledger!(
     the_only_range_of_a_spool_written_again_does_not_move_it,
     a_failed_range_of_a_spool_not_read_at_the_start_is_not_called_archived,
     the_checks_of_changed_spools_are_said,
+    a_spool_written_again_under_a_running_engine,
+    spools_renumbered_under_a_running_engine,
+    a_spool_renamed_and_the_engine_stopped_before_it_is_read,
     a_stop_between_two_checks_of_spools_changes_nothing,
     a_stop_while_recovery_records_its_decisions_on_spools_waits_for_all,
     recovery_without_a_spool_to_check_is_not_stopped,
@@ -1808,6 +1811,88 @@ async fn the_checks_of_changed_spools_are_said(ledger: LedgerKind) {
             assert_eq!(said[0], said[1], "{name}");
         }
     }
+}
+
+/// Between two passes the spool is cut and written again past the position the
+/// engine has read to, and starts alike. In one go, or in two with a stop of
+/// the engine after it.
+async fn a_spool_written_again_under_a_running_engine(ledger: LedgerKind) {
+    for (name, restart) in [("again_live", false), ("again_live_restart", true)] {
+        let Some(lab) = Lab::new(ledger, SourceType::SyslogSpool, name).await else {
+            return;
+        };
+        std::fs::write(&lab.input, lines(false, 0..OLD, HEADER)).unwrap();
+        let mut engine = lab.start(None).await;
+        lab.pass(&mut engine).await;
+        lab.truncate_and_write(&lines(true, 0..GROWN, HEADER));
+        lab.pass(&mut engine).await;
+        lab.pass(&mut engine).await;
+        if restart {
+            drop(engine);
+            lab.restart_and_read(None).await;
+        }
+        assert_eq!(lab.outcome(HEADER), Outcome::Once, "{name}");
+    }
+}
+
+/// How often each line of `rounds` spools is archived, the shared first page
+/// left out: the fewest and the most.
+fn copies(lab: &Lab, rounds: usize) -> (usize, usize) {
+    let archived = lab.archived();
+    let own = (0..rounds).flat_map(|n| (n * 100 + PAGE)..(n * 100 + PAGE + 100));
+    let copies = own.map(|i| archived.get(&line(false, i, HEADER)).copied().unwrap_or(0));
+    copies.fold((usize::MAX, 0), |(low, high), n| (low.min(n), high.max(n)))
+}
+
+/// Spool `n`: the page they all start with, and 100 lines of its own.
+fn spool(n: usize) -> String {
+    let own = (n * 100 + PAGE)..(n * 100 + PAGE + 100);
+    lines(false, 0..PAGE, HEADER) + &lines(false, own, HEADER)
+}
+
+/// logrotate's default names: every rotation renames all the old spools.
+async fn spools_renumbered_under_a_running_engine(ledger: LedgerKind) {
+    const ROUNDS: usize = 5;
+    let Some(lab) = Lab::new(ledger, SourceType::SyslogSpool, "renumbered").await else {
+        return;
+    };
+    let named = |n: usize| match n {
+        0 => lab.input.clone(),
+        n => PathBuf::from(format!("{}.{n}", lab.input.display())),
+    };
+    let mut engine = lab.start(None).await;
+    for round in 0..ROUNDS {
+        for n in (0..round).rev() {
+            std::fs::rename(named(n), named(n + 1)).unwrap();
+        }
+        std::fs::write(&lab.input, spool(round)).unwrap();
+        lab.pass(&mut engine).await;
+        lab.pass(&mut engine).await;
+    }
+    assert_eq!(copies(&lab, ROUNDS), (1, 1));
+    // A new process does not know of the renames: twice at most, none lost.
+    drop(engine);
+    lab.restart_and_read(None).await;
+    let (fewest, most) = copies(&lab, ROUNDS);
+    assert!(fewest == 1 && most <= 2, "{fewest}, {most}");
+}
+
+/// The rename, and lines written after the last read, are seen first by the
+/// next process.
+async fn a_spool_renamed_and_the_engine_stopped_before_it_is_read(ledger: LedgerKind) {
+    let Some(lab) = Lab::new(ledger, SourceType::SyslogSpool, "renamed_and_stopped").await else {
+        return;
+    };
+    std::fs::write(&lab.input, spool(0)).unwrap();
+    lab.restart_and_read(None).await;
+    lab.append(&lines(false, 100 + PAGE..200 + PAGE, HEADER));
+    std::fs::rename(&lab.input, format!("{}.1", lab.input.display())).unwrap();
+    std::fs::write(&lab.input, spool(2)).unwrap();
+    for _ in 0..2 {
+        lab.restart_and_read(None).await;
+    }
+    let (fewest, most) = copies(&lab, 3);
+    assert!(fewest == 1 && most <= 2, "{fewest}, {most}");
 }
 
 /// A stop that is asked for once `when` says so.
