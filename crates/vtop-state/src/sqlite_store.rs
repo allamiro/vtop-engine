@@ -930,14 +930,16 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                             ORDER BY created_at DESC, batch_id DESC) AS newest_tid, \
                         FIRST_VALUE(end_offset) OVER ( \
                             PARTITION BY topic, part, grp \
-                            ORDER BY created_at DESC, batch_id DESC) AS newest_end \
+                            ORDER BY created_at DESC, batch_id DESC) AS newest_end, \
+                        MIN(start_offset) OVER ( \
+                            PARTITION BY topic, part, grp, tid) AS first_start \
                  FROM committed \
              ) \
              SELECT r.topic, r.part, r.grp, r.tid, r.end_offset, \
                     r.tid IS NOT NULL AND b.tid IS NULL AS ordered, \
                     r.id_newest_end, r.id_last_end, \
                     CASE WHEN r.tid IS r.newest_tid THEN MIN(r.newest_end, r.last_end) END \
-                        AS newest_end \
+                        AS newest_end, r.first_start \
              FROM ranked r \
              LEFT JOIN broken b ON b.topic = r.topic AND b.part = r.part AND b.grp = r.grp \
                                AND b.tid = r.tid \
@@ -1170,6 +1172,7 @@ impl StateStore for SqliteStateStore {
                     topic_id,
                     end_offset,
                     newest_end,
+                    first_start: r.get("first_start"),
                     passed_over,
                 })
             })
