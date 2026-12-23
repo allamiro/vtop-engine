@@ -1015,6 +1015,11 @@ pub struct FileSource {
     /// the most descriptors are open (#736).
     #[cfg(test)]
     after_reads: Option<Box<dyn Fn() + Send + Sync>>,
+    /// How many of the next reads through a descriptor on a rotated file fail
+    /// with an I/O error, as a disk or a network mount fails one and serves
+    /// the next (#621).
+    #[cfg(test)]
+    failing_rotated_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// Files left under a delete's hidden name that discovery has warned
     /// about (#619), so the warning is said once per file.
     warned_leftovers: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1658,6 +1663,8 @@ impl FileSource {
             notices: Vec::new(),
             #[cfg(test)]
             after_reads: None,
+            #[cfg(test)]
+            failing_rotated_reads: Arc::default(),
             warned_leftovers: std::sync::Mutex::new(std::collections::HashSet::new()),
             // Off by default. Except in this crate's own tests off Linux
             // (#619): no platform but Linux has a check that no process holds
@@ -3575,6 +3582,16 @@ impl FileSource {
         max_bytes: usize,
         whole_file: bool,
     ) -> Result<SliceRead, VtopError> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = read.failing.load(SeqCst);
+            if left > 0 {
+                read.failing.store(left - 1, SeqCst);
+                const EIO: i32 = 5;
+                return Err(std::io::Error::from_raw_os_error(EIO).into());
+            }
+        }
         let mut file = tokio::fs::File::from_std(read.file);
         let identity = Self::identity_of(&file.metadata().await?);
         if identity.file_size < read.min_len || read.start > identity.file_size {
@@ -4209,6 +4226,8 @@ impl FileSource {
                 min_len: rotated.held.min_len,
                 tail: rotated.held.tail.clone(),
                 start: rotated.replay?.read_byte,
+                #[cfg(test)]
+                failing: Arc::clone(&self.failing_rotated_reads),
             })
         });
         let rewound = self.rewound_held(path).and_then(|held| {
@@ -4219,6 +4238,8 @@ impl FileSource {
                 min_len: held.min_len,
                 tail: held.tail.clone(),
                 start: start.max(held.committed),
+                #[cfg(test)]
+                failing: Arc::clone(&self.failing_rotated_reads),
             })
         });
         let cut = self.next_cut(path, start);
@@ -5336,6 +5357,8 @@ struct RotatedRead {
     /// The page it must still hold where it was last read up to (#620).
     tail: Option<continuity::Tail>,
     start: u64,
+    #[cfg(test)]
+    failing: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// One file's share of a read pass, snapshotted from the adapter so many
@@ -14967,6 +14990,7 @@ mod tests {
                 min_len,
                 tail: None,
                 start,
+                failing: Arc::default(),
             };
         let reread = |read: RotatedRead| async move {
             FileSource::read_rotated(read, "/app.log", 1000, 1 << 20, false).await
