@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 
-from archive_compare.kind import KIND, REQUIRED
+from archive_compare.kind import KIND, LIVE_CELLS, REQUIRED
 from compare_common import plan as plans
 from compare_common import runner, schema
 
@@ -54,7 +54,7 @@ def metrics(item: plans.Planned) -> dict:
                     "head_per_gib": "1.0", "list_per_gib": "0.5", "other_per_gib": "0.1", "objects": 40,
                     "object_size_p50_bytes": 8_000_000, "object_size_p99_bytes": 9_000_000,
                     "compression_ratio": "4.0"})
-    elif item.cell == "live":
+    elif item.cell in LIVE_CELLS:
         out.update({"offered_rate": "12500", "achieved_rate": "12500", "sustained": "true",
                     "visible_p50_ms": "30000", "visible_p99_ms": "61000", "committed_p50_ms": "31000",
                     "committed_p99_ms": "62000"})

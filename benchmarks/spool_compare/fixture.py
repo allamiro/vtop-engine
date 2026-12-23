@@ -13,7 +13,7 @@ import os
 
 from compare_common import plan as plans
 from compare_common import runner, schema
-from spool_compare.kind import KIND, REQUIRED
+from spool_compare.kind import KIND, LIVE_CELLS, REQUIRED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RATE = {"fluent-bit": 180000.0, "vtop": 60000.0, "vector": 150000.0, "otel-collector": 90000.0}
@@ -52,7 +52,7 @@ def metrics(item: plans.Planned) -> dict:
                     "put_per_gib": "33.0", "get_per_gib": "33.0" if item.system == "vtop" else "0.0",
                     "head_per_gib": "1.0", "list_per_gib": "0.1", "other_per_gib": "0.0", "objects": 130,
                     "object_size_p50_bytes": 4_000_000, "object_size_p99_bytes": 4_500_000})
-    elif item.cell == "live":
+    elif item.cell in LIVE_CELLS:
         out.update({"offered_rate": "30000", "achieved_rate": "30000", "sustained": "true",
                     "visible_p50_ms": "31000", "visible_p99_ms": "62000"})
     elif item.cell.startswith("crash"):

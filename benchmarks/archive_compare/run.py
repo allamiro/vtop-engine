@@ -15,8 +15,10 @@ offset sampler (`commits.py`) turns the broker's own record of every offset comm
 and into time to source-committed.
 
 Durations are the plan's (`plans.json`): `smoke` is minutes (CI's nightly and any laptop), `hosted` is the
-correctness cells on a hosted runner, `full` is every cell at the sizes #746 names, on the dedicated host. A live
-cell's warm-up and measured seconds are `warmup_seconds` and `measure_seconds` in its plan entry.
+correctness cells on a hosted runner, `full` is every cell at the sizes #746 names, on the dedicated host, and the
+`jan-*` plans are that host's rounds of January 2027. A live cell's warm-up and measured seconds are `warmup_seconds`
+and `measure_seconds` in its plan entry; before its tool starts the producer is measured flat out, and a rate above
+0.8 of that is a `refused` row (`compare_common.capacity`).
 
 Refused before any Docker work: a plan the kind cannot run, a projection over `--max-hours`, a performance cell on a
 hosted host class, a tool configuration that differs from HEAD (the CSV records the hash of what ran, rule 13), and a
@@ -48,8 +50,20 @@ if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
 from archive_compare import check_bucket, commits, faults, producer  # noqa: E402
-from archive_compare.kind import KIND, TOOLS  # noqa: E402
-from compare_common import cgroup, checker, docker_api, environment, kills, lab, registry, runner, schema, store  # noqa: E402
+from archive_compare.kind import KIND, LIVE_CELLS, TOOLS  # noqa: E402
+from compare_common import (  # noqa: E402
+    capacity,
+    cgroup,
+    checker,
+    docker_api,
+    environment,
+    kills,
+    lab,
+    registry,
+    runner,
+    schema,
+    store,
+)
 from compare_common import plan as plans  # noqa: E402
 from compare_common import tap as tap_module  # noqa: E402
 from kafka_compare import stats  # noqa: E402
@@ -58,6 +72,7 @@ COMPOSE = os.path.join(HERE, "compose.yml")
 RESULTS = os.path.join(HERE, "results")
 BUCKET = "bench"
 TOPIC = "bench"
+PROBE_TOPIC = "capacity-probe"  # the producer's own capacity is measured here, before the tool starts
 CONFIGS = {system: dict(spec["profiles"]) for system, spec in TOOLS.items()}
 EXTRA_CONFIGS = {system: dict(spec.get("extra_configs") or {}) for system, spec in TOOLS.items()}
 KAFKA_IMAGE = "apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7"
@@ -224,22 +239,22 @@ class Lab:
 
     # ---- the source and the producer
 
-    def console_producer(self) -> list[str]:
+    def console_producer(self, topic: str = TOPIC) -> list[str]:
         return self.command("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka",
                             "/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server", "kafka:9092",
-                            "--topic", TOPIC, "--reader-property", "parse.key=true",
+                            "--topic", topic, "--reader-property", "parse.key=true",
                             "--reader-property", f"key.separator={producer.KEY_SEPARATOR}",
                             "--command-property", "acks=all", "--command-property", "linger.ms=5",
                             "--batch-size", "131072")
 
-    def produce(self, producer_args: list[str], timeout: float) -> None:
+    def produce(self, producer_args: list[str], timeout: float, topic: str = TOPIC) -> None:
         """Pipe the seeded producer (in the lab) into the console producer (in the source's container)."""
         gen_err = os.path.join(self.logs, "producer.err")
         with open(gen_err, "ab") as err:
             gen = subprocess.Popen(self.command("run", "--rm", "-T", "--no-deps", "producer", "python", "-m",
                                                 "archive_compare.producer", *producer_args),
                                    stdout=subprocess.PIPE, stderr=err, env={**os.environ, **self.env})
-            sink = subprocess.Popen(self.console_producer(), stdin=gen.stdout, stdout=subprocess.PIPE,
+            sink = subprocess.Popen(self.console_producer(topic), stdin=gen.stdout, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env={**os.environ, **self.env})
             gen.stdout.close()
             try:
@@ -256,6 +271,17 @@ class Lab:
     def backlog(self, seed: int, tag: str, start: int, count: int, size: int) -> None:
         self.produce(["backlog", "--seed", str(seed), "--tag", tag, "--start", str(start), "--count", str(count),
                       "--size", str(size), "--partitions", str(self.partitions)], timeout=7200)
+
+    def producer_capacity(self, seed: int, size: int) -> float:
+        """The records a second the live cell's own path (the seeded producer, the pipe, the console producer, the
+        broker) carries flat out, measured on a topic of its own that no tool reads."""
+        self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka", "/opt/kafka/bin/kafka-topics.sh",
+                     "--bootstrap-server", "kafka:9092", "--create", "--topic", PROBE_TOPIC, "--partitions",
+                     str(self.partitions), "--replication-factor", "1", timeout=120)
+        self.produce(["probe", "--seed", str(seed), "--tag", "probe000", "--size", str(size), "--partitions",
+                      str(self.partitions), "--log", "/logs/probe.json"], timeout=300, topic=PROBE_TOPIC)
+        with open(os.path.join(self.logs, "probe.json"), encoding="utf-8") as handle:
+            return float(json.load(handle)["per_second"])
 
     def end_offsets(self) -> list[int]:
         out = self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka",
@@ -609,7 +635,7 @@ class Runner:
         records = int(p.get("records", 0))
         timeout = float(p.get("timeout_minutes", 45)) * 60
         out: dict[str, Any] = {}
-        live_cell = item.cell == "live"
+        live_cell = item.cell in LIVE_CELLS
         if not live_cell:
             tool.backlog(seed, self.tag, 0, records, size)
             ends = producer.counts(0, records, partitions)
@@ -618,7 +644,13 @@ class Runner:
                 raise RuntimeError(f"the topic holds {loaded} records per partition, the seeded producer wrote "
                                    f"{ends}: the partitioner is not the one producer.py assumes")
         else:
-            ends = [0] * partitions
+            rate = live_rate(self.run_dir, item, float(p.get("live_fraction", 0.5)), p.get("rate"))
+            p = dict(p, rate=rate)
+            able = tool.producer_capacity(seed, size)
+            reason = capacity.refusal(rate, able, "records")
+            if reason:
+                raise runner.CellRefused(reason)
+            out["note"] = capacity.note(rate, able, "records")
         points = kill_points(item)
         kind = points[0].kind if points else ""
         container = tool.create_tool()
@@ -631,49 +663,14 @@ class Runner:
         total = records
         with sampler:
             started = tool.start_tool()
+            # What happens to the running tool: one driver per kind of cell. A new fault cell adds its own here, a
+            # method like the two below (README, "Adding a cell").
             if live_cell:
-                rate = live_rate(self.run_dir, item, float(p.get("live_fraction", 0.5)), p.get("rate"))
-                p = dict(p, rate=rate)
-                seconds = float(p.get("warmup_seconds", 120)) + float(p.get("measure_seconds", 600))
-                tool.produce(["live", "--seed", str(seed), "--tag", self.tag, "--size", str(size), "--rate",
-                              str(rate), "--seconds", str(seconds), "--log", "/logs/produced.csv",
-                              "--partitions", str(partitions)], timeout=seconds + 600)
-                produced = commits.read_produced(tool.produced_path)
-                if not produced:
-                    raise RuntimeError("the live producer logged no record: nothing was offered")
+                produced = self._offer_live(tool, p, seed, size, partitions)
                 total = len(produced)
                 ends = producer.counts(0, total, partitions)
-            if kind:
-                life = started
-                fired = 0
-                for index, point in enumerate(points):
-                    if kind in ("K1", "K2"):
-                        if not self._wait_fired(tool, fired, timeout):
-                            break  # the tool went idle before its Nth PUT: fewer kills, recorded as such
-                        event = tool.tap_ctl("/state")["fired"][-1]
-                        killed_at, delay = event["killed_at"], event["kill_delay_ms"]
-                    else:
-                        wait = life + float(point.at_seconds) - time.time()
-                        if wait > 0:
-                            time.sleep(wait)
-                        killed_at, delay = tool.kill(), ""
-                    fired += 1
-                    last = lab.last_log_line(container)
-                    _until(lambda: not tool.running(), 30)
-                    if kind in ("K1", "K2"):
-                        # The restarted life counts its PUTs from zero, and its trigger is armed before it starts.
-                        tool.tap_ctl("/reset", {})
-                        if index + 1 < len(points):
-                            tool.tap_ctl("/arm", {"kind": kind, "n": points[index + 1].n, "container": container})
-                    starting = time.time()
-                    life = tool.restart_tool()
-                    self.kill_log.add(item, point, kind, killed_at, delay, starting, life, last)
-                if fired == 0:
-                    raise runner.ToolFailed(f"no {kind} kill fired: the tool went idle before the first trigger")
-                out["kills"] = fired
-                if fired < len(points):
-                    out["note"] = (f"{fired} of {len(points)} planned kills: the tool went idle before the next "
-                                   "trigger, so this run is not comparable with runs that took every kill")
+            elif kind:
+                out.update(self._kill_and_restart(item, tool, points, kind, container, started, timeout))
             entries = quiesce(lambda: tool.listing(), tool.running, lambda: tool.timeline().lag(ends),
                               quiet=QUIET_SECONDS, timeout=timeout)
             ended = time.time()
@@ -741,10 +738,10 @@ class Runner:
                         # ranked over the survivors only.
                         "sustained": "true" if live_sustained(float(p["rate"]), progress, seconds, result.gaps)
                         else "false"})
-            if visible:
+            if visible and item.cell == "live":  # latency is a performance figure: live-check reports none
                 out.update({"visible_p50_ms": f"{stats.percentile(visible, 50):.0f}",
                             "visible_p99_ms": f"{stats.percentile(visible, 99):.0f}"})
-            if committed:
+            if committed and item.cell == "live":
                 out.update({"committed_p50_ms": f"{stats.percentile(committed, 50):.0f}",
                             "committed_p99_ms": f"{stats.percentile(committed, 99):.0f}"})
         if item.cell == "verify-fault":
@@ -762,6 +759,58 @@ class Runner:
         if sampler.errors:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
+        return out
+
+    def _offer_live(self, tool: Lab, p: dict[str, Any], seed: int, size: int,
+                    partitions: int) -> list[tuple[int, int, int, float]]:
+        """Run the open-loop producer beside the tool; returns what it logged. Refused when it did not write the
+        plan's rate in the measured window: the row would name a load that was not offered."""
+        warmup, measure = float(p.get("warmup_seconds", 120)), float(p.get("measure_seconds", 600))
+        tool.produce(["live", "--seed", str(seed), "--tag", self.tag, "--size", str(size), "--rate", str(p["rate"]),
+                      "--seconds", str(warmup + measure), "--log", "/logs/produced.csv", "--partitions",
+                      str(partitions)], timeout=warmup + measure + 600)
+        produced = commits.read_produced(tool.produced_path)
+        if not produced:
+            raise RuntimeError("the live producer logged no record: nothing was offered")
+        reason = capacity.short(p["rate"], len(measured_window(produced, warmup, measure)) / measure, "records")
+        if reason:
+            raise runner.CellRefused(reason)
+        return produced
+
+    def _kill_and_restart(self, item: plans.Planned, tool: Lab, points: list[kills.KillPoint], kind: str,
+                          container: str, started: float, timeout: float) -> dict[str, Any]:
+        """Take the schedule's kills, restarting the tool after each; returns the row's `kills` (and a `note`)."""
+        out: dict[str, Any] = {}
+        life = started
+        fired = 0
+        for index, point in enumerate(points):
+            if kind in ("K1", "K2"):
+                if not self._wait_fired(tool, fired, timeout):
+                    break  # the tool went idle before its Nth PUT: fewer kills, recorded as such
+                event = tool.tap_ctl("/state")["fired"][-1]
+                killed_at, delay = event["killed_at"], event["kill_delay_ms"]
+            else:
+                wait = life + float(point.at_seconds) - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                killed_at, delay = tool.kill(), ""
+            fired += 1
+            last = lab.last_log_line(container)
+            _until(lambda: not tool.running(), 30)
+            if kind in ("K1", "K2"):
+                # The restarted life counts its PUTs from zero, and its trigger is armed before it starts.
+                tool.tap_ctl("/reset", {})
+                if index + 1 < len(points):
+                    tool.tap_ctl("/arm", {"kind": kind, "n": points[index + 1].n, "container": container})
+            starting = time.time()
+            life = tool.restart_tool()
+            self.kill_log.add(item, point, kind, killed_at, delay, starting, life, last)
+        if fired == 0:
+            raise runner.ToolFailed(f"no {kind} kill fired: the tool went idle before the first trigger")
+        out["kills"] = fired
+        if fired < len(points):
+            out["note"] = (f"{fired} of {len(points)} planned kills: the tool went idle before the next "
+                           "trigger, so this run is not comparable with runs that took every kill")
         return out
 
     def _fault_columns(self, item: plans.Planned, tool: Lab, snap: checker.Snapshot, timeline: commits.Timeline,
@@ -886,7 +935,7 @@ def plan_for(args: argparse.Namespace, recorded: dict[str, Any] | None) -> dict[
     plan = plans.select(plans.load_plans(getattr(args, "plans", None) or os.path.join(HERE, "plans.json")),
                         wanted_name or "smoke")
     if wanted_tools is not None:
-        plan["systems"] = [s for s in plan["systems"] if s in wanted_tools]
+        plans.narrow(plan, wanted_tools)
     if args.host_class:
         plan["host_class"] = args.host_class
     return plan
@@ -908,8 +957,8 @@ def ensure_tool_images(systems: list[str], reg: dict[str, Any], rebuild: bool) -
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--plan", default=None, help="a plan in plans.json: smoke (the default), hosted, full; a "
-                        "resume reads the plan the run recorded")
+    parser.add_argument("--plan", default=None, help="a plan in plans.json: smoke (the default), hosted, full, jan-*; "
+                        "a resume reads the plan the run recorded")
     parser.add_argument("--plans", default=None, metavar="FILE", help="a plans file other than plans.json, for a "
                         "scaled-down plan of your own (a run records the plan it ran, so it is judged against it)")
     parser.add_argument("--smoke", action="store_true", help="the same as --plan smoke")
@@ -932,6 +981,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-disk-probe", action="store_true", help="hosted runners: record the disk as not probed")
     parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args(argv)
+    command = environment.command_line("benchmarks/archive_compare/run.py", argv)
     if args.check:
         return check(args.check)
     recorded = None
@@ -980,16 +1030,18 @@ def main(argv: list[str] | None = None) -> int:
         try:
             runner.check_resume(env, comparable)
             kills.check_resume(env)
+            env.setdefault("commands", []).append(command)
         except schema.RunRefused as exc:
             print(f"resume refused: {exc}", file=sys.stderr)
             return 2
+        environment.save(run_dir, env)  # the command, now: a resume its budget stops saves nothing more
     else:
         run_id = lab.check_run_id(args.run_id or lab.new_run_id("archive"))
         run_dir = os.path.join(args.results, run_id)
         os.makedirs(run_dir)
         env = environment.new_environment(KIND.name, run_id, plan, comparable, configs, telemetry={
             s: TOOLS[s]["telemetry"] for s in plan["systems"]}, private=args.private,
-            extra={"deviations": DEVIATIONS, **kills.RECORDED})
+            extra={"deviations": DEVIATIONS, "commands": [command], **kills.RECORDED})
         environment.save(run_dir, env)
     driver = Runner(args, env, run_dir, vtop_image)
     outcome = runner.run_plan(run_dir, KIND, env, driver.describe, driver.execute,

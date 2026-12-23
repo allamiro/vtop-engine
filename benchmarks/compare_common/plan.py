@@ -17,6 +17,9 @@ or a variant missing a key column.
 
 prints the cells, the expected row count and the projected hours, and exits 2
 when the projection is over `--max-hours`.
+
+A plan may state its `expected_rows` and `projected_hours`; one whose cells no
+longer add up to them is refused, so neither can change without the other.
 """
 from __future__ import annotations
 
@@ -122,8 +125,30 @@ def check_plan(plan: dict[str, Any], kind: Any) -> None:
                 reason = kind.forbidden(system, profile, name) if kind.forbidden else None
                 if reason:
                     problems.append(f"{where}: {system} {profile}: {reason}")
+    if not problems:
+        problems = stated_problems(plan, kind)
     if problems:
         raise PlanRefused("; ".join(problems))
+
+
+def stated_problems(plan: dict[str, Any], kind: Any) -> list[str]:
+    """Where the rows and hours a plan states are not the ones its cells add up to."""
+    problems = []
+    rows, hours = len(schedule(plan, kind)), round(projected_hours(plan, kind), 1)
+    if plan.get("expected_rows", rows) != rows:
+        problems.append(f"expected_rows says {plan['expected_rows']}, the cells make {rows} rows")
+    if plan.get("projected_hours", hours) != hours:
+        problems.append(f"projected_hours says {plan['projected_hours']}, the cells add up to {hours}")
+    return problems
+
+
+def narrow(plan: dict[str, Any], systems: Sequence[str]) -> None:
+    """Keep only these systems of the plan (`--tools`); what it stated about the whole of it no longer holds."""
+    kept = [system for system in plan["systems"] if system in systems]
+    if kept != plan["systems"]:
+        plan.pop("expected_rows", None)
+        plan.pop("projected_hours", None)
+    plan["systems"] = kept
 
 
 def cell_profiles(plan: dict[str, Any], cell: dict[str, Any], system: str) -> list[str]:
