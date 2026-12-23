@@ -1913,6 +1913,11 @@ mod tests {
         let mut s = SyslogSpoolSource::new(vec![path.clone()]);
         s.seed_committed_from(&path, 40, Some(inode), Some(100), content);
         assert_eq!(s.committed_through(&marker), Some(40), "the spool read");
+        // A seed that is still to be checked retires nothing.
+        let mut unproven = seeded_with(std::slice::from_ref(&path), 40, &old[..40]);
+        assert_eq!(unproven.committed_through(&marker), None);
+        unproven.cursors.get_mut(&path).unwrap().unproven = None;
+        assert!(unproven.committed_through(&marker).is_some());
 
         std::fs::OpenOptions::new()
             .write(true)

@@ -1409,8 +1409,14 @@ async fn an_inode_number_used_again(ledger: LedgerKind) {
             assert_eq!((outcome, said), (Outcome::Once, 1), "{name}");
             continue;
         }
-        // PostgreSQL has no second order: the query finds it after the fact
-        // as well, and the file made of the stretch is archived.
+        // PostgreSQL has no second order. A spool is checked against the
+        // object of the row's range all the same. For a file the query finds
+        // it after the fact as well, and the file made of the stretch is
+        // archived.
+        if kind == SourceType::SyslogSpool {
+            assert_eq!((outcome, said), (Outcome::Once, 0), "{name}");
+            continue;
+        }
         assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
         assert_eq!(
             lab.ledger.clock_query().await,
