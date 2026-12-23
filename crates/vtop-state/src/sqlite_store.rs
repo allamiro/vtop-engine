@@ -15,7 +15,7 @@ use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
     VerificationClass,
 };
-use crate::store::{BatchVisitor, StateStore};
+use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -1386,10 +1386,24 @@ impl StateStore for SqliteStateStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError> {
+        let mut cursors = Vec::new();
+        self.for_each_committed_path(source_type, &mut |files| {
+            cursors.extend(files);
+            Ok(())
+        })
+        .await?;
+        Ok(cursors)
+    }
+
+    async fn for_each_committed_path(
+        &self,
+        source_type: SourceType,
+        visit: &mut CommittedPathVisitor<'_>,
+    ) -> Result<(), VtopError> {
         // `committed_cursors`, partitioned by FILE (path and inode) instead of
         // by path (#621): the newest committed row of each file that has
         // lived at each path, the path's newest first.
-        let rows = sqlx::query(
+        let mut rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT json_extract(progress_end_json, '$.path') AS path, \
                         CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
@@ -1415,10 +1429,29 @@ impl StateStore for SqliteStateStore {
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        Ok(cursors_of(&rows, true))
+        .fetch(&self.pool);
+        // A path's rows are together (`ORDER BY path`), and which of its
+        // files is the newest is known with the last of them.
+        let mut of_path: Vec<sqlx::sqlite::SqliteRow> = Vec::new();
+        loop {
+            let row = rows.try_next().await.map_err(map_sqlx)?;
+            let path = |row: &sqlx::sqlite::SqliteRow| row.get::<Option<String>, _>("path");
+            let ended = match (&row, of_path.first()) {
+                (Some(row), Some(first)) => path(row) != path(first),
+                (row, _) => row.is_none(),
+            };
+            if ended {
+                let files = cursors_of(&of_path, true);
+                of_path.clear();
+                if !files.is_empty() {
+                    visit(files)?;
+                }
+            }
+            match row {
+                Some(row) => of_path.push(row),
+                None => return Ok(()),
+            }
+        }
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -3248,6 +3281,63 @@ mod tests {
                 .unwrap();
             assert_eq!(said(answer), by_file, "{name}, by file");
         }
+    }
+
+    /// The two orders of a path's rows are settled path by path as the rows
+    /// are read (#736): what is said of one path never comes from another's
+    /// rows, also with more paths than the driver reads ahead.
+    #[tokio::test]
+    async fn every_path_is_settled_on_its_own_rows() {
+        // Written last with an older time: the file of `22` is the newest.
+        let store = file_rows(&[(11, "a", 30, 2), (22, "a", 900, 1)]).await;
+        for n in 1..300 {
+            for (i, (inode, end, hour)) in [(11, 30 + n, 2), (22, 900 + n, 1)].iter().enumerate() {
+                let mut rec = test_battery::sample_record(&format!("path-{n}-{i}"));
+                rec.source_type = SourceType::File;
+                rec.progress_end = ProgressMarker::File {
+                    path: format!("/{n:03}.log"),
+                    inode: Some(*inode),
+                    start_byte: 0,
+                    end_byte: *end,
+                    file_size: *end,
+                    mtime: String::new(),
+                    content_fingerprint: None,
+                    tail_fingerprint: None,
+                    ctime: None,
+                    prefix_digest: None,
+                };
+                rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
+                store.save_batch_state(&rec).await.unwrap();
+            }
+        }
+        sqlx::query("UPDATE batches SET state = 'source_committed'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut n = 1;
+        store
+            .for_each_committed_path(SourceType::File, &mut |files| {
+                let said: Vec<_> = files
+                    .iter()
+                    .map(|c| (c.path.as_str(), c.inode, c.end_byte, c.passed_over))
+                    .collect();
+                let (path, n_of) = if n == 300 {
+                    ("/two.log".to_string(), 0)
+                } else {
+                    (format!("/{n:03}.log"), n)
+                };
+                let path = path.as_str();
+                let want = [
+                    (path, Some(22), 900 + n_of, Some(30 + n_of)),
+                    (path, Some(11), 30 + n_of, None),
+                ];
+                assert_eq!(said, want);
+                n += 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(n, 301);
     }
 
     /// Where a partition resumes for every way its rows can disagree (#714):

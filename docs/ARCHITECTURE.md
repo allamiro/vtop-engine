@@ -832,6 +832,27 @@ Limits, stated plainly:
     records no digest until it reads the file from byte 0 again. A re-read
     of a rotated file, and a file adopted by a running rename, record none
     either.
+  - **What a start reads for this (#736).** The seeds are taken from the
+    ledger a path at a time, so the rows themselves are not held. Only when a
+    matched file is there that is not empty and that no seed names is the
+    ledger read a second time, and only the rows that can be one of those
+    files are kept: a row of its inode, or a row whose first page the file
+    starts with. A file whose newest row has no inode (an early release wrote
+    it) is not named by its seed either, until its next batch is committed.
+    Each read takes time with the number of batches in the ledger. The source
+    patterns are matched once at a start with no such file, three times at one
+    with, and four times if one of them changes meanwhile.
+
+    The file is looked at again when it is decided on. If its inode, for a
+    rename, or its first page, for a copy, is not one the rows were picked
+    for, nothing is decided on them: the ledger is read once more and every
+    committed row of the file source is held until those files are compared.
+    That happens when a new file shorter than 4 KiB is written to while the
+    engine starts, when a longer one is cut short or its first page rewritten,
+    when a file comes to a path, and when a file can be read that could not be
+    before. With more than 64 new files every row is held from the second read
+    on. The engine says so at INFO (`recognition_reads_every_row`), with the
+    reason.
   - **Still a re-read from byte 0** (a duplicate, never a hole): a
     `copytruncate` copy made while the engine runs (recognition is a startup
     step); a copy whose row has no digest (every row written before #748, and

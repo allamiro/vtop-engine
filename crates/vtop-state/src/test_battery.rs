@@ -2347,6 +2347,35 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         .committed_cursors_by_file(SourceType::File)
         .await
         .unwrap();
+    // The same, a path at a time (#736).
+    let mut by_path: Vec<Vec<CommittedCursor>> = Vec::new();
+    store
+        .for_each_committed_path(SourceType::File, &mut |files| {
+            by_path.push(files);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(by_path
+        .iter()
+        .all(|files| files.iter().all(|file| file.path == files[0].path)));
+    let paths: std::collections::HashSet<&String> =
+        by_path.iter().map(|files| &files[0].path).collect();
+    assert_eq!(paths.len(), by_path.len(), "a path was given in two parts");
+    assert_eq!(by_path.concat(), all);
+    // The visitor's error ends it, and the connection is free again.
+    for _ in 0..8 {
+        let mut seen = 0;
+        let stopped = store
+            .for_each_committed_path(SourceType::File, &mut |_| {
+                seen += 1;
+                Err(vtop_core::errors::VtopError::Other("test: enough".into()))
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!((seen, stopped.contains("test: enough")), (1, true));
+    }
     // Each path's rows form ONE run, so a caller can take a path's files
     // together (the store is shared with other checks, whose rows are here
     // too).
