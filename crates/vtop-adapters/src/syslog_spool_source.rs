@@ -9,10 +9,12 @@ use crate::base::{
     AdapterReadReport, DiscoveredSource, ReadResult, ReplayRange, SourceAdapter, SourceReadOutcome,
 };
 use crate::continuity::{self, Discontinuity, Observed};
-use crate::file_source::{CutOutcome, RefusedCut};
+use crate::file_source::{
+    CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
@@ -73,7 +75,22 @@ pub struct SyslogSpoolSource {
     /// Windows a read could not rebuild as cut, for the engine to count.
     refused_cuts: Vec<RefusedCut>,
     /// See [`Self::take_unfinished`].
-    unfinished: std::collections::HashSet<String>,
+    unfinished: HashSet<String>,
+    /// What the next read pass may take in, and the spools whose buffers the
+    /// engine has counted already ([`Self::limit_next_pass`]).
+    pass_limit: Option<PassLimit>,
+    pass_continuing: HashSet<String>,
+    /// Where the next pass goes on in each of its two queues, and which has
+    /// the first turn ([`Self::in_turn`]).
+    resume_begun: Option<String>,
+    resume_fresh: Option<String>,
+    fresh_first: bool,
+    /// See [`Self::take_admitted`] and [`Self::deferred_last_pass`].
+    pass_admitted: HashSet<String>,
+    pass_deferred: Vec<usize>,
+    /// The spool found at each path the last pass left for a later one.
+    waiting: HashMap<String, Waiting>,
+    lost_while_left: LostWhileLeft,
 }
 
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
@@ -87,13 +104,269 @@ impl SyslogSpoolSource {
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
             unfinished: Default::default(),
+            pass_limit: None,
+            pass_continuing: Default::default(),
+            resume_begun: None,
+            resume_fresh: None,
+            fresh_first: false,
+            pass_admitted: Default::default(),
+            pass_deferred: Vec::new(),
+            waiting: HashMap::new(),
+            lost_while_left: LostWhileLeft::default(),
         }
     }
 
+    /// Bound the next [`SourceAdapter::read_all_batch_candidates`], as
+    /// [`crate::FileSource::limit_next_pass`] does and by the same rules: a
+    /// pass used to read up to `max_bytes` from every spool with new data and
+    /// hold it all until it ended (#736). `None`, and any pass no limit was
+    /// set for, reads every spool.
+    pub fn limit_next_pass(&mut self, limit: Option<PassLimit>, continuing: HashSet<String>) {
+        self.pass_limit = limit;
+        self.pass_continuing = continuing;
+    }
+
+    /// The spools with new data that the last read pass left for a later one,
+    /// by their place in the list of sources it was given, in order.
+    pub fn deferred_last_pass(&self) -> &[usize] {
+        &self.pass_deferred
+    }
+
+    /// The spools whose reads the last bounded pass took in
+    /// ([`crate::FileSource::take_admitted`]).
+    pub fn take_admitted(&mut self) -> HashSet<String> {
+        std::mem::take(&mut self.pass_admitted)
+    }
+
+    /// What became, since the last call, of spools that a pass had left for a
+    /// later one and that were no longer at their path in their turn.
+    pub fn take_lost_while_left(&mut self) -> LostWhileLeft {
+        std::mem::take(&mut self.lost_while_left)
+    }
+
+    /// Say which of the spools an earlier pass left unread were replaced, cut
+    /// short or gone when their turn came. A read of the path succeeds then,
+    /// on what is there now, and nothing else tells that the spool found
+    /// first was not read. A spool renamed to a name that a pattern matches is
+    /// no loss, and one cut short always is one.
+    ///
+    /// `now` is what each path of this pass held; `None` for one that could
+    /// not be read, whose error names it.
+    fn note_lost_while_left(&mut self, now: &HashMap<&str, Option<Waiting>>) {
+        const REPLACED: &str = "another file is at its path";
+        const CUT: &str = "it was cut short";
+        const GONE: &str = "it is gone from its path";
+        let mut lost: Vec<(String, Waiting, &str)> = Vec::new();
+        for (path, was) in std::mem::take(&mut self.waiting) {
+            let why = match now.get(path.as_str()) {
+                None => GONE,
+                Some(Some(now)) if now.file() != was.file() => REPLACED,
+                Some(Some(now)) if now.size < was.size => CUT,
+                Some(_) => continue,
+            };
+            lost.push((path, was, why));
+        }
+        // Where the spools that left their path are now: among this pass's
+        // own, or, only when it did not have them, in a new listing.
+        let is_there = |files: &HashMap<(u64, u64), u64>, was: &Waiting, why: &str| {
+            why != CUT && files.get(&was.file()).is_some_and(|size| *size >= was.size)
+        };
+        if lost.iter().any(|(_, _, why)| *why != CUT) {
+            let here = now.values().flatten().map(|now| (now.file(), now.size));
+            let here = here.collect();
+            lost.retain(|(_, was, why)| !is_there(&here, was, why));
+        }
+        if lost.iter().any(|(_, _, why)| *why != CUT) {
+            let there = self
+                .matched()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|path| std::fs::metadata(path).ok())
+                .map(|md| (Waiting::of(&md).file(), md.len()))
+                .collect();
+            let before = lost.len();
+            lost.retain(|(_, was, why)| !is_there(&there, was, why));
+            self.lost_while_left.moved += before - lost.len();
+        }
+        lost.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        let unnamed = lost.len().saturating_sub(MAX_LOST_NAMED);
+        self.lost_while_left.lost += lost.len();
+        self.lost_while_left.unnamed += unnamed;
+        for (n, (path, was, why)) in lost.iter().enumerate() {
+            let (inode, size) = (was.inode, was.size);
+            if n >= MAX_LOST_NAMED {
+                tracing::debug!(path, inode, size, "a spool changed before its turn: {why}");
+            } else if *why == CUT {
+                tracing::warn!(
+                    path,
+                    inode,
+                    size,
+                    "a spool changed before its turn to be read: {why}; skipping this cycle what \
+                     was cut. It is archived only from a copy that a source pattern matches"
+                );
+            } else {
+                tracing::warn!(
+                    path,
+                    inode,
+                    size,
+                    "a spool changed before its turn to be read: {why}; skipping this cycle what \
+                     it held. It was not found under a name a source pattern matches: look for \
+                     its inode under a new name (`find DIR -inum {inode}`), and have a pattern \
+                     match the names spools are rotated to"
+                );
+            }
+        }
+        if unnamed > 0 {
+            tracing::warn!(
+                spools = unnamed,
+                "more spools changed before their turn to be read; skipping this cycle what they \
+                 held. Each is named at DEBUG only"
+            );
+        }
+    }
+
+    /// The order a bounded pass gives its spools their turns in.
+    ///
+    /// Two queues: the spools read in part, and the ones not read yet. The
+    /// first in line of each goes first, then the rest of the spools read in
+    /// part, then the rest of the others. Unlike the file source, this one
+    /// keeps no hold on a spool that is renamed away: what is unread of it is
+    /// lost when no pattern matches the new name, and one that a pattern does
+    /// match is read again from byte 0. So a spool once begun is not left
+    /// waiting behind a backlog, and the active one, which is always begun,
+    /// is not either; and as the other queue keeps its place at the head, a
+    /// spool that never stops growing does not hold the backlog up.
+    ///
+    /// Each queue goes on where the last pass stopped in it, or, when that
+    /// spool is gone, at the first whose name sorts after it. When the last
+    /// pass had room for only one of the two heads, the other is first now.
+    fn in_turn(&mut self, jobs: Vec<SpoolJob>) -> Vec<SpoolJob> {
+        let queue = |mut jobs: Vec<SpoolJob>, resume: Option<String>| {
+            let at = resume.as_ref().and_then(|resume| {
+                jobs.iter()
+                    .position(|job| job.path == *resume)
+                    .or_else(|| jobs.iter().position(|job| job.path > *resume))
+            });
+            jobs.rotate_left(at.unwrap_or(0));
+            // A spool with nothing to return needs no turn, but one that was
+            // left had something, whatever its stat says: its read found it
+            // rewritten in place.
+            let head = jobs
+                .iter()
+                .position(|job| job.want.is_some() || Some(&job.path) == resume.as_ref());
+            (head.map(|at| jobs.remove(at)), jobs)
+        };
+        let (begun, fresh) = jobs.into_iter().partition(|job| job.start > 0);
+        let (begun_head, begun) = queue(begun, self.resume_begun.take());
+        let (fresh_head, fresh) = queue(fresh, self.resume_fresh.take());
+        let heads = if std::mem::take(&mut self.fresh_first) {
+            [fresh_head, begun_head]
+        } else {
+            [begun_head, fresh_head]
+        };
+        heads
+            .into_iter()
+            .flatten()
+            .chain(begun)
+            .chain(fresh)
+            .collect()
+    }
+
+    /// Keep what a pass left for a later one, from its reads in the order of
+    /// their turns.
+    fn note_left(&mut self, results: &[SpoolRead]) {
+        let left = || {
+            results
+                .iter()
+                .filter(|read| matches!(read.outcome, JobOutcome::Deferred))
+        };
+        let first = |begun: bool| {
+            left()
+                .find(|read| read.begun == begun)
+                .map(|read| read.path.clone())
+        };
+        self.resume_begun = first(true);
+        self.resume_fresh = first(false);
+        self.fresh_first = self.resume_fresh.is_some()
+            && !results.iter().any(|read| !read.begun && read.returned());
+        self.pass_deferred = left().map(|read| read.index).collect();
+        self.pass_deferred.sort_unstable();
+        self.waiting = left()
+            .filter_map(|read| Some((read.path.clone(), read.found?)))
+            .collect();
+        self.pass_admitted = results
+            .iter()
+            .filter(|read| matches!(read.outcome, JobOutcome::Read(_, true)))
+            .map(|read| read.path.clone())
+            .collect();
+    }
+
+    /// The spool files the patterns match.
+    fn matched(&self) -> Result<Vec<std::path::PathBuf>, VtopError> {
+        let mut out = Vec::new();
+        for pattern in &self.paths {
+            let found = glob::glob(pattern)
+                .map_err(|e| VtopError::Source(format!("bad glob {pattern}: {e}")))?;
+            out.extend(found.flatten().filter(|path| path.is_file()));
+        }
+        Ok(out)
+    }
+
+    /// Read one spool of a pass. `turn` is its place in a bounded pass
+    /// ([`PassBudget`]), and `None` in one without a bound. The rules are
+    /// those of `FileSource::run_job`: a read that can return records waits
+    /// for its turn and is left for a later pass when the bound is used up.
+    async fn run_job(
+        job: SpoolJob,
+        max_records: usize,
+        max_bytes: usize,
+        turn: Option<Turn<'_>>,
+    ) -> JobOutcome {
+        let want = job.want.map(|want| want.min(max_bytes));
+        let read = Self::read_slice(
+            job.path,
+            job.start,
+            max_records,
+            max_bytes,
+            job.last_seen,
+            job.cut,
+        );
+        let Some(turn) = turn else {
+            return JobOutcome::Read(read.await, false);
+        };
+        let (budget, file) = (turn.budget, turn.file);
+        let returned = |read: &Result<SpoolSlice, SpoolReadError>| {
+            read.as_ref()
+                .ok()
+                .filter(|slice| !slice.records.is_empty())
+                .map(|slice| record_bytes(&slice.records))
+        };
+        let Some(want) = want else {
+            // Expected to return nothing, so it takes no room before it is
+            // read. If it returns records all the same, it takes the room at
+            // its turn or is dropped unapplied, for a later pass to read
+            // again.
+            let read = read.await;
+            let got = returned(&read);
+            return match got {
+                Some(got) if !turn.keep(got).await => JobOutcome::Deferred,
+                _ => JobOutcome::Read(read, file && got.is_some()),
+            };
+        };
+        if !turn.take(want).await {
+            return JobOutcome::Deferred;
+        }
+        let read = read.await;
+        let got = returned(&read);
+        budget.settle(want, file, got);
+        JobOutcome::Read(read, file && got.is_some())
+    }
+
     /// The spools read since the last call, but not on as far as one read may
-    /// go: the read on past a cut failed (#736). A read of the spool with a
-    /// whole budget tells whether it can be read.
-    pub fn take_unfinished(&mut self) -> std::collections::HashSet<String> {
+    /// go: the read on past a cut failed, or had no room left in the pass
+    /// (#736). A read of the spool with a whole budget tells whether it can
+    /// be read.
+    pub fn take_unfinished(&mut self) -> HashSet<String> {
         std::mem::take(&mut self.unfinished)
     }
 
@@ -150,24 +423,28 @@ impl SyslogSpoolSource {
     }
 
     /// Read on from a cut a read stopped at, in the same pass, within what is
-    /// left of the budgets (#626; as `FileSource::read_on_after_cuts`).
+    /// left of the budgets (#626; as `FileSource::read_on_after_cuts`) and of
+    /// `room`, the bytes a bounded pass has left (#736).
     async fn read_on_after_cuts(
         &mut self,
         path: &str,
         reads: &mut Vec<ReadResult>,
         max_records: usize,
         max_bytes: usize,
+        room: &mut usize,
     ) {
         for _ in 0..16 {
             let records: usize = reads.iter().map(|r| r.records.len()).sum();
-            let bytes: usize = reads
-                .iter()
-                .flat_map(|r| r.records.iter())
-                .map(|r| r.len() + 1)
-                .sum();
+            let bytes: usize = reads.iter().map(|r| record_bytes(&r.records)).sum();
             if records >= max_records || bytes >= max_bytes {
                 return;
             }
+            let budget = (max_bytes - bytes).min(*room);
+            if budget == 0 {
+                self.unfinished.insert(path.to_string());
+                return;
+            }
+            let short_of_room = budget < max_bytes - bytes;
             let cursor = self.cursors.entry(path.to_string()).or_default();
             let start = cursor.read_byte;
             let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
@@ -176,7 +453,7 @@ impl SyslogSpoolSource {
                 path.to_string(),
                 start,
                 max_records - records,
-                max_bytes - bytes,
+                budget,
                 last_seen,
                 cut,
             )
@@ -185,10 +462,14 @@ impl SyslogSpoolSource {
                 Ok(slice) => {
                     let reached = self.settle_cut(path, slice.cut);
                     let read = self.apply_slice(path, slice);
+                    *room = room.saturating_sub(record_bytes(&read.records));
                     if !read.is_empty() {
                         reads.push(read);
                     }
                     if !reached {
+                        if short_of_room {
+                            self.unfinished.insert(path.to_string());
+                        }
                         return;
                     }
                 }
@@ -587,6 +868,69 @@ struct SpoolSlice {
     cut: CutOutcome,
 }
 
+/// One spool to read in a pass, with the cursor's state as the pass began.
+struct SpoolJob {
+    index: usize,
+    path: String,
+    start: u64,
+    last_seen: Option<Observed>,
+    cut: Option<(u64, Option<u64>)>,
+    /// The file the stat before the read found; `None` when it failed.
+    found: Option<Waiting>,
+    /// The bytes the read may return: what is above the cursor in the spool it
+    /// last saw, or else the whole spool, which is read again from 0. `None`
+    /// when it should return none: the spool is empty, is read to its end (a
+    /// restart's seeded cursor), or could not be stat'd.
+    want: Option<usize>,
+}
+
+/// What became of one spool in a pass. A few hundred bytes for each spool of
+/// the pass at most, for as long as it lasts.
+#[allow(clippy::large_enum_variant)]
+enum JobOutcome {
+    /// It was read; `true` when the read took a file of the pass's bound.
+    Read(Result<SpoolSlice, SpoolReadError>, bool),
+    /// The pass's bound was used up: left for a later pass, nothing read.
+    Deferred,
+}
+
+/// One spool's place in a pass, and what became of it.
+struct SpoolRead {
+    index: usize,
+    /// When its turn came, counted from the start of the pass.
+    order: usize,
+    path: String,
+    /// Whether an earlier pass had read some of it.
+    begun: bool,
+    found: Option<Waiting>,
+    outcome: JobOutcome,
+}
+
+impl SpoolRead {
+    fn returned(&self) -> bool {
+        matches!(&self.outcome, JobOutcome::Read(Ok(slice), _) if !slice.records.is_empty())
+    }
+
+    /// The file at the path: the one that was read, or else the one the stat
+    /// found; `None` when the read failed, which names the path itself.
+    fn held(&self) -> Option<Waiting> {
+        match &self.outcome {
+            JobOutcome::Deferred => self.found,
+            JobOutcome::Read(Err(_), _) => None,
+            JobOutcome::Read(Ok(slice), _) => self.found.map(|mut held| {
+                held.inode = slice.seen.inode.unwrap_or_default();
+                held.size = slice.seen.file_size;
+                held
+            }),
+        }
+    }
+}
+
+/// The bytes `records` take up in their spool, newlines included.
+fn record_bytes(records: &[Vec<u8>]) -> usize {
+    records.iter().map(|record| record.len() + 1).sum()
+}
+
 /// The earliest and latest times a read's lines start with, for the spool
 /// marker's `received_time_start` and `received_time_end`.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -670,22 +1014,12 @@ const SPOOL_READ_CONCURRENCY: usize = 8;
 #[async_trait]
 impl SourceAdapter for SyslogSpoolSource {
     async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
-        let mut out = Vec::new();
-        for pattern in &self.paths {
-            for p in glob::glob(pattern)
-                .map_err(|e| VtopError::Source(format!("bad glob {pattern}: {e}")))?
-                .flatten()
-            {
-                if p.is_file() {
-                    out.push(DiscoveredSource {
-                        source_type: SourceType::SyslogSpool,
-                        source_name: p.to_string_lossy().into_owned(),
-                        format: TelemetryFormat::Syslog,
-                    });
-                }
-            }
-        }
-        Ok(out)
+        let source = |path: std::path::PathBuf| DiscoveredSource {
+            source_type: SourceType::SyslogSpool,
+            source_name: path.to_string_lossy().into_owned(),
+            format: TelemetryFormat::Syslog,
+        };
+        Ok(self.matched()?.into_iter().map(source).collect())
     }
 
     async fn read_batch_candidates(
@@ -723,7 +1057,9 @@ impl SourceAdapter for SyslogSpoolSource {
                 let reached = self.settle_cut(&path, slice.cut);
                 let mut reads = vec![self.apply_slice(&path, slice)];
                 if reached {
-                    self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes)
+                    // The read of one spool alone is not a bounded pass.
+                    let mut room = usize::MAX;
+                    self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes, &mut room)
                         .await;
                 }
                 Ok(reads)
@@ -749,26 +1085,42 @@ impl SourceAdapter for SyslogSpoolSource {
         // identity unchanged since the read that caught it up — are
         // separated out here and never opened; what is left is the work the
         // pass actually has to do.
-        let mut jobs: Vec<(
-            usize,
-            String,
-            u64,
-            Option<Observed>,
-            Option<(u64, Option<u64>)>,
-        )> = Vec::new();
+        let mut jobs: Vec<SpoolJob> = Vec::new();
         let mut skipped: Vec<(usize, String, u64, SpoolSeen)> = Vec::new();
-        for (i, s) in sources.iter().enumerate() {
+        // The file at the path of each skipped spool, for the check below.
+        let mut unchanged: Vec<Waiting> = Vec::new();
+        for (index, s) in sources.iter().enumerate() {
             let path = s.source_name.clone();
             let cursor = self.cursors.entry(path.clone()).or_default();
             let start = cursor.read_byte;
-            match Self::stat_identity(&path) {
-                Some(current) if Self::can_skip(cursor, &current) => {
-                    skipped.push((i, path, start, current));
+            let md = std::fs::metadata(&path).ok();
+            let found = md.as_ref().map(Waiting::of);
+            match (md.as_ref().map(Self::seen_of), found) {
+                (Some(current), Some(found)) if Self::can_skip(cursor, &current) => {
+                    skipped.push((index, path, start, current));
+                    unchanged.push(found);
                 }
-                _ => {
+                (current, found) => {
                     let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
+                    let want = current.map_or(0, |current| {
+                        let inode = last_seen.as_ref().and_then(|seen| seen.inode);
+                        let same = current.inode.is_some() && current.inode == inode;
+                        if same && current.file_size >= start {
+                            current.file_size - start
+                        } else {
+                            current.file_size
+                        }
+                    });
                     let cut = self.next_cut(&path, start);
-                    jobs.push((i, path, start, last_seen, cut));
+                    jobs.push(SpoolJob {
+                        index,
+                        path,
+                        start,
+                        last_seen,
+                        cut,
+                        found,
+                        want: (want > 0).then(|| usize::try_from(want).unwrap_or(usize::MAX)),
+                    });
                 }
             }
         }
@@ -784,25 +1136,49 @@ impl SourceAdapter for SyslogSpoolSource {
             );
         }
 
-        let mut results: Vec<(usize, String, Result<SpoolSlice, SpoolReadError>)> =
-            futures::stream::iter(jobs.into_iter().map(
-                |(i, path, start, last_seen, cut)| async move {
-                    let res = Self::read_slice(
-                        path.clone(),
-                        start,
-                        max_records,
-                        max_bytes,
-                        last_seen,
-                        cut,
-                    )
-                    .await;
-                    (i, path, res)
-                },
-            ))
+        let limit = self.pass_limit.take();
+        let continuing = std::mem::take(&mut self.pass_continuing);
+        if limit.is_some() {
+            jobs = self.in_turn(jobs);
+        }
+        let budget = limit.map(PassBudget::new);
+        let budget = budget.as_ref();
+        let mut results: Vec<SpoolRead> =
+            futures::stream::iter(jobs.into_iter().enumerate().map(|(order, job)| {
+                let turn = budget.map(|budget| Turn {
+                    budget,
+                    order,
+                    passed: false,
+                    file: !continuing.contains(&job.path),
+                });
+                async move {
+                    SpoolRead {
+                        index: job.index,
+                        order,
+                        path: job.path.clone(),
+                        begun: job.start > 0,
+                        found: job.found,
+                        outcome: Self::run_job(job, max_records, max_bytes, turn).await,
+                    }
+                }
+            }))
             .buffer_unordered(SPOOL_READ_CONCURRENCY)
             .collect()
             .await;
-        results.sort_by_key(|(i, ..)| *i);
+        results.sort_by_key(|read| read.order);
+        if !self.waiting.is_empty() {
+            let mut now: HashMap<&str, Option<Waiting>> = skipped
+                .iter()
+                .zip(&unchanged)
+                .map(|((_, path, ..), found)| (path.as_str(), Some(*found)))
+                .collect();
+            now.extend(results.iter().map(|read| (read.path.as_str(), read.held())));
+            self.note_lost_while_left(&now);
+        }
+        self.note_left(&results);
+        results.sort_by_key(|read| read.index);
+        // What the reads on after cuts may take: what the pass's reads left.
+        let mut room = budget.map_or(usize::MAX, PassBudget::bytes_left);
 
         let mut report = AdapterReadReport {
             outcomes: Vec::with_capacity(results.len()),
@@ -829,19 +1205,33 @@ impl SourceAdapter for SyslogSpoolSource {
                 }]),
             });
         }
-        for (source_index, path, res) in results {
-            let result = match res {
-                Ok(slice) => {
+        for SpoolRead {
+            index: source_index,
+            path,
+            outcome,
+            ..
+        } in results
+        {
+            let result = match outcome {
+                // Not an empty read: that would say the spool has no more.
+                JobOutcome::Deferred => Ok(Vec::new()),
+                JobOutcome::Read(Ok(slice), _) => {
                     any_records |= !slice.records.is_empty();
                     let reached = self.settle_cut(&path, slice.cut);
                     let mut reads = vec![self.apply_slice(&path, slice)];
                     if reached {
-                        self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes)
-                            .await;
+                        self.read_on_after_cuts(
+                            &path,
+                            &mut reads,
+                            max_records,
+                            max_bytes,
+                            &mut room,
+                        )
+                        .await;
                     }
                     Ok(reads)
                 }
-                Err(failed) => {
+                JobOutcome::Read(Err(failed), _) => {
                     any_failed = true;
                     Err(self.apply_failed_read(&path, failed))
                 }
@@ -2489,5 +2879,422 @@ mod tests {
             );
             assert_eq!(next[0].records.len(), 8);
         }
+    }
+
+    // The bounded read pass (#736). The rules are the file source's, whose
+    // tests these follow; the two queues are the spool source's own.
+
+    fn limit(files: usize) -> PassLimit {
+        PassLimit {
+            files,
+            bytes: usize::MAX,
+        }
+    }
+
+    /// `n` spools `<prefix>00.log`.. in `dir`, each holding `body(n)`.
+    fn spools_in(
+        dir: &Path,
+        prefix: &str,
+        n: usize,
+        body: impl Fn(usize) -> String,
+    ) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let path = dir.join(format!("{prefix}{i:02}.log"));
+                std::fs::write(&path, body(i)).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    fn append(path: &str, text: &str) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Replace the file at `path` by a new one, by rename.
+    fn replace(path: &str, text: &str) {
+        let next = format!("{path}.next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, path).unwrap();
+    }
+
+    fn sources(paths: &[String]) -> Vec<DiscoveredSource> {
+        paths
+            .iter()
+            .map(|path| DiscoveredSource {
+                source_type: SourceType::SyslogSpool,
+                source_name: path.clone(),
+                format: TelemetryFormat::Syslog,
+            })
+            .collect()
+    }
+
+    /// One pass over `paths` with a budget of `max_bytes` for each read. It
+    /// must end: a job that waits for a turn no other passes waits for ever.
+    async fn pass(
+        s: &mut SyslogSpoolSource,
+        paths: &[String],
+        bound: Option<PassLimit>,
+        max_bytes: usize,
+    ) -> AdapterReadReport {
+        s.limit_next_pass(bound, Default::default());
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            s.read_all_batch_candidates(&sources(paths), 100_000, max_bytes, Duration::ZERO),
+        )
+        .await
+        .expect("a read pass did not end")
+        .unwrap()
+    }
+
+    /// The spools of a pass whose read returned records.
+    fn read_by(report: &AdapterReadReport) -> Vec<usize> {
+        let records = |o: &&SourceReadOutcome| {
+            o.result
+                .as_ref()
+                .is_ok_and(|reads| reads.iter().any(|read| !read.records.is_empty()))
+        };
+        let read = report.outcomes.iter().filter(records);
+        read.map(|o| o.source_index).collect()
+    }
+
+    async fn bounded(s: &mut SyslogSpoolSource, paths: &[String], bound: PassLimit) -> Vec<usize> {
+        read_by(&pass(s, paths, Some(bound), 1 << 20).await)
+    }
+
+    /// A pass read every spool with new data and held it all: 64 spools at
+    /// 32 MiB each were killed at 2 GiB before one object was written. A
+    /// bounded pass reads its bound and leaves the rest as they were, with no
+    /// read reported for them: an empty read would say they have no more.
+    #[tokio::test]
+    async fn a_bounded_pass_reads_its_bound_and_later_passes_take_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "f", 10, |i| format!("spool {i}\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let report = pass(&mut s, &paths, Some(limit(4)), 1 << 20).await;
+        assert_eq!(report.outcomes.len(), 10, "one outcome for each spool");
+        assert_eq!(read_by(&report), [0, 1, 2, 3]);
+        assert_eq!(s.deferred_last_pass(), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(s.take_admitted().len(), 4);
+        for o in &report.outcomes[4..] {
+            assert!(o.result.as_ref().unwrap().is_empty(), "a read was reported");
+            let cursor = &s.cursors[&paths[o.source_index]];
+            assert!(cursor.read_byte == 0 && cursor.seen.is_none());
+        }
+        assert_eq!(bounded(&mut s, &paths, limit(4)).await, [4, 5, 6, 7]);
+        assert_eq!(bounded(&mut s, &paths, limit(4)).await, [8, 9]);
+        assert!(s.deferred_last_pass().is_empty());
+        // The limit is for one pass: the next reads every spool, as before.
+        for path in &paths {
+            append(path, "more\n");
+        }
+        assert_eq!(
+            read_by(&pass(&mut s, &paths, None, 1 << 20).await).len(),
+            10
+        );
+        assert!(s.deferred_last_pass().is_empty());
+    }
+
+    /// The bound is of bytes too, with one read always taken; with no room
+    /// for new spools (the shutdown flush) nothing is.
+    #[tokio::test]
+    async fn a_pass_takes_in_at_most_its_byte_room_and_always_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "f", 4, |_| format!("{}\n", "x".repeat(99)));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let room = |files, bytes| PassLimit { files, bytes };
+        assert_eq!(bounded(&mut s, &paths, room(10, 250)).await, [0, 1]);
+        assert_eq!(bounded(&mut s, &paths, room(10, 0)).await, [2]);
+        let none: [usize; 0] = [];
+        assert_eq!(bounded(&mut s, &paths, room(0, usize::MAX)).await, none);
+        assert_eq!(s.deferred_last_pass(), [3]);
+        assert_eq!(bounded(&mut s, &paths, room(10, 250)).await, [3]);
+    }
+
+    /// Spools that are unchanged, read to their end or empty use no room, and
+    /// one whose last line is unterminated gives its room back.
+    #[tokio::test]
+    async fn spools_with_nothing_to_return_take_nothing_from_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = spools_in(dir.path(), "a", 3, |i| format!("spool {i}\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        assert_eq!(bounded(&mut s, &paths, limit(3)).await, [0, 1, 2]);
+        // a00 is unchanged. a01 has another mtime, so it is opened. a02 is
+        // known by its inode only, as from a restart's seed.
+        std::fs::File::options()
+            .write(true)
+            .open(&paths[1])
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let seen = s.cursors[&paths[2]].seen.clone().unwrap();
+        s.seed_committed_from(&paths[2], 8, seen.inode, Some(8), seen.content);
+        paths.extend(spools_in(dir.path(), "b", 2, |_| String::new()));
+        assert!(bounded(&mut s, &paths, limit(0)).await.is_empty());
+        assert!(s.deferred_last_pass().is_empty(), "none needs a turn");
+        paths.extend(spools_in(dir.path(), "c", 2, |_| "no newline".into()));
+        paths.extend(spools_in(dir.path(), "d", 2, |i| format!("new {i}\n")));
+        assert_eq!(bounded(&mut s, &paths, limit(2)).await, [7, 8]);
+        assert!(s.deferred_last_pass().is_empty(), "nothing with new data");
+    }
+
+    /// A read into a buffer the engine holds takes bytes, not a file.
+    #[tokio::test]
+    async fn reads_into_held_buffers_take_bytes_from_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "f", 4, |_| format!("{}\n", "y".repeat(99)));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let room = PassLimit {
+            files: 0,
+            bytes: 250,
+        };
+        s.limit_next_pass(Some(room), paths.iter().cloned().collect());
+        let report = s
+            .read_all_batch_candidates(&sources(&paths), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(read_by(&report), [0, 1], "two reads of 100 bytes fit 250");
+        assert!(s.take_admitted().is_empty(), "none is a new file");
+    }
+
+    /// A spool replaced by another file is read from byte 0, so it is charged
+    /// the whole of it, and one of the same length is charged at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_spool_is_charged_for_a_read_from_byte_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "f", 3, |_| format!("{}\n", "a".repeat(49)));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        assert_eq!(bounded(&mut s, &paths, limit(4)).await, [0, 1, 2]);
+        replace(&paths[0], &format!("{}\n", "b".repeat(49)));
+        replace(&paths[1], &format!("{}\n", "b".repeat(50)));
+        replace(&paths[2], &format!("{}\n", "b".repeat(50)));
+        let room = PassLimit {
+            files: 4,
+            bytes: 60,
+        };
+        assert_eq!(bounded(&mut s, &paths, room).await, [0]);
+        assert_eq!(bounded(&mut s, &paths, room).await, [1]);
+        assert_eq!(bounded(&mut s, &paths, room).await, [2]);
+    }
+
+    /// A spool rewritten in place to the same length looks read to its end,
+    /// and its read returns records after all. It takes its room when that is
+    /// known, at its turn, and is not passed over for ever by one that grows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewritten_spool_is_bounded_and_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "f", 3, |i| format!("spool {i}\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        assert_eq!(bounded(&mut s, &paths, limit(4)).await, [0, 1, 2]);
+        // Past a coarse filesystem clock's tick, so that the mtimes move.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&paths[1], "SPOOL 1\n").unwrap();
+        std::fs::write(&paths[2], "SPOOL 2\n").unwrap();
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            append(&paths[0], "more\n");
+            read.extend(bounded(&mut s, &paths, limit(1)).await);
+        }
+        read.sort_unstable();
+        assert_eq!(read, [0, 1, 2], "one spool a pass, each in its turn");
+    }
+
+    /// When the spool a pass would go on at is gone, it goes on at the first
+    /// whose name sorts after it.
+    #[tokio::test]
+    async fn a_pass_whose_next_spool_is_gone_goes_on_after_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = spools_in(dir.path(), "f", 6, |i| format!("spool {i}\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        assert_eq!(bounded(&mut s, &paths[1..], limit(2)).await, [0, 1]);
+        std::fs::remove_file(paths.remove(3)).unwrap();
+        // f00 is new, but the pass goes on at f04.
+        assert_eq!(bounded(&mut s, &paths, limit(2)).await, [3, 4]);
+    }
+
+    /// The source keeps no hold on a spool that is renamed away, so one read
+    /// in part goes ahead of a backlog: the longer it waits, the more likely
+    /// a rotation takes its rest. The others keep one turn a pass, so spools
+    /// that never stop growing do not hold the backlog up.
+    #[tokio::test]
+    async fn a_spool_read_in_part_goes_first_and_the_backlog_keeps_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = spools_in(dir.path(), "a", 8, |i| format!("old {i}\n"));
+        let live = spools_in(dir.path(), "z", 3, |i| format!("live {i}\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        assert_eq!(bounded(&mut s, &live, limit(3)).await, [0, 1, 2]);
+        paths.extend(live.iter().cloned());
+        for old in 0..8 {
+            for path in &live {
+                append(path, "more\n");
+            }
+            assert_eq!(
+                bounded(&mut s, &paths, limit(4)).await,
+                [old, 8, 9, 10],
+                "pass {old}: every live spool and one of the backlog"
+            );
+        }
+        assert!(s.deferred_last_pass().is_empty());
+    }
+
+    /// With room for one spool a pass the two queues take turns, and each
+    /// goes through all of its own: more growing spools than room, and a
+    /// backlog behind them, and none waits for ever.
+    #[tokio::test]
+    async fn with_room_for_one_spool_neither_queue_holds_the_other_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = spools_in(dir.path(), "a", 3, |i| format!("old {i}\n"));
+        let live = spools_in(dir.path(), "z", 3, |i| format!("live {i}\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        assert_eq!(bounded(&mut s, &live, limit(3)).await, [0, 1, 2]);
+        paths.extend(live.iter().cloned());
+        let mut order = Vec::new();
+        for _ in 0..6 {
+            for path in &live {
+                append(path, "more\n");
+            }
+            order.extend(bounded(&mut s, &paths, limit(1)).await);
+        }
+        // The backlog's a00..a02 are 0..2, the live spools 3..5.
+        let (old, grown): (Vec<usize>, Vec<usize>) = order.iter().partition(|i| **i < 3);
+        assert_eq!((old, grown), (vec![0, 1, 2], vec![3, 4, 5]), "{order:?}");
+    }
+
+    /// A backlog of spools larger than `max_bytes` is read spool by spool
+    /// rather than a slice of each: at any time few of them are read in part.
+    #[tokio::test]
+    async fn few_spools_of_a_backlog_are_read_in_part_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{}\n", "x".repeat(99));
+        let paths = spools_in(dir.path(), "f", 12, |_| line.repeat(20));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let (mut passes, mut most) = (0, 0);
+        loop {
+            let read = read_by(&pass(&mut s, &paths, Some(limit(4)), 1_000).await);
+            if read.is_empty() {
+                break;
+            }
+            passes += 1;
+            assert!(read.len() <= 4);
+            let in_part = |path: &&String| (1..2_000).contains(&s.cursors[*path].read_byte);
+            most = most.max(paths.iter().filter(in_part).count());
+        }
+        assert!(passes <= 7, "24 reads, 4 a pass, took {passes} passes");
+        assert!(most <= 4, "{most} spools read in part at once");
+    }
+
+    /// Reads on after a recorded cut take from the room the pass has left,
+    /// and a spool that finds none is said to be unfinished. A cut outlives
+    /// the passes its spool waits for.
+    #[tokio::test]
+    async fn reads_on_after_cuts_take_from_the_pass_byte_room() {
+        let dir = tempfile::tempdir().unwrap();
+        // 9 bytes replayed as a window, then 12 bytes after it.
+        let paths = spools_in(dir.path(), "f", 3, |_| "a1\na2\na3\n".into());
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let first = pass(&mut s, &paths, None, 1 << 20).await;
+        let mut ranges = Vec::new();
+        for (path, outcome) in paths.iter().zip(&first.outcomes) {
+            let read = &outcome.result.as_ref().unwrap()[0];
+            append(path, "b1\nb2\nb3\nb4\n");
+            s.replay_from_marker(&read.progress_start).await.unwrap();
+            ranges.push(ReplayRange {
+                start: read.progress_start.clone(),
+                end: read.progress_end.clone(),
+            });
+        }
+        assert_eq!(s.bound_replays(&ranges), [true; 3]);
+        // Two windows (each charged its 21 bytes, settled at 9), and the
+        // 12 bytes after one of them.
+        let room = PassLimit {
+            files: 2,
+            bytes: 30,
+        };
+        let lines = |report: &AdapterReadReport, i: usize| -> Vec<usize> {
+            let reads = report.outcomes[i].result.as_ref().unwrap();
+            reads.iter().map(|read| read.records.len()).collect()
+        };
+        let report = pass(&mut s, &paths, Some(room), 1 << 20).await;
+        assert_eq!(lines(&report, 0), [3, 4]);
+        assert_eq!(lines(&report, 1), [3], "no room left to read on");
+        assert!(lines(&report, 2).is_empty(), "left for a later pass");
+        let unfinished: Vec<String> = s.take_unfinished().into_iter().collect();
+        assert_eq!(unfinished, paths[1..2]);
+        let report = pass(&mut s, &paths, Some(limit(4)), 1 << 20).await;
+        assert_eq!(lines(&report, 1), [4]);
+        assert_eq!(lines(&report, 2), [3, 4], "the window as recorded, first");
+        assert!(s.take_refused_cuts().is_empty());
+    }
+
+    /// A spool left for a later pass that is replaced, cut short or gone when
+    /// its turn comes was not read, and no read fails for it: it is counted,
+    /// once. One renamed to a name a pattern matches is no loss.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_that_changes_while_it_waits_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "f", 7, |i| format!("spool {i}\n"));
+        let pattern = dir.path().join("*.log").to_string_lossy().into_owned();
+        let mut s = SyslogSpoolSource::new(vec![pattern]);
+        assert_eq!(bounded(&mut s, &paths, limit(1)).await, [0]);
+        assert_eq!(s.take_lost_while_left(), LostWhileLeft::default());
+        let to = |name: &str| dir.path().join(name);
+        // f01: rotated to a name no pattern matches, a new file in its place.
+        std::fs::rename(&paths[1], to("f01.log.1")).unwrap();
+        std::fs::write(&paths[1], "a new spool\n").unwrap();
+        // f02: rotated to one the pattern matches.
+        std::fs::rename(&paths[2], to("g02.log")).unwrap();
+        std::fs::write(&paths[2], "a new spool\n").unwrap();
+        // f03: cut and written again. f04: only grown.
+        std::fs::write(&paths[3], "cut\n").unwrap();
+        append(&paths[4], "more\n");
+        // f05: moved away and not listed. f06: the same, but still listed.
+        std::fs::rename(&paths[5], to("f05.log.1")).unwrap();
+        std::fs::rename(&paths[6], to("f06.log.1")).unwrap();
+        let listed = [&paths[..5], &paths[6..]].concat();
+        let report = pass(&mut s, &listed, Some(limit(1)), 1 << 20).await;
+        assert!(report.outcomes[5].result.is_err(), "f06 names itself");
+        let lost = s.take_lost_while_left();
+        assert_eq!((lost.lost, lost.moved, lost.unnamed), (3, 1, 0), "{lost:?}");
+        // Settled then, though the new files at these paths still wait.
+        bounded(&mut s, &listed, limit(9)).await;
+        assert_eq!(s.take_lost_while_left(), LostWhileLeft::default());
+    }
+
+    /// A spool replaced between the stat that sizes its read and the open:
+    /// the file that was read is the one that counts.
+    #[test]
+    fn the_file_that_was_read_is_the_one_a_spool_held() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let found = Waiting::of(&f.as_file().metadata().unwrap());
+        let spool = |outcome| SpoolRead {
+            index: 0,
+            order: 0,
+            path: "p".into(),
+            begun: false,
+            found: Some(found),
+            outcome,
+        };
+        let slice = SpoolSlice {
+            records: vec![],
+            times: LineTimes::default(),
+            start: 0,
+            end: 0,
+            seen: SpoolSeen {
+                inode: Some(4_711),
+                file_size: 99,
+                mtime: String::new(),
+                content: None,
+            },
+            discontinuity: None,
+            cut: CutOutcome::None,
+        };
+        let read = spool(JobOutcome::Read(Ok(slice), false)).held().unwrap();
+        assert_eq!((read.inode, read.size), (4_711, 99));
+        let left = spool(JobOutcome::Deferred).held().unwrap();
+        assert_eq!(left.file(), found.file());
     }
 }
