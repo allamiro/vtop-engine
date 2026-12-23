@@ -8,15 +8,15 @@
 use crate::base::{
     AdapterReadReport, DiscoveredSource, ReadResult, ReplayRange, SourceAdapter, SourceReadOutcome,
 };
-use crate::continuity::{self, Discontinuity, Observed};
+use crate::continuity::{self, Discontinuity, Observed, Pages, Tail};
 use crate::file_source::{
-    ctime_of, CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting,
-    MAX_LOST_NAMED,
+    ctime_of, tail_of_read, CutOutcome, Departed, LostWhileLeft, PassBudget, PassLimit, RefusedCut,
+    Turn, Waiting, MAX_DEPARTED, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -47,6 +47,42 @@ struct SpoolCursor {
     /// Until the first read after a restart: what the seeded position is
     /// checked against ([`SyslogSpoolSource::prove_seed_by`]).
     unproven: Option<SeedProof>,
+    /// The spool this cursor last saw was renamed, and another path's cursor
+    /// reads it on from this one's committed point
+    /// ([`SyslogSpoolSource::follow_rename`]).
+    handed_on: bool,
+}
+
+impl SpoolCursor {
+    /// What this cursor, reading `path`, knows of its spool; `None` when it
+    /// has committed nothing of it, or cannot prove it: that takes the inode,
+    /// the first page, and a page that ends at or above the committed point.
+    fn known(&self, path: &str) -> Option<Departed> {
+        let seen = self.seen.as_ref().filter(|_| !self.handed_on)?;
+        let committed = self.committed_byte;
+        let tail = seen.pages.tail().filter(|tail| tail.end >= committed)?;
+        (committed > 0).then_some(Departed {
+            from_path: path.to_string(),
+            inode: seen.inode?,
+            committed,
+            content: seen.pages.content()?,
+            min_len: seen.file_size.max(tail.end),
+            tail,
+        })
+    }
+
+    /// Go on at `at` in the spool `seen` describes; everything below is
+    /// archived. No range handed out before moves the cursor again.
+    fn resume(&mut self, at: u64, seen: Option<SpoolSeen>) {
+        self.read_byte = at;
+        self.committed_byte = at;
+        self.confirmed_for = None;
+        self.generations.discontinuity();
+        self.rewound_for = None;
+        self.handed_on = false;
+        self.unproven = None;
+        self.seen = seen;
+    }
 }
 
 /// The range a restart's position ends, as the ledger has it. The inode, the
@@ -236,9 +272,11 @@ struct SpoolSeen {
     inode: Option<u64>,
     file_size: u64,
     mtime: String,
-    /// The fingerprint of the spool's first bytes (#578); `None` from a stat,
-    /// for an empty spool, and for a seed from a row that recorded none.
-    content: Option<ContentFingerprint>,
+    /// The fingerprint of the spool's first bytes (#578), and of the page that
+    /// ends where the last read stopped (#620). Neither is known from a stat
+    /// or for an empty spool; a seed knows the first at most, since a spool
+    /// marker does not record the second.
+    pages: Pages,
 }
 
 impl SpoolSeen {
@@ -247,10 +285,8 @@ impl SpoolSeen {
         Observed {
             inode: self.inode,
             size: self.file_size,
-            content: self.content.clone(),
-            // The spool records no tail fingerprint (#620 covers the file
-            // source); its cursor is judged by inode, length and first page.
-            tail: None,
+            content: self.pages.content(),
+            tail: self.pages.tail(),
         }
     }
 }
@@ -290,6 +326,12 @@ pub struct SyslogSpoolSource {
     checking_since: Option<std::time::Instant>,
     /// See [`Self::stop_of_checks`].
     stop_checks: Arc<AtomicBool>,
+    /// What is known of the spools whose cursors moved on to the ones that
+    /// replaced them, the oldest first ([`Self::follow_rename`]).
+    departed: VecDeque<Departed>,
+    /// The paths whose cursors have committed some of the inode; made when a
+    /// pass first asks, and dropped at the next.
+    holders: Option<HashMap<u64, Vec<String>>>,
 }
 
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
@@ -316,6 +358,8 @@ impl SyslogSpoolSource {
             read_in_part: Default::default(),
             checking_since: None,
             stop_checks: Default::default(),
+            departed: VecDeque::new(),
+            holders: None,
         }
     }
 
@@ -734,8 +778,7 @@ impl SyslogSpoolSource {
                 // Only a check can be ended, and there is none here.
                 Ok(None) => return,
                 Ok(Some(slice)) => {
-                    let reached = self.settle_cut(path, slice.cut);
-                    let read = self.apply_slice(path, slice);
+                    let (read, reached) = self.apply_slice(path, slice);
                     *room = room.saturating_sub(record_bytes(&read.records));
                     if !read.is_empty() {
                         reads.push(read);
@@ -787,7 +830,7 @@ impl SyslogSpoolSource {
                 inode,
                 file_size: observed_size.unwrap_or(0),
                 mtime: String::new(),
-                content,
+                pages: Pages::new(content.as_ref(), None),
             });
         }
     }
@@ -872,20 +915,23 @@ impl SyslogSpoolSource {
                 previous_read_byte = cursor.read_byte,
                 "{why}; the read of the new content then failed"
             );
-            cursor.committed_byte = 0;
-            cursor.confirmed_for = None;
-            cursor.read_byte = 0;
-            cursor.generations.discontinuity();
-            cursor.seen = Some(seen);
-            cursor.unproven = None;
+            self.leave(path);
+            if !self.follow_rename(path, seen.inode) {
+                self.cursors.entry(path.to_string()).or_default().seen = Some(seen);
+            }
         }
         failed.error
     }
 
-    /// Fold a completed read into the spool's cursor and build its result. A
+    /// Fold a completed read into the spool's cursor and build its result, and
+    /// say whether the spool is to be read on in the same pass. A
     /// discontinuity restarts the cursor on the new content, including the
     /// committed point (see `FileSource::apply_slice`).
-    fn apply_slice(&mut self, path: &str, slice: SpoolSlice) -> ReadResult {
+    ///
+    /// A spool renamed to `path` after the pass had looked at the path
+    /// ([`Self::follow_rename`]) was read from byte 0. That read is dropped,
+    /// and the spool is read on from the end of what is archived of it.
+    fn apply_slice(&mut self, path: &str, slice: SpoolSlice) -> (ReadResult, bool) {
         let SpoolSlice {
             records,
             times,
@@ -893,19 +939,48 @@ impl SyslogSpoolSource {
             end,
             seen,
             discontinuity,
-            cut: _,
+            cut,
             at_end,
         } = slice;
+        let reached = self.settle_cut(path, cut);
+        if let Some(why) = discontinuity {
+            let previous_read_byte = self.cursors.get(path).map_or(0, |c| c.read_byte);
+            if matches!(why, Discontinuity::Rewritten { .. }) {
+                tracing::warn!(
+                    path,
+                    previous_read_byte,
+                    "{why}. What was written over before it was read is not in the archive; \
+                     rotate spools by rename, or write new ones under new names"
+                );
+            } else {
+                tracing::warn!(path, previous_read_byte, "{why}");
+            }
+            self.leave(path);
+        }
+        if start == 0 && self.follow_rename(path, seen.inode) {
+            self.at_end.remove(path);
+            let at = self.cursors[path].read_byte;
+            let marker = Self::marker(path, &seen, at, at);
+            let nothing = ReadResult {
+                progress_start: marker.clone(),
+                progress_end: marker,
+                records: Vec::new(),
+                first_timestamp: None,
+                last_timestamp: None,
+                verbatim: false,
+            };
+            return (nothing, true);
+        }
         let progress_start = Self::marker(path, &seen, start, start);
         let progress_end = Self::timed_marker(path, &seen, start, end, &times);
         let cursor = self.cursors.entry(path.to_string()).or_default();
-        if let Some(why) = discontinuity {
-            tracing::warn!(path, previous_read_byte = cursor.read_byte, "{why}");
-            cursor.committed_byte = 0;
-            cursor.confirmed_for = None;
-            cursor.generations.discontinuity();
-        }
         cursor.unproven = None;
+        // As in `FileSource::apply_slice`.
+        if at_end && !records.is_empty() {
+            self.at_end.insert(path.to_string());
+        } else {
+            self.at_end.remove(path);
+        }
         if at_end {
             self.read_in_part.remove(path);
         } else {
@@ -915,7 +990,7 @@ impl SyslogSpoolSource {
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it.
         cursor.seen = Some(seen);
-        ReadResult {
+        let read = ReadResult {
             progress_start,
             progress_end,
             records,
@@ -923,7 +998,154 @@ impl SyslogSpoolSource {
             last_timestamp: None,
             // Spool lines are re-framed with newlines on serialization.
             verbatim: false,
+        };
+        (read, reached)
+    }
+
+    // A spool renamed while the engine runs. A cursor is per path, so a spool
+    // renamed to a name that a pattern matches had none there: it was read
+    // from byte 0, and what was archived of it was archived again. With a
+    // rotation that renumbers the old spools, so was every one of them, each
+    // time. `FileSource::adopt_renamed` does this for the file source (#748).
+
+    /// `path`'s cursor starts again, on another spool or on what is now in
+    /// this one: remember what it knew, should its spool turn up under another
+    /// name. (One cut or rewritten in place is gone, and no file proves to be
+    /// it.)
+    fn leave(&mut self, path: &str) {
+        let cursor = self.cursors.entry(path.to_string()).or_default();
+        let known = cursor.known(path);
+        cursor.resume(0, None);
+        let Some(known) = known else {
+            return;
+        };
+        self.departed.retain(|other| other.inode != known.inode);
+        if self.departed.len() >= MAX_DEPARTED {
+            self.departed.pop_front();
         }
+        self.departed.push_back(known);
+    }
+
+    /// Whether `path` holds the spool `inode` that this source read under
+    /// another path, and that was renamed since. If so, `path`'s cursor goes
+    /// on at that spool's COMMITTED point. What was read above it under the
+    /// old name and is not committed yet is read again: archived twice if its
+    /// batch commits, and not skipped if it fails.
+    ///
+    /// For a path whose cursor knows nothing, or read another file. One whose
+    /// cursor read this very file goes on where it is, except when the file
+    /// was renamed away, read on there, and came back.
+    ///
+    /// Only on proof ([`Departed::left`], [`Departed::proves`]): the old path
+    /// no longer names the spool, or the two are links to one file and two
+    /// sources (#378); and the file at `path` has its inode, its first page,
+    /// the page at or above the committed point, and is no shorter than it
+    /// ever was. An inode used again for a spool that starts alike fails the
+    /// last two. Whatever cannot be shown is read from byte 0. The read that
+    /// follows checks the same through its own descriptor, so a rename in
+    /// between starts it there too.
+    fn follow_rename(&mut self, path: &str, inode: Option<u64>) -> bool {
+        let Some(inode) = inode else {
+            return false;
+        };
+        let cursor = self.cursors.entry(path.to_string()).or_default();
+        let returned = match cursor.seen.as_ref().map(|seen| seen.inode) {
+            Some(Some(seen)) if seen == inode && !cursor.handed_on => return false,
+            Some(Some(seen)) => seen == inode,
+            // A seed without an inode, or a range handed back: a position
+            // that is not to be moved.
+            Some(None) => return false,
+            None if cursor.read_byte > 0 || cursor.rewound_for.is_some() => return false,
+            None => false,
+        };
+        // A window of this very file is to be read again as it was cut.
+        let rebuilt = self
+            .cuts
+            .get(path)
+            .is_some_and(|cuts| cuts.values().any(|(_, of)| of.is_none_or(|of| of == inode)));
+        let known = if rebuilt {
+            None
+        } else {
+            self.renamed_to(path, inode)
+        };
+        let Some(known) = known else {
+            if returned {
+                // It left and came back, and nothing is known of it since.
+                let cursor = self.cursors.entry(path.to_string()).or_default();
+                let mut seen = cursor.seen.take();
+                if let Some(seen) = &mut seen {
+                    seen.mtime = String::new();
+                }
+                cursor.resume(cursor.committed_byte, seen);
+            }
+            return returned;
+        };
+        if let Some(from) = self.cursors.get_mut(&known.from_path) {
+            if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
+                from.handed_on = true;
+            }
+        }
+        self.leave(path);
+        self.departed.retain(|other| other.inode != inode);
+        if let Some(holders) = self.holders.as_mut() {
+            holders.entry(inode).or_default().push(path.to_string());
+        }
+        let at = known.committed;
+        let seen = SpoolSeen {
+            inode: Some(inode),
+            file_size: known.min_len,
+            // Matches no stat: the spool is read, not skipped.
+            mtime: String::new(),
+            pages: Pages::new(Some(&known.content), Some(&known.tail)),
+        };
+        self.cursors
+            .entry(path.to_string())
+            .or_default()
+            .resume(at, Some(seen));
+        tracing::info!(
+            path,
+            from_path = %known.from_path,
+            inode,
+            archived_bytes = at,
+            "resuming {path} at byte {at}: it is the spool this engine was reading as {} (the \
+             same inode, first page and page below the read position), renamed while the engine \
+             ran; its first {at} bytes are archived and are not read again",
+            known.from_path
+        );
+        true
+    }
+
+    /// The spool `inode` at `path`, as the cursor that read it under another
+    /// path knew it, when it is proven to be that spool. Of several, the one
+    /// with the smallest committed point. The file is opened only when there
+    /// is a candidate, that is after a rename.
+    fn renamed_to(&mut self, path: &str, inode: u64) -> Option<Departed> {
+        let cursors = &self.cursors;
+        let holders = self.holders.get_or_insert_with(|| {
+            let mut holders: HashMap<u64, Vec<String>> = HashMap::new();
+            for (held, cursor) in cursors.iter().filter(|(_, c)| c.committed_byte > 0) {
+                if let Some(inode) = cursor.seen.as_ref().and_then(|seen| seen.inode) {
+                    holders.entry(inode).or_default().push(held.clone());
+                }
+            }
+            holders
+        });
+        let held = holders.get(&inode).into_iter().flatten();
+        let candidates: Vec<Departed> = held
+            .filter(|held| held.as_str() != path)
+            .filter_map(|held| cursors.get(held)?.known(held))
+            .chain(self.departed.iter().cloned())
+            .filter(|known| known.inode == inode)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let file = continuity::open_regular(Path::new(path)).ok()?;
+        let (dev, _) = Waiting::of(&file.metadata().ok()?).file();
+        candidates
+            .into_iter()
+            .filter(|known| known.left(dev) && known.proves(&file))
+            .min_by_key(|known| known.committed)
     }
 
     /// Whether this cycle can skip opening `path` entirely (#101 — the
@@ -988,7 +1210,7 @@ impl SyslogSpoolSource {
                     dt.to_rfc3339()
                 })
                 .unwrap_or_default(),
-            content: None,
+            pages: Pages::default(),
         }
     }
 
@@ -1025,7 +1247,7 @@ impl SyslogSpoolSource {
             received_time_start: times.earliest(),
             received_time_end: times.latest(),
             file_size: Some(seen.file_size),
-            content_fingerprint: seen.content.clone(),
+            content_fingerprint: seen.pages.content(),
         }
     }
 
@@ -1061,15 +1283,28 @@ impl SyslogSpoolSource {
         let head = continuity::read_head(&mut file)
             .await
             .map_err(SpoolReadError::before_judged)?;
-        opened.content = ContentFingerprint::of(&head);
-        let discontinuity = continuity::check(
+        let content = ContentFingerprint::of(&head);
+        opened.pages.set_content(content.as_ref());
+        let mut discontinuity = continuity::check(
             last_seen.as_ref(),
             opened.inode,
             opened.file_size,
             &head,
             start,
         );
-        let discontinuity = match (discontinuity, unproven) {
+        // Then the page the last read stopped at, as the spool holds it now:
+        // a rewrite that kept the first page, or an inode used again for a
+        // spool that starts alike, shows only there (#620). Read when nothing
+        // else was found, so that a failure has no finding to lose.
+        let seen_tail = last_seen.as_ref().and_then(|seen| seen.tail.as_ref());
+        let mut at_seen_tail = Vec::new();
+        if let (None, Some(tail)) = (discontinuity, seen_tail) {
+            at_seen_tail = continuity::read_ending_at(&mut file, tail.end, tail.fingerprint.len)
+                .await
+                .map_err(SpoolReadError::before_judged)?;
+            discontinuity = continuity::check_tail(last_seen.as_ref(), &at_seen_tail);
+        }
+        discontinuity = match (discontinuity, unproven) {
             (None, Some((proof, stop))) => match proof.check(&file, &md, stop).await {
                 Ok(Checked::Holds) => None,
                 Ok(Checked::Not(why)) => Some(why),
@@ -1087,6 +1322,27 @@ impl SyslogSpoolSource {
         // A failure from here still restarts the cursor on what the judgement
         // found (see `FileSource::read_slice`, review of #564).
         let restart = discontinuity.map(|why| Box::new((why, opened.clone())));
+        // The page below `start`, usually the bytes just checked. With what
+        // the read returns, it gives the page this read stops at.
+        let below_len = start.min(ContentFingerprint::MAX_LEN as u64);
+        let below = match seen_tail {
+            Some(tail)
+                if discontinuity.is_none()
+                    && tail.end == start
+                    && tail.fingerprint.len == below_len =>
+            {
+                at_seen_tail
+            }
+            _ => match continuity::read_ending_at(&mut file, start, below_len).await {
+                Ok(below) => below,
+                Err(error) => {
+                    return Err(SpoolReadError {
+                        error: error.into(),
+                        restart,
+                    })
+                }
+            },
+        };
         // A cut applies only to the spool the window was read from, at the
         // cursor's position (#626).
         let cut_refused = cut.filter(|(_, inode)| {
@@ -1105,8 +1361,10 @@ impl SyslogSpoolSource {
         .await
         .map(|mut slice| {
             // Size and mtime after the read; the content as it was at
-            // open, which an append cannot change.
-            slice.seen.content = opened.content;
+            // open, which an append cannot change; and the last page of what
+            // was read, not of what the spool holds there now.
+            let tail = Tail::at(slice.end, tail_of_read(&below, &slice.records, true));
+            slice.seen.pages = Pages::new(content.as_ref(), tail.as_ref());
             if let Some((end, _)) = cut_refused {
                 slice.cut = CutOutcome::Refused(end, "the spool under the range was replaced");
             }
@@ -1429,10 +1687,13 @@ impl SourceAdapter for SyslogSpoolSource {
         _max_wait: Duration,
     ) -> Result<Vec<ReadResult>, VtopError> {
         let path = source.source_name.clone();
+        self.holders = None;
+        let current = Self::stat_identity(&path);
+        self.follow_rename(&path, current.as_ref().and_then(|current| current.inode));
         let start = self.cursors.entry(path.clone()).or_default().read_byte;
         // Same skip as the shared pass (#101): one stat instead of an open
         // the cycle would learn nothing from.
-        if let Some(current) = Self::stat_identity(&path) {
+        if let Some(current) = current {
             let cursor = self.cursors.get(&path).expect("entry created above");
             if Self::can_skip(cursor, &current) {
                 return Ok(vec![ReadResult {
@@ -1465,8 +1726,8 @@ impl SourceAdapter for SyslogSpoolSource {
         );
         match read.await {
             Ok(Some(slice)) => {
-                let reached = self.settle_cut(&path, slice.cut);
-                let mut reads = vec![self.apply_slice(&path, slice)];
+                let (read, reached) = self.apply_slice(&path, slice);
+                let mut reads = vec![read];
                 if reached {
                     // The read of one spool alone is not a bounded pass.
                     let mut room = usize::MAX;
@@ -1503,13 +1764,17 @@ impl SourceAdapter for SyslogSpoolSource {
         let mut skipped: Vec<(usize, String, u64, SpoolSeen)> = Vec::new();
         // The file at the path of each skipped spool, for the check below.
         let mut unchanged: Vec<Waiting> = Vec::new();
+        self.holders = None;
         for (index, s) in sources.iter().enumerate() {
             let path = s.source_name.clone();
-            let cursor = self.cursors.entry(path.clone()).or_default();
-            let start = cursor.read_byte;
             // A directory that could not be listed is in the list for its
             // error, and has nothing to wait for a turn with.
             let md = std::fs::metadata(&path).ok().filter(|md| md.is_file());
+            // Before its turn: what is archived of a renamed spool takes no
+            // room in the pass.
+            self.follow_rename(&path, md.as_ref().and_then(inode_of));
+            let cursor = self.cursors.entry(path.clone()).or_default();
+            let start = cursor.read_byte;
             let found = md.as_ref().map(Waiting::of);
             match (md.as_ref().map(Self::seen_of), found) {
                 (Some(current), Some(found)) if Self::can_skip(cursor, &current) => {
@@ -1662,8 +1927,8 @@ impl SourceAdapter for SyslogSpoolSource {
                 JobOutcome::Deferred => Ok(Vec::new()),
                 JobOutcome::Read(Ok(slice), _) => {
                     any_records |= !slice.records.is_empty();
-                    let reached = self.settle_cut(&path, slice.cut);
-                    let mut reads = vec![self.apply_slice(&path, slice)];
+                    let (read, reached) = self.apply_slice(&path, slice);
+                    let mut reads = vec![read];
                     if reached {
                         self.read_on_after_cuts(
                             &path,
@@ -1734,6 +1999,8 @@ impl SourceAdapter for SyslogSpoolSource {
                 "spool adapter given non-spool marker".into(),
             ));
         };
+        // Built from the committed points, which this moves.
+        self.holders = None;
         // See `FileSource::commit_progress`: a batch read before a rotation or
         // truncation must not carry the restarted cursor to an offset in a
         // spool that is no longer there (#558), nor one read before a
@@ -1805,14 +2072,16 @@ impl SourceAdapter for SyslogSpoolSource {
                 let inode = (*marker_inode)
                     .or(prior.and_then(|seen| seen.inode))
                     .or(current_inode);
-                let kept = prior
-                    .filter(|seen| seen.inode == inode)
-                    .and_then(|seen| seen.content.clone());
+                let kept = prior.filter(|seen| seen.inode == inode);
+                let content = marker_content
+                    .clone()
+                    .or_else(|| kept.and_then(|seen| seen.pages.content()));
+                let tail = kept.and_then(|seen| seen.pages.tail());
                 c.seen = Some(SpoolSeen {
                     inode,
                     file_size: marker_file_size.unwrap_or(0),
                     mtime: String::new(),
-                    content: marker_content.clone().or(kept),
+                    pages: Pages::new(content.as_ref(), tail.as_ref()),
                 });
             }
             tracing::info!(path, end_byte, "syslog spool progress committed");
@@ -1871,7 +2140,22 @@ impl SourceAdapter for SyslogSpoolSource {
                 )));
             }
         }
+        // The same first bytes, but not the page the last read stopped at:
+        // rewritten in place since (#620). The marker does not record one.
+        let seen = c.seen.as_ref().filter(|seen| seen.inode == current_inode);
+        if let Some(tail) = seen.and_then(|seen| seen.pages.tail()) {
+            let len = tail.fingerprint.len;
+            let bytes = continuity::read_ending_at(&mut file, tail.end, len).await?;
+            if !tail.fingerprint.matches_bytes(&bytes) {
+                return Err(VtopError::Source(format!(
+                    "cannot replay syslog spool {path}: the {len} bytes before byte {} are not \
+                     the ones that were read there (rewritten at the same inode)",
+                    tail.end
+                )));
+            }
+        }
         c.read_byte = replay_byte;
+        c.handed_on = false;
         c.rewound_for = current_inode.map(|inode| (inode, replay_byte));
         c.generations.reissue_from(replay_byte);
         Ok(())
@@ -1895,7 +2179,7 @@ impl SourceAdapter for SyslogSpoolSource {
             Some((inode, at)) if at == c.read_byte => (Some(inode), None),
             _ => (
                 c.seen.as_ref().and_then(|seen| seen.inode),
-                c.seen.as_ref().and_then(|seen| seen.content.as_ref()),
+                c.seen.as_ref().and_then(|seen| seen.pages.content()),
             ),
         };
         if marker_inode.is_some() && identity != *marker_inode {
@@ -1906,6 +2190,7 @@ impl SourceAdapter for SyslogSpoolSource {
         // page fingerprints a different length as it grows): unverified is
         // answered as unknown, the conservative answer (review of #578).
         if content
+            .as_ref()
             .zip(marker_content.as_ref())
             .is_some_and(|(seen, marker)| seen.same_content(marker) != Some(true))
         {
@@ -1940,7 +2225,7 @@ impl SourceAdapter for SyslogSpoolSource {
         if seen.inode != Some(*marker_inode) {
             return None;
         }
-        let seen_content = seen.content.as_ref()?;
+        let seen_content = &seen.pages.content()?;
         if seen_content.same_content(marker_content) == Some(false) {
             return None;
         }
@@ -1951,13 +2236,15 @@ impl SourceAdapter for SyslogSpoolSource {
         // marker's read saw, or the range's end was truncated since,
         // rewritten in place, which can keep the inode and the first page,
         // and the cursor's committed byte belongs to the content before it
-        // (review of #567, Codex). Spool markers record no tail.
+        // (review of #567, Codex). So must the page be that the cursor last
+        // stopped at, once it has read the spool; a marker records none.
+        let tail = seen.pages.tail();
         let proven = continuity::proves_at_path(
             Path::new(path),
             &continuity::Identity {
                 inode: *marker_inode,
                 contents: &[seen_content, marker_content],
-                tails: &[],
+                tails: &tail.iter().collect::<Vec<_>>(),
                 min_len: c
                     .committed_byte
                     .max(seen.file_size)
@@ -2628,7 +2915,7 @@ mod tests {
             inode,
             file_size,
             mtime: mtime.to_string(),
-            content: None,
+            pages: Pages::default(),
         }
     }
 
@@ -3712,7 +3999,7 @@ mod tests {
             .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
         let seen = s.cursors[&paths[2]].seen.clone().unwrap();
-        s.seed_committed_from(&paths[2], 8, seen.inode, Some(8), seen.content);
+        s.seed_committed_from(&paths[2], 8, seen.inode, Some(8), seen.pages.content());
         paths.extend(spools_in(dir.path(), "b", 2, |_| String::new()));
         assert!(bounded(&mut s, &paths, limit(0)).await.is_empty());
         assert!(s.deferred_last_pass().is_empty(), "none needs a turn");
@@ -4275,7 +4562,7 @@ mod tests {
                 inode: Some(4_711),
                 file_size: 99,
                 mtime: String::new(),
-                content: None,
+                pages: Pages::default(),
             },
             discontinuity: None,
             cut: CutOutcome::None,
@@ -4284,5 +4571,493 @@ mod tests {
         assert_eq!((read.inode, read.size), (4_711, 99));
         let left = spool(JobOutcome::Deferred).held().unwrap();
         assert_eq!(left.file(), found.file());
+    }
+
+    // ---- rewritten in place, keeping the first page (#620) ------------------
+
+    /// A first page that every spool of a kind starts with.
+    fn header() -> String {
+        format!("{}\n", "# the same header\n".repeat(300))
+    }
+
+    async fn read_lines(s: &mut SyslogSpoolSource, path: &str) -> Vec<String> {
+        spool_lines(&read_one(s, path).await)
+    }
+
+    async fn read_one(s: &mut SyslogSpoolSource, path: &str) -> Vec<ReadResult> {
+        s.read_batch_candidates(&spool_source(path), 100_000, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap()
+    }
+
+    async fn commit(s: &mut SyslogSpoolSource, reads: &[ReadResult]) {
+        for read in reads.iter().filter(|read| !read.is_empty()) {
+            s.commit_progress(&read.progress_end).await.unwrap();
+        }
+    }
+
+    /// A source that has read these spools to their ends and committed them,
+    /// as a running engine has by the time they are rotated.
+    async fn archived(paths: &[&str]) -> SyslogSpoolSource {
+        let mut s = SyslogSpoolSource::new(vec![]);
+        for path in paths {
+            let reads = read_one(&mut s, path).await;
+            commit(&mut s, &reads).await;
+        }
+        s
+    }
+
+    /// A spool rewritten in place with the same first page was read on from
+    /// the old position: the new bytes below it were in no object. The page
+    /// below the position tells.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_rewritten_behind_its_first_page_is_read_from_byte_zero() {
+        let old = format!("{}one\ntwo\n", header());
+        for (what, new) in [
+            ("longer", format!("{}ONE\nTWO\nthree\n", header())),
+            ("as long", format!("{}ONE\nTWO\n", header())),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.log").to_string_lossy().into_owned();
+            std::fs::write(&path, &old).unwrap();
+            let mut s = archived(&[&path]).await;
+            // Past a coarse filesystem clock's tick, so that the mtime moves.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(&path, &new).unwrap();
+            let all: Vec<&str> = new.lines().collect();
+            assert_eq!(read_lines(&mut s, &path).await, all, "{what}");
+            append(&path, "more\n");
+            assert_eq!(read_lines(&mut s, &path).await, ["more"], "{what}");
+        }
+    }
+
+    /// The page is of what the read returned, also where the read is shorter
+    /// than a page, starts in one, or ends before the spool does.
+    #[tokio::test]
+    async fn a_spool_that_only_grows_is_never_taken_for_a_rewritten_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "").unwrap();
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let (mut wrote, mut read) = (Vec::new(), Vec::new());
+        for n in 0..60 {
+            let line = format!("{n} {}", "x".repeat(n * 37 % 900));
+            append(&path, &format!("{line}\n"));
+            wrote.push(line);
+            if n % 3 == 0 {
+                let reads = s
+                    .read_batch_candidates(&spool_source(&path), 2, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap();
+                read.extend(spool_lines(&reads));
+            }
+            append(&path, "part");
+            read.extend(read_lines(&mut s, &path).await);
+            append(&path, "\n");
+            wrote.push("part".into());
+        }
+        read.extend(read_lines(&mut s, &path).await);
+        assert_eq!(read, wrote);
+    }
+
+    /// What a read found of a rewrite stays found when the read then fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewrite_found_by_a_read_that_then_fails_still_restarts_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log").to_string_lossy().into_owned();
+        std::fs::write(&path, format!("{}one\n", header())).unwrap();
+        let mut s = archived(&[&path]).await;
+        std::fs::write(&path, format!("{}ONE\nTWO\n", header())).unwrap();
+        s.read_batch_candidates(&spool_source(&path), 100, 5, Duration::ZERO)
+            .await
+            .expect_err("the first line is longer than the budget");
+        let cursor = &s.cursors[&path];
+        assert_eq!((cursor.read_byte, cursor.committed_byte), (0, 0));
+        assert!(read_lines(&mut s, &path).await.contains(&"ONE".into()));
+    }
+
+    /// A range handed back after its spool was rewritten in place cannot be
+    /// read again. It was accepted, and the new bytes were read in its place
+    /// with no word about the range. Nor is there a committed point to judge
+    /// a range by.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_of_a_spool_rewritten_behind_its_first_page_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log").to_string_lossy().into_owned();
+        std::fs::write(&path, format!("{}one\n", header())).unwrap();
+        let mut s = archived(&[&path]).await;
+        append(&path, "two\n");
+        let failed = read_one(&mut s, &path).await;
+        let marker = &failed[0].progress_start;
+        assert_eq!(
+            s.committed_through(marker),
+            Some(header().len() as i128 + 4)
+        );
+        s.replay_from_marker(marker).await.unwrap();
+        assert_eq!(read_lines(&mut s, &path).await, ["two"]);
+
+        std::fs::write(&path, format!("{}ONE\nTWO\nthree\n", header())).unwrap();
+        assert_eq!(s.committed_through(marker), None);
+        let refused = s.replay_from_marker(marker).await.unwrap_err();
+        assert!(refused.to_string().contains("rewritten"), "{refused}");
+        let next = read_lines(&mut s, &path).await;
+        assert!(next.contains(&"ONE".into()), "from byte 0: {next:?}");
+    }
+
+    // ---- renamed while the engine runs --------------------------------------
+
+    /// `app.log` is archived, gets one more line and is renamed. Under its new
+    /// name it was read from byte 0, and archived twice. It goes on at its
+    /// committed end, in whatever order and by whichever read the paths come.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_renamed_spool_goes_on_at_its_committed_end() {
+        for case in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            let mut s = archived(&[&at]).await;
+            append(&at, "three\n");
+            std::fs::rename(&at, &rotated).unwrap();
+            if case > 0 {
+                std::fs::write(&at, "fresh\n").unwrap();
+            }
+            let got = match case {
+                0 => vec![read_lines(&mut s, &rotated).await],
+                1 => vec![
+                    read_lines(&mut s, &at).await,
+                    read_lines(&mut s, &rotated).await,
+                ],
+                2 => {
+                    let resumed = read_lines(&mut s, &rotated).await;
+                    vec![read_lines(&mut s, &at).await, resumed]
+                }
+                3 => pass_lines(&mut s, &[&at, &rotated], None).await,
+                _ => {
+                    let mut got = pass_lines(&mut s, &[&rotated, &at], None).await;
+                    got.reverse();
+                    got
+                }
+            };
+            let want: &[&[&str]] = if case > 0 {
+                &[&["fresh"], &["three"]]
+            } else {
+                &[&["three"]]
+            };
+            assert_eq!(got, want, "case {case}");
+            assert!(read_lines(&mut s, &rotated).await.is_empty(), "case {case}");
+        }
+    }
+
+    /// The lines each of `paths` returned in one pass over them.
+    async fn pass_lines(
+        s: &mut SyslogSpoolSource,
+        paths: &[&str],
+        bound: Option<PassLimit>,
+    ) -> Vec<Vec<String>> {
+        let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+        let report = pass(s, &paths, bound, 1 << 20).await;
+        let mut outcomes = report.outcomes;
+        outcomes.sort_by_key(|outcome| outcome.source_index);
+        for outcome in &outcomes {
+            commit(s, outcome.result.as_ref().unwrap()).await;
+        }
+        let lines = |o: &SourceReadOutcome| spool_lines(o.result.as_ref().unwrap());
+        outcomes.iter().map(lines).collect()
+    }
+
+    /// A rotation that renumbers the old spools moves every one of them. Each
+    /// goes on where it was archived, also when a pass has room for one spool
+    /// only, and round after round: every line is read once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spools_that_are_all_renumbered_at_once_each_go_on() {
+        for (bound, turned) in [(None, false), (None, true), (Some(limit(1)), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let name = |n: usize| match n {
+                0 => dir.path().join("app.log").to_string_lossy().into_owned(),
+                n => format!("{}.{n}", dir.path().join("app.log").display()),
+            };
+            let mut s = SyslogSpoolSource::new(vec![]);
+            let (mut wrote, mut read) = (Vec::new(), Vec::new());
+            for round in 0..6 {
+                for n in (0..4).rev().filter(|n| Path::new(&name(*n)).exists()) {
+                    std::fs::rename(name(n), name(n + 1)).unwrap();
+                    // Its writer has it open still.
+                    append(&name(n + 1), &format!("late {round} {n}\n"));
+                    wrote.push(format!("late {round} {n}"));
+                }
+                std::fs::write(name(0), format!("new {round}\n")).unwrap();
+                wrote.push(format!("new {round}"));
+                let mut names: Vec<String> =
+                    (0..5).map(name).filter(|p| Path::new(p).exists()).collect();
+                if turned {
+                    names.reverse();
+                }
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                for _ in 0..if bound.is_some() { names.len() } else { 1 } {
+                    read.extend(pass_lines(&mut s, &names, bound).await.concat());
+                }
+            }
+            wrote.sort_unstable();
+            read.sort_unstable();
+            assert_eq!(read, wrote, "bound={bound:?} turned={turned}");
+        }
+    }
+
+    /// What is archived of a renamed spool takes no room in a bounded pass,
+    /// and what is not is all it takes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_renamed_spool_takes_room_only_for_what_is_not_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (done, grown, fresh) = (p("a.log"), p("b.log"), p("c.log"));
+        for path in [&done, &grown] {
+            std::fs::write(path, "x".repeat(99) + "\n").unwrap();
+        }
+        let mut s = archived(&[&done, &grown]).await;
+        append(&grown, "123456789\n");
+        for path in [&done, &grown] {
+            std::fs::rename(path, format!("{path}.1")).unwrap();
+        }
+        std::fs::write(&fresh, "987654321\n").unwrap();
+        let names = [format!("{done}.1"), format!("{grown}.1"), fresh];
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let room = PassLimit {
+            files: 2,
+            bytes: 20,
+        };
+        assert_eq!(
+            pass_lines(&mut s, &names, Some(room)).await,
+            [vec![], vec!["123456789"], vec!["987654321"]]
+        );
+    }
+
+    /// A window read and not committed when its spool is renamed is read again
+    /// under the new name: the spool goes on at the COMMITTED point. Whether
+    /// the window commits or fails later, it does not move the new cursor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_window_in_flight_when_its_spool_is_renamed_is_read_again() {
+        for fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\n").unwrap();
+            let mut s = archived(&[&at]).await;
+            append(&at, "two\n");
+            let in_flight = read_one(&mut s, &at).await;
+            append(&at, "three\n");
+            std::fs::rename(&at, &rotated).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+            let resumed = read_one(&mut s, &rotated).await;
+            assert_eq!(spool_lines(&resumed), ["two", "three"], "fails={fails}");
+            if fails {
+                let marker = &in_flight[0].progress_start;
+                assert!(s.replay_from_marker(marker).await.is_err());
+            } else {
+                commit(&mut s, &in_flight).await;
+            }
+            assert_eq!(s.cursors[&rotated].committed_byte, 4, "fails={fails}");
+            commit(&mut s, &resumed).await;
+            assert_eq!(s.cursors[&rotated].committed_byte, 14, "fails={fails}");
+            assert_eq!(read_lines(&mut s, &at).await, ["fresh"], "fails={fails}");
+        }
+    }
+
+    /// Whatever is not proven to be the spool that was read is read from byte
+    /// 0: a duplicate at worst, never a skip.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_under_a_new_name_that_is_not_proven_is_read_from_the_start() {
+        let old = format!("{}one\ntwo\n", header());
+        for (what, now) in [
+            ("other first page", "ONE\ntwo\nthree\n".repeat(900)),
+            // As when the inode of a removed spool is used again.
+            (
+                "the same first page",
+                format!("{}ONE\nTWO\nthree\n", header()),
+            ),
+            ("cut", format!("{}one\n", header())),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, &old).unwrap();
+            let mut s = archived(&[&at]).await;
+            std::fs::rename(&at, &rotated).unwrap();
+            // In place, so the inode is the one that was read.
+            std::fs::write(&rotated, &now).unwrap();
+            let all: Vec<&str> = now.lines().collect();
+            assert_eq!(read_lines(&mut s, &rotated).await, all, "{what}");
+        }
+    }
+
+    /// Nothing is committed yet, or the last read is not known (a restart's
+    /// seed, before the first read): from byte 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_with_nothing_known_of_it_is_read_from_the_start_under_a_new_name() {
+        for seeded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\n").unwrap();
+            let mut s = SyslogSpoolSource::new(vec![]);
+            let read = read_one(&mut s, &at).await;
+            if seeded {
+                let ProgressMarker::SyslogSpool {
+                    inode,
+                    file_size,
+                    content_fingerprint,
+                    ..
+                } = read[0].progress_end.clone()
+                else {
+                    unreachable!()
+                };
+                s = SyslogSpoolSource::new(vec![]);
+                s.seed_committed_from(&at, 4, inode, file_size, content_fingerprint);
+            }
+            std::fs::rename(&at, &rotated).unwrap();
+            assert_eq!(read_lines(&mut s, &rotated).await, ["one"], "{seeded}");
+        }
+    }
+
+    /// A hard link beside the path is a source of its own (#378), and a copy
+    /// (`copytruncate`) has another inode: both are read from byte 0, and the
+    /// first path as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_and_a_copy_are_not_a_renamed_spool() {
+        for copied in [false, true] {
+            for old_first in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+                let (at, other) = (p("app.log"), p("app.log.1"));
+                std::fs::write(&at, "one\n").unwrap();
+                let mut s = archived(&[&at]).await;
+                append(&at, "two\n");
+                let own = if copied {
+                    std::fs::copy(&at, &other).unwrap();
+                    std::fs::write(&at, "three\n").unwrap();
+                    "three"
+                } else {
+                    std::fs::hard_link(&at, &other).unwrap();
+                    "two"
+                };
+                let mut paths = [at.as_str(), other.as_str()];
+                if !old_first {
+                    paths.reverse();
+                }
+                let mut got = pass_lines(&mut s, &paths, None).await;
+                if !old_first {
+                    got.reverse();
+                }
+                assert_eq!(got, [vec![own], vec!["one", "two"]], "copied={copied}");
+            }
+        }
+    }
+
+    /// A name that comes back. The spool goes on where it is archived under
+    /// the name it had meanwhile, or, when that is not known, at its own
+    /// committed point. Not at its own read position: a window that was in
+    /// flight at the rename can have failed with no spool at the path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_that_gets_its_name_back_goes_on_at_what_is_archived_of_it() {
+        for (read_on, forgotten) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, aside) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\n").unwrap();
+            let mut s = archived(&[&at]).await;
+            append(&at, "two\n");
+            read_one(&mut s, &at).await;
+            std::fs::rename(&at, &aside).unwrap();
+            let reads = read_one(&mut s, &aside).await;
+            assert_eq!(spool_lines(&reads), ["two"]);
+            if read_on {
+                commit(&mut s, &reads).await;
+            }
+            std::fs::rename(&aside, &at).unwrap();
+            append(&at, "three\n");
+            if forgotten {
+                s.cursors.remove(&aside);
+            }
+            let want: &[&str] = if read_on && !forgotten {
+                &["three"]
+            } else {
+                &["two", "three"]
+            };
+            assert_eq!(read_lines(&mut s, &at).await, want);
+            // And it is the cursor of its path again.
+            append(&at, "four\n");
+            assert_eq!(read_lines(&mut s, &at).await, ["four"]);
+        }
+    }
+
+    /// A rename that lands after the pass looked at the path: the read is of
+    /// the whole spool. It is dropped, and the spool goes on where it is
+    /// archived. When the read failed, the next one does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_renamed_under_a_read_goes_on_at_its_committed_end() {
+        for (known_name, max_bytes) in [(false, 100), (true, 100), (true, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (at, rotated) = (p("app.log"), p("app.log.1"));
+            std::fs::write(&at, "one\n").unwrap();
+            std::fs::write(&rotated, "older\n").unwrap();
+            let mut s = if known_name {
+                archived(&[&at, &rotated]).await
+            } else {
+                archived(&[&at]).await
+            };
+            let cursor = s.cursors.get(&rotated).cloned().unwrap_or_default();
+            append(&at, "two\n");
+            std::fs::rename(&at, &rotated).unwrap();
+            let read = SyslogSpoolSource::read_slice(
+                rotated.clone(),
+                cursor.read_byte,
+                100,
+                max_bytes,
+                cursor.seen.as_ref().map(SpoolSeen::observed),
+                None,
+            )
+            .await;
+            match read {
+                Ok(slice) => {
+                    assert_eq!(slice.records.len(), 2, "the whole spool");
+                    let (read, read_on) = s.apply_slice(&rotated, slice);
+                    assert!(read.is_empty() && read_on, "{known_name}");
+                }
+                Err(failed) => {
+                    s.apply_failed_read(&rotated, failed);
+                }
+            }
+            assert_eq!(read_lines(&mut s, &rotated).await, ["two"], "{known_name}");
+        }
+    }
+
+    /// Only so many spools that left their paths are remembered; the oldest
+    /// is forgotten first, and read from byte 0 if it turns up.
+    #[test]
+    fn a_bounded_number_of_departed_spools_is_remembered() {
+        let page = ContentFingerprint::of(b"one\n");
+        let mut s = SyslogSpoolSource::new(vec![]);
+        for inode in 0..MAX_DEPARTED as u64 + 10 {
+            let mut identity = seen(Some(inode), 4, "");
+            identity.pages = Pages::new(page.as_ref(), Tail::at(4, page.clone()).as_ref());
+            let cursor = caught_up_cursor(4, identity);
+            s.cursors.insert("a.log".into(), cursor);
+            s.leave("a.log");
+        }
+        assert_eq!(s.departed.len(), MAX_DEPARTED);
+        assert_eq!(s.departed[0].inode, 10);
     }
 }

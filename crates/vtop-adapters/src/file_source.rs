@@ -1038,7 +1038,7 @@ pub struct PassLimit {
 /// How many files that left their paths [`FileSource`] remembers (#748).
 /// Past it the oldest is forgotten, and that file, if it turns up under
 /// another name, is read from byte 0 again (a duplicate, never a skip).
-const MAX_DEPARTED: usize = 1024;
+pub(crate) const MAX_DEPARTED: usize = 1024;
 
 /// A file one of this process's cursors read, as it knew it (#748): the path
 /// it read it under, how far it is committed, and the evidence that a file
@@ -1048,16 +1048,16 @@ const MAX_DEPARTED: usize = 1024;
 /// `FileSource::departed` when the cursor moved on to the file that
 /// replaced it.
 #[derive(Debug, Clone)]
-struct Departed {
-    from_path: String,
-    inode: u64,
+pub(crate) struct Departed {
+    pub(crate) from_path: String,
+    pub(crate) inode: u64,
     /// The cursor's committed point: everything below it is archived. Only
     /// VERIFIED ranges move it ([`SourceAdapter::commit_progress`]).
-    committed: u64,
-    content: ContentFingerprint,
-    tail: continuity::Tail,
+    pub(crate) committed: u64,
+    pub(crate) content: ContentFingerprint,
+    pub(crate) tail: continuity::Tail,
     /// The file was at least this long: an append-only file never shrinks.
-    min_len: u64,
+    pub(crate) min_len: u64,
 }
 
 impl Departed {
@@ -1108,7 +1108,7 @@ impl Departed {
     /// path that still names the file (`dev`, inode) is an alias, a hard
     /// link or a symlink beside it, and aliases are two sources by ruling
     /// (#378).
-    fn left(&self, dev: u64) -> bool {
+    pub(crate) fn left(&self, dev: u64) -> bool {
         let from = Path::new(&self.from_path);
         let dir = from
             .parent()
@@ -1122,7 +1122,7 @@ impl Departed {
     /// Whether `file` is PROVEN to be this one ([`continuity::proves`]): the
     /// inode, the first page, the page ending at `tail.end`, and at least
     /// `min_len` long.
-    fn proves(&self, file: &std::fs::File) -> bool {
+    pub(crate) fn proves(&self, file: &std::fs::File) -> bool {
         continuity::proves(
             file,
             &continuity::Identity {
@@ -4525,7 +4525,7 @@ impl FileSource {
 /// the bytes it actually consumed: `below`, the page before it started, then
 /// its records - each followed by the newline it was read with, unless they
 /// are verbatim (whole-file mode).
-fn tail_of_read(
+pub(crate) fn tail_of_read(
     below: &[u8],
     records: &[Vec<u8>],
     newline_terminated: bool,
