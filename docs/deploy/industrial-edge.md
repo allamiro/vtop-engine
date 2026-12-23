@@ -409,6 +409,18 @@ These are recorded in [Known limitations](../reference/limitations.md):
   source reads every matching file with unread bytes in one pass, so the
   memory a backlog takes grows with the number of files waiting. Bounded on
   `main` for the next release (#1046).
+- **A board without a battery-backed clock.** It starts at a wrong time, often
+  in the past, until it has reached a time server. In releases v0.7.0 to
+  v0.12.6 a file can be read again from its start, or lines of a file cut short
+  in place can be skipped, when the clock is set back under an existing ledger
+  ([Troubleshooting](../operate/troubleshooting.md#the-hosts-clock-was-set-back)).
+  Later releases create their rows in order, but a PostgreSQL ledger that an
+  earlier one wrote needs the query on that page before their first start. In
+  every release objects are filed
+  under the hour the clock shows, and a store refuses uploads signed at a time
+  too far from its own. Start the engine after the time is synchronised
+  (`After=time-sync.target`, with `chrony-wait` or
+  `systemd-time-wait-sync`). No run on such a board has been made.
 - **No byte budget or upload window** for a metered link. Only the rate cap
   exists. Planned for v0.13.
 - **The bytes on the wire per archived byte** (with HEAD verification versus
