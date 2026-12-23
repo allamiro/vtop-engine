@@ -804,7 +804,6 @@ impl SyslogSpoolSource {
             self.leave(path);
         }
         if start == 0 && self.follow_rename(path, seen.inode) {
-            self.at_end.remove(path);
             let at = self.cursors[path].read_byte;
             let marker = Self::marker(path, &seen, at, at);
             let nothing = ReadResult {
@@ -821,12 +820,6 @@ impl SyslogSpoolSource {
         let progress_end = Self::timed_marker(path, &seen, start, end, &times);
         let cursor = self.cursors.entry(path.to_string()).or_default();
         cursor.unproven = None;
-        // As in `FileSource::apply_slice`.
-        if at_end && !records.is_empty() {
-            self.at_end.insert(path.to_string());
-        } else {
-            self.at_end.remove(path);
-        }
         if at_end {
             self.read_in_part.remove(path);
         } else {
@@ -4482,6 +4475,7 @@ mod tests {
                 100,
                 max_bytes,
                 cursor.seen.as_ref().map(SpoolSeen::observed),
+                None,
                 None,
             )
             .await;
