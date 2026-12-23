@@ -58,6 +58,36 @@ for later passes, each pass seals the files it took in at once instead of
 holding them for `batching.max_batch_age_seconds`; buffers that the pass went
 on filling keep to their thresholds.
 
+### What a start archives at once
+
+When `vtopctl run` starts, it seals what was waiting in each file and syslog
+spool once it has read that file to its end, instead of holding it for
+`batching.max_batch_age_seconds`. The age counts from when this process first
+read a record, so without this every restart would delay what it finds by the
+whole age, and an engine that is killed more often than that would archive
+nothing that does not fill a batch.
+
+A backlog larger than one batch is still cut by `max_records` and `max_bytes`,
+and only its last part is sealed early. A batch that failed before the restart
+is first [rebuilt as it was
+cut](../ARCHITECTURE.md#13-crash-recovery--replay-algorithm), where that is
+possible, and what follows it in the file is sealed once that batch has
+committed. So while the store is down, the early batches of many restarts do
+not add up. A file that could not be read at first is sealed when it can be.
+
+These wait for the thresholds as usual: a file with nothing new at the start,
+one that appears later, and everything written once the early batch is cut. So
+does a `whole_file` source: a file that is still being written when the engine
+starts should stay one object. Kafka sources do too: a poll does not say that a
+partition has nothing more to read.
+
+The cost is one object more at most, with its manifest, for each file with new
+data at each start. While the store is down, each start tries the batch that
+failed again, which adds a ledger row for each file, and one more for each
+retry.
+
+### `process-once` and backlogs
+
 `vtopctl process-once` reads every file that is there when it starts once,
 each up to `batching.max_records` and `batching.max_bytes`. Over a larger
 backlog than one pass takes in it makes several: each later pass reads only

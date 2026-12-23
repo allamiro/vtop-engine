@@ -166,7 +166,9 @@ The `state_machine` module rejects any transition not in this table (`IllegalSta
 
 ### 5.2 Batches in flight across cycles
 
-A cycle reads, seals the windows that are full, and hands each sealed window to a task of its own, which carries it to `VERIFIED` (or `FAILED`) while the engine goes on reading. The cycle does not wait for its batches, so a long round trip to the store is paid once per pipeline depth, not once per cycle. Three bounds keep that safe:
+A cycle reads, seals the windows that are full, and hands each sealed window to a task of its own, which carries it to `VERIFIED` (or `FAILED`) while the engine goes on reading. The cycle does not wait for its batches, so a long round trip to the store is paid once per pipeline depth, not once per cycle. A window is full by `batching.max_records` or `max_bytes`, or due by `max_batch_age_seconds`, which counts from the first read in this process. After a start, `run` also seals the window of each file or spool that had something new, the first time it has read that file to its end (`CatchUp`, #736): otherwise a restart holds what it finds for the whole age. Files that appear later, or had nothing new at the start, wait for the thresholds. The early window also waits until every earlier window of the file that this process knows it has to finish is `SOURCE_COMMITTED`, whether recovery handed it back or this process sealed it: otherwise each start during a store outage would add a window and rebuild all the ones before it, with a ledger row for each. A window being rebuilt (#626) is held until its recorded end, so this never cuts one short. `whole_file` sources are left out (one file, one object), and so are Kafka partitions, whose end a poll does not show.
+
+Three bounds keep the batches in flight safe:
 
 - **Width.** At most `batching.max_concurrent_batches` (the upload width, #102) batches are between seal and `VERIFIED` at once, whichever cycle sealed them.
 - **Memory.** While the sealed batches in flight hold `width × batching.max_bytes` uncompressed bytes, or number `2 × width` (batches of empty records weigh nothing in bytes), the engine stops reading and waits for one to finish.
