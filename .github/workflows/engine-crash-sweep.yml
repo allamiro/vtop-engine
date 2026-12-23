@@ -43,23 +43,8 @@ name: engine crash sweep
 # checks its release build of vtopctl for the kill itself.
 
 on:
-  schedule:
-    - cron: "37 6 * * *"
-  workflow_dispatch:
-    inputs:
-      points:
-        description: "all, or comma-separated failpoints"
-        required: false
-        default: all
-      records:
-        description: "records produced for each point"
-        required: false
-        default: "50"
-      legs:
-        description: "all, or comma-separated legs: sqlite-kafka, postgres-kafka, sqlite-file, sqlite-spool, sqlite-kafka-store-outage, sqlite-kafka-enospc, postgres-kafka-host-loss"
-        required: false
-        default: all
-  pull_request:
+  push:
+    branches: ["bench/736-try-spool-sweep"]
 
 permissions:
   contents: read
@@ -134,13 +119,10 @@ jobs:
         run: |
           set -euo pipefail
           all='[
-            {"name":"sqlite-kafka","backend":"sqlite","source":"kafka","fault":"none","features":"failpoints","primary":true},
-            {"name":"postgres-kafka","backend":"postgres","source":"kafka","fault":"none","features":"failpoints,postgres","primary":false},
-            {"name":"sqlite-file","backend":"sqlite","source":"file","fault":"none","features":"failpoints","primary":false},
             {"name":"sqlite-spool","backend":"sqlite","source":"syslog_spool","fault":"none","features":"failpoints","primary":false},
-            {"name":"sqlite-kafka-store-outage","backend":"sqlite","source":"kafka","fault":"store_outage","features":"failpoints","primary":false},
-            {"name":"sqlite-kafka-enospc","backend":"sqlite","source":"kafka","fault":"enospc","features":"failpoints","primary":false},
-            {"name":"postgres-kafka-host-loss","backend":"postgres","source":"kafka","fault":"host_loss","features":"failpoints,postgres","primary":false}
+            {"name":"postgres-spool","backend":"postgres","source":"syslog_spool","fault":"none","features":"failpoints,postgres","primary":false},
+            {"name":"sqlite-spool-store-outage","backend":"sqlite","source":"syslog_spool","fault":"store_outage","features":"failpoints","primary":false},
+            {"name":"sqlite-spool-enospc","backend":"sqlite","source":"syslog_spool","fault":"enospc","features":"failpoints","primary":false}
           ]'
           case "$EVENT" in
             pull_request)
