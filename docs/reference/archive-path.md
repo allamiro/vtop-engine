@@ -43,7 +43,8 @@ Only `VERIFIED → SOURCE_COMMITTED` reaches the commit. Transitions such as
 | **File** | path, inode, byte range | Reads append-only files line-oriented, or whole-file for binary/compressed sources (`whole_file`). Partial trailing lines are not committed. Replay resumes from the last safe byte offset. A whole-file read archives the file as far as it has been written, and bytes added later go into further objects for the later ranges, so files should be dropped atomically (written elsewhere on the same filesystem, then renamed into place); a file larger than `batching.max_bytes` is refused. |
 | **Syslog spool** | spool ID, byte range | Treats rsyslog or syslog-ng spool files as append-only inputs. External collectors own syslog delivery; VTOP owns batching, upload, verification, replay, and commit safety. |
 
-A file source reads at most 4,096 files with new data in one pass, counting
+A file source, and from v0.12.10 a syslog spool source, reads at most 4,096
+files with new data in one pass, counting
 the files whose batches are still buffered or in flight, and only while their
 bytes, with the bytes buffered and in flight, fit in
 `batching.max_concurrent_batches` times `batching.max_bytes`; it always reads
@@ -56,7 +57,16 @@ the last pass stopped, so a backlog of many small files is archived a slice at
 a time instead of being held in memory all at once. While files are left
 for later passes, each pass seals the files it took in at once instead of
 holding them for `batching.max_batch_age_seconds`; buffers that the pass went
-on filling keep to their thresholds.
+on filling keep to their thresholds. The two sources have a budget each: with
+both enabled, the engine can hold twice as much.
+
+The spool source keeps no open file on a spool that is renamed away, so a pass
+over a backlog gives a turn first to the spools it has already read in part,
+the active one among them, and at least every second pass to one it has not
+read yet. What is unread of a spool is lost to the archive when it is renamed
+to a name no pattern matches; renamed to a name a pattern does match, the
+spool is read again from its start, and what was archived before is archived
+twice.
 
 `vtopctl process-once` reads every file that is there when it starts once,
 each up to `batching.max_records` and `batching.max_bytes`. Over a larger

@@ -2,7 +2,8 @@
 //! when it starts, also when that is more files than one read pass takes in.
 //!
 //! A nightly job that ran it once would otherwise archive one pass's worth a
-//! night, fall further behind with every larger night, and exit 0.
+//! night, fall further behind with every larger night, and exit 0. Each test
+//! runs over files and over syslog spools.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,11 @@ use std::process::{Command, Output};
 /// More files than the 4,096 one pass takes in.
 const FILES: usize = 5_000;
 
-/// [`FILES`] files of one line, and a config over them.
-fn tree(root: &Path) -> PathBuf {
+/// The sources that read files: `--source`, and the key under `sources`.
+const SOURCES: [(&str, &str); 2] = [("file", "file"), ("syslog", "syslog_spool")];
+
+/// [`FILES`] files of one line, and a config that reads them as `source`.
+fn tree(root: &Path, source: &str) -> PathBuf {
     std::fs::create_dir(root.join("src")).unwrap();
     for n in 0..FILES {
         std::fs::write(root.join(format!("src/f{n:05}.log")), format!("l{n}\n")).unwrap();
@@ -31,7 +35,7 @@ batching: {{max_bytes: 100000}}
 compression: {{type: none}}
 checksum: {{algorithm: sha256}}
 sources:
-  file:
+  {source}:
     enabled: true
     paths: ['{at}/src/*.log']
 upload:
@@ -88,30 +92,32 @@ fn committed(config: &Path) -> (usize, usize) {
 /// file that cannot be read is counted once.
 #[test]
 fn one_run_archives_more_files_than_one_pass_takes_in() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = tree(dir.path());
-    // One record longer than `max_bytes`: refused on every pass.
-    let long = format!("{}\n", "x".repeat(200_000));
-    std::fs::write(dir.path().join("src/long.log"), long).unwrap();
+    for (source, key) in SOURCES {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tree(dir.path(), key);
+        // One record longer than `max_bytes`: refused on every pass.
+        let long = format!("{}\n", "x".repeat(200_000));
+        std::fs::write(dir.path().join("src/long.log"), long).unwrap();
 
-    let once = ["--json", "process-once", "--source", "file"];
-    let (stdout, stderr) = run(&config, &once);
-    let batches: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
-    let done = batches.iter().filter(|b| b["committed"] == true).count();
-    assert_eq!(
-        (batches.len(), done),
-        (FILES, FILES),
-        "(batches, committed)"
-    );
-    assert_eq!(committed(&config), (FILES, FILES), "(batches, files)");
-    assert!(
-        stderr.contains("\n1 source(s) could not be read"),
-        "the file too long to read, once"
-    );
-    assert!(
-        !stderr.contains("left for the next run"),
-        "nothing was left for another run"
-    );
+        let once = ["--json", "process-once", "--source", source];
+        let (stdout, stderr) = run(&config, &once);
+        let batches: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+        let done = batches.iter().filter(|b| b["committed"] == true).count();
+        assert_eq!(
+            (batches.len(), done),
+            (FILES, FILES),
+            "(batches, committed)"
+        );
+        assert_eq!(committed(&config), (FILES, FILES), "(batches, files)");
+        assert!(
+            stderr.contains("\n1 source(s) could not be read"),
+            "the file too long to read, once"
+        );
+        assert!(
+            !stderr.contains("left for the next run"),
+            "nothing was left for another run"
+        );
+    }
 }
 
 /// Stopped between two passes, it ends as it always has, by the signal. What
@@ -123,31 +129,33 @@ fn a_run_stopped_between_two_passes_is_finished_by_the_next() {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let config = tree(dir.path());
-    let once = ["process-once", "--source", "file"];
-    let mut child = vtopctl(&config, &once)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-    let said = log
-        .by_ref()
-        .map(Result::unwrap)
-        .find(|line| line.contains("going on with the next pass"))
-        .expect("the run ended without a second pass");
-    assert!(said.contains("904 source(s)"), "{said}");
-    let pid = child.id().to_string();
-    let sent = Command::new("kill").args(["-TERM", &pid]).status();
-    assert!(sent.unwrap().success());
-    // Read on, so a full pipe cannot hold it.
-    log.for_each(drop);
-    assert_eq!(child.wait().unwrap().signal(), Some(15), "ended by SIGTERM");
+    for (source, key) in SOURCES {
+        let dir = tempfile::tempdir().unwrap();
+        let config = tree(dir.path(), key);
+        let once = ["process-once", "--source", source];
+        let mut child = vtopctl(&config, &once)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+        let said = log
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|line| line.contains("going on with the next pass"))
+            .expect("the run ended without a second pass");
+        assert!(said.contains("904 source(s)"), "{said}");
+        let pid = child.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+        assert!(sent.unwrap().success());
+        // Read on, so a full pipe cannot hold it.
+        log.for_each(drop);
+        assert_eq!(child.wait().unwrap().signal(), Some(15), "ended by SIGTERM");
 
-    let (batches, files) = committed(&config);
-    assert_eq!(batches, files, "no file twice");
-    assert!((4_096..FILES).contains(&files), "{files} files committed");
-    run(&config, &once);
-    assert_eq!(committed(&config), (FILES, FILES), "(batches, files)");
+        let (batches, files) = committed(&config);
+        assert_eq!(batches, files, "no file twice");
+        assert!((4_096..FILES).contains(&files), "{files} files committed");
+        run(&config, &once);
+        assert_eq!(committed(&config), (FILES, FILES), "(batches, files)");
+    }
 }
