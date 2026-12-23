@@ -47,7 +47,9 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
 | `down-while-rotating` | correctness | the tool drains a third, is stopped, the file is rotated twice with lines written after each, the tool starts; a run where the tool was running at a rotation is `refused` |
 
 Variants: `source` (`file`: VTOP's File source; `syslog-spool`: VTOP's Syslog-spool source; the other
-tools read both with the same input) and `rotation` (`rename`, `copytruncate`).
+tools read both with the same input) and `rotation` (`rename`, `copytruncate`). The crash, rotation and live
+cells of `hosted-crash`, `hosted-rotation` and `full` run on `file`; `hosted-spool` and `full-spool` run them
+on `syslog-spool`, for VTOP alone.
 
 ## Run it
 
@@ -92,8 +94,8 @@ understated but does not grow with the length of the run.
 
 The correctness plans also run on a GitHub-hosted runner:
 [`spool-compare.yml`](../../.github/workflows/spool-compare.yml) (`workflow_dispatch` with
-`plan` = `smoke`, `hosted-crash` or `hosted-rotation`; `smoke` nightly). The run directory is uploaded as
-an artifact; a data PR commits it under `results/` by hand.
+`plan` = `smoke`, `hosted-crash`, `hosted-rotation` or `hosted-spool`; `smoke` nightly). The run directory
+is uploaded as an artifact; a data PR commits it under `results/` by hand.
 
 ## Output
 
@@ -122,8 +124,9 @@ generator's state, the bucket snapshot the checker read).
 ## Where it runs
 
 - **Laptop**: tests, `--plan smoke`, charts. No `drain`, no `live`.
-- **Hosted runner**: `smoke`, `hosted-crash`, `hosted-rotation` (correctness only).
-- **Dedicated Linux host**: `--plan full` (projected 18.5 hours by `plan.py`'s per-run estimates).
+- **Hosted runner**: `smoke`, `hosted-crash`, `hosted-rotation`, `hosted-spool` (correctness only).
+- **Dedicated Linux host**: `--plan full` (projected 18.5 hours by `plan.py`'s per-run estimates) and
+  `--plan full-spool` (3.5 hours).
 
 ## Known limits
 

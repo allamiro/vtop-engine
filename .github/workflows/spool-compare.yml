@@ -7,9 +7,10 @@ name: spool comparison (VTOP, Vector, Fluent Bit)
 # plans in benchmarks/spool_compare/plans.json that a hosted runner is valid for:
 # `smoke` (the default, and the nightly run: every tool, tiny data, the
 # generator's rotations, the checker and one rotation kill end to end),
-# `hosted-crash` (crash-K1..K3, 9 kills per kind per tool) or `hosted-rotation`
-# (crash-K4-rotation and down-while-rotating in both rotation styles). Each tool
-# gets 1 CPU, as #748 asks of a hosted run.
+# `hosted-crash` (crash-K1..K3, 9 kills per kind per tool), `hosted-rotation`
+# (crash-K4-rotation and down-while-rotating in both rotation styles) or
+# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone). Each
+# tool gets 1 CPU, as #748 asks of a hosted run.
 #
 # WHAT IT IS NOT. A hosted runner is valid for correctness metrics only (gaps,
 # duplicates, torn and orphan objects): the schema refuses a performance row
@@ -24,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-crash or hosted-rotation"
+        description: "smoke, hosted-crash, hosted-rotation or hosted-spool"
         required: false
         default: "smoke"
   schedule:
@@ -52,8 +53,8 @@ jobs:
       - name: The plan input is one a hosted runner is valid for
         run: |
           case "${PLAN}" in
-            smoke|hosted-crash|hosted-rotation) ;;
-            *) echo "::error::plan must be smoke, hosted-crash or hosted-rotation, got '${PLAN}'"; exit 1 ;;
+            smoke|hosted-crash|hosted-rotation|hosted-spool) ;;
+            *) echo "::error::plan must be smoke, hosted-crash, hosted-rotation or hosted-spool, got '${PLAN}'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

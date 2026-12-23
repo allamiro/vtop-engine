@@ -227,7 +227,7 @@ What each choice is for:
 | Setting | Value | Why |
 |---|---|---|
 | `batching.max_bytes` | 4 MiB | Each file is one record, so this is the largest file accepted. Small objects re-send little when an upload fails. |
-| `batching.max_concurrent_batches` | 2 | One batch uploads while the next is compressed. Reading pauses while sealed batches hold twice this many batches or this many times `max_bytes`. In releases up to v0.12.5 it does not bound one read pass, which reads every matching file ([below](#resource-limits-under-systemd)). |
+| `batching.max_concurrent_batches` | 2 | One batch uploads while the next is compressed. Reading pauses while sealed batches hold twice this many batches or this many times `max_bytes`. In releases up to v0.12.5 (v0.12.9 for a syslog spool source) it does not bound one read pass, which reads every matching file ([below](#resource-limits-under-systemd)). |
 | `batching.max_batch_age_seconds` | 300 | Fewer, larger objects for line-based sources. |
 | `compression` | `zstd`, level 3 | On the CEF sample measured in [`examples/config.yaml`](../../examples/config.yaml): a better ratio than gzip -1 at several times gzip -6's throughput. Measure on your own data. |
 | `checksum.algorithm` | `sha256` | Verified from the store's own checksum, with no download (next section). |
@@ -330,7 +330,8 @@ load before lowering them.
     and only while their bytes, with what is already buffered or waiting to
     be uploaded, fit in `max_concurrent_batches` times `max_bytes`, but
     always at least one file (#1046). What that means in memory on a small
-    board has not been measured.
+    board has not been measured. All of this holds for a syslog spool source
+    too, whose pass is bounded from v0.12.10: read v0.12.9 for v0.12.5 here.
 
     On a release up to v0.12.5, keep the number of files the pattern matches
     small:

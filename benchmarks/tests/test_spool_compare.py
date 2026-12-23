@@ -232,7 +232,7 @@ def test_a_tool_whose_documented_best_config_cannot_be_written_is_a_refused_row_
 # ----------------------------------------------- shared #744 tests, spool kind
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted-crash", "hosted-rotation", "full"])
+@pytest.mark.parametrize("name", ["smoke", "hosted-crash", "hosted-rotation", "hosted-spool", "full", "full-spool"])
 def test_every_shipped_plan_is_one_the_kind_can_run(name):
     plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
     plans.check_plan(plan, KIND)
@@ -243,10 +243,22 @@ def test_every_shipped_plan_is_one_the_kind_can_run(name):
 
 
 def test_hosted_plans_hold_correctness_cells_only():
-    for name in ("hosted-crash", "hosted-rotation"):
+    for name in ("hosted-crash", "hosted-rotation", "hosted-spool"):
         plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
         assert plan["host_class"] == "hosted"
         assert {KIND.cells[c["cell"]] for c in plan["cells"]} == {"correctness"}
+
+
+def test_every_cell_run_on_the_file_source_is_run_on_the_syslog_spool_source():
+    # A cell on one of VTOP's two sources says nothing about the other: they are read by different code.
+    loaded = plans.load_plans(os.path.join(SPOOL, "plans.json"))
+
+    def held(names, source):
+        return {(cell["cell"], variant["rotation"]) for name in names for cell in loaded["plans"][name]["cells"]
+                for variant in cell["variants"] if variant["source"] == source}
+
+    for names in (("hosted-crash", "hosted-rotation", "hosted-spool"), ("full", "full-spool")):
+        assert held(names, "file") <= held(names, "syslog-spool"), names
 
 
 def test_compose_limits_are_identical_within_a_limit_class():
@@ -381,7 +393,7 @@ def test_the_kills_of_a_run_are_recorded_with_the_gap_of_each_restart(tmp_path):
     assert [row["index"] for row in rows] == ["0", "1", "2"]
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted-crash", "full"])
+@pytest.mark.parametrize("name", ["smoke", "hosted-crash", "hosted-spool", "full", "full-spool"])
 def test_every_put_trigger_is_reachable_with_whole_32_mib_objects(name):
     # Fluent Bit and Vector upload one object per 32 MiB: the backlog must hold at least
     # kills x the largest Nth PUT of them, or a trigger can never fire (review of #908).

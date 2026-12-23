@@ -134,16 +134,16 @@ impl FileCursor {
 /// ([`FileSource::note_lost_while_left`]). There can be a million of these,
 /// so it holds no path: 32 bytes.
 #[derive(Debug, Clone, Copy)]
-struct Waiting {
+pub(crate) struct Waiting {
     dev: u64,
-    inode: u64,
-    size: u64,
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
     /// The last pass that had the path in its list ([`FileSource::pass_no`]).
     pass: u32,
 }
 
 impl Waiting {
-    fn of(md: &std::fs::Metadata) -> Self {
+    pub(crate) fn of(md: &std::fs::Metadata) -> Self {
         Self::known(dev_ino(md), md.len())
     }
 
@@ -159,7 +159,7 @@ impl Waiting {
 
     /// The file, whatever its path: an inode number is unique only within
     /// one filesystem, and patterns can span several.
-    fn file(&self) -> (u64, u64) {
+    pub(crate) fn file(&self) -> (u64, u64) {
         (self.dev, self.inode)
     }
 }
@@ -1051,6 +1051,8 @@ pub struct FileSource {
     reached_cut: Vec<String>,
     /// See [`Self::take_unfinished`].
     unfinished: std::collections::HashSet<String>,
+    /// See [`Self::read_in_part`].
+    read_in_part: std::collections::HashSet<String>,
     /// See [`Self::take_at_end`].
     at_end: std::collections::HashSet<String>,
     /// Windows a read could not rebuild as cut (a line crossed the recorded
@@ -1095,7 +1097,7 @@ pub struct FileSource {
 
 /// How many files lost while they waited for their turn one pass names at
 /// WARN. The rest are counted there, and named at DEBUG.
-const MAX_LOST_NAMED: usize = 100;
+pub(crate) const MAX_LOST_NAMED: usize = 100;
 
 /// What became of files that a pass left for a later one and that were no
 /// longer at their path when their turn came (#736).
@@ -1629,6 +1631,7 @@ impl FileSource {
             cuts: HashMap::new(),
             reached_cut: Vec::new(),
             unfinished: Default::default(),
+            read_in_part: Default::default(),
             at_end: Default::default(),
             refused_cuts: Vec::new(),
             departed: std::collections::VecDeque::new(),
@@ -2961,6 +2964,13 @@ impl FileSource {
         if at_end && !records.is_empty() {
             self.at_end.insert(path.to_string());
         }
+        // A whole file is read to its end or refused; what is added to it
+        // meanwhile is the next read's, as with lines.
+        if at_end || verbatim {
+            self.read_in_part.remove(path);
+        } else {
+            self.read_in_part.insert(path.to_string());
+        }
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
         // The digest of every byte below the read's end, when the cursor
@@ -3867,6 +3877,13 @@ impl FileSource {
     /// tells whether it can be read.
     pub fn take_unfinished(&mut self) -> std::collections::HashSet<String> {
         std::mem::take(&mut self.unfinished)
+    }
+
+    /// How many files held more than the last read of them took in.
+    pub fn read_in_part(&self) -> usize {
+        // One that is gone since is not taken out of the set by a read.
+        let there = |path: &&String| Path::new(path.as_str()).exists();
+        self.read_in_part.iter().filter(there).count()
     }
 
     /// The files whose last read since the previous call returned records and
@@ -5392,7 +5409,7 @@ enum PassOutcome {
 /// whose read needs a slot while every slot is held by a read still running
 /// waits for one to settle, rather than leave its file for a later pass when
 /// that read may give its slot back.
-struct PassBudget {
+pub(crate) struct PassBudget {
     limit: PassLimit,
     state: std::sync::Mutex<BudgetState>,
     /// Signalled whenever a turn passes or a slot is settled.
@@ -5454,7 +5471,7 @@ impl BudgetState {
 }
 
 impl PassBudget {
-    fn new(limit: PassLimit) -> Self {
+    pub(crate) fn new(limit: PassLimit) -> Self {
         Self {
             limit,
             state: std::sync::Mutex::default(),
@@ -5490,14 +5507,14 @@ impl PassBudget {
     }
 
     /// The byte room the reads of the pass left.
-    fn bytes_left(&self) -> usize {
+    pub(crate) fn bytes_left(&self) -> usize {
         self.limit.bytes.saturating_sub(self.state().kept_bytes)
     }
 
     /// A read holding a slot of `want` bytes (and a file of the bound when
     /// `file`) is done: it keeps the slot, at the `got` bytes of records it
     /// returned, or gives it back.
-    fn settle(&self, want: usize, file: bool, got: Option<usize>) {
+    pub(crate) fn settle(&self, want: usize, file: bool, got: Option<usize>) {
         {
             let mut state = self.state();
             state.held_reads -= 1;
@@ -5516,21 +5533,21 @@ impl PassBudget {
 /// One job's place in a bounded pass ([`PassBudget`]). Its turn passes when
 /// it takes or declines a slot, or when it is dropped: every job passes its
 /// turn exactly once, whichever way it ends, so no later job waits for ever.
-struct Turn<'a> {
-    budget: &'a PassBudget,
-    order: usize,
-    passed: bool,
+pub(crate) struct Turn<'a> {
+    pub(crate) budget: &'a PassBudget,
+    pub(crate) order: usize,
+    pub(crate) passed: bool,
     /// Whether a read at this turn takes a file of the bound: not for a file
     /// whose buffer the engine already counts, whose reads take only bytes
     /// (Codex review of #1046).
-    file: bool,
+    pub(crate) file: bool,
 }
 
 impl Turn<'_> {
     /// At this job's turn, take a slot for a read of up to `want` bytes;
     /// `false` when the bound is used up and the file is left for a later
     /// pass.
-    async fn take(self, want: usize) -> bool {
+    pub(crate) async fn take(self, want: usize) -> bool {
         self.decide(want, false).await
     }
 
@@ -5540,7 +5557,7 @@ impl Turn<'_> {
     /// its turn came, but the slot is still decided in start order (Codex
     /// review of #1046): decided as it finished, a file that keeps growing
     /// could take the room ahead of it on every pass.
-    async fn keep(self, got: usize) -> bool {
+    pub(crate) async fn keep(self, got: usize) -> bool {
         self.decide(got, true).await
     }
 
@@ -8467,6 +8484,21 @@ mod tests {
             })
             .map(|o| o.source_index)
             .collect()
+    }
+
+    /// A file read in part counts as one until it is read to its end or is
+    /// gone, also when no pass is given its path again.
+    #[tokio::test]
+    async fn a_file_that_is_gone_is_no_longer_read_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = files_in(dir.path(), 3, |_| "a1\na2\n".into());
+        let sources: Vec<DiscoveredSource> = paths.iter().map(|p| src(p.as_str())).collect();
+        let mut fs = FileSource::new(paths.clone(), TelemetryFormat::Raw, false);
+        read_pass(&mut fs, &sources, 1).await;
+        assert_eq!(fs.read_in_part(), 3);
+        std::fs::remove_file(&paths[2]).unwrap();
+        read_pass(&mut fs, &sources[..1], 1).await;
+        assert_eq!(fs.read_in_part(), 1, "the first is at its end");
     }
 
     /// #736: a pass read every file with new data, and the engine held them
