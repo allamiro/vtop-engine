@@ -223,7 +223,7 @@ def test_every_committed_crash_run_carries_the_note_of_the_old_measure():
     from compare_common import kills
 
     for kind in ("archive", "spool"):
-        for run in regenerate.committed_runs(kind):
+        for run in regenerate.current_runs(kind):
             with open(os.path.join(run, "environment.json")) as handle:
                 env = json.load(handle)
             with open(os.path.join(run, "report.json")) as handle:

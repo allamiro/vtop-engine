@@ -1222,7 +1222,7 @@ regenerate scripts read `HEAD`, so a run that is not committed is not regenerate
 | #748 spool, crash | `spool-hosted-crash-v0110` to `benchmarks/spool_compare/results/` | `spool-comparison-crash.md` / `spool/img/crash` | the same, plus `spool/img/crash/*` |
 | #748 spool, rotation | `spool-hosted-rotation-v0110` to `benchmarks/spool_compare/results/` | `spool-comparison-rotation.md` / `spool/img/rotation` | the same, plus `spool/img/rotation/*` |
 
-(The run ids are the command sheet's; use the ids the runs were given.) The cross-product summary (`compare_common/summary.py`) draws every committed run of a kind: each of its charts takes its rows from the runs that measured one of its cells and names each as a source, and two runs of a kind that measured the same cell are refused, since their repetitions are not one sample. The reason for the `report.json` column:
+(The run ids are the command sheet's; use the ids the runs were given.) The cross-product summary (`compare_common/summary.py`) draws every committed run of a kind: each of its charts takes its rows from the runs that measured one of its cells and names each as a source, and two current runs of a kind that measured the same cell are refused, since their repetitions are not one sample (a newer run can replace an older one, below). A run whose plan puts another profile first (VTOP `verify-readback`) is named there with a link to its own page, and not drawn. The reason for the `report.json` column:
 the generators write fixed paths, so two committed runs of one kind write the same page and `regenerate.py` refuses
 them ("two runs write the same file"). The laptop's two committed Kafka runs keep the default paths and stay what the
 README quotes; the AWS runs sit beside them. A `report.json` is
@@ -1239,6 +1239,11 @@ refused. The README's evidence charts and prose (`readme_charts.py`, `tests/test
 current run of each kind they chart (throughput, failover) through the same rule, `regenerate.current_run`, and
 refuse when there is not exactly one, so a superseding run moves the README's figures with it: run
 `readme_charts.py` and commit what it writes, and the README test names any sentence whose figure moved.
+
+A newer archive, link or spool run replaces an earlier one the same way, on its page and in the cross-product
+summary. It must have measured everything the earlier run did (each system, profile, cell and variant), or
+`compare_common/regenerate.py` refuses it and names what would be lost. Unless it takes the kind's default page, give
+it the earlier run's `doc` and `img_dir` beside `supersedes`, so that the page keeps its address.
 
 ```bash
 # What goes in git: the CSVs and environment.json are what the reports read; logs/ is provenance. Keep a run

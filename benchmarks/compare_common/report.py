@@ -406,11 +406,11 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     names = {s: registry.product(reg, s)["name"] for s in systems}
     colours.series(order, systems)  # refuses an undrawable composition before anything is written
     try:
-        own = run_outputs.resolve(run_dir, repo, f"docs/benchmarks/{spec.img_dir}")
+        own = run_outputs.resolve(run_dir, repo, f"docs/benchmarks/{spec.img_dir}", allow_supersedes=True)
     except run_outputs.OutputsRefused as exc:
         raise schema.RunRefused(str(exc)) from exc
-    doc_path = doc_path or (own.doc if own else os.path.join(repo, "docs", "benchmarks", f"{spec.doc_name}.md"))
-    img_dir = img_dir or (own.img_dir if own else os.path.join(repo, "docs", "benchmarks", spec.img_dir))
+    doc_path = doc_path or (own and own.doc) or os.path.join(repo, "docs", "benchmarks", f"{spec.doc_name}.md")
+    img_dir = img_dir or (own and own.img_dir) or os.path.join(repo, "docs", "benchmarks", spec.img_dir)
     footer = footer_text(env, systems, reg, rows)
     metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked]
     scores = scoreboard(rows, kind, metrics, systems, profiles, spec.group_label)

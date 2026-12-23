@@ -19,9 +19,9 @@ line still win over the file.
 
 A crash run's `report.json` may also name `latency_run`: the id of a throughput run in the same results
 directory whose end-to-end latencies are drawn beside the crash results (#600). Only the Kafka report
-asks for it (`allow_latency_run=True`); every other kind's file is exactly `doc` and `img_dir`.
+asks for it (`allow_latency_run=True`).
 
-A Kafka comparison run's `report.json` may say which earlier run it replaces (`allow_supersedes=True`):
+A run's `report.json` may say which earlier run it replaces (`allow_supersedes=True`):
 
     {"supersedes": "20261109T232328Z"}
 
@@ -32,7 +32,8 @@ to the report: a superseded run's raw data stays committed, and nothing is drawn
 can write the pages and images the older one did. With `supersedes`, `doc` and `img_dir` are optional (both
 or neither): left out, the run writes its kind's default paths, which is how a newer run takes over the
 kind's page. `readme_charts.py` draws the one current run of each kind it charts (throughput, failover) and
-refuses when there is not exactly one.
+refuses when there is not exactly one. An archive, link or spool run must also have measured everything the run it
+replaces did (`compare_common/regenerate.py`).
 
 The paths are checked, not trusted: the page is one `.md` file directly under
 `docs/benchmarks/` (never `index.md`), and the images are a directory UNDER the kind's
