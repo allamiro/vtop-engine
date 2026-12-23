@@ -2192,6 +2192,33 @@ A patch release on `release/v0.12.x`, cut from v0.12.9 with one fix for the arch
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.9 reads everything this release leaves behind. A large syslog spool backlog then has to fit in memory again.
 
+## v0.12.11 — a failed Kafka range is read again whatever the order of the failures
+
+A patch release on `release/v0.12.x`, cut from v0.12.10 with one fix for the archive engine: PR #1174. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must do first.** With a Kafka source, run `vtopctl audit-coverage` **before** the upgrade, keep its output, and run it again after the first start. It exits 1 and names a range that was lost: `hole [40842, 49408): failed and never re-archived`. The consumer group's lag does not show it: it goes back to 0. The upgrade does not bring such a range back: the start marks its row `SUPERSEDED`, as a restart of an earlier release does. By its code the audit still names the range then; keep the first output anyway. The records are then only in Kafka, until the topic's own retention removes them. Steps to bring them into the archive are not in this release, because none has been tested.
+
+**Fix.**
+
+- **A Kafka range that failed is read again, whatever the order of the failures (PR #1174).** Two batches of one partition were in flight and both failed. If the one with the higher offsets failed first, in an earlier pass, the source went back to its start and took that position for a committed offset. It then did not go back for the lower one, and the next commit went past it, without an error. An outage of the object store is the usual trigger. v0.11.0 to v0.12.10 are affected: only since batches stay in flight across cycles (#892) can a batch fail in an earlier pass than one below it. Now a rewind stops only at what the ledger or this process has committed or, where they give no resume point for the partition, at the consumer group's offset at the first rewind. It never moves forward over a range that is still to be read again.
+- **What was seen on the old code.** With the higher batch failing first the lower range was lost in 6 of 6 cases, the other way round in 0 of 6 ([run](https://github.com/allamiro/vtop-engine/actions/runs/51409066479)). With v0.12.9 and the store stopped for 60 s, 8,566 of 675,000 records were missing in one of three runs. With the store frozen for 60 s, none were in two runs ([run](https://github.com/allamiro/vtop-engine/actions/runs/51425039488)). These are counts from a few runs, not a rate.
+- **With the fix.** On a live Kafka broker with failures staged in 30 cases (every order of three batches, with and without an earlier commit or a restart), v0.12.9's Kafka source lost a range in 14 ([run](https://github.com/allamiro/vtop-engine/actions/runs/51435106943), red because that side is meant to fail) and the fixed one in none ([run](https://github.com/allamiro/vtop-engine/actions/runs/51438370400)).
+- **The log no longer says that such a range is archived (PR #1174).** A rewind that stops at a committed offset used to end with `the range is already archived`, which a commit further up does not show. A new WARN says when the engine has no resume point from the ledger and only the consumer group's offset is the reason to stop, and another when the broker did not give that offset. An alert on WARN can fire for them.
+- **Which sources.** Kafka had the fault. File sources, whole files and syslog spools do not have it: they stop a rewind only at the committed byte.
+- **Not run:** this change on AWS.
+
+**Known open in v0.12.11.** These are not fixed in this release.
+
+- **A Kafka topic that is deleted and created again while the engine runs can lose its first records to the archive**, as in earlier releases. If the new log is already as long as the old position when the engine next reads it, the engine goes on at the old position and skips what is below it. `vtopctl audit-coverage` passes, and a restart does not bring the records, although some log lines advise one. Stop the engine while you recreate a topic, with `auto_offset_reset: earliest`. If it has happened, the steps are in the [runbook on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/runbooks.md#vtopkafkatopicrecreated).
+- **A syslog spool that is replaced or written again can lose its start to the archive**, as in earlier releases. If the new spool has the same inode number and the same first 4,096 bytes, and is long enough, the engine goes on at the old position and skips what is below it, without an error.
+- **The rest of the list for [v0.12.10](#v01210--a-syslog-spool-backlog-larger-than-the-memory-limit-is-archived) is unchanged**, with the workarounds given there: a syslog spool that is renamed while it is being archived, an engine that is killed again and again before its batches are due, an empty SQLite ledger, a replica's lost disk, a range that stays without a leader, sets of five replicas, an older copy of the metadata nodes' directories, a crash in the middle of a segment roll, a broken epoch history, and a v1 follower with a stale producer's record.
+
+**Upgrading from v0.12.10.** Run the audit first, then replace the binaries or the image, in any order. No config key, format, ledger schema, frame, default or feature level changes, and no marker. Only the engine's Kafka source behaves differently. The image's `latest` tag moves to 0.12.11. From v0.12.9 or earlier, read the notes of every release in between first: v0.12.7 has a step that a PostgreSQL ledger needs before the first start, and a data node must be on v0.12.8 or later before it leads a range. The Helm chart is 0.7.18: nothing in it changed but the versions. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01210-to-v01211).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.10.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.10 reads everything this release leaves behind. The fault is then back.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
