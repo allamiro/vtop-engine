@@ -2156,6 +2156,42 @@ A patch release on `release/v0.12.x`, cut from v0.12.8 with fixes only. VTOP is 
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.8 reads everything this release leaves behind. Its checks again pass on a SQLite ledger that is missing.
 
+## v0.12.10 — a syslog spool backlog larger than the memory limit is archived
+
+A patch release on `release/v0.12.x`, cut from v0.12.9 with one fix for the archive engine: PR #1169. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.**
+
+- **Memory for a syslog spool source.** About 2.5 times `batching.max_concurrent_batches` times `batching.max_bytes`, plus about 50 MB, has to fit in the engine's memory limit. The defaults multiply to 800 MiB, so they need about 2 GiB, and a host with 1 GiB can still be killed: lower either value there. With the file and the spool source both enabled the product counts twice, and lines shorter than the 201 bytes of the test cost more.
+- **Spools that are renamed: use names that stay.** If a pattern matches the names your spools are rotated to, a renamed spool is read again from its start. That is not new, but more lines are now archived twice while a backlog drains. If the rotation also renumbers old files (logrotate's default), every matched one is read again at every rotation, in earlier releases too: with `rotate 7`, up to eight times. logrotate's `dateext` avoids that. If no pattern matches the rotated names, nothing is archived twice, but what was not read by the rename is lost to the archive.
+- **`process-once` can log a WARN on an ordinary run.** For files and spools it now says when one holds more than a run reads of it (`max_records` lines, `max_bytes`). An alert on WARN fires for it, and with `engine.log_level: WARN` cron can send mail for a run that was silent before. It is not a fault: run it again until it prints `no records available`. Exit codes and what a run archives are the same.
+
+**Fix.**
+
+- **One read pass of the syslog spool source is bounded, as the file source's is since v0.12.6 (PR #1169).** A pass read up to `max_bytes` from every spool with new data and held it all until its end. With a 2 GiB limit and 65 spools of 64 MiB the kernel killed v0.12.9 at each of three starts, before one object was written. No data was lost, but the backlog never drained. A pass now takes in at most 4,096 spools, and only while their bytes fit in `max_concurrent_batches` times `max_bytes`, but always at least one. The same backlog took 130 s, with a peak of 550 MB, and every line was archived once.
+- **The active spool is read more often during a backlog (PR #1169).** Spools that were read before go ahead of those that were not, and the backlog keeps a turn at least every second pass. With a backlog 40 times the room and a rename every 3 s, 17 to 34 % of the live lines were lost to the archive when no pattern matched the rotated names, against 78 to 84 % with v0.12.9. When one did, none was lost and 64 to 83 % were archived twice, against 14 to 19 %.
+- **Speed is about the same.** 40 spools of 32 MiB took 24.7 s against 24.9 s, with a peak of 517 MB against 1,802 MB. The end of a drain can take 1 to 3 s longer.
+- **Not run:** this change on AWS. The measurements are from hosted runners, on earlier states of the change that read in the same way or nearly so; PR #1169 names them.
+
+**Known open in v0.12.10.** These are not fixed in this release. Each has the workaround that is given here.
+
+- **A syslog spool that is renamed while it is being archived costs duplicates or a gap**, as above. [Known limitations](reference/limitations.md#known-limitations) has the measured shares. The file source follows a renamed file.
+- **A Kafka topic that is deleted and created again while the engine runs can lose its first records to the archive**, as in earlier releases. If the new log is already as long as the old position when the engine next reads it, the engine goes on at the old position and skips what is below it. `vtopctl audit-coverage` passes, and a restart does not bring the records, although some log lines advise one. It was seen in runs of `main`, whose Kafka source is the same. Stop the engine while you recreate a topic, with `auto_offset_reset: earliest`. If it has happened, read the topic again with a second engine: the steps are in the [runbook on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/runbooks.md#vtopkafkatopicrecreated).
+- **An engine that is killed again and again before its batches reach `batching.max_batch_age_seconds`** (60 s by default) archives nothing from a source that does not fill a batch, for as long as that goes on, as in earlier releases. The data is late, not lost, while the source still has it. An orderly stop archives what was read. A lower value shortens the wait. For files and spools, but not with `whole_file`, the fix (#1162) is on `main` and comes with v0.13.0.
+- **An empty SQLite ledger that is already at the path still passes the checks**, as in v0.12.9. On an engine that has archived something, `0 ledger row(s)` in the first line of the scrub or the coverage audit means that the command reads another ledger than the engine.
+- **A replica's lost disk is still covered only in part**, as in v0.12.9. The steps that avoid the loss are on [A replica's disk was lost](operate/lost-replica-disk.md).
+- **After repeated leader changes a range can stay without a leader until the first leader returns**, as in v0.12.9. No record is lost by it.
+- **Not tested on real processes:** sets of five replicas, as in v0.12.9.
+- **Do not put back an older copy of the metadata nodes' directories.** It can lose acknowledged records, and there is no tested procedure for it. One lost voter of three needs no backup.
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
+- **A replica whose epoch history is marked broken still needs `vtopctl node repair`,** and **a v1 follower that already holds a stale producer's record stays behind until it is rebuilt.** Both are as in v0.12.3.
+
+**Upgrading from v0.12.9.** Replace the binaries or the image, in any order. No config key, format, ledger schema, frame, default or feature level changes, and no marker. Only the archive engine behaves differently. The image's `latest` tag moves to 0.12.10. From v0.12.8 or earlier, read the notes of every release in between first: v0.12.7 has a step that a PostgreSQL ledger needs before the first start, and a data node must be on v0.12.8 or later before it leads a range. The Helm chart is 0.7.17: nothing in it changed but the versions. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0129-to-v01210).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.9.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.9 reads everything this release leaves behind. A large syslog spool backlog then has to fit in memory again.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
