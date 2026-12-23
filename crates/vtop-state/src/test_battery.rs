@@ -1993,6 +1993,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             observed_ctime: Some("2026-01-01T00:00:01.000005000+00:00".into()),
             prefix_digest: None,
             passed_over: None,
+            range: None,
         })
     );
     let spools = store
@@ -2012,6 +2013,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             observed_ctime: None,
             prefix_digest: None,
             passed_over: None,
+            range: None,
         }),
         "the newest row predates the fields: unknown, not an older row's values"
     );
@@ -2021,6 +2023,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
     r.source_type = SourceType::SyslogSpool;
     r.progress_start = spool(50, old.clone());
     r.progress_end = spool(50, old.clone());
+    r.object_sha256 = Some("d".repeat(64));
     store.save_batch_state(&r).await.unwrap();
     for st in LEGAL_WALK {
         store.update_batch_state("fp-s3", st, &p).await.unwrap();
@@ -2034,6 +2037,14 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
         (got.observed_size, got.content_fingerprint.clone()),
         (Some(51), old)
     );
+    // With the range the row archived, which a changed spool is checked by.
+    let range = got.range.as_ref().unwrap();
+    let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
+    assert_eq!(
+        (range.start_byte, range.object_digest.as_str()),
+        (0, "d".repeat(64).as_str())
+    );
+    assert_eq!(at(&range.created_at), at(&r.created_at));
 
     // #620: a newest file row from before the tail field answers "unknown"
     // for it, never the older row's tail. #619: the same for the ctime.
@@ -2232,6 +2243,7 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         observed_ctime: None,
         prefix_digest: None,
         passed_over: None,
+        range: None,
     };
     assert_eq!(
         got,
@@ -2395,6 +2407,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         observed_ctime: None,
         prefix_digest: None,
         passed_over: None,
+        range: None,
     };
     assert_eq!(
         got,
@@ -2459,6 +2472,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
             observed_ctime: None,
             prefix_digest: None,
             passed_over: None,
+            range: None,
         }],
         "the spool answers with the newest inode and that inode's maximum"
     );
