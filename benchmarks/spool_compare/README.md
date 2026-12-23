@@ -99,7 +99,10 @@ an artifact; a data PR commits it under `results/` by hand.
 
 `results/<run-id>/spool.csv` (one row per system, profile, cell, variant and repetition; the columns are
 `compare_common.schema`'s plus [`kind.py`](kind.py)'s), `kills.csv` (one row per kill: kind, trigger, the
-Nth PUT or the seeded time, kill and restart times, the tool's last log line), `environment.json` (host,
+Nth PUT or the seeded time, kill and restart times, the seconds from that restart to the first object the
+tool wrote before the next kill, or that there was none, and the tool's last log line; the CSV's
+`seconds_to_first_object_after_restart` is the median over the run's restarts, one with no object counted as
+the longest), `environment.json` (host,
 Docker VM, limits, image digests, every configuration verbatim with its sha256, the telemetry statement
 and the durability settings of each tool (`durability`, e.g. Fluent Bit's `storage.type` and `db.sync`),
 the plan, the deviations), and `logs/<key>/` (the tool's log, the tap trace in K1 and K2, the

@@ -3,6 +3,7 @@ kill and rotation drivers, the configuration rules, and the shared tests of #744
 `spool` kind. No Docker: the drivers take their actions as callables."""
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import os
@@ -358,11 +359,26 @@ def test_live_rate_counts_only_the_profiles_that_run_the_live_cell(tmp_path):
     assert run.live_rate(run_dir, item, 0.5, None, run.live_participants(plan)) == 50.0
 
 
-def test_first_object_after_each_restart():
-    listing = [{"lastModified": "2026-11-22T00:00:10Z"}, {"lastModified": "2026-11-22T00:00:30Z"}]
+def test_the_kills_of_a_run_are_recorded_with_the_gap_of_each_restart(tmp_path):
+    # Through the runner's own bookkeeping: three lives, one object, written in the last of them.
+    env = fixture.environment("r")
+    driver = run.Runner(None, env, str(tmp_path), "")
+    item = plans.Planned("vtop", "strong", "crash-K4-rotation", 1, {"source": "file", "rotation": "rename"}, {},
+                         "correctness")
     base = checker.parse_time("2026-11-22T00:00:00Z")
-    assert run.first_object_after(listing, [base + 5, base + 20]) == "7.5"
-    assert run.first_object_after(listing, [base + 40]) == ""
+    points = kills.schedule(748, "K4", 1, 3)
+    for point, at in zip(points, (10, 20, 30)):
+        driver.kill_log.add(item, point, "K4", base + at, "", base + at + 1, base + at + 1.5, "last line")
+    listing = [{"lastModified": "2026-11-22T00:01:31.700Z"}]
+    assert driver.kill_log.first_object(listing) == kills.NONE_BEFORE_NEXT_KILL
+    driver.kill_log.write()
+    driver.kill_log.write()  # written once
+    with open(tmp_path / "kills.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert tuple(rows[0]) == kills.KILLS_COLUMNS
+    assert [row["seconds_to_first_object_after_restart"] for row in rows] == [
+        kills.NONE_BEFORE_NEXT_KILL, kills.NONE_BEFORE_NEXT_KILL, "60.2"]
+    assert [row["index"] for row in rows] == ["0", "1", "2"]
 
 
 @pytest.mark.parametrize("name", ["smoke", "hosted-crash", "full"])

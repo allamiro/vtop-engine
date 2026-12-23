@@ -13,6 +13,8 @@ One Kafka topic (Apache Kafka 4.3.2, one KRaft node, 3 partitions), the same lab
 
 Run `archive-time-kills-fault-v0111`, host class `dedicated`, plan `hosted-time-kills-fault`. Data: [archive.csv](../../benchmarks/archive_compare/results/archive-time-kills-fault-v0111/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-time-kills-fault-v0111/environment.json).
 
+This run's `seconds_to_first_object_after_restart` is not the time a restarted tool needs, and no figure on this page uses it. For each restart it took the next object of the run, even one written after a later kill and a later restart, and kept the median. A tool that wrote nothing between two kills was charged with the lives in between. Later runs measure each restart up to its own next kill, so the two are not comparable.
+
 Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written.
 
 ## Where VTOP is behind, level and ahead

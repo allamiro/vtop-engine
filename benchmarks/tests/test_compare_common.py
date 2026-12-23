@@ -1078,3 +1078,71 @@ def test_the_runners_record_the_engine_commit_as_vtop_commit(kind, monkeypatch):
     args = argparse.Namespace(no_disk_probe=True, tool_cpus="2", tool_memory="2g")
     comparable = module.comparable_block(args, plan, "vtop-compare:x", {})
     assert comparable["vtop_commit"] == "e" * 40 and "harness_commit" not in comparable
+
+
+# ------------------------------------------- the first object after a restart
+
+
+def _at(*seconds):
+    return [{"lastModified": f"2026-11-22T00:{int(s) // 60:02d}:{s % 60:06.3f}Z"} for s in seconds]
+
+
+def _lives(*lives):
+    """(killed, restart asked for, restarted) from seconds after the listing's midnight."""
+    base = checker.parse_time("2026-11-22T00:00:00Z")
+    return [kills.Life(*(base + s for s in life)) for life in lives]
+
+
+def test_a_restart_never_borrows_an_object_of_a_later_life():
+    lives = _lives((10, 11, 11.5), (20, 21, 21.5), (30, 31, 31.5))
+    none = kills.NONE_BEFORE_NEXT_KILL
+    # The v0.11.1 rotation runs: nothing until 60 s after the last restart. They recorded 70.2 for this.
+    assert kills.first_objects(_at(5, 91.7), lives) == [none, none, "60.2"]
+    # An object in the second life belongs to the second restart alone.
+    assert kills.first_objects(_at(21.9, 91.7), lives) == [none, "0.4", "60.2"]
+    assert kills.first_objects(_at(12, 22, 32), lives) == ["0.5", "0.5", "0.5"]
+
+
+def test_an_object_between_a_kill_and_the_restart_belongs_to_no_restart():
+    # A PUT the killed process had sent, finished by the store after the kill, is not the next life's work.
+    lives = _lives((10, 11, 11.5), (20, 21, 21.5))
+    assert kills.first_objects(_at(10.2, 20.3, 25), lives) == [kills.NONE_BEFORE_NEXT_KILL, "3.5"]
+
+
+def test_an_object_written_while_the_start_command_returns_counts_as_at_once():
+    assert kills.first_objects(_at(11.2), _lives((10, 11, 11.5))) == ["0.0"]
+
+
+def test_a_last_life_that_writes_nothing_says_so():
+    assert kills.first_objects(_at(5), _lives((10, 11, 11.5))) == [kills.NONE_IN_THE_RUN]
+    assert kills.first_objects([], _lives((10, 11, 11.5))) == [kills.NONE_IN_THE_RUN]
+
+
+@pytest.mark.parametrize("gaps, middle", [
+    (["1.0", "9.0", "3.0"], "3.0"),
+    (["1.0", "2.0"], "1.5"),
+    (["0.4", kills.NONE_BEFORE_NEXT_KILL, "60.2"], "60.2"),  # none is longer than any gap, not left out
+    ([kills.NONE_BEFORE_NEXT_KILL, kills.NONE_BEFORE_NEXT_KILL, "60.2"], kills.NONE_BEFORE_NEXT_KILL),
+    (["0.4", kills.NONE_BEFORE_NEXT_KILL], kills.NONE_BEFORE_NEXT_KILL),
+    ([kills.NONE_IN_THE_RUN], kills.NONE_IN_THE_RUN),
+])
+def test_the_run_s_median_counts_a_restart_with_no_object_as_the_longest(gaps, middle):
+    assert kills.median_gap(gaps) == middle
+
+
+def test_a_failed_run_s_kills_are_kept_with_the_gap_left_empty(tmp_path):
+    log = kills.KillLog(str(tmp_path / "kills.csv"), "r")
+    item = plans.Planned("vector", "acks", "crash-K3", 1, {}, {}, "correctness")
+    log.add(item, kills.schedule(1, "K3", 1, 1)[0], "K3", 10.0, "", 11.0, 11.5, "x")
+    log.write()
+    with open(tmp_path / "kills.csv", newline="") as handle:
+        (row,) = csv.DictReader(handle)
+    assert row["killed_at"] == "10.000" and row["seconds_to_first_object_after_restart"] == ""
+
+
+def test_a_crash_run_started_with_the_old_measure_is_not_resumed_with_the_new_one():
+    crash, drain = {"cells": [{"cell": "smoke"}, {"cell": "crash-K1"}]}, {"cells": [{"cell": "drain"}]}
+    with pytest.raises(schema.RunRefused, match="first object after a restart"):
+        kills.check_resume({"plan": crash})
+    kills.check_resume({"plan": drain})
+    kills.check_resume({"plan": crash, **kills.RECORDED})

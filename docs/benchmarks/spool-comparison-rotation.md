@@ -13,6 +13,8 @@ A generator appends RFC 5424 lines, each with a unique seeded id, to size-rotate
 
 Run `spool-hosted-rotation-v0111`, host class `dedicated`, plan `hosted-rotation`. Data: [spool.csv](../../benchmarks/spool_compare/results/spool-hosted-rotation-v0111/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-hosted-rotation-v0111/environment.json).
 
+This run's `seconds_to_first_object_after_restart` is not the time a restarted tool needs, and no figure on this page uses it. For each restart it took the next object of the run, even one written after a later kill and a later restart, and kept the median. A tool that wrote nothing between two kills was charged with the lives in between. Later runs measure each restart up to its own next kill, so the two are not comparable.
+
 Not run in this plan, so not drawn: Drain throughput, What draining costs, Time from a line's write to its object being visible.
 
 ## Where VTOP is behind, level and ahead
