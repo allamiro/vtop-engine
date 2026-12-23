@@ -36,6 +36,13 @@ env:
   # with only the CLI would be a steering wheel without the car.
   BUNDLE_NAME: vtop-engine
   IMAGE_NAME: ghcr.io/${{ github.repository }}
+  # The cmake of the macOS legs, in `binaries` and `reproduce` alike: Kitware's
+  # own archive, cmake-VERSION-macos-universal.tar.gz. The hash is the one in
+  # cmake-VERSION-SHA-256.txt of the same release, whose signature (.asc) is by
+  # 2D2CEF1034921684, a subkey of CBA23971357C2E6590D9EFD3EC8FEF3A7BFB4EDA
+  # (Brad King, Kitware). To move the pin, check both and change both lines.
+  MACOS_CMAKE_VERSION: "4.5.1"
+  MACOS_CMAKE_SHA256: e1fb288543e4eb2a410e385ecebc64323bda51f0205782f2b094ccd5d572ca2d
 
 concurrency:
   group: release-${{ github.ref }}
@@ -189,7 +196,11 @@ jobs:
     name: build ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The slowest leg, macOS on Intel, needs about 25 minutes. The rest is a
+    # reserve for a slow runner or download: a leg that is cut off stops the
+    # whole release, as in the first attempt at v0.12.8, where Homebrew's cmake
+    # took 39 of the 60 minutes there were then.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -263,25 +274,41 @@ jobs:
         # feature). The macOS legs need only cmake, plus the perl and make
         # the runner image already has, and no Homebrew library ends up
         # linked into the binaries.
-        env:
-          # Deterministic release builds: install exactly what is asked for,
-          # without a mid-release formula update ride-along.
-          HOMEBREW_NO_AUTO_UPDATE: "1"
+        #
+        # Not from Homebrew: it has no ready-built cmake for Intel Macs any
+        # more and compiles it there, which took 24 to 39 minutes, and it
+        # installs whatever version is current. The runner image has a cmake
+        # too, but that changes with the image.
+        #
+        # The `reproduce` job below has the same script; change both together.
+        # It is not a script in the repository because a dry run of an older
+        # tag checks out a tree without it.
+        shell: bash
         run: |
-          # The runner image ships third-party taps (aws/tap) pre-tapped, and
-          # Homebrew's tap-trust model warns on every invocation while an
-          # untrusted tap is present. Nothing here uses them — REMOVE rather
-          # than trust: a tap delivers arbitrary code, and trusting one this
-          # build never reads would be pure attack surface.
-          brew untap aws/tap 2>/dev/null || true
-          brew install cmake
+          name="cmake-${MACOS_CMAKE_VERSION}-macos-universal"
+          url="https://github.com/Kitware/CMake/releases/download/v${MACOS_CMAKE_VERSION}/$name.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors \
+            --connect-timeout 20 --max-time 300 -o "$name.tar.gz" "$url" \
+            || { echo "::error::cannot download $url"; exit 1; }
+          echo "$MACOS_CMAKE_SHA256  $name.tar.gz" | shasum -a 256 -c - \
+            || { echo "::error::$url does not have the SHA-256 pinned in this workflow"; exit 1; }
+          tar -xzf "$name.tar.gz"
+          bin="$RUNNER_TEMP/$name/CMake.app/Contents/bin"
+          "$bin/cmake" --version | grep -Fx "cmake version $MACOS_CMAKE_VERSION" \
+            || { echo "::error::$bin/cmake is not cmake $MACOS_CMAKE_VERSION"; exit 1; }
+          # First on PATH, before the cmake of the runner image.
+          echo "$bin" >> "$GITHUB_PATH"
           # The oldest macOS the binaries support. .cargo/config.toml sets the
           # same value; it is set here as well so the workflow log shows it.
           echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Build
         if: runner.os == 'macOS'
-        run: cargo build --release --bin vtop-node --bin vtopctl --target ${{ matrix.target }} --locked
+        run: |
+          # The pinned cmake, and no other one, or stop here.
+          command -v cmake | grep -F "$RUNNER_TEMP/"
+          cargo build --release --bin vtop-node --bin vtopctl --target ${{ matrix.target }} --locked
 
       # A Linux binary needs at least the glibc it was linked against: the C
       # dependencies (librdkafka, zstd, sqlite, ...) pick up the newest symbol
@@ -837,7 +864,7 @@ jobs:
   #     perl-core and libcurl-devel from CentOS 7's vault; Alpine: build-base,
   #     cmake, perl, linux-headers and curl-dev; both images are pinned by
   #     digest, the packages are whatever the mirrors serve that day);
-  #   - macOS: the runner image's Xcode and SDK, and Homebrew's cmake.
+  #   - macOS: the runner image's Xcode and SDK (cmake is pinned).
   # If a run shows drift, pin the input in this file (the `binaries` job and
   # this one together), never repository-wide.
   #
@@ -913,13 +940,25 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      # The `binaries` job's script, which says why.
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
+        shell: bash
         run: |
-          brew untap aws/tap 2>/dev/null || true
-          brew install cmake
+          name="cmake-${MACOS_CMAKE_VERSION}-macos-universal"
+          url="https://github.com/Kitware/CMake/releases/download/v${MACOS_CMAKE_VERSION}/$name.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors \
+            --connect-timeout 20 --max-time 300 -o "$name.tar.gz" "$url" \
+            || { echo "::error::cannot download $url"; exit 1; }
+          echo "$MACOS_CMAKE_SHA256  $name.tar.gz" | shasum -a 256 -c - \
+            || { echo "::error::$url does not have the SHA-256 pinned in this workflow"; exit 1; }
+          tar -xzf "$name.tar.gz"
+          bin="$RUNNER_TEMP/$name/CMake.app/Contents/bin"
+          "$bin/cmake" --version | grep -Fx "cmake version $MACOS_CMAKE_VERSION" \
+            || { echo "::error::$bin/cmake is not cmake $MACOS_CMAKE_VERSION"; exit 1; }
+          # First on PATH, before the cmake of the runner image.
+          echo "$bin" >> "$GITHUB_PATH"
           echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
 
       - name: Build (macOS)
@@ -934,7 +973,7 @@ jobs:
             echo "cargo: $(cargo --version)"
             echo "macOS: $(sw_vers -productVersion), $(clang --version | head -1)"
             echo "sdk: $(xcrun --show-sdk-version)"
-            echo "cmake: $(brew list --versions cmake)"
+            echo "cmake: $(cmake --version | head -n1), $(command -v cmake)"
           } | tee repro/inputs.txt
 
       # The `binaries` job's Linux glibc recipe: the same image, mounts, packages
@@ -1083,7 +1122,7 @@ jobs:
             echo '```'
             if [ "$differ" = 1 ]; then
               echo
-              echo "**Drift.** The rebuild differs. Unpinned inputs that can cause it: the Rust toolchain (\`stable\`), the distribution packages installed into the build image (manylinux2014 or Alpine), and the macOS runner image with Homebrew's cmake. Details:"
+              echo "**Drift.** The rebuild differs. Unpinned inputs that can cause it: the Rust toolchain (\`stable\`), the distribution packages installed into the build image (manylinux2014 or Alpine), and the macOS runner image (Xcode and the SDK). Details:"
               echo
               echo '```'
               cat repro/differences.txt
