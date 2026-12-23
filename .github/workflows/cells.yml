@@ -1,0 +1,64 @@
+name: spool comparison cells on the spool source (throwaway)
+on:
+  push:
+    branches: ["bench/736-try-spool-cells"]
+permissions:
+  contents: read
+env:
+  BASE: 4b38c76f6cf116c9873ed58baf72b2845d8c46e5
+jobs:
+  cells:
+    name: ${{ matrix.build }}, room ${{ matrix.room }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [before, after]
+        room: [8x32MiB, 2x4MiB]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: The build, the room and the plan, as commits (the runner refuses a changed tree)
+        run: |
+          set -euo pipefail
+          git config user.name scratch; git config user.email scratch@example.invalid
+          [[ "${{ matrix.build }}" == after ]] || git checkout -q "$BASE" -- crates Cargo.toml Cargo.lock
+          if [[ "${{ matrix.room }}" == 2x4MiB ]]; then
+            f=$(ls benchmarks/spool_compare/tools/vtop/*)
+            sed -i 's/max_bytes: 33554432/max_bytes: 4194304/; s/max_concurrent_batches: 8/max_concurrent_batches: 2/' $f
+            grep -nE 'max_bytes: |max_concurrent_batches: ' $f
+          fi
+          python3 spool_plan.py
+          git add -A; git commit -qm cells; git show --stat | tail -20
+      - name: Run
+        run: |
+          set -o pipefail
+          python3 benchmarks/spool_compare/run.py --plan hosted-spool --host-class hosted --tool-cpus 1 \
+            --no-disk-probe --run-id "spool-${{ matrix.build }}-${{ matrix.room }}" --max-hours 5 2>&1 | tee run.log
+      - name: The counts
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import csv, glob
+          keep = ("cell", "rotation", "repetition", "status", "kills", "records_expected", "records_present", "gaps",
+                  "duplicates", "torn_objects", "orphan_objects", "unexpected")
+          for path in glob.glob("benchmarks/spool_compare/results/spool-*/spool.csv"):
+              for row in csv.DictReader(open(path)):
+                  if row["source"] == "syslog-spool":
+                      print(" ".join(f"{k}={row.get(k)}" for k in keep), row.get("note", "")[:200])
+          PY
+          grep -rhc file_pass_bounded benchmarks/spool_compare/results/*/logs/*/ 2>/dev/null | paste -sd' ' || true
+          grep -rlE file_pass_bounded benchmarks/spool_compare/results/ | sed 's/^/bounded pass in /' || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: cells-${{ matrix.build }}-${{ matrix.room }}
+          path: |
+            benchmarks/spool_compare/results/spool-${{ matrix.build }}-${{ matrix.room }}
+            run.log
+          retention-days: 30
