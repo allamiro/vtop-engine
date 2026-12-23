@@ -949,4 +949,29 @@ mod tests {
         assert!(!b.is_empty());
         assert_eq!(b.len(), 2);
     }
+
+    /// The engine asks for both to size a buffer against its limits and to
+    /// find where a window that failed began.
+    #[test]
+    fn byte_len_and_first_marker_describe_the_buffered_window() {
+        let mut b = AdaptiveBatcher::new(
+            "default",
+            SourceType::Kafka,
+            "app_events",
+            TelemetryFormat::Raw,
+            BatchLimits::default(),
+        );
+        assert_eq!((b.byte_len(), b.first_marker()), (0, None));
+        b.push(b"one".to_vec(), &kafka_marker(5, 5), None);
+        b.push(b"four".to_vec(), &kafka_marker(6, 6), None);
+        // The sum of the records, and the first one's marker, not the last's.
+        assert_eq!(b.byte_len(), 7);
+        assert_eq!(b.first_marker(), Some(&kafka_marker(5, 5)));
+        // A sealed batch takes both with it; the next window has its own.
+        b.seal(kafka_marker(5, 6)).unwrap();
+        assert_eq!((b.byte_len(), b.first_marker()), (0, None));
+        b.push(b"seven".to_vec(), &kafka_marker(7, 7), None);
+        assert_eq!(b.byte_len(), 5);
+        assert_eq!(b.first_marker(), Some(&kafka_marker(7, 7)));
+    }
 }
