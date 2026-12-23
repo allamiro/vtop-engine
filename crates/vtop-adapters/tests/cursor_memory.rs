@@ -52,8 +52,9 @@ fn names(sources: &[DiscoveredSource]) -> usize {
     sources.iter().map(|source| source.source_name.len()).sum()
 }
 
-/// One pass over `sources`, everything it read committed. Returns how many
-/// records there were.
+/// One pass over `sources`, everything it read committed, and what the engine
+/// takes out of the source after each pass taken. Returns how many records
+/// there were.
 async fn pass(source: &mut FileSource, sources: &[DiscoveredSource]) -> usize {
     let report = source
         .read_all_batch_candidates(sources, 100, 1 << 20, Duration::ZERO)
@@ -68,6 +69,8 @@ async fn pass(source: &mut FileSource, sources: &[DiscoveredSource]) -> usize {
             }
         }
     }
+    source.take_unfinished();
+    source.take_at_end();
     records
 }
 
