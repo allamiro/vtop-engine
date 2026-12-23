@@ -1,0 +1,67 @@
+name: store outage, one run a job (throwaway)
+on:
+  push:
+    branches: ["scratch/owed-sweep", "scratch/owed-final"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+      - name: Both sides, which differ in the Kafka source only
+        run: |
+          set -euo pipefail
+          mkdir bin
+          cargo build --locked -p vtop-cli --bin vtopctl --features kafka,postgres; strip -o bin/new target/debug/vtopctl
+          git fetch -q --depth 1 origin tag v0.12.10
+          git show v0.12.10:crates/vtop-adapters/src/kafka_source.rs > crates/vtop-adapters/src/kafka_source.rs
+          git diff --stat; ! git diff --quiet
+          cargo build --locked -p vtop-cli --bin vtopctl --features kafka,postgres; strip -o bin/old target/debug/vtopctl
+          sha256sum bin/*; ! cmp -s bin/old bin/new
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: bin, path: bin, retention-days: 1}
+  run:
+    needs: build
+    name: ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        run: ["old-sqlite-stops-1", "new-sqlite-stops-1", "old-postgres-stops-1", "new-postgres-stops-1", "old-sqlite-stops-2", "new-sqlite-stops-2", "old-postgres-stops-2", "new-postgres-stops-2", "old-sqlite-stops-3", "new-sqlite-stops-3", "old-postgres-stops-3", "new-postgres-stops-3", "old-sqlite-stops-4", "new-sqlite-stops-4", "old-postgres-stops-4", "new-postgres-stops-4", "old-sqlite-stops-5", "new-sqlite-stops-5", "old-postgres-stops-5", "new-postgres-stops-5", "old-sqlite-stops-6", "new-sqlite-stops-6", "old-postgres-stops-6", "new-postgres-stops-6", "old-sqlite-none-1", "new-sqlite-none-1", "old-postgres-none-1", "new-postgres-none-1", "old-sqlite-stop-1", "new-sqlite-stop-1", "old-postgres-stop-1", "new-postgres-stop-1"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: bin, path: bin}
+      - name: The store, the ledger and the broker
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y -q --no-install-recommends libsasl2-2 libcurl4 >/dev/null
+          chmod +x bin/*
+          docker compose build -q minio && docker compose up -d minio
+          docker run -d --name outage-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=vtop -e POSTGRES_PASSWORD=vtop -e POSTGRES_DB=vtop postgres:18
+          bash scripts/kafka-broker.sh up apache/kafka:4.3.1
+          for _ in $(seq 60); do docker exec outage-postgres pg_isready -h 127.0.0.1 -U vtop -q && break; sleep 1; done
+          bin/new --version; bin/old --version
+      - name: The run
+        run: |
+          IFS=- read -r side ledger fault n <<< "${{ matrix.run }}"
+          export AFTER="$PWD/repair.sh"
+          bash outage3.sh "$PWD/bin/$side" "$side" "$ledger" "$fault" "${{ matrix.run }}"
+      - if: always()
+        run: grep -hE "WARN|ERROR" outage/*/plain.log | sed -E 's/^[^ ]+ +//; s/[0-9a-f]{8}\b//g; s/batch_id=[^ ]*//g' | cut -c1-160 | sort | uniq -c | sort -rn | head -12 || true
