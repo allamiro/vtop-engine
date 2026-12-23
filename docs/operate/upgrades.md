@@ -20,6 +20,86 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.7 to v0.12.8
+
+> **Upgrade every data node that can lead a range.** This release fixes the loss
+> of an acknowledged record after repeated leader changes. The fix is the
+> leader's: a range stays exposed while a node on an earlier release leads it,
+> whatever its followers run.
+
+A patch release with one fix for replicated ranges (PR #1142). The archive
+engine is unchanged. There is no config, format, schema, frame, default or
+feature-level step, no marker, and no one-way change. The image's `latest` tag
+moves to 0.12.8. From an earlier release, follow the steps below first: those
+for v0.12.7 have one that a PostgreSQL ledger needs before the first start. The
+Helm chart is 0.7.15: nothing in it changed but the versions.
+
+1. **Upgrade the data nodes one at a time, in any order.** Start each again and
+   let it catch up before you stop the next. On a `segment_format: v1` range (the
+   default) that nobody writes to, stop each node in order (SIGTERM) and restart
+   the one that leads last. Otherwise readers may wait at an older position until
+   the node being restarted is back. A plain `helm upgrade` cannot follow that
+   order: a StatefulSet replaces its pods by number, the highest first, whoever
+   leads.
+2. **Know what a wait looks like.** On a v1 range, after two leader changes in a
+   row, a producer's resend of an old record can be refused, and consumers get
+   everything up to the last known mark and wait there. Both are retryable.
+   `vtop_broker_boundary_pending` is 1 while reads wait, the Grafana rule
+   "Promotion boundary stuck" fires after two minutes, and the leader logs a WARN
+   every two minutes that says what ends the wait.
+   - One new record on the range always does. A topic with traffic needs nothing.
+   - In a set of up to three replicas whose members have not changed since, the
+     return of the node that led in between does too, if that node wrote nothing
+     then.
+   - An ordinary failover waits for nothing, unless the new leader's own epoch
+     history does not name the writer of its last record. Then only a new record
+     ends the wait.
+
+   The steps are in
+   [Promotion boundary stuck](https://github.com/allamiro/vtop-engine/blob/v0.12.8/observability/README.md#promotion-boundary-stuck).
+3. **A Kafka producer with one request in flight**
+   (`max.in.flight.requests.per.connection=1`) cannot send the new record that
+   would end the wait. It repeats the refused one until its delivery timeout (2
+   minutes by default in the Java client), and that send then fails with an
+   unknown outcome. Any other producer's record on the range ends the wait. This
+   is from reading, not from a run.
+4. **A former leader can refuse to start in one more case**: its log is shorter
+   than the mark it stored when it stopped in order. The directory has then lost
+   committed records. The steps are in the
+   [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures),
+   "A data node refuses to start because records are missing".
+
+**Known open in v0.12.8.**
+
+- A replica's lost disk is covered only in part, as in v0.12.7, and the new fix
+  does not cover a disk that was replaced or restored from an older copy. Read
+  [A replica's disk was lost](lost-replica-disk.md).
+- After the order of failures that this release fixes, a range can stay without a
+  leader until the first leader returns. No record is lost by it.
+- Do not put back an older copy of the metadata nodes' directories: it can lose
+  acknowledged records, and there is no tested procedure for it.
+- A crash in the middle of a segment roll can leave a data node that refuses
+  to start, with "its tail was sealed without a successor", as in earlier
+  releases. The
+  [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+  has the steps. The fix (#1081) comes with v0.13.0.
+- With a SQLite ledger, `vtopctl scrub`, `audit-coverage` and `audit verify`
+  report PASSED and exit 0 when the ledger file is not there (a wrong path, or a
+  volume that is not mounted): they create an empty ledger and find nothing in
+  it. `prune-ledger` creates one too and exits 0. The metrics files of the scrub
+  and the coverage audit report a success as well. Before a scheduled check,
+  test that the ledger file exists. Then look at the number of ledger rows in
+  the report (`sources.ledger_rows` in the scrub's JSON, `ledger_rows` in the
+  coverage audit's): 0 means that nothing in the ledger was checked. Do not
+  start an engine on such an empty ledger: it reads its file and spool sources
+  again from the beginning. PostgreSQL ledgers are not affected. This comes from
+  reading the code. The fix is planned for the next patch release.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.7 reads everything this release leaves behind. A range
+that an earlier release leads is exposed to the loss again.
+
 ## Upgrading from v0.12.6 to v0.12.7
 
 > **PostgreSQL ledger: run the query BEFORE the first start.** If the host's
@@ -69,9 +149,9 @@ nothing in it changed but the versions.
 **Known open in v0.12.7.**
 
 - An acknowledged record of a replicated range can be lost after repeated leader
-  changes, with no disk lost. Every release so far that elects a range leader
-  has it. The conditions and what to do until it is fixed are in the
-  [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md).
+  changes, with no disk lost. Every release up to v0.12.7 that elects a range
+  leader has it, and v0.12.8 fixes it. The conditions are in the
+  [known limitations](../reference/limitations.md).
 - A replica's lost disk is covered only in part, as in v0.12.6. Read
   [A replica's disk was lost](lost-replica-disk.md).
 - Do not put back an older copy of the metadata nodes' directories: it can lose

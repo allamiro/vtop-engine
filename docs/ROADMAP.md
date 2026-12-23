@@ -2022,7 +2022,7 @@ A patch release on `release/v0.12.x`, cut from v0.12.5 with fixes from `main` fo
 
 **Known open in v0.12.6.** These are not fixed in this release. Each has the workaround that is given here. The full text of the first two and of the fourth is in the [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md).
 
-- **An acknowledged record of a replicated range can be lost after repeated leader changes, with no disk lost.** It takes a rare order of failures, and every release that elects a range leader has it. The archive engine and a range with one or two replicas are not affected. A fix is in work.
+- **An acknowledged record of a replicated range can be lost after repeated leader changes, with no disk lost.** It takes a rare order of failures, and every release that elects a range leader has it. The archive engine and a range with one or two replicas are not affected. v0.12.8 fixes it.
 - **The archive engine can skip lines after the host's clock is set back.** It takes a file that was cut short and written again in place, and a restart. With `delete_after_commit` the file is then deleted with those lines in no object. Let the time service slew the clock instead of stepping it, rotate files by renaming, and leave `delete_after_commit` off where the clock can step. After a step back, the last records of a source that has gone quiet also wait in memory for as long as the clock was set back, or until the engine is stopped. The fix for that part (#1128) is on `main`; the rest is in work.
 - **A replica's lost disk is still covered only in part**, as in v0.12.5: every release up to and including v0.12.6 can lose acknowledged records when a replica comes back with only some of its records. The steps that avoid it are on [A replica's disk was lost](operate/lost-replica-disk.md).
 - **Do not put back an older copy of the metadata nodes' directories.** It can lose acknowledged records, and there is no tested procedure for it. One lost voter of three needs no backup.
@@ -2060,7 +2060,7 @@ A patch release on `release/v0.12.x`, cut from v0.12.6 with two fixes from `main
 
 **Known open in v0.12.7.** These are not fixed in this release. Each has the workaround that is given here.
 
-- **An acknowledged record of a replicated range can be lost after repeated leader changes, with no disk lost.** It takes a rare order of failures, and every release that elects a range leader has it. The archive engine and a range with one or two replicas are not affected. The full text is in the [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md). A fix is in work.
+- **An acknowledged record of a replicated range can be lost after repeated leader changes, with no disk lost.** It takes a rare order of failures, and every release that elects a range leader has it. The archive engine and a range with one or two replicas are not affected. The full text is in the [known limitations on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md). v0.12.8 fixes it.
 - **A replica's lost disk is still covered only in part**, as in v0.12.6. The steps that avoid the loss are on [A replica's disk was lost](operate/lost-replica-disk.md).
 - **Do not put back an older copy of the metadata nodes' directories.** It can lose acknowledged records, and there is no tested procedure for it. One lost voter of three needs no backup.
 - **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
@@ -2075,6 +2075,46 @@ A patch release on `release/v0.12.x`, cut from v0.12.6 with two fixes from `main
 **Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.6.
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.6 reads everything this release leaves behind. **Do not go back while the engine says that its clock is behind the ledger**: v0.12.6 stamps rows with the clock alone, so every source is open to the fault again until the clock has passed the newest row.
+
+## v0.12.8 — an acknowledged record is no longer lost after repeated leader changes
+
+A patch release on `release/v0.12.x`, cut from v0.12.7 with one fix for replicated ranges: PR #1142. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.**
+
+- **An acknowledged record could be lost after two leader changes in a row, with no disk lost (PR #1142).** v0.1.0 to v0.12.7 have the fault, on every replicated range whose leader is elected, in both segment formats. The archive engine, ranges with one or two replicas and ranges with a fixed leader are not affected.
+- **It needed this order.** A leader writes a record that no other replica stores. A second leader writes another record at the same offset, on its own disk only. The first leads again, and the producer's resend is acknowledged. Then the first is lost or cut off before any new record is on a majority, and the second leads again. The replicas then discarded the acknowledged record (Raft's figure 8). On a v1 range a consumer could also read such a record without any resend.
+- **What was seen.** It was found in review and reproduced in tests and on real processes. No deployment has reported it. A record that was already discarded is not brought back.
+- **Upgrade every data node that can lead a range.** The fix is the leader's, so a range is exposed while a node on an earlier release leads it.
+- **On v1 ranges (the default) clients may have to wait after two leader changes in a row.** The upgrade notes below say what ends the wait.
+
+**Fix.**
+
+- **A leader vouches only for what no other leader can replace (PR #1142).** It acknowledges and shows a record of an earlier epoch only when no other leader can hold another record at its offset, or when a record of its own epoch is on a majority too. Until then a resend, and reads above the known mark, are refused with an error that clients retry. Through the Kafka gateway a position above the mark gets a retryable error in that time, not "offset out of range".
+- **A new leader of a v1 range tells its followers the committed mark at once**, also when nobody writes. An added replica, or a former leader that was killed, could keep an old mark on a quiet range. A leader also stores the mark when it stops in order, and a candidate ends its promotion round when metadata has granted a newer epoch meanwhile.
+- **Tests.** A new live scenario (38) places the leader changes with SIGKILL, and the promotion crash sweep has a second shape with a crash at every step. With the bug put back, both lose the record and the history checker says so.
+
+**Known open in v0.12.8.** These are not fixed in this release. Each has the workaround that is given here.
+
+- **A replica's lost disk is still covered only in part**, as in v0.12.7. The new fix does not cover it either: after a disk was replaced, or restored from an older copy, an acknowledged record can still be lost. The steps that avoid the loss are on [A replica's disk was lost](operate/lost-replica-disk.md).
+- **After the order of failures above a range can stay without a leader until the first leader returns.** The other two refuse each other. No record is lost by it. In all 15 runs of scenario 38 with the second record, neither of the other two served in the 30 s before the first leader was started again. By reading the code, earlier releases do the same; it was not run on one.
+- **Not tested on real processes:** sets of five replicas. They are covered by the rule's own tests and a model.
+- **Do not put back an older copy of the metadata nodes' directories.** It can lose acknowledged records, and there is no tested procedure for it. One lost voter of three needs no backup.
+- **A crash in the middle of a segment roll can leave a data node that refuses to start**, with "its tail was sealed without a successor", as in earlier releases. The [operator runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) has the steps. The fix (#1081) is on `main` and comes with v0.13.0.
+- **A replica whose epoch history is marked broken still needs `vtopctl node repair`,** and **a v1 follower that already holds a stale producer's record stays behind until it is rebuilt.** Both are as in v0.12.3.
+- **With a SQLite ledger, a check that finds no ledger file reports PASSED.** `vtopctl scrub`, `audit-coverage` and `audit verify` create an empty ledger when the file is not there (a wrong path, or a volume that is not mounted and whose folder can be written), find nothing in it and exit 0. `prune-ledger` creates one too and exits 0. Only a folder that is missing or cannot be written gives an error. The metrics files do not show it: the scrub's says that a run succeeded and, without `--sample`, that a pass is complete, and the coverage audit's says `vtop_coverage_audit_passed 1`. Neither has the number of ledger rows. A scrub with `--cursor-file` also starts its next pass from the first batch. An engine that is started on such an empty ledger reads its file and spool sources again from the beginning, and can archive them a second time; a Kafka source goes on at its consumer group's offset. Until it is fixed, test that the ledger file exists before a scheduled check, and look at the number of ledger rows in its report: `sources.ledger_rows` in the scrub's JSON, `ledger_rows` in the coverage audit's, `rows` (audit records) in that of `audit verify`. With 0 ledger rows, nothing in the ledger was checked. Look at the number each time, because the file that such a run leaves behind passes the first test. PostgreSQL ledgers are not affected: a database without the schema is refused. This comes from reading the code, not from a run. The fix is planned for the next patch release.
+
+**Upgrading from v0.12.7.** Replace the binaries or the image, one data node at a time, in any order. No config key, format, ledger schema, frame, default or feature level changes, and no marker. The image's `latest` tag moves to 0.12.8. From v0.12.6 or earlier, read the notes of every release in between first: v0.12.7 has a step that a PostgreSQL ledger needs before the first start. The Helm chart is 0.7.15: nothing in it changed but the versions.
+
+1. **What ends a wait on a v1 range.** One new record on the range always does. In a set of up to three replicas whose members have not changed since, the return of the node that led in between does too, if that node wrote nothing then. An ordinary failover waits for nothing, unless the new leader's own epoch history does not name the writer of its last record. On a topic nobody writes to, a wait can last until somebody does. A v2 range writes that record itself.
+2. **You can see it.** `vtop_broker_boundary_pending` is 1 while reads wait, the Grafana rule "Promotion boundary stuck" fires after two minutes, and the leader logs a WARN every two minutes that says what ends the wait. The node stays ready, so that the record can reach it.
+3. **A Kafka producer with one request in flight** cannot send the new record that would end the wait. Its send fails at the delivery timeout (2 minutes by default in the Java client) with an unknown outcome. This is from reading, not from a run.
+4. **A quiet v1 range during the roll.** Stop each node in order (SIGTERM) and restart the one that leads last. A plain `helm upgrade` cannot follow that order: a StatefulSet replaces its pods by number, the highest first.
+5. **A former leader whose log is shorter than the mark it stored refuses to start** and says so, as a follower already did.
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.7.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.7 reads everything this release leaves behind. The fault is then back.
 
 ## v0.12.0 and beyond
 
