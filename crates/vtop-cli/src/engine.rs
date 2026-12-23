@@ -9088,6 +9088,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use vtop_core::config::StreamsConfig;
 
+    /// Every source through the same faults, one table.
+    #[cfg(unix)]
+    mod source_matrix;
+
     /// #559: a buffered window spans several reads; its event-time range is
     /// the earliest and latest of theirs, not the first read's start and the
     /// last read's end (producer timestamps arrive out of order).

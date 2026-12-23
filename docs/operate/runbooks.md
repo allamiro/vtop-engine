@@ -283,7 +283,9 @@ archive.
 `vtop_source_replay_refused_total` and logged an ERROR with the path. It did
 not archive anything in place of the missing range.
 
-**What to check.** The ERROR line for the path and range, and
+**What to check.** The ERROR line for the path and the byte the range starts at
+(when it was the re-read that failed, the line has only the path, and the WARN
+line `its range was handed back` before it has the byte), and
 [`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit), which reports
 the hole.
 
