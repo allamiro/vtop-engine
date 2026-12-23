@@ -251,15 +251,20 @@ row. While the topic still retains the offsets, a second engine can read them:
    `auto_offset_reset: latest`. No other source.
 2. Set that group's offset before its first start:
    `kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset FROM_BYTE --execute`.
-3. Run it until its ledger (`vtopctl list-batches`) holds the offsets up to
-   `to_byte` - 1, then stop it for good. What it read beyond them is archived
-   twice.
+3. Run it until the group's committed offset for the partition
+   (`kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --describe`)
+   is `to_byte` or higher, then stop it for good. An engine commits an offset
+   only once the records below it are archived and verified. What it read from
+   `to_byte` on is archived twice.
 
 The first engine need not wait for this. It works because an engine takes a
 partition's position from the ledger rows of its own `consumer_group`, and
-without any from the group's committed offset. That was read in the code; the
-procedure has not been run. Offsets the topic no longer retains cannot be
-recovered from Kafka.
+without any from the group's committed offset. The steps were
+[run](https://github.com/allamiro/vtop-engine/actions/runs/51199628808) against
+Kafka 3.7.2 and 4.4.0. The first engine's ledger was changed by hand so that it
+skipped 120 offsets; the second engine archived each of them once, and no record
+of the topic was missing. Offsets the topic no longer retains cannot be recovered
+from Kafka.
 
 **On a release to v0.12.6, after a step back:** do not restart the engine until
 the clock has passed the time it showed before the step and each source has
