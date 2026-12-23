@@ -506,39 +506,97 @@ partitions. A file that is replaced or cut short has its own handling
 ([VtopSourceReplayRefused](#vtopsourcereplayrefused)).
 
 **What the engine already did.** It counted the event, wrote a WARN line that
-names the topic, and went on. It does not move its position by itself. What
-happens then depends on how long the new log is when the engine next reads it:
+names the topic, and asked the broker for the topic's id. What it did next is in
+the log:
 
-- shorter than the old position: Kafka answers out of range, `auto_offset_reset`
-  applies, and with `earliest` (the default) the new topic is read from its start;
-- as long as the old position or longer: the engine goes on at the old position,
-  and the records below it are skipped without an error. A producer that goes on
-  writing while the topic is recreated is enough for that.
+- `the kafka topic ... was deleted and recreated (its id changed)`: it dropped its
+  positions in the old topic, waited five seconds for the brokers to agree, and
+  reads the new topic from its beginning. It does so with either
+  `auto_offset_reset`. Records it had read before it found the change can be in the
+  archive twice. **There is nothing to do.** A topic recreated while the engine was
+  stopped is found at the start, and the line then says `was deleted and recreated
+  since the engine last committed these partitions`; the counter does not rise for
+  that.
+- `the log of this kafka partition ends below where the ledger has it committed`: the
+  same, found at a start by the length of the log, when the consumer group has no
+  offset for the partition. The partition is read from its beginning. **There is
+  nothing to do.**
+- `the brokers do not agree on the id of the kafka topic`: some brokers still
+  named an older topic, usually because the topic was recreated twice within
+  seconds. The engine reads the whole topic from its beginning again, so its
+  records can be in the archive twice. Nothing is skipped. If the line comes
+  again, look for a broker that has lost contact with its controller. Each
+  repetition takes twice as long as the one before, so there are at most 8 in a
+  day while the engine runs. After a day without such an answer the count begins
+  again. It also begins again when the engine restarts, and a restart can itself
+  bring one more full read, which the log then calls an ordinary recreation.
+- `a broker names an id of the kafka topic ... that the engine takes for an older
+  topic's`: the sign before the line above. The engine goes on with the id it has,
+  and nothing is read again yet. It takes the other id only when that is given
+  `answers_needed` times in a row, a minute apart. Look for a broker that has lost
+  contact with its controller.
+- no such line within a minute or two: the topic kept its id, so its log was cut
+  short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
+  that may not describe the topic; a WARN line `could not ask the broker for topic
+  ids` says so when the request fails). The engine keeps its position. If the new log is shorter
+  than that, Kafka answers out of range and `auto_offset_reset` applies. If it is
+  as long or longer, **the records below the position are skipped without an
+  error**.
 
-The alert cannot tell the two apart.
+Releases up to v0.12.12 never moved the position, whatever the broker said. A
+ledger can still hold such a gap. This release names it at every start, in a WARN
+line: `records of the kafka topic ... are probably missing from the archive`, with
+each partition and range.
 
-Recreating a topic while the engine is stopped is safe with `earliest`: Kafka
-deletes the group's offsets with the topic, and the engine starts at the
-beginning. With `auto_offset_reset: latest` it starts at the end and skips what
-was written before its start. The counter does not rise then, so this alert does
-not fire. The start logs a WARN line, `the ledger holds committed ranges for this
-partition, but of another topic id`.
+**What to check.** Only when the engine did not say that the id changed, or when it
+says that records are probably missing. For each partition of the topic, look at the
+first object or manifest archived after the topic was recreated. Its name has the
+partition and the first and last offset (`-p0-20-29-`). If it starts at the first
+offset of the new topic, usually 0, nothing was skipped. If it starts higher, the
+records before it are not in the archive. Write down each such partition and that
+offset (20 here): step 2 needs them. `kafka-get-offsets.sh --bootstrap-server BROKER
+--topic TOPIC --time earliest` prints the first offsets.
 
-**What to check.** Whether records were skipped. For each partition of the topic,
-look at the first object or manifest archived after the topic was recreated. Its
-name has the partition and the first and last offset (`-p0-20-29-`). If it starts
-at the first offset of the new topic, usually 0, nothing was skipped. If it starts
-higher, the records before it are not in the archive. Write down each such
-partition and that offset (20 here): step 2 needs them. `kafka-get-offsets.sh
---bootstrap-server BROKER --topic TOPIC --time earliest` prints the first offsets.
+`vtopctl audit-coverage` judges the old topic and the new one apart, by their ids. It
+fails with a `hole` line where the new topic's ranges begin exactly where the old
+one's end. Where they begin elsewhere above 0 it says `part` and `not judged`,
+because retention can have removed the first records before they were read. It cannot
+tell the topics apart in ranges that were recorded without an id.
 
-Two things that look like a check or a remedy are neither:
+A `hole` with `failed and never re-archived` under the old topic's id is something
+else: a batch that was read, but not archived, before the engine found the change. An
+ERROR line at the time names it. There are two cases, and the ledger cannot tell them
+apart:
 
-- `vtopctl audit-coverage` passes. It counts both topics as one partition, so the
-  old topic's ranges cover the gap.
-- A restart does not read the records again, with `auto_offset_reset: earliest`
-  either. The engine continues after what it has committed. Some of its own log
-  lines advise this restart.
+- it was read from the old topic: its records went with that topic;
+- it was read from the new topic in the minute before the change was found, and still
+  has the old id: the engine read those records again from the new topic's beginning,
+  so they are archived, under the new id.
+
+Either way there is nothing left to read again. The line stays in the audit, which
+fails because of it from then on. Keep a note of it.
+
+A restart does not read skipped records again. The engine continues after what it
+has committed.
+
+**Another Kafka cluster under the same ledger.** A topic has another id on every
+cluster. If the engine is pointed at a mirror, or at a cluster restored from a copy,
+with the ledger and the consumer group it had, it takes every topic for a recreated
+one. It then reads all of them from their beginning, whatever offsets the group has
+there, also offsets that were set by hand. Nothing is lost, but everything the new
+cluster holds is archived again. To go on at a chosen offset instead, before the move:
+
+1. Let the engine archive what is left on the old cluster, and stop it.
+2. Give `sources.kafka.consumer_group` a name that was never used.
+3. Set that group's offsets on the new cluster:
+   `kafka-consumer-groups.sh --bootstrap-server NEW_BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset OFFSET --execute`,
+   for each partition. One without an offset follows `auto_offset_reset`. A mirror
+   can number its records differently from the original, so look the offsets up on
+   the new cluster.
+4. Start the engine with the new configuration.
+
+These steps follow from how the engine picks a position. They were not tried with
+two clusters.
 
 **What to do.** If records were skipped, read the new topic once more with a second
 engine, before the topic's own retention removes them. The first engine can go on
@@ -580,6 +638,11 @@ running.
 Records that were not skipped are then in the archive twice. Do not delete objects
 as duplicates: both ledgers can name the same one.
 
+The first ledger does not learn of the second read. Its WARN line at every start and
+its failed coverage audit stay, and there is no setting that marks the gap as dealt
+with. Note the topic, the partitions and the ranges where whoever reads those checks
+will find them, and compare with that note: another range is a new finding.
+
 This was tried with Kafka 4.3.1, SQLite ledgers and the local directory backend, on
 topics with [one](https://github.com/allamiro/vtop-engine/actions/runs/51396315247)
 and [three](https://github.com/allamiro/vtop-engine/actions/runs/51403861677)
@@ -591,8 +654,8 @@ in the archive: keep it as it is. New records at offsets the engine had already
 read can be missing there too. The steps above were tried for a recreated topic
 only.
 
-**When it is safe to ignore.** When the first range of the new topic starts at its
-beginning. A topic that lists no partitions for a moment and then the same ones,
+**When it is safe to ignore.** When the engine said that the id changed, or when the
+first range of the new topic starts at its beginning. A topic that lists no partitions for a moment and then the same ones,
 for example while brokers restart, is counted too: if the topic's id did not change
 and no partition's end fell, nothing happened.
 

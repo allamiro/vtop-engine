@@ -52,11 +52,14 @@ For each source unit (a Kafka topic-partition under one consumer group, or a
 file or spool file at one inode), committed ranges must tile. A range that
 failed and was never archived again, or a gap in a file's bytes, is lost data.
 Ranges above the last commit are pending, not holes, and overlaps are counted
-as duplicates. A Kafka topic that was deleted and recreated counts as one unit
-with the old one, so ranges of the old topic can cover a gap in the new one
-([VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated)). What it can and
-cannot judge, including file rotation and
-replaced files, is in
+as duplicates. A Kafka topic that was deleted and recreated is a unit of its own,
+named with its topic id: ranges of the old topic do not cover a gap in the new one.
+If the new topic's ranges begin exactly where the old one's end, its first records
+were skipped, and the audit fails; that entry stays after the records are read with
+a second engine ([VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated)). If
+they begin elsewhere above offset 0, the unit is `part`: its start is not judged, and
+that alone does not fail the audit. What the audit can and cannot judge, including
+file rotation and replaced files, is in
 [Production HA §6.6](../PRODUCTION_HA.md#66-ledger-retention--pruning-implemented--incremental-delete-128).
 
 ### Beside a running engine

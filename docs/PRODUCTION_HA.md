@@ -607,6 +607,9 @@ ranges tile:
   contiguous, e.g. the #558 rotation shape), and is reported but not failed
   for Kafka (compaction and transaction markers occupy offsets with no
   records);
+- a Kafka topic that was deleted and recreated is judged once per topic id; a new
+  topic whose ranges begin exactly where the old one's end, above offset 0, was
+  not read from its beginning, which is a finding;
 - ranges above the last committed point, and VERIFIED ranges held back from
   committing, are pending, not holes;
 - overlapping commits are counted as duplicates (expected under

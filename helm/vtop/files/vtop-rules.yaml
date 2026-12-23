@@ -363,12 +363,12 @@ groups:
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors"
 
       # A Kafka topic deleted and recreated, or a log cut short, under a
-      # running engine (#675). Kafka only. If the new log is past the old
-      # position when the engine next reads it, the records below are skipped
-      # without an error, and nothing reads them later: a restart goes on
-      # after what was committed, and audit-coverage does not show the gap.
-      # Only a second read, before the topic's retention, brings them in,
-      # hence a page. The counter is not primed, so the second branch catches
+      # running engine (#675). Kafka only. A topic whose id changed is read
+      # from its beginning. A log that was cut short keeps its id, and a broker
+      # can give no id: if the new log is then past the old position, the
+      # records below are skipped without an error, and nothing reads them
+      # later. Only a second read, before the topic's retention, brings them
+      # in, hence a page. The counter is not primed, so the second branch catches
       # its first event.
       - alert: VtopKafkaTopicRecreated
         expr: |
@@ -379,7 +379,7 @@ groups:
           severity: page
         annotations:
           summary: "A Kafka topic {{ $labels.instance }} reads was recreated or its log was cut short"
-          description: "The topic was deleted and recreated, or an unclean leader election cut its log. If the new log was already past the engine's old position when the engine next read it, the records below that position were skipped without an error. A restart does not bring them in, and vtopctl audit-coverage does not show the gap. The WARN line names the topic. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them."
+          description: "The topic was deleted and recreated, or an unclean leader election cut its log. The WARN lines name the topic. If one says that its id changed, the engine reads the new topic from its beginning and there is nothing to do. If none does, and the new log was already past the engine's old position, the records below that position were skipped without an error, and a restart does not bring them in. The runbook says how to see whether records were skipped, and how to read the topic again with a second engine and a new consumer group, before its retention removes them."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicrecreated"
 
       # A replay on a backend that cannot report an absent key (awscli, minio,
