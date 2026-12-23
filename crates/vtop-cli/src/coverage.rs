@@ -10,7 +10,8 @@
 //!
 //! The audit reads the ledger (and, for rows pruned since, the digests the
 //! prune wrote before deleting them), groups committed ranges by SOURCE UNIT
-//! (one Kafka topic-partition under one consumer group, one file or spool
+//! (one Kafka topic-partition under one consumer group and, once the topic was
+//! deleted and recreated, one incarnation of it; one file or spool
 //! file at one inode - and, within that, one content generation) and
 //! reports per unit:
 //!
@@ -41,6 +42,12 @@
 //!   never a delete. An object whose ledger row a power loss rolled back is
 //!   in no row, so this cannot find it.
 //!
+//! - **recreated topics**: a topic's new incarnation begins at offset 0, so
+//!   one whose first committed range begins higher is not passed. Where the
+//!   old incarnation ended exactly there, the engine went on at its old
+//!   position and skipped what is below: a finding. Elsewhere it is said that
+//!   the start is not judged, since retention leaves the same shape.
+//!
 //! What it cannot see: anything before a unit's first committed range (a
 //! tail started mid-file, a group that began at a later offset, history
 //! pruned without a digest), and whether an object the ledger names still
@@ -65,6 +72,14 @@ pub enum Unit {
         topic: String,
         partition: i32,
         consumer_group: String,
+        /// Which incarnation of the topic, when the ledger holds ranges of
+        /// more than one: a topic deleted and created again keeps its name
+        /// and numbers its offsets from zero, so the old topic's ranges
+        /// would cover what is missing of the new one. A row without an id
+        /// counts to the incarnation read when it was created. Absent for a
+        /// topic with one incarnation.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        topic_id: Option<String>,
     },
     File {
         path: String,
@@ -108,7 +123,8 @@ impl Unit {
         !matches!(self, Unit::Kafka { .. })
     }
 
-    /// The same file or spool at another content generation; Kafka as is.
+    /// The same file or spool at another content generation; Kafka as is
+    /// ([`Unit::of_topic_id`]).
     fn at_generation(self, generation: u32) -> Unit {
         match self {
             Unit::File { path, inode, .. } => Unit::File {
@@ -132,6 +148,14 @@ impl Unit {
         }
     }
 
+    /// The same Kafka partition in the incarnation `id` of its topic.
+    fn of_topic_id(mut self, id: Option<String>) -> Unit {
+        if let Unit::Kafka { topic_id, .. } = &mut self {
+            *topic_id = id;
+        }
+        self
+    }
+
     /// A file or spool row without an inode (a legacy marker, or a platform
     /// without inodes) cannot be told from another file that lived at the
     /// same path, so ranges from different files would be judged as one
@@ -152,7 +176,14 @@ impl std::fmt::Display for Unit {
                 topic,
                 partition,
                 consumer_group,
-            } => write!(f, "kafka {topic}[{partition}] group {consumer_group}"),
+                topic_id,
+            } => {
+                write!(f, "kafka {topic}[{partition}] group {consumer_group}")?;
+                match topic_id {
+                    Some(id) => write!(f, " (topic id {id})"),
+                    None => Ok(()),
+                }
+            }
             Unit::File {
                 path,
                 inode: i,
@@ -251,6 +282,7 @@ pub fn unit_ranges(record: &BatchRecord) -> Vec<(Unit, u64, u64)> {
                     topic: topic.clone(),
                     partition: *partition,
                     consumer_group: consumer_group.clone(),
+                    topic_id: None,
                 },
                 start,
                 end,
@@ -550,6 +582,12 @@ pub struct UnitReport {
     /// read (see [`rotation_unproven`]). Reported, never a finding - a window
     /// that simply read the new file more than once looks the same.
     pub unproven: Vec<Hole>,
+    /// The offsets below the first committed one of a recreated Kafka topic,
+    /// when that is exactly where the topic's earlier incarnation was
+    /// committed to: a release that did not start the new topic from its
+    /// beginning went on there. A finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recreated_hole: Option<Hole>,
     /// Bytes/offsets archived more than once.
     pub duplicated: u64,
     /// Why the unit was not judged (its holes are then not looked for), or
@@ -559,10 +597,12 @@ pub struct UnitReport {
 
 impl UnitReport {
     /// Whether this unit shows lost data: a failed range never re-archived,
-    /// or (for contiguous sources) a stretch nothing archived.
+    /// (for contiguous sources) a stretch nothing archived, or the start of a
+    /// recreated Kafka topic.
     pub fn has_findings(&self) -> bool {
         self.not_judged.is_none()
             && (!self.failed_holes.is_empty()
+                || self.recreated_hole.is_some()
                 || (self.unit.contiguous() && !self.unexplained_holes.is_empty()))
     }
 }
@@ -591,10 +631,24 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
     let mut generations = Generations::default();
     let mut units: BTreeMap<Unit, Vec<Row>> = BTreeMap::new();
     let mut unproven: BTreeMap<Unit, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut partitions: BTreeMap<Unit, Incarnations> = BTreeMap::new();
     for record in &records {
         for (unit, start, end) in unit_ranges(record) {
             if end <= start {
                 continue; // an empty read covers nothing
+            }
+            let row = Row {
+                batch_id: record.batch_id.clone(),
+                state: record.state,
+                start,
+                end,
+            };
+            if !unit.contiguous() {
+                partitions
+                    .entry(unit)
+                    .or_default()
+                    .place(topic_id(record), row);
+                continue;
             }
             let (size, content) = observed(record, &unit);
             let unit = generations.place(unit, size, content, end);
@@ -606,12 +660,7 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
             if unit.generation() > 0 && start > 0 && !units.contains_key(&unit) {
                 unproven.entry(unit.clone()).or_default().push((0, start));
             }
-            units.entry(unit).or_default().push(Row {
-                batch_id: record.batch_id.clone(),
-                state: record.state,
-                start,
-                end,
-            });
+            units.entry(unit).or_default().push(row);
         }
         if record.state == BatchState::SourceCommitted {
             for (unit, start, end) in rotation_unproven(record) {
@@ -624,15 +673,85 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
             }
         }
     }
+    // Kafka partitions first, as the units sort.
+    let mut reports: Vec<UnitReport> = partitions
+        .into_iter()
+        .flat_map(|(unit, incarnations)| audit_incarnations(&unit, incarnations))
+        .collect();
     let all: std::collections::BTreeSet<Unit> =
         units.keys().chain(unproven.keys()).cloned().collect();
-    all.into_iter()
-        .filter_map(|unit| {
-            let rows = units.remove(&unit).unwrap_or_default();
-            let stretches = unproven.remove(&unit).unwrap_or_default();
-            audit_unit(unit, rows, &stretches)
-        })
-        .collect()
+    reports.extend(all.into_iter().filter_map(|unit| {
+        let rows = units.remove(&unit).unwrap_or_default();
+        let stretches = unproven.remove(&unit).unwrap_or_default();
+        audit_unit(unit, rows, &stretches)
+    }));
+    reports
+}
+
+/// The rows of a Kafka partition by the incarnation of the topic they were
+/// read from, in the order of their first rows.
+#[derive(Default)]
+struct Incarnations {
+    /// Each one's topic id; none when no row records one.
+    ids: Vec<String>,
+    rows: BTreeMap<usize, Vec<Row>>,
+    current: usize,
+}
+
+impl Incarnations {
+    /// Add a row, given those created before it. A row without an id (written
+    /// before ids were recorded, or while the broker did not give one) counts
+    /// to the incarnation read then.
+    fn place(&mut self, topic_id: Option<&str>, row: Row) {
+        if let Some(id) = topic_id {
+            self.current = match self.ids.iter().position(|known| known == id) {
+                Some(known) => known,
+                None => {
+                    self.ids.push(id.to_owned());
+                    self.ids.len() - 1
+                }
+            };
+        }
+        self.rows.entry(self.current).or_default().push(row);
+    }
+}
+
+/// The id of the topic a row was read from, if it records one.
+fn topic_id(record: &BatchRecord) -> Option<&str> {
+    match &record.progress_end {
+        ProgressMarker::Kafka { topic_id, .. } => topic_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// Judge each incarnation of a recreated topic's partition by itself, and
+/// where it begins: the offsets of a new topic begin at 0, and a release that
+/// did not start it there went on where it stood in the old one.
+fn audit_incarnations(unit: &Unit, found: Incarnations) -> Vec<UnitReport> {
+    let Incarnations { ids, rows, .. } = found;
+    let recreated = ids.len() > 1;
+    let mut reports: Vec<UnitReport> = Vec::new();
+    for (number, rows) in rows {
+        let begins = rows.iter().map(|row| row.start).min().unwrap_or(0);
+        let id = recreated.then(|| ids[number].clone());
+        let Some(mut report) = audit_unit(unit.clone().of_topic_id(id), rows, &[]) else {
+            continue;
+        };
+        if number > 0 && begins > 0 {
+            let start = Hole {
+                start: 0,
+                end: begins,
+                failed_batches: Vec::new(),
+            };
+            if reports.iter().any(|old| old.committed_through == begins) {
+                report.recreated_hole = Some(start);
+            } else {
+                report.unproven.push(start);
+            }
+        }
+        reports.push(report);
+    }
+    reports
 }
 
 /// Rows merged into disjoint spans, sorted, each with the rows it came from.
@@ -698,6 +817,9 @@ fn handed_back(state: BatchState) -> bool {
 
 /// `None` for a unit with no committed range: there is nothing to tile, and
 /// whatever is pending there will be read from the source's own position.
+///
+/// `unproven` are stretches of a file or spool; a Kafka unit has none here
+/// (see [`Unit::Kafka`] and [`audit_incarnations`]).
 fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<UnitReport> {
     let committed = spans(
         rows.iter()
@@ -718,6 +840,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
             unexplained_holes: Vec::new(),
             pending: Vec::new(),
             unproven: Vec::new(),
+            recreated_hole: None,
             duplicated: 0,
             not_judged: None,
             unit,
@@ -759,6 +882,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         unexplained_holes: Vec::new(),
         pending: Vec::new(),
         unproven: Vec::new(),
+        recreated_hole: None,
         duplicated,
         not_judged: None,
         unit,
@@ -1443,9 +1567,12 @@ impl AuditReport {
             }
         };
         for unit in &self.units {
+            let recreated = matches!(unit.unit, Unit::Kafka { .. }) && !unit.unproven.is_empty();
             let verdict = match (unit.not_judged, unit.has_findings()) {
                 (Some(_), _) => "skip",
                 (None, true) => "FAIL",
+                // The start of a recreated topic is not judged.
+                (None, false) if recreated => "part",
                 (None, false) => "ok",
             };
             out.push(format!(
@@ -1475,7 +1602,26 @@ impl AuditReport {
                 };
                 out.push(format!("     gap [{}, {}): {why}", hole.start, hole.end));
             }
-            for hole in &unit.unproven {
+            if let Some(hole) = &unit.recreated_hole {
+                out.push(format!(
+                    "     hole [{}, {}): the topic was deleted and recreated, and nothing of the \
+                     new one is recorded below the offset the old one had reached. Its records \
+                     there are missing, or are recorded under the old topic id. Read the topic \
+                     once with a second engine while it still holds them (runbook \
+                     VtopKafkaTopicRecreated). This entry stays after that: the second engine has \
+                     its own ledger, so audit that one too",
+                    hole.start, hole.end
+                ));
+            }
+            for hole in unit.unproven.iter().filter(|_| recreated) {
+                out.push(format!(
+                    "     not judged [{}, {}): the topic was deleted and recreated, and the \
+                     ledger does not say whether the new one had records there (retention may \
+                     have removed them before they were read)",
+                    hole.start, hole.end
+                ));
+            }
+            for hole in unit.unproven.iter().filter(|_| !recreated) {
                 out.push(format!(
                     "     unproven [{}, {}): a stretch a window spanning a rotation may have \
                      read; the ledger does not record whether it did (a skip by a release \
@@ -2273,6 +2419,125 @@ mod tests {
                 failed_batches: vec!["lost".into()]
             }]
         );
+    }
+
+    /// A committed range of topic `t` read under topic id `id`, `minute`
+    /// minutes into the ledger.
+    fn of_topic(id: Option<&str>, minute: u32, start: i64, end: i64) -> BatchRecord {
+        let marker = |end_offset: i64| ProgressMarker::Kafka {
+            topic: "t".into(),
+            partition: 0,
+            start_offset: start,
+            end_offset,
+            consumer_group: "g".into(),
+            topic_id: id.map(str::to_owned),
+        };
+        let name = format!("{}-{minute}", id.unwrap_or("none"));
+        BatchRecord {
+            created_at: format!("2030-01-01T00:{minute:02}:00Z"),
+            ..row(&name, Committed, marker(start), marker(end))
+        }
+    }
+
+    fn printed(units: &[UnitReport]) -> String {
+        AuditReport {
+            units: units.to_vec(),
+            ledger_rows: 1,
+            digest_rows: 0,
+            digest_files: 0,
+            storage: None,
+            orphans: OrphanReport::default(),
+        }
+        .lines()
+        .join("\n")
+    }
+
+    /// A topic deleted and recreated while an older release ran: the old
+    /// topic's ranges covered the offsets the new one was never read at, and
+    /// the partition passed as one tiled range.
+    #[test]
+    fn a_recreated_topic_read_on_at_the_old_position_is_a_finding() {
+        let units = audit([
+            of_topic(Some("old"), 1, 0, 59),
+            of_topic(Some("new"), 2, 60, 79),
+        ]);
+        assert_eq!(units.len(), 2, "one unit per topic id: {units:?}");
+        assert!(!units[0].has_findings(), "{units:?}");
+        assert_eq!(
+            units[1].recreated_hole,
+            Some(Hole {
+                start: 0,
+                end: 60,
+                failed_batches: vec![]
+            })
+        );
+        assert!(units[1].has_findings());
+        let text = printed(&units);
+        for said in ["FAIL", "topic id new", "[0, 60)", "stays after"] {
+            assert!(text.contains(said), "{said} in {text}");
+        }
+    }
+
+    /// Where the new topic begins says nothing if it is not where the old one
+    /// ended: said, and neither passed nor failed.
+    #[test]
+    fn a_recreated_topic_that_begins_elsewhere_is_not_judged_there() {
+        let units = audit([
+            of_topic(Some("old"), 1, 0, 59),
+            of_topic(Some("new"), 2, 70, 79),
+        ]);
+        assert!(!units[1].has_findings(), "{units:?}");
+        assert_eq!(units[1].unproven.len(), 1);
+        let text = printed(&units);
+        assert!(
+            text.contains("part") && text.contains("not judged [0, 70)"),
+            "{text}"
+        );
+    }
+
+    /// Read from its beginning, a recreated topic passes, and what is missing
+    /// in one of the two is not covered by the other.
+    #[test]
+    fn each_topic_id_is_audited_by_itself() {
+        let units = audit([
+            of_topic(Some("old"), 1, 0, 59),
+            of_topic(Some("new"), 2, 0, 9),
+            of_topic(Some("new"), 3, 30, 79),
+        ]);
+        assert!(units.iter().all(|u| !u.has_findings()), "{units:?}");
+        assert_eq!(units[0].unexplained_holes, vec![]);
+        assert_eq!(units[1].unexplained_holes.len(), 1);
+        assert_eq!(units[1].unproven, vec![]);
+        assert_eq!(units[1].duplicated, 0, "{units:?}");
+    }
+
+    /// Rows without an id, from an older release or while the broker gave
+    /// none, belong to the topic read at that time. With one id in the ledger
+    /// the partition is one unit without an id, as before.
+    #[test]
+    fn rows_without_a_topic_id_belong_to_the_topic_read_then() {
+        let units = audit([
+            of_topic(None, 1, 0, 9),
+            of_topic(Some("one"), 2, 10, 19),
+            of_topic(None, 3, 20, 29),
+        ]);
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0].unexplained_holes, vec![]);
+        let json = serde_json::to_string(&units[0]).unwrap();
+        assert!(!json.contains("topic_id"), "{json}");
+        assert!(!json.contains("recreated_hole"), "{json}");
+
+        let units = audit([
+            of_topic(None, 1, 0, 9),
+            of_topic(Some("old"), 2, 10, 19),
+            of_topic(Some("new"), 3, 0, 9),
+            of_topic(None, 4, 10, 19),
+        ]);
+        assert_eq!(units.len(), 2, "{units:?}");
+        for unit in &units {
+            assert_eq!(unit.committed_through, 20, "{units:?}");
+            assert_eq!(unit.duplicated, 0, "{units:?}");
+        }
     }
 
     /// #567: SUPERSEDED says the source committed past a range, not that a
