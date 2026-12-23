@@ -11,11 +11,14 @@ outcomes the page promises:
    page the page says it writes, and a second regeneration changes nothing (the CI drift check);
 2. a second run of a kind that keeps the default paths is refused, and a `report.json` in it puts its page and
    images beside the first one's (the laptop's committed run stays; the AWS run is added);
-3. a run that takes the default paths instead replaces the committed one's output in place.
+3. a run that takes the default paths instead replaces the committed one's output in place;
+4. a later comparison run that names an earlier one in `supersedes` takes over its page and its place on the
+   summary, and a run of another profile keeps to its own page.
 
 The tests share one scratch repository and run in the order written: each starts from what the one before left.
 It needs the pinned plotting stack (CI's `benchmark-charts` job), and skips without it.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -178,4 +181,53 @@ def test_a_run_that_keeps_the_default_paths_replaces_the_committed_one_in_place(
     assert code == 0, err
     assert os.path.isfile(os.path.join(lab, "docs", "benchmarks", "kafka-comparison.md"))
     commit(lab, "its reports, if they changed") if drift(lab) else None
+    assert regenerate(lab) == (0, "") and drift(lab) == []
+
+
+def later_run(lab, kind, source, run_id, plan_name="full", **report):
+    """A made-up later run of a kind: the kind's fixture, dated after the committed ones."""
+    run = place(lab, kind, source.write_run(os.path.join(lab, ".git", "made-up"), run_id, plan_name=plan_name), run_id)
+    path = os.path.join(run, "environment.json")
+    with open(path) as handle:
+        env = json.load(handle)
+    env["started_at"] = "2026-12-23T00:00:00+00:00"
+    with open(path, "w") as handle:
+        json.dump(env, handle, indent=2, sort_keys=True)
+    if report:
+        with open(os.path.join(run, "report.json"), "w") as handle:
+            json.dump(report, handle)
+    return run
+
+
+def test_a_later_comparison_run_that_measured_the_same_cells_takes_over_the_page_and_the_summary(lab):
+    later = later_run(lab, "spool", spool_fixture, "spool-full-v0127")
+    commit(lab, "a later run of the same cells")
+    code, err = regenerate(lab)
+    assert code == 2 and "two runs write the same file" in err
+    with open(os.path.join(later, "report.json"), "w") as handle:
+        json.dump({"supersedes": "spool-full-v0110"}, handle)
+    commit(lab, "it replaces the earlier run")
+    code, err = regenerate(lab)
+    assert code == 0, err
+    for name in ("spool-comparison.md", "comparison-summary.md"):
+        with open(os.path.join(lab, "docs", "benchmarks", name)) as handle:
+            page = handle.read()
+        assert "spool-full-v0127" in page and "spool-full-v0110" not in page, name
+    commit(lab, "its reports")
+    assert regenerate(lab) == (0, "") and drift(lab) == []
+
+
+def test_a_comparison_run_in_another_profile_has_its_page_and_is_named_on_the_summary(lab):
+    # Without this rule the summary refuses the whole regeneration: the full run measured verify-fault too.
+    later_run(lab, "archive", archive_fixture, "archive-readback-v0127", plan_name="verify-readback",
+              doc="docs/benchmarks/archive-comparison-readback.md", img_dir="docs/benchmarks/archive/img/readback")
+    commit(lab, "a run of the read-back profile")
+    code, err = regenerate(lab)
+    assert code == 0, err
+    with open(os.path.join(lab, "docs", "benchmarks", "comparison-summary.md")) as handle:
+        page = handle.read()
+    assert "- `archive-readback-v0127` ran VTOP in `verify-readback`: [full report](archive-comparison-readback.md)." \
+        in page
+    assert "Source: `archive-readback-v0127`" not in page and "Source: `archive-v0110`" in page
+    commit(lab, "its reports")
     assert regenerate(lab) == (0, "") and drift(lab) == []

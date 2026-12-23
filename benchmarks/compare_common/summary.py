@@ -23,7 +23,12 @@ and the rotation cells as runs of their own) is drawn from all of them. Each
 chart takes its rows from every run that measured one of its cells, names each
 of those runs as a source, and refuses (exit 2) two runs that both measured
 the same cell, since their repetitions are not one sample. One run committed
-under two directories (the same run id) is one run, drawn once.
+under two directories (the same run id) is one run, drawn once. A run that a
+newer one supersedes (`regenerate.py`) is not drawn.
+
+A chart holds one profile per product, the first the kind lists. A run whose
+plan puts another one first (VTOP `verify-readback`) is not drawn here: the page
+names it, with that reason and the link to its own page.
 
 It works with nothing measured, with some kinds measured and with all of them:
 a kind with no committed run is "not measured yet" in every one of its cells,
@@ -394,6 +399,11 @@ def distinct_runs(kind: str, loaded: Sequence[Measured]) -> list[Measured]:
     return out
 
 
+def other_profiles(m: Measured) -> list[tuple[str, str]]:
+    """(system, primary profile) where the run's is not the first the kind lists for the system."""
+    return [(s, m.profiles[s]) for s in m.systems if m.profiles[s] != m.spec.kind.profiles[s][0]]
+
+
 def kind_page(kind: str, run_dir: str | None = None) -> str:
     """The page that holds a run's full report, relative to the summary: the kind's default page, or the page the
     run's `report.json` names (a split plan's runs each write their own, see run_outputs.py)."""
@@ -429,8 +439,11 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
     img_dir = img_dir or os.path.join(repo, IMG_REL)
     doc_dir = os.path.dirname(doc_path)
     dirs = {kind: [runs[kind]] if isinstance(runs[kind], str) else list(runs[kind]) for kind in runs}
-    measured = {kind: distinct_runs(kind, [load(kind, run_dir, reg) for run_dir in dirs[kind]])
-                for kind in KIND_ORDER if dirs.get(kind)}
+    committed = {kind: distinct_runs(kind, [load(kind, run_dir, reg) for run_dir in dirs[kind]])
+                 for kind in KIND_ORDER if dirs.get(kind)}
+    aside = [m for kind_runs in committed.values() for m in kind_runs if other_profiles(m)]
+    measured = {kind: drawn for kind, kind_runs in committed.items()
+                if (drawn := [m for m in kind_runs if not other_profiles(m)])}
     sources = {chart.name: chart_runs(chart, measured[chart.kind])
                for case in USE_CASES for chart in case.charts if chart.kind in measured}
     drawn_from = {chart.name: combine(chart, sources[chart.name])
@@ -493,6 +506,7 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
         "",
         _status_table(measured, doc_dir, reg),
         "",
+        *_aside_lines(aside),
         "## Where VTOP is behind, level and ahead",
         "",
         *_standing_section(scores_by_case, measured),
@@ -546,6 +560,16 @@ def _status_table(measured: Mapping[str, Sequence[Measured]], doc_dir: str, reg:
                          str(m.env["plan"].get("name")), m.env["started_at"][:10],
                          f"[full report]({kind_page(kind, m.run_dir)})"])
     return link_table(["comparison", "use cases", "run", "host class", "plan", "date", "page"], body)
+
+
+def _aside_lines(aside: Sequence[Measured]) -> list[str]:
+    if not aside:
+        return []
+    lines = ["Committed and not drawn on this page, because a chart here holds one profile per product:", ""]
+    for m in aside:
+        ran = ", ".join(f"{m.names[s]} in `{profile}`" for s, profile in other_profiles(m))
+        lines.append(f"- `{m.env['run_id']}` ran {ran}: [full report]({kind_page(m.name, m.run_dir)}).")
+    return [*lines, ""]
 
 
 def _standing_section(scores_by_case: Mapping[str, Mapping[str, list[creport.Score]]],
@@ -613,13 +637,16 @@ def _run_limits(measured: Mapping[str, Sequence[Measured]]) -> list[str]:
 
 
 def committed_runs_by_kind(repo: str = REPO) -> dict[str, list[str]]:
-    """{kind: its committed runs, sorted}: a plan split over several runs is drawn from all of them (each run
+    """{kind: its current committed runs, sorted}: a plan split over several runs is drawn from all of them (each run
     writes its own page, see run_outputs.py)."""
     from compare_common import regenerate
 
     out = {}
     for kind in KIND_ORDER:
-        found = regenerate.committed_runs(kind, repo)
+        try:
+            found = regenerate.current_runs(kind, repo)
+        except regenerate.kr.Refused as exc:
+            raise schema.RunRefused(str(exc)) from exc
         if found:
             out[kind] = list(found)
     return out
