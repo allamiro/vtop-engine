@@ -1,0 +1,129 @@
+name: spool pass checks (throwaway)
+'on':
+  push:
+    branches:
+    - bench/736-try-spool-checks
+    - bench/736-try-spool-main-checks
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  actions: read
+jobs:
+  claims:
+    name: naming + substantiation + format registry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: The real workflows
+      run: rm -f .github/workflows/* && git checkout HEAD^ -- .github/workflows && ls .github/workflows
+    - name: naming check (no commercial mark outside the prior-art files)
+      run: bash scripts/check-naming.sh
+    - name: substantiation lint (every measurement row carries its conditions)
+      run: bash scripts/check-egress-claims.sh
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - name: Install the pinned PyYAML
+      run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+    - name: the registry check can fail for each drift it exists to catch
+      run: python -m unittest discover -s scripts/compat/tests -p 'test_format_registry.py' -v
+    - name: format registry (every magic and version constant has an entry; golden files locked; frozen formats unchanged)
+      run: python scripts/check-format-registry.py --base 4b38c76f
+    - name: the upgrade job fetches the tag scenario 22 reads
+      run: python -m unittest discover -s scripts/compat/tests -p 'test_upgrade_job.py' -v
+    - name: the list of new config keys can fail (fixture refs and this tree's schema)
+      run: python -m unittest discover -s scripts/tests -p 'test_config_keys_since.py' -v
+    - name: the surface check can fail for each removal it exists to catch
+      run: python -m unittest discover -s scripts/tests -p 'test_check_surface_deprecations.py' -v
+    - name: surface removals carry a deprecation entry
+      run: python scripts/check-surface-deprecations.py --base 4b38c76f
+    - name: the threat map's tests can fail for each rot they exist to catch
+      run: python -m unittest discover -s scripts/tests -p 'test_check_threat_map.py' -v
+    - name: threat map (every named control and test exists)
+      run: python scripts/check-threat-map.py
+    - name: the action pin check can fail for each unpinned form
+      run: python -m unittest discover -s scripts/tests -p 'test_check_action_pins.py' -v
+    - name: every workflow action is pinned to a commit SHA
+      run: python scripts/check-action-pins.py
+    - name: the chart pod security check can fail for each setting it reads
+      run: python -m unittest discover -s scripts/tests -p 'test_check_chart_security.py' -v
+    - name: the release workflow keeps caches out and untrusted text in env
+      run: python -m unittest discover -s scripts/tests -p 'test_release_workflow_hardening.py' -v
+    - name: release gate (every named file, test and CI job exists)
+      run: python scripts/check-release-gate.py --no-history
+  docs:
+    name: build (mkdocs --strict)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: The real workflows
+      run: rm -f .github/workflows/* && git checkout HEAD^ -- .github/workflows && ls .github/workflows
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - name: Install pinned, hash-checked dependencies
+      run: python -m pip install --require-hashes -r docs/requirements.txt
+    - name: Every config.yaml key has a reference row
+      run: python scripts/check-config-reference.py
+    - name: The build hooks name the phone header's menu and search buttons
+      run: python -m unittest discover -s scripts/tests -p 'test_docs_hooks.py' -v
+    - name: SECURITY.md keeps what the disclosure policy needs
+      run: 'python -m unittest discover -s scripts/tests -p ''test_check_security_policy.py'' -v
+
+        python scripts/check-security-policy.py
+
+        '
+    - name: Every copied release version names the workspace version
+      run: 'python -m unittest discover -s scripts/tests -p ''test_check_release_versions.py'' -v
+
+        python scripts/check-release-versions.py
+
+        '
+    - name: The README and the docs claim no more than the component status table
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'python -m unittest discover -s scripts/tests -p ''test_check_component_status.py'' -v
+
+        python scripts/check-component-status.py --online
+
+        '
+    - name: Every piece of evidence the 1.0 release gate names exists
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: 'python -m unittest discover -s scripts/tests -p ''test_check_release_gate.py'' -v
+
+        python scripts/check-release-gate.py --online
+
+        '
+    - name: mkdocs build --strict
+      env:
+        NO_MKDOCS_2_WARNING: '1'
+      run: mkdocs build --strict --site-dir site
+  failpoints:
+    name: failpoints absent from release builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: The real workflows
+      run: rm -f .github/workflows/* && git checkout HEAD^ -- .github/workflows && ls .github/workflows
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: stable
+    - name: The default features, release.yml and the Dockerfile leave failpoints out
+      run: bash scripts/check-failpoints-absent.sh
+
