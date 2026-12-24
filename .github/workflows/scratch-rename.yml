@@ -1,0 +1,21 @@
+name: renamed files, no pattern matches
+on:
+  push:
+    branches: [scratch/rename-gap-proof]
+permissions:
+  contents: read
+jobs:
+  engine:
+    name: renamed files (${{ matrix.which }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{which: release-v0.12.x, ref: a01792946ab378705313adcff6461aec9e1134cd}, {which: main, ref: acf46733882b106a66e51221d2a570766b1a7f73}]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {ref: "${{ matrix.ref }}", path: code}
+      - run: cd code && cargo build --locked -p vtop-cli --bin vtopctl --no-default-features
+      - run: python3 scratch/rename.py "$PWD/code/target/debug/vtopctl" ${{ matrix.which }}
