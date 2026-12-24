@@ -182,7 +182,7 @@ impl FileSource {
                 sources[i].source_name.clone(),
                 0,
                 PassOutcome::Nothing,
-                false,
+                0,
             )
         }));
         // buffer_unordered completes in I/O order; report in source order.
