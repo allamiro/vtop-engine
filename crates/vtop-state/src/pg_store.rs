@@ -280,6 +280,14 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
             .and_then(crate::models::parse_prefix_digest),
         // No order but `created_at` is kept here (#714).
         passed_over: None,
+        // Not in every cursor query.
+        range: crate::models::ArchivedRange::of_row(
+            r.try_get("batch_id").ok(),
+            r.try_get("first").ok(),
+            r.try_get("last").ok(),
+            r.try_get("created_at").ok(),
+            r.try_get("digest").ok().flatten(),
+        ),
     })
 }
 
@@ -928,11 +936,15 @@ impl StateStore for PgStateStore {
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, ROW_NUMBER() OVER ( \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                        batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest WHERE rn = 1",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                    b.progress_start_json AS first, b.progress_end_json AS last, \
+                    b.object_sha256 AS digest, b.created_at AS created_at, batch_id \
+             FROM latest JOIN batches b USING (batch_id) WHERE rn = 1",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
@@ -1059,6 +1071,11 @@ impl StateStore for PgStateStore {
                 })
             })
             .collect())
+    }
+
+    async fn written_before(&self, _earlier: &str, _later: &str) -> Result<bool, VtopError> {
+        // No order but `created_at` is kept here (#714).
+        Ok(true)
     }
 
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
