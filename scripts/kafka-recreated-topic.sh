@@ -237,7 +237,7 @@ covered() { # topic-id
 evidence() { # old-topic-id
   sleep 5
   echo "old id $1, new id $(topic_id)"; audit || echo "audit-coverage exits $?"; cat "$ROOT/audit.txt"
-  sqlite3 -header "$ROOT/state.db" "select batch_id,state,progress_start,progress_end,record_count,object_uri,manifest_uri from batches order by created_at"
+  sqlite3 -header "$ROOT/state.db" "select batch_id,state,progress_start_json,progress_end_json,record_count,object_uri,error_message from batches order by created_at"
   find "$ROOT/store" -type f | while read -r f; do echo "== $f: $(wc -l <"$f") lines"; case $f in *anifest*) cat "$f" ;; *) head -n 2 "$f"; tail -n 1 "$f" ;; esac; echo; done
   curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_(source_replay_refused|kafka_partition_events|replay_rebuilds)_total' || true
   grep -E 'WARN|ERROR|rebuil|handed back' "$LOG" | cut -c1-900

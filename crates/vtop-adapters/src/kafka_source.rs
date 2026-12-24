@@ -480,6 +480,16 @@ impl MultiTopicAcc {
         }
     }
 
+    /// Leave out what was read of one partition, as if it had delivered
+    /// nothing.
+    fn discard(&mut self, topic_idx: usize, partition: i32) {
+        let of_it = (topic_idx, partition);
+        if let Some(part) = self.parts.remove(&of_it) {
+            self.total_records -= part.records.len();
+        }
+        self.unreachable.retain(|&(idx, p, _)| (idx, p) != of_it);
+    }
+
     /// True once every one of the `assigned_topics` topics that can receive
     /// messages has reached its budget — the pass has nothing left to gain
     /// from polling.
@@ -1149,7 +1159,8 @@ fn resume_end_in_topic(answers: &[LedgerResume<'_>], id: &str, recreated: bool) 
 /// starts the new topic again from its beginning
 /// (`KafkaSource::topic_recreated`), and the ranges read in between are
 /// archived twice. A sign of a recreated topic (`PartitionCache::suspects`)
-/// makes the ask due at once.
+/// makes the ask due at once. A range handed back is never read on this
+/// belief: see `KafkaSource::handed_back`.
 const TOPIC_ID_REFRESH: Duration = Duration::from_secs(60);
 
 /// How long after a failed ask the next one waits, so a broker that does not
@@ -1434,6 +1445,19 @@ enum Incarnation {
     Unknown,
 }
 
+/// What a partition still has to read again of ranges handed back: see
+/// `KafkaSource::handed_back`.
+#[derive(Debug)]
+struct HandedBack {
+    /// The id the topic had when the ranges were read.
+    topic_id: String,
+    /// The last offset to be read again, as far as it is known.
+    through: i64,
+    /// When the broker is to be asked for the topic's id. The partition is not
+    /// read until the answer is `topic_id`, which makes this `None`.
+    ask_at: Option<Instant>,
+}
+
 /// A topic found recreated that is not read yet.
 #[derive(Debug)]
 struct Switch {
@@ -1528,6 +1552,13 @@ pub struct KafkaSource {
     /// Per partition, the ends (inclusive) of the windows handed back to be
     /// rebuilt exactly (#626), with each window's start.
     cuts: HashMap<(String, i32), BTreeMap<i64, i64>>,
+    /// Partitions that have a range to read again, handed back with a topic id.
+    /// For them an id held for up to [`TOPIC_ID_REFRESH`] is not enough: if
+    /// the topic was recreated since, its records would be archived as that
+    /// range, and nothing would name the range as lost. So the broker is asked
+    /// before the range is read, and once more before what was read is kept,
+    /// because the topic can be recreated in between.
+    handed_back: HashMap<(String, i32), HandedBack>,
     /// Windows a read could not rebuild as cut, for the engine to count.
     refused_cuts: Vec<crate::file_source::RefusedCut>,
     /// Where the next round of cut watermark checks starts, in the sorted
@@ -1644,6 +1675,7 @@ impl KafkaSource {
             pending_lost: BTreeMap::new(),
             paused: Vec::new(),
             cuts: HashMap::new(),
+            handed_back: HashMap::new(),
             refused_cuts: Vec::new(),
             cut_check_cursor: 0,
             liveness: PartitionLiveness::default(),
@@ -1938,6 +1970,85 @@ impl KafkaSource {
         }
     }
 
+    /// Before `topics` are read: ask for the ids of those with a range to read
+    /// again, where that is due. A topic found recreated here is not read, and
+    /// the engine names the range as lost at the end of the same pass.
+    fn confirm_handed_back(&mut self, topics: &[String]) {
+        let now = Instant::now();
+        let due = |range: &HandedBack| range.ask_at.is_some_and(|at| now >= at);
+        let ask: BTreeSet<&String> = self
+            .handed_back
+            .iter()
+            .filter(|((topic, _), range)| due(range) && topics.contains(topic))
+            .map(|((topic, _), _)| topic)
+            .collect();
+        let ask: Vec<String> = ask.into_iter().cloned().collect();
+        if ask.is_empty() {
+            return;
+        }
+        let answers = self.describe_topics(&ask);
+        self.judge_handed_back(&ask, &answers);
+        match answers {
+            Ok(answers) => {
+                let switching = &self.switching;
+                let changed = self
+                    .topic_ids
+                    .learn(answers, now, |topic| switching.contains_key(topic));
+                self.act_on_topic_ids(changed, now);
+            }
+            // The next question, for whichever topics, would wait as long.
+            Err(_) => self.topic_ids.failed = Some(Instant::now()),
+        }
+    }
+
+    /// Whether the ranges to read again of the topics in `asked` may be read,
+    /// or kept once read: only where `answers` give the id they were read
+    /// under. Any other partition waits. An answer that did not come says
+    /// nothing, and neither does the id of an older topic, from a broker that
+    /// has not learned of this one: both are asked for again a little later.
+    /// A new id is asked for again by the next pass, which acts on it.
+    fn judge_handed_back(
+        &mut self,
+        asked: &[String],
+        answers: &Result<HashMap<String, Option<String>>, String>,
+    ) {
+        let now = Instant::now();
+        let of_asked = |((topic, _), _): &(&(String, i32), &mut HandedBack)| asked.contains(topic);
+        for ((topic, partition), range) in self.handed_back.iter_mut().filter(of_asked) {
+            let given = match answers {
+                Ok(answers) => answers.get(topic).cloned().flatten(),
+                Err(_) => None,
+            };
+            if given.as_ref() == Some(&range.topic_id) {
+                range.ask_at = None;
+                continue;
+            }
+            let retired = self.topic_ids.retired.get(topic);
+            if given.is_some_and(|id| !retired.is_some_and(|ids| ids.contains(&id))) {
+                range.ask_at = Some(now);
+                continue;
+            }
+            range.ask_at = Some(now + TOPIC_ID_RETRY);
+            count_partition_event("start_deferred");
+            let subject = format!("handed-back:{topic}:{partition}");
+            if let Some(suppressed) = self.warnings.allow(&subject, now) {
+                tracing::warn!(
+                    topic = %topic,
+                    partition,
+                    topic_id = %range.topic_id,
+                    why = answers.as_ref().err().map_or("no answer for this topic", String::as_str),
+                    suppressed,
+                    retry_secs = TOPIC_ID_RETRY.as_secs(),
+                    "a kafka partition with a failed range to read again is not read yet: the \
+                     broker did not say whether the topic is still the one the range was read \
+                     from (see why). If it was deleted and recreated, its records would be \
+                     archived as that range. The engine asks again after retry_secs, skips \
+                     nothing and reads every other partition. Check the brokers if this repeats"
+                );
+            }
+        }
+    }
+
     /// Take the broker's answers to an ask for `asked`, and act on what they
     /// say of a topic.
     fn take_topic_ids(
@@ -1950,6 +2061,11 @@ impl KafkaSource {
         let changed = self
             .topic_ids
             .record(asked, answers, now, |topic| switching.contains_key(topic));
+        self.act_on_topic_ids(changed, now);
+    }
+
+    /// Act on `changed`, and on the first id of a topic resumed without one.
+    fn act_on_topic_ids(&mut self, changed: Vec<TopicRecreated>, now: Instant) {
         for (topic, id, needed) in std::mem::take(&mut self.topic_ids.disputed) {
             tracing::warn!(
                 topic = %topic,
@@ -1967,6 +2083,10 @@ impl KafkaSource {
             self.topic_recreated(&change, now);
         }
         self.judge_resumed(now);
+        // A range of another topic than the one that exists is not read again.
+        let ids = &self.topic_ids;
+        self.handed_back
+            .retain(|(topic, _), range| ids.current(topic).is_none_or(|id| id == range.topic_id));
     }
 
     /// The first id of a topic that was resumed without one can show that the
@@ -2158,6 +2278,7 @@ impl KafkaSource {
         self.born_deferred.retain(|key, _| other(key));
         self.from_beginning.retain(|key| other(key));
         self.unproven.retain(|key| other(key));
+        self.handed_back.retain(|key, _| other(key));
         self.liveness.forget(other);
         for (key, cuts) in &self.cuts {
             if other(key) {
@@ -4296,6 +4417,7 @@ impl SourceAdapter for KafkaSource {
         // The ids of the topics this pass reads are what its markers carry
         // (so a restart can tell a recreated topic from the old one).
         let pass_topics: Vec<String> = sources.iter().map(|s| s.source_name.clone()).collect();
+        self.confirm_handed_back(&pass_topics);
         self.refresh_topic_ids(&pass_topics);
         self.finish_switches(&pass_topics);
         // A metadata failure for ONE topic must not abort the pass for the
@@ -4340,6 +4462,10 @@ impl SourceAdapter for KafkaSource {
             partitions_by_source.push(partitions.clone());
             for p in partitions {
                 let key = (topic.clone(), p);
+                let range = self.handed_back.get(&key);
+                if range.is_some_and(|range| range.ask_at.is_some()) {
+                    continue;
+                }
                 if self.from_beginning.contains(&key) {
                     beginning_waiting.push(key);
                     continue;
@@ -4785,6 +4911,26 @@ impl SourceAdapter for KafkaSource {
                 return Err(failure.into_source_error());
             }
         }
+        // Records read again are kept only if the topic was still the same one
+        // after they were read. Otherwise the cursor stays where it is.
+        let read_again: Vec<(usize, i32, (String, i32))> = acc
+            .parts
+            .keys()
+            .map(|&(idx, p)| (idx, p, (sources[idx].source_name.clone(), p)))
+            .filter(|(_, _, key)| self.handed_back.contains_key(key))
+            .collect();
+        if !read_again.is_empty() {
+            let mut ask: Vec<String> = read_again.iter().map(|(_, _, k)| k.0.clone()).collect();
+            ask.sort();
+            ask.dedup();
+            let answers = self.describe_topics(&ask);
+            self.judge_handed_back(&ask, &answers);
+            for (idx, p, key) in read_again {
+                if self.handed_back[&key].ask_at.is_some() {
+                    acc.discard(idx, p);
+                }
+            }
+        }
         let total_records = acc.total_records;
 
         if must_reassign {
@@ -4874,7 +5020,12 @@ impl SourceAdapter for KafkaSource {
         for (idx, p, part) in acc.into_sorted() {
             let topic = &sources[idx].source_name;
             let topic_id = self.topic_id_of(topic);
-            let cur = self.cursors.entry((topic.clone(), p)).or_default();
+            let key = (topic.clone(), p);
+            let through = self.handed_back.get(&key).map(|range| range.through);
+            if through.is_some_and(|through| part.end_offset >= through) {
+                self.handed_back.remove(&key);
+            }
+            let cur = self.cursors.entry(key).or_default();
             if !part.records.is_empty() {
                 cur.last_read_offset = Some(part.end_offset);
             }
@@ -5072,7 +5223,11 @@ impl SourceAdapter for KafkaSource {
                 {
                     return false;
                 }
-                let cuts = self.cuts.entry((topic.clone(), *partition)).or_default();
+                let key = (topic.clone(), *partition);
+                if let Some(range) = self.handed_back.get_mut(&key) {
+                    range.through = range.through.max(*end_offset);
+                }
+                let cuts = self.cuts.entry(key).or_default();
                 cuts.insert(*end_offset, *start_offset);
                 if cuts.len() > 1024 {
                     cuts.pop_first();
@@ -5180,6 +5335,7 @@ impl SourceAdapter for KafkaSource {
                     topic,
                     partition,
                     start_offset,
+                    topic_id,
                     ..
                 } = marker
                 else {
@@ -5241,7 +5397,17 @@ impl SourceAdapter for KafkaSource {
                     return Ok(());
                 }
                 let first = self.group_at_first_rewind.get(&key).copied().flatten();
-                let cur = self.cursors.entry(key).or_default();
+                let cur = self.cursors.entry(key.clone()).or_default();
+                if let Some(id) = topic_id {
+                    let through = cur.last_read_offset.unwrap_or(-1).max(*start_offset);
+                    let waiting = self.handed_back.get(&key).map(|range| range.through);
+                    let range = HandedBack {
+                        topic_id: id.clone(),
+                        through: waiting.unwrap_or(-1).max(through),
+                        ask_at: Some(Instant::now()),
+                    };
+                    self.handed_back.insert(key, range);
+                }
                 // Never forward over a range handed back before and not read
                 // since: it would not be read again.
                 let waiting = cur
