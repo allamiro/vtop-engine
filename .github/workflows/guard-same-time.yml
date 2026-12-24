@@ -1,0 +1,57 @@
+name: spool guard one case again and again (throwaway)
+on:
+  push:
+    branches: ["bench/736-try-guard-same-time"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  BASE: 0611f3d9d24c7ce6bf3ca3008c0ae79ad7947393
+jobs:
+  tests:
+    name: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [side by side]
+    services:
+      postgres:
+        image: postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Install system dependencies
+        run: |
+          for try in 1 2 3; do
+            sudo timeout 240 apt-get update && sudo timeout 240 apt-get install -y --no-install-recommends \
+              cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config && exit 0
+          done
+          exit 1
+      - name: All spool cases, 20 times
+        run: |
+          set +e -uo pipefail
+          t="cargo test -p vtop-cli --no-default-features --features postgres --test clock_steps --locked --no-fail-fast"
+          $t --no-run || exit 1
+          for i in $(seq 20); do
+            $t -- spool > out.txt 2>&1
+            grep -E 'test result|FAILED$' out.txt | sed "s/^/ROUND $i /"
+            grep -A3 'panicked at' out.txt | sed "s/^/ROUND $i /"
+            if grep -q 'FAILED$' out.txt; then echo "::group::out $i"; sed -n '/^failures:/,$p' out.txt; echo "::endgroup::"; fi
+          done
