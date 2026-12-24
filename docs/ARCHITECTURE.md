@@ -965,8 +965,9 @@ re-read the range at all, with no error.
 The adapter (`crates/vtop-adapters/src/rotated.rs`) now reaches the file the
 range was read from, in this order:
 
-1. **A held descriptor.** While a range read from a file is not committed, the
-   adapter keeps a descriptor open on that file. A rotation by rename moves the
+1. **A held descriptor.** The adapter keeps a descriptor open on a file it
+   reads, after its ranges are committed too (see the next section), as far as
+   the limit below allows. A rotation by rename moves the
    descriptor to a list of rotated files instead of closing it, and a rename or
    an unlink does not affect what an open descriptor reads, so this works even
    when logrotate has already compressed and removed `app.log.1`. It does not
@@ -993,8 +994,9 @@ fingerprint cannot prove the old file and is refused as before (its rewind of
 the file at its own path keeps the inode-and-length check described above).
 
 The re-read starts at the range's start and reads on to the end of the rotated
-file, as a rewind of a file still at its path reads on to the path's end. A
-rewind of it never goes below what is committed from that file, as a rewind of
+file, as a rewind of a file still at its path reads on to the path's end. Where
+the failed windows' ends are on record it stops at them on the way, so each
+window is rebuilt as it was cut (#626). A rewind of it never goes below what is committed from that file, as a rewind of
 a file at its path never goes below its committed point. Its markers carry the
 source path and the rotated file's inode. Wherever the identity checks tell the
 rotated file from the file now at the path - another inode, or other first
@@ -1033,19 +1035,23 @@ Limits:
   descriptor, so only within the process that read it. After a restart its
   ranges are refused and counted.
 - **The descriptors are bounded.** At most 128 in all (`MAX_HELD_FILES`); past
-  that a file is not held, and a failed range falls back to the search. A
+  that a file is not held, and a failed range falls back to the search. At the
+  limit a descriptor gives way in this order: one on a file with nothing in
+  flight, the longest without a new line first; one on a renamed file that is
+  read to its end and committed; one on a renamed file with a range not
+  committed. One that is being read through is never closed to make room, nor
+  one on a file still at its path with a range not committed. A
   read pass keeps the descriptors of the reads it has done until it applies
   them, and only as many as there is room for: of a pass over more new files
-  than that, the first to finish reading are held. A read that returned
-  nothing keeps none, so the first pass after a restart, which opens every
-  archived file, holds none of them (#736). A file that replaced a held one,
-  by a rotation or a truncation, is held in its turn, with no room left too, so
-  up to 256 are open until the pass is applied. A
-  descriptor on a rotated file with no re-read in progress is closed one hour
-  after it was last used (`HOLD_FOR`) - it keeps a removed file's disk space
-  allocated until it is closed. A descriptor being re-read through is kept
-  while that re-read is in progress, and is never closed to make room. The
-  search looks at no more than 10,000 entries of the directory.
+  than that, the first to finish reading are held. A file found with nothing
+  new is held only while there is room, so the first pass after a restart,
+  which opens every archived file, holds up to 128 of them. A file that
+  replaced a held one, by a truncation or by a rename within the pass, is held
+  in its turn, with no room left too, so up to 256 can be open until the pass
+  is applied. A descriptor on a rotated file with no re-read in progress is
+  closed one hour after it was last used (`HOLD_FOR`) - it keeps a removed
+  file's disk space allocated until it is closed. The search looks at no more
+  than 10,000 entries of the directory.
 - **Identity is the inode, the first page and the page below the marker's
   position** (#620), with the same blind spots as every other check in this
   section (above): a replacement matching both sampled pages, or a change
@@ -1075,6 +1081,68 @@ Limits:
 - Without inodes (non-Unix platforms) nothing can be proven, and the rewind is
   refused as before. Syslog-spool sources are unchanged: a spool rotated away
   is still refused.
+
+#### A file renamed to a name no pattern matches
+
+`logrotate` renames `app.log` to `app.log-20260101` and creates a new
+`app.log`. If a source pattern matches the new name, the file is read on there
+(#748, above). If none does, what the engine had not read by the rename can be
+reached only through a descriptor opened before it. The file source, line by
+line and with `whole_file`, keeps one, and reads the file on to its end
+(`crates/vtop-adapters/src/file_source/follow.rs`):
+
+1. **Before each read pass** every held path is looked up. If nothing is there,
+   or another inode, the held file has left its path. The patterns are then
+   listed once. A file listed under another name is read there and not through
+   the descriptor, which would archive its lines twice. A lookup that fails for
+   any other reason than a missing name says nothing about the file, and
+   nothing is decided.
+2. **The old file is read before the one now at the path**, within the bound of
+   the pass, from the byte the cursor stood at. The new file is opened at the
+   same moment and the cursor moved to it, so a second rename during a long
+   read is seen and that file is read on as well.
+3. **At its end the file is looked at for 60 seconds more** (`LINGER`): a
+   writer goes on writing to it until it opens the path again. Each growth
+   starts the 60 seconds again. From the first end on, the file at the path has
+   every other read, so an old file that never stops growing does not hold the
+   new one up. Then the descriptor is closed. A last line without a newline is
+   named at WARN with its size; it is not archived.
+
+What is read this way is recorded as a re-read of a rotated file is: the path
+it was listed under, its own inode and its own offsets. A file read this way is
+never deleted by `delete_after_commit`. A read that fails with an I/O error is
+tried again in each pass for up to an hour; a file that is shorter than it was,
+or whose pages no longer match, is given up with an ERROR that says how many
+bytes are not archived.
+
+What this means for a host:
+
+- Up to 128 files stay open for as long as the engine runs.
+- The disk space of a file that is deleted, or compressed and deleted, is freed
+  only when the engine has read it to its end and the 60 seconds are over.
+- A file that is moved away on purpose is read to its end once.
+
+What it does not reach:
+
+- **More than 128 files.** The ones read longest ago have no descriptor. When
+  one of them is replaced at its path and not found under a listed name, a WARN
+  names it with its inode and the byte it was read to.
+- **`copytruncate`.** The unread bytes are only in the copy.
+- **A stop, or a crash.** A descriptor does not outlive the process, and an
+  orderly stop does not finish a long read first. A range the ledger has a row
+  for is found again by its inode. For the rest, a start looks for each file
+  last archived at a path that is not there any more, by inode and both pages,
+  among the entries of the path's directory. It reads nothing of what it finds.
+  A WARN says how many bytes of which file are not archived, or that the file
+  cannot be found, and `process-once` prints how many files that is. The exit
+  code does not change.
+- **A file created and renamed between two passes.** It was never seen.
+- **With `whole_file`, a remainder above `max_bytes`.** It is one record, and is
+  refused as a file of that size is.
+- **Platforms without inodes.** Nothing is held there.
+
+The syslog spool source has none of this: what is unread of a spool renamed to a
+name no pattern matches is not archived.
 
 #### Ledger format note: content fingerprints (#578)
 
