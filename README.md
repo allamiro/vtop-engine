@@ -348,7 +348,16 @@ Data-safety bugs were still being found as late as December 2026; each one is
 in the [data-safety register](docs/reference/data-safety-register.md). Keep the
 source data until a scrub of the archive passes.
 
-Which parts are production, preview or experimental, and why, is in the
+**What 1.0 covers:** the archive engine (its Kafka, file and syslog spool
+sources, S3 upload, ledger, verification and audit) and the formats it writes.
+The engine is **preview** today and meant to be production at 1.0; its S3
+Object Lock profile is **experimental** today and preview at 1.0. The cluster
+plane (metadata plane, data node, replicated broker) is **preview** today and
+stays preview at 1.0. The Kafka gateway is **experimental** today and preview at
+1.0. Datagram egress is not built and not part of 1.0. Nothing is labelled
+production today.
+
+The label of every part, and why it has it, is in the
 [component status table](docs/reference/component-status.md). The maintainer
 confirmed its labels (#740). A label states what the evidence supports, not a
 promise of support. Where each criterion of the 1.0 bar stands, with its

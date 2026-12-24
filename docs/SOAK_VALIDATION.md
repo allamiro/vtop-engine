@@ -440,9 +440,10 @@ for 25 s, the engine logged `batch failed ... compression error: No space left
 on device (os error 28)` ten times and carried on, and 12 s after the space was
 freed it had committed past where it was; the audit after the fault was clean.
 
-The `ci-smoke` job in `soak.yml` has not run on a GitHub-hosted runner yet:
-it first runs when this workflow is on the default branch and someone
-dispatches it, or on the next pull request that changes only the soak's files.
+The `ci-smoke` job in `soak.yml` runs on a GitHub-hosted runner, when someone
+dispatches it or on a pull request that changes only the soak's files. It last
+passed there on 2026-12-10
+([run](https://github.com/allamiro/vtop-engine/actions/runs/48511307107)).
 
 ## Evidence
 

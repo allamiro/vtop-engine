@@ -76,9 +76,9 @@ it shipped with, are in [ROADMAP.md](ROADMAP.md).
 - PostgreSQL backend behind `--features postgres`: `PgStateStore`, state-aware
   DB constraints, retry-on-SQLSTATE-`40001`, `vtopctl migrate` under a
   separate privileged identity, runtime role denied DDL/`DELETE`/`TRUNCATE`
-  (Phase 3). **Tier 1 (single engine + Postgres) is deployable today from a
-  source build with `--features postgres`** — release binaries and the Docker
-  image do not yet enable the feature.
+  (Phase 3). **Tier 1 (single engine + Postgres) is deployable today from the
+  container image (v0.11.0 or later) or a source build with
+  `--features postgres`** — the release binaries do not enable the feature.
 - Ledger retention/pruning: `engine.ledger_retention_days` incremental delete
   on SQLite; `vtopctl prune-ledger` under a maintenance identity on
   PostgreSQL (#128, part of Phase 8).
@@ -1060,11 +1060,12 @@ One engine, **SQLite**, single MinIO, single Kafka (KRaft). The current lab.
 ### Tier 1 — Single engine + external Postgres (small prod, durable store)
 One engine, **Postgres** ledger (backable, survives engine host restart), S3/MinIO.
 One engine (no horizontal scale) but a proper durable store. **Testable on one
-machine** (add a `postgres` Compose service). **Available today from source** —
-the Postgres backend is implemented (§6) but feature-gated: build `vtopctl`
-with `--features postgres`. The published release binaries and Docker image do
-**not** yet enable the feature and reject `postgres://` state stores at
-runtime. See [`POSTGRES_DEPLOYMENT.md`](POSTGRES_DEPLOYMENT.md).
+machine** (add a `postgres` Compose service). **Available today** — the
+Postgres backend is implemented (§6) but feature-gated: run the container image
+(v0.11.0 or later), or build `vtopctl` with `--features postgres`. The release
+binaries, and images before v0.11.0, do **not** enable the feature and reject
+`postgres://` state stores at runtime. See
+[`POSTGRES_DEPLOYMENT.md`](POSTGRES_DEPLOYMENT.md).
 
 ### Tier 2 — HA fleet, Kafka-primary (recommended enterprise baseline) **[PROPOSED]**
 ```
@@ -1102,7 +1103,7 @@ Replayability differs by source — design accordingly:
 | If your reality is… | Use |
 |---|---|
 | Laptop / demo | Tier 0 (Compose, SQLite) |
-| Small prod, one engine, want backups | Tier 1 (Postgres) — available today via a `--features postgres` source build |
+| Small prod, one engine, want backups | Tier 1 (Postgres) — available today with the container image (v0.11.0 or later) or a `--features postgres` source build |
 | Enterprise, Kafka is primary | **Tier 2** (k8s fleet) — pending fleet mode |
 | Enterprise + distributed file/syslog | Tier 3 (+ etcd) — pending |
 
@@ -2322,8 +2323,8 @@ proven by a scenario that drives real processes, not only by unit coverage.
   Yugabyte/Cockroach is now a **config-string** choice (§6, §12), with the
   invariant enforced in core logic **and** database constraints, and
   retry-on-`40001` in place. **Tier 1 (single engine + Postgres) is deployable
-  today from a `--features postgres` source build** (release artifacts don't
-  yet enable the feature).
+  today from the container image (v0.11.0 or later) or a `--features postgres`
+  source build** (the release binaries don't enable the feature).
 - **Two current-behavior caveats the design must still fix for fleet HA:**
   (a) object keys are **deterministic only for the same bytes** (#626) → a replay
   that could not be rebuilt as first cut still makes **duplicates**; replays

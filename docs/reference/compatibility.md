@@ -369,8 +369,8 @@ What an older binary does with newer data, by case:
   removed only in a major release. Before 1.0, a removal needs one minor of
   notice.
 - In 1.x the notice runs for **at least two minor releases** before the
-  removal. The support and backport window is tracked in
-  [#718](https://github.com/allamiro/vtop-engine/issues/718).
+  removal. The support and backport window is
+  [not decided](../SUPPORT.md#the-1x-support-window-to-be-decided-by-the-maintainer).
 - A notice has four parts, all in the release that announces it: a row in
   the table below, the release notes, a warning where the surface is used
   (at startup for a config key, on stderr for a flag, and in

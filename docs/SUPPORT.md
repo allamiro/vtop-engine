@@ -41,8 +41,8 @@ such change and every one-way step. The
 - **Reader first.** A release that can read a new format ships before the
   release that writes it by default
   ([reader first](reference/compatibility.md#reader-first)). For manifests,
-  v0.8.0 reads `0.4`, v0.10.0 adds an opt-in writer, and `0.4` becomes the
-  default no earlier than v0.12.0.
+  v0.8.0 reads `0.4`, v0.10.0 adds an opt-in writer, and `0.4` is the default
+  from v0.12.0.
 - **One-way steps are taken by an operator action**, such as raising a
   feature level, running `vtopctl migrate` or setting a write version, not by
   a binary on first open. The SQLite ledger has no such gate yet: it migrates
@@ -99,8 +99,9 @@ security or data safety is stated in that release's notes instead.
 
 > [!WARNING]
 > How long a 1.x release line receives fixes is **to be decided by the
-> maintainer** ([#718](https://github.com/allamiro/vtop-engine/issues/718)).
-> The table below is a proposed default, not a commitment.
+> maintainer**. No issue tracks it on its own: it is what holds row C5 of the
+> [1.0 release gate](reference/release-gate.md) at partial. The table below is a
+> proposed default, not a commitment.
 
 | Release line | Proposed: receives | Proposed: for how long |
 |---|---|---|

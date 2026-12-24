@@ -15,6 +15,10 @@ this check reads it and fails when:
   - the "Supported versions" section is missing or empty, or has no
     "| X.Y.x | yes |" row for the workspace version in Cargo.toml, so a minor
     release cannot leave the policy naming the previous one;
+  - that section still waits for a release that is out ("until X.Y.Z", at or
+    below the workspace version), says yes to a minor before the workspace's,
+    or advises an upgrade to one. A pre-release workspace version (X.Y.0-rc.N)
+    is not out, so the minor before it may still be supported;
   - the "Coordinated disclosure" section is missing or gives no day count;
   - a relative link in SECURITY.md points at a path that does not exist;
   - blank issues are off (.github/ISSUE_TEMPLATE/config.yml) and no issue form
@@ -82,6 +86,7 @@ def _policy_problems(root: pathlib.Path, text: str) -> list[str]:
                 f'SECURITY.md\'s "Supported versions" section has no "| {current}.x | yes |" row, '
                 f"but Cargo.toml's workspace version is {current}: update it with the release"
             )
+        problems += _overtaken(root, supported)
     disclosure = _section(text, "Coordinated disclosure")
     if disclosure is None:
         problems.append('SECURITY.md has no "## Coordinated disclosure" section')
@@ -104,6 +109,39 @@ def _workspace_minor(root: pathlib.Path) -> str | None:
     m = re.search(r'^\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+)\.(\d+)\.',
                   cargo.read_text(encoding="utf-8"), re.M | re.S)
     return f"{m.group(1)}.{m.group(2)}" if m else None
+
+
+def _overtaken(root: pathlib.Path, supported: str) -> list[str]:
+    """What the "Supported versions" section says that a release has overtaken."""
+    cargo = root / "Cargo.toml"
+    text = cargo.read_text(encoding="utf-8") if cargo.is_file() else ""
+    m = re.search(r'^\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+)\.(\d+)\.(\d+)(-[^"]*)?"', text, re.M | re.S)
+    if m is None:
+        return []
+    version = tuple(int(g) for g in m.group(1, 2, 3))
+    candidate = m.group(4) is not None
+    where = 'SECURITY.md\'s "Supported versions" section'
+    problems = []
+    for found in re.finditer(r"\buntil\s+v?(\d+)\.(\d+)\.(\d+)", supported):
+        named = tuple(int(g) for g in found.groups())
+        if named < version or (named == version and not candidate):
+            problems.append(f'{where} says "{found.group(0)}", but the workspace version is '
+                            f"{'.'.join(m.group(1, 2, 3))}{m.group(4) or ''}: that release is out")
+    # The minors that get fixes: the workspace's, and while it is a candidate
+    # for X.Y.0 the one before it, which the until-rule above then ends. A
+    # candidate for a patch release, X.Y.1 or later, gives the minor before it
+    # nothing back.
+    if not (candidate and version[2] == 0):
+        for line in supported.splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            minor = re.fullmatch(r"v?(\d+)\.(\d+)\.x", cells[0]) if len(cells) > 1 else None
+            if minor and (int(minor.group(1)), int(minor.group(2))) < version[:2] and cells[1].lower().startswith("yes"):
+                problems.append(f"{where} still says yes to {cells[0]}, but only the latest minor "
+                                f"({m.group(1)}.{m.group(2)}.x) receives fixes")
+        for found in re.finditer(r"upgrade to (?:the latest )?v?(\d+)\.(\d+)\b", supported):
+            if (int(found.group(1)), int(found.group(2))) < version[:2]:
+                problems.append(f'{where} advises "{found.group(0)}", a minor that no longer receives fixes')
+    return problems
 
 
 def _fallback_problems(root: pathlib.Path) -> list[str]:
