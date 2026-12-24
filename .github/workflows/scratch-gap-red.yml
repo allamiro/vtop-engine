@@ -1,0 +1,76 @@
+name: scratch gap red
+on:
+  push:
+    branches: [gap-red]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+jobs:
+  faults:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo clippy --locked -p vtop-adapters --features kafka --all-targets -- -D warnings
+      - name: the tests as they are pass
+        run: cargo test --locked -p vtop-adapters --features kafka --lib kafka_source && cargo test --locked -p vtop-cli --lib --test stable_object_keys
+      - name: each fault is found
+        shell: bash
+        env:
+          RUSTFLAGS: "-A unused -A dead_code -A clippy::all"
+        run: |
+          cat > /tmp/fault.py <<'PY'
+          import sys
+          K = 'crates/vtop-adapters/src/kafka_source.rs'
+          L = 'crates/vtop-cli/src/coverage/ledger_scan.rs'
+          C = 'crates/vtop-cli/src/coverage.rs'
+          R = 'crates/vtop-cli/src/rebuild.rs'
+          faults = {
+              'nobody-asks-before-the-read': [('                if range.is_some_and(|range| range.ask_at.is_some()) {', '                if false && range.is_some() {')],
+              'nobody-asks-after-the-read': [('                    acc.discard(idx, p);\n', '                    let _ = p;\n')],
+              'no-answer-is-the-same-id': [('                Err(_) => None,\n            };\n            if given.as_ref()', '                Err(_) => Some(range.topic_id.clone()),\n            };\n            if given.as_ref()')],
+              'no-id-is-the-same-id': [('Ok(answers) => answers.get(topic).cloned().flatten(),', 'Ok(answers) => answers.get(topic).cloned().flatten().or(Some(range.topic_id.clone())),')],
+              'an-older-id-is-a-new-one': [('given.is_some_and(|id| !retired.is_some_and(|ids| ids.contains(&id)))', 'given.is_some_and(|_| retired.is_none_or(|_| true))')],
+              'another-id-waits-as-no-answer': [('                range.ask_at = Some(now);\n                continue;', '                range.ask_at = Some(now + TOPIC_ID_RETRY);\n                continue;')],
+              'every-topic-is-judged': [('&mut HandedBack)| asked.contains(topic);', '&mut HandedBack)| asked.contains(topic) || true;')],
+              'only-the-start-is-read-again': [('cur.last_read_offset.unwrap_or(-1).max(*start_offset)', '(*start_offset)')],
+              'the-end-of-the-window-is-forgotten': [('                    range.through = range.through.max(*end_offset);\n', '')],
+              'a-later-range-replaces-the-first': [('through: waiting.unwrap_or(-1).max(through),', 'through: { let _ = waiting; through },')],
+              'another-topics-range-stays': [('ids.current(topic).is_none_or(|id| id == range.topic_id)', 'ids.current(topic).is_none_or(|id| id == range.topic_id || true)')],
+              'a-discarded-read-counts': [('            self.total_records -= part.records.len();\n', '            let _ = part;\n')],
+          }
+          cli = {
+              'the-old-topics-range-is-pending': (L, 'if number != current {', 'if false && number != current {'),
+              'the-topic-read-now-is-judged-too': (L, 'if number != current {', 'if number != current || true {'),
+              'nothing-committed-is-not-named': (L, 'audit_unit(unit, rows, &[]).or(lost)', 'audit_unit(unit, rows, &[]).or(lost.filter(|_| false))'),
+              'a-hole-names-no-batch': (C, 'failed_batches: span.rows.iter().map(|row| row.batch_id.clone()).collect(),\n    });\n    holes.collect()', 'failed_batches: Vec::new(),\n    });\n    holes.collect()'),
+              'same-without-a-digest': (R, 'if window.digest.is_some() && digest.is_some() {', 'if window.digest.is_some() || digest.is_some() || true {'),
+          }
+          P = K
+          if sys.argv[1] in cli:
+              P, a, b = cli[sys.argv[1]]
+              faults = {sys.argv[1]: [(a, b)]}
+          s = open(P).read()
+          for a, b in faults[sys.argv[1]]:
+              assert s.count(a) == 1, (s.count(a), a)
+              s = s.replace(a, b)
+          open(P, 'w').write(s)
+          PY
+          sed -n "s/^    '\([a-z-]*\)': [[(].*/\1/p" /tmp/fault.py > /tmp/names; cat /tmp/names; [ "$(wc -l < /tmp/names)" = 17 ]
+          missed=()
+          while read -r fault; do
+            echo "=== FAULT $fault"
+            git checkout -q -- crates; python3 /tmp/fault.py "$fault"
+            t=(-p vtop-adapters --features kafka --lib); n=(kafka_source)
+            if git diff --quiet -- crates/vtop-adapters; then t=(-p vtop-cli --lib --test stable_object_keys); n=(); fi
+            cargo test --locked "${t[@]}" --no-run </dev/null >build.txt 2>&1 || { tail -n 60 build.txt; exit 1; }
+            code=0; cargo test --locked --no-fail-fast "${t[@]}" "${n[@]}" </dev/null >out.txt 2>&1 || code=$?
+            grep -E '^test .*FAILED|^test result' out.txt || true
+            grep -E -A8 "^thread .* panicked" out.txt | cut -c1-300 | head -n 40 || true
+            [ "$code" != 0 ] || missed+=("$fault")
+          done < /tmp/names
+          [ "${#missed[@]}" = 0 ] || { echo "not found: ${missed[*]}"; exit 1; }
