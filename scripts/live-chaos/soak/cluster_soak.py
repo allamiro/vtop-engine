@@ -15,9 +15,12 @@ right in Python than in shell, and that the evaluator must agree with:
   abort-check   decide whether the run can still pass; when it cannot (a node
                 stays down, stays out of the replica set or keeps exiting,
                 recovery after recovery fails,
-                nothing is acknowledged any more, or the sampler has stopped),
+                nothing is acknowledged any more, the sampler has stopped, or
+                the cluster's feature level is below what the fix it is there
+                to try needs, or is still not known after two asks),
                 write aborted.json and say so
-  leaders       every leadership a data node logged, as leaders.jsonl
+  leaders       every leadership a data node logged, as leaders.jsonl; refuses
+                when a node lifetime's log is missing or cut short
   shim-source   the clock-skew shim's C source, read out of live-chaos
                 scenario 07 the way the engine soak reads it
   field         print one value out of the profile, for the shell
@@ -74,12 +77,24 @@ FAULT_KINDS = (
 # one process and starts again with the next (memory, open files), judged by
 # comparing each process's peak across the window; `run` for what outlives a
 # process (the data directory, on the node's own tmpfs), fitted across the
-# whole window, restarts included.
+# whole window, restarts included. `sampled` is the sample's field when it is not
+# the series' own name.
 TREND_SERIES = {
     "rss_bytes": {"label": "resident memory", "unit": "bytes", "nodes": ("meta", "data"), "scope": "lifetime"},
     "open_fds": {"label": "open files", "unit": "files", "nodes": ("meta", "data"), "scope": "lifetime"},
     "data_dir_bytes": {"label": "data directory", "unit": "bytes", "nodes": ("data",), "scope": "run"},
+    "meta_dir_bytes": {
+        "label": "metadata directory",
+        "unit": "bytes",
+        "nodes": ("meta",),
+        "scope": "run",
+        "sampled": "data_dir_bytes",
+    },
 }
+
+# What a series' entry in criteria.trend sets, for every node or, under `data` or
+# `meta`, for one kind of node.
+TREND_LIMITS = ("max_growth_pct", "min_abs_growth")
 
 REQUIRED_KEYS = (
     "name",
@@ -135,7 +150,61 @@ CRITERIA_KEYS = (
     "max_sample_gap_s",
     "min_acked_fraction",
     "max_read_gap_s",
+    "max_epochs_per_fault",
+    "max_mean_epochs_per_fault",
 )
+
+# The 7d profile's limits that came after its first run (#727), for judging a run
+# archived with a profile that has none of them.
+LATER_CRITERIA = {"max_epochs_per_fault": 4, "max_mean_epochs_per_fault": 0.9}
+LATER_TRENDS = {"meta_dir_bytes": {"max_growth_pct": 10, "min_abs_growth": 8 * 2**20}}
+
+# What a metadata directory holds once it stops growing, which a week of this
+# load reaches on its second day: a full log chunk, that is only removed whole
+# (vtop-meta, DEFAULT_MAX_CHUNK_BYTES); up to 6,000 entries of about 155 bytes
+# that no snapshot has replaced yet (openraft takes one every 5,000 and keeps
+# 1,000 before it); and three snapshots, the two kept (KEEP_NEWEST) and the one
+# being written, each about 1.9 MiB, nearly all of it the 65,536 commands
+# remembered against a second try (DEDUP_CAPACITY). None of it depends on the
+# profile. A run of 388,000 commands, more than a week's, peaked at 12.6 MiB of
+# the 15 (#727). The log and the rest have a ceiling each: the log alone rises
+# and falls by a chunk, which would hide what the rest gains.
+META_LOG_CEILING = round((8 + 1) * 2**20 * 1.2)
+META_REST_CEILING = round(3 * 2 * 2**20 * 1.2)
+META_DIR_CEILING = META_LOG_CEILING + META_REST_CEILING
+
+# How far the largest a metadata directory gets may move from one quarter of the
+# run to the next: one snapshot, and the 0.8 MiB of log between two of them.
+META_DIR_LEVEL_LIMIT = 3 * 2**20
+
+# Metadata's records grow by one for each epoch (measured: 14 and one an epoch).
+# What else may be added while the soak runs, which creates nothing.
+META_RECORDS_MARGIN = 8
+
+# From this feature level metadata folds a range's old epochs into one record
+# (crates/vtop-meta/src/command.rs, TRANSITION_FOLDING_FEATURE_LEVEL), once they
+# are this many behind the newest (state.rs, RETAINED_TRANSITION_EPOCHS). A run
+# below it has not run the fix for the metadata growth of the first one (#727).
+FOLDING_FEATURE_LEVEL = 11
+RETAINED_TRANSITION_EPOCHS = 1024
+
+
+# How many bytes of records a replica may have held at its last sample over what
+# the segments verified after it can hold: two segments that retention may have
+# removed in between.
+SEGMENTS_GONE_AT_THE_END = 2
+
+
+def trend_limits(profile: dict, series: str, kind: str) -> dict:
+    """The growth limits of a series for a `data` or a `meta` node: the series'
+    own, or what its entry says for that kind of node."""
+    limits = profile["criteria"]["trend"][series]
+    return {**{key: limits[key] for key in TREND_LIMITS}, **limits.get(kind, {})}
+
+
+def level_interval_s(profile: dict) -> int:
+    """How often the driver asks for the level (cluster-soak.sh, LEVEL_INTERVAL)."""
+    return min(profile["duration_s"] // 6, 3600)
 
 
 # What the log keeps beside the records of every segment after the first: the
@@ -214,17 +283,25 @@ def _positive_int(profile: dict, key: str) -> int:
 
 def validate(profile: dict, judging: bool = False) -> dict:
     """Return the profile when it can be run; raise ProfileError naming the key.
-    `judging` accepts the profile of a run archived before ABORT_KEYS existed:
-    the driver needs them, the evaluator does not."""
+    `judging` accepts the profile of a run archived before ABORT_KEYS existed,
+    which only the driver needs, or before LATER_CRITERIA, which it is given."""
     if not isinstance(profile, dict):
         raise ProfileError("a profile is a JSON object")
     if judging and not any(key in profile for key in ABORT_KEYS):
         profile = {**profile, **dict.fromkeys(ABORT_KEYS, sys.maxsize)}
+    if judging and isinstance(profile.get("criteria"), dict) and isinstance(profile["criteria"].get("trend"), dict):
+        criteria = {**LATER_CRITERIA, **profile["criteria"]}
+        profile = {**profile, "criteria": {**criteria, "trend": {**LATER_TRENDS, **criteria["trend"]}}}
     missing = [key for key in REQUIRED_KEYS if key not in profile]
     if missing:
         raise ProfileError(f"profile is missing keys: {', '.join(missing)}")
     for key in INTEGER_KEYS:
         _positive_int(profile, key)
+    # Whether only a run of a release can pass (7d). Optional: a run archived
+    # before the key existed is judged without it.
+    profile = {"release_required": False, **profile}
+    if not isinstance(profile["release_required"], bool):
+        raise ProfileError("release_required must be true or false")
     cycle = profile["fault_cycle"]
     if not isinstance(cycle, list) or not cycle:
         raise ProfileError("profile key 'fault_cycle' must be a non-empty list")
@@ -284,10 +361,19 @@ def validate(profile: dict, judging: bool = False) -> dict:
         entry = trend.get(series)
         if not isinstance(entry, dict):
             raise ProfileError(f"criteria.trend has no entry for '{series}'")
-        for key in ("max_growth_pct", "min_abs_growth"):
-            value = entry.get(key)
-            if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
-                raise ProfileError(f"criteria.trend.{series}.{key} must be a non-negative number")
+        own = {kind: entry[kind] for kind in ("data", "meta") if kind in entry}
+        for kind, limits in own.items():
+            if not isinstance(limits, dict) or not limits or set(limits) - set(TREND_LIMITS):
+                raise ProfileError(f"criteria.trend.{series}.{kind} must set {' or '.join(TREND_LIMITS)}, and nothing else")
+        for where, limits in ((series, entry), *((f"{series}.{kind}", limits) for kind, limits in own.items())):
+            for key in TREND_LIMITS if where == series else limits:
+                value = limits.get(key)
+                if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+                    raise ProfileError(f"criteria.trend.{where}.{key} must be a non-negative number")
+    _positive_int(criteria, "max_epochs_per_fault")
+    mean = criteria["max_mean_epochs_per_fault"]
+    if not isinstance(mean, (int, float)) or isinstance(mean, bool) or mean <= 0:
+        raise ProfileError("criteria.max_mean_epochs_per_fault must be a positive number")
     # Optional, as in the engine soak's profile (default 8): the fewest
     # comparable processes memory and open files are compared across.
     if "trend_min_lifetimes" in criteria:
@@ -367,6 +453,21 @@ def append(path: Path, row: dict) -> None:
         os.close(fd)
 
 
+def say(text: str, stream=None) -> None:
+    """Print a line that nothing depends on. The terminal or the pipe the soak
+    was started from can go away in a week, and a line nobody reads must not
+    change what a command answers: Python exits with 1, or with 120, when its
+    output cannot be written."""
+    stream = stream or sys.stdout
+    try:
+        print(text, file=stream, flush=True)
+    except (OSError, ValueError):
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        except (OSError, ValueError):
+            pass
+
+
 def record_event(run_dir: Path, kind: str, fields: dict) -> dict:
     row = {"elapsed_s": elapsed(run_dir), "ts": _stamp(), "kind": kind, **fields}
     append(run_dir / "events.jsonl", row)
@@ -385,7 +486,15 @@ RETAINED_SIDECARS = "vtop_broker_retention_producer_state_bytes"
 
 # What the sampler keeps from each node's /metrics, by node kind. Summed over
 # labels; a gauge a node does not export in its current role is left out.
-META_METRICS = ("vtop_meta_raft_term", "vtop_meta_raft_leader_id", "vtop_meta_raft_last_applied_index")
+META_METRICS = (
+    "vtop_meta_raft_term",
+    "vtop_meta_raft_leader_id",
+    "vtop_meta_raft_last_applied_index",
+    # What a metadata directory's size is made of. Recorded to explain it; the
+    # size is what is judged.
+    "vtop_meta_state_records",
+    "vtop_meta_snapshot_bytes",
+)
 DATA_METRICS = (
     "vtop_broker_candidate_leading",
     "vtop_broker_held_fencing_epoch",
@@ -446,17 +555,24 @@ def proc_stats(pid: int) -> dict | None:
     return {"rss_bytes": int(rss[1]) * 1024 if rss else None, "open_fds": fds}
 
 
-def dir_bytes(path: Path) -> int | None:
-    if not path.is_dir():
-        return None
-    total = 0
-    for root, _, files in os.walk(path):
-        for name in files:
-            try:
-                total += os.lstat(os.path.join(root, name)).st_blocks * 512
-            except OSError:
-                pass
-    return total
+def dir_bytes(path: Path) -> tuple[int | None, int | None]:
+    """Total and log bytes from the same file stats. A purge between two
+    walks would charge the removed log chunk to the snapshots instead."""
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    total = log = 0
+    try:
+        for root, _, files in os.walk(path, onerror=unreadable):
+            for name in files:
+                size = os.lstat(os.path.join(root, name)).st_blocks * 512
+                total += size
+                if name.endswith(META_LOG_SUFFIX):
+                    log += size
+    except OSError:
+        # A partial walk would look like a smaller directory.
+        return None, None
+    return total, log
 
 
 def node_state(workdir: Path, name: str) -> tuple[int | None, int]:
@@ -471,6 +587,19 @@ def node_state(workdir: Path, name: str) -> tuple[int | None, int]:
     except (OSError, ValueError):
         life = 0
     return pid, life
+
+
+# A chunk of the metadata log (vtop-meta, storage/log.rs).
+META_LOG_SUFFIX = ".vmlog"
+
+
+def oom_kills(vmstat: Path = Path("/proc/vmstat")) -> int | None:
+    """Processes the host's kernel has killed for memory since it booted."""
+    try:
+        found = re.search(r"^oom_kill (\d+)$", vmstat.read_text(), re.MULTILINE)
+    except OSError:
+        return None
+    return int(found[1]) if found else None
 
 
 def acked_total(workdir: Path) -> int:
@@ -488,12 +617,19 @@ def acked_total(workdir: Path) -> int:
 
 
 def sample_once(run_dir: Path, workdir: Path, layout: dict, down_since: dict | None = None) -> dict:
-    """What the producer had acknowledged, and one record per node: up,
+    """What the producer had acknowledged, how many processes the kernel had
+    killed for memory, and one record per node: up,
     lifetime, the process's memory and open files, the data directory's size
     and the gauges the evaluator reads. A node that is down says since when it
     was first sampled down (`down_since` carries that between samples)."""
     down_since = {} if down_since is None else down_since
-    row: dict = {"elapsed_s": elapsed(run_dir), "ts": _stamp(), "acked": acked_total(workdir), "nodes": {}}
+    row: dict = {
+        "elapsed_s": elapsed(run_dir),
+        "ts": _stamp(),
+        "acked": acked_total(workdir),
+        "oom_kills": oom_kills(),
+        "nodes": {},
+    }
     for name, node in layout.items():
         pid, life = node_state(workdir, name)
         stats = proc_stats(pid) if pid else None
@@ -508,7 +644,9 @@ def sample_once(run_dir: Path, workdir: Path, layout: dict, down_since: dict | N
         if metrics is not None:
             entry["metrics"] = metrics
         if node.get("data_dir"):
-            entry["data_dir_bytes"] = dir_bytes(Path(node["data_dir"]))
+            entry["data_dir_bytes"], log_bytes = dir_bytes(Path(node["data_dir"]))
+            if node["kind"] == "meta":
+                entry["log_bytes"] = log_bytes
         if node.get("disk"):
             try:
                 st = os.statvfs(node["disk"])
@@ -635,6 +773,7 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
     faults: list[list] = []  # [start, end or None while it runs]
     fault_running = False
     load_start = None
+    start_level_known = False
     for event in events:
         kind, at, node = event.get("kind"), event["elapsed_s"], event.get("node")
         if kind == "node_exit":
@@ -655,6 +794,17 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
             failed = [] if event.get("ok") else [*failed, at]
         elif kind == "load_start":
             load_start = at
+        elif kind == "feature_level" and isinstance(event.get("level"), int):
+            if event.get("when") == "start" and 0 <= at <= profile["duration_s"] / 4:
+                start_level_known = True
+            if event["level"] < FOLDING_FEATURE_LEVEL:
+                return {
+                    "rule": "feature_level",
+                    "node": None,
+                    "since_s": at,
+                    "reason": f"the cluster runs at feature level {event['level']}, and the fix for the metadata "
+                    f"growth needs {FOLDING_FEATURE_LEVEL}: this run could not show it",
+                }
 
     # What the last sample found, and whether it is recent enough to go by.
     last_s = samples[-1]["elapsed_s"] if samples else load_start
@@ -716,6 +866,16 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
         if idle >= profile["no_ack_abort_s"]:
             what = f"the producer has had nothing acknowledged since {since:.0f} s"
             return _abort("no_acknowledgement", None, since, what, idle, profile["no_ack_abort_s"])
+    # The driver records the start level before load_start. A later hourly
+    # answer cannot establish what the cluster ran at the start. Keep a
+    # deadline as well in case load_start itself was lost.
+    if load_start is not None and not start_level_known:
+        return {"rule": "feature_level", "node": None, "since_s": load_start, "harness_fault": True,
+                "reason": "no feature level recorded at the start of the load"}
+    limit = 2 * level_interval_s(profile) + 120
+    if not start_level_known and now_s >= limit:
+        what = "the cluster has not said which feature level it ran at on startup"
+        return {**_abort("feature_level", None, 0.0, what, now_s, limit), "harness_fault": True}
     return None
 
 
@@ -763,6 +923,64 @@ def _said_before(path: Path, count: int) -> bool:
     return False
 
 
+def sample_gaps(profile: dict, samples: list[dict]) -> list[tuple[str, float, float]]:
+    """(node, from, to) for every stretch over `criteria.max_sample_gap_s` in which
+    a node was not both measured and scraped. One of them is enough for the
+    evaluator's `samples` criterion to be no result."""
+    limit = profile["criteria"]["max_sample_gap_s"]
+    seen: dict[str, float] = {}
+    gaps = []
+    for sample in samples:
+        at = sample["elapsed_s"]
+        for name, node in (sample.get("nodes") or {}).items():
+            before = seen.setdefault(name, at)
+            if node.get("up") and node.get("rss_bytes") is not None and node.get("metrics"):
+                if at - before > limit:
+                    gaps.append((name, before, at))
+                seen[name] = at
+    if samples:
+        last = samples[-1]["elapsed_s"]
+        gaps += [(name, since, last) for name, since in seen.items() if last - since > limit]
+    return gaps
+
+
+def pass_ruled_out(profile: dict, run_dir: Path, samples: list[dict], damaged_events: int) -> dict[str, str]:
+    """What has already made a pass impossible without being a fault of the cluster:
+    a key for each, and what to say. The run goes on, for what it may still
+    find, and whoever watches it has to know that it cannot pass any more."""
+    found = {}
+    try:
+        lost = sum(1 for line in (run_dir / "events-lost.txt").read_bytes().splitlines() if line.strip())
+    except OSError:
+        lost = 0
+    if lost:
+        found["events lost"] = f"{lost} event(s) could not be recorded (events-lost.txt)"
+    if damaged_events:
+        found["events damaged"] = f"{damaged_events} damaged line(s) in events.jsonl"
+    limit = profile["criteria"]["max_sample_gap_s"]
+    for name, since, _ in sample_gaps(profile, samples):
+        found[f"gap {name} {since:.0f}"] = f"{name} was not sampled for over {limit} s from {since:.0f} s"
+    return found
+
+
+def warn_pass_ruled_out(run_dir: Path, found: dict[str, str]) -> None:
+    """Say each of them once, loudly: cannot-pass.txt holds what was said."""
+    path = run_dir / "cannot-pass.txt"
+    try:
+        said = {line.split("\t", 1)[0] for line in path.read_text().splitlines()}
+    except (OSError, ValueError):
+        said = set()
+    new = {key: text for key, text in found.items() if key not in said}
+    if not new:
+        return
+    try:
+        with open(path, "a") as handle:
+            handle.write("".join(f"{key}\t{text}\n" for key, text in new.items()))
+    except OSError:
+        pass
+    say(f"=== THIS RUN CAN NO LONGER PASS: {'; '.join(new.values())}. It goes on, because it can still find a fault ===")
+
+
 def abort_check(profile: dict, run_dir: Path) -> int:
     """Decide from what the run has recorded; 0 to go on, ABORT_EXIT to stop.
     An abort is said on stdout, where the operator's terminal or log has it,
@@ -774,11 +992,12 @@ def abort_check(profile: dict, run_dir: Path) -> int:
     samples, damaged_samples = _complete_rows(run_dir / "samples.jsonl", SAMPLES_TAIL_BYTES)
     for name, damaged in (("events", damaged_events), ("samples", damaged_samples)):
         if damaged and not _said_before(run_dir / f"{name}-damaged.txt", damaged):
-            print(f"WARNING: {damaged} damaged line(s) in {name}.jsonl left out of the check", flush=True)
+            say(f"WARNING: {damaged} damaged line(s) in {name}.jsonl left out of the check")
     found = abort_decision(events, samples, now_s, profile)
     if found is None:
+        warn_pass_ruled_out(run_dir, pass_ruled_out(profile, run_dir, samples, damaged_events))
         return 0
-    print(f"=== SOAK ABORTED EARLY: {found['reason']} ===", flush=True)
+    say(f"=== SOAK ABORTED EARLY: {found['reason']} ===")
     text = json.dumps({**found, "elapsed_s": now_s, "ts": _stamp()}, indent=2, sort_keys=True) + "\n"
     for what, write in (
         ("aborted.json", lambda: (run_dir / "aborted.json").write_text(text)),
@@ -787,7 +1006,7 @@ def abort_check(profile: dict, run_dir: Path) -> int:
         try:
             write()
         except OSError as error:
-            print(f"WARNING: could not write {what} ({error}); the run stops all the same", flush=True)
+            say(f"WARNING: could not write {what} ({error}); the run stops all the same")
     return ABORT_EXIT
 
 
@@ -796,31 +1015,87 @@ def abort_check(profile: dict, run_dir: Path) -> int:
 # ---------------------------------------------------------------------------
 
 ROLE_LINE = re.compile(r"data_node_role_changed role=leader\b.*?\bepoch=(\d+)")
+# A leader whose lease is granted again while it still leads goes on at the new
+# epoch without changing its role, and logs this line only (vtop-node,
+# lease_agent.rs).
+GRANT_LINE = re.compile(r"\brange lease held\b.*?\bfencing_epoch=(\d+)")
+# The driver waits for this line before it counts a lifetime.
+READY_LINE = "data_node_ready"
 
 
 def leaders(log_dir: Path) -> list[dict]:
-    """Every `role=leader` transition in every data node's logs, one row per
-    line: which node, in which of its lifetimes, at which epoch. Each node
-    lifetime logs to its own file, `data-candidate-<n>-<lifetime>.log`."""
+    """Every leadership in every data node's logs, one row per epoch: which node, in
+    which of its lifetimes, at which epoch, from the `role=leader` line or, when
+    there is none for that epoch, from the lease it was granted (`grant`). Each
+    node lifetime logs to its own file, `data-candidate-<n>-<lifetime>.log`.
+
+    Raises OSError when a log is missing or has lost a part, as far as that
+    shows (check_lifetime_logs)."""
     rows = []
     pattern = re.compile(r"^data-candidate-(\d+)-(\d+)\.log$")
+    logged: dict[tuple[str, int], str] = {}
     for path in sorted(log_dir.iterdir()):
         match = pattern.match(path.name)
         if not match:
             continue
-        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-            role = ROLE_LINE.search(line)
+        node, life = f"data-{match[1]}", int(match[2])
+        text = logged[node, life] = path.read_text(errors="replace")
+        led: dict[int, dict] = {}
+        for number, line in enumerate(text.splitlines(), 1):
+            role, grant = ROLE_LINE.search(line), GRANT_LINE.search(line)
+            if not role and not grant:
+                continue
+            epoch = int((role or grant)[1])
+            row = {"node": node, "lifetime": life, "epoch": epoch, "log": path.name, "line": number}
             if role:
-                rows.append(
-                    {
-                        "node": f"data-{match[1]}",
-                        "lifetime": int(match[2]),
-                        "epoch": int(role[1]),
-                        "log": path.name,
-                        "line": number,
-                    }
-                )
+                led[epoch] = row
+            else:
+                led.setdefault(epoch, {**row, "grant": True})
+        rows += led.values()
+    check_lifetime_logs(log_dir, logged)
     return rows
+
+
+def check_lifetime_logs(log_dir: Path, logged: dict[tuple[str, int], str]) -> None:
+    """Every data node lifetime the driver counted has its log, from its start to at
+    least where it was when the process had gone.
+
+    The counters (work/nodes) say how many lifetimes there were, and without
+    them a missing log cannot be told from a node that never restarted. The
+    driver counts a lifetime once its log says it is ready, and records the
+    log's size (`log_bytes` in `node_exit`) once the process is gone. A log
+    changed in its middle at the same size does not show."""
+    nodes = log_dir.parent / "nodes"
+    if not nodes.is_dir():
+        raise OSError(f"no {nodes}: how many lifetimes each data node had is not known")
+    counted = {}
+    for counter in nodes.iterdir():
+        match = re.fullmatch(r"(data-\d+)\.life", counter.name)
+        if match:
+            counted[match[1]] = int(counter.read_text())
+    for (node, life), text in logged.items():
+        # A lifetime that never got ready has a log and is not counted.
+        if life > counted.get(node, 0) and READY_LINE in text:
+            raise OSError(f"{node} logged a lifetime {life} that nodes/{node}.life does not count")
+    for node, lives in counted.items():
+        for life in range(1, lives + 1):
+            name = f"data-candidate-{node.removeprefix('data-')}-{life}.log"
+            if not logged.get((node, life)):
+                raise OSError(f"missing or empty data node log: {name}")
+            if READY_LINE not in logged[node, life]:
+                raise OSError(f"data node log cut short: {name} does not say the node was ready")
+    lifetime_of = {}
+    for event in _complete_rows(log_dir.parent.parent / "events.jsonl")[0]:
+        node, pid, size = event.get("node"), event.get("pid"), event.get("log_bytes")
+        if event.get("kind") == "node_start":
+            lifetime_of[node, pid] = event.get("lifetime")
+        elif event.get("kind") == "node_exit" and isinstance(size, int) and (node, pid) in lifetime_of:
+            life = lifetime_of[node, pid]
+            if (node, life) not in logged:
+                continue
+            path = log_dir / f"data-candidate-{node.removeprefix('data-')}-{life}.log"
+            if path.stat().st_size < size:
+                raise OSError(f"data node log cut short: {path.name} had {size} bytes when its node exited")
 
 
 # ---------------------------------------------------------------------------
@@ -1056,8 +1331,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "abort-check":
             return abort_check(load(args.profile), args.run_dir)
         elif args.command == "leaders":
-            for row in leaders(args.log_dir):
-                print(json.dumps(row, sort_keys=True))
+            try:
+                for row in leaders(args.log_dir):
+                    print(json.dumps(row, sort_keys=True))
+            except (OSError, ValueError) as error:
+                print(f"cluster_soak: cannot collect leaderships: {error}", file=sys.stderr)
+                return 2
         elif args.command == "shim-source":
             sys.stdout.write(soak_lab.extract_skew_shim_source())
         elif args.command == "binaries":
