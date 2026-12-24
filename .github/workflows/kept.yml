@@ -1,0 +1,62 @@
+name: kept range (throwaway)
+on:
+  push:
+    branches: ["scratch/owed-kept"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        ledger: [sqlite, postgres]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18
+        ports: ["5432:5432"]
+        env:
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-pg-${{ hashFiles('**/Cargo.lock') }}
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Adapters
+        if: matrix.ledger == 'sqlite'
+        run: cargo test -p vtop-adapters --no-default-features --lib --locked --no-fail-fast 2>&1 | tee adapters.log | tail -150; exit ${PIPESTATUS[0]}
+      - name: Engine table and kept ranges
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          if [ "${{ matrix.ledger }}" = postgres ]; then
+            export VTOP_TEST_POSTGRES=postgres://postgres:vtop@localhost:5432/vtop
+          fi
+          time cargo test -p vtop-cli --no-default-features --features postgres --lib --locked --no-fail-fast -- source_matrix --nocapture --test-threads=2
+      - name: Ledgers used
+        if: matrix.ledger == 'postgres' && (success() || failure())
+        run: docker exec ${{ job.services.postgres.id }} psql -U postgres -tc "select count(*) from pg_database where datname like 'vtop_matrix_%'"
+      - name: Every other test of the crate
+        if: matrix.ledger == 'sqlite' && (success() || failure())
+        run: cargo test -p vtop-cli --no-default-features --features postgres --locked --no-fail-fast --tests -- --skip source_matrix 2>&1 | grep -v " ok$" | tail -200; exit ${PIPESTATUS[0]}
+      - name: Clippy
+        if: matrix.ledger == 'sqlite' && (success() || failure())
+        run: cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked --no-default-features --features postgres -- -D warnings
