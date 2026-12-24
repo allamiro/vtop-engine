@@ -235,6 +235,10 @@ services:
     # find it already present instead of building a second time.
     image: vtop-engine:local
     container_name: vtop-engine
+    # One source pass plus one flush (docs/reference/cli.md, "Stopping vtopctl
+    # run"). Compose's default of 10 s can cut off a pass that checks changed
+    # syslog spools, and the next start does it again.
+    stop_grace_period: 120s
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]

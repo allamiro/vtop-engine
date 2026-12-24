@@ -78,6 +78,16 @@ The default stays `gzip` so a config that omits it keeps its output format;
 [`examples/config.yaml`](../../examples/config.yaml) records why it sets
 `zstd` level 3 explicitly.
 
+**Changing `type` or `level` archives changed syslog spools once more**
+(from v0.12.13). At a start the engine tells a spool from another one in its
+place by compressing its last archived range again. After a change of the type
+or the level, or an upgrade to a build with another version of the compressor,
+the result differs for the same bytes. So each spool that was written to since
+its last committed batch is read once more from byte 0, with a WARN that names
+both possible causes; what was archived of it is archived again. Spools that did not change, files and
+Kafka are not affected
+([limitations](../reference/limitations.md#known-limitations)).
+
 ## `checksum`
 
 | Key | Default | Meaning |
