@@ -78,7 +78,7 @@ CONFIGS = {
 # pattern that matches rotated files, and only these cells can follow it: they start on an empty spool, while every
 # other cell's backlog is in rotated files before the tool starts.
 CELL_CONFIGS = {
-    "fluent-bit": {"durable": {cell: f"{TOOLS}/fluent-bit/durable-live.conf" for cell in LIVE_CELLS}},
+    "fluent-bit": {"durable": {cell: f"{TOOLS}/fluent-bit/durable-live.conf" for cell in LIVE_CELLS + tuple(filter(None, os.environ.get("X_EXACT", "").split(",")))}},
 }
 PREFIX = {"fluent-bit": "fluent-bit", "vtop": "vtop", "vector": "vector", "otel-collector": "otel"}
 TELEMETRY = {

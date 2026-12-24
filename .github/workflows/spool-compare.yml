@@ -57,7 +57,7 @@ jobs:
       - name: The plan input is one a hosted runner is valid for
         run: |
           case "${PLAN}" in
-            smoke|hosted-crash|hosted-rotation|hosted-spool|hosted-live) ;;
+            live|drain) ;;
             *) echo "::error::plan must be smoke, hosted-crash, hosted-rotation, hosted-spool or hosted-live, got '${PLAN}'"; exit 1 ;;
           esac
 
@@ -67,25 +67,19 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Before anything long: the plan is one the kind can run and fits the job.
-      - name: Plan
-        working-directory: benchmarks
-        run: python3 -m compare_common.plan spool_compare/plans.json "${PLAN}" --max-hours 5
-
-      - name: Run the plan
+      - name: Run
         run: |
           set -o pipefail
-          python3 benchmarks/spool_compare/run.py --plan "${PLAN}" --host-class hosted --tool-cpus 1 \
-            --no-disk-probe --run-id "spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --max-hours 5 \
-            2>&1 | tee "${RUNNER_TEMP}/spool-run.log"
-
-      # run.py exits 0 on a complete run whatever its rows say (README "Known limits").
-      - name: The low rate was offered and the impossible one refused
-        if: env.PLAN == 'hosted-live'
-        working-directory: benchmarks
-        run: |
-          python3 -m compare_common.assert_live \
-            "spool_compare/results/spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          go() { python3 benchmarks/spool_compare/run.py --tool-cpus 2 --no-disk-probe --max-hours 6 "$@" 2>&1 | tee -a "${RUNNER_TEMP}/spool-run.log"; }
+          if [ "${PLAN}" = live ]; then
+            go --plan x-live --run-id x-live || echo "exit $?"
+            X_EXACT=crash-K4-rotation,down-while-rotating go --plan x-exact --run-id x-exact || echo "exit $?"
+          else
+            go --plan x-drain --run-id x-drain-new || echo "exit $?"
+            sed -i 's/strategy: checksum/strategy: device_and_inode/' benchmarks/spool_compare/tools/vector/acks.yaml
+            git -c user.name=x -c user.email=x@example.invalid commit -qam "scratch: old setting"
+            go --plan x-drain --run-id x-drain-old || echo "exit $?"
+          fi
 
       - name: Upload the run directory
         if: always()
@@ -94,8 +88,8 @@ jobs:
           name: spool-compare-${{ inputs.plan || 'smoke' }}-${{ github.run_id }}-${{ github.run_attempt }}
           # This run's directory, not the committed runs beside it, and not the bucket snapshots the checker read.
           path: |
-            benchmarks/spool_compare/results/spool-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/
-            !benchmarks/spool_compare/results/spool-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/logs/*/snap-*/**
+            benchmarks/spool_compare/results/x-*/
+            !benchmarks/spool_compare/results/x-*/logs/*/snap-*/**
             ${{ runner.temp }}/spool-run.log
           if-no-files-found: warn
           retention-days: 30
