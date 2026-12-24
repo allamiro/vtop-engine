@@ -137,6 +137,11 @@ dispatch, and on a pull request that changes the workflow, the script or the
 Kafka source. What an operator sees and does is in the
 [runbook](../operate/runbooks.md#vtopkafkatopicrecreated).
 
+One more run recreates nothing. With `auto_offset_reset: latest`, the records the
+engine was to read next are removed from the topic, while it is stopped and while
+it runs. Every record that is left must be archived, and exactly those that were
+removed must be counted as lost.
+
 ## A broker that is not Apache Kafka
 
 **Redpanda v26.3.1** (`redpandadata/redpanda`, a single node in

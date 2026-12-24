@@ -2460,6 +2460,113 @@ async fn a_restart_with_a_ledger_past_the_end_of_the_log_skips_nothing() {
     }
 }
 
+/// Read on until what is produced now is archived, and return which of
+/// `offsets` of partition 0 are not.
+async fn not_archived(
+    engine: &mut vtop_cli::Engine,
+    (topic, id): (&str, &str),
+    offsets: std::ops::RangeInclusive<i64>,
+) -> Vec<i64> {
+    // Whatever starts at the end of the log has started there by then.
+    for _ in 0..8 {
+        if let Err(e) = engine.process_once(SOURCE).await {
+            eprintln!("a pass failed: {e}");
+        }
+    }
+    produce_to(topic, 0, 5);
+    let last = offsets.end() + 5;
+    for _ in 0..60 {
+        if let Err(e) = engine.process_once(SOURCE).await {
+            eprintln!("a pass failed: {e}");
+        }
+        let archived = archived_of(engine, id).await;
+        let have = |offset: &i64| archived.get(&0).is_some_and(|of| of.contains_key(offset));
+        if have(&last) {
+            return offsets.filter(|offset| !have(offset)).collect();
+        }
+    }
+    panic!("it does not read on: {:?}", all_archived(engine).await);
+}
+
+/// #727: the position the engine holds is not in the log any more, because
+/// retention removed it or the log was cut short. The broker answers out of
+/// range, and under `latest` the engine went on at the end of the log.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_position_the_log_no_longer_holds_goes_on_at_its_first_record() {
+    let lost = || {
+        vtop_core::telemetry::init()
+            .unwrap()
+            .retention_lost_records_total
+            .with_label_values(&["default", "kafka"])
+            .get()
+    };
+    let mut found = Vec::new();
+    for reset in ["latest", "earliest"] {
+        for case in ["at a start", "in a running engine", "above the end"] {
+            let topic = fresh_topic_name("expired");
+            let _topic = create_topic_of(&topic, 1).await;
+            produce_to(&topic, 0, 20);
+            let group = unique_group("expired");
+            let dir = tempfile::tempdir().unwrap();
+            let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+            let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+            let id = id_of(&topic).await;
+            archive_all_of(&mut engine, &id, &[20]).await;
+            let new_ledger = tempfile::tempdir().unwrap();
+            let before = lost();
+            let (first, removed) = match case {
+                "at a start" => {
+                    drop(engine);
+                    produce_to(&topic, 0, 30);
+                    delete_below(&topic, 35).await;
+                    engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+                    (35, 15)
+                }
+                "in a running engine" => {
+                    drop(engine);
+                    engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+                    produce_to(&topic, 0, 10);
+                    let throttled = vtop_upload::MockBackend::new().with_throttled_manifest_puts(1);
+                    let throttled = std::sync::Arc::new(throttled);
+                    let (start, end, _) = fail_first_window(&mut engine, &throttled).await;
+                    assert_eq!((start, end), (20, 29), "{reset}, {case}");
+                    produce_to(&topic, 0, 20);
+                    delete_below(&topic, 35).await;
+                    (35, 15)
+                }
+                _ => {
+                    drop(engine);
+                    stale_commit(&topic, &group, 99).await;
+                    produce_to(&topic, 0, 30);
+                    engine = engine_over(new_ledger.path(), &topic, &group, reset, &mock).await;
+                    (0, 0)
+                }
+            };
+            let missing = not_archived(&mut engine, (&topic, &id), first..=49).await;
+            let ranges = all_archived(&engine).await;
+            // The engine asks once a minute where the log begins.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            while lost() - before < removed && std::time::Instant::now() < until {
+                engine.process_once(SOURCE).await.expect("an idle pass");
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            let counted = lost() - before;
+            let line = format!(
+                "{reset}, {case}: {} of {} missing, {counted} counted as removed, {removed} \
+                 were; {ranges:?}",
+                missing.len(),
+                50 - first
+            );
+            eprintln!("FOUND {line}");
+            if !missing.is_empty() || counted != removed {
+                found.push(line);
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 /// #727: the engine dies while a recreated topic is only partly read again,
 /// with a low window failed and higher ones of the same partition archived.
 /// The restart must not go on above the ones that are not: also when the
