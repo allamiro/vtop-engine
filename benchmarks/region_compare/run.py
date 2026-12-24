@@ -336,7 +336,7 @@ class Harness:
                 out["tls_verify"] = "on"
                 self.transfer(item, target, store, settings, prefix, link, out)
         finally:
-            pass  # first, or it could go on storing
+            self.rig.discard()  # first, or it could go on storing
             self.clear(store, prefix)
         if self.credentials and self.credentials.failure:
             log(f"the engine's credentials could not be renewed: {self.credentials.failure}")
