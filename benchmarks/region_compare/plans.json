@@ -33,7 +33,7 @@
    ]
   },
   "jan-regions": {
-   "_comment": "The full link: 48 files of 20 MiB and 10,000 of 4 KiB, three rounds, the regions' order turned by one each round, and a kill per region. scrub reads every large object once more, so rounds 2 and 3 of the large files go without it; the harness reads every object in every round.",
+   "_comment": "The full link: 48 files of 20 MiB in three rounds, the regions' order turned by one each round; 10,000 of 4 KiB once, since their requests cost the most; and a kill per region. scrub reads every large object once more, so rounds 2 and 3 of the large files go without it; the harness reads every object in every round.",
    "host_class": "dedicated",
    "systems": ["vtop"],
    "profiles": {"vtop": ["strong"]},
@@ -44,7 +44,7 @@
      {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
      {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
     ]},
-    {"cell": "transfer", "repetitions": 1, "minutes_per_run": 10.5, "params": {"timeout_minutes": 90}, "variants": [
+    {"cell": "transfer", "repetitions": 1, "minutes_per_run": 7.5, "params": {"timeout_minutes": 90}, "variants": [
      {"region": "us-east-1", "link": "full", "workload": "large", "round": 1},
      {"region": "us-east-1", "link": "full", "workload": "small", "round": 1},
      {"region": "us-west-2", "link": "full", "workload": "large", "round": 1},
@@ -53,22 +53,14 @@
      {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
      {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1},
      {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 2},
      {"region": "us-west-2", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 2},
      {"region": "eu-west-1", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 2},
      {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 2},
      {"region": "us-east-1", "link": "full", "workload": "large", "round": 2, "scrub": false},
      {"region": "eu-west-1", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 3},
      {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 3},
      {"region": "us-east-1", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 3},
-     {"region": "us-west-2", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 3}
+     {"region": "us-west-2", "link": "full", "workload": "large", "round": 3, "scrub": false}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 5, "variants": [
      {"region": "us-east-1", "link": "full", "workload": "large", "round": 1},

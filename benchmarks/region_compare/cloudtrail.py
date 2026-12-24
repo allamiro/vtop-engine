@@ -39,6 +39,8 @@ def start(aws, trail, log_bucket, buckets):
     aws["s3"].create_bucket(Bucket=log_bucket)
     aws["s3"].put_public_access_block(Bucket=log_bucket, PublicAccessBlockConfiguration=dict.fromkeys(
         ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True))
+    aws["s3"].put_bucket_lifecycle_configuration(Bucket=log_bucket, LifecycleConfiguration={"Rules": [{
+        "ID": "expire", "Status": "Enabled", "Filter": {"Prefix": ""}, "Expiration": {"Days": 30}}]})
     service = {"Effect": "Allow", "Principal": {"Service": "cloudtrail.amazonaws.com"}}
     only = {"aws:SourceArn": arn}
     aws["s3"].put_bucket_policy(Bucket=log_bucket, Policy=json.dumps({"Version": "2012-10-17", "Statement": [

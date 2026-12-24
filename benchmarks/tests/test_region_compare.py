@@ -46,12 +46,34 @@ def test_the_january_plans_hold_every_link_workload_and_kill():
         for workload in ("large", "small"):
             rounds = [v["round"] for v in timed if v["region"] == region and v["link"] == "full"
                       and v["workload"] == workload]
-            assert sorted(rounds) == [1, 2, 3]
+            assert sorted(rounds) == ([1, 2, 3] if workload == "large" else [1])
         for link in ("limited", "limited-loss1", "limited-policed"):
             assert [v for v in timed if v["region"] == region and v["link"] == link]
     kills = [item.variant for item in items if item.cell == "kill"]
     assert {v["region"] for v in kills if v["link"] == "full"} == set(cost.PRICES)
     assert {v["link"] for v in kills} == set(kind.LINKS)
+
+
+def test_what_the_plans_leave_out_is_what_the_scope_and_the_readme_say():
+    timed = [item for name in REAL[1:] for item in plans.schedule(every_plan()[name], kind.KIND)
+             if item.cell == "transfer"]
+    kills = [item for name in REAL[1:] for item in plans.schedule(every_plan()[name], kind.KIND)
+             if item.cell == "kill"]
+    assert len(kills) == 7
+    for item in timed:
+        link, large = item.variant["link"], item.variant["workload"] == "large"
+        assert item.params.get("scrub", True) is (item.variant["round"] == 1)
+        if large:
+            assert run.workload(item)[0] == {"full": 48, "limited-policed": 12}.get(link, 24)
+        if link != "full" and item.variant["region"] == "us-east-1":
+            assert item.variant["round"] == 1
+    with open(os.path.join(HERE, "README.md"), encoding="utf-8") as handle:
+        text = handle.read()
+    assert set(run.scope(every_plan()["lab"])) == set(run.SCOPE)
+    assert set(run.scope(every_plan()["jan-loss1"])) == {*run.SCOPE, *run.JANUARY_SCOPE}
+    for source in ("file", "syslog_spool", "kafka"):
+        assert source in run.SCOPE["sources"].split("NOT CHECKED: ")[1].split(", ")
+        assert f"| `{source}` | NOT CHECKED |" in text
 
 
 def test_the_regions_take_turns_to_go_first():

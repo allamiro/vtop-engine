@@ -60,6 +60,19 @@ PLANTED = {
     "shaper-changed": {"smoke": ("refused", NO_RESULT + "the shaper changed")},
     "late-kill": {"kill": ("refused", NO_RESULT + "the kill came")},
 }
+# What a page that shows a result has to say with it (`scope`). Recorded in the run and printed by --check.
+SCOPE = {
+    "sources": "whole-file. NOT CHECKED: file, syslog_spool, kafka",
+    "calibration": "the shaper on this host, not the path to the region",
+}
+JANUARY_SCOPE = {
+    "repetitions": "three rounds of the large files on the full link; the 10,000 small files ran once per region, so "
+                   "their figures have no spread",
+    "limited links": "24 files of 20 MiB, and 12 where the link polices, instead of 48; three rounds in the three far "
+                     "regions and one in the engine's own region",
+    "kills": "one per region on the full link and one on each limited link, not one for every pair of the two",
+    "scrub": "in round 1 of the large files only; every object of every run was read back and compared",
+}
 MEASURED = {
     "tls_version, tls_group, tls_cipher": "the ServerHello of each of the engine's connections, captured at its own "
                                           "interface; `not measured` where it could not be read",
@@ -447,6 +460,11 @@ def lab_credentials() -> dict[str, str]:
 # --------------------------------------------------------------------- main
 
 
+def scope(plan: dict[str, Any]) -> dict[str, str]:
+    """What this plan's results do not cover."""
+    return {**SCOPE, **(JANUARY_SCOPE if plan["name"].startswith("jan-") else {})}
+
+
 def regions_of(plan: dict[str, Any]) -> list[str]:
     return sorted({variant["region"] for cell in plan["cells"] for variant in cell["variants"]})
 
@@ -537,6 +555,8 @@ def check_run(run_dir: str) -> int:
         print(f"missing: {text}")
     for row in rows:
         print(" ".join((row["cell"], *(row[c] for c in KIND.variant_columns), row["status"], row["note"])).rstrip())
+    for name, text in scope(env["plan"]).items():
+        print(f"{name}: {text}")
     return 2 if problems or extra else outcome_code(rows, len(missing))
 
 
@@ -651,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
                                           telemetry={"vtop": "none to turn off"}, private=bool(plan.get("plant")),
                                           extra={"projected_hours": round(hours, 2), "seed": SEED,
                                                  "store": comparable["store"], "sources": ["whole-file"],
+                                                 "scope": scope(plan),
                                                  "measured": MEASURED})
     environment.save(run_dir, env)
     # A caller's time limit ends in SIGTERM; the containers and a gigabyte of files are cleared away then too.

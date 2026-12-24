@@ -7,9 +7,9 @@
   "instance_type": "m6i.xlarge",
   "root_gib": 30,
   "data_gib": 50,
-  "hours": 14,
-  "min_hours": 7,
-  "extras_usd": 8.5,
+  "hours": 12,
+  "min_hours": 6,
+  "extras_usd": 5.8,
   "packages": [
     "python3-boto3",
     "openssl"
@@ -41,7 +41,7 @@
       "name": "full",
       "kind": "region",
       "plan": "jan-regions",
-      "minutes": 300,
+      "minutes": 170,
       "sources": [
         "whole-file"
       ]
