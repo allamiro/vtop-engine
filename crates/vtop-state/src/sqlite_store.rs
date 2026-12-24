@@ -524,6 +524,14 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
         passed_over: None,
+        // Not in every cursor query.
+        range: crate::models::ArchivedRange::of_row(
+            r.try_get("batch_id").ok(),
+            r.try_get("first").ok(),
+            r.try_get("last").ok(),
+            r.try_get("created_at").ok(),
+            r.try_get("digest").ok().flatten(),
+        ),
     })
 }
 
@@ -1179,6 +1187,19 @@ impl StateStore for SqliteStateStore {
             .collect())
     }
 
+    async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError> {
+        let before: Option<bool> = sqlx::query_scalar(
+            "SELECT a.rowid < b.rowid FROM batches a, batches b \
+             WHERE a.batch_id = ? AND b.batch_id = ?",
+        )
+        .bind(earlier)
+        .bind(later)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(before.unwrap_or(false))
+    }
+
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
         let newest: Option<String> = sqlx::query_scalar(NEWEST_CREATED_AT_SQL)
             .fetch_one(&self.pool)
@@ -1374,8 +1395,11 @@ impl StateStore for SqliteStateStore {
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written \
-             FROM latest WHERE rn = 1 OR written = last_written ORDER BY path, rn",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written, \
+                    b.progress_start_json AS first, b.progress_end_json AS last, \
+                    b.object_sha256 AS digest, b.created_at AS created_at, b.batch_id \
+             FROM latest JOIN batches b ON b.rowid = written \
+             WHERE rn = 1 OR written = last_written ORDER BY path, rn",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
@@ -3182,6 +3206,16 @@ mod tests {
     async fn sqlite_answers_the_newest_created_at_of_all_rows() {
         let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
         test_battery::newest_created_at_is_the_latest_of_all_rows(&store).await;
+        // `stamp-2` was created before `stamp-3` and written after it.
+        for (earlier, later, before) in [
+            ("stamp-3", "stamp-2", true),
+            ("stamp-2", "stamp-3", false),
+            ("stamp-2", "stamp-2", false),
+            ("stamp-2", "no such row", false),
+        ] {
+            let answer = store.written_before(earlier, later).await.unwrap();
+            assert_eq!(answer, before, "{earlier}, {later}");
+        }
     }
 
     /// Committed file rows of one path, in the order given: (inode, first

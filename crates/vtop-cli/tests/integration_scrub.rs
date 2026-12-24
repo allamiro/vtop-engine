@@ -1982,6 +1982,9 @@ impl StateStore for PrunedAfterTheScan {
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
         unreachable!("not a question of the scrub's")
     }
+    async fn written_before(&self, _: &str, _: &str) -> Result<bool, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
         unreachable!("not a question of the scrub's")
     }

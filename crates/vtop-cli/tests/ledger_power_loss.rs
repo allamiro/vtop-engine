@@ -191,6 +191,9 @@ impl StateStore for Recorder {
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
         self.inner.committed_kafka_offsets().await
     }
+    async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError> {
+        self.inner.written_before(earlier, later).await
+    }
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
         self.inner.newest_created_at().await
     }
