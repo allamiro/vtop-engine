@@ -21,13 +21,19 @@ pub(crate) enum Match {
     Unseen(PathBuf, String),
 }
 
-/// The paths a listing could not look up, and why.
-pub(crate) type Unseen = HashMap<String, String>;
+/// The paths a listing could not look up, and why. Compared as paths, not as
+/// text: `glob` hands a directory over as the pattern spells it (`/logs/.` for
+/// `/logs/./*.log`).
+pub(crate) type Unseen = HashMap<PathBuf, String>;
 
 /// Whether `path` is one of `unseen` or below one: a listing without it does
 /// not say that it is gone.
 pub(crate) fn hidden(path: &str, unseen: &Unseen) -> bool {
-    let is_unseen = |above: &Path| above.to_str().is_some_and(|a| unseen.contains_key(a));
+    // The last one above a relative path is empty: this process's directory.
+    let is_unseen = |above: &Path| {
+        let here = above.as_os_str().is_empty();
+        unseen.contains_key(if here { Path::new(".") } else { above })
+    };
     !unseen.is_empty() && Path::new(path).ancestors().any(is_unseen)
 }
 
@@ -41,7 +47,7 @@ pub(crate) fn unseen_error(path: &str, reason: &str) -> VtopError {
 
 /// Whether `e` says that nothing is at a path, rather than that it could not
 /// be found out.
-fn absent(e: &Error) -> bool {
+pub(crate) fn absent(e: &Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
@@ -442,11 +448,23 @@ mod tests {
 
     #[test]
     fn what_is_below_an_unseen_path_is_hidden() {
-        let unseen = Unseen::from([("/logs/closed".to_owned(), String::new())]);
+        let unseen = Unseen::from([("/logs/closed".into(), String::new())]);
         assert!(hidden("/logs/closed/a.log", &unseen));
         assert!(hidden("/logs/closed", &unseen));
         assert!(!hidden("/logs/closed2/a.log", &unseen));
         assert!(!hidden("/logs/a.log", &unseen));
+        // `glob` hands over the directory as the pattern spells it.
+        for (path, above) in [
+            ("/logs/./a.log", "/logs/."),
+            ("/logs/a.log", "/logs/"),
+            ("a.log", "."),
+            ("logs/a.log", "."),
+        ] {
+            let unseen = Unseen::from([(above.into(), String::new())]);
+            assert!(hidden(path, &unseen), "{path} below {above}");
+        }
+        let here = Unseen::from([(".".into(), String::new())]);
+        assert!(!hidden("/logs/a.log", &here));
     }
 
     #[cfg(unix)]

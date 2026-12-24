@@ -6,7 +6,8 @@
 //! verification, replay state, and the commit rule.
 
 use crate::base::{
-    AdapterReadReport, DiscoveredSource, ReadResult, ReplayRange, SourceAdapter, SourceReadOutcome,
+    AdapterReadReport, DiscoveredSource, ReadResult, Replaced, ReplayRange, SourceAdapter,
+    SourceReadOutcome,
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::file_source::{
@@ -39,6 +40,54 @@ struct SpoolCursor {
     /// `(inode, read_byte)` recorded when a replay validated and rewound this
     /// cursor; valid only while `read_byte` is still where the rewind put it.
     rewound_for: Option<(u64, u64)>,
+}
+
+impl SpoolCursor {
+    /// Where a rewind has put the next read of the spool with `inode`, as long
+    /// as nothing was read since.
+    fn rewound_to(&self, inode: Option<u64>) -> Option<u64> {
+        let (rewound, at) = self.rewound_for?;
+        (Some(rewound) == inode && at == self.read_byte).then_some(at)
+    }
+
+    /// The range from `start` is refused because the spool with `inode` is not
+    /// at its path. Should it come back while the engine runs, it is read from
+    /// the range on: read on above it and committed, the range would pass for
+    /// archived at the next start.
+    fn stand_at_refused(
+        &mut self,
+        inode: Option<u64>,
+        content: Option<&ContentFingerprint>,
+        start: u64,
+    ) {
+        let Some(is) = inode else { return };
+        let seen = self.seen.as_ref().filter(|seen| seen.inode == inode);
+        let same = |seen: &SpoolSeen| match (&seen.content, content) {
+            (Some(seen), Some(content)) => seen.same_content(content) != Some(false),
+            _ => true,
+        };
+        let start = start.max(self.committed_byte);
+        if start < self.read_byte && seen.is_some_and(same) {
+            self.read_byte = start;
+            self.rewound_for = Some((is, start));
+            self.generations.reissue_from(start);
+        }
+    }
+
+    /// The next read finds a spool with `inode`: the one the cursor stood in
+    /// when that is another one, or was `replaced` in place.
+    fn left(&self, path: &str, inode: Option<u64>, replaced: bool) -> Option<Replaced> {
+        let rewound = self.rewound_for.filter(|(_, at)| *at == self.read_byte);
+        let was = match rewound {
+            Some((inode, _)) => Some(inode),
+            None => self.seen.as_ref().and_then(|seen| seen.inode),
+        };
+        (replaced || was.is_some() && was != inode).then(|| Replaced {
+            path: path.to_owned(),
+            inode: was,
+            read_byte: self.read_byte,
+        })
+    }
 }
 
 /// Identity of a spool file as a read last observed it: enough to prove,
@@ -99,6 +148,11 @@ pub struct SyslogSpoolSource {
     lost_while_left: LostWhileLeft,
     /// See [`Self::read_in_part`].
     read_in_part: HashSet<String>,
+    /// Spools a read found replaced since the last call of
+    /// [`SourceAdapter::take_replaced`].
+    replaced: Vec<Replaced>,
+    /// Paths handed back a range and not read since ([`Self::note_vanished`]).
+    rewound: HashSet<String>,
 }
 
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
@@ -124,6 +178,8 @@ impl SyslogSpoolSource {
             waiting: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
             read_in_part: Default::default(),
+            replaced: Vec::new(),
+            rewound: HashSet::new(),
         }
     }
 
@@ -183,7 +239,7 @@ impl SyslogSpoolSource {
             let why = match now.get(path.as_str()) {
                 None => GONE,
                 // It could not be looked up, so it waits on as below.
-                Some(None) if unseen.contains_key(&path) => GONE,
+                Some(None) if unseen.contains_key(Path::new(&path)) => GONE,
                 Some(Some(now)) if now.file() != was.file() => REPLACED,
                 Some(Some(now)) if now.size < was.size => CUT,
                 Some(_) => continue,
@@ -331,6 +387,94 @@ impl SyslogSpoolSource {
             .filter(|read| matches!(read.outcome, JobOutcome::Read(_, true)))
             .map(|read| read.path.clone())
             .collect();
+    }
+
+    /// A path with a range still to be read again that is not in this pass and
+    /// at which there is nothing: no read will find that its spool has left,
+    /// so it is said here, once.
+    fn note_vanished(&mut self, sources: &[DiscoveredSource]) {
+        if self.rewound.is_empty() && self.cuts.is_empty() {
+            return;
+        }
+        let listed: HashSet<&str> = sources.iter().map(|s| s.source_name.as_str()).collect();
+        let mut owed: Vec<String> = self
+            .rewound
+            .iter()
+            .chain(self.cuts.keys())
+            .cloned()
+            .collect();
+        owed.retain(|path| !listed.contains(path.as_str()) && continuity::nothing_at(path));
+        for path in owed {
+            self.rewound.remove(&path);
+            self.cuts.remove(&path);
+            let left = self
+                .cursors
+                .get(&path)
+                .and_then(|c| c.left(&path, None, true));
+            self.replaced.extend(left);
+        }
+    }
+
+    /// [`SpoolCursor::stand_at_refused`] for `marker`'s path.
+    fn stand_at_refused(&mut self, marker: &ProgressMarker) {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode,
+            start_byte,
+            content_fingerprint,
+            ..
+        } = marker
+        else {
+            return;
+        };
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            cursor.stand_at_refused(*inode, content_fingerprint.as_ref(), *start_byte);
+        }
+    }
+
+    /// Where the bytes of a spool that has left its path are now, and what to
+    /// do about them: they are not read from there (#621 did that for the
+    /// file source alone).
+    fn last_seen_at(&self, marker: &ProgressMarker) -> String {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode: Some(inode),
+            start_byte,
+            end_byte,
+            file_size,
+            content_fingerprint: Some(content),
+            ..
+        } = marker
+        else {
+            return "its row does not say which file it was".into();
+        };
+        let size = file_size.unwrap_or(*end_byte);
+        let found =
+            crate::rotated::find(path, &self.paths, *inode, content, size, *start_byte, None);
+        let found = match found {
+            Ok(Some((found, _))) => found,
+            Ok(None) => return "it is not beside that path under another name".into(),
+            Err(e) => return format!("whether it has another name could not be found out: {e}"),
+        };
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        let matched = self
+            .paths
+            .iter()
+            .filter_map(|pattern| glob::Pattern::new(pattern).ok())
+            .any(|pattern| pattern.matches_path_with(&found, options));
+        let found = found.display();
+        if matched {
+            format!("it is {found} now, which a source pattern matches: it is read there")
+        } else {
+            format!(
+                "it is {found} now, which no source pattern matches: to archive it, add that name \
+                 to the source's paths and restart; what was archived of it before is then \
+                 archived a second time"
+            )
+        }
     }
 
     /// The spool files the patterns match, and the paths that could not be
@@ -582,6 +726,7 @@ impl SyslogSpoolSource {
         if let Some(restart) = failed.restart {
             let (why, seen) = *restart;
             let cursor = self.cursors.entry(path.to_string()).or_default();
+            self.replaced.extend(cursor.left(path, seen.inode, true));
             tracing::warn!(
                 path,
                 previous_read_byte = cursor.read_byte,
@@ -610,9 +755,12 @@ impl SyslogSpoolSource {
             cut: _,
             at_end,
         } = slice;
+        self.rewound.remove(path);
         let progress_start = Self::marker(path, &seen, start, start);
         let progress_end = Self::timed_marker(path, &seen, start, end, &times);
         let cursor = self.cursors.entry(path.to_string()).or_default();
+        self.replaced
+            .extend(cursor.left(path, seen.inode, discontinuity.is_some()));
         if let Some(why) = discontinuity {
             tracing::warn!(path, previous_read_byte = cursor.read_byte, "{why}");
             cursor.committed_byte = 0;
@@ -1108,10 +1256,8 @@ impl SourceAdapter for SyslogSpoolSource {
             format: TelemetryFormat::Syslog,
         };
         let (files, unseen) = self.matched()?;
-        let named =
-            |(path, why): (&PathBuf, &String)| (path.to_string_lossy().into_owned(), why.clone());
         if let Ok(mut last) = self.unseen.lock() {
-            *last = unseen.iter().map(named).collect();
+            *last = unseen.clone().into_iter().collect();
         }
         Ok(files
             .into_iter()
@@ -1143,7 +1289,12 @@ impl SourceAdapter for SyslogSpoolSource {
                     verbatim: false,
                 }]);
             }
-        } else if let Some(why) = self.unseen.get_mut().ok().and_then(|u| u.get(&path)) {
+        } else if let Some(why) = self
+            .unseen
+            .get_mut()
+            .ok()
+            .and_then(|u| u.get(Path::new(&path)))
+        {
             return Err(unseen_error(&path, why));
         }
         let last_seen = self
@@ -1180,6 +1331,7 @@ impl SourceAdapter for SyslogSpoolSource {
     ) -> Result<AdapterReadReport, VtopError> {
         use futures::StreamExt;
         let started = std::time::Instant::now();
+        self.note_vanished(sources);
 
         // STAT BEFORE READ (#101). Cold spool files — cursor caught up,
         // identity unchanged since the read that caught it up — are
@@ -1224,7 +1376,7 @@ impl SourceAdapter for SyslogSpoolSource {
                         cut,
                         found,
                         unseen: unseen
-                            .get(&s.source_name)
+                            .get(Path::new(&s.source_name))
                             .filter(|_| found.is_none())
                             .cloned(),
                         want: (want > 0).then(|| usize::try_from(want).unwrap_or(usize::MAX)),
@@ -1479,6 +1631,7 @@ impl SourceAdapter for SyslogSpoolSource {
             path,
             inode: marker_inode,
             start_byte,
+            file_size: size_when_read,
             content_fingerprint: marker_content,
             ..
         } = marker
@@ -1487,23 +1640,56 @@ impl SourceAdapter for SyslogSpoolSource {
                 "spool adapter given non-spool marker".into(),
             ));
         };
+        let gone =
+            |why: String| VtopError::RangeGone(format!("cannot replay syslog spool {path}: {why}"));
         // Open once and validate the descriptor, not a path-stat result: the
         // same descriptor supplies both identity and length even if rotation
         // races this check. Old markers have no inode and retain their former
         // size-only behavior; `None` never means identity was verified.
-        let mut file = continuity::open_regular_async(Path::new(path)).await?;
+        let mut file = match continuity::open_regular_async(Path::new(path)).await {
+            Ok(file) => file,
+            Err(e) if continuity::no_file(&e) => {
+                self.stand_at_refused(marker);
+                return Err(gone(format!(
+                    "no spool is there (should it come back, the range is read then); {}",
+                    self.last_seen_at(marker)
+                )));
+            }
+            // It cannot be read now, which says nothing about what is in it -
+            // unless another spool has taken the path.
+            Err(e) => {
+                let now = std::fs::metadata(path).ok().as_ref().and_then(inode_of);
+                if now.is_some() && marker_inode.is_some() && now != *marker_inode {
+                    self.stand_at_refused(marker);
+                    return Err(gone(format!(
+                        "file identity changed (rotation/replacement); {}",
+                        self.last_seen_at(marker)
+                    )));
+                }
+                return Err(VtopError::Source(format!(
+                    "cannot replay syslog spool {path}: it does not open: {e}"
+                )));
+            }
+        };
         let metadata = file.metadata().await?;
         let current_inode = inode_of(&metadata);
         if marker_inode.is_some() && marker_inode != &current_inode {
-            return Err(VtopError::Source(format!(
-                "cannot replay syslog spool {path}: file identity changed (rotation/replacement)"
+            self.stand_at_refused(marker);
+            return Err(gone(format!(
+                "file identity changed (rotation/replacement); {}",
+                self.last_seen_at(marker)
             )));
         }
         let c = self.cursors.entry(path.clone()).or_default();
-        let replay_byte = (*start_byte).max(c.committed_byte);
-        if replay_byte > metadata.len() {
-            return Err(VtopError::Source(format!(
-                "cannot replay syslog spool {path} at byte {replay_byte}: file length is {} (truncated)",
+        // A lower range whose read is still to come is not passed over.
+        let pending = c.rewound_to(current_inode).unwrap_or(u64::MAX);
+        let replay_byte = (*start_byte).min(pending).max(c.committed_byte);
+        // Shorter than when the range was read, it was cut short, even when
+        // the range starts in what is left: a spool only grows.
+        let least = replay_byte.max(size_when_read.unwrap_or(0));
+        if metadata.len() < least {
+            return Err(gone(format!(
+                "file length is {} (truncated; it was at least {least})",
                 metadata.len()
             )));
         }
@@ -1511,9 +1697,9 @@ impl SourceAdapter for SyslogSpoolSource {
         if let Some(content) = marker_content {
             let head = continuity::read_head(&mut file).await?;
             if !content.matches_head(&head) {
-                return Err(VtopError::Source(format!(
-                    "cannot replay syslog spool {path}: its first {} bytes are not the ones \
-                     this range was read after (replaced at the same inode)",
+                return Err(gone(format!(
+                    "its first {} bytes are not the ones this range was read after (replaced at \
+                     the same inode)",
                     content.len
                 )));
             }
@@ -1521,7 +1707,20 @@ impl SourceAdapter for SyslogSpoolSource {
         c.read_byte = replay_byte;
         c.rewound_for = current_inode.map(|inode| (inode, replay_byte));
         c.generations.reissue_from(replay_byte);
+        self.rewound.insert(path.clone());
         Ok(())
+    }
+
+    fn rewind_blocks(&self, marker: &ProgressMarker) -> bool {
+        let ProgressMarker::SyslogSpool { path, inode, .. } = marker else {
+            return true;
+        };
+        let now = std::fs::metadata(path).ok().as_ref().and_then(inode_of);
+        inode.is_none() || now.is_none() || now == *inode
+    }
+
+    fn take_replaced(&mut self) -> Vec<Replaced> {
+        std::mem::take(&mut self.replaced)
     }
 
     /// Where the next read of this marker's spool starts - only when the
@@ -2238,6 +2437,42 @@ mod tests {
                 "handed back lower first: {lower_first}; the re-read skipped the lower range"
             );
         }
+    }
+
+    /// The lower of two ranges is refused while the spool is away, and the
+    /// upper one is handed back once it is there again, before a read. Rewound
+    /// to the upper one, the lower one would be passed over for good.
+    #[tokio::test]
+    async fn a_hand_back_does_not_pass_over_a_lower_range_refused_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("syslog").to_string_lossy().into_owned();
+        std::fs::write(&path, "first\nsecond\n").unwrap();
+        let source = DiscoveredSource {
+            source_type: SourceType::SyslogSpool,
+            source_name: path.clone(),
+            format: TelemetryFormat::Syslog,
+        };
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            let read = spool
+                .read_batch_candidates(&source, 1, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            starts.push(read[0].progress_start.clone());
+        }
+        let away = format!("{path}.away");
+        std::fs::rename(&path, &away).unwrap();
+        let refused = spool.replay_from_marker(&starts[0]).await.unwrap_err();
+        assert!(matches!(refused, VtopError::RangeGone(_)), "{refused}");
+        std::fs::rename(&away, &path).unwrap();
+        spool.replay_from_marker(&starts[1]).await.unwrap();
+        let again = spool
+            .read_batch_candidates(&source, 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let got: Vec<_> = again.into_iter().flat_map(|read| read.records).collect();
+        assert_eq!(got, [b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[tokio::test]
@@ -3108,6 +3343,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn spools_below_a_closed_directory_wait_until_it_is_open() {
+        // However the pattern is written, whose text the directory's name is.
+        for between in ["/", "/./", "//"] {
+            spools_below_a_closed_directory(between).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn spools_below_a_closed_directory(between: &str) {
         let dir = tempfile::tempdir().unwrap();
         let closed = dir.path().join("closed");
         let mut patterns = Vec::new();
@@ -3117,7 +3360,7 @@ mod tests {
                 let path = dir.path().join(format!("{name}/f{n}.log"));
                 std::fs::write(path, format!("{name} {n}\n")).unwrap();
             }
-            patterns.push(format!("{}/{name}/*.log", dir.path().display()));
+            patterns.push(format!("{}/{name}{between}*.log", dir.path().display()));
         }
         use std::os::unix::fs::PermissionsExt;
         let mode = |mode| {
@@ -3267,7 +3510,7 @@ mod tests {
         let path = dir.path().to_string_lossy().into_owned();
         let mut source = SyslogSpoolSource::new(vec![]);
         let why = "Too many open files (os error 24)";
-        *source.unseen.get_mut().unwrap() = [(path.clone(), why.to_owned())].into();
+        *source.unseen.get_mut().unwrap() = [(path.clone().into(), why.to_owned())].into();
         let listed = sources(std::slice::from_ref(&path));
         let report = source
             .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)

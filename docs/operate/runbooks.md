@@ -273,28 +273,39 @@ notice.
 
 ## VtopSourceReplayRefused
 
-**What it means.** A batch failed and its source refused to hand the range
-back for re-reading, or refused the re-read. For a file source: the file was
-truncated, replaced or rewritten in place, or rotated away and then removed,
-compressed or truncated before the re-read. That range is missing from the
-archive.
+**What it means.** A batch failed, and its source does not have the range any
+more. For a file: it was truncated, replaced or rewritten in place, or rotated
+away and then removed, compressed or truncated before the re-read. For a syslog
+spool: the same, or it was only renamed, because a spool is not read under
+another name. For Kafka: its topic was deleted and recreated
+([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from the archive. A file that is there and
+cannot be opened does not count here; its range waits
+([VtopSourceReadErrors](#vtopsourcereaderrors)).
 
 **What the engine already did.** It counted the range in
 `vtop_source_replay_refused_total` and logged an ERROR with the path. It did
 not archive anything in place of the missing range.
 
-**What to check.** The ERROR line for the path and the byte the range starts at
-(when it was the re-read that failed, the line has only the path, and the WARN
-line `its range was handed back` before it has the byte), and
+**What to check.** The ERROR line `it will not be re-read` for the path, the
+range (`b0-4096` is bytes 0 to 4096) and why, and
 [`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit), which reports
-the hole.
+the hole. When it was the re-read of a renamed file that was refused, the line has
+the path and the inode, and the WARN line `its range was handed back` before it has
+the byte the range starts at. So has the ERROR line of releases up to v0.12.12. A
+file on a mount that is away looks deleted.
 
-**What to do.** Recover the range from another copy of the source data if one
-exists. Then look at how files are rotated: a rotation that removes or
+**What to do.** If the line names the file a spool is now, add that name to
+`sources.syslog_spool.paths` and restart the engine: it reads that file from its
+start, so what was archived of it before is archived a second time. If a mount was
+away, bring it back: the engine reads the range when the same file is at its path
+again, without a restart, and the counter stays as it is. Confirm it with
+`vtopctl audit-coverage`. Otherwise recover the range from another
+copy of the source data if one exists. Then look at how files are rotated: a rotation that removes or
 truncates a file before the engine has archived it loses data on every failed
 batch.
 
-**When it is safe to ignore.** Never: a range is missing from the archive.
+**When it is safe to ignore.** Never: a range is missing from the archive, at least
+until its file is back.
 
 ## VtopRecoveryLedgerWriteFailed
 
@@ -453,7 +464,10 @@ whole pass of one source type failed), and the ERROR lines `process cycle error`
 once a minute, and `suppressed` in it says how often it was left out. One pass names
 at most 100 sources; one line more gives the number of the others. While they cannot
 be read, those are named a minute later, before the first 100 come again. DEBUG names
-all of them. Usual reasons:
+all of them. The WARN line `a failed range of ... is kept` counts here too: a batch
+of that file failed, and the file cannot be opened to read it again. Nothing after
+that range is read from the file until it opens; it is asked for at least once a
+minute. Usual reasons:
 
 - a file or its directory that the engine's user may not read. The line then names
   the directory if the engine cannot list it: how many files it holds is not known.

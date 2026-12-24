@@ -8,7 +8,8 @@
 //! `DeleteCandidate`).
 
 use crate::base::{
-    AdapterReadReport, DiscoveredSource, ReadResult, ReplayRange, SourceAdapter, SourceReadOutcome,
+    AdapterReadReport, DiscoveredSource, ReadResult, Replaced, ReplayRange, SourceAdapter,
+    SourceReadOutcome,
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
@@ -16,7 +17,7 @@ use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -92,6 +93,45 @@ impl FileCursor {
 
     fn set_rewound_for(&mut self, rewound_for: Option<(u64, u64)>) {
         self.set_rare(rewound_for.is_some(), |rare| rare.rewound_for = rewound_for);
+    }
+
+    /// The inode of the file the next read, at `read_byte`, belongs to: the
+    /// one a rewind was checked against, or the one last read.
+    fn inode_at(&self, read_byte: u64) -> Option<u64> {
+        let rewound = self.rewound_for().filter(|(_, at)| *at == read_byte);
+        let seen = || self.seen.as_ref().and_then(|seen| seen.inode);
+        rewound.map(|(inode, _)| inode).or_else(seen)
+    }
+
+    /// Where a rewind has put the next read of the file with `inode`, as long
+    /// as nothing was read since.
+    fn rewound_to(&self, inode: Option<u64>) -> Option<u64> {
+        let (rewound, at) = self.rewound_for()?;
+        (Some(rewound) == inode && at == self.read_byte).then_some(at)
+    }
+
+    /// The range from `start` is refused because the file with `inode` is not
+    /// at its path. Should it come back while the engine runs, it is read from
+    /// the range on: read on above it and committed, the range would pass for
+    /// archived at the next start.
+    fn stand_at_refused(
+        &mut self,
+        inode: Option<u64>,
+        content: Option<&ContentFingerprint>,
+        start: u64,
+    ) {
+        let Some(is) = inode else { return };
+        let seen = self.seen.as_ref().filter(|seen| seen.inode == inode);
+        let same = |seen: &FileIdentity| match (seen.pages.content(), content) {
+            (Some(seen), Some(content)) => seen.same_content(content) != Some(false),
+            _ => true,
+        };
+        let start = start.max(self.committed_byte);
+        if start < self.read_byte && seen.is_some_and(same) {
+            self.read_byte = start;
+            self.set_rewound_for(Some((is, start)));
+            self.generations.reissue_from(start);
+        }
     }
 
     fn delete_candidate(&self) -> Option<&DeleteCandidate> {
@@ -1023,6 +1063,11 @@ pub struct FileSource {
     /// order in which the reads end is then not the one they started in.
     #[cfg(test)]
     read_delay: Option<ReadDelay>,
+    /// How many of the next reads through a descriptor on a rotated file fail
+    /// with an I/O error, as a disk or a network mount fails one and serves
+    /// the next (#621).
+    #[cfg(test)]
+    failing_rotated_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// Files left under a delete's hidden name that discovery has warned
     /// about (#619), so the warning is said once per file.
     warned_leftovers: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1045,7 +1090,12 @@ pub struct FileSource {
     /// Paths whose handed-back range a re-read through a rotated file's
     /// descriptor had to refuse, for the engine to count
     /// ([`Self::take_refused_rereads`]).
-    refused_rereads: Vec<String>,
+    refused_rereads: Vec<Replaced>,
+    /// Files a read found replaced since the last call of
+    /// [`SourceAdapter::take_replaced`], with no descriptor kept on them.
+    replaced: Vec<Replaced>,
+    /// Paths handed back a range and not read since ([`Self::note_vanished`]).
+    rewound: HashSet<String>,
     /// Per path, the ends of the windows handed back to be rebuilt exactly
     /// (#626, [`SourceAdapter::bound_replays`]): a read stops at the next one
     /// above its start, so the window it rebuilds ends where the failed
@@ -1662,6 +1712,8 @@ impl FileSource {
             max_held: rotated::MAX_HELD_FILES,
             hold_for: rotated::HOLD_FOR,
             refused_rereads: Vec::new(),
+            replaced: Vec::new(),
+            rewound: HashSet::new(),
             cuts: HashMap::new(),
             reached_cut: Vec::new(),
             unfinished: Default::default(),
@@ -1697,6 +1749,8 @@ impl FileSource {
             after_reads: None,
             #[cfg(test)]
             read_delay: None,
+            #[cfg(test)]
+            failing_rotated_reads: Arc::default(),
             warned_leftovers: std::sync::Mutex::new(std::collections::HashSet::new()),
             // Off by default. Except in this crate's own tests off Linux
             // (#619): no platform but Linux has a check that no process holds
@@ -2944,6 +2998,7 @@ impl FileSource {
             prefix,
             at_end,
         } = slice;
+        self.rewound.remove(path);
         self.settle_cut(path, cut);
         // Unless the read says otherwise: its records may be set aside below.
         self.at_end.remove(path);
@@ -2964,6 +3019,7 @@ impl FileSource {
         }
         let cursor = self.cursors.entry(path.to_string()).or_default();
         let read_byte_before = cursor.read_byte;
+        let inode_before = cursor.inode_at(read_byte_before);
         if let Some(why) = discontinuity {
             tracing::warn!(path, previous_read_byte = cursor.read_byte, "{why}");
             cursor.committed_byte = 0;
@@ -2980,6 +3036,7 @@ impl FileSource {
             }) {
                 if let Some(why) = discontinuity {
                     self.retire_held(path, read_byte_before, why);
+                    self.note_replaced(path, inode_before, read_byte_before);
                 }
                 // Nothing of this read is handed out: its records start at
                 // byte 0, below what is archived. The path is read again
@@ -3022,6 +3079,9 @@ impl FileSource {
         if let Some(why) = discontinuity {
             self.retire_held(path, read_byte_before, why);
         }
+        if discontinuity.is_some() || inode_before.is_some() && inode_before != identity.inode {
+            self.note_replaced(path, inode_before, read_byte_before);
+        }
         // The place the descriptor took among those the pass keeps is given
         // back here: held, it counts among `held` instead.
         let descriptor = descriptor.map(|kept| kept.file);
@@ -3057,6 +3117,7 @@ impl FileSource {
             let inode = opened.inode;
             let cursor = self.cursors.entry(path.to_string()).or_default();
             let read_byte_before = cursor.read_byte;
+            let inode_before = cursor.inode_at(read_byte_before);
             tracing::warn!(
                 path,
                 previous_read_byte = cursor.read_byte,
@@ -3073,6 +3134,7 @@ impl FileSource {
             // starts its digest afresh.
             cursor.prefix = None;
             self.retire_held(path, read_byte_before, why);
+            self.note_replaced(path, inode_before, read_byte_before);
             // As a successful read would (#748): the next read starts at the
             // committed point of a file renamed here, not at byte 0.
             if renamed_in && !self.cuts.contains_key(path) {
@@ -3323,11 +3385,51 @@ impl FileSource {
         );
         // Moving a descriptor from `held` to `rotated` does not change the
         // count, so there is always room.
-        self.rotated.push(RotatedFile {
-            path: path.to_string(),
-            held,
-            replay,
-        });
+        self.rotated.push(RotatedFile::new(path, held, replay));
+    }
+
+    /// The file under the cursor is another one now, or written again. What
+    /// was handed back of the old one and not read again is asked for anew
+    /// ([`SourceAdapter::take_replaced`]), unless a descriptor kept on it
+    /// reads it.
+    fn note_replaced(&mut self, path: &str, inode: Option<u64>, read_byte: u64) {
+        let is_kept = |r: &RotatedFile| r.path == path && Some(r.held.inode) == inode;
+        if !self.rotated.iter().any(is_kept) {
+            self.replaced.push(Replaced {
+                path: path.to_owned(),
+                inode,
+                read_byte,
+            });
+        }
+    }
+
+    /// A path with a range still to be read again that is not in this pass and
+    /// at which there is nothing: no read will find that its file has left, so
+    /// it is said here, once.
+    fn note_vanished(&mut self, sources: &[DiscoveredSource]) {
+        if self.rewound.is_empty() && self.cuts.is_empty() {
+            return;
+        }
+        let listed: HashSet<&str> = sources.iter().map(|s| s.source_name.as_str()).collect();
+        let mut owed: Vec<String> = self
+            .rewound
+            .iter()
+            .chain(self.cuts.keys())
+            .cloned()
+            .collect();
+        owed.retain(|path| !listed.contains(path.as_str()) && continuity::nothing_at(path));
+        for path in owed {
+            self.rewound.remove(&path);
+            // A descriptor on the file reads it whatever is at the path.
+            if self.rewound_held(&path).is_some() || self.replaying(&path).is_some() {
+                continue;
+            }
+            self.cuts.remove(&path);
+            if let Some(cursor) = self.cursors.get(&path) {
+                let read_byte = cursor.read_byte;
+                self.note_replaced(&path, cursor.inode_at(read_byte), read_byte);
+            }
+        }
     }
 
     /// Keep (or refresh) the descriptor on the file a read just handed a
@@ -3428,6 +3530,32 @@ impl FileSource {
              from it that fails is looked for by its inode instead"
         );
         true
+    }
+
+    /// How many descriptors are on files with a range to be read again.
+    fn rereads(&self) -> usize {
+        let rewound = |path: &&String| self.rewound_held(path).is_some();
+        self.rotated.iter().filter(|r| r.replaying()).count()
+            + self.held.keys().filter(rewound).count()
+    }
+
+    /// Room for a file found to have a failed range, while fewer than
+    /// `max_held` are read again ([`Self::rereads`]). A file that is held only
+    /// in case a range of it fails gives way: over more files than the limit
+    /// there may never be a free place, and the range would wait for good.
+    fn make_room_for_a_reread(&mut self) {
+        if self.make_room() {
+            return;
+        }
+        let spare = self
+            .held
+            .iter()
+            .filter(|(path, _)| self.rewound_held(path).is_none())
+            .min_by_key(|(_, held)| held.touched)
+            .map(|(path, _)| path.clone());
+        if let Some(path) = spare {
+            self.held.remove(&path);
+        }
     }
 
     /// Close the descriptors on rotated files unused for longer than
@@ -3542,6 +3670,8 @@ impl FileSource {
                 rotated.held.tail = Some(tail);
             }
             rotated.held.touched = std::time::Instant::now();
+            rotated.failed = 0;
+            rotated.retry_at = None;
         }
         ReadResult {
             progress_start: Self::marker_from(
@@ -3565,15 +3695,24 @@ impl FileSource {
         }
     }
 
-    /// A re-read of a rotated file failed: the descriptor no longer proves the
-    /// file, or the read itself failed. The range will not be re-read in this
+    /// A re-read of a rotated file failed. The disk or the network did not
+    /// give the bytes: that says nothing about them, so the descriptor is kept
+    /// and read again, behind any other re-read of the path. Or the descriptor
+    /// does not prove the file any more: the range will not be re-read in this
     /// process, so this is loud - and handed to the engine to count, as a
     /// refused rewind is ([`Self::take_refused_rereads`]); a restart looks for
     /// the file again.
     fn rotated_read_failed(&mut self, path: &str, error: VtopError) -> VtopError {
-        self.refused_rereads.push(path.to_string());
-        if let Some(i) = self.replaying(path) {
-            let failed = self.rotated.remove(i);
+        let failed = self.replaying(path).map(|i| self.rotated.remove(i));
+        if matches!(error, VtopError::Io(_)) {
+            if let Some(mut failed) = failed {
+                failed.read_failed();
+                self.rotated.push(failed);
+            }
+            return error;
+        }
+        if let Some(failed) = failed {
+            self.refuse_reread(path, &failed.held);
             tracing::error!(
                 path,
                 inode = failed.held.inode,
@@ -3583,6 +3722,15 @@ impl FileSource {
             );
         }
         error
+    }
+
+    /// No range of the file under `held` is read again.
+    fn refuse_reread(&mut self, path: &str, held: &HeldFile) {
+        self.refused_rereads.push(Replaced {
+            path: path.to_owned(),
+            inode: Some(held.inode),
+            read_byte: 0,
+        });
     }
 
     /// The cursor was rewound into the file it holds, and that file has left
@@ -3597,14 +3745,12 @@ impl FileSource {
             .get(path)
             .map_or(0, |c| c.read_byte)
             .max(held.committed);
-        self.rotated.push(RotatedFile {
-            path: path.to_string(),
-            held,
-            replay: Some(Replay {
-                read_byte,
-                drained: false,
-            }),
-        });
+        let replay = Replay {
+            read_byte,
+            drained: false,
+        };
+        self.rotated
+            .push(RotatedFile::new(path, held, Some(replay)));
     }
 
     /// Re-read a range through a descriptor on a rotated file. The descriptor
@@ -3622,6 +3768,16 @@ impl FileSource {
         max_bytes: usize,
         whole_file: bool,
     ) -> Result<SliceRead, VtopError> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = read.failing.load(SeqCst);
+            if left > 0 {
+                read.failing.store(left - 1, SeqCst);
+                const EIO: i32 = 5;
+                return Err(std::io::Error::from_raw_os_error(EIO).into());
+            }
+        }
         let mut file = tokio::fs::File::from_std(read.file);
         let identity = Self::identity_of(&file.metadata().await?);
         if identity.file_size < read.min_len || read.start > identity.file_size {
@@ -3685,8 +3841,10 @@ impl FileSource {
     /// range was read from, by its first page and, when the marker recorded
     /// one, the page ending where the range ends (#620). A marker without an
     /// inode or a first-page fingerprint proves nothing, and is refused as
-    /// before.
-    fn replay_rotated(&mut self, marker: &ProgressMarker) -> bool {
+    /// before. An error says that this could not be found out.
+    ///
+    /// Without `search`, only the descriptors are asked.
+    fn replay_rotated(&mut self, marker: &ProgressMarker, search: bool) -> Result<bool, VtopError> {
         let ProgressMarker::File {
             path,
             inode: Some(inode),
@@ -3698,10 +3856,15 @@ impl FileSource {
             ..
         } = marker
         else {
-            return false;
+            return Ok(false);
         };
         let (path, inode, start) = (path.as_str(), *inode, *start_byte);
         let tail = continuity::Tail::at(*end_byte, tail_fingerprint.clone());
+        let undecided = |why: String| {
+            VtopError::Source(format!(
+                "cannot tell whether the file {path} was read from is still there: {why}"
+            ))
+        };
         if let Some(i) = self
             .rotated
             .iter()
@@ -3709,29 +3872,39 @@ impl FileSource {
         {
             let held = &mut self.rotated[i].held;
             let min_len = (*size_when_read).max(held.min_len);
-            if held.proves(content, min_len, start, tail.as_ref()) {
+            let proven = held.proves(content, min_len, start, tail.as_ref());
+            if proven.map_err(|e| undecided(e.to_string()))? {
                 held.seen_len(*size_when_read);
                 self.rotated[i].rewind(start);
-                return true;
+                return Ok(true);
             }
             self.rotated.remove(i);
         }
-        if self.held.get(path).is_some_and(|held| held.inode == inode) {
-            let mut held = self.held.remove(path).expect("checked above");
+        if let Some(held) = self.held.get_mut(path).filter(|held| held.inode == inode) {
             let min_len = (*size_when_read).max(held.min_len);
-            if held.proves(content, min_len, start, tail.as_ref()) {
-                held.seen_len(*size_when_read);
-                let mut rotated = RotatedFile {
-                    path: path.to_string(),
-                    held,
-                    replay: None,
-                };
+            let proven = held.proves(content, min_len, start, tail.as_ref());
+            let proven = proven.map_err(|e| undecided(e.to_string()))?;
+            held.seen_len(*size_when_read);
+            let held = self.held.remove(path).expect("found above");
+            if proven {
+                let mut rotated = RotatedFile::new(path, held, None);
                 rotated.rewind(start);
                 self.rotated.push(rotated);
-                return true;
+                return Ok(true);
             }
         }
-        let Some((found, file)) = rotated::find(
+        if !search {
+            return Ok(false);
+        }
+        // Asked first: without a place for its descriptor the file cannot be
+        // re-read, and a search of a large directory for nothing is dear.
+        if self.rereads() >= self.max_held {
+            return Err(undecided(format!(
+                "all {} descriptors the source may keep are on files with ranges to be read again",
+                self.max_held
+            )));
+        }
+        let found = rotated::find(
             path,
             &self.paths,
             inode,
@@ -3739,19 +3912,11 @@ impl FileSource {
             *size_when_read,
             start,
             tail.as_ref(),
-        ) else {
-            return false;
+        );
+        let Some((found, file)) = found.map_err(|e| undecided(e.to_string()))? else {
+            return Ok(false);
         };
-        if !self.make_room() {
-            tracing::error!(
-                path,
-                found = %found.display(),
-                max = self.max_held,
-                "found the file a failed range was rotated to, but every descriptor the adapter \
-                 may keep is re-reading another"
-            );
-            return false;
-        }
+        self.make_room_for_a_reread();
         tracing::warn!(
             path,
             found = %found.display(),
@@ -3762,14 +3927,10 @@ impl FileSource {
         );
         let mut held = HeldFile::new(file, inode, content.clone(), 0, 0, *size_when_read);
         held.tail = tail;
-        let mut rotated = RotatedFile {
-            path: path.to_string(),
-            held,
-            replay: None,
-        };
+        let mut rotated = RotatedFile::new(path, held, None);
         rotated.rewind(start);
         self.rotated.push(rotated);
-        true
+        Ok(true)
     }
 
     /// The source paths with a rotated file's range being re-read (#621), for
@@ -3835,7 +3996,7 @@ impl FileSource {
     /// truncated, or no longer starts with the bytes it was held for. The
     /// engine counts each as a refused rewind; the error alone reached only
     /// the read-error counter, which does not say a range is missing.
-    pub fn take_refused_rereads(&mut self) -> Vec<String> {
+    pub fn take_refused_rereads(&mut self) -> Vec<Replaced> {
         std::mem::take(&mut self.refused_rereads)
     }
 
@@ -4007,7 +4168,7 @@ impl FileSource {
         let left = deferred
             || was.is_some()
                 && (matches!(outcome, PassOutcome::Rotated(_) | PassOutcome::Rewound(_))
-                    || now.is_none() && unseen.contains_key(path));
+                    || now.is_none() && unseen.contains_key(Path::new(path)));
         if let Some(file) = now.or(was).filter(|_| left) {
             cursor.waiting = Some(Box::new(Waiting {
                 pass: self.pass_no,
@@ -4308,7 +4469,7 @@ impl FileSource {
         let cursor = self.cursors.entry(path.to_string()).or_default();
         let (start, seen) = (cursor.read_byte, cursor.seen.clone());
         let rotated = self.replaying(path).and_then(|i| {
-            let rotated = &self.rotated[i];
+            let rotated = Some(&self.rotated[i]).filter(|rotated| rotated.due())?;
             Some(RotatedRead {
                 file: rotated.held.file.try_clone().ok()?,
                 inode: rotated.held.inode,
@@ -4316,6 +4477,8 @@ impl FileSource {
                 min_len: rotated.held.min_len,
                 tail: rotated.held.tail.clone(),
                 start: rotated.replay?.read_byte,
+                #[cfg(test)]
+                failing: Arc::clone(&self.failing_rotated_reads),
             })
         });
         let rewound = self.rewound_held(path).and_then(|held| {
@@ -4326,6 +4489,8 @@ impl FileSource {
                 min_len: held.min_len,
                 tail: held.tail.clone(),
                 start: start.max(held.committed),
+                #[cfg(test)]
+                failing: Arc::clone(&self.failing_rotated_reads),
             })
         });
         let cut = self.next_cut(path, start);
@@ -4344,7 +4509,7 @@ impl FileSource {
                 .unseen
                 .get_mut()
                 .ok()
-                .and_then(|unseen| unseen.get(path).cloned()),
+                .and_then(|unseen| unseen.get(Path::new(path)).cloned()),
         }
     }
 
@@ -4552,9 +4717,14 @@ impl FileSource {
                 self.promote_rewound(path);
                 Ok(vec![self.apply_rotated(path, slice)])
             }
+            PassOutcome::Rewound(Err(error @ VtopError::Io(_))) => {
+                self.promote_rewound(path);
+                Err(self.rotated_read_failed(path, error))
+            }
             PassOutcome::Rewound(Err(error)) => {
-                self.held.remove(path);
-                self.refused_rereads.push(path.to_string());
+                if let Some(held) = self.held.remove(path) {
+                    self.refuse_reread(path, &held);
+                }
                 tracing::error!(
                     path,
                     error = %error,
@@ -5460,6 +5630,8 @@ struct RotatedRead {
     /// The page it must still hold where it was last read up to (#620).
     tail: Option<continuity::Tail>,
     start: u64,
+    #[cfg(test)]
+    failing: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// One file's share of a read pass, snapshotted from the adapter so many
@@ -5776,11 +5948,11 @@ impl SourceAdapter for FileSource {
                  source is meant"
             );
         }
-        let unseen: Unseen = unseen
-            .into_iter()
-            .map(|(path, why)| (path.to_string_lossy().into_owned(), why))
+        let unseen: Unseen = unseen.into_iter().collect();
+        let mut unseen_paths: Vec<String> = unseen
+            .keys()
+            .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        let mut unseen_paths: Vec<String> = unseen.keys().cloned().collect();
         unseen_paths.sort_unstable();
         if let Ok(mut last) = self.unseen.lock() {
             *last = unseen;
@@ -5937,6 +6109,7 @@ impl SourceAdapter for FileSource {
         use futures::StreamExt;
         let started = std::time::Instant::now();
 
+        self.note_vanished(sources);
         let whole_file = self.whole_file;
         // STAT BEFORE READ (#100), decided INSIDE the bounded pipeline
         // (#412). The signal is unchanged — a directory of rotated logs is
@@ -6541,15 +6714,40 @@ impl SourceAdapter for FileSource {
         // engine reports that the range will not be re-read (#558) - unless
         // the file it WAS read from can still be reached (#621, below).
         self.expire_rotated();
-        let (current_inode, current_size, current_head, current_tail) =
-            Self::probe_with_tail(Path::new(path), *end_byte, marker_tail.as_ref());
+        let tail = marker_tail.as_ref().map(|tail| (*end_byte, tail.len));
+        let current = match continuity::look_with_tail(Path::new(path), tail) {
+            Ok((md, head, tail)) => Some((inode_of(&md), md.len(), head, tail)),
+            Err(e) if continuity::no_file(&e) => None,
+            Err(e) => {
+                // What is at the path does not open. That is no answer when it
+                // may be the range's file; another file there is one. A
+                // descriptor kept on the range's file reads it either way.
+                let now = std::fs::metadata(path).ok().as_ref().and_then(inode_of);
+                if now.is_none() || marker_inode.is_none() || now == *marker_inode {
+                    if self.replay_rotated(marker, false)? {
+                        return Ok(());
+                    }
+                    return Err(VtopError::Source(format!(
+                        "cannot replay file {path}: it does not open: {e}"
+                    )));
+                }
+                Some((now, 0, Vec::new(), Vec::new()))
+            }
+        };
+        let current_inode = current.as_ref().and_then(|(inode, ..)| *inode);
         let refusal = 'refusal: {
+            let Some((_, current_size, current_head, current_tail)) = current else {
+                break 'refusal Some(format!(
+                    "cannot replay file {path}: no file is there (should it come back, the range \
+                     is read then)"
+                ));
+            };
             if marker_inode
                 .is_some_and(|marker| current_inode.is_some() && current_inode != Some(marker))
             {
-                break 'refusal Some(VtopError::Source(format!(
+                break 'refusal Some(format!(
                     "cannot replay file {path}: file identity changed (rotation/replacement)"
-                )));
+                ));
             }
             // The marker records how long the file was when the range was
             // read, and an append-only file only grows. A file now SHORTER
@@ -6558,11 +6756,11 @@ impl SourceAdapter for FileSource {
             // archive replacement bytes as though they were the range that
             // was lost.
             if *start_byte > current_size || current_size < *size_when_read {
-                break 'refusal Some(VtopError::Source(format!(
+                break 'refusal Some(format!(
                     "cannot replay file {path} at byte {start_byte}: file length is \
                      {current_size} (truncated; it was {size_when_read} when this range was \
                      read)"
-                )));
+                ));
             }
             // The same inode and no shorter, but other first bytes: a
             // replacement that reused the inode (#578). Its offsets are not
@@ -6571,19 +6769,19 @@ impl SourceAdapter for FileSource {
                 .as_ref()
                 .filter(|content| !content.matches_head(&current_head))
             {
-                break 'refusal Some(VtopError::Source(format!(
+                break 'refusal Some(format!(
                     "cannot replay file {path}: its first {} bytes are not the ones this \
                      range was read after (replaced at the same inode)",
                     content.len
-                )));
+                ));
             }
             // The same first bytes, but other bytes below where the range
             // ends: rewritten in place, keeping the first page (#620).
             (!continuity::tail_is_current(marker_tail.as_ref(), &current_tail)).then(|| {
-                VtopError::Source(format!(
+                format!(
                     "cannot replay file {path}: the bytes before byte {end_byte} are not the \
                      ones this range was read with (rewritten at the same inode)"
-                ))
+                )
             })
         };
         if let Some(refusal) = refusal {
@@ -6591,7 +6789,7 @@ impl SourceAdapter for FileSource {
             // may still be reachable - through a descriptor kept on it, or
             // under the name it was rotated to - and PROVEN to be the one the
             // range was read from (#621). Otherwise the refusal stands.
-            if self.replay_rotated(marker) {
+            if self.replay_rotated(marker, true)? {
                 tracing::warn!(
                     path,
                     start_byte,
@@ -6600,19 +6798,38 @@ impl SourceAdapter for FileSource {
                 );
                 return Ok(());
             }
-            return Err(refusal);
+            let elsewhere = current_inode.is_none() || current_inode != *marker_inode;
+            if let Some(cursor) = self.cursors.get_mut(path).filter(|_| elsewhere) {
+                cursor.stand_at_refused(*marker_inode, marker_content.as_ref(), *start_byte);
+            }
+            return Err(VtopError::RangeGone(refusal));
         }
         let c = self.cursors.entry(path.clone()).or_default();
-        c.read_byte = (*start_byte).max(c.committed_byte);
+        // A lower range whose read is still to come is not passed over.
+        let pending = c.rewound_to(current_inode).unwrap_or(u64::MAX);
+        c.read_byte = (*start_byte).min(pending).max(c.committed_byte);
         c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
+        self.rewound.insert(path.clone());
         tracing::warn!(
             path,
             read_byte = c.read_byte,
             "file source rewound for replay"
         );
         Ok(())
+    }
+
+    fn rewind_blocks(&self, marker: &ProgressMarker) -> bool {
+        let ProgressMarker::File { path, inode, .. } = marker else {
+            return true;
+        };
+        let now = std::fs::metadata(path).ok().as_ref().and_then(inode_of);
+        inode.is_none() || now.is_none() || now == *inode
+    }
+
+    fn take_replaced(&mut self) -> Vec<Replaced> {
+        std::mem::take(&mut self.replaced)
     }
 
     /// Where the next read of this marker's file starts - but only when the
@@ -8218,6 +8435,46 @@ mod tests {
         }
     }
 
+    /// The lower of two ranges is refused while the file is away, no descriptor
+    /// kept on it, and the upper one is handed back once it is there again,
+    /// before a read. Rewound to the upper one, the lower one would be passed
+    /// over for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hand_back_does_not_pass_over_a_lower_range_refused_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let below = dir.path().join("a");
+        std::fs::create_dir(&below).unwrap();
+        let path = below.join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "a1\na2\n").unwrap();
+        // The one descriptor is on another file.
+        let other = dir.path().join("b.log").to_string_lossy().into_owned();
+        std::fs::write(&other, "b1\n").unwrap();
+        let paths = vec![other.clone(), path.clone()];
+        let mut fs = FileSource::new(paths, TelemetryFormat::Raw, false)
+            .with_hold_limits(1, Duration::from_secs(3600));
+        read_one(&mut fs, &other).await;
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            let read = fs
+                .read_batch_candidates(&src(&path), 1, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            starts.push(read[0].progress_start.clone());
+        }
+        let away = dir.path().join("away");
+        std::fs::rename(&below, &away).unwrap();
+        let refused = fs.replay_from_marker(&starts[0]).await.unwrap_err();
+        assert!(matches!(refused, VtopError::RangeGone(_)), "{refused}");
+        std::fs::rename(&away, &below).unwrap();
+        fs.replay_from_marker(&starts[1]).await.unwrap();
+        let again = fs
+            .read_batch_candidates(&src(&path), 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(lines(&again), ["a1", "a2"]);
+    }
+
     /// #626: a re-read bounded to a recorded range stops at its end, and
     /// what follows is read on in the same pass as its own read: the window
     /// the engine rebuilds ends where the failed one did, and the bytes after
@@ -8669,6 +8926,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn files_below_a_closed_directory_wait_until_it_is_open() {
+        // However the pattern is written, whose text the directory's name is.
+        for between in ["/", "/./", "//"] {
+            files_below_a_closed_directory(between).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn files_below_a_closed_directory(between: &str) {
         let dir = tempfile::tempdir().unwrap();
         let closed = dir.path().join("closed");
         let mut patterns = Vec::new();
@@ -8678,7 +8943,7 @@ mod tests {
                 let path = dir.path().join(format!("{name}/f{n}.log"));
                 std::fs::write(path, format!("{name} {n}\n")).unwrap();
             }
-            patterns.push(format!("{}/{name}/*.log", dir.path().display()));
+            patterns.push(format!("{}/{name}{between}*.log", dir.path().display()));
         }
         use std::os::unix::fs::PermissionsExt;
         let mode = |mode| {
@@ -8828,7 +9093,7 @@ mod tests {
         let path = dir.path().to_string_lossy().into_owned();
         let mut source = FileSource::new(vec![], TelemetryFormat::Raw, false);
         let why = "Too many open files (os error 24)";
-        *source.unseen.get_mut().unwrap() = [(path.clone(), why.to_owned())].into();
+        *source.unseen.get_mut().unwrap() = [(path.clone().into(), why.to_owned())].into();
         let listed = [src(path.as_str())];
         let report = source
             .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
@@ -11010,8 +11275,8 @@ mod tests {
             .to_string();
         assert!(err.contains("shorter"), "{err}");
         assert_eq!(
-            fs.take_refused_rereads(),
-            vec![path.clone()],
+            fs.take_refused_rereads()[0].path,
+            path,
             "the refusal is handed to the engine to count"
         );
         let next = fs
@@ -11019,6 +11284,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(lines(&next), ["new 1"], "the new file is read as before");
+    }
+
+    /// One read of a rotated file fails with an I/O error and the next would
+    /// not: the range is still in the file, so a later read returns it.
+    /// `rotated_first` is whether the file left its path before the range was
+    /// handed back or after.
+    #[cfg(unix)]
+    async fn a_rotated_re_read_that_fails_once(rotated_first: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "old 1\nold 2\n").unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        let first = read_one(&mut fs, &path).await;
+        assert_eq!(lines(&first), ["old 1", "old 2"]);
+        let rotate = || {
+            std::fs::rename(&path, format!("{path}.1")).unwrap();
+            std::fs::write(&path, "new 1\n").unwrap();
+        };
+        if rotated_first {
+            rotate();
+        }
+        fs.replay_from_marker(&first[0].progress_start)
+            .await
+            .expect("the range is handed back");
+        if !rotated_first {
+            rotate();
+        }
+
+        fs.failing_rotated_reads.store(1, SeqCst);
+        let (mut errors, mut got) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let report = fs
+                .read_all_batch_candidates(&[src(&path)], 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            for outcome in report.outcomes {
+                match outcome.result {
+                    Ok(reads) => {
+                        got.extend(lines(&reads));
+                        for read in reads.iter().filter(|read| !read.is_empty()) {
+                            fs.commit_progress(&read.progress_end).await.unwrap();
+                        }
+                    }
+                    Err(error) => errors.push(error.to_string()),
+                }
+            }
+        }
+        assert_eq!(fs.failing_rotated_reads.load(SeqCst), 0, "one read failed");
+        assert_eq!(
+            got,
+            ["old 1", "old 2", "new 1"],
+            "the range handed back, then the new file; refused: {:?}, errors: {errors:?}",
+            fs.take_refused_rereads()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_handed_back_from_a_rotated_file_survives_a_failed_read() {
+        a_rotated_re_read_that_fails_once(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_handed_back_before_a_rotation_survives_a_failed_read() {
+        a_rotated_re_read_that_fails_once(false).await;
+    }
+
+    /// No descriptor is held and the file does not open: the answer may not be
+    /// that the file was truncated, which nobody looked at.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_does_not_open_at_the_hand_back_is_not_called_truncated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "old 1\n").unwrap();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false)
+            .with_hold_limits(0, Duration::from_secs(3600));
+        let start = read_one(&mut fs, &path).await[0].progress_start.clone();
+        assert!(fs.held.is_empty(), "no descriptor is held");
+        let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o000);
+        assert!(std::fs::File::open(&path).is_err(), "not run as root");
+        let error = fs.replay_from_marker(&start).await.unwrap_err().to_string();
+        assert!(!error.contains("truncat"), "{error}");
+        mode(0o644);
+        fs.replay_from_marker(&start).await.expect("it opens again");
+        assert_eq!(lines(&read_one(&mut fs, &path).await), ["old 1"]);
     }
 
     /// #621: the descriptors are bounded. Past the limit a file is not held,
@@ -11049,12 +11404,18 @@ mod tests {
         fs.replay_from_marker(&start_a)
             .await
             .expect("held within the limit");
-        let err = fs
-            .replay_from_marker(&start_b)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("identity changed"), "{err}");
+        // Its file may be under another name, where nothing could read it
+        // while the one descriptor is on the first file.
+        let err = fs.replay_from_marker(&start_b).await.unwrap_err();
+        assert!(!matches!(err, VtopError::RangeGone(_)), "{err}");
+        assert!(err.to_string().contains("all 1 descriptors"), "{err}");
+        let reread = read_one(&mut fs, &a).await;
+        assert_eq!(lines(&reread), ["a 1"]);
+        fs.commit_progress(&reread[0].progress_end).await.unwrap();
+        assert_eq!(lines(&read_one(&mut fs, &a).await), ["new 1"]);
+        let err = fs.replay_from_marker(&start_b).await.unwrap_err();
+        assert!(matches!(err, VtopError::RangeGone(_)), "{err}");
+        assert!(err.to_string().contains("identity changed"), "{err}");
 
         // No hold time: the rotated file's descriptor is closed at the next
         // pass, before its range fails.
@@ -11068,6 +11429,28 @@ mod tests {
         let err = fs.replay_from_marker(&start).await.unwrap_err().to_string();
         assert!(err.contains("identity changed"), "{err}");
         assert!(fs.rotated.is_empty() && fs.held.len() <= 1);
+    }
+
+    /// The descriptors are all on files with nothing to be read again: one of
+    /// them gives way to a failed range whose file was renamed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_range_takes_the_place_of_a_descriptor_held_in_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = ["a.log", "b.log"].map(|name| {
+            let path = dir.path().join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, format!("{name} 1\n")).unwrap();
+            path
+        });
+        let mut fs = FileSource::new(vec![a.clone(), b.clone()], TelemetryFormat::Raw, false)
+            .with_hold_limits(1, Duration::from_secs(3600));
+        read_one(&mut fs, &a).await;
+        let start = read_one(&mut fs, &b).await[0].progress_start.clone();
+        assert!(fs.held.contains_key(&a) && fs.held.len() == 1);
+        std::fs::rename(&b, format!("{b}.1")).unwrap();
+        fs.replay_from_marker(&start).await.expect("found");
+        assert_eq!((fs.held.len(), fs.rotated.len()), (0, 1), "never over it");
+        assert_eq!(lines(&read_one(&mut fs, &b).await), ["b.log 1"]);
     }
 
     /// #621: a range is re-read from another file only when that file is
@@ -14886,14 +15269,11 @@ mod tests {
 
     #[cfg(unix)]
     fn rotated_file(path: &str, held: HeldFile, replaying: bool) -> RotatedFile {
-        RotatedFile {
-            path: path.to_owned(),
-            held,
-            replay: replaying.then_some(Replay {
-                read_byte: 0,
-                drained: false,
-            }),
-        }
+        let replay = Replay {
+            read_byte: 0,
+            drained: false,
+        };
+        RotatedFile::new(path, held, replaying.then_some(replay))
     }
 
     /// A rotated file's descriptor is kept an hour unused, by default.
@@ -15171,14 +15551,12 @@ mod tests {
         fs.rotated.push(rotated_file("/a", other_inode, true));
         let mut drained = held_on(dir.path(), "drained", 8, 0);
         drained.inode = inode;
-        fs.rotated.push(RotatedFile {
-            path: "/a".to_owned(),
-            held: drained,
-            replay: Some(Replay {
-                read_byte: 3,
-                drained: true,
-            }),
-        });
+        let replay = Replay {
+            read_byte: 3,
+            drained: true,
+        };
+        fs.rotated
+            .push(RotatedFile::new("/a", drained, Some(replay)));
         fs.rotated.push(rotated_file("/a", target, true));
         for entry in &mut fs.rotated[..3] {
             entry.held.read_end = 0;
@@ -15304,7 +15682,7 @@ mod tests {
             content_fingerprint: page,
             tail_fingerprint: ContentFingerprint::of_tail(b"one\ntwo\n"),
         };
-        assert!(fs.replay_rotated(&marker));
+        assert!(fs.replay_rotated(&marker, true).unwrap());
         assert_eq!(fs.rotated.len(), 2, "the other file's record is left alone");
         assert_eq!(fs.rotated[0].replay, None);
         assert!(
@@ -15336,6 +15714,7 @@ mod tests {
                 min_len,
                 tail: None,
                 start,
+                failing: Arc::default(),
             };
         let reread = |read: RotatedRead| async move {
             FileSource::read_rotated(read, "/app.log", 1000, 1 << 20, false).await
@@ -16293,14 +16672,11 @@ mod tests {
             if let Some(inode) = inode {
                 held.inode = inode;
             }
-            fs.rotated.push(RotatedFile {
-                path: path.to_owned(),
-                held,
-                replay: Some(Replay {
-                    read_byte,
-                    drained: false,
-                }),
-            });
+            let replay = Replay {
+                read_byte,
+                drained: false,
+            };
+            fs.rotated.push(RotatedFile::new(path, held, Some(replay)));
         };
         // The inode asked for, under another path; another inode, under the
         // path asked for.

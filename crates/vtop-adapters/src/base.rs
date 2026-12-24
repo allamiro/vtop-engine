@@ -8,6 +8,16 @@ use std::time::Duration;
 use vtop_core::errors::VtopError;
 use vtop_core::types::{ProgressMarker, SourceType, TelemetryFormat};
 
+/// A file or spool that a read found replaced, or written again in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    pub path: String,
+    /// The inode of the one that was there.
+    pub inode: Option<u64>,
+    /// Where the next read of it would have started.
+    pub read_byte: u64,
+}
+
 /// The markers of one rewind group in [`SourceAdapter::replay_from_markers`]:
 /// one unit (a Kafka partition of one group, a file or spool at one inode)
 /// and one content generation, and which of them is rewound.
@@ -293,7 +303,27 @@ pub trait SourceAdapter: Send + Sync {
     async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError>;
 
     /// Rewind the read position to a marker so uncommitted data is replayed.
+    ///
+    /// [`VtopError::RangeGone`] says that the source was looked at and does
+    /// not hold the range any more; the engine gives it up. Every other error
+    /// says that it could not be found out: the engine keeps the range and
+    /// asks again.
     async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError>;
+
+    /// Whether the next read of `marker`'s source could take in the bytes of
+    /// the unit `marker` is of, while a rewind to it could not be decided. The
+    /// engine does not read the source then: its position is past the range.
+    /// `false` only where the source is known to hold another unit now.
+    fn rewind_blocks(&self, _marker: &ProgressMarker) -> bool {
+        true
+    }
+
+    /// The files or spools a read found replaced since the last call: a range
+    /// of one that was handed back and not read again needs handing back
+    /// again.
+    fn take_replaced(&mut self) -> Vec<Replaced> {
+        Vec::new()
+    }
 
     /// Where the next read of `marker`'s source unit will start, in the unit
     /// the markers use (a byte offset, a Kafka offset); `None` when the adapter
@@ -375,6 +405,7 @@ pub trait SourceAdapter: Send + Sync {
             for &member in group.members.iter().filter(|&&m| m != group.lowest) {
                 outcome[member] = Some(match &outcome[group.lowest] {
                     Some(Ok(())) | None => Ok(()),
+                    Some(Err(VtopError::RangeGone(why))) => Err(VtopError::RangeGone(why.clone())),
                     Some(Err(e)) => Err(VtopError::Source(format!(
                         "not rewound: the rewind of a lower range of the same unit was refused: {e}"
                     ))),

@@ -5208,7 +5208,7 @@ impl SourceAdapter for KafkaSource {
                 }
                 let incarnation = self.incarnation(marker);
                 if incarnation == Incarnation::Other {
-                    return Err(VtopError::Source(format!(
+                    return Err(VtopError::RangeGone(format!(
                         "the range {topic}[{partition}] from offset {start_offset} is gone: the \
                          topic was deleted and recreated since it was read. If it was read \
                          shortly after that, it is of the new topic, which is read from its \
@@ -6694,7 +6694,10 @@ mod tests {
             }]),
             vec![false]
         );
-        let refused = src.replay_from_marker(&old).await.unwrap_err().to_string();
+        let refused = src.replay_from_marker(&old).await.unwrap_err();
+        // Any other error would have the engine ask for the range for good.
+        assert!(matches!(refused, VtopError::RangeGone(_)), "{refused:?}");
+        let refused = refused.to_string();
         assert!(refused.contains("deleted and recreated"), "{refused}");
         assert_eq!(src.read_position(&offsets_of(Some("inc-2"), 0, 9)), Some(0));
     }

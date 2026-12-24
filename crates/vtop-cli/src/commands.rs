@@ -767,8 +767,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             };
             // What this run knows it did not archive: files it could not go on
             // to, sources it could not read, ranges that failed earlier and
-            // that a source refused to give again or gave only in part, and
-            // batches that failed. Said after the batches, where it is not
+            // that a source refused to give again, could not be asked for or
+            // gave only in part, and batches that failed. Said after the batches, where it is not
             // scrolled away by them, and as one event for whoever reads the
             // log.
             let left = engine.files_left_for_next_run();
@@ -778,6 +778,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .iter()
                 .filter(|of| **of == source_type)
                 .count();
+            let kept = engine.ranges_kept(&source_type);
             let unfinished = engine.ranges_unfinished(&source_type);
             let in_part = engine.sources_read_in_part(&source_type);
             let uncommitted = outcomes.iter().filter(|o| !o.committed).count();
@@ -795,6 +796,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if refused > 0 {
                 notes.push(crate::engine::ranges_not_handed_back_note(refused));
             }
+            if kept > 0 {
+                notes.push(crate::engine::ranges_kept_note(kept));
+            }
             if unfinished > 0 {
                 notes.push(crate::engine::ranges_unfinished_note(unfinished));
             }
@@ -808,6 +812,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     sources_not_read = not_read,
                     sources_read_in_part = in_part,
                     ranges_not_handed_back = refused,
+                    ranges_kept = kept,
                     ranges_unfinished = unfinished,
                     batches_not_committed = uncommitted,
                     "process-once did not archive everything it knows of"

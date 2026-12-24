@@ -27,7 +27,8 @@ use vtop_core::types::ProgressMarker;
 use vtop_state::BatchRecord;
 
 use crate::engine::{
-    end_position, generation_of, other_topic_incarnation, proven_other, start_position, unit_key,
+    end_position, generation_of, marker_inode, other_topic_incarnation, proven_other, same_content,
+    start_position, unit_key,
 };
 
 /// How many recorded windows one source unit keeps. A window is forgotten
@@ -258,21 +259,35 @@ impl RecordedWindows {
         }
     }
 
-    /// Forget the window recorded at `start`: its rewind was refused, so no
-    /// re-read will rebuild it.
-    pub(crate) fn forget(&mut self, start: &ProgressMarker) {
-        let key = unit_key(start);
+    /// Take out the windows of `start`'s unit and content at or above it: the
+    /// source did not hand them back.
+    pub(crate) fn take_above(&mut self, start: &ProgressMarker) -> Vec<RecordedWindow> {
+        let (key, position) = (unit_key(start), start_position(start));
         let Some(unit) = self.by_unit.get_mut(&key) else {
-            return;
+            return Vec::new();
         };
-        let position = start_position(start);
-        let before = unit.len();
-        unit.retain(|(_, w)| {
-            start_position(&w.start) != position || other_topic_incarnation(&w.start, start)
-        });
-        self.total -= before - unit.len();
-        if unit.is_empty() {
+        let (taken, left): (Vec<_>, Vec<_>) =
+            std::mem::take(unit).into_iter().partition(|(_, w)| {
+                start_position(&w.start) >= position && same_content(&w.start, start)
+            });
+        self.total -= taken.len();
+        if left.is_empty() {
             self.by_unit.remove(&key);
+        } else {
+            *unit = left;
+        }
+        taken.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// The window recorded at `start` failed as well: see
+    /// [`RecordedWindow::above_replay`].
+    pub(crate) fn not_archived(&mut self, start: &ProgressMarker) {
+        let position = start_position(start);
+        let unit = self.by_unit.get_mut(&unit_key(start));
+        for (_, window) in unit.into_iter().flatten() {
+            if start_position(&window.start) == position && same_content(&window.start, start) {
+                window.above_replay = false;
+            }
         }
     }
 
@@ -294,6 +309,16 @@ impl RecordedWindows {
         });
         self.total -= taken.len();
         taken
+    }
+
+    /// Take out the windows of a file that a read found replaced, as far as
+    /// they were still to be read again.
+    pub(crate) fn take_left_in(&mut self, left: &vtop_adapters::Replaced) -> Vec<RecordedWindow> {
+        self.take_where(|w| {
+            w.source() == left.path
+                && marker_inode(&w.start) == left.inode
+                && end_position(&w.end) > i128::from(left.read_byte)
+        })
     }
 
     /// The recorded window a drained window from `start` to `end` rebuilds,
@@ -486,7 +511,7 @@ pub(crate) fn note_rebuilt(
             // recorded the earlier attempt's digest.
             let object = if window.digest.is_some() {
                 "the object the earlier attempt uploaded, with the same bytes"
-            } else if window.above_replay {
+            } else if window.above_replay || window.batch_id.is_none() {
                 // A window still on the wire when the range below it failed
                 // has no digest in memory, but may well have uploaded.
                 "the key the earlier attempt used, or would have used, for the same bytes"
@@ -581,7 +606,7 @@ pub(crate) fn note_refused(
         suppressed,
         "range {range} of {source} (batch {earlier}) cannot be rebuilt as first cut: {why}; it is \
          read from its start to the current end as before, so a second object may be written for \
-         bytes already archived (the first stays, nothing is lost); find what rewrote or \
+         bytes already archived (the first stays); find what rewrote or \
          truncated the source, and run `vtopctl audit-coverage` ({suppressed} more like this \
          suppressed since the last notice)"
     );
@@ -741,13 +766,19 @@ mod tests {
         assert!(windows.take(&file(0, 0, 7), &tail(b"abcdefghij")).is_none());
     }
 
-    /// Review of #755: forgetting a window whose rewind was refused, and the
-    /// bound on every unit together.
+    /// Review of #755: taking out the windows whose rewind was refused, and
+    /// the bound on every unit together.
     #[test]
-    fn a_refused_window_is_forgotten_and_the_total_is_bounded() {
+    fn refused_windows_are_taken_out_and_the_total_is_bounded() {
         let mut windows = RecordedWindows::default();
-        windows.remember(window(0, 10));
-        windows.forget(&file(0, 0, 7));
+        for (start, end) in [(0, 10), (10, 20), (20, 30)] {
+            windows.remember(window(start, end));
+        }
+        let taken = windows.take_above(&file(10, 10, 7));
+        let starts: Vec<_> = taken.iter().map(|w| start_position(&w.start)).collect();
+        assert_eq!(starts, [10, 20], "the one below was handed back");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows.take_above(&file(0, 0, 7)).len(), 1);
         assert_eq!(windows.len(), 0);
         for i in 0..(MAX_RECORDED as u64 + 3) {
             let mut w = window(0, 10);

@@ -1016,11 +1016,12 @@ inode, does not count as archiving the new content. Without that, a range
 re-read once was archived again at every restart while the rotated file
 existed.
 
-A rewind that still cannot be honoured stays loud: an ERROR naming the path,
+A range that is proven gone stays loud: an ERROR naming the path and the range,
 and `vtop_source_replay_refused_total{tenant,source_type}` counts it, so it
 can be alerted on. A re-read refused after the rewind was accepted (the
 rotated file truncated, or no longer starting with its first page) is counted
-there too, not only as a read error.
+there too, not only as a read error. A re-read that fails with an I/O error is
+tried again: it says nothing about the range.
 
 Limits:
 
@@ -1044,8 +1045,11 @@ Limits:
   descriptor on a rotated file with no re-read in progress is closed one hour
   after it was last used (`HOLD_FOR`) - it keeps a removed file's disk space
   allocated until it is closed. A descriptor being re-read through is kept
-  while that re-read is in progress, and is never closed to make room. The
-  search looks at no more than 10,000 entries of the directory.
+  while that re-read is in progress, and is never closed to make room. When all
+  are, a range that needs the search waits (below); a descriptor that is held
+  only in case a range fails gives way to it. The search asks the file system
+  about 10,000 entries of the directory, and goes by the inode number in the
+  listing after that.
 - **Identity is the inode, the first page and the page below the marker's
   position** (#620), with the same blind spots as every other check in this
   section (above): a replacement matching both sampled pages, or a change
@@ -1073,8 +1077,52 @@ Limits:
   its old path's row by the same proof, or, in a running engine, from the
   old path's cursor (#748, the bullet on the unread tail above).
 - Without inodes (non-Unix platforms) nothing can be proven, and the rewind is
-  refused as before. Syslog-spool sources are unchanged: a spool rotated away
-  is still refused.
+  refused as before. Syslog-spool sources keep no descriptor and do not re-read
+  a spool under another name: a range of a spool rotated away is refused and
+  counted, whether it was renamed before the rewind or after it. The ERROR line
+  then says under which name the spool is now, if it is still beside the path.
+
+#### A failed range whose source cannot be asked
+
+A rewind has three answers: done; the range is gone (`VtopError::RangeGone`:
+the source was looked at, and the file is not there, is another one, or is
+shorter than it was); and any other error, which says only that this could not
+be found out. The file does not open because of its mode or that of a directory
+above it, its directory does not list, the process has no descriptor left, or
+the file source has all 128 of its own in use. Up to v0.12.12 the third was
+taken for the second, and the range was given up and read past, with the file
+still there.
+
+Such a range is kept (`crates/vtop-cli/src/kept.rs`) and its source is asked
+again. This holds for a failure in a running engine, for recovery's rewinds,
+and for a range whose file was replaced after an accepted rewind and before the
+re-read, which used to be dropped.
+
+- **Nothing above it is committed.** The file is not read while a range of it is
+  kept, unless another file is at its path by then. A window read above the range
+  before is held `VERIFIED`, and a window of it that is still buffered joins it.
+  Other files are read and committed as always.
+- **What bounds it.** A kept range is its positions, no records. A path keeps at
+  most 8 (its file is replaced again and again while they wait); beyond that the
+  oldest is given up, counted and named. One pass asks for 256.
+- **When it is asked for.** With the engine's failure backoff: after
+  `batching.idle_poll_interval_ms`, then longer, at most once a minute, for as
+  long as it takes. `process-once` asks in every run and reports the ranges that
+  still wait. It exits non-zero only when a batch of that run failed and its range
+  has to wait, or when a range was given up during the run. An engine that is
+  stopping does not ask.
+- **What ends it.** The source hands it back, and it is read again; or it is
+  proven gone, and is given up as above. A restart starts over from the ledger.
+- **What the operator sees.** The WARN `failed_range_kept`, with the file, the
+  range, the reason and for how long, at most once a minute for a file; and
+  `vtop_source_read_errors_total`, whose alert fires after 15 minutes. A kept
+  range is not in `vtop_source_replay_refused_total`: nothing is missing yet.
+
+A mount that is away looks like a file that is gone: the directory is there, and
+the file is not. Its range is given up, named and counted. If that same file is at
+the path again, the range is read then: by the running engine, whose position in
+the file is put back to the range when it is given up, or by the next start. What
+had been read above the range can then be archived a second time.
 
 #### Ledger format note: content fingerprints (#578)
 

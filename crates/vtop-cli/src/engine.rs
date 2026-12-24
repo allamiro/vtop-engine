@@ -45,6 +45,7 @@ use vtop_upload::multipart::{self, MultipartFence, MultipartUploadConfig};
 use vtop_upload::{ObjectChecksum, UploadBackend};
 
 use crate::failpoints;
+use crate::kept::{KeptRange, KeptRanges};
 use crate::rebuild::{RecordedWindow, RecordedWindows};
 use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
@@ -92,6 +93,9 @@ struct LeftBehind {
     unfinished: Vec<DiscoveredSource>,
     /// The batches that settled in a pass that then ended in an error.
     settled: Vec<BatchOutcome>,
+    /// Why a range that was handed back before was given up, the first of
+    /// them: the pass itself may have archived all it read.
+    given_up: Option<VtopError>,
 }
 
 /// What `run` archives of a file or spool source as soon as it has read it
@@ -3566,6 +3570,9 @@ pub struct Engine {
     /// a drained window that covers exactly one of these is sealed at the
     /// instant the earlier attempt recorded, so it names the same key.
     recorded: RecordedWindows,
+    /// Ranges whose source could not be asked for them ([`crate::kept`]).
+    kept: KeptRanges,
+    kept_warnings: WarnLimiter,
     /// The clock a drained window's seal instant is read from. `Utc::now`,
     /// except in tests that replay a window in another hour.
     seal_clock: SealClock,
@@ -3648,6 +3655,10 @@ struct InFlight {
     /// (#626 PR 2); if it fails, it hands nothing back (the rewind below it
     /// covers it).
     superseded: bool,
+    /// Superseded, and not read again after all: its unit was given up, or its
+    /// file was replaced before the re-read reached it. Its failure is then
+    /// its own.
+    uncovered: bool,
     /// Set once this window's failure has been acted on.
     failure_handled: bool,
     task: Option<tokio::task::JoinHandle<Result<VerifyStep, VtopError>>>,
@@ -4219,6 +4230,8 @@ impl Engine {
             last_multipart_sweep: None,
             unsettled: Vec::new(),
             recorded: RecordedWindows::default(),
+            kept: KeptRanges::default(),
+            kept_warnings: WarnLimiter::default(),
             seal_clock: Arc::new(Utc::now),
             inflight: HashMap::new(),
             upload_slots,
@@ -4461,6 +4474,7 @@ impl Engine {
         &mut self,
         source_type: SourceType,
     ) -> Result<Vec<BatchOutcome>, VtopError> {
+        let began = Instant::now();
         let mut outcomes = Vec::new();
         let mut first_err: Option<VtopError> = None;
         let mut not_read = 0;
@@ -4517,6 +4531,9 @@ impl Engine {
                     first_err.get_or_insert(e);
                 }
             }
+            if let Some(why) = left.given_up {
+                first_err.get_or_insert(why);
+            }
             if !go_on {
                 break;
             }
@@ -4543,6 +4560,13 @@ impl Engine {
                 outcome.committed = row.state == BatchState::SourceCommitted;
                 outcome.final_state = row.state;
             }
+        }
+        // A range of this run's own batches. One that a start found so is only
+        // noted, as a source that cannot be read is.
+        let is_new = |kept: &&KeptRange| kept.since >= began;
+        let kept = self.kept.of_type(&source_type).filter(is_new).count();
+        if kept > 0 {
+            first_err.get_or_insert_with(|| VtopError::Source(ranges_kept_error(kept)));
         }
         if let Some(e) = first_err {
             self.settled_before_error = outcomes;
@@ -4572,6 +4596,12 @@ impl Engine {
             .iter()
             .filter(|((st, _), buf)| st == source_type && buf.rebuilding())
             .count()
+    }
+
+    /// How many failed ranges wait until their source can be asked for them
+    /// ([`crate::kept`]).
+    pub fn ranges_kept(&self, source_type: &SourceType) -> usize {
+        self.kept.of_type(source_type).count()
     }
 
     /// How many files or spools held more than the last read of them took in
@@ -4628,6 +4658,14 @@ impl Engine {
             .iter()
             .filter(|row| row.source_type == source_type)
             .count();
+        // A stopping engine reads nothing more, so it asks for nothing.
+        if !self.shutting_down {
+            // The first pass of `process-once` is the only one sure to come.
+            let first_of_one = self.left.is_some() && self.only.is_none();
+            let due = self.kept.take_due(&source_type, first_of_one);
+            self.hand_back_again(adapter.as_mut(), &source_type, due)
+                .await;
+        }
         let result = self
             .run_cycle(adapter.as_mut(), &source_type, force_flush)
             .await;
@@ -4918,7 +4956,7 @@ impl Engine {
         let only = self.only.take();
         // Whether `sources` is every live source, or a part of them.
         let listed_all = only.is_none();
-        let sources = match only {
+        let mut sources = match only {
             Some(left) => left,
             None => match adapter.discover_sources().await {
                 Ok(sources) => sources,
@@ -4961,6 +4999,21 @@ impl Engine {
                 let live: Vec<String> = sources.iter().map(|s| s.source_name.clone()).collect();
                 k.prune_partition_cache(&live);
             }
+        }
+
+        // The position of a source with a kept range is past that range.
+        if self.kept.of_type(source_type).next().is_some() {
+            let listed: std::collections::HashSet<&str> =
+                sources.iter().map(|s| s.source_name.as_str()).collect();
+            let blocked: std::collections::HashSet<String> = self
+                .kept
+                .of_type(source_type)
+                .map(|kept| &kept.start)
+                .filter(|start| listed.contains(marker_source_name(start)))
+                .filter(|start| adapter.rewind_blocks(start))
+                .map(|start| marker_source_name(start).to_owned())
+                .collect();
+            sources.retain(|source| !blocked.contains(&source.source_name));
         }
 
         // ---- Read + accumulate -----------------------------------------
@@ -5312,8 +5365,20 @@ impl Engine {
         // buffers to seal at once below.
         let mut admitted: Option<std::collections::HashSet<String>> = None;
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
-            for path in files.take_refused_rereads() {
-                self.count_refused_replay_of(source_type, &path);
+            for refused in files.take_refused_rereads() {
+                self.count_refused_replay_of(source_type, &refused.path);
+                // Counted, and said by the adapter: not asked for again when
+                // the path's next read finds another file there.
+                self.recorded.take_left_in(&refused);
+                if let Some(left) = self.left.as_mut() {
+                    left.given_up.get_or_insert_with(|| {
+                        VtopError::RangeGone(format!(
+                            "a failed range of {} is not archived: its file does not have it any \
+                             more",
+                            refused.path
+                        ))
+                    });
+                }
             }
         }
         let mut unfinished = std::collections::HashSet::new();
@@ -5359,6 +5424,20 @@ impl Engine {
             let of = |s: &&DiscoveredSource| unfinished.contains(&s.source_name);
             left.unfinished.extend(sources.iter().filter(of).cloned());
         }
+        // A range handed back, whose file was replaced before it was read again.
+        let mut owed: Vec<KeptRange> = Vec::new();
+        for left in adapter.take_replaced() {
+            let windows = self.recorded.take_left_in(&left);
+            // Without a failed one among them, all of it is archived, or on
+            // its way there.
+            let failed = windows.iter().filter(|w| !w.above_replay);
+            if let Some(first) = failed.min_by_key(|w| start_position(&w.start)) {
+                owed.push(KeptRange::new(first.start.clone(), windows));
+            } else if let Some(window) = windows.first() {
+                self.uncover(source_type, &window.start);
+            }
+        }
+        self.hand_back_again(adapter, source_type, owed).await;
         self.settle_refused_cuts(adapter, source_type, overshot);
         self.release_too_large(source_type, too_big);
 
@@ -5568,12 +5647,27 @@ impl Engine {
                 });
                 let bytes = read.records.iter().map(Vec::len).sum();
                 let unit = unit_key(&window.start);
+                // Above a range that waits for its source: held, as the
+                // windows are that were on the wire when that range failed.
+                let kept = self
+                    .kept
+                    .of(&window.start)
+                    .filter(|kept| start_position(&kept.start) <= start_position(&window.start));
+                let superseded = kept.is_some();
+                if let Some(kept) = kept {
+                    let above_replay = true;
+                    kept.windows.push(RecordedWindow {
+                        above_replay,
+                        ..(*window).clone()
+                    });
+                }
                 if unrecorded_units.contains(&unit) {
                     queue.push_back(InFlight {
                         unit,
                         window,
                         bytes,
                         superseded: false,
+                        uncovered: false,
                         failure_handled: false,
                         task: None,
                         result: Some(Err(VtopError::Other(
@@ -5602,6 +5696,7 @@ impl Engine {
                             window,
                             bytes,
                             superseded: false,
+                            uncovered: false,
                             failure_handled: false,
                             task: None,
                             result: Some(Err(e)),
@@ -5638,7 +5733,8 @@ impl Engine {
                     unit: unit_key(&window.start),
                     window,
                     bytes,
-                    superseded: false,
+                    superseded,
+                    uncovered: false,
                     failure_handled: false,
                     task: Some(task),
                     result: None,
@@ -5923,7 +6019,13 @@ impl Engine {
                 continue;
             }
             queue[i].failure_handled = true;
-            if queue[i].superseded {
+            if queue[i].superseded && !queue[i].uncovered {
+                let window = &queue[i].window;
+                // Not in an object, should its unit be given up.
+                match self.kept.of(&window.start) {
+                    Some(kept) => kept.not_archived(&window.start),
+                    None => self.recorded.not_archived(&window.start),
+                }
                 tracing::debug!(
                     source = queue[i].window.source(),
                     range = %queue[i].window.range(),
@@ -6086,57 +6188,62 @@ impl Engine {
         // later window committed past it, and the restart's rewind of it was
         // clamped to that commit, so it was never archived. The rewind to the
         // lowest start re-reads the higher windows too.
-        let (rewinds, covered) = lowest_rewind_per_unit(rewinds);
-        let mut refused_units: Vec<&ProgressMarker> = Vec::new();
-        for (at, (marker, result)) in rewinds
-            .iter()
-            .zip(adapter.replay_from_markers(&rewinds).await)
-            .enumerate()
-        {
-            if result.is_err() {
-                refused_units.push(marker);
+        //
+        // A unit that has a range waiting for its source is asked for both.
+        for start in &mut rewinds {
+            let Some(kept) = self.kept.take(start) else {
+                continue;
+            };
+            if start_position(&kept.start) < start_position(start) {
+                *start = kept.start;
             }
-            match result {
-                Ok(()) => {
-                    tracing::warn!(
-                        source_type = %source_type,
-                        start = ?marker,
-                        "batch did not reach VERIFIED; its range was handed back to the source and will be re-read"
-                    );
-                    self.drop_pending_above(marker);
-                }
-                Err(e) => {
-                    // The adapter could not rewind (a spool file that was
-                    // rotated away, say). The range is NOT being re-read, so
-                    // this must be loud: it is the one outcome that leaves the
-                    // archive short of the source - and counted, so it can be
-                    // alerted on rather than grepped for (#621).
-                    self.count_refused_replay(source_type, marker);
-                    // Not re-read, so nothing will rebuild it (#626).
-                    self.recorded.forget(marker);
-                    // Nor the failed windows of the unit above it, which
-                    // this rewind was to re-read.
-                    for (_, above) in covered.iter().filter(|(by, _)| *by == at) {
-                        self.count_refused_replay(source_type, above);
-                        self.recorded.forget(above);
-                    }
-                    tracing::error!(
-                        source_type = %source_type,
-                        start = ?marker,
-                        error = %e,
-                        "could not hand a failed range back to its source; it will not be re-read"
-                    );
-                    first_err.get_or_insert(e);
-                }
+            for window in kept.windows {
+                self.recorded.remember(window.clone());
+                handed_back.push(window);
             }
         }
+        let (rewinds, _) = lowest_rewind_per_unit(rewinds);
+        let mut refused_units: Vec<&ProgressMarker> = Vec::new();
+        let mut undecided = Vec::new();
+        for (marker, result) in rewinds
+            .iter()
+            .zip(adapter.replay_from_markers(&rewinds).await)
+        {
+            let Err(e) = result else {
+                tracing::warn!(
+                    source_type = %source_type,
+                    start = ?marker,
+                    "batch did not reach VERIFIED; its range was handed back to the source and will be re-read"
+                );
+                self.drop_pending_above(marker);
+                continue;
+            };
+            let mut windows = self.recorded.take_above(marker);
+            windows.extend(
+                read_again
+                    .iter()
+                    .filter(|w| same_content(&w.start, marker))
+                    .cloned(),
+            );
+            refused_units.push(marker);
+            let range = KeptRange::new(marker.clone(), windows);
+            if matches!(e, VtopError::RangeGone(_)) {
+                self.give_up(source_type, &range, &e);
+                first_err.get_or_insert(e);
+            } else {
+                undecided.push((range, e));
+            }
+        }
+        self.keep(source_type, undecided);
+        let refused = |window: &RecordedWindow| {
+            let mut units = refused_units.iter();
+            units.any(|unit| same_content(unit, &window.start))
+        };
+        handed_back.retain(|window| !refused(window));
         // The windows read again above a failed one, recorded only where the
         // rewind landed: a refused rewind re-reads none of them.
         for window in read_again {
-            if !refused_units.iter().any(|refused| {
-                unit_key(refused) == unit_key(&window.start)
-                    && !other_topic_incarnation(refused, &window.start)
-            }) {
+            if !refused(&window) {
                 self.recorded.remember(window.clone());
                 handed_back.push(window);
             }
@@ -6153,8 +6260,171 @@ impl Engine {
         Ok(outcomes)
     }
 
+    /// Hand ranges back that were handed back before: kept ones that are due,
+    /// and those of a file that was replaced before it was read again.
+    async fn hand_back_again(
+        &mut self,
+        adapter: &mut dyn SourceAdapter,
+        source_type: &SourceType,
+        ranges: Vec<KeptRange>,
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        let starts: Vec<ProgressMarker> = ranges.iter().map(|r| r.start.clone()).collect();
+        let answers = adapter.replay_from_markers(&starts).await;
+        let mut handed_back = Vec::new();
+        let mut undecided = Vec::new();
+        for (range, answer) in ranges.into_iter().zip(answers) {
+            match answer {
+                Ok(()) => {
+                    tracing::info!(
+                        source_type = %source_type,
+                        start = ?range.start,
+                        range = range.range(),
+                        tries = range.tries,
+                        waited_seconds = range.since.elapsed().as_secs(),
+                        "a failed range was handed back to its source and will be re-read"
+                    );
+                    let name = marker_source_name(&range.start);
+                    self.kept_warnings.retain(|warned| warned != name);
+                    self.drop_pending_above(&range.start);
+                    // `process-once` may be on its last pass, or going through
+                    // a list without this source.
+                    if let Some(left) = self.left.as_mut() {
+                        left.unfinished.push(DiscoveredSource {
+                            source_type: source_type.clone(),
+                            source_name: name.to_owned(),
+                            // As the sources' own discovery names it.
+                            format: match source_type {
+                                SourceType::SyslogSpool => {
+                                    vtop_core::types::TelemetryFormat::Syslog
+                                }
+                                _ => default_format_for(&self.streams, source_type.clone()),
+                            },
+                        });
+                    }
+                    for window in range.windows {
+                        self.recorded.remember(window.clone());
+                        handed_back.push(window);
+                    }
+                }
+                Err(e @ VtopError::RangeGone(_)) => {
+                    self.give_up(source_type, &range, &e);
+                    if let Some(left) = self.left.as_mut() {
+                        left.given_up.get_or_insert(e);
+                    }
+                }
+                Err(e) => undecided.push((range, e)),
+            }
+        }
+        self.keep(source_type, undecided);
+        self.bound_windows(adapter, handed_back);
+    }
+
+    /// The source could not be asked for these ranges: keep them, and ask
+    /// again ([`crate::kept`]).
+    fn keep(&mut self, source_type: &SourceType, ranges: Vec<(KeptRange, VtopError)>) {
+        let names: Vec<&str> = ranges
+            .iter()
+            .map(|(range, _)| marker_source_name(&range.start))
+            .collect();
+        let said = self
+            .kept_warnings
+            .allow_some(&names, MAX_UNREAD_NAMED, Instant::now());
+        let idle = Duration::from_millis(self.config.batching.idle_poll_interval_ms);
+        let mut unnamed = 0;
+        let mut over = Vec::new();
+        for ((mut range, error), said) in ranges.into_iter().zip(said) {
+            let source = marker_source_name(&range.start).to_owned();
+            if let Some(mx) = telemetry::metrics() {
+                let tenant = tenant_for_source(&self.streams, &self.config.engine.tenant, &source);
+                mx.source_read_errors_total
+                    .with_label_values(&[tenant.as_str(), source_type.as_str()])
+                    .inc();
+            }
+            let seed = u64::from(Utc::now().timestamp_subsec_nanos());
+            range.wait(failure_backoff(idle, range.tries + 1, seed));
+            match said {
+                Said::Now(suppressed) => tracing::warn!(
+                    event = "failed_range_kept",
+                    source_type = %source_type,
+                    source,
+                    range = range.range(),
+                    tries = range.tries,
+                    waited_seconds = range.since.elapsed().as_secs(),
+                    error = %error,
+                    suppressed,
+                    "a failed range of {source} is kept: whether the file still holds it could not \
+                     be found out ({error}). It is asked for again, at least once a minute, and \
+                     until then nothing above it in that file is read or committed. If the file \
+                     or a directory above it does not open, make it readable"
+                ),
+                Said::Crowded => unnamed += 1,
+                Said::Lately => {}
+            }
+            over.extend(self.kept.keep(range));
+        }
+        if unnamed > 0 {
+            tracing::warn!(
+                source_type = %source_type,
+                unnamed,
+                "more failed ranges are kept than are named at once; the next lines, a minute \
+                 later, name these first"
+            );
+        }
+        for range in over {
+            let why = VtopError::Source(
+                "too many files that were at this path wait to be read again".into(),
+            );
+            self.give_up(source_type, &range, &why);
+            if let Some(left) = self.left.as_mut() {
+                left.given_up.get_or_insert(why);
+            }
+        }
+    }
+
+    /// A failed range will not be read again by this process. It is the one
+    /// outcome that leaves the archive short of the source, so it is loud, and
+    /// counted, so that it can be alerted on rather than grepped for (#621).
+    fn give_up(&mut self, source_type: &SourceType, range: &KeptRange, why: &VtopError) {
+        let source = marker_source_name(&range.start);
+        for _ in 0..range.failed() {
+            self.count_refused_replay_of(source_type, source);
+        }
+        self.kept_warnings.retain(|warned| warned != source);
+        // What was read of it before is in memory only, and is not held for
+        // the rest.
+        self.uncover(source_type, &range.start);
+        for buf in self.pending.values_mut() {
+            let first = buf.batcher.first_marker();
+            if first.is_some_and(|first| same_content(first, &range.start)) {
+                buf.rebuild_end = None;
+            }
+        }
+        tracing::error!(
+            source_type = %source_type,
+            start = ?range.start,
+            error = %why,
+            "could not hand a failed range back to its source: range {} of {source} is not \
+             archived ({why}); it will not be re-read",
+            range.range()
+        );
+    }
+
+    /// The windows on the wire that are of what `marker` was read from will
+    /// not be read again.
+    fn uncover(&mut self, source_type: &SourceType, marker: &ProgressMarker) {
+        for entry in self.inflight.get_mut(source_type).into_iter().flatten() {
+            entry.uncovered |= entry.superseded && same_content(&entry.window.start, marker);
+        }
+    }
+
     /// Whether any range is still on its way to the archive: handed back and
     /// not sealed again yet, buffered, or in flight.
+    ///
+    /// A kept range ([`crate::kept`]) is not: it is asked for on its own time,
+    /// and no store failure is behind it.
     fn has_outstanding(&self) -> bool {
         !self.recorded.is_empty()
             || self.pending.values().any(|buf| !buf.is_empty())
@@ -6334,13 +6604,14 @@ impl Engine {
     /// Forget the windows handed back to a topic that was recreated before it
     /// read them again: nothing rebuilds them any more. Each is reported and
     /// counted as a refused replay, but for one that is held VERIFIED, which
-    /// is archived and settles by itself.
+    /// is archived and settles by itself, or on the wire: that one is reported
+    /// when it fails.
     fn forget_replaced_windows(&mut self, adapter: &dyn SourceAdapter, source_type: &SourceType) {
         let replaced = self
             .recorded
             .take_where(|window| adapter.source_replaced(&window.start));
         for window in replaced.iter().filter(|window| !window.above_replay) {
-            self.count_refused_replay(source_type, &window.start);
+            self.count_refused_replay_of(source_type, window.source());
             tracing::error!(
                 source_type = %source_type,
                 source = window.source(),
@@ -6350,6 +6621,15 @@ impl Engine {
                  after that: it is then of the new topic, which is read from its beginning",
                 window.source()
             );
+            self.uncover(source_type, &window.start);
+            if let Some(left) = self.left.as_mut() {
+                left.given_up.get_or_insert_with(|| {
+                    VtopError::RangeGone(format!(
+                        "a failed range of {} is not archived: its topic was deleted and recreated",
+                        window.source()
+                    ))
+                });
+            }
         }
     }
 
@@ -7024,25 +7304,26 @@ impl Engine {
                 summary.still_pending += markers.len();
                 continue;
             };
+            let mut undecided = Vec::new();
             for (marker, result) in markers
                 .iter()
                 .zip(adapter.replay_from_markers(&markers).await)
             {
-                if let Err(e) = result {
-                    // The decision to replay is already durable; what failed is
-                    // the rewind itself. Swallowing this made recovery report
-                    // success for a range that was never going to be re-read.
-                    self.count_refused_replay(&source_type, marker);
-                    self.recorded.forget(marker);
-                    tracing::error!(
-                        start = ?marker,
-                        error = %e,
-                        "recovery could not hand an incomplete range back to its source; it will not be re-read"
-                    );
-                    summary.still_pending += 1;
+                // The decision to replay is already durable; what failed is
+                // the rewind itself. Swallowing this made recovery report
+                // success for a range that was never going to be re-read.
+                let Err(e) = result else { continue };
+                let range = KeptRange::new(marker.clone(), self.recorded.take_above(marker));
+                scanned.retain(|w| unit_key(&w.start) != unit_key(marker));
+                summary.still_pending += 1;
+                if matches!(e, VtopError::RangeGone(_)) {
+                    self.give_up(&source_type, &range, &e);
                     summary.not_handed_back.push(source_type.clone());
+                } else {
+                    undecided.push((range, e));
                 }
             }
+            self.keep(&source_type, undecided);
         }
         // Each re-read stops at the end of the window it rebuilds, where the
         // source can stop there (#626). After the rewinds, so a window is
@@ -7109,12 +7390,6 @@ impl Engine {
         }
     }
 
-    /// A source refused to hand a failed range back (#621): counted under the
-    /// tenant the range's source is charged to, like a read error.
-    fn count_refused_replay(&self, source_type: &SourceType, marker: &ProgressMarker) {
-        self.count_refused_replay_of(source_type, marker_source_name(marker));
-    }
-
     /// Recovery could not record `rec`'s replay decision - the `write` to
     /// that state was refused - so the range is held, not rewound (#639).
     /// Said in full and counted (#782): the hold now also lowers every
@@ -7144,6 +7419,8 @@ impl Engine {
         );
     }
 
+    /// A source refused to hand a failed range back (#621): counted under the
+    /// tenant the range's source is charged to, like a read error.
     fn count_refused_replay_of(&self, source_type: &SourceType, source_name: &str) {
         let Some(mx) = telemetry::metrics() else {
             return;
@@ -7192,7 +7469,7 @@ impl Engine {
     /// `vtopctl audit-coverage` judges as a failed range. A failed write
     /// leaves the row as it was, and the next start reports it again.
     async fn retire_replaced(&self, rec: &BatchRecord, summary: &mut RecoverySummary) {
-        self.count_refused_replay(&rec.source_type, &rec.progress_start);
+        self.count_refused_replay_of(&rec.source_type, &rec.source_name);
         summary.not_handed_back.push(rec.source_type.clone());
         let range = ProgressMarker::spanning(&rec.progress_start, &rec.progress_end).range_token();
         tracing::error!(
@@ -8202,6 +8479,13 @@ pub(crate) fn proven_other(a: Option<&ContentFingerprint>, b: Option<&ContentFin
         .is_some_and(|(a, b)| a.same_content(b) == Some(false))
 }
 
+/// Whether two markers are of one unit, and not proven to be of different
+/// contents of it.
+pub(crate) fn same_content(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+    let (of_a, of_b) = (generation_of(a), generation_of(b));
+    unit_key(a) == unit_key(b) && !proven_other(of_a.as_ref(), of_b.as_ref())
+}
+
 /// Which generation of its unit a marker was read from: the fingerprint of the
 /// file's first bytes, or the id of the Kafka topic. A topic deleted and
 /// created again keeps its name and numbers its offsets from zero, as a file
@@ -8506,7 +8790,7 @@ impl RewindPlan {
 
 /// The source a marker belongs to, ignoring which file at that path it was
 /// read from: a path, or a Kafka topic-partition.
-fn source_key(marker: &ProgressMarker) -> String {
+pub(crate) fn source_key(marker: &ProgressMarker) -> String {
     match marker {
         ProgressMarker::Kafka {
             topic,
@@ -8558,7 +8842,7 @@ fn count_held(rec: &BatchRecord, reason: &'static str) {
 }
 
 /// The inode a marker was read from, where it records one.
-fn marker_inode(marker: &ProgressMarker) -> Option<u64> {
+pub(crate) fn marker_inode(marker: &ProgressMarker) -> Option<u64> {
     match marker {
         ProgressMarker::Kafka { .. } => None,
         ProgressMarker::File { inode, .. } | ProgressMarker::SyslogSpool { inode, .. } => *inode,
@@ -9194,6 +9478,25 @@ pub(crate) fn batches_not_committed_note(batches: usize) -> String {
     format!(
         "{batches} batch(es) were not committed (committed=false). The log says why. The next \
          run reads their ranges again if the source still has them"
+    )
+}
+
+/// Why `process-once` fails when batches of its own failed and their sources
+/// could not be asked for the ranges.
+fn ranges_kept_error(ranges: usize) -> String {
+    format!(
+        "{ranges} range(s) of batches that failed in this run could not be read again yet: their \
+         files could not be opened or looked for"
+    )
+}
+
+/// What `process-once` says when failed ranges wait for their source. Like
+/// [`files_left_note`], it does not quote the line that ends a drain.
+pub(crate) fn ranges_kept_note(ranges: usize) -> String {
+    format!(
+        "{ranges} range(s) that failed earlier are not archived yet: their files could not be \
+         opened or looked for. The log says which and why: look for \"is kept\" at WARN. The next \
+         run asks for them again"
     )
 }
 
@@ -11950,6 +12253,7 @@ mod tests {
                     }),
                     bytes: 0,
                     superseded: false,
+                    uncovered: false,
                     failure_handled: false,
                     task: Some(task),
                     result: None,
@@ -15984,6 +16288,7 @@ mod tests {
             sources_not_read_note(7, 0),
             sources_not_read_note(7, 3),
             ranges_not_handed_back_note(7),
+            ranges_kept_note(7),
             ranges_unfinished_note(7),
             sources_read_in_part_note(7),
             batches_not_committed_note(7),
@@ -16309,7 +16614,7 @@ mod tests {
         }
         async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
             if self.no_rewinds {
-                return Err(VtopError::Source("rewind refused".into()));
+                return Err(VtopError::RangeGone("rewind refused".into()));
             }
             self.inner.replay_from_marker(marker).await
         }
@@ -19340,7 +19645,7 @@ mod tests {
                 return Err(VtopError::Source("not a kafka marker".into()));
             };
             if self.replaced {
-                return Err(VtopError::Source("the topic was recreated".into()));
+                return Err(VtopError::RangeGone("the topic was recreated".into()));
             }
             self.next = (*start_offset).max(self.committed);
             Ok(())
@@ -19522,11 +19827,14 @@ mod tests {
     struct RecreatedInFlight {
         reads: Vec<ReadResult>,
         committed: Arc<std::sync::Mutex<Vec<ProgressMarker>>>,
+        /// Whether the engine knows of the new topic.
+        known: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl RecreatedInFlight {
-        fn is_old(marker: &ProgressMarker) -> bool {
-            matches!(marker, ProgressMarker::Kafka { topic_id: Some(id), .. } if id == "old")
+        fn is_old(&self, marker: &ProgressMarker) -> bool {
+            self.known.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(marker, ProgressMarker::Kafka { topic_id: Some(id), .. } if id == "old")
         }
     }
 
@@ -19553,13 +19861,13 @@ mod tests {
             Ok(())
         }
         async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
-            if Self::is_old(marker) {
-                return Err(VtopError::Source("the topic was recreated".into()));
+            if self.is_old(marker) {
+                return Err(VtopError::RangeGone("the topic was recreated".into()));
             }
             Ok(())
         }
         fn source_replaced(&self, marker: &ProgressMarker) -> bool {
-            Self::is_old(marker)
+            self.is_old(marker)
         }
         fn source_type(&self) -> SourceType {
             SourceType::Kafka
@@ -19607,6 +19915,7 @@ mod tests {
             Box::new(RecreatedInFlight {
                 reads: vec![read("old", 5, 9), read("new", 10, 14)],
                 committed: committed.clone(),
+                known: Arc::new(true.into()),
             }),
         );
         for _ in 0..5 {
@@ -19621,6 +19930,51 @@ mod tests {
             vec![kafka_range(Some("new"), 10, 14)]
         );
         assert!(engine.recorded.is_empty(), "nothing waits for a re-read");
+        assert_eq!(engine.ranges_kept(&SourceType::Kafka), 0);
+    }
+
+    /// The engine finds out that a topic was recreated after it has handed a
+    /// failed range of it back, in a run of `process-once`: that run gives the
+    /// range up, so it fails, as it does for a file that was replaced then.
+    #[tokio::test]
+    async fn process_once_fails_when_a_range_handed_back_went_with_its_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            Vec::new(),
+            "mock",
+        );
+        cfg.sources.file = None;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+        let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = ReadResult {
+            records: vec![b"old".to_vec()],
+            progress_start: kafka_range(Some("old"), 5, 5),
+            progress_end: kafka_range(Some("old"), 5, 5),
+            first_timestamp: None,
+            last_timestamp: None,
+            verbatim: false,
+        };
+        engine.adapters.insert(
+            SourceType::Kafka,
+            Box::new(RecreatedInFlight {
+                reads: vec![read],
+                committed: Arc::default(),
+                known: known.clone(),
+            }),
+        );
+        let _ = engine.run_source(SourceType::Kafka, true).await;
+        assert!(!engine.recorded.is_empty(), "the range was not handed back");
+        known.store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = engine.process_once(SourceType::Kafka).await;
+        assert!(matches!(run, Err(VtopError::RangeGone(_))), "{run:?}");
+        assert!(engine.recorded.is_empty());
+        let next = engine.process_once(SourceType::Kafka).await;
+        assert!(next.is_ok(), "said once: {next:?}");
     }
 
     /// #782: a rewind that starts above a HELD start of the same unit is
