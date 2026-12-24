@@ -38,16 +38,20 @@
 #
 # What the run records, in RUN_DIR:
 #   profile.json      the profile the run used
-#   events.jsonl      run_start, node_start, node_exit, fault_start, fault_end,
-#                     recovered, produce_session, read, soak_aborted,
-#                     producer_stopped, run_end (cluster_soak.py event)
+#   events.jsonl      run_start, node_start, node_exit, feature_level,
+#                     fault_start, fault_end, recovered, produce_session, read,
+#                     soak_aborted, producer_stopped, run_end (cluster_soak.py
+#                     event)
 #   aborted.json      only when the driver stopped the run early, because it
 #                     could no longer pass (cluster_soak.py abort-check): why,
 #                     which node, since when. The end of the run is the same
 #                     (final read, segment verify, history check, verdict),
-#                     and the verdict is a failure that begins with the abort.
+#                     and the verdict begins with the abort and is never a
+#                     pass.
 #   samples.jsonl     every `sample_interval_s`, per node: up, lifetime, memory,
 #                     open files, data directory size, and its gauges
+#   kernel-oom.txt    what the kernel's log says of processes it killed for
+#                     memory since the host booted, if any and if readable
 #   history/          the operation history (#728): every produced batch and
 #                     every read
 #   leaders.jsonl     every `role=leader` a data node logged, with its epoch
@@ -56,7 +60,8 @@
 #   binaries.json     what ran: a release's tag, archive and its SHA-256 (as
 #                     SHA256SUMS lists it), or a build's paths; each binary's
 #                     SHA-256 and --version; this harness's commit; the
-#                     feature level and where it was read
+#                     feature level the cluster is raised to and where it was
+#                     read (what it ran at is in events.jsonl)
 #   history-check.json, verdict.json, verdict.txt: the checker's and the
 #                     evaluator's answers (verdict.json carries binaries.json
 #                     as `soaked`)
@@ -64,7 +69,8 @@
 #
 # The verdict is cluster_soak_eval.py over those files; re-run it over an
 # archived run directory to get the same answer. Exit status: 0 the verdict
-# passed, 1 it failed, 2 the run could not start.
+# passed, 1 it failed, 2 no result: the run could not start, or it recorded too
+# little to say (stopped early with no fault found, too few samples).
 #
 # Needs Linux with unprivileged user, mount and network namespaces (as live-chaos
 # scenarios 05 and 06 do), iptables, gcc (the clock shim), python3, and the
@@ -126,6 +132,7 @@ SOAK_COMMANDS=(
   "VTOPCTL meta range-lease:--config --topic-uuid --range-uuid"
   "VTOPCTL meta init:--config --members"
   "VTOPCTL meta enable-features:--config --level"
+  "VTOPCTL meta node-versions:--config"
   "VTOPCTL meta create-topic:--config --name --topic-uuid --root-range-uuid"
   "VTOPCTL meta register-node:--config --node-uuid --addr"
   "VTOPCTL segment verify:--require"
@@ -223,6 +230,10 @@ if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
   unshare -Urnm env VTOP_SOAK_INNER=1 CHAOS_VTOP_NODE="$VTOP_NODE" CHAOS_VTOPCTL="$VTOPCTL" \
     CHAOS_SOAK_FEATURE_LEVEL="$FEATURE_LEVEL" bash "$0" "$PROFILE_ARG" "$RUN_DIR" || code=$?
   log "the soak's driver exited with status $code; judging what it recorded"
+  # What the kernel says of a process it killed for memory: which, and how big.
+  # Its log is often closed to all but root, and samples.jsonl counts them too.
+  oom="$(dmesg 2> /dev/null | grep -iE 'oom-kill|out of memory|killed process' || true)"
+  [[ -z "$oom" ]] || echo "$oom" > "$RUN_DIR/kernel-oom.txt"
   # From the logs, which outlive the run's namespace, so a run that ended
   # early is judged on the leaderships it did log.
   if [[ -d "$RUN_DIR/work/logs" ]]; then
@@ -434,20 +445,35 @@ stop_node_named() {
 
 ALL_NODES=(meta-1 meta-2 meta-3 data-1 data-2 data-3)
 
+# oom_kills — the processes this host's kernel has killed for memory since it
+# booted, nothing when it does not say.
+oom_kills() {
+  local key value
+  while read -r key value; do
+    [[ "$key" != oom_kill ]] || echo "$value"
+  done 2> /dev/null < "${1:-/proc/vmstat}" || true
+}
+OOM_KILLS="$(oom_kills)" OOM_SEEN_AT=-60
+
 # watch_nodes — a node that is not down on purpose and has gone is an
 # unplanned exit: record it and start it again (every 30 s until it starts),
 # so one finding does not end the run. Called once a second while the run
 # waits, and with it the check that the run can still pass.
 watch_nodes() {
-  local name pid retry
+  local name pid retry killed oom=false
+  # The kernel counts a kill before the process is gone, so a count that moved
+  # explains an exit seen within the next minute too.
+  killed="$(oom_kills)"
+  if [[ "$killed" != "$OOM_KILLS" ]]; then OOM_KILLS="$killed" OOM_SEEN_AT=$SECONDS; fi
+  (( SECONDS - OOM_SEEN_AT >= 60 )) || oom=true
   for name in "${ALL_NODES[@]}"; do
     [[ -e "$WORKDIR/nodes/$name.down" ]] && continue
     pid="$(node_pid "$name")"
     if [[ -n "$pid" ]]; then
       kill -0 "$pid" 2> /dev/null && [[ "$(ps -o stat= -p "$pid" 2> /dev/null)" != Z* ]] && continue
       rm -f "$WORKDIR/nodes/$name.pid"
-      event node_exit "node=$name" "pid=$pid" planned=false
-      log "UNPLANNED: $name (pid $pid) exited; starting it again"
+      event node_exit "node=$name" "pid=$pid" planned=false "oom=$oom"
+      log "UNPLANNED: $name (pid $pid) exited$([[ "$oom" == false ]] || echo ", killed for memory"); starting it again"
     fi
     retry="$(cat "$WORKDIR/nodes/$name.retry" 2> /dev/null || echo 0)"
     (( SECONDS >= retry )) || continue
@@ -523,6 +549,24 @@ current_lease() {
     return 0
   done
   return 1
+}
+# record_feature_level <when>: the level the cluster says it is at, as the event
+# `feature_level`, null when no metadata node answered within a minute. The raise
+# asked for is in binaries.json; this is what the cluster ran at.
+record_feature_level() {
+  local id level deadline=$((SECONDS + 60))
+  while :; do
+    for id in 1 2 3; do
+      level="$(timeout --kill-after=2 "$LEASE_READ_TIMEOUT" \
+        "$VTOPCTL" --json meta node-versions --config "$(emit_admin_config "$id")" 2> /dev/null \
+        | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["feature_level"]))' 2> /dev/null)" || continue
+      event feature_level "when=\"$1\"" "level=$level"
+      return 0
+    done
+    (( SECONDS < deadline )) || break
+    sleep 2
+  done
+  event feature_level "when=\"$1\"" level=null
 }
 range_leader() { # echoes the data node ordinal holding the range
   local holder epoch
@@ -767,7 +811,7 @@ await_recovery() {
   done
   why="no acknowledgement within ${RECOVERY_TIMEOUT} s of the fault's end"
   [[ "$SOAK_ABORTED" == false ]] || why="the run was aborted while it waited"
-  event recovered "id=$1" ok=false "recovery_s=$((SECONDS - started))" \
+  event recovered "id=$1" ok=false "recovery_s=$((SECONDS - started))" "aborted=$SOAK_ABORTED" \
     "detail=\"$why${down:+; down:$down}\""
   return 1
 }
@@ -816,6 +860,7 @@ for n in 1 2 3; do
 done
 FIRST="$(await_range_leader)" || fail "no candidate took the range"
 log "metadata leader $META_LEADER; range leader data-$FIRST"
+record_feature_level start
 
 # The load starts now. The fault plan's times count from the run's start,
 # bring-up included.
@@ -904,6 +949,7 @@ for (( attempt = 0; attempt < attempts && SECONDS < deadline; attempt++ )); do
   sleep 5
 done
 event final_read "ok=$final_ok"
+record_feature_level end
 
 # Let the followers take the tail before they stop.
 leader="$(range_leader 2> /dev/null || echo)"

@@ -15,7 +15,9 @@ right in Python than in shell, and that the evaluator must agree with:
   abort-check   decide whether the run can still pass; when it cannot (a node
                 stays down, stays out of the replica set or keeps exiting,
                 recovery after recovery fails,
-                nothing is acknowledged any more, or the sampler has stopped),
+                nothing is acknowledged any more, the sampler has stopped, or
+                the cluster's feature level at the start is below what the fix
+                it is there to try needs, or is not known),
                 write aborted.json and say so
   leaders       every leadership a data node logged, as leaders.jsonl
   shim-source   the clock-skew shim's C source, read out of live-chaos
@@ -74,11 +76,19 @@ FAULT_KINDS = (
 # one process and starts again with the next (memory, open files), judged by
 # comparing each process's peak across the window; `run` for what outlives a
 # process (the data directory, on the node's own tmpfs), fitted across the
-# whole window, restarts included.
+# whole window, restarts included. `sampled` is the sample's field when it is not
+# the series' own name.
 TREND_SERIES = {
     "rss_bytes": {"label": "resident memory", "unit": "bytes", "nodes": ("meta", "data"), "scope": "lifetime"},
     "open_fds": {"label": "open files", "unit": "files", "nodes": ("meta", "data"), "scope": "lifetime"},
     "data_dir_bytes": {"label": "data directory", "unit": "bytes", "nodes": ("data",), "scope": "run"},
+    "meta_dir_bytes": {
+        "label": "metadata directory",
+        "unit": "bytes",
+        "nodes": ("meta",),
+        "scope": "run",
+        "sampled": "data_dir_bytes",
+    },
 }
 
 REQUIRED_KEYS = (
@@ -135,7 +145,31 @@ CRITERIA_KEYS = (
     "max_sample_gap_s",
     "min_acked_fraction",
     "max_read_gap_s",
+    "max_epochs_per_fault",
 )
+
+# The 7d profile's limits that came after its first run (#727), for judging a run
+# archived with a profile that has none of them.
+LATER_CRITERIA = {"max_epochs_per_fault": 4}
+LATER_TRENDS = {"meta_dir_bytes": {"max_growth_pct": 10, "min_abs_growth": 8 * 2**20}}
+
+# What a metadata directory holds once it stops growing, which a week of this
+# load reaches on its second day: a full log chunk, that is only removed whole
+# (vtop-meta, DEFAULT_MAX_CHUNK_BYTES); up to 6,000 entries of about 155 bytes
+# that no snapshot has replaced yet (openraft takes one every 5,000 and keeps
+# 1,000 before it); and three snapshots, the two kept (KEEP_NEWEST) and the one
+# being written, each about 1.9 MiB, nearly all of it the 65,536 commands
+# remembered against a second try (DEDUP_CAPACITY). None of it depends on the
+# profile. A run of 388,000 commands, more than a week's, peaked at 12.6 MiB of
+# the 15 (#727).
+META_DIR_CEILING = round((8 + 1 + 3 * 2) * 2**20 * 1.2)
+
+# From this feature level metadata folds a range's old epochs into one record
+# (crates/vtop-meta/src/command.rs, TRANSITION_FOLDING_FEATURE_LEVEL), once they
+# are this many behind the newest (state.rs, RETAINED_TRANSITION_EPOCHS). A run
+# below it has not run the fix for the metadata growth of the first one (#727).
+FOLDING_FEATURE_LEVEL = 11
+RETAINED_TRANSITION_EPOCHS = 1024
 
 
 # What the log keeps beside the records of every segment after the first: the
@@ -214,12 +248,15 @@ def _positive_int(profile: dict, key: str) -> int:
 
 def validate(profile: dict, judging: bool = False) -> dict:
     """Return the profile when it can be run; raise ProfileError naming the key.
-    `judging` accepts the profile of a run archived before ABORT_KEYS existed:
-    the driver needs them, the evaluator does not."""
+    `judging` accepts the profile of a run archived before ABORT_KEYS existed,
+    which only the driver needs, or before LATER_CRITERIA, which it is given."""
     if not isinstance(profile, dict):
         raise ProfileError("a profile is a JSON object")
     if judging and not any(key in profile for key in ABORT_KEYS):
         profile = {**profile, **dict.fromkeys(ABORT_KEYS, sys.maxsize)}
+    if judging and isinstance(profile.get("criteria"), dict) and isinstance(profile["criteria"].get("trend"), dict):
+        criteria = {**LATER_CRITERIA, **profile["criteria"]}
+        profile = {**profile, "criteria": {**criteria, "trend": {**LATER_TRENDS, **criteria["trend"]}}}
     missing = [key for key in REQUIRED_KEYS if key not in profile]
     if missing:
         raise ProfileError(f"profile is missing keys: {', '.join(missing)}")
@@ -288,6 +325,7 @@ def validate(profile: dict, judging: bool = False) -> dict:
             value = entry.get(key)
             if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
                 raise ProfileError(f"criteria.trend.{series}.{key} must be a non-negative number")
+    _positive_int(criteria, "max_epochs_per_fault")
     # Optional, as in the engine soak's profile (default 8): the fewest
     # comparable processes memory and open files are compared across.
     if "trend_min_lifetimes" in criteria:
@@ -385,7 +423,15 @@ RETAINED_SIDECARS = "vtop_broker_retention_producer_state_bytes"
 
 # What the sampler keeps from each node's /metrics, by node kind. Summed over
 # labels; a gauge a node does not export in its current role is left out.
-META_METRICS = ("vtop_meta_raft_term", "vtop_meta_raft_leader_id", "vtop_meta_raft_last_applied_index")
+META_METRICS = (
+    "vtop_meta_raft_term",
+    "vtop_meta_raft_leader_id",
+    "vtop_meta_raft_last_applied_index",
+    # What a metadata directory's size is made of. Recorded to explain it; the
+    # size is what is judged.
+    "vtop_meta_state_records",
+    "vtop_meta_snapshot_bytes",
+)
 DATA_METRICS = (
     "vtop_broker_candidate_leading",
     "vtop_broker_held_fencing_epoch",
@@ -473,6 +519,15 @@ def node_state(workdir: Path, name: str) -> tuple[int | None, int]:
     return pid, life
 
 
+def oom_kills(vmstat: Path = Path("/proc/vmstat")) -> int | None:
+    """Processes the host's kernel has killed for memory since it booted."""
+    try:
+        found = re.search(r"^oom_kill (\d+)$", vmstat.read_text(), re.MULTILINE)
+    except OSError:
+        return None
+    return int(found[1]) if found else None
+
+
 def acked_total(workdir: Path) -> int:
     """Records acknowledged so far, over every producer session (`acked-<n>`;
     `acked-<n>.tmp` is a count about to replace it, not another session)."""
@@ -488,12 +543,19 @@ def acked_total(workdir: Path) -> int:
 
 
 def sample_once(run_dir: Path, workdir: Path, layout: dict, down_since: dict | None = None) -> dict:
-    """What the producer had acknowledged, and one record per node: up,
+    """What the producer had acknowledged, how many processes the kernel had
+    killed for memory, and one record per node: up,
     lifetime, the process's memory and open files, the data directory's size
     and the gauges the evaluator reads. A node that is down says since when it
     was first sampled down (`down_since` carries that between samples)."""
     down_since = {} if down_since is None else down_since
-    row: dict = {"elapsed_s": elapsed(run_dir), "ts": _stamp(), "acked": acked_total(workdir), "nodes": {}}
+    row: dict = {
+        "elapsed_s": elapsed(run_dir),
+        "ts": _stamp(),
+        "acked": acked_total(workdir),
+        "oom_kills": oom_kills(),
+        "nodes": {},
+    }
     for name, node in layout.items():
         pid, life = node_state(workdir, name)
         stats = proc_stats(pid) if pid else None
@@ -655,6 +717,17 @@ def abort_decision(events: list[dict], samples: list[dict], now_s: float, profil
             failed = [] if event.get("ok") else [*failed, at]
         elif kind == "load_start":
             load_start = at
+        elif kind == "feature_level" and event.get("when") == "start":
+            level = event.get("level")
+            if not isinstance(level, int) or level < FOLDING_FEATURE_LEVEL:
+                runs_at = f"runs at feature level {level}" if isinstance(level, int) else "did not say its feature level"
+                return {
+                    "rule": "feature_level",
+                    "node": None,
+                    "since_s": at,
+                    "reason": f"the cluster {runs_at}, and the fix for the metadata growth needs "
+                    f"{FOLDING_FEATURE_LEVEL}: this run could not show it",
+                }
 
     # What the last sample found, and whether it is recent enough to go by.
     last_s = samples[-1]["elapsed_s"] if samples else load_start

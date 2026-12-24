@@ -33,12 +33,14 @@
     "trend": {
       "rss_bytes": {"max_growth_pct": 5, "min_abs_growth": 33554432},
       "open_fds": {"max_growth_pct": 5, "min_abs_growth": 16},
-      "data_dir_bytes": {"max_growth_pct": 10, "min_abs_growth": 16777216}
+      "data_dir_bytes": {"max_growth_pct": 10, "min_abs_growth": 16777216},
+      "meta_dir_bytes": {"max_growth_pct": 10, "min_abs_growth": 8388608}
     },
     "max_rss_bytes": 2147483648,
     "min_samples_fraction": 0.9,
     "max_sample_gap_s": 300,
     "min_acked_fraction": 0.5,
-    "max_read_gap_s": 3600
+    "max_read_gap_s": 3600,
+    "max_epochs_per_fault": 4
   }
 }
