@@ -96,6 +96,52 @@ servers run on it too. The workflow's header has the time, memory and disk each 
 a commit, to check a change before a release; the run and the artifact are then marked unreleased. `open_files`
 sets a low limit on purpose, and the run's name says which.
 
+## The sizing rows
+
+[`rows.py`](rows.py) measures what neither file count nor data volume answers. Its profiles are in
+[`rows.json`](rows.json), and [`rows_schema.py`](rows_schema.py) says which figures each kind of point must have.
+
+| row on the page | profile | how | where it can be measured | longest it may take |
+|---|---|---|---|---|
+| records per second per engine core: `file`, `whole-file`, `syslog-spool`, `kafka`, a row each | `per-core` | one engine held to one logical CPU archives 8 GiB, three times from each source; the CPU's other hardware thread stays idle, the harness and the broker run on the other cores | a host of its own with at least 2 cores (4 hardware threads), 16 GiB of memory and 35 GiB of free disk, such as an m6i.xlarge; not a shared runner, whose neighbours take CPU time | 6.7 h, about $1.40 at $0.21 an hour; 1.5 to 2 h is likely, worked out from the smoke profile's CPU time a record |
+| memory per Kafka partition, and partitions per engine | `hosted-partitions` | one engine reads 1 to 3,000 partitions written to at one total rate; its resident memory is read every second once it is steady | a hosted runner: memory and lag at an offered rate | 2.0 h, free |
+| ledger growth with pruning | `hosted-growth` | 20 rounds of 1,000 batches from 100 sources, with and without `prune-ledger` after each | a hosted runner: rows and bytes | 4.3 h, free |
+| `status`, `list-batches`, `audit-coverage` on 1,000,000 rows | `hosted-ledger-million` | a ledger filled with copies of a row that the engine wrote | a hosted runner for memory and size; the page then gives no times | 2.1 h, free |
+| cluster disk and network per range | `hosted-cluster` | 1, 2, 4 and 8 replicated ranges with their metadata group, 10 minutes idle and then under load; the kernel's own counters of each node's container | a hosted runner: bytes at an offered rate | 2.9 h, free |
+
+The longest time is every point running into its limit; `--dry-run` prints it.
+
+```bash
+python3 benchmarks/scale/rows.py --profile per-core --dry-run             # the points and the longest they may take
+sudo prlimit --nofile=1048576:1048576 --pid $$                            # as in the hosted workflow
+python3 benchmarks/scale/rows.py --profile per-core --vtopctl DIR/vtopctl --release "which archive" --work-root /data
+python3 benchmarks/scale/rows.py --check benchmarks/scale/rows/<run-id>   # exit 0 when complete and valid, else 2
+gh workflow run scale-hosted.yml -f release=v0.12.11 -f profile=rows-hosted-partitions
+```
+
+A point is `ok` or `failed` with its reason, and the run goes on. These are failed points, not empty ones: an engine
+that is killed, for memory or otherwise; a point past its limit; a round whose prune deletes nothing; memory that is
+still growing at the end of the window; an engine that falls behind the producer; a producer below its rate; an engine
+that was not on its CPU; a lease that changes hands under the cluster's figures; records missing from the ledger, a
+partition or a replica. The loader works out the same from the figures again, so a run edited to `ok` is refused.
+
+- `prune-ledger` always keeps the newest row of each source, so a ledger of files that are never written to again does
+  not shrink. The growth points append to the same sources in every round for that reason.
+- The `per-core` points set `max_records` to 100,000, not the default 10,000, for every source. One read pass takes at
+  most `max_records` records of a Kafka topic, so with the default a single topic is read more slowly than the engine
+  could archive it, and the figure would be about the pass and not about the core. The row states the batch size, how
+  busy the CPU was, and the records per CPU second.
+- A data node serves one range. More ranges are more processes: three candidates for each.
+- What needs Docker: `kafka`, `partitions` and `cluster` points, on Linux, with the images pinned by digest. The
+  broker takes the loopback ports 19092 and 19093.
+- `ci`, `smoke`, `planted` and `planted-memory` prove the harness, and the page refuses them. In the two planted ones
+  every point holds a fault and has to fail; `planted-memory` is for a run under a limit of 256 MiB.
+- Not covered: a PostgreSQL ledger and an S3 store, which the rows on the page name as not tested, and an engine that
+  reads several kinds of source at once.
+
+`rows/<run-id>/` holds `environment.json`, `points.csv`, `values.csv` and `logs/` with the last lines of a failed
+point's output. Commit it as you would a run of `run.py`.
+
 ## Two releases compared
 
 ```bash
@@ -132,11 +178,11 @@ python3 benchmarks/scale/report.py                 # docs/operate/sizing.md from
 python3 benchmarks/scale/report.py --check-run DIR # what rows an uncommitted run would draw; writes nothing
 ```
 
-The page is drawn from committed runs and pairs only. A committed run missing a file, edited on disk, or incomplete is
+The page is drawn from committed runs, sizing rows and pairs only. A committed run missing a file, edited on disk, or incomplete is
 refused, and so is a run of an unreleased build, or one whose limit on open files was low; an uncommitted run is ignored; with no run the page says nothing is
 measured. A failed step is kept on
 the page, under a warning and in its own "Failures" list: a SIGKILL the harness did not send (no deadline, no kill
 after SIGTERM), at a peak RSS of 90% or more of the host's memory, is named out of memory, with the exit code, the
 peak RSS and the host's memory beside it, since the harness does not read the kernel log. CI regenerates the page
-and fails when it differs from the committed one. Big runs (the `files` and `volume` profiles) need a dedicated
+and fails when it differs from the committed one. Big runs (the `files`, `volume` and `per-core` profiles) need a dedicated
 host and are committed by hand in a data PR.

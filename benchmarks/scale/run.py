@@ -459,11 +459,20 @@ def archive(
     shutdown_timeout: float,
     stdout_path: str,
     stderr_path: str,
+    *,
+    unit: str = "file",
+    interval: float | None = None,
+    prefix: tuple[str, ...] = (),
+    watch: Callable[[int], None] | None = None,
 ) -> tuple[Measured, str, bool]:
-    """`vtopctl run` until every file is committed to its end, then SIGTERM. (measured, detail, ok)."""
-    interval = max(ledger.min_poll_seconds, poll_seconds(files))
+    """`vtopctl run` until every file is committed to its end, then SIGTERM. (measured, detail, ok).
+
+    rows.py also archives partitions (`unit`), polls at an `interval` of its own, starts the engine through another
+    command (`prefix`) and looks at the running process at every poll (`watch`, given its pid)."""
+    interval = max(ledger.min_poll_seconds, poll_seconds(files) if interval is None else interval)
     covered = 0
-    command = Command([binary, "--log-level", LOG_LEVEL, "run", "--config", cfg], stdout_path, stderr_path)
+    argv = [*prefix, binary, "--log-level", LOG_LEVEL, "run", "--config", cfg]
+    command = Command(argv, stdout_path, stderr_path)
     start = command.start
     done_at = None
     early = False
@@ -471,6 +480,8 @@ def archive(
         if command.ended(0):
             early = True
             break
+        if watch:
+            watch(command.pid)
         covered = ledger.covered(file_bytes)
         now = time.monotonic()
         # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
@@ -496,17 +507,17 @@ def archive(
         return (
             measured,
             (
-                f"the engine exited {code} before every file was committed: {covered} of {files} "
+                f"the engine exited {code} before every {unit} was committed: {covered} of {files} "
                 f"(poll every {interval:g} s)"
             ),
             False,
         )
     if done_at is None:
-        late = "every file committed, but first seen after the deadline" if covered >= files else ""
+        late = f"every {unit} committed, but first seen after the deadline" if covered >= files else ""
         return (
             measured,
             (
-                f"timed out after {timeout:g} s with {late or f'{covered} of {files} files committed'} "
+                f"timed out after {timeout:g} s with {late or f'{covered} of {files} {unit}s committed'} "
                 f"(poll every {interval:g} s)"
             ),
             False,
@@ -515,13 +526,13 @@ def archive(
         return (
             measured,
             (
-                f"all {files} files committed, but the engine did not stop within "
+                f"all {files} {unit}s committed, but the engine did not stop within "
                 f"{shutdown_timeout:g} s of SIGTERM and was killed"
             ),
             False,
         )
     detail = (
-        f"all {files} files committed to their end (poll every {interval:g} s); stopped "
+        f"all {files} {unit}s committed to their end (poll every {interval:g} s); stopped "
         f"{stop_seconds:.1f} s after SIGTERM, exit {code}"
     )
     return measured, detail, code == 0
@@ -859,6 +870,26 @@ def harness_commit() -> str:
         return "unknown"
 
 
+def host_record(
+    work_root: str, space: dict[str, Any], shared_host: str | None = None, open_files: int | None = None
+) -> dict[str, Any]:
+    limit = memory_limit()
+    return {
+        "host_metadata": hostmeta.collect(),
+        "cpus": os.cpu_count(),
+        "memory_bytes": memory_bytes(),
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "sqlite": sqlite3.sqlite_version,
+        "work_filesystem": filesystem(work_root),
+        "work_free_bytes": space["free_bytes"],
+        "work_free_inodes": space["free_inodes"],
+        "open_files_limit": open_files,
+        **({"memory_limit_bytes": limit} if limit else {}),
+        **({"shared": shared_host} if shared_host else {}),
+    }
+
+
 def environment(
     run_id: str,
     the_plan: dict[str, Any],
@@ -870,7 +901,6 @@ def environment(
     open_files: int | None = None,
 ) -> dict[str, Any]:
     ledger, store = backends.describe()
-    limit = memory_limit()
     return {
         "schema_version": schema.SCHEMA_VERSION,
         "run_id": run_id,
@@ -879,20 +909,7 @@ def environment(
         "complete": False,
         "started_utc": utc_now(),
         "finished_utc": None,
-        "host": {
-            "host_metadata": hostmeta.collect(),
-            "cpus": os.cpu_count(),
-            "memory_bytes": memory_bytes(),
-            "platform": platform.platform(),
-            "python": platform.python_version(),
-            "sqlite": sqlite3.sqlite_version,
-            "work_filesystem": filesystem(work_root),
-            "work_free_bytes": space["free_bytes"],
-            "work_free_inodes": space["free_inodes"],
-            "open_files_limit": open_files,
-            **({"memory_limit_bytes": limit} if limit else {}),
-            **({"shared": shared_host} if shared_host else {}),
-        },
+        "host": host_record(work_root, space, shared_host, open_files),
         "ledger": ledger,
         "store": store,
         "vtopctl": identity,

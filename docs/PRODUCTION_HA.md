@@ -1156,7 +1156,7 @@ promotion was established under keep one each; below it every epoch does, for
 good. [Scenario 36](LIVE_CHAOS_VALIDATION.md) repeats the measurement.
 
 These are starting points, not measurements. [Sizing from measurements](operate/sizing.md)
-states measured figures only from the runs committed under `benchmarks/scale/results/`,
+states measured figures only from the runs committed under `benchmarks/scale/`,
 each with the range it was tested over; until a run is committed it lists what is not
 measured yet and gives no figure.
 

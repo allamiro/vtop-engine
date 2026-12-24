@@ -303,11 +303,11 @@ Profile `volume`, 2026-12-11T22:44:14+00:00 to 2026-12-11T22:46:04+00:00; 1,000 
 No figure is given for these; each needs a measurement committed before this page can state one.
 
 - **File count and data volume past the committed points** (discovery, archive, coverage audit and scrub cost, ledger size, memory): the archive finished cleanly up to 100,000 files of 4.0 KiB (390.6 MiB) in `scale-files-rc4` and up to 300,000 files of 4.0 KiB (1.1 GiB) in `scale-hosted-300k-v0.12.7-postgres-localfs-46` and up to 300,000 files of 4.0 KiB (1.1 GiB) in `scale-hosted-300k-v0.12.7-sqlite-localfs-45` and up to 100,000 files of 4.0 KiB (390.6 MiB) in `scale-hosted-files-v0.12.5-postgres-localfs-31` and up to 100,000 files of 4.0 KiB (390.6 MiB) in `scale-hosted-files-v0.12.5-sqlite-s3-32` and up to 16 files of 256.0 MiB (4.0 GiB) in `scale-hosted-volume-v0.12.5-postgres-localfs-34` and up to 16 files of 256.0 MiB (4.0 GiB) in `scale-hosted-volume-v0.12.5-sqlite-s3-35` and up to 16 files of 256.0 MiB (4.0 GiB) in `scale-volume-rc4`; at 1,000,000 files of 4.0 KiB (3.8 GiB) in `scale-files-rc4` it ran out of memory (see [Failures](#failures)), and nothing between 300,000 and 1,000,000 files of 4.0 KiB is measured. Not measured: more than 4.0 GiB in all, a file larger than 256.0 MiB, a PostgreSQL server on another host, or an S3 or other store reached over a network.
-- **Records per second per engine core**: no committed run reports throughput per core.
-- **Memory per Kafka partition or per stream at steady state**: the scale runs record each command's peak memory against file count and data volume, not memory per stream over time.
-- **Ledger growth with pruning (`vtopctl prune-ledger`) over time**: no run prunes.
-- **Kafka partitions per engine**: no run varies the partition count against one engine.
-- **Cluster disk and network per range**: no run measures the cluster plane's per-range cost.
+- **Records per second per engine core**: no committed run measures this; `rows.py --profile per-core` does.
+- **Memory per Kafka partition at steady state, and Kafka partitions per engine**: no committed run measures this; `rows.py --profile hosted-partitions` does.
+- **Ledger growth with pruning (`vtopctl prune-ledger`) over time**: no committed run measures this; `rows.py --profile hosted-growth` does.
+- **`status`, `list-batches` and `audit-coverage` on a ledger of 1,000,000 rows**: no committed run measures this; `rows.py --profile hosted-ledger-million` does.
+- **Cluster disk and network per range**: no committed run measures this; `rows.py --profile hosted-cluster` does.
 
 ## Adding a measurement
 
@@ -318,3 +318,5 @@ python3 benchmarks/scale/run.py --check benchmarks/scale/results/<run-id>
 git add benchmarks/scale/results/<run-id> && git commit
 python3 benchmarks/scale/report.py                            # then commit this page
 ```
+
+The quantities above with a profile of their own are measured with `rows.py --profile` in the same way, into `benchmarks/scale/rows/`; the [harness's page](../../benchmarks/scale/README.md#the-sizing-rows) says which of them a shared host may measure.

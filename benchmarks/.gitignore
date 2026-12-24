@@ -22,3 +22,4 @@ long_link/work/
 # failed step (logs/*.txt) is committed with its run (benchmarks/scale/README.md).
 scale/results/*/logs/*.stderr
 scale/pairs/*/logs/
+scale/rows/*/logs/*.stderr

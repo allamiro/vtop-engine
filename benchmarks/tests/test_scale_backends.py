@@ -316,7 +316,9 @@ def test_the_hosted_workflow_is_dispatch_only_and_offers_the_harness_choices():
     inputs = triggers["workflow_dispatch"]["inputs"]
     assert tuple(inputs["ledger"]["options"]) == backends.LEDGERS
     assert tuple(inputs["store"]["options"]) == backends.STORES
-    assert set(inputs["profile"]["options"]) <= set(harness.load_profiles())
+    # The `rows-*` ones are rows.py's (test_scale_rows.py).
+    own = {name for name in inputs["profile"]["options"] if not name.startswith("rows-")}
+    assert own <= set(harness.load_profiles())
     # Without this systemd stops the harness too when the kernel kills the engine at the limit, and the point that
     # ran out of memory leaves no row.
     assert "--property=MemoryMax=" in text and "--property=OOMPolicy=continue" in text
