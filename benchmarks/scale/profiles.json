@@ -56,10 +56,10 @@
       ]
     },
     "hosted-million": {
-      "_comment": "The 1,000,000-file point alone, one job's worth. The limit needs 58 files a second; v0.12.0-rc.4 did 67 on an m6i.xlarge at 100,000 files, so it may end as a timeout, which still states the peak memory and how many files were committed.",
+      "_comment": "The 1,000,000-file point alone, one job's worth. The archive's limit needs 79 files a second; a hosted run on SQLite and localfs did 131, so its 7,661 s have 1.66 times the room, and a run that ends as a timeout still states the peak memory and how many files were committed. The other steps get 1,200 s because of the scrub, which took 581 s in that run: 9 to 11 times what the committed hosted runs took for 300,000 files, not 3.3 times. The scrub on MinIO is not measured at this count: at 100,000 files it took 122 s, so 1,200 s may be too short for it. The limits add up to 28 minutes less than the job's 6 hours, because the harness's own time is in none of them: 23 minutes in that run.",
       "files_per_dir": 1000,
-      "archive_timeout_seconds": 17400,
-      "step_timeout_seconds": 600,
+      "archive_timeout_seconds": 12700,
+      "step_timeout_seconds": 1200,
       "points": [
         {"files": 1000000, "file_bytes": 4096}
       ]

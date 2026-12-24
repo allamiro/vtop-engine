@@ -32,7 +32,12 @@ name: scale (hosted runner)
 # benchmarks/scale/profiles.json; test_scale_harness.py holds them to it):
 #   time    a hosted job ends at 6 hours. Each profile's limits add up to at
 #           most 350 minutes, so a slow engine is a failed row and not a lost
-#           job. 1,000,000 files must archive at 58 files a second to finish;
+#           job. The limits leave out the harness's own time, such as writing
+#           the files and counting what was stored: 23 minutes in a run of
+#           hosted-million (run 51464576566, main at 2aceed01). That profile's
+#           limits therefore end 28 minutes before the job does. 1,000,000
+#           files must archive at 79 files a second to finish; that run did
+#           131, on SQLite and localfs. For comparison,
 #           v0.12.0-rc.4 did 67 at 100,000 files on an m6i.xlarge.
 #   memory  the harness and the engine run in a systemd scope limited to
 #           12 GiB without swap. An engine that grows past that is killed
