@@ -185,6 +185,15 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError> {
+        self.within(
+            "written_before",
+            self.point,
+            self.inner.written_before(earlier, later),
+        )
+        .await
+    }
+
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
         self.within(
             "newest_created_at",
@@ -444,6 +453,9 @@ mod tests {
         async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
             never!()
         }
+        async fn written_before(&self, _: &str, _: &str) -> Result<bool, VtopError> {
+            never!()
+        }
         async fn newest_created_at(
             &self,
         ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
@@ -556,6 +568,7 @@ mod tests {
             store.committed_kafka_offsets().await,
             "committed_kafka_offsets",
         );
+        assert_expired(store.written_before("a", "b").await, "written_before");
         assert_expired(store.newest_created_at().await, "newest_created_at");
         assert_expired(
             store.committed_cursors_by_file(SourceType::File).await,

@@ -55,6 +55,10 @@ pub enum Discontinuity {
     /// that end at byte `end` are not the ones the cursor last read there
     /// (#620): rewritten in place, or a reused inode with the same first page.
     Rewritten { end: u64, len: u64 },
+    /// The same inode, no shorter, the same first bytes, but `start..end`, the
+    /// range archived last before a restart, does not compress to the object
+    /// the ledger has for it.
+    NotTheArchived { start: u64, end: u64 },
 }
 
 impl std::fmt::Display for Discontinuity {
@@ -82,6 +86,14 @@ impl std::fmt::Display for Discontinuity {
                 f,
                 "file content rewritten at the same inode (the {len} bytes before byte {end} \
                  changed, though its first page did not); the new file is read from byte 0"
+            ),
+            Discontinuity::NotTheArchived { start, end } => write!(
+                f,
+                "changed since it was last archived, and its bytes {start}..{end} do not compress \
+                 to the object the ledger has for them. Either it was replaced or written again \
+                 while the engine was stopped, or the compression settings or the compressor \
+                 changed since (an upgrade). It is read from byte 0; in the second case what was \
+                 archived of it is archived again"
             ),
         }
     }
