@@ -112,8 +112,22 @@
                     "up_seconds": 15, "recover_seconds": 120}}
       ]
     },
+    "hosted-recreated-topic": {
+      "_comment": "The topic is deleted and made again under its name while the tool reads it, once with a new log that is longer than the old one from its first batch on, once with a shorter one: three runs of each per tool. The record size only keeps the two variants apart. `archive_compare.assert_no_loss` judges it, by the new topic's records.",
+      "host_class": "hosted",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "recreated-topic", "repetitions": 3, "minutes_per_run": 6,
+         "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
+                      {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
+         "params": {"partitions": 3, "rate": 1500}}
+      ]
+    },
     "hosted-controls": {
-      "_comment": "Does `store-outage` see a loss, and does it refuse to judge a run without a fault? The lossy control (it commits before it uploads) passes its smoke and must lose records; the second variant has outages of 0 s and must be `not reached`, the third 1 s to catch up in and must be `not caught up`. No VTOP image is built. `archive_compare.assert_no_loss` reads `expect`.",
+      "_comment": "Do `store-outage` and `recreated-topic` see a loss, and do they refuse to judge a run without a fault? The lossy control (it commits before it uploads, and keeps its position in a topic made again) passes its smoke and must lose records in the first variant of each; the second has no fault (outages of 0 s; a topic that is left as it is) and must be `not reached`, the third 1 s to catch up in and must be `not caught up`. No VTOP image is built. `archive_compare.assert_no_loss` reads `expect`.",
       "host_class": "hosted",
       "systems": ["lossy-control"],
       "profiles": {"lossy-control": ["commit-first"]},
@@ -127,7 +141,13 @@
             "expect": "not reached"},
            {"record_size": 256, "records": 30000, "stops": 1, "outage_seconds": 20, "up_seconds": 5,
             "catch_up_seconds": 1, "expect": "not caught up"}],
-         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "recover_seconds": 120}}
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "recover_seconds": 120}},
+        {"cell": "recreated-topic", "repetitions": 1, "minutes_per_run": 4,
+         "variants": [
+           {"record_size": 1024},
+           {"record_size": 512, "recreate": false, "expect": "not reached"},
+           {"record_size": 256, "catch_up_seconds": 1, "expect": "not caught up"}],
+         "params": {"partitions": 3, "rate": 1500, "records": 150, "new_log": "longer", "new_seconds": 30}}
       ]
     },
     "verify-readback": {
@@ -175,7 +195,12 @@
          "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
          "variants": [{"record_size": 1024, "records": 300000}],
          "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
-                    "up_seconds": 15, "recover_seconds": 120}}
+                    "up_seconds": 15, "recover_seconds": 120}},
+        {"cell": "recreated-topic", "repetitions": 3, "minutes_per_run": 6,
+         "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+         "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
+                      {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
+         "params": {"partitions": 3, "rate": 1500}}
       ]
     },
     "jan-kafka-correct": {
@@ -218,6 +243,22 @@
          "variants": [{"record_size": 1024, "records": 300000}],
          "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
                     "up_seconds": 15, "recover_seconds": 120}}
+      ]
+    },
+    "jan-recreated-topic": {
+      "_comment": "January 2027, the dedicated host: `hosted-recreated-topic` as it is. The fault does not depend on the size of the topic.",
+      "host_class": "dedicated",
+      "expected_rows": 21,
+      "projected_hours": 1.9,
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "recreated-topic", "repetitions": 3, "minutes_per_run": 6,
+         "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
+                      {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
+         "params": {"partitions": 3, "rate": 1500}}
       ]
     },
     "dec-drain": {

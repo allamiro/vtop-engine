@@ -10,9 +10,10 @@ name: archive comparison (VTOP, Vector, Kafka Connect S3)
 # tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault), `hosted-live` (smoke, then live-check: a
 # producer beside each tool at a small fixed rate, and at a rate no producer can write; the job fails unless
 # `compare_common.assert_live` finds the first `ok` and the second refused), `hosted-store-outage` (smoke, then the store
-# goes away five times while batches are in flight), `hosted-controls` (the same cell with a tool built to lose
-# records, and with no fault at all; both jobs end with `archive_compare.assert_no_loss`, which fails on a lost record
-# of VTOP, on a control that lost none and on a row with NO RESULT) or `hosted-verify-readback` (smoke, then one
+# goes away five times while batches are in flight), `hosted-recreated-topic` (smoke, then the topic is deleted and made
+# again under its name), `hosted-controls` (these two cells with a tool built to lose records, and with no fault at all;
+# the three jobs end with `archive_compare.assert_no_loss`, which fails on a lost record of VTOP, on a control that lost
+# none and on a row with NO RESULT) or `hosted-verify-readback` (smoke, then one
 # verify-fault run with VTOP's `verify-readback` profile, which is designed to read every object back; the job then
 # fails unless `archive_compare.assert_readback` finds VTOP read a corrupted object back, failed its batch on the
 # read-back check and committed none of it). Each tool gets 1 CPU, as #746 asks of a hosted run. Durations are the
@@ -31,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live, hosted-verify-readback, hosted-store-outage or hosted-controls"
+        description: "smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live, hosted-verify-readback, hosted-store-outage, hosted-recreated-topic or hosted-controls"
         required: false
         default: "smoke"
   schedule:
@@ -60,7 +61,7 @@ jobs:
         run: |
           case "${PLAN}" in
             smoke|hosted-store-kills|hosted-time-kills-fault|hosted-live|hosted-verify-readback) ;;
-            hosted-store-outage|hosted-controls) ;;
+            hosted-store-outage|hosted-recreated-topic|hosted-controls) ;;
             *) echo "::error::plan '${PLAN}' is not one a hosted runner is valid for; the input's description lists them"; exit 1 ;;
           esac
 
@@ -100,7 +101,7 @@ jobs:
             "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Every row came to a result, and VTOP lost nothing
-        if: env.PLAN == 'hosted-store-outage' || env.PLAN == 'hosted-controls'
+        if: env.PLAN == 'hosted-store-outage' || env.PLAN == 'hosted-recreated-topic' || env.PLAN == 'hosted-controls'
         working-directory: benchmarks
         run: |
           python3 -m archive_compare.assert_no_loss \

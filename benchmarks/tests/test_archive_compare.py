@@ -8,10 +8,11 @@ import io
 import json
 import os
 import re
+from types import SimpleNamespace
 
 import pytest
 
-from archive_compare import assert_no_loss, check_bucket, commits, faults, fixture, outage, producer, run
+from archive_compare import assert_no_loss, check_bucket, commits, faults, fixture, outage, producer, recreated, run
 from archive_compare.kind import CONTROLS, KIND, LOSS_CELLS, TOOLS
 from compare_common import checker, kills, lab, lossy_control, registry, runner, schema
 from compare_common import plan as plans
@@ -21,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ARCHIVE = os.path.join(os.path.dirname(HERE), "archive_compare")
 TAG = "abcd1234"
 WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-live", "hosted-verify-readback",
-                  "hosted-store-outage", "hosted-controls")
+                  "hosted-store-outage", "hosted-recreated-topic", "hosted-controls")
 PLANS = sorted(plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"])
 
 
@@ -1151,6 +1152,195 @@ def test_the_catch_up_limit_is_the_plans(tmp_path, monkeypatch):
     assert seen == [45 * 60]
 
 
+# --------------------------------------------------- recreated-topic
+
+
+def _seen(**change):
+    base = recreated.Recreated("longer", "old-id", "new-id", [49, 57, 44], [900, 910, 905], [125, 125, 125], 5.0, 2715)
+    return base._replace(**change)
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({}, None),
+    ({"new_id": "old-id"}, "the topic is still the one it was"),
+    ({"new_id": ""}, "the broker gave no topic id"),
+    ({"first_batches": [125, 57, 125]}, "a tool could have asked while the new log was short"),
+    ({"first_batches": [125, 125]}, "a tool could have asked"),
+    ({"new_log": "shorter"}, "the new log ends at 900/910/905, the old one at 49/57/44"),
+    ({"new_log": "shorter", "old_ends": [901, 911, 905]}, "the new log ends at"),
+    ({"new_log": "shorter", "old_ends": [901, 911, 906], "first_batches": [1, 1, 1]}, None)])
+def test_a_recreated_topic_is_judged_only_when_its_id_changed_and_the_new_log_has_the_plans_length(change, reason):
+    said = recreated.not_reached(_seen(**change))
+    assert said is None if reason is None else said.startswith(outage.NOT_REACHED) and reason in said
+
+
+def test_the_lag_of_a_topic_made_again_counts_only_commits_made_since_and_inside_the_new_log():
+    def at(when, offset, partition=0):
+        return commits.Commit("g", "bench", partition, offset, when)
+
+    line = commits.Timeline([at(1, 100), at(9, 100), at(1, 7, 1)], "g")
+    assert line.lag([40, 7]) == 0  # by the highest offset ever committed the group is done
+    assert line.lag_since([40, 7], 5.0) == 47  # 100 is no offset of a log of 40, and 7 was committed before it
+    line = commits.Timeline([at(1, 100), at(6, 40), at(7, 30)], "g")
+    assert line.lag_since([40], 5.0) == 10  # the last commit is where a restart reads on, not the highest
+
+
+def test_the_old_topics_records_are_not_unexpected_and_are_checked_apart():
+    body = b"".join(producer.record(746, tag, seq, 100) + b"\n" for tag, seq in
+                    [("0ld00000", 0), ("0ld00000", 0), ("0ld00000", 1), (TAG, 0), (TAG, 2), (TAG, 9), ("f0re1gn0", 0)])
+    snap = checker.Snapshot({"vtop/o.jsonl.gz": gzip.compress(body, mtime=0)}, {}, [])
+    new, old = check_bucket.check_again(snap, 3, TAG, 4, "0ld00000")
+    assert (new.gaps, new.duplicates, new.unexpected) == (1, 0, 2)  # sequence 9 and the foreign record
+    assert (old.gaps, old.duplicates) == (2, 1)
+
+
+class _TopicTool(_OutageTool):
+    """The lab of a recreated-topic run: the old topic holds records 0 to 59, the new one 0 to 119."""
+
+    def __init__(self, tag, logs, new_tag="", ids=("one", "two"), batches=(125, 125, 125), old_lost=(), lag=0, **kw):
+        super().__init__(tag, logs, **kw)
+        self.new_tag, self.ids, self.batches, self.old_lost, self.old_lag = new_tag, list(ids), batches, old_lost, lag
+        self.did = []
+
+    def topic_id(self):
+        return self.ids.pop(0)
+
+    def topics(self, *args):
+        self.did.append(args[0])
+
+    def make_topic(self, topic):
+        for _ in range(500):  # the producer is asking for the topic before it is there
+            if self.fed:
+                break
+            REAL_SLEEP(0.01)
+        self.did.append("--create" if self.fed else "--create, and no producer waits")
+
+    def first_batches(self):
+        return list(self.batches)
+
+    def produce(self, args, timeout, linger_ms=5):
+        self.fed, self.linger = args, linger_ms
+        with open(self.produced_path, "w", encoding="utf-8") as handle:
+            handle.writelines(f"{seq},0,0,1.0\n" for seq in range(120))
+        self.total = 120
+
+    def timeline(self):
+        lag = self.old_lag
+
+        class Timeline:
+            @staticmethod
+            def lag(ends):
+                return lag
+
+            @staticmethod
+            def lag_since(ends, since):
+                return ("since", sum(ends), since > 0)
+        return Timeline()
+
+    def snapshot(self, out_dir):
+        lines = [producer.record(746, self.new_tag, seq, 100) for seq in range(120) if seq not in self.lost]
+        lines += [producer.record(746, self.tag, seq, 100) for seq in range(60) if seq not in self.old_lost]
+        body = gzip.compress(b"\n".join(lines) + b"\n", mtime=0)
+        return checker.Snapshot({"vtop/o.jsonl.gz": body, "vtop/o.manifest.json": _manifest("vtop/o.jsonl.gz")}, {}, [])
+
+
+def _topic_cell(tmp_path, monkeypatch, quiesce=None, recreate=True, sleep=lambda seconds: None, **tool):
+    monkeypatch.setattr(run.cgroup, "Sampler", _NoSampler)
+    monkeypatch.setattr(run.time, "sleep", sleep)
+    monkeypatch.setattr(run, "_until", lambda predicate, seconds, interval=0.5: predicate())
+    monkeypatch.setattr(run, "quiesce", quiesce or (lambda *args, **kwargs: []))
+    driver = run.Runner(None, fixture.environment("r"), str(tmp_path), "")
+    stub = _TopicTool(driver.tag, str(tmp_path), new_tag=driver.new_tag, **tool)
+    item = plans.Planned("vtop", "strong-small", "recreated-topic", 1, {"record_size": 100},
+                         {"records": 60, "rate": 1500, "new_seconds": 30, "new_log": "longer", "recreate": recreate},
+                         "correctness")
+    return driver._cell(item, stub, str(tmp_path)), stub
+
+
+def test_the_recreated_cell_scores_the_new_topic_and_names_the_shape_of_a_loss(tmp_path, monkeypatch):
+    lags = []
+    out, stub = _topic_cell(tmp_path, monkeypatch, quiesce=lambda listing, running, lag, **kw: lags.append(lag()) or [])
+    assert (out["records_expected"], out["gaps"], out["duplicates"], out["unexpected"]) == (120, 0, 0, 0)
+    assert stub.did == ["--delete", "--create"] and stub.linger == 500
+    assert lags == [("since", 120, True)]
+    assert "--start" not in stub.fed and stub.fed[stub.fed.index("--tag") + 1] == stub.new_tag != stub.tag
+    # The first records of each partition are gone, as they are when a position outlives its topic; one more is not of
+    # that shape, and two of the old topic are reported apart.
+    layout, ends = producer.layout(120), producer.counts(0, 60)
+    first = {seq for seq, (part, offset) in enumerate(layout) if offset < ends[part]}
+    out, _ = _topic_cell(tmp_path, monkeypatch, lost=first | {119}, old_lost=(3, 4))
+    assert out["gaps"] == 61 and "60 missing records lie below the old end" in out["note"]
+    assert "of the old topic 2 of 60 committed records are missing" in out["note"]
+    assert json_load(tmp_path / "recreated.json")["new_id"] == "two"
+
+
+def test_a_tool_that_goes_back_for_the_new_topics_first_records_has_lost_none(tmp_path, monkeypatch):
+    """Clients may take 5 minutes to ask for the topic's id, longer than the quiet period: a loss is looked at twice."""
+    looks, slept = [], []
+
+    class Slow(_TopicTool):
+        def snapshot(self, out_dir):
+            looks.append(out_dir)
+            self.lost = self.first_lost if len(looks) == 1 else self.then_lost
+            return super().snapshot(out_dir)
+
+    settled = []
+    for first, then, gaps, times in ((range(9), (), 0, 2), (range(9), range(9), 9, 2), ((), range(9), 0, 1)):
+        looks.clear(), slept.clear(), settled.clear()
+        Slow.first_lost, Slow.then_lost = set(first), set(then)
+        monkeypatch.setitem(globals(), "_TopicTool", Slow)
+        out, _ = _topic_cell(tmp_path, monkeypatch, sleep=slept.append,
+                             quiesce=lambda *args, **kwargs: settled.append(1) or [])
+        assert (out["gaps"], len(looks), len(settled)) == (gaps, times, times)
+        waited = [seconds for seconds in slept if seconds > 60]
+        assert len(waited) == times - 1 and all(300 < seconds <= run.NOTICE_SECONDS for seconds in waited)
+
+
+@pytest.mark.parametrize("tool, reason", [
+    ({"ids": ("one", "one"), "recreate": False}, "NO RESULT: fault not reached: the topic is still the one it was"),
+    ({"batches": (125, 3, 125), "lost": range(9)}, "NO RESULT: fault not reached: the first batches"),
+    ({"lag": 4}, "NO RESULT: fault not reached: the group had not committed the whole of the first topic"),
+    ({"quiesce": "late"}, "NO RESULT: not caught up: no quiescence")])
+def test_the_recreated_cell_never_scores_a_run_without_the_fault_or_one_that_did_not_catch_up(tmp_path, monkeypatch,
+                                                                                              tool, reason):
+    def late(*args, **kwargs):
+        raise runner.ToolFailed("no quiescence within 45 minutes (3 objects, the group's lag 9 records)")
+
+    with pytest.raises(runner.CellRefused, match=reason):
+        _topic_cell(tmp_path, monkeypatch, **{**tool, **({"quiesce": late} if "quiesce" in tool else {})})
+
+
+def test_the_lab_reads_the_topic_id_and_the_first_batches_from_the_brokers_own_answers(tmp_path, monkeypatch):
+    tool = run.Lab("p", "vtop", "c", cell="recreated-topic", vtop_image="", tap=False, logs=str(tmp_path / "l"),
+                   cpus="1", memory="2g", partitions=2)
+    said = {"kafka-topics.sh": "Topic: bench\tTopicId: 6ouMi62ESRas_pxoRX3swg\tPartitionCount: 2\n",
+            "bench-0/": "Starting offset: 0\nbaseOffset: 0 lastOffset: 124 count: 125 baseSequence: 0\n"
+                        "baseOffset: 125 lastOffset: 249 count: 125\n", "bench-1/": "Starting offset: 0\n"}
+
+    def compose(*args, **kwargs):
+        return SimpleNamespace(stdout=next(text for part, text in said.items() if part in " ".join(args)))
+
+    monkeypatch.setattr(tool, "compose", compose)
+    assert tool.topic_id() == "6ouMi62ESRas_pxoRX3swg" and tool.first_batches() == [125, 0]
+    said["kafka-topics.sh"] = "Topic: bench\n"
+    assert tool.topic_id() == ""
+    assert "linger.ms=5" in tool.console_producer() and "linger.ms=500" in tool.console_producer(linger_ms=500)
+
+
+def test_a_longer_variants_old_topic_is_smaller_than_one_batch_and_a_shorter_ones_new_topic_than_the_old():
+    for name in ("hosted-recreated-topic", "hosted-controls", "jan-recreated-topic", "full"):
+        plan = plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"][name]
+        cell, = [cell for cell in plan["cells"] if cell["cell"] == "recreated-topic"]
+        for variant in cell["variants"]:
+            p = {**cell["params"], **variant}
+            old = producer.counts(0, p["records"], p["partitions"])
+            line = len(producer.line(746, TAG, 0, p["record_size"])) + 20  # and what a record costs in a batch
+            if p["new_log"] == "longer":
+                assert max(old) < 131072 // line, name
+            else:
+                assert p["new_log"] == "shorter" and p["rate"] * p["new_seconds"] < p["records"], name
+
+
 def _loss_run(parent, name, run_id):
     return fixture.write_run(str(parent), run_id=run_id, plan_name=name,
                              host_class="dedicated" if name.startswith("jan") else "hosted")
@@ -1184,7 +1374,7 @@ def test_assert_no_loss_needs_the_control_to_lose_and_the_faultless_variants_to_
     run_dir = _loss_run(tmp_path, "hosted-controls", "r1")
     assert assert_no_loss.main([run_dir]) == 1
     out = capsys.readouterr().out
-    assert "the control lost nothing" in out and out.count("it had to be 'NO RESULT") == 2
+    assert "the control lost nothing" in out and out.count("it had to be 'NO RESULT") == 4
     path = os.path.join(run_dir, "archive.csv")
     rows = schema.read_rows(path, KIND)
     os.remove(path)

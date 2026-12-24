@@ -53,6 +53,14 @@ def check(snapshot: checker.Snapshot, expected: int | range, tag: str) -> checke
     return checker.check(snapshot, ids, tag, is_metadata=is_metadata, is_orphan=is_orphan)
 
 
+def check_again(snapshot: checker.Snapshot, expected: int, tag: str, old_expected: int,
+                old_tag: str) -> tuple[checker.Result, checker.Result]:
+    """(the new topic's result, the old one's) in a bucket that holds the records of both, each under its own tag: the
+    old topic's records are not `unexpected` in the new one's result."""
+    new, old = check(snapshot, expected, tag), check(snapshot, old_expected, old_tag)
+    return new._replace(unexpected=new.unexpected - old.present_unique - old.duplicates), old
+
+
 def manifest_names(snapshot: checker.Snapshot) -> set[str]:
     """The keys of the data objects that VTOP's manifests in the bucket name (`object.uri`, `s3://<bucket>/<key>`)."""
     return {json.loads(body)["object"]["uri"].split("/", 3)[3] for key, body in snapshot.objects.items()

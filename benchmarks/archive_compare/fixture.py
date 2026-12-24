@@ -67,7 +67,7 @@ def metrics(item: plans.Planned) -> dict:
                     "corrupted_noticed": 3 if item.system == "vtop" else 0,
                     "corrupted_committed_past": 0 if item.system == "vtop" else 3})
     elif item.cell in LOSS_CELLS:
-        out["note"] = "5 of 5 outages met (fixture)"
+        out["note"] = "the fault was met (fixture)"
     return out
 
 

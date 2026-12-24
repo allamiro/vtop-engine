@@ -21,7 +21,11 @@ Cells (#746 "Cells"):
 - `store-outage` (correctness): the store goes away several times while batches
   are in flight and a producer writes on. A row counts what is missing only if
   the tool met the outage and caught up after it; else it is `refused` with
-  `NO RESULT` (`outage.py`), and `assert_no_loss` exits non-zero.
+  `NO RESULT` (`outage.py`), and `assert_no_loss` exits non-zero;
+- `recreated-topic` (correctness): the topic is deleted and made again under
+  its name while the tool reads it, with a new log longer or shorter than the
+  old one. A row counts the new topic's records, by the same rule
+  (`recreated.py`).
 
 Profiles (#746 "Output normalisation"): VTOP `strong` (the default), the
 labelled `verify-off` (non-default, isolates the cost of verification; never in
@@ -31,7 +35,7 @@ reaches it; 4 MiB objects; a correctness profile, in no drain or live cell of
 a shipped plan); Vector `acks` (sink acknowledgements, memory buffer,
 `when_full: block`) and `disk-buffer`; Connect (Lenses) `exactly-once`. The
 labelled `strong-small`, `acks-small` and `exactly-once-small` write an object
-per 1,000 records, for `store-outage`. The controls of `tools.json` are not
+per 1,000 records, for these two cells. The controls of `tools.json` are not
 products: `lossy-control` commits before it uploads, so a fault cell that does
 not show it losing records cannot see a loss.
 """
@@ -45,7 +49,7 @@ from compare_common import schema
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRASH_CELLS = ("crash-K1", "crash-K2", "crash-K3")
 LIVE_CELLS = ("live", "live-check")  # a producer runs beside the tool
-LOSS_CELLS = ("store-outage",)  # scored for records lost, or NO RESULT (assert_no_loss)
+LOSS_CELLS = ("store-outage", "recreated-topic")  # scored for records lost, or NO RESULT (assert_no_loss)
 FAULT_CELLS = ("verify-fault", *LOSS_CELLS)
 CELLS = {
     "smoke": "correctness",
@@ -57,6 +61,7 @@ CELLS = {
     "verify-fault": "correctness",
     "live-check": "correctness",
     "store-outage": "correctness",
+    "recreated-topic": "correctness",
 }
 
 
@@ -93,6 +98,7 @@ REQUIRED = {
     "verify-fault": CHECK_COLUMNS + FAULT_COLUMNS,
     "live-check": CHECK_COLUMNS + LIVE_COLUMNS[:3],
     "store-outage": CHECK_COLUMNS,
+    "recreated-topic": CHECK_COLUMNS,
 }
 
 

@@ -79,7 +79,8 @@ REPORT = creport.Report(
                          digits=0))),
         creport.Chart("archive-outside-fault", "Records lost to a fault outside the tool",
                       "store-outage: the store goes away {stops} times for {outage_seconds} s while batches are in "
-                      "flight, objects of 1,000 records. A run counts only if the tool met the fault and caught up.",
+                      "flight. recreated-topic: the topic is deleted and made again; the new topic's records count. "
+                      "Objects of 1,000 records. A run counts only if the tool met the fault and caught up.",
                       (M("lost", "records lost (gaps)", "gaps", "lower", LOSS_CELLS, reduce="sum", digits=0),
                        M("twice", "duplicate records", "duplicates", "lower", LOSS_CELLS, reduce="sum", digits=0))),
         creport.Chart("archive-verify-fault", "A corrupted read-back",

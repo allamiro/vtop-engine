@@ -36,6 +36,7 @@ import copy
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from archive_compare import check_bucket, commits, faults, outage, producer  # noqa: E402
+from archive_compare import check_bucket, commits, faults, outage, producer, recreated  # noqa: E402
 from archive_compare.kind import CONTROLS, KIND, LIVE_CELLS, LOSS_CELLS  # noqa: E402
 from archive_compare.kind import TOOLS as PRODUCTS  # noqa: E402
 from compare_common import (  # noqa: E402
@@ -103,6 +104,7 @@ DEVIATIONS = [
     "Connect runs in standalone mode (one worker, no internal topics); its sink tasks' offsets are committed to the "
     "consumer group, as in distributed mode (#746 open question 2).",
 ]
+NOTICE_SECONDS = 330  # Kafka clients ask for a topic's metadata at least every 5 min by default (recreated-topic)
 QUIET_SECONDS = 75  # one 60 s batch age and margin: no new object for this long is quiescence
 LAG_GROWTH = 0.05  # the live window's allowed lag growth, a share of its offered records (stats.sustained's tolerance)
 SOURCE_CPUS, SOURCE_MEMORY = "2", "3g"
@@ -243,22 +245,45 @@ class Lab:
 
     # ---- the source and the producer
 
-    def console_producer(self, topic: str = TOPIC) -> list[str]:
+    def topics(self, *args: str) -> str:
+        return self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka", "/opt/kafka/bin/kafka-topics.sh",
+                            "--bootstrap-server", "kafka:9092", *args, timeout=120).stdout
+
+    def topic_id(self) -> str:
+        """The broker's id of the topic, which a topic made again under the same name does not keep; '' if none."""
+        found = re.search(r"TopicId: (\S+)", self.topics("--describe", "--topic", TOPIC))
+        return found[1] if found else ""
+
+    def make_topic(self, topic: str) -> None:
+        self.topics("--create", "--topic", topic, "--partitions", str(self.partitions), "--replication-factor", "1")
+
+    def first_batches(self) -> list[int]:
+        """How many records the first batch of each partition holds, from the broker's own log files."""
+        out = []
+        for part in range(self.partitions):
+            text = self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka",
+                                "/opt/kafka/bin/kafka-dump-log.sh", "--files",
+                                f"/var/lib/kafka/data/{TOPIC}-{part}/{0:020d}.log", timeout=120).stdout
+            first = re.search(r"baseOffset: 0 lastOffset: (\d+) ", text)
+            out.append(int(first[1]) + 1 if first else 0)
+        return out
+
+    def console_producer(self, topic: str = TOPIC, linger_ms: int = 5) -> list[str]:
         return self.command("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka",
                             "/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server", "kafka:9092",
                             "--topic", topic, "--reader-property", "parse.key=true",
                             "--reader-property", f"key.separator={producer.KEY_SEPARATOR}",
-                            "--command-property", "acks=all", "--command-property", "linger.ms=5",
+                            "--command-property", "acks=all", "--command-property", f"linger.ms={linger_ms}",
                             "--batch-size", "131072")
 
-    def produce(self, producer_args: list[str], timeout: float, topic: str = TOPIC) -> None:
+    def produce(self, producer_args: list[str], timeout: float, topic: str = TOPIC, linger_ms: int = 5) -> None:
         """Pipe the seeded producer (in the lab) into the console producer (in the source's container)."""
         gen_err = os.path.join(self.logs, "producer.err")
         with open(gen_err, "ab") as err:
             gen = subprocess.Popen(self.command("run", "--rm", "-T", "--no-deps", "producer", "python", "-m",
                                                 "archive_compare.producer", *producer_args),
                                    stdout=subprocess.PIPE, stderr=err, env={**os.environ, **self.env})
-            sink = subprocess.Popen(self.console_producer(topic), stdin=gen.stdout, stdout=subprocess.PIPE,
+            sink = subprocess.Popen(self.console_producer(topic, linger_ms), stdin=gen.stdout, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env={**os.environ, **self.env})
             gen.stdout.close()
             try:
@@ -279,9 +304,7 @@ class Lab:
     def producer_capacity(self, seed: int, size: int) -> float:
         """The records a second the live cell's own path (the seeded producer, the pipe, the console producer, the
         broker) carries flat out, measured on a topic of its own that no tool reads."""
-        self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka", "/opt/kafka/bin/kafka-topics.sh",
-                     "--bootstrap-server", "kafka:9092", "--create", "--topic", PROBE_TOPIC, "--partitions",
-                     str(self.partitions), "--replication-factor", "1", timeout=120)
+        self.make_topic(PROBE_TOPIC)
         self.produce(["probe", "--seed", str(seed), "--tag", "probe000", "--size", str(size), "--partitions",
                       str(self.partitions), "--log", "/logs/probe.json"], timeout=300, topic=PROBE_TOPIC)
         with open(os.path.join(self.logs, "probe.json"), encoding="utf-8") as handle:
@@ -541,6 +564,7 @@ class Runner:
     def __init__(self, args: argparse.Namespace, env: dict[str, Any], run_dir: str, vtop_image: str):
         self.args, self.env, self.run_dir, self.vtop_image = args, env, run_dir, vtop_image
         self.tag = lab.run_tag(env["run_id"])
+        self.new_tag = lab.run_tag(f"{env['run_id']}/again")  # the records of a topic made again (`recreated-topic`)
         self.index = 0
         self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"])
 
@@ -668,6 +692,7 @@ class Runner:
         before = tool.request_counts() if item.cell == "drain" else None
         sampler = cgroup.Sampler(container, docker_api.stats)
         total = records
+        again: recreated.Recreated | None = None
         with sampler:
             started = tool.start_tool()
             # What happens to the running tool: one driver per kind of cell. A new fault cell adds its own here, a
@@ -681,14 +706,25 @@ class Runner:
             elif item.cell == "store-outage":
                 total = self._store_outage(tool, p, seed, size, partitions, records)
                 ends = producer.counts(0, total, partitions)
-            try:
-                entries = quiesce(lambda: tool.listing(), tool.running, lambda: tool.timeline().lag(ends),
-                                  quiet=QUIET_SECONDS, timeout=float(p.get("catch_up_seconds", timeout)))
-            except runner.ToolFailed as exc:
-                if item.cell not in LOSS_CELLS:
-                    raise
-                self._outages(tool, logs)  # what happened, for whoever reads why it did not catch up
-                raise runner.CellRefused(f"{outage.NOT_CAUGHT_UP}: {exc}") from exc
+            elif item.cell == "recreated-topic":
+                again = self._recreate_topic(tool, p, seed, size, partitions, ends)
+
+            def lag() -> int:
+                seen = tool.timeline()
+                return seen.lag_since(again.new_ends, again.deleted_at) if again else seen.lag(ends)
+
+            def settle() -> list[dict[str, Any]]:
+                try:
+                    return quiesce(lambda: tool.listing(), tool.running, lag,
+                                   quiet=QUIET_SECONDS, timeout=float(p.get("catch_up_seconds", timeout)))
+                except runner.ToolFailed as exc:
+                    if item.cell not in LOSS_CELLS:
+                        raise
+                    if item.cell == "store-outage":
+                        self._outages(tool, logs)  # what happened, for whoever reads why it did not catch up
+                    raise runner.CellRefused(f"{outage.NOT_CAUGHT_UP}: {exc}") from exc
+
+            entries = settle()
             ended = time.time()
         after = tool.request_counts() if before is not None else None
         harness_requests = None
@@ -711,6 +747,18 @@ class Runner:
                 raise runner.CellRefused(reason)
             unnamed = check_bucket.only_in(loose, result.missing, self.tag)
             out["note"] = outage.note(item.system, met, unnamed, len(loose))
+        elif again:
+            named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
+            late = again.deleted_at + NOTICE_SECONDS - time.time()
+            if check_bucket.check(named, again.records, self.new_tag).gaps and late > 0:
+                time.sleep(late)  # a tool that has yet to notice the new topic may still go back for them
+                settle()
+                snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
+                named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
+            result, old = check_bucket.check_again(named, again.records, self.new_tag, records, self.tag)
+            unnamed = check_bucket.only_in(loose, result.missing, self.new_tag)
+            under = recreated.below(result.missing, producer.layout(again.records, partitions), again.old_ends)
+            out["note"] = recreated.note(again, under, old.gaps, unnamed)
         else:
             result = check_bucket.check(snap, total, self.tag)
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
@@ -846,6 +894,43 @@ class Runner:
         if tool.end_offsets() != ends:
             raise RuntimeError(f"the topic holds {tool.end_offsets()} records a partition, the producer logged {ends}")
         return total
+
+    def _recreate_topic(self, tool: Lab, p: dict[str, Any], seed: int, size: int, partitions: int,
+                        old_ends: list[int]) -> recreated.Recreated:
+        """Delete the topic once the group has committed all of it, start the new topic's producer, and only then make
+        the topic again: the producer is waiting for it, so its first batches are there before a tool can look.
+
+        Its `linger.ms` is long enough that these batches are full (`recreated.not_reached` checks them in the broker's
+        log). `recreate: false` leaves the topic as it is, for the control that must end as `fault not reached`."""
+        if not _until(lambda: tool.timeline().lag(old_ends) == 0 or not tool.running(), 300, 2) or not tool.running():
+            raise runner.CellRefused(f"{outage.NOT_REACHED}: the group had not committed the whole of the first topic "
+                                     f"in 300 s (lag {tool.timeline().lag(old_ends)} records), so its position there "
+                                     "is not known")
+        old_id = tool.topic_id()
+        again = bool(p.get("recreate", True))
+        if again:
+            tool.topics("--delete", "--topic", TOPIC)
+        deleted_at = time.time()
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            feed = pool.submit(tool.produce, [
+                "live", "--seed", str(seed), "--tag", self.new_tag, "--size", str(size), "--rate", str(p["rate"]),
+                "--seconds", str(p["new_seconds"]), "--log", "/logs/produced.csv", "--partitions", str(partitions)],
+                float(p["new_seconds"]) + 300, linger_ms=500)
+            time.sleep(float(p.get("away_seconds", 10)))  # a JVM starts and asks for the topic meanwhile
+            if again:
+                tool.make_topic(TOPIC)
+            feed.result()
+        seen = recreated.Recreated(p["new_log"], old_id, tool.topic_id(), old_ends, tool.end_offsets(),
+                                   tool.first_batches(), deleted_at, len(commits.read_produced(tool.produced_path)))
+        with open(os.path.join(tool.logs, "recreated.json"), "w", encoding="utf-8") as handle:
+            json.dump(seen.facts(), handle, indent=1)
+        reason = recreated.not_reached(seen)
+        if reason:
+            raise runner.CellRefused(reason)
+        wrote = producer.counts(0, seen.records, partitions)
+        if seen.new_ends != wrote:
+            raise RuntimeError(f"the new topic holds {seen.new_ends} records a partition, the producer logged {wrote}")
+        return seen
 
     def _outages(self, tool: Lab, logs: str) -> list[dict[str, Any]]:
         """The run's outages with what the tap and VTOP's own log say of each; kept in `logs/<key>/outage.json`."""
