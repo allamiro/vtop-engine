@@ -17,7 +17,7 @@ pub mod syslog_spool_source;
 pub mod warn_limit;
 mod write_lease;
 
-pub use base::{DiscoveredSource, ReadResult, ReplayRange, SourceAdapter};
+pub use base::{DiscoveredSource, ReadResult, Replaced, ReplayRange, SourceAdapter};
 pub use file_source::FileSource;
 #[cfg(feature = "kafka")]
 pub use kafka_source::KafkaSource;

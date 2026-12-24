@@ -35,6 +35,8 @@
 //! unless a re-read through it is in progress.
 
 use crate::continuity::{self, Identity, Tail};
+#[cfg(unix)]
+use crate::listing::absent;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use vtop_core::types::ContentFingerprint;
@@ -52,8 +54,11 @@ pub(crate) const MAX_HELD_FILES: usize = 128;
 /// not kept for ever on the chance that a range read from it fails later.
 pub(crate) const HOLD_FOR: Duration = Duration::from_secs(60 * 60);
 
-/// How many entries of the path's directory a search looks at, at most.
-const MAX_SCAN: usize = 10_000;
+/// How many entries of the path's directory a search asks the file system
+/// about. Behind them it goes by the inode number that comes with each name,
+/// which costs nothing, and which an overlay file system may give wrong.
+#[cfg(unix)]
+const MAX_STATS: usize = 10_000;
 
 /// A descriptor kept open on a file the adapter read ranges from.
 #[derive(Debug)]
@@ -135,14 +140,15 @@ impl HeldFile {
         self.touched = Instant::now();
     }
 
-    /// Whether this descriptor still reaches the file a range was read from.
+    /// Whether this descriptor still reaches the file a range was read from;
+    /// an error when it cannot be read.
     pub fn proves(
         &self,
         content: &ContentFingerprint,
         size_when_read: u64,
         start: u64,
         tail: Option<&Tail>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         proves(&self.file, self.inode, content, size_when_read, start, tail)
     }
 }
@@ -165,9 +171,37 @@ pub(crate) struct RotatedFile {
     pub held: HeldFile,
     /// `None` until a range is handed back.
     pub replay: Option<Replay>,
+    /// How many re-reads in a row failed without telling anything about the
+    /// file (an I/O error), and when the next one is due.
+    pub failed: u32,
+    pub retry_at: Option<Instant>,
 }
 
 impl RotatedFile {
+    pub fn new(path: &str, held: HeldFile, replay: Option<Replay>) -> Self {
+        Self {
+            path: path.to_owned(),
+            held,
+            replay,
+            failed: 0,
+            retry_at: None,
+        }
+    }
+
+    /// A re-read failed and says nothing about the file. The next pass tries
+    /// again, and after a second failure one a while later: until then the
+    /// new file at the path is read, which waits for this one.
+    pub fn read_failed(&mut self) {
+        self.failed = self.failed.saturating_add(1);
+        let wait = Duration::from_secs(1 << self.failed.saturating_sub(1).min(6));
+        self.retry_at = (self.failed > 1).then(|| Instant::now() + wait);
+    }
+
+    /// Whether the next pass re-reads it.
+    pub fn due(&self) -> bool {
+        self.replaying() && self.retry_at.is_none_or(|at| at <= Instant::now())
+    }
+
     /// A range of it is being re-read and the read has not reached its end.
     pub fn replaying(&self) -> bool {
         self.replay.is_some_and(|replay| !replay.drained)
@@ -219,7 +253,7 @@ impl RotatedFile {
 /// page nor a reused inode whose file starts like the old one is the file.
 /// Anything less, and nothing is read from it.
 ///
-/// This is [`continuity::proves`], the one positive-identity test, with the
+/// This is [`continuity::judge`], the one positive-identity test, with the
 /// range's evidence: the range must also fit, so the length is at least its
 /// start.
 pub(crate) fn proves(
@@ -229,8 +263,8 @@ pub(crate) fn proves(
     size_when_read: u64,
     start: u64,
     tail: Option<&Tail>,
-) -> bool {
-    continuity::proves(
+) -> std::io::Result<bool> {
+    continuity::judge(
         file,
         &Identity {
             inode,
@@ -247,6 +281,12 @@ pub(crate) fn proves(
 /// as a source). Only files on the directory's filesystem with the range's
 /// inode are opened, and only one [`proves`] to be the file is returned, with
 /// a descriptor that stays on it whatever happens to its name next.
+///
+/// `None` says that it is under none of these names. An error says that this
+/// could not be found out: the directory does not list, or a file with the
+/// range's inode does not open. A place that only another pattern names and
+/// that this user may not look into is passed over, or one such directory
+/// would leave every range of a deleted file undecided for good.
 pub(crate) fn find(
     path: &str,
     patterns: &[String],
@@ -255,17 +295,29 @@ pub(crate) fn find(
     size_when_read: u64,
     start: u64,
     tail: Option<&Tail>,
-) -> Option<(PathBuf, std::fs::File)> {
+) -> std::io::Result<Option<(PathBuf, std::fs::File)>> {
     #[cfg(unix)]
     {
-        search(path, patterns, inode, content, size_when_read, start, tail)
+        let look = || search(path, patterns, inode, content, size_when_read, start, tail);
+        // Twice: a file renamed while its directory is listed can be missed
+        // under both of its names.
+        match look()? {
+            Some(found) => Ok(Some(found)),
+            None => look(),
+        }
     }
     // Without inode numbers nothing can be proven to be the file.
     #[cfg(not(unix))]
     {
         let _ = (path, patterns, inode, content, size_when_read, start, tail);
-        None
+        Ok(None)
     }
+}
+
+/// `e`, saying which path it is about.
+#[cfg(unix)]
+fn at(path: &std::path::Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 #[cfg(unix)]
@@ -277,7 +329,7 @@ fn search(
     size_when_read: u64,
     start: u64,
     tail: Option<&Tail>,
-) -> Option<(PathBuf, std::fs::File)> {
+) -> std::io::Result<Option<(PathBuf, std::fs::File)>> {
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     let dir = Path::new(path)
@@ -285,13 +337,25 @@ fn search(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     // Inode numbers are per filesystem, and a rename never crosses one.
-    let dev = std::fs::metadata(dir).ok()?.dev();
-    candidates(dir, patterns, inode, dev)
-        .into_iter()
-        .find_map(|candidate| {
-            let file = continuity::open_regular(&candidate).ok()?;
-            proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
-        })
+    let dev = match std::fs::metadata(dir) {
+        Ok(md) => md.dev(),
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(at(dir, e)),
+    };
+    let mut unknown = None;
+    for candidate in candidates(dir, patterns, inode, dev)? {
+        let judged = continuity::open_regular(&candidate).and_then(|file| {
+            let is_it = proves(&file, inode, content, size_when_read, start, tail)?;
+            Ok(is_it.then_some(file))
+        });
+        match judged {
+            Ok(Some(file)) => return Ok(Some((candidate, file))),
+            Ok(None) => {}
+            Err(e) if continuity::no_file(&e) => {}
+            Err(e) => unknown = Some(at(&candidate, e)),
+        }
+    }
+    unknown.map_or(Ok(None), Err)
 }
 
 /// The paths [`search`] opens: the entries of `dir` and the files the
@@ -304,30 +368,49 @@ fn search(
 /// extra open no longer shows in what [`find`] returns, so this filter is
 /// tested on its own.
 #[cfg(unix)]
-fn candidates(dir: &std::path::Path, patterns: &[String], inode: u64, dev: u64) -> Vec<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
+fn candidates(
+    dir: &std::path::Path,
+    patterns: &[String],
+    inode: u64,
+    dev: u64,
+) -> std::io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
     let same_file = |md: &std::fs::Metadata| md.is_file() && md.ino() == inode && md.dev() == dev;
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.take(MAX_SCAN).flatten() {
-            if entry.metadata().is_ok_and(|md| same_file(&md)) {
-                candidates.push(entry.path());
-            }
+    for (n, entry) in std::fs::read_dir(dir).map_err(|e| at(dir, e))?.enumerate() {
+        let entry = entry.map_err(|e| at(dir, e))?;
+        if n >= MAX_STATS && entry.ino() != inode {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(md) if same_file(&md) => candidates.push(entry.path()),
+            Ok(_) => {}
+            Err(e) if absent(&e) => {}
+            Err(e) => return Err(at(&entry.path(), e)),
         }
     }
+    let passed_over =
+        |e: &std::io::Error| absent(e) || e.kind() == std::io::ErrorKind::PermissionDenied;
     for pattern in patterns {
         let Ok(matches) = glob::glob(pattern) else {
             continue;
         };
-        for found in matches.flatten() {
-            if std::fs::metadata(&found).is_ok_and(|md| same_file(&md))
-                && !candidates.contains(&found)
-            {
-                candidates.push(found);
+        for found in matches {
+            let looked = match found {
+                Ok(found) => std::fs::metadata(&found).map(|md| (found, md)),
+                Err(e) => Err(e.into()),
+            };
+            match looked {
+                Ok((found, md)) if same_file(&md) && !candidates.contains(&found) => {
+                    candidates.push(found);
+                }
+                Ok(_) => {}
+                Err(e) if passed_over(&e) => {}
+                Err(e) => return Err(e),
             }
         }
     }
-    candidates
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -401,17 +484,25 @@ mod tests {
         std::fs::write(dir.path().join("other.log"), b"one\ntwo\n").unwrap();
 
         let path = at.to_string_lossy().into_owned();
-        let (found, file) = find(&path, &[], inode, &content, 8, 0, None).expect("found");
+        let (found, file) = find(&path, &[], inode, &content, 8, 0, None)
+            .unwrap()
+            .expect("found");
         assert_eq!(found, rotated);
         assert_eq!(file.metadata().unwrap().ino(), inode);
 
         // The name is not what proves it: another first page is not the file.
         let other = ContentFingerprint::of(b"NOPE\n").unwrap();
-        assert!(find(&path, &[], inode, &other, 8, 0, None).is_none());
+        assert!(find(&path, &[], inode, &other, 8, 0, None)
+            .unwrap()
+            .is_none());
         // Nor is a file shorter than it was when the range was read.
-        assert!(find(&path, &[], inode, &content, 9, 0, None).is_none());
+        assert!(find(&path, &[], inode, &content, 9, 0, None)
+            .unwrap()
+            .is_none());
         // Another inode is not the file whatever it holds.
-        assert!(find(&path, &[], inode + 1_000_000, &content, 8, 0, None).is_none());
+        assert!(find(&path, &[], inode + 1_000_000, &content, 8, 0, None)
+            .unwrap()
+            .is_none());
     }
 
     /// An `olddir` that is configured as a source is searched by its pattern.
@@ -428,7 +519,9 @@ mod tests {
 
         let path = at.to_string_lossy().into_owned();
         assert!(
-            find(&path, &[], inode, &content, 8, 0, None).is_none(),
+            find(&path, &[], inode, &content, 8, 0, None)
+                .unwrap()
+                .is_none(),
             "not in the path's own directory"
         );
         let patterns = [
@@ -436,13 +529,17 @@ mod tests {
             "[".to_string(), // not a pattern at all
             old.join("*.1").to_string_lossy().into_owned(),
         ];
-        let (found, _) = find(&path, &patterns, inode, &content, 8, 0, None).expect("found");
+        let (found, _) = find(&path, &patterns, inode, &content, 8, 0, None)
+            .unwrap()
+            .expect("found");
         assert_eq!(found, old.join("app.log.1"));
         // Listed by the directory scan and by a pattern, it is one candidate.
         let again = [dir.path().join("*").to_string_lossy().into_owned()];
         let rotated = dir.path().join("app.log.1");
         std::fs::rename(old.join("app.log.1"), &rotated).unwrap();
-        let (found, _) = find(&path, &again, inode, &content, 8, 0, None).expect("found");
+        let (found, _) = find(&path, &again, inode, &content, 8, 0, None)
+            .unwrap()
+            .expect("found");
         assert_eq!(found, rotated);
     }
 
@@ -466,7 +563,9 @@ mod tests {
         let patterns = vec![old.join("*").to_string_lossy().into_owned()];
         // An inode nothing has: every entry is looked at and none is opened.
         let found = finishes(move || {
-            find(&path, &patterns, u64::MAX, &content, 8, 0, None).map(|(found, _)| found)
+            find(&path, &patterns, u64::MAX, &content, 8, 0, None)
+                .unwrap()
+                .map(|(found, _)| found)
         });
         assert_eq!(found, None);
     }
@@ -496,13 +595,13 @@ mod tests {
         let (rotated, inode, dev) = rotated_among_others(dir.path());
 
         assert_eq!(
-            candidates(dir.path(), &[], inode, dev),
+            candidates(dir.path(), &[], inode, dev).unwrap(),
             vec![rotated],
             "only the rotated file: not the other file, the subdirectory or the FIFO"
         );
         // The device alone keeps out a file that has the inode and is regular.
         assert_eq!(
-            candidates(dir.path(), &[], inode, dev.wrapping_add(1)),
+            candidates(dir.path(), &[], inode, dev.wrapping_add(1)).unwrap(),
             Vec::<PathBuf>::new(),
             "nothing is on another device"
         );
@@ -514,7 +613,7 @@ mod tests {
         let unused = inodes.iter().copied().max().unwrap().wrapping_add(1);
         assert!(!inodes.contains(&unused), "{unused} is an entry's inode");
         assert_eq!(
-            candidates(dir.path(), &[], unused, dev),
+            candidates(dir.path(), &[], unused, dev).unwrap(),
             Vec::<PathBuf>::new(),
             "no entry has inode {unused}"
         );
@@ -528,7 +627,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (rotated, inode, dev) = rotated_among_others(dir.path());
         let patterns = [dir.path().join("*").to_string_lossy().into_owned()];
-        assert_eq!(candidates(dir.path(), &patterns, inode, dev), vec![rotated]);
+        assert_eq!(
+            candidates(dir.path(), &patterns, inode, dev).unwrap(),
+            vec![rotated]
+        );
     }
 
     /// A file a pattern matches is a candidate only when it is the file.
@@ -550,7 +652,7 @@ mod tests {
         let dev = std::fs::metadata(&search).unwrap().dev();
         let patterns = [elsewhere.join("*").to_string_lossy().into_owned()];
         assert_eq!(
-            candidates(&search, &patterns, inode, dev),
+            candidates(&search, &patterns, inode, dev).unwrap(),
             Vec::<PathBuf>::new()
         );
     }
@@ -571,7 +673,7 @@ mod tests {
         let dev = std::fs::metadata(dir.path()).unwrap().dev();
         let patterns = [old.join("*").to_string_lossy().into_owned()];
         assert_eq!(
-            candidates(dir.path(), &patterns, inode, dev),
+            candidates(dir.path(), &patterns, inode, dev).unwrap(),
             vec![linked, moved]
         );
     }

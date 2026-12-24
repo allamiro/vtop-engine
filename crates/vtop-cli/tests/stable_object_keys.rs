@@ -1595,12 +1595,11 @@ async fn two_failed_windows_are_each_rebuilt_after_a_restart_and_reuse_their_obj
     );
 }
 
-/// #626: the file was rewritten under the failed range at the same inode, so
-/// the re-read cannot be cut where the failed window ended. It is read as
-/// before, the bound is reported refused (three parts, counted), nothing is
-/// overwritten, and the archive has no gap.
+/// The file was rewritten under the failed range at the same inode, so the
+/// range is gone. It is given up, counted and named, and `process-once` fails
+/// for it. What the file holds now is archived, and nothing is overwritten.
 #[tokio::test]
-async fn a_range_rewritten_in_place_is_refused_as_a_bound_and_read_as_before() {
+async fn a_range_rewritten_in_place_is_given_up_and_the_new_content_is_archived() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("app.log");
     write_lines(&input, "app", 4);
@@ -1610,7 +1609,14 @@ async fn a_range_rewritten_in_place_is_refused_as_a_bound_and_read_as_before() {
     cfg.engine.tenant = tenant.into();
     let mut e = engine(cfg, &backend).await;
     let (logs, _guard) = Logs::capture();
-    let refused_before = rebuilds(tenant, "refused");
+    let given_up = || {
+        vtop_core::telemetry::init()
+            .unwrap()
+            .source_replay_refused_total
+            .with_label_values(&[tenant, "file"])
+            .get()
+    };
+    let before = given_up();
     let first = e.process_once(SourceType::File).await.unwrap();
     assert!(!first[0].committed);
     let orphan = e
@@ -1632,26 +1638,25 @@ async fn a_range_rewritten_in_place_is_refused_as_a_bound_and_read_as_before() {
         writeln!(f, "REWRITTEN line {i}").unwrap();
     }
     drop(f);
-    let second = e.process_once(SourceType::File).await.unwrap();
-    assert!(second.iter().all(|o| o.committed), "{second:?}");
+    let second = e.process_once(SourceType::File).await;
+    assert!(matches!(second, Err(VtopError::RangeGone(_))), "{second:?}");
+    let archived = e.take_settled_before_error();
+    assert!(!archived.is_empty(), "the new content is archived");
+    assert!(archived.iter().all(|o| o.committed), "{archived:?}");
     assert!(
         !put_twice(&backend, &orphan).await,
         "nothing is overwritten"
     );
-    assert_eq!(rebuilds(tenant, "refused"), refused_before + 1);
-    let refused = logs.events("replay_bound_refused");
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    let message = text(&refused[0], "message");
-    for part in [
-        "cannot be rebuilt as first cut",
-        "it is read from its start to the current end as before",
-        "nothing is lost",
-        "run `vtopctl audit-coverage`",
-    ] {
-        assert!(message.contains(part), "{message:?} should say {part:?}");
-    }
-    assert_eq!(text(&refused[0], "level"), "WARN");
-    assert_eq!(text(&refused[0], "earlier_batch_id"), first[0].batch_id);
+    assert_eq!(given_up(), before + 1);
+    assert!(logs.events("replay_bound_refused").is_empty());
+    // Four lines of 13 bytes.
+    let said = format!("range b0-52 of {} is not archived", input.display());
+    let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let named = |line: &str| line.contains("\"ERROR\"") && line.contains(&said);
+    assert!(log.lines().any(named), "no ERROR says {said:?}: {log}");
+
+    let third = e.process_once(SourceType::File).await.unwrap();
+    assert!(third.is_empty(), "nothing is left: {third:?}");
 }
 
 /// #626: the limits were lowered while the engine was down, so the window

@@ -3,7 +3,8 @@
 //! for every file until the last read had ended. Its text is unchanged but for
 //! what `Seen` counts, the delay a test gives a read, a deleted file's
 //! outcome, which has no variant of its own any more, and the shape of what
-//! the patterns match. It knows no path that could not be looked up.
+//! the patterns match. It knows no path that could not be looked up. What is
+//! done before a pass for files that have left their paths is not compared.
 
 use super::pass_tests::Seen;
 use super::*;
@@ -32,6 +33,7 @@ impl FileSource {
         use futures::StreamExt;
         let started = std::time::Instant::now();
 
+        self.note_vanished(sources);
         let whole_file = self.whole_file;
         // STAT BEFORE READ (#100), decided INSIDE the bounded pipeline
         // (#412). The signal is unchanged — a directory of rotated logs is

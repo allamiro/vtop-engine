@@ -35,6 +35,13 @@ pub enum VtopError {
 
     #[error("source adapter error: {0}")]
     Source(String),
+    /// A range that was to be read again is not in its source any more: the
+    /// adapter looked, and the file is gone, shorter or another one. Any other
+    /// error of a rewind says only that it could not look (a file that does
+    /// not open, no descriptor left), and the range is kept and asked for
+    /// again. So a new error keeps a range until somebody proves it gone.
+    #[error("{0}")]
+    RangeGone(String),
 
     #[error("upload backend error: {0}")]
     Upload(String),

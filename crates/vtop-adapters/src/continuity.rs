@@ -379,25 +379,46 @@ pub fn probe(path: &std::path::Path) -> Option<(std::fs::Metadata, Vec<u8>)> {
 /// [`probe`], and - through the same descriptor - up to `len` bytes ending at
 /// `end` when `tail` is `Some((end, len))`: what a marker's tail fingerprint
 /// is checked against (#620). Empty when `tail` is `None`.
-pub fn probe_with_tail(
+pub fn probe_with_tail(path: &std::path::Path, tail: Option<(u64, u64)>) -> Option<Probed> {
+    look_with_tail(path, tail).ok()
+}
+
+/// What [`look_with_tail`] found at a path: its metadata, first bytes, and the
+/// bytes of the tail asked for.
+type Probed = (std::fs::Metadata, Vec<u8>, Vec<u8>);
+
+/// [`probe_with_tail`], with why the file could not be looked at.
+pub(crate) fn look_with_tail(
     path: &std::path::Path,
     tail: Option<(u64, u64)>,
-) -> Option<(std::fs::Metadata, Vec<u8>, Vec<u8>)> {
+) -> std::io::Result<Probed> {
     use std::io::{Seek, SeekFrom};
-    let mut file = open_regular(path).ok()?;
-    let metadata = file.metadata().ok()?;
+    let mut file = open_regular(path)?;
+    let metadata = file.metadata()?;
     let mut head = Vec::with_capacity(ContentFingerprint::MAX_LEN);
     (&mut file)
         .take(ContentFingerprint::MAX_LEN as u64)
-        .read_to_end(&mut head)
-        .ok()?;
+        .read_to_end(&mut head)?;
     let mut bytes = Vec::new();
     if let Some((end, len)) = tail {
         let from = end.saturating_sub(len);
-        file.seek(SeekFrom::Start(from)).ok()?;
-        file.take(end - from).read_to_end(&mut bytes).ok()?;
+        file.seek(SeekFrom::Start(from))?;
+        file.take(end - from).read_to_end(&mut bytes)?;
     }
-    Some((metadata, head, bytes))
+    Ok((metadata, head, bytes))
+}
+
+/// Whether nothing is at `path`; not when it could not be looked up.
+pub(crate) fn nothing_at(path: &str) -> bool {
+    let missing = std::io::ErrorKind::NotFound;
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == missing)
+}
+
+/// Whether a failed open says that no file is there - nothing, or something
+/// else than a file - rather than that it could not be found out.
+pub(crate) fn no_file(e: &std::io::Error) -> bool {
+    // What `open_regular` answers for a FIFO, a device or a directory.
+    crate::listing::absent(e) || e.kind() == std::io::ErrorKind::InvalidInput
 }
 
 /// What a file must be shown to be, for [`proves`]: the evidence a range's
@@ -430,30 +451,35 @@ pub struct Identity<'a> {
 /// towards, and the row a restart is seeded from (`seed_choice`, #621).
 /// Reads at offsets, so a descriptor's position is left alone.
 pub fn proves(file: &std::fs::File, identity: &Identity<'_>) -> bool {
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
+    judge(file, identity).unwrap_or(false)
+}
+
+/// [`proves`], for a caller to whom "could not be read" is not "is another
+/// file": one that gives something up when the answer is no.
+pub(crate) fn judge(file: &std::fs::File, identity: &Identity<'_>) -> std::io::Result<bool> {
+    let metadata = file.metadata()?;
     if inode_of(&metadata) != Some(identity.inode) || metadata.len() < identity.min_len {
-        return false;
+        return Ok(false);
     }
     if identity.contents.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let Ok(head) = read_at_most(file, 0, ContentFingerprint::MAX_LEN as u64) else {
-        return false;
-    };
+    let head = read_at_most(file, 0, ContentFingerprint::MAX_LEN as u64)?;
     if !identity
         .contents
         .iter()
         .all(|content| content.matches_head(&head))
     {
-        return false;
+        return Ok(false);
     }
-    identity.tails.iter().all(|tail| {
+    for tail in identity.tails {
         let from = tail.end.saturating_sub(tail.fingerprint.len);
-        read_at_most(file, from, tail.end - from)
-            .is_ok_and(|bytes| tail.fingerprint.matches_bytes(&bytes))
-    })
+        let bytes = read_at_most(file, from, tail.end - from)?;
+        if !tail.fingerprint.matches_bytes(&bytes) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`proves`] for the file now at `path`. A path that cannot be opened is
