@@ -71,8 +71,10 @@ fn held_text(held: &HeldFile) -> String {
         min_len,
         tail,
         touched: _,
+        fed,
     } = held;
-    format!("{inode} {content:?} {read_end} {committed} {min_len} {tail:?}")
+    let fed = fed.is_some();
+    format!("{inode} {content:?} {read_end} {committed} {min_len} {tail:?} {fed}")
 }
 
 fn cursor_text(cursor: &FileCursor) -> String {
