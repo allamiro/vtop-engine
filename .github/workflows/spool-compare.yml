@@ -39,8 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: spool-compare-${{ github.ref }}
-  cancel-in-progress: true
+  group: spool-compare-${{ github.run_id }}
 
 # Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
 # workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
@@ -74,7 +73,7 @@ jobs:
       - name: Run the plan
         run: |
           set -o pipefail
-          python3 benchmarks/spool_compare/run.py --plan "${PLAN}" --host-class hosted --tool-cpus 1 \
+          python3 benchmarks/spool_compare/run.py --plan "${PLAN}" --host-class hosted --tool-cpus 2 \
             --no-disk-probe --run-id "spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --max-hours 5 \
             2>&1 | tee "${RUNNER_TEMP}/spool-run.log"
 
