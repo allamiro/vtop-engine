@@ -1,0 +1,56 @@
+name: scratch
+on:
+  push:
+    branches: ["scratch/spool-start"]
+permissions:
+  contents: read
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {fetch-depth: 3}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: the read of the spool rows alone, one process a case, then a start of the engine without a pass
+        run: |
+          set -euo pipefail
+          lscpu | grep 'Model name'
+          cargo test --release -p vtop-cli --test spool_start --no-run --message-format=json > "$RUNNER_TEMP/m.json"
+          cargo build --release --bin vtopctl
+          t=$(python3 -c "import json,sys;print([d['executable'] for d in map(json.loads,open(sys.argv[1])) if d.get('executable') and d['target']['name']=='spool_start'][0])" "$RUNNER_TEMP/m.json")
+          "$t" --exact the_two_reads_can_differ --nocapture | grep ANSWER
+          for n in 100000 300000; do
+            export SPOOL_START_ROWS=$n SPOOL_START_DIR="$RUNNER_TEMP/s$n"; mkdir -p "$SPOOL_START_DIR"
+            "$t" --exact make --nocapture | grep marker; ls -l "$SPOOL_START_DIR"
+            for k in 1 2; do for c in load load-and-seed walk walk-and-seed; do
+              SPOOL_START_CASE=$c "$t" --exact measure --nocapture | grep '^START'
+            done; done
+            touch "$SPOOL_START_DIR/app.log"
+            chmod 0700 "$SPOOL_START_DIR"; chmod 0600 "$SPOOL_START_DIR"/*.db
+            for kind in file syslog_spool; do
+              d=${kind#syslog_}
+              { echo 'engine:'; echo '  name: start'; echo '  tenant: default'; echo "  state_store: \"sqlite://$SPOOL_START_DIR/$d.db\""; echo "  work_dir: \"$SPOOL_START_DIR/work-$d\""
+                echo 'batching: {}'; echo 'compression: {}'; echo 'sources:'; echo "  $kind:"; echo '    enabled: true'; echo '    paths:'; echo "      - \"$SPOOL_START_DIR/app.log\""
+                echo 'upload:'; echo '  backend: mock'; echo '  bucket: archive'; } > "$SPOOL_START_DIR/$d.yaml"
+              for k in 1 2 3; do
+                /usr/bin/time -f "REPLAY $kind $n rows: peak %M kB, %e s" target/release/vtopctl replay --config "$SPOOL_START_DIR/$d.yaml" > "$RUNNER_TEMP/out" 2> "$RUNNER_TEMP/err" || { tail -20 "$RUNNER_TEMP/err"; exit 1; }
+                grep REPLAY "$RUNNER_TEMP/err"
+              done
+            done
+          done
