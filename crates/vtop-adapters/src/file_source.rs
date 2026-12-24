@@ -3622,7 +3622,7 @@ impl FileSource {
         max_bytes: usize,
         whole_file: bool,
     ) -> Result<SliceRead, VtopError> {
-        let mut file = tokio::fs::File::from_std(read.file);
+        let mut file = read.file;
         let identity = Self::identity_of(&file.metadata().await?);
         if identity.file_size < read.min_len || read.start > identity.file_size {
             return Err(VtopError::Source(format!(
@@ -3868,8 +3868,9 @@ impl FileSource {
     /// review of #1046) and returns nothing, so neither is bounded: an idle or
     /// fully archived tree is still looked over whole every pass. A file
     /// replaced by another of the same length is read from byte 0, and is
-    /// bounded. A re-read of a range from a rotated file (#621) is never
-    /// held back. A read of a file in `continuing`, whose buffer the engine
+    /// bounded, and so is a read through a descriptor on a file rotated away
+    /// (#621): after a rotation there can be one for every descriptor held.
+    /// A read of a file in `continuing`, whose buffer the engine
     /// has already counted, takes no file of the bound (review of #1046), so
     /// a buffer filling up is not stalled behind the files waiting for a
     /// first read; it still takes its bytes from the byte room (Codex review
@@ -4310,7 +4311,7 @@ impl FileSource {
         let rotated = self.replaying(path).and_then(|i| {
             let rotated = &self.rotated[i];
             Some(RotatedRead {
-                file: rotated.held.file.try_clone().ok()?,
+                file: tokio::fs::File::from_std(rotated.held.file.try_clone().ok()?),
                 inode: rotated.held.inode,
                 content: rotated.held.content.clone(),
                 min_len: rotated.held.min_len,
@@ -4320,7 +4321,7 @@ impl FileSource {
         });
         let rewound = self.rewound_held(path).and_then(|held| {
             Some(RotatedRead {
-                file: held.file.try_clone().ok()?,
+                file: tokio::fs::File::from_std(held.file.try_clone().ok()?),
                 inode: held.inode,
                 content: held.content.clone(),
                 min_len: held.min_len,
@@ -4366,16 +4367,6 @@ impl FileSource {
         turn: Option<Turn<'_>>,
         keep: Option<&Arc<Semaphore>>,
     ) -> (PassOutcome, bool, bool, Option<Waiting>) {
-        let mut turn = turn;
-        let budget = turn.as_ref().map(|turn| turn.budget);
-        let file = turn.as_ref().is_some_and(|turn| turn.file);
-        let mut drained = false;
-        if let Some(rotated) = job.rotated {
-            match Self::read_rotated(rotated, &job.path, max_records, max_bytes, whole_file).await {
-                Ok(slice) if slice.records.is_empty() => drained = true,
-                other => return (PassOutcome::Rotated(other), false, false, None),
-            }
-        }
         // A path that cannot be stat'd is NOT skipped: it goes to the read,
         // which reports the error properly instead of having it swallowed
         // here as a silent skip.
@@ -4387,14 +4378,83 @@ impl FileSource {
         let current = current.filter(|md| md.is_file());
         let found = current.as_ref().map(Waiting::of);
         let current = current.map(|md| Self::identity_of(&md));
-        if let Some(rewound) = job.rewound {
-            if current.as_ref().and_then(|current| current.inode) != Some(rewound.inode) {
-                drop(turn.take());
-                let read =
-                    Self::read_rotated(rewound, &job.path, max_records, max_bytes, whole_file)
-                        .await;
-                return (PassOutcome::Rewound(read), drained, false, found);
+        let inode = current.as_ref().and_then(|current| current.inode);
+        let rewound = job.rewound.filter(|rewound| inode != Some(rewound.inode));
+        // Only a read that can return records takes from the pass's bound
+        // (#736). The ones exempt here should not: an empty file, and the file
+        // the cursor last saw (same inode) at the position the cursor reads,
+        // which a restart's seeded cursor is checked by. Any other file at the
+        // path - one appended to, truncated, or replaced by another of the
+        // same length (review of #1046: its read restarts at byte 0) - takes
+        // from it before it is read, and an exempt read that returns records
+        // all the same takes from it after ([`Charge::settle`]). A path that
+        // cannot be stat'd goes to a read that fails.
+        //
+        // What it takes is sized at the bytes the read may return: what is
+        // above the cursor when the file is the one the cursor last saw (the
+        // same inode, known on both sides, and no shorter), or else the whole
+        // file, which the read starts again from 0 (Codex review of #1046).
+        // A same-inode file rewritten in place is the one case sized short;
+        // `settle` charges what it returned.
+        let seen_inode = job.seen.as_ref().and_then(|seen| seen.inode);
+        let at_the_path = current.as_ref().map_or(0, |current| {
+            let same_file = current.inode.is_some() && current.inode == seen_inode;
+            if same_file && current.file_size >= job.start {
+                current.file_size - job.start
+            } else {
+                current.file_size
             }
+        });
+        let cap = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(max_bytes);
+        let want = cap(match &rewound {
+            Some(rewound) => rewound.left().await,
+            None => at_the_path,
+        });
+        // A pass that takes in no new files (the flush of a stop, #1046) still
+        // reads what only a descriptor reaches: the next start may not find
+        // that file again.
+        let file = turn.as_ref().is_some_and(|turn| turn.file);
+        let by_descriptor = file && turn.as_ref().is_some_and(|t| t.budget.limit.files > 0);
+        let mut charge = Charge { turn, slot: None };
+        let mut drained = false;
+        if let Some(rotated) = job.rotated {
+            // The reads through a descriptor take from the bound as well: a
+            // rotation of many files at once would else put `max_bytes` of
+            // each in memory in one pass. One slot is enough for the whole
+            // job, sized at the largest of its reads, since the first that
+            // returns records is the last.
+            let left = cap(rotated.left().await);
+            if left > 0 && !charge.take(want.max(left), by_descriptor).await {
+                return (PassOutcome::Deferred, false, false, found);
+            }
+            let read =
+                Self::read_rotated(rotated, &job.path, max_records, max_bytes, whole_file).await;
+            drained = read.as_ref().is_ok_and(|slice| slice.records.is_empty());
+            if !drained {
+                let got = read.as_ref().ok().and_then(SliceRead::returned);
+                return match charge.settle(got).await {
+                    Some(admitted) => (PassOutcome::Rotated(read), false, admitted, None),
+                    None => (PassOutcome::Deferred, false, false, found),
+                };
+            }
+        }
+        // Over the pass's bound the file is left for a later pass, unopened.
+        let file = if rewound.is_some() {
+            by_descriptor
+        } else {
+            file
+        };
+        if !charge.take(want, file).await {
+            return (PassOutcome::Deferred, drained, false, found);
+        }
+        if let Some(rewound) = rewound {
+            let read =
+                Self::read_rotated(rewound, &job.path, max_records, max_bytes, whole_file).await;
+            let got = read.as_ref().ok().and_then(SliceRead::returned);
+            return match charge.settle(got).await {
+                Some(admitted) => (PassOutcome::Rewound(read), drained, admitted, found),
+                None => (PassOutcome::Deferred, drained, false, found),
+            };
         }
         if drained && current.is_none() {
             return (PassOutcome::Nothing, drained, false, None);
@@ -4406,119 +4466,38 @@ impl FileSource {
             };
             return (PassOutcome::Read(Err(failed)), drained, false, None);
         }
-        // Only a read that can return records takes from the pass's bound
-        // (#736). The ones exempt here should not: an empty file, and the file
-        // the cursor last saw (same inode) at the position the cursor reads,
-        // which a restart's seeded cursor is checked by. Any other file at the
-        // path - one appended to, truncated, or replaced by another of the
-        // same length (review of #1046: its read restarts at byte 0) - takes
-        // from it before it is read, and an exempt read that returns records
-        // all the same takes from it after (below). A path that cannot be
-        // stat'd goes to a read that fails.
-        let at_its_end = current.as_ref().is_some_and(|current| {
-            current.file_size == 0
-                || (current.file_size == job.start
-                    && current.inode.is_some()
-                    && job.seen.as_ref().and_then(|seen| seen.inode) == current.inode)
-        });
-        let may_return_records = current.is_some() && !at_its_end;
-        // The bytes the read may return, which its slot is sized at: what is
-        // above the cursor when the file is the one the cursor last saw (the
-        // same inode, known on both sides, and no shorter), or else the whole
-        // file, which the read starts again from 0 (Codex review of #1046).
-        // A same-inode file rewritten in place is the one case sized short;
-        // `settle` charges what it returned.
-        let seen_inode = job.seen.as_ref().and_then(|seen| seen.inode);
-        let want = current.as_ref().map_or(0, |current| {
-            let same_file = current.inode.is_some() && current.inode == seen_inode;
-            let left = if same_file && current.file_size >= job.start {
-                current.file_size - job.start
-            } else {
-                current.file_size
-            };
-            usize::try_from(left).unwrap_or(usize::MAX).min(max_bytes)
-        });
         let snapshot = FileCursor {
             read_byte: job.start,
             seen: job.seen,
             ..FileCursor::default()
         };
-        let mut admitted = false;
-        let outcome = match current {
-            Some(current) if Self::can_skip(&snapshot, &current) => {
-                drop(turn.take());
-                PassOutcome::SkippedUnchanged(current)
-            }
-            _ => 'read: {
-                // A read that can return records waits for its turn and
-                // takes a slot; over the pass's bound (#736) it is left for a
-                // later pass, unopened. Any other read lets the next job have
-                // its turn at once.
-                let counted = may_return_records && turn.is_some();
-                // An exempt read keeps its turn while it reads, and decides
-                // at it afterwards (below), so later jobs wait for it.
-                let late = match turn.take() {
-                    Some(place) if counted => {
-                        if !place.take(want).await {
-                            break 'read PassOutcome::Deferred;
-                        }
-                        None
-                    }
-                    other => other,
-                };
-                let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
-                let read = Self::read_slice(
-                    job.path.clone(),
-                    job.start,
-                    max_records,
-                    max_bytes,
-                    whole_file,
-                    last_seen,
-                    job.held_inode,
-                    job.cut,
-                    job.prefix,
-                    keep,
-                )
-                .await;
-                let got = read
-                    .as_ref()
-                    .ok()
-                    .filter(|slice| !slice.records.is_empty())
-                    .map(|slice| slice.records.iter().map(|r| r.len() + 1).sum::<usize>());
-                match budget {
-                    // A counted read keeps its slot only if it returned
-                    // records, and gives it back otherwise (review of #1046,
-                    // B1).
-                    Some(budget) if counted => {
-                        budget.settle(want, file, got);
-                        admitted = file && got.is_some();
-                        PassOutcome::Read(read)
-                    }
-                    // An exempt read that found the file rewritten in place
-                    // (the same inode and length, other bytes: the read
-                    // restarts at byte 0) returns records after all, and
-                    // takes a slot at its turn (review of #1046). With none
-                    // left it is dropped unapplied, the cursor untouched, and
-                    // a later pass, which starts with it, reads it again: one
-                    // read per concurrent job is all a pass of such files
-                    // holds.
-                    Some(_) => match (late, got) {
-                        (Some(place), Some(got)) => {
-                            if place.keep(got).await {
-                                admitted = file;
-                                PassOutcome::Read(read)
-                            } else {
-                                PassOutcome::Deferred
-                            }
-                        }
-                        // Nothing returned: the turn passes (dropped here).
-                        _ => PassOutcome::Read(read),
-                    },
-                    None => PassOutcome::Read(read),
-                }
-            }
-        };
-        (outcome, drained, admitted, found)
+        if let Some(current) = current.filter(|current| Self::can_skip(&snapshot, current)) {
+            return (
+                PassOutcome::SkippedUnchanged(current),
+                drained,
+                false,
+                found,
+            );
+        }
+        let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
+        let read = Self::read_slice(
+            job.path.clone(),
+            job.start,
+            max_records,
+            max_bytes,
+            whole_file,
+            last_seen,
+            job.held_inode,
+            job.cut,
+            job.prefix,
+            keep,
+        )
+        .await;
+        let got = read.as_ref().ok().and_then(SliceRead::returned);
+        match charge.settle(got).await {
+            Some(admitted) => (PassOutcome::Read(read), drained, admitted, found),
+            None => (PassOutcome::Deferred, drained, false, found),
+        }
     }
 
     /// Fold one file's read into the adapter and build what the engine sees.
@@ -5415,6 +5394,14 @@ struct SliceRead {
     prefix: Option<PrefixState>,
 }
 
+impl SliceRead {
+    /// The bytes of the records it returned, a newline each, if it did.
+    fn returned(&self) -> Option<usize> {
+        let bytes = self.records.iter().map(|r| r.len() + 1).sum();
+        (!self.records.is_empty()).then_some(bytes)
+    }
+}
+
 /// A duplicate of a read's descriptor, kept from the read until it is applied,
 /// with the place it takes among those one pass may keep
 /// ([`FileSource::room_to_keep`]); the place is given back when this is
@@ -5451,7 +5438,7 @@ impl KeptDescriptor {
 
 /// A descriptor on a rotated file, and where to re-read it from (#621).
 struct RotatedRead {
-    file: std::fs::File,
+    file: tokio::fs::File,
     inode: u64,
     /// The first bytes the file must still start with.
     content: ContentFingerprint,
@@ -5460,6 +5447,15 @@ struct RotatedRead {
     /// The page it must still hold where it was last read up to (#620).
     tail: Option<continuity::Tail>,
     start: u64,
+}
+
+impl RotatedRead {
+    /// The most bytes the read can return, as its file is now. None when that
+    /// cannot be looked up: the read then fails on the same.
+    async fn left(&self) -> u64 {
+        let len = self.file.metadata().await.map_or(0, |md| md.len());
+        len.saturating_sub(self.start)
+    }
 }
 
 /// One file's share of a read pass, snapshotted from the adapter so many
@@ -5633,6 +5629,91 @@ impl PassBudget {
             }
         }
         self.changed.send_replace(());
+    }
+}
+
+/// A slot of a bounded pass while the job's reads run: given back when
+/// dropped, unless a read kept it.
+struct Slot<'a> {
+    budget: &'a PassBudget,
+    want: usize,
+    file: bool,
+    /// What a read returned.
+    got: Option<usize>,
+}
+
+impl Slot<'_> {
+    /// Keep it, at the `got` bytes of records a read returned. Whether it is
+    /// one of the bound's files.
+    fn keep(mut self, got: usize) -> bool {
+        self.got = Some(got);
+        self.file
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.budget.settle(self.want, self.file, self.got);
+    }
+}
+
+/// What one job of a pass takes of the bound: its turn, until it has decided,
+/// and then its slot. Neither in a pass without a bound.
+struct Charge<'a> {
+    turn: Option<Turn<'a>>,
+    slot: Option<Slot<'a>>,
+}
+
+impl Charge<'_> {
+    /// At this job's turn, take a slot for reads of up to `want` bytes, of one
+    /// of the bound's files if `file`; `false` when the bound is used up. A
+    /// slot the job has already does, unless it is not of a file and has to be.
+    /// A read that should return nothing (`want` is 0) takes none: the job
+    /// keeps its turn while it reads and decides at it afterwards
+    /// ([`Self::settle`]), so later jobs wait for it.
+    async fn take(&mut self, want: usize, file: bool) -> bool {
+        if let Some(slot) = &self.slot {
+            return want == 0 || slot.file || !file;
+        }
+        let Some(mut turn) = self.turn.take_if(|_| want > 0) else {
+            return true;
+        };
+        turn.file = file;
+        let budget = turn.budget;
+        let taken = turn.take(want).await;
+        if taken {
+            self.slot = Some(Slot {
+                budget,
+                want,
+                file,
+                got: None,
+            });
+        }
+        taken
+    }
+
+    /// The job's last read is done; `got` is the bytes of the records it
+    /// returned, `None` for none. A slot is kept only for records, and given
+    /// back otherwise (review of #1046, B1).
+    ///
+    /// A read that should have returned nothing and returned records after all
+    /// (the file was rewritten in place, with the same inode and length and
+    /// other bytes, or it grew meanwhile) takes a slot now, at its turn
+    /// (review of #1046). With none left it is dropped unapplied, the cursor
+    /// untouched, and a later pass, which starts with it, reads it again: one
+    /// read per concurrent job is all a pass of such files holds.
+    ///
+    /// `None` when the read is not to be applied, and otherwise whether it
+    /// took a file of the bound.
+    async fn settle(self, got: Option<usize>) -> Option<bool> {
+        match (got, self.slot, self.turn) {
+            (Some(got), Some(slot), _) => Some(slot.keep(got)),
+            (Some(got), None, Some(turn)) => {
+                let file = turn.file;
+                turn.keep(got).await.then_some(file)
+            }
+            _ => Some(false),
+        }
     }
 }
 
@@ -15330,7 +15411,7 @@ mod tests {
         let content = ContentFingerprint::of(text.as_bytes()).unwrap();
         let read =
             |min_len: u64, start: u64, inode: u64, content: &ContentFingerprint| RotatedRead {
-                file: std::fs::File::open(&path).unwrap(),
+                file: tokio::fs::File::from_std(std::fs::File::open(&path).unwrap()),
                 inode,
                 content: content.clone(),
                 min_len,

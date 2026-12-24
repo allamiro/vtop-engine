@@ -50,7 +50,10 @@ bytes, with the bytes buffered and in flight, fit in
 `batching.max_concurrent_batches` times `batching.max_bytes`; it always reads
 at least one. A read that returns no records (a file whose last line has no
 newline yet, a whole file over `max_bytes`, a read that fails) gives its slot
-back, and files are taken in the order their reads start. Every pass still
+back, and files are taken in the order their reads start. A batch that failed
+and is read again from its file, renamed since, counts as any other read; up to
+v0.12.11 it did not, so after many files were rotated at once such reads could
+go over the bound. Every pass still
 looks over every matched file (a file found unchanged costs a `stat`, not a
 read), and the files over the bound are read by later passes, starting where
 the last pass stopped, so a backlog of many small files is archived a slice at

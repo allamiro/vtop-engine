@@ -922,3 +922,193 @@ async fn a_pass_that_deletes_files_reads_those_between_them() {
         assert_eq!(read, all, "{files:?}");
     }
 }
+
+/// The lines of what a pass read, by the place of their source in its list.
+fn lines_read(report: AdapterReadReport) -> Vec<(usize, String)> {
+    let of = |outcome: SourceReadOutcome| {
+        let reads = outcome.result.unwrap().into_iter();
+        let lines = reads.flat_map(|read| read.records);
+        lines
+            .map(|line| String::from_utf8(line).unwrap().trim_end().to_owned())
+            .map(|line| (outcome.source_index, line))
+            .collect::<Vec<_>>()
+    };
+    report.outcomes.into_iter().flat_map(of).collect()
+}
+
+/// One pass over `sources` within `limit`, committed at once.
+async fn pass_within(
+    fs: &mut FileSource,
+    sources: &[DiscoveredSource],
+    limit: PassLimit,
+) -> Vec<(usize, String)> {
+    fs.limit_next_pass(Some(limit), Default::default());
+    let pass = fs.read_all_batch_candidates(sources, 100, 1 << 20, Duration::ZERO);
+    let report = tokio::time::timeout(Duration::from_secs(60), pass)
+        .await
+        .expect("a pass waits for a turn or a slot that never comes")
+        .unwrap();
+    let reads = report.outcomes.iter();
+    let ends: Vec<ProgressMarker> = reads
+        .flat_map(|outcome| outcome.result.iter().flatten())
+        .map(|read| read.progress_end.clone())
+        .collect();
+    for end in &ends {
+        fs.commit_progress(end).await.unwrap();
+    }
+    lines_read(report)
+}
+
+/// Every file of a tree is rotated at once, each with a range to be read
+/// again: a pass takes in no more of them than of any other files, and what it
+/// leaves is read by the next ones, the old file before the new one.
+#[tokio::test]
+async fn reads_of_files_rotated_away_stay_within_the_bound_of_a_pass() {
+    const FILES: usize = 6;
+    for whole_file in [false, true] {
+        for rotated_first in [true, false] {
+            for limit in [
+                PassLimit {
+                    files: 2,
+                    bytes: usize::MAX,
+                },
+                // Two of the six-byte files.
+                PassLimit {
+                    files: 99,
+                    bytes: 12,
+                },
+            ] {
+                let case = format!(
+                    "whole file: {whole_file}, rotated before the ranges are handed back: \
+                     {rotated_first}, {limit:?}"
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let names: Vec<String> = (0..FILES)
+                    .map(|n| dir.path().join(format!("{n}.log")).display().to_string())
+                    .collect();
+                for (n, name) in names.iter().enumerate() {
+                    std::fs::write(name, format!("old {n}\n")).unwrap();
+                }
+                let rotate = || {
+                    for (n, name) in names.iter().enumerate() {
+                        std::fs::rename(name, format!("{name}.1")).unwrap();
+                        std::fs::write(name, format!("new {n}\n")).unwrap();
+                    }
+                };
+                let sources: Vec<DiscoveredSource> = names.iter().map(|name| src(name)).collect();
+                let pattern = dir.path().join("*.log").display().to_string();
+                let mut fs =
+                    FileSource::with_mode(vec![pattern], TelemetryFormat::Raw, false, whole_file);
+                let first = fs
+                    .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap();
+                if rotated_first {
+                    rotate();
+                }
+                for outcome in first.outcomes {
+                    let start = &outcome.result.unwrap()[0].progress_start;
+                    fs.replay_from_marker(start).await.expect(&case);
+                }
+                if !rotated_first {
+                    rotate();
+                }
+
+                let mut read: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+                for pass in 0..3 * FILES {
+                    let got = pass_within(&mut fs, &sources, limit).await;
+                    assert!(got.len() <= 2, "{case}: pass {pass} read {got:?}");
+                    if pass == 0 {
+                        let left = FILES - got.len();
+                        assert_eq!(fs.files_left_last_pass(), left, "{case}");
+                        assert_eq!(fs.waiting, left, "{case}: with a new file at its path");
+                    }
+                    for (n, line) in got {
+                        read.entry(n).or_default().push(line);
+                    }
+                }
+                let all: BTreeMap<usize, Vec<String>> = (0..FILES)
+                    .map(|n| (n, vec![format!("old {n}"), format!("new {n}")]))
+                    .collect();
+                assert_eq!(read, all, "{case}");
+                assert!(!fs.left_files_unread(), "{case}");
+            }
+        }
+    }
+}
+
+/// A file rotated away has only an unfinished line left: the slot it was given
+/// is the one the new file at its path is read with, in the same pass.
+#[tokio::test]
+async fn a_rotated_file_with_no_whole_line_left_gives_its_slot_to_the_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = |name: &str| dir.path().join(name).display().to_string();
+    std::fs::write(p("a.log"), "old\npart").unwrap();
+    std::fs::write(p("b.log"), "").unwrap();
+    let sources = [src(&p("a.log")), src(&p("b.log"))];
+    let mut fs = FileSource::new(vec![p("*.log")], TelemetryFormat::Raw, false);
+    let mut first = fs
+        .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+        .await
+        .unwrap();
+    let start = first.outcomes.remove(0).result.unwrap()[0]
+        .progress_start
+        .clone();
+    std::fs::rename(p("a.log"), p("a.log.1")).unwrap();
+    std::fs::write(p("a.log"), "new\n").unwrap();
+    std::fs::write(p("b.log"), "b\n").unwrap();
+    fs.replay_from_marker(&start).await.unwrap();
+
+    let mut passes = Vec::new();
+    for _ in 0..4 {
+        let one = PassLimit {
+            files: 1,
+            bytes: usize::MAX,
+        };
+        let got = pass_within(&mut fs, &sources, one).await;
+        passes.push(got.into_iter().map(|(_, line)| line).collect::<Vec<_>>());
+    }
+    assert_eq!(passes, [vec!["old"], vec!["b"], vec!["new"], vec![]]);
+}
+
+/// The flush of a stop takes in no new files. A file rotated away is not one:
+/// the next start may not find it again.
+#[tokio::test]
+async fn a_pass_without_room_for_a_file_still_reads_what_a_descriptor_reaches() {
+    for rotated_first in [true, false] {
+        for old in ["old\n", "old\npart"] {
+            let case = format!("rotated first: {rotated_first}, {old:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).display().to_string();
+            std::fs::write(p("a.log"), old).unwrap();
+            let sources = [src(&p("a.log"))];
+            let mut fs = FileSource::new(vec![p("*.log")], TelemetryFormat::Raw, false);
+            let mut first = fs
+                .read_all_batch_candidates(&sources, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let first = first.outcomes.remove(0).result.unwrap();
+            let rotate = || {
+                std::fs::rename(p("a.log"), p("a.log.1")).unwrap();
+                std::fs::write(p("a.log"), "new\n").unwrap();
+            };
+            if rotated_first {
+                rotate();
+            }
+            let start = &first[0].progress_start;
+            fs.replay_from_marker(start).await.unwrap();
+            if !rotated_first {
+                rotate();
+            }
+            let none = PassLimit {
+                files: 0,
+                bytes: usize::MAX,
+            };
+            let got = pass_within(&mut fs, &sources, none).await;
+            assert_eq!(got, [(0, "old".to_owned())], "{case}");
+            let got = pass_within(&mut fs, &sources, none).await;
+            assert!(got.is_empty(), "{case}: the new file waits: {got:?}");
+            assert!(fs.left_files_unread(), "{case}");
+        }
+    }
+}
