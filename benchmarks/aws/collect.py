@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Bring a launch's results home, check them and read them (README.md).
+
+    collect.py list --round R --launch ID          print the script that lists the bucket; save its answer as LISTING
+    collect.py need LISTING                        the keys to download: everything the queue wrote, and the raw files
+                                                   of a run that has no archive because its host died in it
+    collect.py fetch URLS DIR                      download "KEY URL" lines (one presigned URL per key) into DIR
+    collect.py verify LISTING DIR                  sizes, SHA-256 sums, completeness, missing stages, sources, cost;
+                                                   writes DIR/verified.json
+    collect.py figures RUN_DIR...                  per cell: rows, ok rows, sums, medians (min-max), and the notes
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import hashlib
+import json
+import os
+import statistics
+import subprocess
+import sys
+import tarfile
+import urllib.request
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from aws import kit  # noqa: E402
+from aws.guard import Refused  # noqa: E402
+
+
+def read_listing(path: str) -> dict:
+    """The answer of the listing script, as it was saved."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            listing = json.load(handle)
+        listing["objects"] = [(str(key), int(size)) for key, size in listing["objects"]]
+        return {key: listing[key] for key in ("round", "launch", "objects", "hosts")}
+    except (OSError, ValueError, KeyError, TypeError) as problem:
+        raise Refused(f"{path} is not a listing: {problem!r}. Save the script's answer as JSON") from None
+
+
+def needed(objects: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """Everything under out/, and every file of a run that has no archive there."""
+    keys = {key for key, _ in objects}
+    return [(key, size) for key, size in objects if key.startswith("out/") or (
+        key.count("/") >= 2 and f"out/{key.split('/')[1]}.tgz" not in keys)]
+
+
+def place(directory: str, key: str) -> str:
+    """Where a key goes. A key that would leave the directory is refused."""
+    root = os.path.realpath(directory)
+    path = os.path.realpath(os.path.join(root, key))
+    if not path.startswith(root + os.sep):
+        raise Refused(f"the key {key!r} leaves {directory}")
+    return path
+
+
+def fetch(urls: str, directory: str) -> int:
+    with open(urls, encoding="utf-8") as handle:
+        pairs = [line.split(None, 1) for line in handle if line.strip()]
+    for pair in pairs:
+        if len(pair) != 2 or not pair[1].startswith("https://"):
+            raise Refused(f"{urls} takes lines of KEY and https URL")
+    for key, url in pairs:
+        path = place(directory, key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with urllib.request.urlopen(url.strip(), timeout=60) as answer, open(path, "wb") as target:
+            while block := answer.read(1 << 20):
+                target.write(block)
+        print(key, os.path.getsize(path))
+    return 0
+
+
+def sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while block := handle.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def check_archive(directory: str, run: str) -> list[str]:
+    """Unpack out/<run>.tgz into DIR/runs and check every file in it against out/<run>.sha256, both ways."""
+    out, runs = os.path.join(directory, "out"), os.path.join(directory, "runs")
+    try:
+        with open(os.path.join(out, run + ".sha256"), encoding="utf-8") as handle:
+            sums = {name.strip().lstrip("*"): digest for digest, name in (line.split(None, 1) for line in handle)}
+    except (OSError, ValueError) as problem:
+        return [f"{run}: no list of sums ({problem})"]
+    os.makedirs(runs, exist_ok=True)
+    problems, found = [], set()
+    with tarfile.open(os.path.join(out, run + ".tgz")) as archive:
+        for member in archive:
+            if not member.isfile() or member.name.split("/")[0] != run:
+                problems.append(f"{run}: {member.name} is not a file of the run")
+                continue
+            path = place(runs, member.name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with archive.extractfile(member) as source, open(path, "wb") as target:
+                while block := source.read(1 << 20):
+                    target.write(block)
+            found.add(member.name)
+            if sums.get(member.name) != sha256(path):
+                problems.append(f"{run}: {member.name} is not what the host hashed")
+    problems += [f"{run}: {name} is missing from the archive" for name in sorted(set(sums) - found)]
+    return problems if sums else problems + [f"{run}: the list of sums is empty"]
+
+
+def against_the_round(directory: str, runs: list[str], raw: list[str]) -> list[str]:
+    """What the round asked for and the bucket does not hold. The host wrote the list before its first stage."""
+    try:
+        with open(os.path.join(directory, "out", "expected.json"), encoding="utf-8") as handle:
+            asked = {one["run"]: set(one["sources"]) for one in json.load(handle)}
+    except (OSError, ValueError, KeyError, TypeError):
+        return ["MISSING every stage: the host did not get as far as writing out/expected.json"]
+    lines = []
+    for run, sources in asked.items():
+        if run not in runs + raw:
+            lines.append(f"MISSING {run}: the round has this stage, and there is no result of it")
+        elif run in runs and run.split("-")[0] != "soak":
+            read = {row["source"] for row in kit.read_rows(table_of(directory, run)) if row.get("source")}
+            if read and read != sources:
+                lines.append(f"SOURCES of {run}: the round says {', '.join(sorted(sources))}, and its rows say "
+                             f"{', '.join(sorted(read))}")
+    return lines
+
+
+def table_of(directory: str, run: str) -> str:
+    return os.path.join(directory, "runs", run, f"{run.split('-')[0]}.csv")
+
+
+def read_run(directory: str, run: str) -> list[str]:
+    """What the run says of itself. An incomplete run is a fact to print, not a fault of the download."""
+    kind = run.split("-")[0]
+    path = os.path.join(directory, "runs", run)
+    if kind == "soak":
+        with open(os.path.join(path, "verdict.txt"), encoding="utf-8") as handle:
+            return [f"{run}: {handle.readline().strip()}"]
+    runner = os.path.join(kit.BENCH, f"{kind}_compare", "run.py")
+    checked = subprocess.run([sys.executable, runner, "--check", path], capture_output=True, text=True)
+    lines = [f"{run}: {(checked.stdout + checked.stderr).strip().splitlines()[0]}" + (
+        "" if checked.returncode == 0 else " (NOT COMPLETE)")]
+    rows = kit.read_rows(table_of(directory, run))
+    states: dict[str, int] = {}
+    for row in rows:
+        states[row["status"]] = states.get(row["status"], 0) + 1
+    sources = sorted({row["source"] for row in rows if row.get("source")})
+    read = f"; sources in its rows: {', '.join(sources)}" if sources else ""
+    return lines + [f"{run}: " + ", ".join(f"{count} {state}" for state, count in sorted(states.items())) + read]
+
+
+def verify(listing_path: str, directory: str) -> int:
+    done = os.path.join(directory, "verified.json")
+    if os.path.exists(done):  # an earlier answer must not outlive this check
+        os.remove(done)
+    listing = read_listing(listing_path)
+    problems, wanted = [], needed(listing["objects"])
+    if not wanted:
+        problems.append("the listing holds nothing from the host")
+    for key, size in wanted:
+        path = place(directory, key)
+        if not os.path.isfile(path):
+            problems.append(f"{key} was not downloaded")
+        elif os.path.getsize(path) != size:
+            problems.append(f"{key} has {os.path.getsize(path)} bytes, and the bucket holds {size}")
+    runs = [os.path.basename(key)[:-4] for key, _ in wanted if key.endswith(".tgz")]
+    if not problems:
+        for run in runs:
+            problems += check_archive(directory, run)
+    if problems:
+        print("\n".join(problems))
+        print("NOT VERIFIED")
+        return 1
+    for run in runs:
+        print("\n".join(read_run(directory, run)))
+    raw = sorted({"/".join(key.split("/")[:2]) for key, _ in wanted if not key.startswith("out/")
+                  and not key.startswith("control/")})
+    for key in raw:
+        print(f"{key}: no archive, raw files only")
+    for line in against_the_round(directory, runs, [key.split("/")[1] for key in raw]):
+        print(line)
+    priced = [host for host in listing["hosts"] if host["cost_usd"] is not None]
+    for host in priced:
+        print(f"the host is {host['state']} and cost at most ${host['cost_usd']:.2f}. For 48 hours after its end every "
+              "launch counts that by itself, from the ledger. After that it has to be in --spent-total")
+    if not priced or len(priced) < len(listing["hosts"]):
+        print("COST UNKNOWN: neither EC2 nor the ledger knows what a host of this launch cost. Find it on the bill, "
+              "and count it in --unbilled for 48 hours, before anything else is launched")
+    with open(done, "w", encoding="utf-8") as handle:
+        json.dump({"round": listing["round"], "launch": listing["launch"], "objects": len(listing["objects"]),
+                   "bytes": sum(size for _, size in listing["objects"])}, handle)
+    print("verified")
+    return 0
+
+
+SUMS = ("kills_planned", "kills", "gaps", "duplicates", "torn_objects", "orphan_objects", "unexpected",
+        "corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
+MEDIANS = ("window_seconds", "lines_per_sec", "records_per_sec", "mib_per_sec", "cpu_seconds_per_gib",
+           "peak_rss_sampled_bytes", "put_per_gib", "get_per_gib", "head_per_gib", "objects",
+           "seconds_to_first_object_after_restart", "visible_p50_ms", "visible_p99_ms")
+VARIANTS = ("source", "rotation", "record_size")
+
+
+def figures(run_dir: str) -> int:
+    """The figures a results page quotes, from the run's `<kind>.csv`. Failed and refused rows are counted and their
+    notes printed. Any other table beside it, such as a timeline, is not read."""
+    named = os.path.join(run_dir, os.path.basename(os.path.realpath(run_dir)).split("-")[0] + ".csv")
+    tables = [named] if os.path.isfile(named) else [
+        path for path in glob.glob(os.path.join(run_dir, "*.csv")) if not path.endswith("kills.csv")]
+    if len(tables) != 1:
+        raise Refused(f"{run_dir} holds {len(tables)} result tables, not one")
+    with open(tables[0], newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    print("#", os.path.basename(run_dir.rstrip("/")), len(rows), "rows")
+    groups: dict[tuple, list] = {}
+    for row in rows:
+        variant = tuple(row[name] for name in VARIANTS if row.get(name))
+        groups.setdefault((row["cell"], *variant, row["system"], row["profile"]), []).append(row)
+    for key, members in sorted(groups.items()):
+        ok = [row for row in members if row["status"] == "ok"]
+        parts = [f"{name}={'+'.join(row[name] for row in ok if row.get(name))}" for name in SUMS
+                 if any(row.get(name) for row in ok)]
+        for name in MEDIANS:
+            values = [float(row[name]) for row in ok if row.get(name)]
+            if values:
+                parts.append(f"{name}={statistics.median(values):,.1f} ({min(values):,.1f}-{max(values):,.1f})")
+        print(" ", " ".join(key), f"ok {len(ok)}/{len(members)}", "; ".join(parts))
+        for note in sorted({f"{row['status']}: {row['note']}" for row in members if row.get("note")}):
+            print("     ", note[:300])
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    kit.add_launch(commands.add_parser("list"))
+    commands.add_parser("need").add_argument("listing")
+    for name, first in (("fetch", "urls"), ("verify", "listing")):
+        command = commands.add_parser(name)
+        command.add_argument(first)
+        command.add_argument("directory")
+    commands.add_parser("figures").add_argument("runs", nargs="+")
+    args = parser.parse_args(argv)
+    if args.command == "list":
+        print(kit.compose("listing", kit.launch_settings(args)), end="")
+    elif args.command == "need":
+        print("\n".join(key for key, _ in needed(read_listing(args.listing)["objects"])))
+    elif args.command == "fetch":
+        return fetch(args.urls, args.directory)
+    elif args.command == "verify":
+        return verify(args.listing, args.directory)
+    else:
+        for run in args.runs:
+            figures(run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(kit.command(main))

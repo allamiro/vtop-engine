@@ -442,6 +442,9 @@ jobs:
               # (#599): it runs as root against a device-mapper device, so a
               # slip in it is not a test failure but a damaged filesystem.
               - 'benchmarks/kafka_compare/crash/*.sh'
+              # The AWS benchmark host's queue: a slip in it costs money or a
+              # round's results, and nobody is signed in to see it.
+              - 'benchmarks/aws/*.sh'
               - '.github/workflows/**'
 
             # `scripts/live-chaos/run-all.sh`. The harness drives real
@@ -1687,7 +1690,7 @@ jobs:
             scripts/kafka-recreated-topic.sh \
             scripts/update-surface-snapshots.sh \
             scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
-            benchmarks/kafka_compare/crash/*.sh
+            benchmarks/kafka_compare/crash/*.sh benchmarks/aws/*.sh
 
       # `-P scripts/live-chaos/scenarios` resolves the scenarios' dynamic
       # `source "$(dirname …)/../lib.sh"`. Without it every scenario reports
