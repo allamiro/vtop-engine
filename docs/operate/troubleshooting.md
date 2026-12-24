@@ -49,7 +49,7 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | `vtop_source_replay_refused_total` rising | A failed range could not be re-read from its source, for example a file rotated away and removed. The path is in the ERROR line beside it. |
 | `vtop_recovery_held_total{reason="ledger_write_failed"}` above zero | At startup the state store refused recovery's replay decision for a range. The range was held, not lost: it is read again with the ranges above it, which are archived twice. Fix the state store (disk, permissions, connectivity); the next start resolves the old rows. The batch id is in the ERROR line beside it. |
 | `vtop_upload_throttled_total` rising | The object store is throttling. Consider `batching.adaptive_width.enabled`. |
-| `vtopctl audit-coverage` exits non-zero | A hole in the archive. See [Scrub and coverage audit](scrub-and-audit.md). |
+| `vtopctl audit-coverage` exits non-zero | A hole in the archive. See [Scrub and coverage audit](scrub-and-audit.md). For a Kafka partition, [a second engine can bring the records back](#kafka-records-that-are-missing-from-the-archive) while the topic still has them. |
 
 `vtopctl status` and `vtopctl list-batches --json` show where each batch is in
 its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
@@ -247,27 +247,8 @@ was not archived, and the first after it that was read or will be. The engine
 has no command that reads a committed range again (`vtopctl replay` takes
 unfinished batches only), and on PostgreSQL a start goes past a `next restart`
 row. While the topic still retains the offsets, a second engine can read them:
-
-1. Give it a configuration of its own: another `engine.name`, `engine.work_dir`
-   and `engine.state_store` (a new SQLite file), and in `sources.kafka` another
-   `consumer_group`, a `topic_include_regex` for this topic alone and
-   `auto_offset_reset: latest`. No other source.
-2. Set that group's offset before its first start:
-   `kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset FROM_BYTE --execute`.
-3. Run it until the group's committed offset for the partition
-   (`kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --describe`)
-   is `to_byte` or higher, then stop it for good. An engine commits an offset
-   only once the records below it are archived and verified. What it read from
-   `to_byte` on is archived twice.
-
-The first engine need not wait for this. It works because an engine takes a
-partition's position from the ledger rows of its own `consumer_group`, and
-without any from the group's committed offset. The steps were
-[run](https://github.com/allamiro/vtop-engine/actions/runs/51199628808) against
-Kafka 3.7.2 and 4.4.0. The first engine's ledger was changed by hand so that it
-skipped 120 offsets; the second engine archived each of them once, and no record
-of the topic was missing. Offsets the topic no longer retains cannot be recovered
-from Kafka.
+follow [Read one hole only](#read-one-hole-only). The first engine need not wait
+for this.
 
 **On a release to v0.12.6, after a step back:** do not restart the engine until
 the clock has passed the time it showed before the step and each source has
@@ -278,6 +259,153 @@ and a row created later than all others makes the ledger agree with it.
 the clock is behind the ledger (the first message above): every source's next
 rows then sort below its older ones, and after a clock that was years ahead that
 lasts for years.
+
+## Kafka records that are missing from the archive
+
+`vtopctl audit-coverage` exits 1 and prints a `hole` line for a Kafka partition,
+or the query under [The host's clock was set back](#the-hosts-clock-was-set-back)
+names a stretch of one:
+
+```text
+hole [40842, 49408): failed and never re-archived (...)
+```
+
+The first number is the first offset that is missing, the second the first one
+after the hole. `gap` lines are something else: compaction and transactions leave
+them.
+
+v0.11.0 to v0.12.10 could leave such a hole after failed uploads (#1175 has the
+cause). Upgrading does not close it. In our runs a plain restart of the engine did
+not either, nor did `vtopctl replay --batch-id` for a failed batch of the lowest
+hole. A second engine with its own ledger can read the records again
+**while the topic still has them**. What the topic no longer retains cannot be
+recovered from Kafka.
+
+There are two ways. They set `auto_offset_reset` differently, so do not mix them.
+
+| | [Read from the hole to the end](#read-from-the-hole-to-the-end) | [Read one hole only](#read-one-hole-only) |
+|---|---|---|
+| Use it for | holes that `audit-coverage` names, one or many, in any number of partitions | one stretch of one partition, as the clock query names it, or when you need few duplicates and accept that it was not tested on this fault |
+| The second engine | starts at the lowest hole of each partition and reads on to the end | starts at the hole and is stopped just after it |
+| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end | `latest`: only one partition gets an offset, and `earliest` would read all the others from their start |
+| Duplicates | everything from the lowest hole to the end of the partition | what is read after the hole until the engine is stopped |
+| Tested on | 13 runs in which v0.12.10's Kafka source had left holes | one hole of 120 offsets that was made by hand, not on this fault |
+
+For both, use v0.12.11 or later as the second engine: with v0.11.0 to v0.12.10 a
+failed upload during the repair can leave a new hole. For a topic that was deleted
+and created again, use the steps under
+[VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated) instead: the audit
+does not name those records.
+
+### Read from the hole to the end
+
+Points marked (not tested) were not part of our runs. Example names: topic
+`app-logs`, broker `kafka:9092`, new group `vtop-repair`.
+
+1. **Stop the first engine**, as we did in our runs, if you can wait for its lag to
+   be 0 or close to it. While it is stopped it archives nothing, from any source,
+   and Kafka's retention goes on: make sure that every topic keeps its records for
+   longer than the repair takes. By the code the first engine can also go on
+   running, because the second one shares no ledger, group or work directory with
+   it (not tested with these steps).
+   **Find the holes:** `vtopctl audit-coverage --config /etc/vtop/config.yaml`.
+   For every partition (`app-logs[0]`), note the first number of its lowest `hole`
+   line and the second number of its last one. If a failed batch names a range
+   below the partition's first committed offset, the audit prints it as a `hole`
+   too: treat it the same (not tested).
+2. **Check that Kafka still has that offset** (not tested):
+   `kafka-get-offsets.sh --bootstrap-server kafka:9092 --topic app-logs --time earliest`.
+   If a partition's earliest offset is above the start of the hole, retention has
+   removed the records between the two, and no engine can bring those back. Start
+   at the earliest offset then. If the earliest offset is at or above the end of a
+   partition's last hole, nothing of it can be brought back: leave that partition
+   at its end.
+3. **Copy the config** to `/etc/vtop/repair.yaml` and change these in the copy:
+    - its own `engine.name`, `engine.work_dir` and `engine.state_store`. We used a
+      new SQLite file, `sqlite:///var/lib/vtop-repair/state.db`; the directory must
+      exist.
+    - its own directory for `engine.ledger_digest_dir`, if that is set.
+    - `sources.kafka.consumer_group: vtop-repair`, and
+      `sources.kafka.auto_offset_reset: earliest`.
+    - `sources.kafka.topic_include_regex` for this topic alone (`^app-logs$`). Our
+      test had one topic.
+    - no `sources.file` and no `sources.syslog_spool`: started with `vtopctl run`,
+      the copy would archive them again, and delete files where
+      `delete_after_commit` is on.
+
+    Keep the bucket.
+
+4. **Set the new group's offsets before the engine's first run:** all partitions to
+   the end, then each partition with a hole to the start of its lowest hole. A
+   partition without an offset would be read as `auto_offset_reset` says.
+
+    ```bash
+    kafka-consumer-groups.sh --bootstrap-server kafka:9092 --group vtop-repair \
+      --topic app-logs --reset-offsets --to-latest --execute
+    kafka-consumer-groups.sh --bootstrap-server kafka:9092 --group vtop-repair \
+      --topic app-logs:0 --reset-offsets --to-offset 40842 --execute
+    ```
+
+5. **Run this again and again:**
+   `vtopctl process-once --source kafka --config /etc/vtop/repair.yaml`, until for
+   each repaired partition `CURRENT-OFFSET` of the new group is at or above the
+   second number of its last hole:
+   `kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group vtop-repair`.
+   Everything up to there is then archived. In our runs we went on until the lag was
+   0, with nothing being written to the topic. With a producer running, or with
+   transactions, the lag may never be 0 (not tested). One run reads at most
+   `batching.max_records` records of the topic (default 10,000), so a large topic
+   needs a loop; ours took 9 to 17 runs with 20,000. If it exits with an error, stop
+   and look at the error first.
+6. **Check it:** `vtopctl audit-coverage --config /etc/vtop/repair.yaml` must exit
+   0, and for each repaired partition print `ok` and a range that begins at the
+   offset you set and ends after its last hole. Then start the first engine again,
+   if you stopped it. **The audit of the first ledger still exits 1 and keeps naming
+   the hole.** Keep both outputs, and the repair ledger.
+
+**The price is duplicates.** Everything from the start of the lowest hole to the end
+of the partition is archived a second time, normally in other objects: about 160,000
+to 330,000 extra copies in runs of 375,000 records. Readers must drop the duplicates;
+each manifest names its object's partition and offsets. Where both engines cut the
+same batch, two manifests can name the same object, so do not delete objects as
+duplicates without checking that.
+
+**What was tested** ([run](https://github.com/allamiro/vtop-engine/actions/runs/51457518672)):
+13 runs in which v0.12.10's Kafka source had left holes, 6 with a SQLite ledger and 7
+with PostgreSQL. The repair closed all of them: its audit passed, and no record was
+missing from the bucket. (In one run all of the records, and in two runs a part, were
+in the bucket before the repair, in objects that no committed batch names.) The repair
+ledger was SQLite each time, one engine ran at a time, and there was no other load.
+The repair engine was the old one too. v0.12.11 differs from it only in how the Kafka
+source goes back after a failed batch, so by the code the steps are the same with it.
+
+### Read one hole only
+
+`FROM` is the first offset that is missing and `TO` the first one after the hole: the
+two numbers of the `hole` line, or `from_byte` and `to_byte` of the clock query. The
+first engine need not stop for this.
+
+1. Check that the topic still has `FROM`, as in step 2 above (not tested). If
+   retention has removed it, the second engine goes to the end of the partition and
+   reads nothing of the hole.
+2. Give the second engine a configuration of its own: another `engine.name`,
+   `engine.work_dir` and `engine.state_store` (a new SQLite file), and in
+   `sources.kafka` another `consumer_group`, a `topic_include_regex` for this topic
+   alone and `auto_offset_reset: latest`. No other source.
+3. Set that group's offset before its first start:
+   `kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset FROM --execute`.
+4. Run it until the group's committed offset for the partition
+   (`kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --describe`)
+   is `TO` or higher, then stop it for good. An engine commits an offset only once
+   the records below it are archived and verified. What it read from `TO` on is
+   archived twice.
+
+It works because an engine takes a partition's position from the ledger rows of its
+own `consumer_group`, and without any from the group's committed offset. The steps
+were [run](https://github.com/allamiro/vtop-engine/actions/runs/51199628808) against
+Kafka 3.7.2 and 4.4.0. The first engine's ledger was changed by hand so that it
+skipped 120 offsets; the second engine archived each of them once, and no record of
+the topic was missing.
 
 ## Stopping
 
@@ -314,7 +442,7 @@ epoch.
 **It prints `expires_at_ms=never`.** This is an *administrative lease*: an
 operator's program gave the range to this node, with no end. `vtopctl`
 has no command for that. The node does not lead again by itself, and no other
-replica may take over. This holds up to v0.12.10 and on `main`. It was read in
+replica may take over. This holds up to v0.12.11 and on `main`. It was read in
 the code, not run.
 
 - **Cause.** The restarted node reports its promotion a second time, metadata

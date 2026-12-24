@@ -81,6 +81,18 @@ either kind, count as that one stop. A signal that arrives during startup
 recovery is honoured before any processing starts. Give the engine's
 termination grace period enough time for one source pass plus one flush.
 
+## Checking the archive for holes
+
+```bash
+vtopctl audit-coverage --config /etc/vtop/config.yaml
+```
+
+It reads the ledger and the prune digests, takes no lock, and can run beside the
+engine. When it finds a hole it names it and exits 1. A `gap` line of a Kafka partition
+is no failure. The flags and what the audit can judge are in [Coverage audit](../operate/scrub-and-audit.md#coverage-audit).
+What to do about a `hole` of a Kafka partition is in
+[Troubleshooting](../operate/troubleshooting.md#kafka-records-that-are-missing-from-the-archive).
+
 ## PostgreSQL migrations
 
 PostgreSQL schema changes are never run by normal engine startup. Use a

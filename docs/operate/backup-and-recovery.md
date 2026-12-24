@@ -396,7 +396,7 @@ count and last link it prints: a chain cannot show rows removed from its end
 
 This section is about the cluster plane: the metadata nodes (`vtop-node meta`,
 or the metadata role of a `vtop-node node`) and the data nodes they serve. It
-holds for every release up to v0.12.10 and for `main`.
+holds for every release up to v0.12.11 and for `main`.
 
 !!! warning "Do not restore the metadata tier from a backup if anything else is possible"
     An older copy can lose acknowledged records, without an error. There is no
