@@ -1,0 +1,75 @@
+name: scratch pc
+on:
+  push:
+    branches: [recreated-proof]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:18
+        env: { POSTGRES_USER: vtop, POSTGRES_PASSWORD: vtop, POSTGRES_DB: vtop }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo fmt --all --check
+      - if: always()
+        run: cargo clippy --locked -p vtop-state -p vtop-adapters -p vtop-cli --all-targets -- -D warnings
+      - if: always()
+        run: cargo clippy --locked -p vtop-cli --no-default-features --features postgres --all-targets -- -D warnings
+      - if: always()
+        run: cargo build --locked -p vtop-cli --no-default-features --bin vtopctl && cargo clippy --locked -p vtop-cli --no-default-features --all-targets -- -D warnings
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p vtop-adapters -p vtop-state -p vtop-cli
+      - if: always()
+        env:
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U vtop -d vtop -c "create role vtop_runtime_test login password 'vtop-runtime-test'" || true
+          cargo test --locked -p vtop-state --features postgres,test-support --test pg_battery
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - if: always()
+        run: bash scripts/check-naming.sh && bash scripts/check-egress-claims.sh
+      - if: always()
+        run: docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 scripts/kafka-recreated-topic.sh
+      - if: always()
+        run: rm .github/workflows/scratch-pc.yml; docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667; python -m pip install -q --require-hashes -r docs/requirements.txt; python scripts/check-action-pins.py
+      - if: always()
+        run: python -m pip install -q --require-hashes -r docs/requirements.txt && python scripts/check-docs-yaml.py && python scripts/check-component-status.py && python scripts/check-config-reference.py && python scripts/check-release-versions.py && python scripts/check-threat-map.py && python scripts/check-release-gate.py && python scripts/check-format-registry.py --base origin/main && python scripts/check-surface-deprecations.py --base origin/main
+      - if: always()
+        run: mkdocs build --strict --site-dir /tmp/site
+      - if: always()
+        run: |
+          image=$(sed -n 's/^  PROMETHEUS_IMAGE: \([^ ]*\) .*/\1/p' .github/workflows/ci.yml)
+          diff -u observability/prometheus/vtop-rules.yaml helm/vtop/files/vtop-rules.yaml
+          docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$image" check rules vtop-rules.yaml
+          docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$image" test rules tests/vtop-rules.test.yaml
+          python -m pip install -q --require-hashes -r observability/prometheus/requirements.txt
+          python scripts/check-alert-runbooks.py
