@@ -329,8 +329,8 @@ pub struct SyslogSpoolSource {
     /// What is known of the spools whose cursors moved on to the ones that
     /// replaced them, the oldest first ([`Self::follow_rename`]).
     departed: VecDeque<Departed>,
-    /// The paths whose cursors have committed some of the inode; made when a
-    /// pass first asks, and dropped at the next.
+    /// The paths whose cursors have committed some of the inode; made when it
+    /// is first asked for, and dropped by a commit.
     holders: Option<HashMap<u64, Vec<String>>>,
 }
 
@@ -1680,7 +1680,6 @@ impl SourceAdapter for SyslogSpoolSource {
         _max_wait: Duration,
     ) -> Result<Vec<ReadResult>, VtopError> {
         let path = source.source_name.clone();
-        self.holders = None;
         let current = Self::stat_identity(&path);
         self.follow_rename(&path, current.as_ref().and_then(|current| current.inode));
         let start = self.cursors.entry(path.clone()).or_default().read_byte;
@@ -1757,7 +1756,6 @@ impl SourceAdapter for SyslogSpoolSource {
         let mut skipped: Vec<(usize, String, u64, SpoolSeen)> = Vec::new();
         // The file at the path of each skipped spool, for the check below.
         let mut unchanged: Vec<Waiting> = Vec::new();
-        self.holders = None;
         for (index, s) in sources.iter().enumerate() {
             let path = s.source_name.clone();
             // A directory that could not be listed is in the list for its
@@ -4921,6 +4919,88 @@ mod tests {
         }
     }
 
+    /// Two cursors knew the spool, each under a name it has no more. Only what
+    /// they know of the content that is in it now counts, and of two that do,
+    /// the lower committed point.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_known_under_two_names_goes_on_at_the_lower_proven_point() {
+        for rewritten in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            let (first, second, third) = (p("a.log"), p("b.log"), p("c.log"));
+            std::fs::write(&first, "one\n").unwrap();
+            let mut s = archived(&[&first]).await;
+            if rewritten {
+                std::fs::rename(&first, &second).unwrap();
+                std::fs::write(&second, "ONE\nTWO\n").unwrap();
+            } else {
+                std::fs::hard_link(&first, &second).unwrap();
+                append(&second, "two\n");
+            }
+            let reads = read_one(&mut s, &second).await;
+            commit(&mut s, &reads).await;
+            assert_eq!(s.cursors[&first].committed_byte, 4, "{rewritten}");
+            assert_eq!(s.cursors[&second].committed_byte, 8, "{rewritten}");
+            std::fs::rename(&second, &third).unwrap();
+            if !rewritten {
+                std::fs::remove_file(&first).unwrap();
+            }
+            append(&third, "three\n");
+            let want: &[&str] = if rewritten {
+                &["three"]
+            } else {
+                &["two", "three"]
+            };
+            assert_eq!(read_lines(&mut s, &third).await, want, "{rewritten}");
+        }
+    }
+
+    /// The page the last read ended at does not reach the committed point: it
+    /// proves nothing of what is between.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_below_the_committed_point_does_not_prove_a_renamed_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, rotated) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\n").unwrap();
+        let mut s = archived(&[&at]).await;
+        append(&at, "two\n");
+        s.cursors.get_mut(&at).unwrap().committed_byte = 8;
+        std::fs::rename(&at, &rotated).unwrap();
+        assert_eq!(read_lines(&mut s, &rotated).await, ["one", "two"]);
+    }
+
+    /// A spool that is back under its name and has a window to rebuild there
+    /// is read from its own committed point, not from the one above the
+    /// window that it reached under the other name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_window_to_rebuild_is_read_when_its_spool_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (at, aside) = (p("app.log"), p("app.log.1"));
+        std::fs::write(&at, "one\n").unwrap();
+        let mut s = archived(&[&at]).await;
+        append(&at, "two\n");
+        let window = read_one(&mut s, &at).await;
+        std::fs::rename(&at, &aside).unwrap();
+        let reads = read_one(&mut s, &aside).await;
+        commit(&mut s, &reads).await;
+        std::fs::rename(&aside, &at).unwrap();
+        append(&at, "three\n");
+        let range = ReplayRange {
+            start: window[0].progress_start.clone(),
+            end: window[0].progress_end.clone(),
+        };
+        assert_eq!(s.bound_replays(&[range]), [true]);
+        let reads = read_one(&mut s, &at).await;
+        let lines: Vec<_> = reads.iter().map(|r| r.records.len()).collect();
+        assert_eq!(lines, [1, 1], "the window as it was cut, and what follows");
+        assert_eq!(spool_lines(&reads), ["two", "three"]);
+    }
+
     /// A hard link beside the path is a source of its own (#378), and a copy
     /// (`copytruncate`) has another inode: both are read from byte 0, and the
     /// first path as before.
@@ -5026,6 +5106,7 @@ mod tests {
             .await;
             match read {
                 Ok(slice) => {
+                    let slice = slice.expect("no check to stop");
                     assert_eq!(slice.records.len(), 2, "the whole spool");
                     let (read, read_on) = s.apply_slice(&rotated, slice);
                     assert!(read.is_empty() && read_on, "{known_name}");
