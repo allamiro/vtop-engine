@@ -1,0 +1,25 @@
+name: scratch gap old release
+on:
+  push:
+    branches: [gap-old-release]
+permissions:
+  contents: read
+jobs:
+  released:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && cd old
+          for v in v0.12.12 v0.12.11; do
+            gh release download "$v" -R "$GITHUB_REPOSITORY" -p '*x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS && break
+          done
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar xzf ./*.tar.gz
+          bin="$PWD/$(find . -name vtopctl -type f | head -1)"; "$bin" --version
+          echo "RELEASED=$bin" >> "$GITHUB_ENV"
+      - run: bash scripts/kafka-broker.sh up apache/kafka:4.3.1 plain
+      - run: bash scripts/gap-old-release.sh "$RELEASED" failed
