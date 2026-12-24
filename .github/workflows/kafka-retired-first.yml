@@ -1,0 +1,159 @@
+name: recreated topic recovery proof
+on:
+  push:
+    branches: ['scratch/kafka-retired-first']
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+defaults:
+  run:
+    shell: bash
+jobs:
+  live:
+    name: ${{ matrix.code }} the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        code: [with, without]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install 1.100.1 --profile minimal -c clippy,rustfmt && rustup default 1.100.1
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - if: matrix.code == 'without'
+        run: |
+          git checkout HEAD^ -- crates/vtop-adapters/src crates/vtop-cli/src
+          # Put just the new coverage tests onto the baseline.
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          p = Path('crates/vtop-cli/src/coverage.rs')
+          tests = subprocess.check_output(['git', 'show', 'HEAD:' + str(p)], text=True)
+          start = tests.index('    /// A range that failed waits to be read again')
+          before = '    /// Read from its beginning, a recreated topic passes'
+          prefix = tests[start:tests.index(before)]
+          base = p.read_text()
+          assert base.count(before) == 1
+          p.write_text(base.replace(before, prefix + before))
+          PY
+          git diff --stat HEAD
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - name: Confirm three failures on the old adapter
+        if: matrix.code == 'without'
+        run: |
+          rc=0
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored --nocapture --test-threads 1 a_failed_range_of_a_recreated a_topic_recreated_while_a_failed a_topic_recreated_during_recovery_of_an_oversized > live.txt 2>&1 || rc=$?
+          cat live.txt
+          test "$rc" = 101
+          grep -F '0 passed; 3 failed' live.txt
+          grep -F 'the lost range is counted at once' live.txt
+          grep -F 'the replacement topic must not complete the oversized failed range' live.txt
+          grep -F 'records of the new topic complete no range of the old one' live.txt
+      - name: Confirm three audit failures and the unsupported digest claim on the old CLI
+        if: matrix.code == 'without'
+        run: |
+          rc=0
+          cargo test --locked -p vtop-cli --lib --test stable_object_keys --no-fail-fast -- a_failed_range_of_a_recreated_topic_is_lost a_recreated_topic_can_leave_a_failed_range a_retired_first_batch_is_lost_before_the_replacement_has_rows a_rebuild_with_no_digest > cli.txt 2>&1 || rc=$?
+          cat cli.txt
+          test "$rc" = 101
+          grep -E '^test .*a_failed_range_of_a_recreated_topic_is_lost.*FAILED' cli.txt
+          grep -E '^test .*a_recreated_topic_can_leave_a_failed_range.*FAILED' cli.txt
+          grep -E '^test .*a_retired_first_batch_is_lost_before_the_replacement_has_rows.*FAILED' cli.txt
+          grep -F 'retired partition missing' cli.txt
+          grep -E '^test .*a_rebuild_with_no_digest.*FAILED' cli.txt
+          grep -F 'rebuilt exactly as first cut' cli.txt
+      - name: Run three reproductions and the full Kafka suite
+        if: matrix.code == 'with'
+        run: |
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored --nocapture --test-threads 1 a_failed_range_of_a_recreated a_topic_recreated_while_a_failed a_topic_recreated_during_recovery_of_an_oversized | tee live.txt
+          grep -F '3 passed; 0 failed' live.txt
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+      - name: Check formatting, lints and tests
+        if: always() && matrix.code == 'with'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p vtop-adapters -p vtop-cli --features kafka --all-targets -- -D warnings
+          cargo test --locked -p vtop-adapters -p vtop-cli --features kafka --lib
+          cargo test --locked -p vtop-cli --test stable_object_keys
+  script:
+    needs: live
+    name: recreated topic, ${{ matrix.ledger }}, ${{ matrix.store }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {ledger: sqlite, store: localfs}
+          - {ledger: postgres, store: s3}
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env: { POSTGRES_USER: vtop, POSTGRES_PASSWORD: vtop, POSTGRES_DB: vtop }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo build --locked -p vtop-cli --bin vtopctl --features failpoints,postgres
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+      - if: matrix.store == 's3'
+        run: |
+          bash scripts/s3-lab.sh up versity
+          . docker/s3-servers/versity/server.env
+          { echo "RECREATED_S3_ENDPOINT=$VTOP_TEST_S3_ENDPOINT"; echo "AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID"; echo "AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY"; } >> "$GITHUB_ENV"
+      - name: an older release
+        if: matrix.ledger == 'sqlite'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && cd old
+          gh release download v0.12.12 -R "$GITHUB_REPOSITORY" -p '*x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar xzf ./*.tar.gz
+          echo "RECREATED_OLD_VTOPCTL=$PWD/$(find . -name vtopctl -type f | head -1)" >> "$GITHUB_ENV"
+      - name: with the change
+        env:
+          RECREATED_LEDGER: ${{ matrix.ledger }}
+          RECREATED_STORE: ${{ matrix.store }}
+          RECREATED_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash scripts/kafka-recreated-topic.sh target/debug/vtopctl
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recreated-${{ matrix.ledger }}
+          path: |
+            recreated-topic/**/*.log
+            recreated-topic/**/*.txt
+            recreated-old/**/*.log
