@@ -7362,20 +7362,24 @@ mod tests {
                 // The broker had said so when the pass began.
                 src.handed_back.get_mut(&tp("t", 0)).unwrap().ask_at = None;
             }
-            for _ in 0..5 {
+            for _ in 0..if asked_before { 30 } else { 5 } {
                 let wait = Duration::from_secs(1);
                 let report = src
                     .read_all_batch_candidates(std::slice::from_ref(&topic), 1000, 1 << 20, wait)
                     .await
                     .unwrap();
+                let productive = report.productive_ms;
                 for batch in report.outcomes.into_iter().flat_map(|o| o.result.unwrap()) {
                     let ProgressMarker::Kafka { partition, .. } = &batch.progress_start else {
                         panic!("{:?}", batch.progress_start);
                     };
                     *read.entry(*partition).or_default() += batch.records.len();
                 }
-                if src.assigned.contains(&tp("t", 0)) {
-                    break;
+                if asked_before {
+                    assert_eq!(productive, 0, "nothing was kept");
+                    if src.handed_back[&tp("t", 0)].ask_at.is_some() {
+                        break;
+                    }
                 }
             }
             let held = &src.handed_back[&tp("t", 0)];
