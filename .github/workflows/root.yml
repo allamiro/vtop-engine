@@ -1,0 +1,46 @@
+name: every-source table as root (throwaway)
+on:
+  push:
+    branches: ["scratch/owed-root"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  root:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo test -p vtop-cli --lib --no-run
+      - name: The table, as the runner's user
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --lib -- source_matrix --nocapture | tee /tmp/user.txt
+          ! grep "NOT RUN" /tmp/user.txt
+      - name: The table, as root
+        run: |
+          set -o pipefail
+          bin=$(cargo test -p vtop-cli --lib --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.executable != null and .profile.test) | .executable' | tail -1)
+          cd crates/vtop-cli
+          sudo -E env HOME=/root "$bin" source_matrix --nocapture | tee /tmp/root.txt
+          grep "NOT RUN" /tmp/root.txt
+      - run: cargo clippy -p vtop-cli --all-targets --locked -- -D warnings
