@@ -67,16 +67,19 @@ so that this fits in the memory the engine may use. The defaults multiply to
 spool source with lines of 201 bytes; shorter lines cost more memory per byte,
 and with both sources enabled the budget is double.
 
+Neither the file source, whole-file mode included, nor the spool source follows
+a file to a name that no pattern matches: what is unread of it by the rename is
+lost to the archive. **Have a pattern match the names your files are rotated
+to.** A file renamed to such a name goes on where the archive ends. A spool is
+read again from its start, and what was archived before is archived again.
+[Known limitations](limitations.md#known-limitations) has the details, and
+measured shares for spools.
+
 The spool source keeps no open file on a spool that is renamed away, so a pass
 over a backlog gives a turn first to the spools it has read before, and at
 least every second pass to one it has not read yet. The active spool goes
 ahead of the spools not read yet once it has been read itself; at a first
-start on a backlog it waits for its turn like any other. What is unread of a spool is lost to the archive when
-it is renamed to a name no pattern matches; renamed to a name a pattern does
-match, the spool is read again from its start, and what was archived before is
-archived again. Neither is free:
-[Known limitations](limitations.md#known-limitations) has measured shares of
-both, and what v0.12.10 changed.
+start on a backlog it waits for its turn like any other.
 
 ### What a start archives at once
 
@@ -120,18 +123,22 @@ Stopped by a signal, it keeps what it has committed, and the next run goes on
 from there. To drain, run it until it prints `no records available`, or use
 `vtopctl run`.
 
-Do not run a large `process-once` over files that are being rotated. Over a
-backlog of several passes the last files are read long after the run listed
-them, and a file renamed by then to a name that no pattern matches is not
-archived. Stop the writers first, or rotate to names that the patterns match:
-such a file is read under its new name, by this run or the next. The same holds
-for `vtopctl run` while it works off a backlog.
+Rotate to names that the patterns match: such a file is read under its new name,
+by this run or the next. With any other name, what was written to a file between
+the last run and the rename is not archived, however small the run is, and the
+log does not say that lines are missing. A large backlog adds to this. Over
+several passes the last files are read long after the run listed them, and a
+file renamed by then to a name that no pattern matches is not archived either.
+So do not run a large `process-once` over files that are being rotated, unless
+the patterns match the new names or the writers are stopped. The same holds for
+`vtopctl run` while it works off a backlog.
 
-Both check for it. When a file left for a later pass has been replaced or cut
-short by its turn, what is at the path now is read. The file that was there is
-looked for by its inode among everything the patterns match. If it is not
-found, the log names the path at WARN with that inode (`changed before its turn
-to be read`), and `process-once` counts it as a source that could not be read.
+Both check the files of a backlog for this. When a file left for a later pass
+has been replaced or cut short by its turn, what is at the path now is read. The
+file that was there is looked for by its inode among everything the patterns
+match. If it is not found, the log names the path at WARN with that inode
+(`changed before its turn to be read`), and `process-once` counts it as a source
+that could not be read.
 To find the file, search for the inode (`find DIR -inum N`), and add a pattern
 that matches its new name. In one pass 100 such files are named at WARN and the
 rest at DEBUG. When nothing is at the path any more, `process-once` counts it

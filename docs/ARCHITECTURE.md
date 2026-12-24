@@ -763,9 +763,13 @@ Limits, stated plainly:
   process holds the file, the rename fails) is said once, then at debug.
 
 - The **unread tail of a rotated-away file** is not read through the old path.
-  If the rotated name (`app.log.1`) also matches a configured pattern, it is
-  discovered as a source of its own. What it is read from depends on when the
-  rotation happened:
+  If no pattern matches the rotated name, the tail is not read at all and is not
+  in the archive. This holds for file, whole-file and syslog-spool sources, and
+  the WARN `file replaced` does not say it. The one exception is a failed range of
+  the file source, at the end of this list. If the rotated name (`app.log.1`) also
+  matches a configured pattern, it is discovered as a source of its own. A spool
+  is then read from byte 0. What a file is read from depends on when the rotation
+  happened:
   - **While the engine was stopped, by rename (#748).** At startup, after
     every path's own seed, a matched file whose path's seed does not name its
     inode is resumed at the end of a committed row of *another* path. That
