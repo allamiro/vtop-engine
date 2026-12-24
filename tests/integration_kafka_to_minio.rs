@@ -2329,6 +2329,119 @@ async fn a_topic_recreated_under_a_running_engine_is_read_from_its_beginning() {
     );
 }
 
+/// #727: a batch failed and its range waits to be read again when the topic is
+/// deleted and created again. The range is lost with its topic. The engine
+/// believed the id it held for up to a minute, so it read those offsets of the
+/// new topic, committed them as the failed range, and named no loss; the audit
+/// then found the old topic whole. It must count the range and archive nothing
+/// of the new topic under the old id.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_failed_range_of_a_recreated_topic_is_counted_and_not_read_from_the_new_one() {
+    let topic = fresh_topic_name("recreated_failed");
+    let old = create_topic_of(&topic, 1).await;
+    fill(&topic, &[10]);
+    let old_id = id_of(&topic).await;
+    let group = unique_group("recreated-failed");
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+    let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+    let (start, end, _) = fail_first_window(&mut engine, &mock).await;
+    assert_eq!((start, end), (0, 9), "precondition");
+    let refused = || {
+        vtop_core::telemetry::init()
+            .unwrap()
+            .source_replay_refused_total
+            .with_label_values(&["default", "kafka"])
+            .get()
+    };
+    let before = refused();
+
+    let _new = recreate_topic(&topic, old, &[30]).await;
+    let new_id = id_of(&topic).await;
+    // One pass is enough to know.
+    if let Err(e) = engine.process_once(SOURCE).await {
+        eprintln!("a pass failed: {e}");
+    }
+    assert!(refused() > before, "the lost range is counted at once");
+    archive_all_of(&mut engine, &new_id, &[30]).await;
+    let of_old = archived_of(&engine, &old_id).await;
+    assert!(
+        of_old.is_empty(),
+        "committed as the old topic's: {of_old:?}"
+    );
+    let archived = archived_of(&engine, &new_id).await;
+    assert!(archived[&0].values().all(|&n| n == 1), "{archived:?}");
+}
+
+/// #727: the same, with the topic recreated after the first half of the failed
+/// range was read again. The broker had said then that the topic is the same
+/// one, so only a question after the read can tell.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_topic_recreated_while_a_failed_range_is_read_again_does_not_complete_it() {
+    let topic = fresh_topic_name("recreated_reread");
+    let old = create_topic_of(&topic, 1).await;
+    fill(&topic, &[20]);
+    let group = unique_group("recreated-reread");
+    let mut adapter =
+        KafkaSource::new(kafka_cfg(&bootstrap(), &group), TelemetryFormat::Cef).unwrap();
+    let source = [kafka_source(&topic)];
+
+    /// The next records read: their markers, or `None` after two minutes.
+    async fn next(
+        adapter: &mut KafkaSource,
+        source: &[DiscoveredSource],
+        max_records: usize,
+    ) -> Option<(ProgressMarker, ProgressMarker)> {
+        capture_adapter_warnings();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            let wait = std::time::Duration::from_secs(1);
+            let report = adapter
+                .read_all_batch_candidates(source, max_records, 1 << 20, wait)
+                .await;
+            let reads = match report {
+                Ok(report) => report.outcomes.into_iter().filter_map(|o| o.result.ok()),
+                Err(e) => {
+                    eprintln!("a pass failed: {e}");
+                    continue;
+                }
+            };
+            if let Some(read) = reads.flatten().find(|read| !read.records.is_empty()) {
+                return Some((read.progress_start, read.progress_end));
+            }
+        }
+        None
+    }
+    let of = |marker: &ProgressMarker| match marker {
+        ProgressMarker::Kafka {
+            end_offset,
+            topic_id,
+            ..
+        } => (*end_offset, topic_id.clone().expect("the broker gives ids")),
+        other => panic!("{other:?}"),
+    };
+
+    let (start, end) = next(&mut adapter, &source, 1000).await.expect("records");
+    let (last, old_id) = of(&end);
+    assert_eq!((of(&start).0, last), (0, 19), "precondition");
+    adapter.replay_from_marker(&start).await.unwrap();
+    let range = vtop_adapters::ReplayRange { start, end };
+    assert_eq!(adapter.bound_replays(&[range]), vec![true]);
+    let (start, end) = next(&mut adapter, &source, 10).await.expect("the range");
+    assert_eq!((of(&start), of(&end)), ((0, old_id.clone()), (9, old_id)));
+
+    let _new = recreate_topic(&topic, old, &[30]).await;
+    let new_id = id_of(&topic).await;
+    let (start, end) = next(&mut adapter, &source, 10).await.expect("records");
+    assert_eq!(
+        (of(&start), of(&end)),
+        ((0, new_id.clone()), (9, new_id)),
+        "records of the new topic complete no range of the old one"
+    );
+}
+
 /// #727: the same while the engine is stopped, with more partitions than
 /// before, with fewer, and with each `auto.offset.reset`. The group's offset
 /// is the old log's (20), so a start that followed it skipped the new log's

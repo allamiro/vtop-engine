@@ -7261,6 +7261,131 @@ mod tests {
         }
     }
 
+    /// Whether a range handed back may be read again is decided by the id the
+    /// broker gives now. No answer, no id and the id of an older topic are not
+    /// the range's: they are asked for again later. A new one is, at once.
+    #[tokio::test]
+    async fn a_range_handed_back_is_read_only_under_the_id_it_was_read_under() {
+        let given = |id: Option<&str>| Ok(HashMap::from([("t".into(), id.map(str::to_owned))]));
+        type Answer = Result<HashMap<String, Option<String>>, String>;
+        let cases: [(&str, Answer, Option<Duration>); 6] = [
+            ("the same", given(Some("inc-2")), None),
+            ("another", given(Some("inc-3")), Some(Duration::ZERO)),
+            ("an older one", given(Some("inc-1")), Some(TOPIC_ID_RETRY)),
+            ("no id", given(None), Some(TOPIC_ID_RETRY)),
+            ("no such topic", Ok(HashMap::new()), Some(TOPIC_ID_RETRY)),
+            ("no answer", Err("timed out".into()), Some(TOPIC_ID_RETRY)),
+        ];
+        for (what, answers, wait) in cases {
+            let mut src = source_of_a_recreated_topic();
+            let retired = src.topic_ids.retired.entry("t".into()).or_default();
+            retired.insert("inc-1".into());
+            src.start_at_beginning(&tp("t", 0), 0);
+            let range = offsets_of(Some("inc-2"), 5, 5);
+            src.replay_from_marker(&range).await.unwrap();
+            let before = Instant::now();
+            assert!(src.handed_back[&tp("t", 0)].ask_at.unwrap() <= before);
+            src.judge_handed_back(&["other".into()], &answers);
+            assert!(src.handed_back[&tp("t", 0)].ask_at.unwrap() <= before);
+            src.judge_handed_back(&["t".into()], &answers);
+            let after = Instant::now();
+            match (src.handed_back[&tp("t", 0)].ask_at, wait) {
+                (None, None) => {}
+                (Some(at), Some(wait)) => {
+                    assert!(before + wait <= at && at <= after + wait, "{what}");
+                }
+                (at, _) => panic!("{what}: {at:?}"),
+            }
+        }
+    }
+
+    /// Everything read before the hand-back is to be read again, and what the
+    /// engine bounds; a range that waits is not forgotten for a later one. A
+    /// topic known to be another one drops them all.
+    #[tokio::test]
+    async fn a_partition_is_asked_about_until_all_that_was_handed_back_is_read_again() {
+        let mut src = source_of_a_recreated_topic();
+        src.start_at_beginning(&tp("t", 0), 0);
+        src.cursors.get_mut(&tp("t", 0)).unwrap().last_read_offset = Some(29);
+        let of = |start, end| offsets_of(Some("inc-2"), start, end);
+        src.replay_from_marker(&of(10, 10)).await.unwrap();
+        assert_eq!(src.handed_back[&tp("t", 0)].through, 29);
+        src.replay_from_marker(&of(5, 5)).await.unwrap();
+        assert_eq!(src.handed_back[&tp("t", 0)].through, 29);
+        let window = crate::base::ReplayRange {
+            start: of(20, 20),
+            end: of(20, 39),
+        };
+        assert_eq!(src.bound_replays(&[window]), vec![true]);
+        assert_eq!(src.handed_back[&tp("t", 0)].through, 39);
+
+        let now = Instant::now();
+        let new = HashMap::from([("t".into(), Some("inc-3".to_owned()))]);
+        src.take_topic_ids(&["t".into()], new, now);
+        assert!(src.handed_back.is_empty());
+    }
+
+    /// With a broker that gives no topic ids (librdkafka's mock), a range that
+    /// was read under one is not read: neither when the broker has not said
+    /// yet that the topic is the same, nor kept when it stops saying so after
+    /// the read. The other partition is read, and the range stays to be read.
+    #[tokio::test]
+    async fn a_range_handed_back_is_not_kept_without_the_topics_id() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("t", 2, 1).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+        for i in 0..100 {
+            let record = BaseRecord::<(), str>::to("t").partition(i % 2);
+            producer.send(record.payload("x")).unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        src.topic_ids.ids.insert("t".into(), Some("inc-1".into()));
+        src.topic_ids.asked = Some(Instant::now());
+        for partition in 0..2 {
+            src.start_at_beginning(&tp("t", partition), 0);
+        }
+        let range = offsets_of(Some("inc-1"), 10, 10);
+        src.replay_from_marker(&range).await.unwrap();
+        let topic = DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: "t".into(),
+            format: TelemetryFormat::Raw,
+        };
+        let mut read = BTreeMap::<i32, usize>::new();
+        for asked_before in [false, true] {
+            if asked_before {
+                // The broker had said so when the pass began.
+                src.handed_back.get_mut(&tp("t", 0)).unwrap().ask_at = None;
+            }
+            for _ in 0..5 {
+                let wait = Duration::from_secs(1);
+                let report = src
+                    .read_all_batch_candidates(std::slice::from_ref(&topic), 1000, 1 << 20, wait)
+                    .await
+                    .unwrap();
+                for batch in report.outcomes.into_iter().flat_map(|o| o.result.unwrap()) {
+                    let ProgressMarker::Kafka { partition, .. } = &batch.progress_start else {
+                        panic!("{:?}", batch.progress_start);
+                    };
+                    *read.entry(*partition).or_default() += batch.records.len();
+                }
+                if src.assigned.contains(&tp("t", 0)) {
+                    break;
+                }
+            }
+            let held = &src.handed_back[&tp("t", 0)];
+            assert!(held.ask_at.is_some_and(|at| at > Instant::now()));
+            assert_eq!(src.assigned.contains(&tp("t", 0)), asked_before);
+            assert_eq!(src.position(&tp("t", 0)), Some(10));
+        }
+        assert_eq!(read, BTreeMap::from([(1, 50)]));
+    }
+
     /// Three partitions wait for their logs to be asked: one's leader answers,
     /// one has no leader, one's leader does not answer. The first is read at
     /// once. The others are left out, with the time they have waited, and read
