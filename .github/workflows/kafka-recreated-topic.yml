@@ -47,14 +47,18 @@ jobs:
           - {ledger: postgres, store: s3}
     services:
       postgres:
-        image: postgres:18
+        # The major 18 image postgres-matrix.yml pins, by the same digest.
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
         env:
           POSTGRES_USER: vtop
           POSTGRES_PASSWORD: vtop
           POSTGRES_DB: vtop
         ports: ["5432:5432"]
+        # Over TCP: over the unix socket the image's temporary first server
+        # would answer too.
         options: >-
-          --health-cmd pg_isready --health-interval 5s
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 5s
           --health-timeout 5s --health-retries 10
     env:
       # The newest line the kafka matrix pins, by the same digest.

@@ -140,8 +140,11 @@ jobs:
           POSTGRES_DB: vtop
         ports:
           - 5432:5432
+        # Asked over TCP: the image first runs a temporary server for its init
+        # scripts, on the unix socket only, and stops it again. Over the socket
+        # that server would answer "ready" too.
         options: >-
-          --health-cmd "pg_isready -U vtop"
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
