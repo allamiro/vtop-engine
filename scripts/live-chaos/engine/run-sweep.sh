@@ -12,6 +12,27 @@
 # directory is full, while it runs towards that line (ENGINE_SWEEP_FAULT).
 # Nothing else fails.
 #
+# ENGINE_SWEEP_FAULT=ordered_outage is another sweep over the same harness and
+# the same invariants. The legs above keep one batch in flight, so no two
+# batches of one unit (a partition, a file) can fail together there, and the
+# Kafka loss that #1175 fixed passed them for as long as it shipped. Here the
+# engine runs at its default width (batching.max_concurrent_batches is left
+# out: 8), two batches of one unit are on the wire when the store goes away,
+# and outage-proxy.py, in front of the store, fails them in the order the
+# round names, the second only after the engine has handed the first back.
+# A round is ORDER-KILL:
+#   ORDER  upper_first | lower_first: the batch that fails first
+#   KILL   none        the store comes back to the same process
+#          in_outage   SIGKILL once both have failed, the store still away
+#          a failpoint, one after an object is stored: the kill lands in the
+#                      first batch to reach it after the outage, or in the
+#                      second (kill_pass says which, and why)
+# A round proves from the store's and the engine's own records that it reached
+# that shape (sweep_checks.py ordered-failures), and one whose kill must come
+# after a commit proves that from the ledger (sweep_checks.py kill-position).
+# One that did not has shown nothing: it says NO RESULT, the other rounds still
+# run, and the run exits 3.
+#
 # Invariants, checked for every point:
 #   safety   the commit rule: the source's committed position never passes
 #            the end of the highest range the ledger records as VERIFIED, and
@@ -63,10 +84,16 @@
 # Knobs (validated below):
 #   ENGINE_SWEEP_POINTS       `all` (default: every point the binary lists,
 #                             and the run fails if one was not run) or a
-#                             comma-separated subset
+#                             comma-separated subset. For ordered_outage the
+#                             entries are rounds, `upper_first-none`, and
+#                             `all` is both orders with each kill in
+#                             ORDERED_KILLS
 #   ENGINE_SWEEP_BACKEND      `sqlite` (default) or `postgres`
-#   ENGINE_SWEEP_SOURCE       `kafka` (default), `file` or `syslog_spool` (a
-#                             spool file, read by the spool source)
+#   ENGINE_SWEEP_SOURCE       `kafka` (default), `file`, `whole_file` (the
+#                             file source with sources.file.whole_file: a read
+#                             is one record; ordered_outage only) or
+#                             `syslog_spool` (a spool file, read by the spool
+#                             source)
 #   ENGINE_SWEEP_FAULT        `none` (default), `store_outage` (MinIO is
 #                             stopped while the engine runs towards the
 #                             failpoint, for ENGINE_SWEEP_FAULT_SECONDS, then
@@ -76,11 +103,13 @@
 #                             kill takes the engine's host, so its work
 #                             directory is deleted and a standby with a new
 #                             one recovers; needs the PostgreSQL ledger and
-#                             the Kafka source)
+#                             the Kafka source) or `ordered_outage` (above;
+#                             needs a free local port)
 #   ENGINE_SWEEP_FAULT_SECONDS how long the fault holds (default 12; a
 #                             point reached sooner is killed with the fault
 #                             still on)
-#   ENGINE_SWEEP_RECORDS      records produced (default 50)
+#   ENGINE_SWEEP_RECORDS      records produced (default 50; ordered_outage
+#                             writes four batches whatever this says)
 #   ENGINE_SWEEP_BATCH_RECORDS records per batch (default 20)
 #   ENGINE_SWEEP_POINT_TIMEOUT_SECONDS bound on each wait (default 90)
 #   ENGINE_SWEEP_KAFKA_BOOTSTRAP  the broker as the engine sees it
@@ -143,10 +172,19 @@ require_integer_in_range ENGINE_SWEEP_POINT_TIMEOUT_SECONDS "$POINT_TIMEOUT" 5 3
 require_integer_in_range ENGINE_SWEEP_FAULT_SECONDS "$FAULT_SECONDS" 3 600
 [[ "$BACKEND" == "sqlite" || "$BACKEND" == "postgres" ]] \
   || fail "ENGINE_SWEEP_BACKEND must be sqlite or postgres, got '$BACKEND'"
-[[ "$SOURCE" == "kafka" || "$SOURCE" == "file" || "$SOURCE" == "syslog_spool" ]] \
-  || fail "ENGINE_SWEEP_SOURCE must be kafka, file or syslog_spool, got '$SOURCE'"
-[[ "$FAULT" == "none" || "$FAULT" == "store_outage" || "$FAULT" == "enospc" || "$FAULT" == "host_loss" ]] \
-  || fail "ENGINE_SWEEP_FAULT must be none, store_outage, enospc or host_loss, got '$FAULT'"
+[[ "$SOURCE" == "kafka" || "$SOURCE" == "file" || "$SOURCE" == "whole_file" || "$SOURCE" == "syslog_spool" ]] \
+  || fail "ENGINE_SWEEP_SOURCE must be kafka, file, whole_file or syslog_spool, got '$SOURCE'"
+[[ "$FAULT" == "none" || "$FAULT" == "store_outage" || "$FAULT" == "enospc" || "$FAULT" == "host_loss" \
+  || "$FAULT" == "ordered_outage" ]] \
+  || fail "ENGINE_SWEEP_FAULT must be none, store_outage, enospc, host_loss or ordered_outage, got '$FAULT'"
+# The source as the ledger and the markers name it: reading files whole is a
+# mode of the file source.
+SOURCE_TYPE="$SOURCE"
+if [[ "$SOURCE" == "whole_file" ]]; then
+  [[ "$FAULT" == "ordered_outage" ]] \
+    || fail "ENGINE_SWEEP_SOURCE=whole_file runs with ENGINE_SWEEP_FAULT=ordered_outage only: the other legs expect batches of ENGINE_SWEEP_BATCH_RECORDS lines"
+  SOURCE_TYPE="file"
+fi
 # Losing the engine's host loses everything on it: a ledger, a source or a
 # store on the host would go with it, and there would be nothing to recover
 # onto. So the host-loss leg is the topology #739 supports: the ledger in
@@ -160,7 +198,7 @@ fi
   || fail "ENGINE_SWEEP_PG_USER, _PG_PASSWORD or _PG_HOSTPORT is not a plain name, password or host:port"
 [[ "$BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] \
   || fail "ENGINE_SWEEP_BUCKET is not a valid bucket name: '$BUCKET'"
-[[ "$POINTS_KNOB" =~ ^[a-z_,]+$ ]] \
+[[ "$POINTS_KNOB" =~ ^[a-z_,-]+$ ]] \
   || fail "ENGINE_SWEEP_POINTS must be 'all' or comma-separated point names, got '$POINTS_KNOB'"
 for tool in docker python3 timeout tar; do
   require_command "$tool" "The engine sweep needs $tool on PATH."
@@ -258,15 +296,57 @@ $(tail -n 5 "$probe/out.log")"
 mapfile -t LISTED < "$WORKDIR/listed-points"
 log "the binary lists ${#LISTED[@]} failpoints"
 
+# The kills of an ordered_outage round. A failpoint before an object is stored
+# would fire while the two batches are being built, before the outage.
+ORDERED_KILLS=(none in_outage after_object_put_before_ledger after_manifest_put_before_ledger
+  before_source_commit after_source_commit_before_ledger after_ledger_source_committed)
+if [[ "$FAULT" == "ordered_outage" ]]; then
+  LISTED=()
+  for order in upper_first lower_first; do
+    for kill in "${ORDERED_KILLS[@]}"; do
+      [[ "$kill" == "none" || "$kill" == "in_outage" ]] || grep -qx "$kill" "$WORKDIR/listed-points" \
+        || fail "the binary does not list the failpoint '$kill': $(tr '\n' ' ' < "$WORKDIR/listed-points")"
+      LISTED+=("$order-$kill")
+    done
+  done
+  printf '%s\n' "${LISTED[@]}" > "$WORKDIR/listed-points"
+fi
+
 if [[ "$POINTS_KNOB" == "all" ]]; then
   SELECTED=("${LISTED[@]}")
 else
   IFS=',' read -r -a SELECTED <<< "$POINTS_KNOB"
   for p in "${SELECTED[@]}"; do
     grep -qx "$p" "$WORKDIR/listed-points" \
-      || fail "ENGINE_SWEEP_POINTS names '$p', which the binary does not list: $(tr '\n' ' ' < "$WORKDIR/listed-points")"
+      || fail "ENGINE_SWEEP_POINTS names '$p', which this sweep does not have: $(tr '\n' ' ' < "$WORKDIR/listed-points")"
   done
 fi
+
+# kill_pass <round> — at which pass through its failpoint the engine is killed.
+# The batch before the outage is the first. The second is the first batch after
+# it: the ledger then holds no commit from after the outage, so a restart reads
+# every failed range again, also one the running engine had skipped for good.
+# The third, at the two points beside a source commit, comes when the ledger
+# holds a commit above such a range, and a restart retires the range as
+# superseded: the loss is final. The lower batch must fail last for a range to
+# be skipped, so only upper_first has it. A whole file is left at the second:
+# one re-read can take in both ranges, and a third commit is then not certain.
+# after_ledger_source_committed needs no third pass: at the second the ledger
+# has just recorded the first commit after the outage, whatever the source.
+kill_pass() {
+  case "$SOURCE/$1" in
+    whole_file/*) echo 2 ;;
+    */upper_first-before_source_commit | */upper_first-after_source_commit_before_ledger) echo 3 ;;
+    *) echo 2 ;;
+  esac
+}
+
+# after_a_commit <round> — whether its kill must find a commit from after the
+# outage in the ledger: without one the round cannot show a skipped range.
+after_a_commit() {
+  [[ "$1" == upper_first-* && "$1" != *-none && "$1" != *-in_outage ]] || return 1
+  [[ "$1" == *-after_ledger_source_committed || "$(kill_pass "$1")" == 3 ]]
+}
 
 # Points before any object of the batch is in the store: a replay rebuilds
 # the batch from the source, and no copy of its records is in the store yet.
@@ -274,13 +354,32 @@ NO_DUPLICATE_POINTS=" before_insert after_insert before_ledger_sealed after_ledg
 before_ledger_compressed after_ledger_compressed before_ledger_checksummed \
 after_ledger_checksummed mid_object_put "
 allowed_duplicates() { # <point> -> the most extra copies the docs allow
+  if [[ "$FAULT" == "ordered_outage" ]]; then
+    # Without a kill nothing is archived twice, but for one case: the re-read
+    # of a whole file is not cut where a recorded window started, so when the
+    # lower range goes back while the upper one's new upload waits, the upper
+    # one is archived by both. For the same reason a kill can leave each of
+    # the three uncommitted batches of a whole file to be archived again in
+    # another cut. Lines and offsets are rebuilt as they were cut, so for them
+    # the bound after a kill is the other legs': one batch.
+    case "$SOURCE/$1" in
+      whole_file/upper_first-none) echo "$BATCH_RECORDS" ;;
+      */*-none) echo 0 ;;
+      whole_file/*) echo $((3 * BATCH_RECORDS)) ;;
+      *) echo "$BATCH_RECORDS" ;;
+    esac
+    return
+  fi
   if [[ "$NO_DUPLICATE_POINTS" == *" $1 "* ]]; then echo 0; else echo "$BATCH_RECORDS"; fi
 }
 
 # ---------------------------------------------------------------------------
 # Seed the source once. Records are numbered, so a hole names the record.
 # ---------------------------------------------------------------------------
-if [[ "$SOURCE" == "kafka" ]]; then
+if [[ "$FAULT" == "ordered_outage" ]]; then
+  RECORDS=$((4 * BATCH_RECORDS)) # one batch before the outage, two in it, one after
+  log "each round writes its own source, a batch of $BATCH_RECORDS records at a time; bucket $BUCKET at $S3_ENDPOINT"
+elif [[ "$SOURCE" == "kafka" ]]; then
   kafka_tool kafka-topics.sh --create --if-not-exists --topic "$TOPIC" \
     --partitions 1 --replication-factor 1 > /dev/null
   for ((i = 0; i < RECORDS; i++)); do
@@ -301,7 +400,13 @@ fi
 log "ledger: $BACKEND; fault: $FAULT"
 
 emit_engine_config() { # <dir> <group> <prefix> <point> <state-store>
-  local dir="$1" group="$2" prefix="$3" point="$4" state_store="$5" multipart="" source_block=""
+  local dir="$1" group="$2" prefix="$3" point="$4" state_store="$5" multipart="" source_block="" width_block
+  # One batch in flight, so the batch a kill interrupts is the only one whose
+  # records can be archived twice.
+  width_block="  max_concurrent_batches: 1"
+  if [[ "$FAULT" == "ordered_outage" ]]; then
+    width_block="  # max_concurrent_batches is left out: the default width"
+  fi
   # The point inside a multipart upload needs one: a one-byte threshold
   # sends every object as a multipart upload (one part at this size).
   if [[ "$point" == "mid_object_put" ]]; then
@@ -318,9 +423,13 @@ emit_engine_config() { # <dir> <group> <prefix> <point> <state-store>
   else
     # A spool file is read as a file is, a line per record, by the spool
     # source's own adapter: its cursor, markers and replay.
-    source_block="  $SOURCE:
+    source_block="  $SOURCE_TYPE:
     enabled: true
     paths: [\"$INPUT\"]"
+    if [[ "$SOURCE" == "whole_file" ]]; then
+      source_block+="
+    whole_file: true"
+    fi
   fi
   cat > "$dir/config.yaml" <<EOF
 engine:
@@ -335,9 +444,7 @@ batching:
   max_batch_age_seconds: 2
   source_poll_wait_ms: 250
   idle_poll_interval_ms: 500
-  # One batch in flight, so the batch a kill interrupts is the only one
-  # whose records can be archived twice.
-  max_concurrent_batches: 1
+$width_block
 compression:
   type: gzip
   level: 1
@@ -401,12 +508,12 @@ POINT_DB="" # the PostgreSQL database of the point being run
 ledger_json() { # <dir> <group>
   local dir="$1" group="$2" rows
   local -a src
-  if [[ "$SOURCE" == "kafka" ]]; then src=(kafka "$TOPIC" 0 "$group"); else src=("$SOURCE" "$INPUT"); fi
+  if [[ "$SOURCE" == "kafka" ]]; then src=(kafka "$TOPIC" 0 "$group"); else src=("$SOURCE_TYPE" "$INPUT"); fi
   if [[ "$BACKEND" == "sqlite" ]]; then
     python3 "$CHECKS" ledger --sqlite "$dir/state.db" "${src[@]}"
     return
   fi
-  rows="$(pg_psql "$POINT_DB" "SELECT COALESCE(json_agg(t ORDER BY t.created_at, t.batch_id), '[]'::json) FROM (SELECT batch_id, state, progress_end_json, verification_class, object_uri, manifest_uri, created_at FROM batches WHERE source_type = '$SOURCE') t" 2>&1)" \
+  rows="$(pg_psql "$POINT_DB" "SELECT COALESCE(json_agg(t ORDER BY t.created_at, t.batch_id), '[]'::json) FROM (SELECT batch_id, state, progress_end_json, verification_class, object_uri, manifest_uri, created_at FROM batches WHERE source_type = '$SOURCE_TYPE') t" 2>&1)" \
     || { echo "could not read the PostgreSQL ledger $POINT_DB: $rows" >&2; return 1; }
   python3 "$CHECKS" ledger --rows-json "${src[@]}" <<< "$rows"
 }
@@ -418,7 +525,7 @@ ledger_cursor() {
 }
 
 check_commit_rule() { # <point> <dir> <group> <when>
-  local point="$1" dir="$2" group="$3" when="$4" committed="" ledger
+  local point="$1" dir="$2" group="$3" when="$4" committed="" ledger failpoint
   # The broker's offset first, then the ledger: the engine is stopped, so
   # neither moves, and a failed read stops the point.
   if [[ "$SOURCE" == "kafka" ]]; then
@@ -429,10 +536,13 @@ check_commit_rule() { # <point> <dir> <group> <when>
     || fail "$point ($when): the ledger was not read: $(cat "$dir/ledger-query.err")"
   [[ "$SOURCE" == "kafka" ]] || committed="$(ledger_cursor "$ledger")"
   printf '%s %s committed=%s ledger=%s\n' "$when" "$point" "$committed" "$ledger" >> "$dir/commit-rule.log"
-  python3 "$CHECKS" commit-rule "$committed" "$ledger" "$point" "$when" "$SOURCE" >> "$dir/commit-rule.log" 2>&1 \
+  python3 "$CHECKS" commit-rule "$committed" "$ledger" "$point" "$when" "$SOURCE_TYPE" >> "$dir/commit-rule.log" 2>&1 \
     || fail "$(tail -n 1 "$dir/commit-rule.log")"
-  if [[ "$when" == "at the kill" ]]; then
-    python3 "$CHECKS" kill-state "$point" "$ledger" >> "$dir/commit-rule.log" 2>&1 \
+  # A round of an ordered outage is named ORDER-KILL; a kill of the harness's
+  # own, in the outage, is at no failpoint and has no state to be in.
+  failpoint="${point#*-}"
+  if [[ "$when" == "at the kill" && "$failpoint" != "in_outage" ]]; then
+    python3 "$CHECKS" kill-state "$failpoint" "$ledger" >> "$dir/commit-rule.log" 2>&1 \
       || fail "$(tail -n 1 "$dir/commit-rule.log")"
   fi
 }
@@ -469,6 +579,8 @@ drained() { # <dir> <group> — succeeds once every record is committed
   echo "committed=$committed of $want; ledger=$ledger"
   return 1
 }
+
+drained_quietly() { drained "$@" > /dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------
 # Faults: on while the engine runs armed towards its failpoint, off before
@@ -546,20 +658,150 @@ $(tail -n 10 "$logfile")"
   fi
 }
 
-declare -a SUMMARY=()
+# ---------------------------------------------------------------------------
+# ordered_outage: two batches of one unit fail in an order the round names.
+# ---------------------------------------------------------------------------
+OUTAGE="$WORKDIR/outage" # the proxy's control file and events
+if [[ "$FAULT" == "ordered_outage" ]]; then
+  STORE_ENDPOINT="$S3_ENDPOINT"
+  [[ "$STORE_ENDPOINT" =~ ^http://([A-Za-z0-9.-]+:[0-9]+)$ ]] \
+    || fail "ENGINE_SWEEP_FAULT=ordered_outage needs ENGINE_SWEEP_S3_ENDPOINT as http://host:port, got '$STORE_ENDPOINT'"
+  store_hostport="${BASH_REMATCH[1]}"
+  mkdir -p "$OUTAGE"
+  echo pass > "$OUTAGE/control"
+  : > "$OUTAGE/events"
+  proxy_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+  python3 "$SCRIPT_DIR/engine/outage-proxy.py" "$proxy_port" "$store_hostport" \
+    "$OUTAGE/control" "$OUTAGE/events" > "$WORKDIR/outage-proxy.log" 2>&1 &
+  echo "$!" >> "$WORKDIR/pids"
+  S3_ENDPOINT="http://127.0.0.1:$proxy_port"
+fi
+
+# no_result <why> — the round did not reach what it is about, so it neither
+# passed nor found anything. It ends the round's subshell with 3, not fail's 1,
+# and leaves the engine stopped and the store back for the next round.
+NO_RESULT_FILE="$WORKDIR/no-result"
+: > "$NO_RESULT_FILE"
+no_result() {
+  log "NO RESULT: $1"
+  kill -9 "$ENGINE_PID" 2> /dev/null || true
+  wait "$ENGINE_PID" 2> /dev/null || true
+  store_says pass
+  echo "${SCENARIO#engine-sweep/}" >> "$NO_RESULT_FILE"
+  exit 3
+}
+
+store_says() { # <control line> — replaced whole, so the proxy never reads half
+  echo "$1" > "$OUTAGE/control.new"
+  mv "$OUTAGE/control.new" "$OUTAGE/control"
+}
+
+WRITTEN=0 # records written in this round
+write_batch() { # one batch of records at the end of this round's source
+  local chunk="$OUTAGE/chunk" i
+  for ((i = WRITTEN; i < WRITTEN + BATCH_RECORDS; i++)); do
+    printf '%s%06d sweep payload for the engine crash sweep %s\n' "$RECORD_PREFIX" "$i" "$RUN_ID"
+  done > "$chunk"
+  WRITTEN=$((WRITTEN + BATCH_RECORDS))
+  RECORDS=$WRITTEN
+  if [[ "$SOURCE" == "kafka" ]]; then
+    kafka_tool kafka-console-producer.sh --topic "$TOPIC" < "$chunk" > /dev/null
+  else
+    cat "$chunk" >> "$INPUT"
+    SOURCE_BYTES="$(wc -c < "$INPUT" | tr -d ' ')"
+  fi
+}
+
+# await <engine log> <what> <command...> — the step the shape needs next.
+await() {
+  local logfile="$1" what="$2" deadline=$((SECONDS + POINT_TIMEOUT))
+  shift 2
+  until "$@"; do
+    kill -0 "$ENGINE_PID" 2> /dev/null \
+      || no_result "the engine ended before $what. Last log lines:
+$(tail -n 10 "$logfile")"
+    (( SECONDS < deadline )) \
+      || no_result "not seen in ${POINT_TIMEOUT}s: $what. The store: $(tr '\n' ';' < "$OUTAGE/events") Last log lines:
+$(tail -n 10 "$logfile")"
+    sleep 0.2
+  done
+}
+
+# The ranges whose upload the store has kept waiting, by where they start.
+held_ranges() { awk '$1 == "held" && !seen[$2]++ { print $2 }' "$OUTAGE/events" | sort -t- -k1,1n; }
+held_at_least() { (( $(held_ranges | wc -l) >= $1 )); }
+# An upload that starts where <range> does arrived after its refusal: the
+# engine has read the range again.
+held_again() {
+  awk -v start="${1%%-*}" '{ split($2, at, "-") } $1 == "refused" && at[1] == start { cut = 1 }
+    $1 == "held" && at[1] == start && cut { again = 1 } END { exit !again }' "$OUTAGE/events"
+}
+# Kafka's ranges name offsets and a file's name bytes; the log prints both as
+# the engine's own markers, and batch ids end in them.
+handed_back() { grep -qE "range was handed back to the source.* start_(offset|byte): ${2%%-*}[ ,]" "$1"; }
+batch_failed() { grep -qE "batch failed.*batch_id=\"?vtop-[^ ]*-(p[0-9]+-|b)$2-[0-9a-f]{8}" "$1"; }
+
+# ordered_outage <order> <log> — with the engine running and one batch
+# archived: put two batches on the wire, fail them in that order, and prove
+# it. The store is still away at the end. Sets LOWER_END, where the lower
+# batch's range ends.
+LOWER_END=""
+ordered_outage() {
+  local order="$1" logfile="$2" lower upper first second message
+  store_says hold
+  write_batch
+  await "$logfile" "the first batch's upload waits at the store" held_at_least 1
+  write_batch
+  await "$logfile" "a second batch's upload waits with it" held_at_least 2
+  lower="$(held_ranges | head -n 1)"
+  upper="$(held_ranges | tail -n 1)"
+  LOWER_END="${lower##*-}"
+  if [[ "$order" == "upper_first" ]]; then first="$upper" second="$lower"; else first="$lower" second="$upper"; fi
+
+  store_says "hold refuse=$first"
+  await "$logfile" "the engine hands $first back" handed_back "$logfile" "$first"
+  store_says hold
+  await "$logfile" "$first is read again and waits at the store" held_again "$first"
+  store_says "hold refuse=$second"
+  await "$logfile" "$second fails" batch_failed "$logfile" "$second"
+  if [[ "$order" == "upper_first" ]]; then
+    await "$logfile" "the engine hands $second back" handed_back "$logfile" "$second"
+  fi
+  store_says hold
+  message="$(python3 "$CHECKS" ordered-failures "$order" "$OUTAGE/events" "$logfile" 2>&1)" \
+    || no_result "$message"
+  log "$message"
+}
+
+SUMMARY_FILE="$WORKDIR/summary"
+: > "$SUMMARY_FILE"
 RAN_FILE="$WORKDIR/ran-points"
 : > "$RAN_FILE"
 sweep_started=$SECONDS
 
-for point in "${SELECTED[@]}"; do
+run_point() { # <point> — in a subshell of its own, see the loop below
+  local point="$1"
   started=$SECONDS
-  SCENARIO="engine-sweep/$point"
   dir="$WORKDIR/points/$point"
   mkdir -p "$dir"
   group="vtop-sweep-$RUN_ID-$point"
   prefix="sweep-$RUN_ID/$point"
+  failpoint="$point"
+  if [[ "$FAULT" == "ordered_outage" ]]; then
+    failpoint="${point#*-}"
+    # A source of its own, which grows while the engine reads it.
+    WRITTEN=0
+    TOPIC="vtop-sweep-$RUN_ID-$point"
+    INPUT="$WORKDIR/input/$point.log"
+    mkdir -p "$(dirname "$INPUT")"
+    if [[ "$SOURCE" == "kafka" ]]; then
+      kafka_tool kafka-topics.sh --create --topic "$TOPIC" --partitions 1 --replication-factor 1 > /dev/null
+    fi
+    : > "$OUTAGE/events"
+    write_batch
+  fi
   if [[ "$BACKEND" == "postgres" ]]; then
-    POINT_DB="vtop_sweep_$point"
+    POINT_DB="vtop_sweep_${point//-/_}"
     pg_psql postgres "DROP DATABASE IF EXISTS $POINT_DB" > /dev/null
     pg_psql postgres "CREATE DATABASE $POINT_DB" > /dev/null
     # The engine reads the URL from the environment, as a deployment does.
@@ -574,17 +816,43 @@ for point in "${SELECTED[@]}"; do
   # 1. Run armed until the failpoint kills the engine, with the fault on
   #    while it runs towards the line.
   fault_on "$dir"
-  engine_start "$dir/config.yaml" "$dir/kill.log" "$point"
+  if [[ "$FAULT" == "ordered_outage" ]]; then
+    armed=""
+    [[ "$failpoint" == "none" || "$failpoint" == "in_outage" ]] || armed="$failpoint:$(kill_pass "$point")"
+    engine_start "$dir/config.yaml" "$dir/kill.log" "$armed"
+    await "$dir/kill.log" "the batch before the outage is archived" drained_quietly "$dir" "$group"
+    ordered_outage "${point%%-*}" "$dir/kill.log"
+    cp "$OUTAGE/events" "$dir/outage-events.log"
+    if [[ "$failpoint" == "in_outage" ]]; then
+      kill -9 "$ENGINE_PID"
+      wait "$ENGINE_PID" 2> /dev/null || true
+      log "killed by SIGKILL with the store away"
+    fi
+    store_says pass
+    # A later batch, whose commit would pass a range that was skipped.
+    write_batch
+  else
+    engine_start "$dir/config.yaml" "$dir/kill.log" "$failpoint"
+  fi
   if [[ "$FAULT" == "store_outage" || "$FAULT" == "enospc" ]]; then
     fault_hold "$ENGINE_PID" "$dir/kill.log"
     fault_off "$dir"
   fi
-  engine_wait_killed "$ENGINE_PID" "$point" "$dir/kill.log" "$POINT_TIMEOUT"
-  log "killed by SIGKILL at the failpoint"
+  if [[ "$failpoint" == "none" ]]; then
+    log "the store is back; the same process goes on"
+  elif [[ "$failpoint" != "in_outage" ]]; then
+    engine_wait_killed "$ENGINE_PID" "$failpoint" "$dir/kill.log" "$POINT_TIMEOUT"
+    log "killed by SIGKILL at the failpoint"
+  fi
   killed_at=$SECONDS
 
   # 2. The commit rule at the instant of the kill, before anything restarts.
-  check_commit_rule "$point" "$dir" "$group" "at the kill"
+  [[ "$failpoint" == "none" ]] || check_commit_rule "$point" "$dir" "$group" "at the kill"
+  if [[ "$FAULT" == "ordered_outage" ]] && after_a_commit "$point"; then
+    message="$(python3 "$CHECKS" kill-position "$LOWER_END" "$(ledger_json "$dir" "$group")" 2>&1)" \
+      || no_result "$message"
+    log "$message"
+  fi
 
   # 3. Restart without the failpoint and drain to the end of the source.
   #    After a host loss the restart is a standby on another host: the old
@@ -601,40 +869,65 @@ for point in "${SELECTED[@]}"; do
       || fail "the standby's config does not name a new work directory"
     log "host lost: its work directory is deleted; a standby starts on $dir/standby-work"
   fi
-  engine_start "$restart_config" "$dir/restart.log"
-  engine_drain "$ENGINE_PID" "$dir/restart.log" "$POINT_TIMEOUT" drained "$dir" "$group"
+  drain_log="$dir/kill.log"
+  if [[ "$failpoint" != "none" ]]; then
+    drain_log="$dir/restart.log"
+    engine_start "$restart_config" "$drain_log"
+  fi
+  engine_drain "$ENGINE_PID" "$drain_log" "$POINT_TIMEOUT" drained "$dir" "$group"
   recovered_in=$((SECONDS - killed_at))
   check_commit_rule "$point" "$dir" "$group" "after the restart"
 
-  # 4. No hole, by the engine's own checkers and by an independent count.
-  assert_archive_coverage "$dir/config.yaml" "$dir/coverage.log"
+  # 4. No hole, by an independent count and by the engine's own checkers.
   readback_records "$BUCKET" "$prefix" "$dir/readback"
   counts="$(python3 "$CHECKS" readback "$dir/readback" "$RECORDS" "$RECORD_PREFIX")"
   echo "$counts" > "$dir/readback.json"
   read -r missing extra unexpected < <(python3 -c 'import json,sys; c=json.loads(sys.argv[1]); print(len(c["missing"]), c["extra_copies"], len(c["unexpected"]))' "$counts")
-  (( missing == 0 )) || fail "$missing of $RECORDS records are missing from the store (a hole): $counts"
+  (( missing == 0 )) \
+    || fail "$missing of $RECORDS records are missing from the store (a hole): $counts
+audit-coverage says: $("$VTOPCTL" audit-coverage --config "$dir/config.yaml" 2>&1 | tail -n 12)"
+  assert_archive_coverage "$dir/config.yaml" "$dir/coverage.log"
   (( unexpected == 0 )) || fail "the store holds records the sweep did not produce: $counts"
   allowed="$(allowed_duplicates "$point")"
   (( extra <= allowed )) \
-    || fail "$extra duplicate record copies after a kill at $point; at most $allowed are allowed there: $counts"
+    || fail "$extra duplicate record copies in $point; at most $allowed are allowed there: $counts"
 
   echo "$point" >> "$RAN_FILE"
-  SUMMARY+=("$(printf '%-36s PASS  %3ss  duplicates %s (allowed %s)  recovered in %ss' "$point" "$((SECONDS - started))" "$extra" "$allowed" "$recovered_in")")
-  log "PASS in $((SECONDS - started))s: $RECORDS records archived, $extra duplicate copies (allowed $allowed); from the kill to every record committed: ${recovered_in}s"
+  printf '%-36s PASS  %3ss  duplicates %s (allowed %s)  recovered in %ss\n' \
+    "$point" "$((SECONDS - started))" "$extra" "$allowed" "$recovered_in" >> "$SUMMARY_FILE"
+  log "PASS in $((SECONDS - started))s: $RECORDS records archived, $extra duplicate copies (allowed $allowed); from the kill, or the end of the outage, to every record committed: ${recovered_in}s"
   if [[ "$FAULT" == "enospc" ]]; then
     as_root umount "$dir/work" || fail "could not unmount $dir/work"
   fi
   if [[ "${CHAOS_KEEP:-0}" != "1" ]]; then
     rm -rf "$dir/work" "$dir/standby-work" "$dir/readback"
   fi
+}
+
+# A point that fails ends the sweep. A round with no result ends only itself:
+# the others can still find something. errexit is off around the subshell, not
+# in it: `( ... ) || code=$?` would switch it off inside as well.
+for point in "${SELECTED[@]}"; do
+  SCENARIO="engine-sweep/$point"
+  set +e
+  (set -e; run_point "$point")
+  code=$?
+  set -e
+  if [[ $code -ne 0 ]] && ! { [[ $code -eq 3 ]] && grep -qx -- "$point" "$NO_RESULT_FILE"; }; then
+    exit "$code"
+  fi
 done
 
 SCENARIO="engine-sweep"
 # F3: a full sweep ran every point the binary lists.
-if [[ "$POINTS_KNOB" == "all" ]]; then
+if [[ "$POINTS_KNOB" == "all" && ! -s "$NO_RESULT_FILE" ]]; then
   python3 "$CHECKS" complete "$WORKDIR/listed-points" "$RAN_FILE" \
     || fail "the sweep is incomplete"
 fi
 echo
-echo "=== engine crash sweep ($SOURCE source, $BACKEND ledger, fault: $FAULT): ${#SUMMARY[@]} of ${#LISTED[@]} points, $RECORDS records each, $((SECONDS - sweep_started))s ==="
-printf '%s\n' "${SUMMARY[@]}"
+echo "=== engine crash sweep ($SOURCE source, $BACKEND ledger, fault: $FAULT): $(wc -l < "$RAN_FILE" | tr -d ' ') of ${#LISTED[@]} points, $RECORDS records each, $((SECONDS - sweep_started))s ==="
+cat "$SUMMARY_FILE"
+if [[ -s "$NO_RESULT_FILE" ]]; then
+  log "NO RESULT in $(wc -l < "$NO_RESULT_FILE" | tr -d ' ') of ${#SELECTED[@]} rounds: $(tr '\n' ' ' < "$NO_RESULT_FILE")"
+  exit 3
+fi

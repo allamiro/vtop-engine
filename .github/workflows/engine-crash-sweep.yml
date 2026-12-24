@@ -33,6 +33,15 @@ name: engine crash sweep
 #                              work directory is deleted and a standby with
 #                              a new one recovers on the same PostgreSQL
 #                              ledger, Kafka group and store
+#   sqlite-kafka-ordered-outage, sqlite-file-ordered-outage,
+#   sqlite-whole-file-ordered-outage, sqlite-spool-ordered-outage
+#                              the engine at its default width (the legs above
+#                              keep one batch in flight): two batches of one
+#                              unit fail in an outage, the upper one first and
+#                              the lower one first, with and without a kill.
+#                              A round that did not get there is a NO RESULT:
+#                              the other rounds still run, and the leg then
+#                              exits 3
 # A scheduled workflow runs only from the default branch, so the nightly
 # itself is first proven on main; a pull request proves the same job with
 # fewer points.
@@ -48,7 +57,7 @@ on:
   workflow_dispatch:
     inputs:
       points:
-        description: "all, or comma-separated failpoints"
+        description: "all, or comma-separated names. An ordered-outage leg takes only its rounds (upper_first-none), any other leg only failpoints (before_source_commit). With legs=all, the legs that have none of the names are left out"
         required: false
         default: all
       records:
@@ -56,7 +65,7 @@ on:
         required: false
         default: "50"
       legs:
-        description: "all, or comma-separated legs: sqlite-kafka, postgres-kafka, sqlite-file, sqlite-spool, sqlite-kafka-store-outage, sqlite-kafka-enospc, postgres-kafka-host-loss"
+        description: "all, or comma-separated legs: sqlite-kafka, postgres-kafka, sqlite-file, sqlite-spool, sqlite-kafka-store-outage, sqlite-kafka-enospc, postgres-kafka-host-loss, sqlite-kafka-ordered-outage, sqlite-file-ordered-outage, sqlite-whole-file-ordered-outage, sqlite-spool-ordered-outage"
         required: false
         default: all
   pull_request:
@@ -101,6 +110,7 @@ jobs:
               - '.github/workflows/engine-crash-sweep.yml'
               - 'scripts/live-chaos/engine/**'
               - 'scripts/live-chaos/lib.sh'
+              - 'scripts/dr-drill/fault-proxy.py'
               - 'crates/vtop-cli/**'
               - 'crates/vtop-core/src/state_machine.rs'
               - 'crates/vtop-core/src/replay.rs'
@@ -130,6 +140,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           INPUT_LEGS: ${{ inputs.legs }}
+          INPUT_POINTS: ${{ inputs.points }}
           WORKFLOW_CHANGED: ${{ steps.filter.outputs.workflow }}
         run: |
           set -euo pipefail
@@ -140,7 +151,11 @@ jobs:
             {"name":"sqlite-spool","backend":"sqlite","source":"syslog_spool","fault":"none","features":"failpoints","primary":false},
             {"name":"sqlite-kafka-store-outage","backend":"sqlite","source":"kafka","fault":"store_outage","features":"failpoints","primary":false},
             {"name":"sqlite-kafka-enospc","backend":"sqlite","source":"kafka","fault":"enospc","features":"failpoints","primary":false},
-            {"name":"postgres-kafka-host-loss","backend":"postgres","source":"kafka","fault":"host_loss","features":"failpoints,postgres","primary":false}
+            {"name":"postgres-kafka-host-loss","backend":"postgres","source":"kafka","fault":"host_loss","features":"failpoints,postgres","primary":false},
+            {"name":"sqlite-kafka-ordered-outage","backend":"sqlite","source":"kafka","fault":"ordered_outage","features":"failpoints","primary":false},
+            {"name":"sqlite-file-ordered-outage","backend":"sqlite","source":"file","fault":"ordered_outage","features":"failpoints","primary":false},
+            {"name":"sqlite-whole-file-ordered-outage","backend":"sqlite","source":"whole_file","fault":"ordered_outage","features":"failpoints","primary":false},
+            {"name":"sqlite-spool-ordered-outage","backend":"sqlite","source":"syslog_spool","fault":"ordered_outage","features":"failpoints","primary":false}
           ]'
           case "$EVENT" in
             pull_request)
@@ -151,6 +166,7 @@ jobs:
               fi ;;
             workflow_dispatch)
               want="${INPUT_LEGS:-all}"
+              want="${want// /}"
               if [ "$want" = all ]; then
                 legs=$(jq -c . <<< "$all")
               else
@@ -160,7 +176,13 @@ jobs:
                   jq -e --arg n "$name" 'map(.name) | index($n)' <<< "$all" > /dev/null \
                     || { echo "::error::no leg named '$name'; legs: $(jq -r 'map(.name) | join(", ")' <<< "$all")"; exit 1; }
                 done
-              fi ;;
+              fi
+              # Each leg gets the named points that are its own, as `points`. A
+              # name no leg has is an error; so is a leg asked for by name that
+              # has none of them. The names a leg leaves out are printed.
+              asked=(); if [ "$want" != all ]; then asked=(--asked); fi
+              legs=$(python3 scripts/live-chaos/engine/sweep_checks.py choose-points \
+                "${INPUT_POINTS:-all}" "$legs" "${asked[@]}") ;;
             *)
               legs=$(jq -c . <<< "$all") ;;
           esac
@@ -296,7 +318,10 @@ jobs:
 
       # The ledger of the postgres leg. Run by hand, not as a service, so the
       # legs that do not use it do not start it. psql inside the container is
-      # what the harness reads the ledger with.
+      # what the harness reads the ledger with. The wait names the host, so that
+      # it asks over TCP: the image first runs a temporary server for its init
+      # scripts, with no TCP listener, and stops it again. Over the unix socket
+      # that server would answer "ready" too.
       - name: Start PostgreSQL (the ledger of the postgres leg)
         if: matrix.backend == 'postgres'
         run: |
@@ -305,7 +330,7 @@ jobs:
             -e POSTGRES_USER=vtop -e POSTGRES_PASSWORD=vtop -e POSTGRES_DB=vtop \
             "$POSTGRES_IMAGE"
           for _ in $(seq 1 60); do
-            docker exec sweep-postgres pg_isready -U vtop -d vtop && exit 0
+            docker exec sweep-postgres pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop && exit 0
             sleep 1
           done
           echo "::error::PostgreSQL did not become ready in 60 s"
@@ -316,7 +341,8 @@ jobs:
         id: points
         env:
           EVENT: ${{ github.event_name }}
-          INPUT_POINTS: ${{ inputs.points }}
+          FAULT: ${{ matrix.fault }}
+          LEG_POINTS: ${{ matrix.points }}
           INPUT_RECORDS: ${{ inputs.records }}
         run: |
           set -euo pipefail
@@ -324,9 +350,12 @@ jobs:
             pull_request)
               # The commit boundary and the store writes either side of it.
               points=mid_object_put,after_object_put_before_ledger,after_manifest_put_before_ledger,before_source_commit,after_source_commit_before_ledger
+              # An ordered-outage leg has rounds of its own.
+              if [ "$FAULT" = ordered_outage ]; then points=all; fi
               records=50 ;;
             workflow_dispatch)
-              points="${INPUT_POINTS:-all}"
+              # This leg's own, from "Choose the legs".
+              points="$LEG_POINTS"
               records="${INPUT_RECORDS:-50}" ;;
             *)
               points=all

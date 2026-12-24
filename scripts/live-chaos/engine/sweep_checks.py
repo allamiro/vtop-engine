@@ -58,6 +58,25 @@ the store holds.
       under DIR, counted: missing ids, duplicated ids and the extra copies.
   complete LISTED_FILE RAN_FILE
       Every listed point ran (F3): exits 1 naming the ones that did not.
+  ordered-failures (upper_first | lower_first) EVENTS_FILE ENGINE_LOG
+      Whether an ordered_outage round reached the shape it is about, from two
+      records that do not depend on each other: what outage-proxy.py did
+      (EVENTS_FILE) and what the engine logged. Two ranges of one unit were on
+      the wire together, the one ORDER names failed first and was handed back
+      to the source, and only then did the other fail. Exits 3, saying what
+      was not seen, when it was not: such a round has NO RESULT.
+  kill-position LOWER_END LEDGER_JSON
+      Whether an ordered_outage round's kill came once the ledger held a commit
+      from after the outage: one that ends at or above LOWER_END, the end of
+      the lower failed range. Before that a restart reads a skipped range again
+      and the round cannot show it. Exits 3 when it did not: NO RESULT.
+  choose-points POINTS LEGS_JSON [--asked]
+      The workflow's choice for a manual run: `all` or comma-separated names,
+      spaces ignored, and the chosen legs. Prints the legs with each one's own
+      names as `points`: rounds for an ordered_outage leg, failpoints for any
+      other. A leg with none is left out, or, when the legs were asked for by
+      name (--asked), an error. What is left out is said on stderr. A name no
+      leg has exits 1.
 """
 
 from __future__ import annotations
@@ -417,6 +436,115 @@ def readback(directory: str, records: int, prefix: str) -> dict:
     }
 
 
+ORDERS = ("upper_first", "lower_first")
+# engine.rs: the line of a batch that failed, whose id ends in its range, and
+# the line of a range handed back, which prints the marker it goes back to.
+BATCH_FAILED = re.compile(
+    r"\bbatch failed\b.*?\bbatch_id=\"?vtop-[^\s\"]*?-(?:p\d+-|b)(\d+)-(\d+)-[0-9a-f]{8}\b"
+)
+HANDED_BACK = re.compile(
+    r"range was handed back to the source and will be re-read.*?\bstart_(?:offset|byte): (\d+)"
+)
+
+
+def ordered_failures(order: str, events: str, log: str) -> tuple[bool, str]:
+    """Whether two batches of one unit failed in `order`, or what was not seen."""
+    if order not in ORDERS:
+        raise ValueError(f"the order is one of {', '.join(ORDERS)}, got {order!r}")
+    did = [(what, tuple(int(n) for n in rng.split("-"))) for what, rng in map(str.split, events.splitlines())]
+    refused = [rng for what, rng in did if what == "refused"]
+    if not refused:
+        return False, "the store refused no upload"
+    # Waiting at the store when the first one was refused: in flight together.
+    waiting = sorted({rng for what, rng in did[: did.index(("refused", refused[0]))] if what == "held"})
+    if len(waiting) < 2:
+        return False, f"{len(waiting)} batch was in flight when the outage began to fail them, not two: {waiting}"
+    lower, upper = waiting[0], waiting[-1]
+    if upper[0] < lower[1]:
+        return False, f"the two batches in flight overlap: {lower} and {upper}"
+    first, second = (upper, lower) if order == "upper_first" else (lower, upper)
+    if refused[0] != first or second not in refused:
+        return False, f"the store refused {list(dict.fromkeys(refused))}, not {first} and then {second}"
+
+    saw: list[tuple] = []
+    for line in log.splitlines():
+        if found := BATCH_FAILED.search(line):
+            saw.append(("failed", (int(found.group(1)), int(found.group(2)))))
+        elif found := HANDED_BACK.search(line):
+            saw.append(("handed back", int(found.group(1))))
+    steps = [("failed", first), ("handed back", first[0]), ("failed", second)]
+    at = []
+    for step in steps:
+        if step not in saw:
+            return False, f"the engine logged no '{step[0]}' for {step[1]}; it logged {saw}"
+        at.append(saw.index(step))
+    if at != sorted(at):
+        return False, f"the engine logged {saw}, not {steps} in that order"
+    return True, (
+        f"two batches of one unit were in flight together, {lower} and {upper}; {first} failed "
+        f"and was handed back, and then {second} failed"
+    )
+
+
+def kill_position(lower_end: int, ledger: dict) -> tuple[bool, str]:
+    """Whether the ledger had recorded a commit from after the outage when the
+    engine was killed. Such a commit ends at or above the end of the lower of
+    the two failed ranges: there when that range was read again, higher when it
+    was skipped. The batch before the outage ends below it."""
+    end = ledger.get("committed_end")
+    if end is None or end < lower_end:
+        return False, (
+            f"at the kill the ledger is committed through {end}, below {lower_end}, where the lower "
+            f"failed range ends: it holds no commit from after the outage, so a restart would read a "
+            f"skipped range again and hide it"
+        )
+    return True, (
+        f"at the kill the ledger is committed through {end}; the lower failed range ends at {lower_end}"
+    )
+
+
+ORDERS = ("upper_first", "lower_first")
+# ORDERED_KILLS in run-sweep.sh; a unit test holds the two together.
+ROUND_KILLS = (
+    "none",
+    "in_outage",
+    "after_object_put_before_ledger",
+    "after_manifest_put_before_ledger",
+    "before_source_commit",
+    "after_source_commit_before_ledger",
+    "after_ledger_source_committed",
+)
+ROUNDS = tuple(f"{order}-{kill}" for order in ORDERS for kill in ROUND_KILLS)
+
+
+def choose_points(text: str, legs: list[dict], asked: bool) -> tuple[list[dict], list[str]]:
+    """The legs that have something to run, each with its `points`, and a note
+    for everything that was named or chosen and does not run."""
+    names = [name.strip() for name in text.split(",")]
+    if names == ["all"]:
+        return [{**leg, "points": "all"} for leg in legs], []
+    if unknown := [n for n in names if n not in KILL_STATE and n not in ROUNDS]:
+        raise ValueError(
+            f"no leg has a point named {', '.join(map(repr, unknown))}; "
+            f"failpoints: {', '.join(KILL_STATE)}; rounds of an ordered-outage leg: {', '.join(ROUNDS)}"
+        )
+    chosen, notes, idle = [], [], []
+    for leg in legs:
+        own = ROUNDS if leg["fault"] == "ordered_outage" else KILL_STATE
+        mine = [n for n in names if n in own]
+        if not mine:
+            idle.append(leg["name"])
+            continue
+        chosen.append({**leg, "points": ",".join(mine)})
+        if other := [n for n in names if n not in own]:
+            notes.append(f"{leg['name']} leaves out {', '.join(other)}: not a point of this leg")
+    if idle and asked:
+        raise ValueError(f"'{text}' names nothing to run on: {', '.join(idle)}")
+    if idle:
+        notes.append(f"left out, for they have none of the named points: {', '.join(idle)}")
+    return chosen, notes
+
+
 def complete(listed: list[str], ran: list[str]) -> list[str]:
     return [p for p in listed if p not in set(ran)]
 
@@ -464,6 +592,32 @@ def main(argv: list[str]) -> int:
         return 0 if ok else 1
     if cmd == "readback" and len(args) == 3:
         print(json.dumps(readback(args[0], int(args[1]), args[2])))
+        return 0
+    if cmd == "ordered-failures" and len(args) == 3:
+        try:
+            ok, message = ordered_failures(
+                args[0], Path(args[1]).read_text(), Path(args[2]).read_text(errors="replace")
+            )
+        except (OSError, ValueError) as err:
+            ok, message = False, f"the shape was not checked: {err}"
+        print(message, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 3
+    if cmd == "kill-position" and len(args) == 2:
+        try:
+            ok, message = kill_position(int(args[0]), json.loads(args[1]))
+        except ValueError as err:
+            ok, message = False, f"where the kill landed was not checked: {err}"
+        print(message, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 3
+    if cmd == "choose-points" and (len(args) == 2 or args[2:] == ["--asked"]):
+        try:
+            legs, notes = choose_points(args[0], json.loads(args[1]), len(args) == 3)
+        except ValueError as err:
+            print(f"::error::{err}", file=sys.stderr)
+            return 1
+        for note in notes:
+            print(f"::notice::{note}", file=sys.stderr)
+        print(json.dumps(legs, separators=(",", ":")))
         return 0
     if cmd == "complete" and len(args) == 2:
         listed = Path(args[0]).read_text().split()
