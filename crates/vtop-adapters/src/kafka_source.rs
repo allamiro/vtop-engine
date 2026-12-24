@@ -2083,7 +2083,8 @@ impl KafkaSource {
             self.topic_recreated(&change, now);
         }
         self.judge_resumed(now);
-        // A range of another topic than the one that exists is not read again.
+        // A range of another topic than the one that exists is not read again:
+        // the engine finds it `source_replaced`.
         let ids = &self.topic_ids;
         self.handed_back
             .retain(|(topic, _), range| ids.current(topic).is_none_or(|id| id == range.topic_id));
@@ -2278,7 +2279,6 @@ impl KafkaSource {
         self.born_deferred.retain(|key, _| other(key));
         self.from_beginning.retain(|key| other(key));
         self.unproven.retain(|key| other(key));
-        self.handed_back.retain(|key, _| other(key));
         self.liveness.forget(other);
         for (key, cuts) in &self.cuts {
             if other(key) {
