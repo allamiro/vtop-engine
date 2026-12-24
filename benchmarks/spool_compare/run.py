@@ -16,6 +16,10 @@ generator's expected sequence numbers; it never reads a tool's state.
 Before a live cell's tool starts the generator is measured flat out, and a
 rate above 0.8 of that is a `refused` row (`compare_common.capacity`).
 
+A rename cell (`spool_compare.unmatched`) that does not show unread lines in
+the renamed file is a `refused` row that says `NO RESULT`, and a run with one
+exits non-zero.
+
 Refused before any Docker work: a plan the kind cannot run, a projection over
 `--max-hours`, a tool configuration that differs from HEAD (the CSV records
 the hash of what ran, rule 13), a product the registry does not let run, and
@@ -50,19 +54,24 @@ if BENCH not in sys.path:
 from compare_common import capacity, cgroup, checker, docker_api, environment, kills, lab, registry, runner, schema, store  # noqa: E402
 from compare_common import plan as plans  # noqa: E402
 from kafka_compare import stats  # noqa: E402
-from spool_compare.kind import KIND, LIVE_CELLS  # noqa: E402
+from spool_compare import unmatched  # noqa: E402
+from spool_compare.kind import KIND, LIVE_CELLS, RENAME_CELLS  # noqa: E402
 
 COMPOSE = os.path.join(HERE, "compose.yml")
 RESULTS = os.path.join(HERE, "results")
 BUCKET = "bench"
 TOOLS = "benchmarks/spool_compare/tools"
 CONFIGS = {
-    "fluent-bit": {"durable": f"{TOOLS}/fluent-bit/durable.conf"},
-    "vtop": {"strong": f"{TOOLS}/vtop/strong.yaml"},
-    "vector": {"acks": f"{TOOLS}/vector/acks.yaml", "disk-buffer": f"{TOOLS}/vector/disk-buffer.yaml"},
+    "fluent-bit": {"durable": f"{TOOLS}/fluent-bit/durable.conf",
+                   "durable-active": f"{TOOLS}/fluent-bit/durable-active.conf"},
+    "vtop": {"strong": f"{TOOLS}/vtop/strong.yaml", "strong-active": f"{TOOLS}/vtop/strong-active.yaml",
+             "whole-file-active": f"{TOOLS}/vtop/whole-file-active.yaml"},
+    "vector": {"acks": f"{TOOLS}/vector/acks.yaml", "disk-buffer": f"{TOOLS}/vector/disk-buffer.yaml",
+               "acks-active": f"{TOOLS}/vector/acks-active.yaml"},
     "otel-collector": {"file-storage": f"{TOOLS}/otel-collector/file-storage.yaml"},
 }
-PREFIX = {"fluent-bit": "fluent-bit", "vtop": "vtop", "vector": "vector", "otel-collector": "otel"}
+PREFIX = {"fluent-bit": "fluent-bit", "vtop": "vtop", "vector": "vector", "otel-collector": "otel",
+          "control": "control"}
 TELEMETRY = {
     "vtop": "no usage reporting; OpenTelemetry export off (OTEL_SDK_DISABLED=true, no endpoint set)",
     "vector": "no usage reporting; API server off (api.enabled: false)",
@@ -81,7 +90,17 @@ DEVIATIONS = [
     "Docker VM's clock.",
 ]
 LAG_GROWTH = 0.05  # the live window's allowed lag growth, a share of its offered lines (stats.sustained's tolerance)
+ACTIVE_ONLY = ("Every tool watches `app.log` alone. The harness renames it once, to `app.log.1`, with lines in it that "
+               "the tool has not read; no file is rotated by size.")
 QUIET_SECONDS = 75  # one 60 s batch age and margin: no new object for this long is quiescence
+NEW_OBJECT_SECONDS = 240  # how long a tool has to store its first object after a rename: four batch ages
+
+
+def deviations(plan: dict[str, Any]) -> list[str]:
+    if not any(cell["cell"] in RENAME_CELLS for cell in plan["cells"]):
+        return DEVIATIONS
+    return [ACTIVE_ONLY if text.startswith("Every tool reads the active file and its rotated names") else text
+            for text in DEVIATIONS] + unmatched.settings(plan["systems"])
 
 
 def log(message: str) -> None:
@@ -239,6 +258,15 @@ class Lab:
     def stop_tool(self) -> None:
         self.compose("stop", "-t", "30", self.system)
 
+    def freeze_tool(self) -> None:
+        self.compose("pause", self.system)
+
+    def frozen(self) -> bool:
+        return lab.sh(["docker", "inspect", "-f", "{{.State.Paused}}", self.container()]).stdout.strip() == "true"
+
+    def thaw_tool(self) -> None:
+        self.compose("unpause", self.system)
+
     def restart_tool(self) -> float:
         self.compose("start", self.system)
         return time.time()
@@ -276,6 +304,7 @@ class Lab:
             json.dump(state, handle, indent=1)
 
     def down(self) -> None:
+        self.compose("unpause", self.system, timeout=60, check=False)  # a run that ended while its tool was frozen
         self.compose("down", "-v", "--remove-orphans", timeout=300, check=False)
 
 
@@ -347,6 +376,8 @@ def down_while_rotating(running: Callable[[], bool], stop: Callable[[], None], r
 
 
 class Runner:
+    lab_class: type[Lab] = Lab  # the proof of the rename cells plants a lab that does not hold its tool
+
     def __init__(self, args: argparse.Namespace, env: dict[str, Any], run_dir: str, vtop_image: str):
         self.args, self.env, self.run_dir, self.vtop_image = args, env, run_dir, vtop_image
         self.tag = lab.run_tag(env["run_id"])
@@ -368,14 +399,17 @@ class Runner:
         reason = self.smoke_failed(item)
         if reason:
             raise runner.CellRefused(reason)
+        return self.run_item(item, config)
+
+    def run_item(self, item: plans.Planned, config: str) -> dict[str, Any]:
         self.index += 1
         key = "-".join(item.key(KIND.variant_columns))
         logs = os.path.join(self.run_dir, "logs", key)
         os.makedirs(logs, exist_ok=True)
         tap = item.cell in ("crash-K1", "crash-K2")
         project = f"vtop748-{self.tag}-{self.index}"
-        tool = Lab(project, item.system, config, vtop_image=self.vtop_image, tap=tap, logs=logs,
-                   cpus=self.args.tool_cpus, memory=self.args.tool_memory)
+        tool = self.lab_class(project, item.system, config, vtop_image=self.vtop_image, tap=tap, logs=logs,
+                              cpus=self.args.tool_cpus, memory=self.args.tool_memory)
         p = item.params
         tool.down()
         try:
@@ -427,6 +461,28 @@ class Runner:
                     f"{bad[0]['status']}, {bad[0]['note'][:160]}); nothing is timed or crashed before it does")
         return None
 
+    def _rename(self, item: plans.Planned, tool: Lab, prefix: str, logs: str, timeout: float) -> range:
+        """The rename of `rename-while-running` and `rename-while-stopped`; returns the lines that were unread."""
+        p, source = item.params, item.variant["source"]
+        third, line_bytes = int(p["records"]) // 3, int(p.get("line_bytes", 200)) + 1
+        quiet = float(p.get("quiet_seconds", QUIET_SECONDS))
+        with open(tool.env["TOOL_CONFIG"], encoding="utf-8") as handle:
+            unmatched.check_patterns(handle.read(), source, f"{unmatched.ACTIVE}.1")
+        before = quiesce(lambda: tool.listing(prefix), tool.running, quiet=quiet, timeout=timeout)
+        hold, held, release = (
+            (tool.freeze_tool, tool.frozen, tool.thaw_tool) if item.cell == "rename-while-running"
+            else (tool.stop_tool, lambda: not tool.running(), tool.restart_tool))
+        unread, event = unmatched.rename_with_unread(
+            hold, held, release, lambda count: int(tool.gen("/backlog", {"count": count})["next_seq"]),
+            lambda: tool.gen("/rotate", {}), int(p.get("unread", third)), third)
+        with open(os.path.join(logs, "rename.json"), "w", encoding="utf-8") as handle:
+            json.dump({"unread": [unread.start, unread.stop], "event": event}, handle, indent=1)
+        unmatched.check_rename(event, unread, line_bytes)
+        # Quiet counts from the first object after the rename: a tool that uploads once a minute is quiet until then.
+        # A tool that stores nothing more at all is judged on what it left out.
+        _until(lambda: len(tool.listing(prefix)) > len(before), NEW_OBJECT_SECONDS, 2)
+        return unread
+
     def _cell(self, item: plans.Planned, tool: Lab, logs: str) -> dict[str, Any]:
         p = item.params
         records = int(p.get("records", 0))
@@ -445,7 +501,7 @@ class Runner:
                 raise runner.CellRefused(reason)
             out["note"] = capacity.note(rate, able, "lines")
         else:
-            preload = records if item.cell != "down-while-rotating" else records // 3
+            preload = records // 3 if item.cell in ("down-while-rotating", *RENAME_CELLS) else records
             tool.gen("/backlog", {"count": preload})
         kind = item.cell.split("-")[1] if item.cell.startswith("crash-") else ""
         points = []
@@ -510,7 +566,10 @@ class Runner:
                 rotations_by_harness = down_while_rotating(
                     tool.running, tool.stop_tool, lambda: tool.gen("/rotate", {}),
                     lambda: tool.gen("/backlog", {"count": third}), tool.restart_tool)
-            entries = quiesce(lambda: tool.listing(prefix), tool.running, quiet=QUIET_SECONDS, timeout=timeout)
+            elif item.cell in RENAME_CELLS:
+                unread = self._rename(item, tool, prefix, logs, timeout)
+            entries = quiesce(lambda: tool.listing(prefix), tool.running,
+                              quiet=float(p.get("quiet_seconds", QUIET_SECONDS)), timeout=timeout)
             ended = time.time()
         after = tool.request_counts() if before is not None else None
         harness_requests = None
@@ -532,6 +591,11 @@ class Runner:
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
                     "gaps": result.gaps, "duplicates": result.duplicates, "torn_objects": result.torn_objects,
                     "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
+        if item.cell in RENAME_CELLS:
+            missing = checker.check(snap, unread, self.tag).gaps
+            out["rotations"] = len(state.get("rotations", []))
+            out["note"] = unmatched.note(item.system, item.cell,
+                                         unmatched.Seen(len(unread), missing, result.gaps - missing))
         if item.cell in ("crash-K4-rotation", "down-while-rotating"):
             out["rotations"] = len(state.get("rotations", []))
         if self.kill_log.lives:
@@ -586,6 +650,15 @@ class Runner:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
         return out
+
+
+def rename_problems(run_dir: str) -> list[str]:
+    """The rename cells of a run that gave no result: such a run is never a pass."""
+    path = os.path.join(run_dir, f"{KIND.name}.csv")
+    rows = schema.read_rows(path, KIND) if os.path.exists(path) else []
+    return [f"{'/'.join(schema.row_key(row, KIND))}: {row['status']}, {row['note'][:300]}" for row in rows
+            if row["cell"] in RENAME_CELLS
+            and unmatched.verdict(row["status"], row["gaps"] or -1, row["note"]) == unmatched.NONE]
 
 
 def usage_end(started: float, window: float, ended: float, interval: float) -> float:
@@ -841,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(run_dir)
         env = environment.new_environment(KIND.name, run_id, plan, comparable, configs, telemetry={
             s: TELEMETRY[s] for s in plan["systems"]}, private=args.private,
-            extra={"durability": durability, "deviations": DEVIATIONS, "commands": [command], **kills.RECORDED})
+            extra={"durability": durability, "deviations": deviations(plan), "commands": [command], **kills.RECORDED})
         environment.save(run_dir, env)
     driver = Runner(args, env, run_dir, vtop_image)
     outcome = runner.run_plan(run_dir, KIND, env, driver.describe, driver.execute,
@@ -851,7 +924,10 @@ def main(argv: list[str] | None = None) -> int:
         env["finished_at"] = environment.utc_now()
         environment.save(run_dir, env)
     log(f"{outcome.done} runs done, {outcome.skipped} skipped, {outcome.remaining} remaining; {run_dir}")
-    return check(run_dir)
+    problems = rename_problems(run_dir)
+    for problem in problems:
+        print(f"no result: {problem}")
+    return check(run_dir) or (1 if problems else 0)
 
 
 if __name__ == "__main__":

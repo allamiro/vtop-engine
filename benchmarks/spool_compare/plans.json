@@ -830,6 +830,144 @@
         }
       ]
     },
+    "hosted-unmatched": {
+      "_comment": "A log renamed to a name no pattern matches, with unread lines in it: while the tool is frozen and while it is stopped (spool_compare/unmatched.py). Every tool watches app.log alone. spool_compare.assert_unmatched fails for any row without a result, for a line VTOP lost in a row not marked as a known loss, and for a marked row that no longer loses them.",
+      "host_class": "hosted",
+      "systems": [
+        "fluent-bit",
+        "vtop",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable-active"
+        ],
+        "vtop": [
+          "strong-active"
+        ],
+        "vector": [
+          "acks-active"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "rename-while-running",
+          "repetitions": 1,
+          "minutes_per_run": 6,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 90000,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "rename-while-stopped",
+          "repetitions": 1,
+          "minutes_per_run": 6,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 90000,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "hosted-unmatched-whole-file": {
+      "_comment": "The same with VTOP's file source in whole-file mode. The other tools have no such mode, and VTOP's spool source has none.",
+      "host_class": "hosted",
+      "systems": [
+        "vtop"
+      ],
+      "profiles": {
+        "vtop": [
+          "whole-file-active"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "rename-while-running",
+          "repetitions": 1,
+          "minutes_per_run": 6,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 90000,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "rename-while-stopped",
+          "repetitions": 1,
+          "minutes_per_run": 6,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 90000,
+            "seed": 748
+          }
+        }
+      ]
+    },
     "jan-drain-spool": {
       "_comment": "January 2027, the dedicated host: `full`'s drain of a file backlog and of a syslog spool, the three tools. `minutes_per_run` is the mean over the tools of spool-v0127-drain's wall times, with a tool that failed there counted as finishing.",
       "host_class": "dedicated",
@@ -1371,6 +1509,87 @@
             "warmup_seconds": 120,
             "measure_seconds": 600,
             "rotate_bytes": 67108864,
+            "seed": 748
+          }
+        }
+      ]
+    },
+    "jan-unmatched": {
+      "_comment": "January 2027: the rename cells at the size of the other rotation cells, 100 MB of unread lines at the rename, which a hosted run does not show Fluent Bit reading inside its rotate_wait. Free on a hosted runner first: not worth paid hours while VTOP is known to lose the lines.",
+      "host_class": "dedicated",
+      "expected_rows": 42,
+      "projected_hours": 3.9,
+      "systems": [
+        "fluent-bit",
+        "vtop",
+        "vector"
+      ],
+      "profiles": {
+        "fluent-bit": [
+          "durable-active"
+        ],
+        "vtop": [
+          "strong-active"
+        ],
+        "vector": [
+          "acks-active"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "rename-while-running",
+          "repetitions": 3,
+          "minutes_per_run": 6,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 1500000,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "rename-while-stopped",
+          "repetitions": 3,
+          "minutes_per_run": 6,
+          "variants": [
+            {
+              "source": "file",
+              "rotation": "rename-unmatched"
+            },
+            {
+              "source": "syslog-spool",
+              "rotation": "rename-unmatched"
+            }
+          ],
+          "params": {
+            "records": 1500000,
             "seed": 748
           }
         }

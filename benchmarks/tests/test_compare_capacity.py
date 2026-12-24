@@ -356,7 +356,8 @@ def test_assert_live_fails_a_run_that_showed_only_one_side_and_says_when_it_cann
 # ------------------------------------------------------------- the January plans
 
 JANUARY = {("archive", "jan-kafka-correct"): 44, ("spool", "jan-drain-spool"): 32, ("spool", "jan-spool-correct"): 22,
-           ("spool", "jan-files-correct-vtop"): 22, ("spool", "jan-files-correct-others"): 66, ("spool", "jan-live"): 24}
+           ("spool", "jan-files-correct-vtop"): 22, ("spool", "jan-files-correct-others"): 66,
+           ("spool", "jan-live"): 24, ("spool", "jan-unmatched"): 42}
 
 
 def test_the_january_plans_are_these():
@@ -404,6 +405,7 @@ WHO = {
     ("spool", "jan-files-correct-vtop"): "vtop/strong",
     ("spool", "jan-files-correct-others"): "fluent-bit/durable vector/acks vector/disk-buffer",
     ("spool", "jan-live"): "fluent-bit/durable vector/acks vtop/strong",
+    ("spool", "jan-unmatched"): "fluent-bit/durable-active vector/acks-active vtop/strong-active",
 }
 
 

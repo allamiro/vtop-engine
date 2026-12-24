@@ -29,8 +29,9 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
    deleted: they are the source of truth.
 2. The tool starts in its limit class (2 CPUs and 2 GiB, no swap; 1 CPU on a hosted runner), reading the
    spool volume read-only, its state on its own volume. Every tool is given the same pattern, the active
-   file and its rotated names (`app.log*`). A tool that exits at start is a `refused` row with its own
-   error; a configuration that cannot be written is a `refused` row, never a weaker one.
+   file and its rotated names (`app.log*`), or `app.log` alone in the rename cells. A tool that exits at
+   start is a `refused` row with its own error; a configuration that cannot be written is a `refused` row,
+   never a weaker one.
 3. The cell runs (below), then the run waits for **quiescence**: at least one object and no new object
    for 75 s (one 60 s batch age and margin).
 4. The **checker** mirrors the tool's prefix and counts gaps, duplicates, torn and orphan objects
@@ -46,9 +47,11 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
 | `crash-K3` | correctness | `kill -9` at a seeded time after each (re)start |
 | `crash-K4-rotation` | correctness | the harness rotates the active file at a seeded moment and the kill follows inside a seeded window (0 to 500 ms); then lines are written to the new file and the tool restarts |
 | `down-while-rotating` | correctness | the tool drains a third, is stopped, the file is rotated twice with lines written after each, the tool starts; a run where the tool was running at a rotation is `refused` |
+| `rename-while-running`, `rename-while-stopped` | correctness | `app.log` becomes `app.log.1`, with lines in it that the tool has not read, while the tool watches `app.log` alone: [below](#a-rename-that-no-pattern-matches) |
 
 Variants: `source` (`file`: VTOP's File source; `syslog-spool`: VTOP's Syslog-spool source; the other
-tools read both with the same input) and `rotation` (`rename`, `copytruncate`). The drain and live cells of
+tools read both with the same input) and `rotation` (`rename`, `copytruncate`; `rename-unmatched` in the rename
+cells and the smoke before them). The drain and live cells of
 `full` run on both sources for every tool. The crash and rotation cells of `hosted-crash`, `hosted-rotation` and
 `full` run on `file`; `hosted-spool` and `full-spool` run them on `syslog-spool`, for VTOP alone.
 
@@ -57,6 +60,57 @@ generator flat out for five seconds (the same writer, line size, rotation and vo
 and measures the last four. A rate above 0.8 of that is a `refused` row that names both figures; an accepted row
 carries the capacity in its `note`. A run whose generator still wrote more than 5% under the rate in the measured
 window is refused too. The rules are in [`compare_common/capacity.py`](../compare_common/capacity.py).
+
+## A rename that no pattern matches
+
+Every other cell gives each tool `app.log*`. That matches the rotated names too, so a line that was unread when its
+file was renamed is found under the new name, and a tool that would lose it does not show it. In these two cells each
+tool watches `app.log` alone (the `-active` profiles, which otherwise are the profiles they are named after):
+
+1. The tool archives a third of the lines, to quiescence.
+2. The harness **holds** the tool: frozen with `docker compose pause` in `rename-while-running`, stopped in
+   `rename-while-stopped`. It appends the second third to `app.log`, renames that file to `app.log.1`, creates a new
+   `app.log` and writes the last third there.
+3. The tool goes on, or is started again. The run waits for its first new object, then for quiescence.
+
+The freeze stands for a tool that has not come to those lines yet. It makes them certainly unread without looking into
+any tool, and the tool keeps its process, its memory and the files it held open.
+
+What each tool is set to do, and what follows from its documentation:
+
+| tool | setting | while running | while stopped |
+|---|---|---|---|
+| Fluent Bit | `rotate_wait 30` (default 5): seconds a renamed file is still read. Its documentation says `path` must not match the rotated names, so `app.log` alone is what it recommends | follows | cannot, by design: files are found by `path` at the start |
+| Vector | `rotate_wait_secs`, default no limit: the open file is read to its end | follows | cannot, by design: files are found by `include` at the start; its documentation recommends to include the first rotated name |
+| VTOP | none. Its documentation says to have a pattern match the rotated names, lists the gap as a [known limitation](../../docs/reference/limitations.md) of the syslog spool source, and says of files that the unread tail is not read through the old path ([ARCHITECTURE](../../docs/ARCHITECTURE.md), 7.2) | a missing line is a loss | a missing line is a loss |
+
+- **By design.** Where a tool's documentation rules the case out, the row's note starts with `BY DESIGN`, and a chart
+  says that with the number of lines instead of counting them as lost. This covers the unread lines of the renamed
+  file and nothing else: one line missing from anywhere else makes the row an ordinary loss. VTOP never gets the
+  label. For it the gap is a limitation to remove, although a stopped VTOP finds its files by pattern as the others do.
+- **NO RESULT.** The generator reports the inode, the size and the lines of the file it renamed. When no unread line was
+  in it, when the tool was not held, or when a pattern matches the new name, the row is `refused`, its note starts with
+  `NO RESULT`, and `run.py` exits non-zero.
+- **The gate.** `python3 -m spool_compare.assert_unmatched <run>` (from `benchmarks/`) prints each row's verdict. It
+  fails when a row gave no result, and when VTOP lost a line in a row that is not marked. **A green gate does not mean
+  that VTOP lost nothing:** the rows in `KNOWN_LOSSES`
+  ([`assert_unmatched.py`](assert_unmatched.py)) are marked by profile, cell and source, each with the documentation
+  that states the loss, and are printed as `KNOWN LOSS`. A marked row must lose every unread line of the renamed file
+  and no other line. When it keeps some or all of them the gate fails, so a mark is removed with the change that ends
+  its loss. The other tools' rows are results, not judged.
+- **The proof.** [`unmatched_proof.py`](unmatched_proof.py) runs both cells on two small readers with a known answer
+  ([`control_reader.py`](control_reader.py)): one stops at the rename and must be a loss, one follows the file and must
+  keep every line. Three broken setups must give `NO RESULT`.
+
+| VTOP source | rename cells |
+|---|---|
+| `file` | `hosted-unmatched`, `jan-unmatched` |
+| `file` in whole-file mode | `hosted-unmatched-whole-file`: `strong-active` with `whole_file: true`. The other tools have no such mode. It has no large plan: a file above `batching.max_bytes` is refused |
+| `syslog_spool` | `hosted-unmatched`, `jan-unmatched` |
+| `kafka` | cannot have the case: a topic has no file names |
+
+Not covered: a kill right after the rename, and lines that were read but not yet archived at the rename. In these cells
+nothing is in flight when the tool is held.
 
 ## The January round, by source
 
@@ -70,6 +124,7 @@ The `jan-*` plans are the dedicated host's rounds of January 2027. Each states i
 | `jan-spool-correct` | the full-size kill and rotation cells on the syslog spool, VTOP | 22 | 2.9 hours |
 | `jan-files-correct-vtop` | the same on files, VTOP | 22 | 2.9 hours |
 | `jan-files-correct-others` | the same on files, Fluent Bit and Vector in both profiles | 66 | 8.6 hours |
+| `jan-unmatched` | the rename cells on both sources, the three tools, 100 MB unread at the rename | 42 | 3.9 hours |
 
 | VTOP source | covered by | not covered in this round |
 |---|---|---|
@@ -96,6 +151,11 @@ python3 benchmarks/spool_compare/run.py --plan dec-drain
 
 # Whether a hosted-live run accepted the possible rate and refused the impossible one.
 (cd benchmarks && python3 -m compare_common.assert_live spool_compare/results/spool-<stamp>)
+
+# The rename cells: the proof that they tell a loss from no loss, a run, and the gate on its rows.
+python3 benchmarks/spool_compare/unmatched_proof.py
+python3 benchmarks/spool_compare/run.py --plan hosted-unmatched --host-class laptop
+(cd benchmarks && python3 -m spool_compare.assert_unmatched spool_compare/results/spool-<stamp>)
 
 # The smoke plan: every tool, tiny data, minutes (laptop or CI). Builds vtop-compare:<engine tree> from
 # docker/Dockerfile if it is not there yet.
@@ -131,7 +191,8 @@ understated but does not grow with the length of the run.
 
 The correctness plans also run on a GitHub-hosted runner:
 [`spool-compare.yml`](../../.github/workflows/spool-compare.yml) (`workflow_dispatch` with
-`plan` = `smoke`, `hosted-crash`, `hosted-rotation`, `hosted-spool` or `hosted-live`; `smoke` nightly). The run directory
+`plan` = `smoke`, `hosted-crash`, `hosted-rotation`, `hosted-spool`, `hosted-live`, `hosted-unmatched`,
+`hosted-unmatched-whole-file` or `unmatched-proof`; `smoke` nightly). The run directory
 is uploaded as an artifact; a data PR commits it under `results/` by hand.
 
 ## Output
@@ -155,20 +216,21 @@ generator's state, the bucket snapshot the checker read).
   `upload_timeout 60s`.
 - Rotated names are `app.log.<k>` with k never reused (no shifting of `.1` to `.2`), so no file is
   renamed twice.
+- In the rename cells every tool watches `app.log` alone, and the harness renames it once; no file is rotated by size.
 - Time to store-visible uses the generator's write time and MinIO's LastModified (ms), both on the Docker
   VM's clock.
 
 ## Where it runs
 
 - **Laptop**: tests, `--plan smoke`, charts. No `drain`, no `live`.
-- **Hosted runner**: `smoke`, `hosted-crash`, `hosted-rotation`, `hosted-spool`, `hosted-live` (correctness only).
+- **Hosted runner**: `smoke` and the `hosted-*` plans (correctness only), and the proof of the rename cells.
 - **Dedicated Linux host**: `--plan full` (projected 20.6 hours by `plan.py`'s per-run estimates),
   `--plan full-spool` (2.9 hours) and the `jan-*` plans above. `--plans FILE` reads another plans file.
 
 ## Known limits
 
 - **The nightly smoke's job result.** `run.py` exits 0 when the run directory is schema-valid and complete,
-  and a `failed` or `refused` row is complete. A tool that loses lines or whose configuration is rejected in
+  and a `failed` or `refused` row is complete (a rename cell without a result is the exception). A tool that loses lines or whose configuration is rejected in
   the smoke is therefore a recorded row (every later cell of that tool is `refused` behind it), not a red
   job: whoever reads the nightly artifact (`spool.csv`, or `--check`'s "problem" lines) sees it, the job
   itself does not turn red. The diagnostic rows are kept on purpose; a nonzero exit for an unsuccessful smoke

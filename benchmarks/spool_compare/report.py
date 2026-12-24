@@ -27,7 +27,8 @@ from spool_compare.kind import KIND  # noqa: E402
 
 M = creport.Metric
 DRAIN = ("drain",)
-CRASH = ("crash-K1", "crash-K2", "crash-K3", "crash-K4-rotation", "down-while-rotating")
+CRASH = ("crash-K1", "crash-K2", "crash-K3", "crash-K4-rotation", "down-while-rotating",
+         "rename-while-running", "rename-while-stopped")
 
 
 def group_label(cell: str, variant: dict[str, str]) -> str:

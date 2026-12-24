@@ -9,7 +9,13 @@ name: spool comparison (VTOP, Vector, Fluent Bit)
 # generator's rotations, the checker and one rotation kill end to end),
 # `hosted-crash` (crash-K1..K3, 9 kills per kind per tool), `hosted-rotation`
 # (crash-K4-rotation and down-while-rotating in both rotation styles),
-# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone) or
+# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone),
+# `hosted-unmatched` (app.log renamed, with unread lines in it, to a name that no
+# pattern matches; `hosted-unmatched-whole-file` is VTOP's whole-file mode alone;
+# a green job means that every row shows its known result, not that VTOP lost
+# nothing: `spool_compare.assert_unmatched` lists VTOP's documented losses, and
+# fails for any other, for one that is gone and for a row without a result), `unmatched-proof` (not a plan: the same
+# cells on two small readers with a known answer, spool_compare/unmatched_proof.py) or
 # `hosted-live` (live-check on both sources: the generator beside each tool at a
 # small fixed rate, and at a rate no generator can write; the job fails unless
 # `compare_common.assert_live` finds the first `ok` and the second refused). Each
@@ -28,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-crash, hosted-rotation, hosted-spool or hosted-live"
+        description: "smoke, hosted-crash, hosted-rotation, hosted-spool, hosted-live, hosted-unmatched, hosted-unmatched-whole-file or unmatched-proof"
         required: false
         default: "smoke"
   schedule:
@@ -57,7 +63,8 @@ jobs:
         run: |
           case "${PLAN}" in
             smoke|hosted-crash|hosted-rotation|hosted-spool|hosted-live) ;;
-            *) echo "::error::plan must be smoke, hosted-crash, hosted-rotation, hosted-spool or hosted-live, got '${PLAN}'"; exit 1 ;;
+            hosted-unmatched|hosted-unmatched-whole-file|unmatched-proof) ;;
+            *) echo "::error::plan is not one this workflow runs (see its description): '${PLAN}'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -66,12 +73,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      # No product and no engine image: about 15 minutes.
+      - name: The rename cells tell a loss from no loss
+        if: env.PLAN == 'unmatched-proof'
+        run: |
+          python3 benchmarks/spool_compare/unmatched_proof.py \
+            --out "benchmarks/spool_compare/results/rename-proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
       # Before anything long: the plan is one the kind can run and fits the job.
       - name: Plan
+        if: env.PLAN != 'unmatched-proof'
         working-directory: benchmarks
         run: python3 -m compare_common.plan spool_compare/plans.json "${PLAN}" --max-hours 5
 
       - name: Run the plan
+        if: env.PLAN != 'unmatched-proof'
         run: |
           set -o pipefail
           python3 benchmarks/spool_compare/run.py --plan "${PLAN}" --host-class hosted --tool-cpus 1 \
@@ -84,6 +100,15 @@ jobs:
         working-directory: benchmarks
         run: |
           python3 -m compare_common.assert_live \
+            "spool_compare/results/spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      # Also after a run that ended red for a row without a result: this names every row.
+      # VTOP's documented losses are printed as KNOWN LOSS. One that is gone is red: its mark has to be removed.
+      - name: Every rename row shows its known result, documented losses included
+        if: always() && startsWith(env.PLAN, 'hosted-unmatched')
+        working-directory: benchmarks
+        run: |
+          python3 -m spool_compare.assert_unmatched \
             "spool_compare/results/spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Upload the run directory
