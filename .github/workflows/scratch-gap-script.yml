@@ -1,0 +1,38 @@
+name: scratch gap script
+on:
+  push:
+    branches: [gap-script]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  script:
+    runs-on: ubuntu-24.04
+    name: ${{ matrix.code }} the change
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [with, without]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config sqlite3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - if: matrix.code == 'without'
+        run: git checkout acf46733 -- crates
+      - run: cargo build --locked -p vtop-cli --bin vtopctl --features failpoints,postgres
+      - run: bash scripts/kafka-broker.sh up apache/kafka:4.3.1 plain
+      - run: bash scripts/kafka-recreated-topic.sh target/debug/vtopctl failed
