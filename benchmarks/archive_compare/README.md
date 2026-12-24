@@ -9,9 +9,9 @@ bucket checker's key rules, the three tools' configurations and the lab.
 
 | system | profile | what "committed" means, from its docs |
 |---|---|---|
-| VTOP (commit under test, AGPL-3.0-only) Kafka source, `s3_native` | `strong` (default); `verify-off` (non-default, labelled: isolates the cost of verification, never run in a crash or fault cell); `verify-readback` (non-default, labelled: `strong` with `checksum.algorithm: blake3`, designed to verify by reading the object back, and 4 MiB objects instead of 32 MiB; for the `verify-fault` cell, in no drain or live cell of a shipped plan) | the consumer offset is committed only after the batch is VERIFIED against the stored object; auto-commit is refused |
-| Vector 0.61.0 (MPL-2.0) `kafka` source, `aws_s3` sink | `acks` (sink acknowledgements, memory buffer, `when_full: block`) and `disk-buffer` | with acknowledgements the offset advances after the sink delivered the event; with a disk buffer once the event is in the buffer (synced every 500 ms) |
-| Kafka Connect S3 sink, Lenses Stream Reactor 12.1.2 (Apache-2.0), on the Connect runtime of `apache/kafka` 4.3.2 | `exactly-once` | `connect.s3.exactly.once.enable` (the documented default): the object is staged under `.temp-upload/`, copied to its final key under an ETag fence, and the offset moves only after the `.indexes/` entry is updated |
+| VTOP (commit under test, AGPL-3.0-only) Kafka source, `s3_native` | `strong` (default); `verify-off` (non-default, labelled: isolates the cost of verification, never run in a crash or fault cell); `verify-readback` (non-default, labelled: `strong` with `checksum.algorithm: blake3`, designed to verify by reading the object back, and 4 MiB objects instead of 32 MiB; for the `verify-fault` cell, in no drain or live cell of a shipped plan); `strong-small` (`strong` with an object per 1,000 records and a 100 ms idle poll, for the `store-outage` cell) | the consumer offset is committed only after the batch is VERIFIED against the stored object; auto-commit is refused |
+| Vector 0.61.0 (MPL-2.0) `kafka` source, `aws_s3` sink | `acks` (sink acknowledgements, memory buffer, `when_full: block`) and `disk-buffer`; `acks-small` (`acks` with an object per 1,000 events, for `store-outage`) | with acknowledgements the offset advances after the sink delivered the event; with a disk buffer once the event is in the buffer (synced every 500 ms) |
+| Kafka Connect S3 sink, Lenses Stream Reactor 12.1.2 (Apache-2.0), on the Connect runtime of `apache/kafka` 4.3.2 | `exactly-once`; `exactly-once-small` (the same with an object per 1,000 records, and the connector's documented retry policy: `connect.s3.error.policy=RETRY`, `connect.s3.max.retries=20`, `connect.s3.retry.interval=60000`), for `store-outage` | `connect.s3.exactly.once.enable` (the documented default): the object is staged under `.temp-upload/`, copied to its final key under an ETag fence, and the offset moves only after the `.indexes/` entry is updated |
 
 The source is one Apache Kafka 4.3.2 node (KRaft, RF=1, 3 partitions), identical for every tool and not under
 test; the store is the lab MinIO build (`docker/minio`, upstream archived). Pins (by tag and digest, or zip sha256) are
@@ -54,6 +54,7 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
 | `crash-K1`, `crash-K2` | correctness | through the S3 tap: `kill -9` at the start of the Nth object PUT (K1), or right after the store answered it (K2; a PUT answered with an error does not fire it); a bucket-level PUT such as CreateBucket is not counted (#748); restart at once; three kills per run; after the last, run unfaulted to quiescence, then check. A run whose tool went idle before every trigger fired keeps its observed counts and says so in `note` |
 | `crash-K3` | correctness | `kill -9` at a seeded time after each (re)start |
 | `verify-fault` | correctness | the tap flips one bit in the body of a read-back for one object in ten (one in five in the `verify-readback` plans; a seeded hash of the key). Per run: objects selected, read back, noticed, and committed past ([`faults.py`](faults.py)). A tool the tap saw issue no object GET in the run is a `refused` row whose note gives its HEAD and PUT counts, not a score: it was shown nothing corrupt (VTOP `strong` verifies with the store's own SHA-256 over HEAD, so it is refused here). VTOP's `verify-readback` profile is designed to read every object back, so that the flip reaches its read-back check (the SDK's check of the checksum the store sent with the body, or, when the store sent none, VTOP's own BLAKE3 over it): the batch is designed to fail, its range to be replayed, and the replay to go under a fresh attempt key while the corrupt-looking key is left as it is. Its row's `note` carries the evidence from VTOP's own log (`read-back evidence: gets=... readback_failures=... object_readback_failures=... readback_verified=... key_fallbacks=... failed_then_committed=... flipped_data_keys=... ranges_short=... flipped_attempts_accepted=...`): each data object the tap flipped must have failed its own verification, so a replay's second copy of the records is not taken for a refusal, and `duplicates` above 0 is expected there: the failed batch's object and its replay hold the same records |
+| `store-outage` | correctness | the object store goes away while batches are in flight, and a producer writes on beside the tool: [below](#the-store-goes-away) |
 
 **A live cell is refused when its producer cannot write the rate.** Before the tool starts, the runner runs the
 producer flat out for ten seconds through the same path (the seeded producer, the pipe, the console producer, the
@@ -66,6 +67,41 @@ The kill schedule (the Nth PUT, the seconds) comes from a recorded seed and the 
 every tool meets the same schedule. `kills.csv` records each kill, its trigger and the seconds from
 its restart to the first object the tool wrote before the next kill, or that there was none. The CSV's
 `seconds_to_first_object_after_restart` is the median over a run's restarts, one with no object counted as the longest.
+
+## The store goes away
+
+`store-outage` asks one question: after the store went away and came back, is every record of the topic named by a
+finished batch? The S3 tap, which every request passes, resets each connection for `outage_seconds`, those open at that
+moment included; this happens `stops` times. The first outage waits for `after_puts` object PUTs, so there is a commit
+before it; each later one waits until a PUT succeeded again, and `up_seconds` more. The shipped plans take the store away
+five times for 20 s, with 1,000 records an object and 1,500 records/s arriving. A client sees a reset connection, not a
+refused one or a silent one: those two are not covered.
+
+**What counts as archived.** For VTOP, a record in an object that a manifest in the bucket names; for the other tools,
+which write no manifest, a record in an object at its final key. A missing record that does lie in the bucket, in an
+object nothing names, is missing all the same, and the row's `note` counts those apart.
+
+**No result is not a pass.** A row is `refused` with `NO RESULT: fault not reached` when no connection of the tool was
+reset, and with `NO RESULT: not caught up` when the group's lag did not reach 0 or the bucket did not go quiet. A VTOP
+row that lost nothing needs more: at least one outage in which two or more ranges of ONE partition were handed back to
+the source, by VTOP's own log. The loss of #1175 needs that (a higher range handed back first, a lower one after it),
+and one long outage at default batching often does not produce it. `logs/<key>/outage.json` holds the counts per outage.
+`run.py` still exits 0 on such a run, so a job asks `assert_no_loss`, which exits non-zero.
+
+**The control.** `lossy-control` ([`lossy_control.py`](../compare_common/lossy_control.py)) is no product: a small
+consumer that commits its offset before it uploads, and tries each upload once. `hosted-controls` runs it through the
+same cell, where it has to lose records; with outages of 0 s, which has to end as `fault not reached`; and with one second
+to catch up in, which has to end as `not caught up`. A run that holds a control's rows is never charted.
+
+**The settings of the other tools** are the documented safe ones. Vector: sink acknowledgements, `when_full: block` and
+its default request retries. Kafka Connect: exactly-once, with the retry policy in the table above; its default policy
+(`THROW`) ends the task at the first error, and a stopped task needs an operator.
+
+**What the other sources have instead.** This cell is Kafka's only. Kafka hands ranges back as several rewinds of one
+partition; the file source, its whole-file mode and the syslog spool source go back to the one committed byte, so the
+order of the rewinds cannot skip a range there. The crash and rotation cells of files and of the syslog spool are in
+[`spool_compare`](../spool_compare/), whole files are in [`link_compare`](../link_compare/). Neither has a cell that takes
+the store away: a store outage under those three sources is not measured by this suite.
 
 ## Run it
 
@@ -82,9 +118,11 @@ Docker work. **Durations are plan settings**: a plan lists each cell's size, rep
 | `hosted-verify-readback` | smoke, then one `verify-fault` run (100,000 x 1 KiB, one in five) with VTOP in `verify-readback`; the job fails unless `assert_readback` passes | about 0.5 hours | a hosted runner (correctness only) |
 | `hosted-live` | smoke, then `live-check` at 1,000 records/s of 1 KiB and at 200,000 records/s of 100 B; the job fails unless `assert_live` finds the first `ok` and the second refused | about 0.6 hours | a hosted runner (correctness only) |
 | `verify-readback` | `hosted-verify-readback` with three `verify-fault` runs | about 1.1 hours | the dedicated Linux host |
-| `full` | every cell at the sizes #746 names, Vector in both profiles, VTOP in `strong` and `verify-off` for `drain` and `live` | about 16 hours | the dedicated Linux host, in resumable pieces |
-
+| `full` | every cell at the sizes #746 names, Vector in both profiles, VTOP in `strong` and `verify-off` for `drain` and `live` | about 17.5 hours | the dedicated Linux host, in resumable pieces |
+| `hosted-store-outage` | smoke, then `store-outage` three times per tool (30,000 x 1 KiB before the tool starts); the job fails unless `assert_no_loss` passes | about 1.6 hours | a hosted runner (correctness only) |
+| `hosted-controls` | the lossy control: smoke, then the three `store-outage` rows described above; `assert_no_loss` judges each by what it must come to | about 0.3 hours | a hosted runner (correctness only) |
 | `jan-kafka-correct` | the January 2027 round: `full`'s K1, K2 and K3 for the three tools, and `verify-fault` for VTOP's `verify-readback` only (the other profiles issue no object GET, so the cell refuses them); 44 rows | about 6.5 hours | the dedicated Linux host |
+| `jan-store-outage` | the January 2027 round: `hosted-store-outage` with 300,000 records before the tool starts; 12 rows | about 1.6 hours | the dedicated Linux host |
 | `dec-drain`, `dec-live` | the December 2026 runs `archive-v0127-drain` and `archive-v0127-live`, as they were run; a test compares each with the plan its run recorded | about 3.2 and 3 hours | the dedicated Linux host |
 
 A plan may state its `expected_rows` and `projected_hours`, as the `jan-*` plans do; the runner refuses one whose cells
@@ -124,6 +162,11 @@ python3 benchmarks/archive_compare/run.py --check benchmarks/archive_compare/res
 # Whether a hosted-live run accepted the possible rate and refused the impossible one.
 (cd benchmarks && python3 -m compare_common.assert_live archive_compare/results/archive-<stamp>)
 
+# Whether VTOP lost a record in a `store-outage` row, and whether every such row came to a result: exit 0 when all did
+# and VTOP lost none, 1 for a loss of VTOP or a control that is not what it must be, 3 for NO RESULT. A loss of another
+# tool is printed as measured.
+(cd benchmarks && python3 -m archive_compare.assert_no_loss archive_compare/results/archive-<stamp>)
+
 # The checker alone, on a mirror of a bucket.
 python3 benchmarks/archive_compare/check_bucket.py --objects <dir> --tag <run tag> --expected <N>
 
@@ -149,8 +192,8 @@ understated but does not grow with the length of the run.
 
 The correctness plans also run on a GitHub-hosted runner:
 [`archive-compare.yml`](../../.github/workflows/archive-compare.yml) (`workflow_dispatch` with `plan` = `smoke`,
-`hosted-store-kills`, `hosted-time-kills-fault`, `hosted-live` or `hosted-verify-readback`; `smoke` nightly, never on a pull
-request). The run directory is
+`hosted-store-kills`, `hosted-time-kills-fault`, `hosted-live`, `hosted-verify-readback`, `hosted-store-outage` or
+`hosted-controls`; `smoke` nightly, never on a pull request). The run directory is
 uploaded as an artifact; a data PR commits it under `results/` by hand.
 
 ## Adding a tool or a profile
@@ -174,11 +217,11 @@ A fault cell is one method and these entries:
    or in a file under `logs/`.
 2. [`run.py`](run.py): a driver method beside `_offer_live` and `_kill_and_restart`, called where `_cell` runs the
    started tool, and the cell in `uses_tap` if the tool must reach the store through the S3 tap (`compare_common/tap.py`'s
-   `TAP_CELLS` must allow it).
+   `TAP_CELLS` must allow it). A cell scored for loss is also in `kind.LOSS_CELLS`, which gives it the NO RESULT rule.
 3. [`plans.json`](plans.json): a hosted plan that proves it, and the dedicated host's.
 4. [`report.py`](report.py): the cell in a chart's cells, or a chart of its own; [`fixture.py`](fixture.py): its columns.
 5. The workflow's list of plans, and a step that fails the job when the rows do not show the fault was reached
-   (`assert_readback`, `assert_live`): `run.py` itself exits 0 on any complete run.
+   (`assert_readback`, `assert_live`, `assert_no_loss`): `run.py` itself exits 0 on any complete run.
 
 ## Output
 
@@ -187,7 +230,7 @@ A fault cell is one method and these entries:
 digests, every configuration verbatim with its sha256 and the Connect worker's, the JVM flags, the telemetry
 statement of each tool, the plan, the command that started the run and one more per resume (`commands`), the
 deviations), and `logs/<key>/` (the tool's log, the tap trace in tap cells, the
-offset commits, the producer's log, the bucket snapshot the checker read).
+offset commits, the producer's log, the bucket snapshot the checker read, `outage.json` in the `store-outage` cell).
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 
@@ -206,6 +249,8 @@ offset commits, the producer's log, the bucket snapshot the checker read).
   record's offset is its partition's count; its produce time is the generator's write time.
 - Time to store-visible, time to source-committed and the produce time share the Docker VM's clock; the window start
   and the kill times are the harness host's clock, the same clock on a Linux host.
+- The `-small` profiles write an object per 1,000 records, which is not a setting for production: many batches are then in
+  flight when the store goes away. They are used in `store-outage` only.
 - Connect runs standalone (one worker, no internal topics).
 
 ## Known limits

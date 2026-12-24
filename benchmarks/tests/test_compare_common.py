@@ -913,6 +913,77 @@ def test_the_tap_is_refused_in_a_drain_or_live_cell():
     tap.refuse_in_cell("verify-fault")
 
 
+async def _dial(port):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    return reader, writer
+
+
+async def _reset(reader):
+    try:
+        return await asyncio.wait_for(reader.read(1), 5) == b""
+    except ConnectionError:
+        return True
+
+
+def test_an_outage_resets_what_is_open_counts_what_is_dialled_and_ends_by_itself(tmp_path):
+    trace = str(tmp_path / "tap.csv")
+
+    async def test(t, port, events):
+        await _client(port, [("PUT", "/b/before", b"abc")])
+        before = t.state()["last_put_ok_at"]
+        idle, _w1 = await _dial(port)
+        busy, busy_writer = await _dial(port)
+        busy_writer.write(b"PUT /b/cut HTTP/1.1\r\nHost: minio:9000\r\nContent-Length: 3\r\n\r\nabc")
+        await asyncio.sleep(0.1)  # the store answers after 0.5 s
+        t.outage(0.6)
+        assert await _reset(idle) and await _reset(busy)
+        for _ in range(3):
+            reader, _writer = await _dial(port)
+            assert await _reset(reader)
+        entry = t.state()["outages"][0]
+        assert (entry["refused"], entry["cut"]) == (3, 1)
+        assert entry["ends_at"] - entry["started_at"] == pytest.approx(0.6)
+        with pytest.raises(tap.TapRefused, match="an outage is running"):
+            t.outage(1)
+        assert t.state()["last_put_ok_at"] == before > 0  # the request that was cut off was not answered
+        await asyncio.sleep(0.6)
+        assert await _client(port, [("PUT", "/b/after", b"abc")]) == [b"hello world"]
+        assert t.state()["last_put_ok_at"] > entry["ends_at"] and t.state()["outages"] == [entry]
+        t.close()
+
+    asyncio.run(_with_tap(test, trace_path=trace, delay=lambda line: 0.5 if "/b/cut" in line else 0.0))
+    rows = _trace_rows(trace)
+    assert [r["path"] for r in rows if r["method"]] == ["/b/before", "/b/after"]
+    assert [r["killed"] for r in rows if not r["method"]] == ["outage"] * 3
+
+
+def test_an_outage_of_no_time_cuts_and_refuses_nothing():
+    async def test(t, port, events):
+        reader, writer = await _dial(port)
+        t.outage(0)
+        writer.write(b"GET /b/k HTTP/1.1\r\nHost: minio:9000\r\n\r\n")
+        assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+        assert [(o["refused"], o["cut"]) for o in t.outages] == [(0, 0)]
+        with pytest.raises(tap.TapRefused):
+            t.outage(-1)
+        writer.close()
+
+    asyncio.run(_with_tap(test))
+
+
+def test_the_taps_control_port_starts_an_outage():
+    async def test(t, port, events):
+        control = await asyncio.start_server(lambda r, w: tap._control(t, r, w), "127.0.0.1", 0)
+        body = b'{"seconds": 0}'
+        reader, writer = await _dial(control.sockets[0].getsockname()[1])
+        writer.write(b"POST /outage HTTP/1.1\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        answer = await reader.read()
+        assert answer.startswith(b"HTTP/1.1 200") and len(json.loads(answer.split(b"\r\n\r\n", 1)[1])["outages"]) == 1
+        control.close()
+
+    asyncio.run(_with_tap(test))
+
+
 def test_the_tap_traces_every_request(tmp_path):
     trace = str(tmp_path / "tap.csv")
 

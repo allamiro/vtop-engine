@@ -11,16 +11,17 @@ import re
 
 import pytest
 
-from archive_compare import check_bucket, commits, faults, fixture, producer, run
-from archive_compare.kind import KIND, TOOLS
-from compare_common import checker, kills, lab, registry, runner, schema
+from archive_compare import assert_no_loss, check_bucket, commits, faults, fixture, outage, producer, run
+from archive_compare.kind import CONTROLS, KIND, LOSS_CELLS, TOOLS
+from compare_common import checker, kills, lab, lossy_control, registry, runner, schema
 from compare_common import plan as plans
 from compare_common import tap as tap_module
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARCHIVE = os.path.join(os.path.dirname(HERE), "archive_compare")
 TAG = "abcd1234"
-WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-live", "hosted-verify-readback")
+WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-live", "hosted-verify-readback",
+                  "hosted-store-outage", "hosted-controls")
 PLANS = sorted(plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"])
 
 
@@ -456,12 +457,12 @@ def test_vtop_profile_verify_off_is_refused_in_crash_cells(tmp_path):
         driver.execute(item)
 
 
-def test_the_tap_is_refused_in_a_drain_or_live_cell_and_only_k1_k2_and_the_fault_cell_use_it(tmp_path):
+def test_the_tap_is_refused_in_a_drain_or_live_cell_and_only_k1_k2_and_the_store_fault_cells_use_it(tmp_path):
     for cell in ("drain", "live", "smoke"):
         with pytest.raises(tap_module.TapRefused, match="only in crash and fault cells"):
             run.Lab("p", "vector", "/dev/null", cell=cell, vtop_image="", tap=True, logs=str(tmp_path / cell),
                     cpus="1", memory="2g", partitions=3)
-    assert {c for c in KIND.cells if run.uses_tap(c)} == {"crash-K1", "crash-K2", "verify-fault"}
+    assert {c for c in KIND.cells if run.uses_tap(c)} == {"crash-K1", "crash-K2", "verify-fault", "store-outage"}
     assert not any(run.uses_tap(c) for c in ("smoke", "drain", "live", "crash-K3"))
 
 
@@ -932,6 +933,386 @@ def test_the_fault_cell_writes_the_readback_evidence_only_into_a_vtop_verify_rea
         assert note == {} and "duplicates:" not in out.get("note", "")
 
 
+# --------------------------------------------------- store-outage
+
+
+def _back(second, partition, start):
+    return (f"2026-12-23T19:53:{second:09.6f}Z  WARN vtop_cli::engine: batch did not reach VERIFIED; its range was "
+            f'handed back to the source and will be re-read source_type=kafka start=Kafka {{ topic: "bench", '
+            f"partition: {partition}, start_offset: {start}, end_offset: {start + 999}, topic_id: None }}")
+
+
+OUTAGE_START = checker.parse_time("2026-12-23T19:53:10Z")
+
+
+def _outages(*met):
+    return [{"started_at": OUTAGE_START + 10 * i, "ends_at": OUTAGE_START + 10 * i + 5, "refused": refused, "cut": cut}
+            for i, (refused, cut) in enumerate(met)]
+
+
+def test_an_outage_counts_when_two_ranges_of_one_partition_were_handed_back_in_it():
+    log = "\n".join([
+        _back(5, 0, 1000), _back(6, 0, 2000),          # before the first outage: no outage's
+        _back(11, 0, 3000), _back(12, 0, 3000),        # one range, tried twice
+        _back(12.5, 1, 7000),                          # another partition's
+        "\x1b[2m" + _back(21, 2, 5000) + "\x1b[0m", _back(29.9, 2, 4000),  # two of one partition, one of them late
+        "2026-12-23T19:53:22Z  WARN vtop_cli::engine: something else partition: 2, start_offset: 9"])
+    entries = outage.rounds(_outages((4, 1), (7, 0), (0, 0)), outage.handed_back(log))
+    assert [entry["handed_back"] for entry in entries] == [{"0": [3000], "1": [7000]}, {"2": [4000, 5000]}, {}]
+    assert outage.reached(entries) == 2 and outage.doubles(entries) == 1
+    assert outage.note("vtop", entries, 5, 2) == (
+        "2 of 3 outages met (connections reset 5/7/0); two or more ranges of one partition handed back in 1 (most per "
+        "outage 1/2/0); 5 missing records lie in 2 objects no finished batch names")
+    assert "handed back" not in outage.note("vector", entries, 0, 0)
+
+
+def test_a_row_without_the_fault_is_no_result_and_a_vtop_pass_needs_the_losss_shape():
+    idle = outage.rounds(_outages((0, 0), (0, 0)))
+    for system in ("vtop", "vector", "lossy-control"):
+        assert outage.not_reached(system, idle, 0).startswith("NO RESULT: fault not reached")
+        assert outage.not_reached(system, idle, 9).startswith("NO RESULT")  # a gap that no outage explains is no loss
+    single = outage.rounds(_outages((3, 0)), [(OUTAGE_START + 1, 0, 1000), (OUTAGE_START + 2, 1, 1000)])
+    assert "in none were two ranges of one partition" in outage.not_reached("vtop", single, 0)
+    assert outage.not_reached("vtop", single, 1) is None  # records missing after a fault: a loss, whatever its shape
+    assert outage.not_reached("vector", single, 0) is None
+    double = outage.rounds(_outages((3, 0)), [(OUTAGE_START + 1, 0, 1000), (OUTAGE_START + 2, 0, 0)])
+    assert outage.not_reached("vtop", double, 0) is None
+
+
+def _manifest(key):
+    return json.dumps({"object": {"uri": f"s3://bench/{key}"}}).encode()
+
+
+def test_a_record_is_archived_when_a_manifest_names_its_object_not_when_it_lies_in_the_bucket():
+    objects = _bucket(per_object=40, count=200)
+    keys = sorted(objects)
+    for key in keys[1:]:
+        objects[key.replace(".jsonl.gz", ".manifest.json")] = _manifest(key)
+    named, loose = check_bucket.finished(checker.Snapshot(objects, {}, []), manifests=True)
+    result = check_bucket.check(named, 200, TAG)
+    assert set(loose) == {keys[0]} and result.gaps == 40 and result.missing == set(range(40))
+    assert check_bucket.only_in(loose, result.missing, TAG) == 40
+    assert check_bucket.only_in(loose, set(range(30, 60)), TAG) == 10
+    # a second copy in an object nothing names is not a duplicate, and hides nothing
+    objects["vtop/again.jsonl.gz"] = objects[keys[1]]
+    named, loose = check_bucket.finished(checker.Snapshot(objects, {}, []), manifests=True)
+    assert check_bucket.check(named, 200, TAG).duplicates == 0 and len(loose) == 2
+    with pytest.raises(RuntimeError, match="no manifest in the bucket"):
+        check_bucket.finished(checker.Snapshot(_bucket(), {}, []), manifests=True)
+
+
+def test_a_tool_without_manifests_has_finished_what_is_at_its_final_key_and_a_staged_object_is_not():
+    objects = _bucket(per_object=40, count=200)
+    keys = sorted(objects)
+    objects["connect/.temp-upload/x"] = objects.pop(keys[0])
+    named, loose = check_bucket.finished(checker.Snapshot(objects, {}, []), manifests=False)
+    result = check_bucket.check(named, 200, TAG)
+    assert result.gaps == 40 and result.orphan_objects == 1 and check_bucket.only_in(loose, result.missing, TAG) == 40
+
+
+class _OutageTool:
+    """The lab of a store-outage run, answered by the test: `lost` records are in no object."""
+
+    def __init__(self, tag, logs, system="vtop", lost=(), log="", refused=3, loose=()):
+        self.tag, self.logs, self.system, self.log, self.refused = tag, logs, system, log, refused
+        self.produced_path = os.path.join(logs, "produced.csv")
+        self.lost, self.loose, self.total, self.outages, self.fed = set(lost), set(loose), 60, [], []
+
+    def backlog(self, seed, tag, start, count, size):
+        self.count = count
+
+    def end_offsets(self):
+        return producer.counts(0, self.total if self.fed else self.count, 3)
+
+    def create_tool(self):
+        return "container"
+
+    def start_tool(self):
+        return 0.0
+
+    def produce(self, args, timeout):
+        """Writes on until the runner says stop, as the real one does: records 60 to 119."""
+        self.fed = args
+        stop = os.path.join(self.logs, args[args.index("--stop-file") + 1].rsplit("/", 1)[1])
+        for _ in range(500):
+            if os.path.exists(stop):
+                break
+            REAL_SLEEP(0.01)
+        with open(self.produced_path, "w", encoding="utf-8") as handle:
+            handle.writelines(f"{seq},0,0,1.0\n" for seq in range(60, 120))
+        self.total = 120
+
+    def tap_ctl(self, path, body=None):
+        if path == "/outage":
+            self.outages.append({"started_at": OUTAGE_START, "ends_at": OUTAGE_START + body["seconds"],
+                                 "refused": self.refused, "cut": 0})
+        return {"put_count": 12, "last_put_ok_at": OUTAGE_START + 100, "outages": self.outages}
+
+    def listing(self):
+        return [{"key": "one", "size": 1}]
+
+    def running(self):
+        return True
+
+    def timeline(self):
+        class Timeline:
+            @staticmethod
+            def lag(ends):
+                return 0
+        return Timeline()
+
+    def log_text(self):
+        return self.log
+
+    def snapshot(self, out_dir):
+        objects = {}
+        for start in range(0, 120, 20):
+            for name, keep in (("o", lambda seq: seq not in self.lost), ("loose", lambda seq: seq in self.loose)):
+                body = b"".join(producer.record(746, self.tag, seq, 100) + b"\n" for seq in range(start, start + 20)
+                                if keep(seq))
+                if body:
+                    objects[f"vtop/{name}{start}.jsonl.gz"] = gzip.compress(body, mtime=0)
+                    if name == "o":
+                        objects[f"vtop/{name}{start}.manifest.json"] = _manifest(f"vtop/{name}{start}.jsonl.gz")
+        return checker.Snapshot(objects, {}, [])
+
+
+class _NoSampler:
+    samples, errors, interval = [], [], 0.5
+
+    def __init__(self, *args):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+REAL_SLEEP = run.time.sleep
+DOUBLE = "\n".join([_back(11, 0, 1000), _back(12, 0, 0)])
+
+
+def _outage_cell(tmp_path, monkeypatch, quiesce=None, system="vtop", profile="strong-small", **tool):
+    monkeypatch.setattr(run.cgroup, "Sampler", _NoSampler)
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(run, "quiesce", quiesce or (lambda *args, **kwargs: []))
+    driver = run.Runner(None, fixture.environment("r"), str(tmp_path), "")
+    stub = _OutageTool(driver.tag, str(tmp_path), system=system, **tool)
+    item = plans.Planned(system, profile, "store-outage", 1, {"record_size": 100},
+                         {"records": 60, "rate": 1500, "stops": 2, "outage_seconds": 20}, "correctness")
+    return driver._cell(item, stub, str(tmp_path)), stub
+
+
+def test_the_outage_cell_scores_the_backlog_and_what_was_written_during_the_outages(tmp_path, monkeypatch):
+    open(tmp_path / run.STOP_FILE, "w").close()  # of an earlier try: it must not stop this one's producer
+    out, stub = _outage_cell(tmp_path, monkeypatch, log=DOUBLE)
+    assert (out["records_expected"], out["gaps"], out["duplicates"]) == (120, 0, 0)
+    assert len(stub.outages) == 2 and stub.fed[stub.fed.index("--start") + 1] == "60"
+    assert stub.fed[stub.fed.index("--base-offsets") + 1] == ",".join(map(str, producer.counts(0, 60, 3)))
+    assert json_load(tmp_path / "outage.json")[1]["handed_back"] == {"0": [0, 1000]}
+    row = {**dict.fromkeys(KIND.columns, ""), **{k: str(v) for k, v in out.items()}, "status": "ok",
+           "cell": "store-outage"}
+    assert KIND.check_row(row) == []
+
+
+def test_the_outage_cell_counts_a_loss_and_what_of_it_lies_in_the_bucket(tmp_path, monkeypatch):
+    out, _ = _outage_cell(tmp_path, monkeypatch, lost=range(20, 30), loose=range(25, 35), log=DOUBLE)
+    assert out["gaps"] == 10 and out["records_present"] == 110
+    assert "5 missing records lie in 1 objects no finished batch names" in out["note"]
+
+
+@pytest.mark.parametrize("tool, reason", [
+    ({"refused": 0, "log": DOUBLE}, "NO RESULT: fault not reached: no connection of vtop was reset in 2 outages"),
+    ({"refused": 0, "lost": range(5)}, "NO RESULT: fault not reached: no connection"),
+    ({"log": _back(11, 0, 1000)}, "in none were two ranges of one partition"),
+    ({"quiesce": "late"}, "NO RESULT: not caught up: no quiescence")])
+def test_the_outage_cell_never_scores_a_run_without_the_fault_or_one_that_did_not_catch_up(tmp_path, monkeypatch, tool,
+                                                                                          reason):
+    def late(*args, **kwargs):
+        raise runner.ToolFailed("no quiescence within 45 minutes (3 objects, the group's lag 9 records)")
+
+    with pytest.raises(runner.CellRefused, match=reason):
+        _outage_cell(tmp_path, monkeypatch, **{**tool, **({"quiesce": late} if "quiesce" in tool else {})})
+    assert os.path.exists(tmp_path / "outage.json")
+
+
+def test_the_catch_up_limit_is_the_plans(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(run, "LOSS_CELLS", ())  # then the quiesce error is the tool's own failure, as in other cells
+
+    def quiesce(*args, quiet, timeout):
+        seen.append(timeout)
+        raise runner.ToolFailed("late")
+
+    with pytest.raises(runner.ToolFailed, match="late"):
+        _outage_cell(tmp_path, monkeypatch, quiesce=quiesce)
+    assert seen == [45 * 60]
+
+
+def _loss_run(parent, name, run_id):
+    return fixture.write_run(str(parent), run_id=run_id, plan_name=name,
+                             host_class="dedicated" if name.startswith("jan") else "hosted")
+
+
+def test_assert_no_loss_fails_on_vtops_loss_and_on_no_result_and_prints_another_tools_loss(tmp_path, capsys):
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
+    assert assert_no_loss.main([run_dir]) == 0
+    fixture.update_rows(run_dir, "vector", "store-outage", gaps="7")
+    assert assert_no_loss.main([run_dir]) == 0
+    assert "vector/acks-small/store-outage/1/1024: LOSS (measured): 7 of" in capsys.readouterr().out
+    fixture.update_rows(run_dir, "connect-lenses", "store-outage", status="refused", gaps="",
+                        note="NO RESULT: not caught up: lag 3")
+    assert assert_no_loss.main([run_dir]) == 3
+    assert "FAIL: connect-lenses/exactly-once-small/store-outage/1/1024: NO RESULT: not caught up" in \
+        capsys.readouterr().out
+    fixture.update_rows(run_dir, "vtop", "store-outage", gaps="1")
+    assert assert_no_loss.main([run_dir]) == 1  # a loss wins over a row with no result
+    assert "FAIL: vtop/strong-small/store-outage/2/1024: LOSS: 1 of" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status, note", [("failed", "the tool died"), ("refused", "did not pass its smoke")])
+def test_assert_no_loss_takes_no_failed_or_refused_row_for_a_pass(tmp_path, capsys, status, note):
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
+    fixture.update_rows(run_dir, "vtop", "store-outage", status=status, note=note)
+    assert assert_no_loss.main([run_dir]) == 3
+    assert f"NO RESULT: {status}: {note}" in capsys.readouterr().out
+
+
+def test_assert_no_loss_needs_the_control_to_lose_and_the_faultless_variants_to_be_no_result(tmp_path, capsys):
+    run_dir = _loss_run(tmp_path, "hosted-controls", "r1")
+    assert assert_no_loss.main([run_dir]) == 1
+    out = capsys.readouterr().out
+    assert "the control lost nothing" in out and out.count("it had to be 'NO RESULT") == 2
+    path = os.path.join(run_dir, "archive.csv")
+    rows = schema.read_rows(path, KIND)
+    os.remove(path)
+    says = {"1024": {"gaps": "9"}, "512": {"status": "refused", "note": outage.NOT_REACHED + ": x"},
+            "256": {"status": "refused", "note": outage.NOT_CAUGHT_UP + ": x"}}
+    for row in rows:
+        schema.append_row(path, KIND, {**row, **(says[row["record_size"]] if row["cell"] in LOSS_CELLS else {})})
+    assert assert_no_loss.main([run_dir]) == 0
+    # the wrong reason is not the one the variant is there for
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text.replace(outage.NOT_CAUGHT_UP, outage.NOT_REACHED))
+    assert assert_no_loss.main([run_dir]) == 1
+
+
+def test_assert_no_loss_says_when_a_run_holds_nothing_to_judge(tmp_path, capsys):
+    assert assert_no_loss.main([_loss_run(tmp_path, "hosted-live", "r1")]) == 3
+    assert assert_no_loss.main([str(tmp_path / "missing")]) == 2
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r2")
+    path = os.path.join(run_dir, "archive.csv")
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.readlines()
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.writelines(line for line in lines if "vtop,strong-small,store-outage,3" not in line)
+    assert assert_no_loss.main([run_dir]) == 3
+    assert "the run holds no such row" in capsys.readouterr().out
+
+
+def test_a_controls_run_is_checked_like_any_and_never_charted(tmp_path):
+    run_dir = _loss_run(tmp_path, "hosted-controls", "r1")
+    assert run.check(run_dir) == 0
+    with pytest.raises(schema.RunRefused, match="lossy-control, built to fail: a proof of a cell, never charted"):
+        schema.load_run(run_dir, KIND)
+    reg = registry.load()
+    assert not set(CONTROLS) & set(reg["products"]) and not set(CONTROLS) & set(registry.family_order(reg, "archive"))
+
+
+@pytest.mark.parametrize("system, base, small, changed", [
+    ("vtop", "strong", "strong-small", {"  max_records: 100000000": ["  max_records: 1000",
+                                                                     "  idle_poll_interval_ms: 100"]}),
+    ("vector", "acks", "acks-small", {"    batch:": ["    batch:", "      max_events: 1000"]})])
+def test_a_small_profile_differs_from_its_base_only_in_what_its_header_says(system, base, small, changed):
+    lines = _strip_comments(_read(TOOLS[system]["profiles"][base]))
+    want = [new for line in lines for new in changed.get(line, [line])]
+    assert _strip_comments(_read(TOOLS[system]["profiles"][small])) == want
+
+
+def test_connects_small_profile_retries_an_outage_and_writes_an_object_per_1000_records():
+    base, small = (_strip_comments(_read(TOOLS["connect-lenses"]["profiles"][name]))
+                   for name in ("exactly-once", "exactly-once-small"))
+    assert [line.replace("'flush.count'=1000)", "'flush.count'=100000000)") for line in small
+            if not re.match(r"connect\.s3\.(error\.policy|max\.retries|retry\.interval)=", line)] == base
+    assert "connect.s3.error.policy=RETRY" in small and "connect.s3.max.retries=20" in small
+
+
+def test_the_live_producer_goes_on_from_the_backlog_and_stops_when_it_is_told_to():
+    clock = {"now": 1000.0}
+    log = io.StringIO()
+
+    def sleep(seconds):
+        clock["now"] += seconds
+
+    base = producer.counts(0, 200)
+    nxt = producer.live(io.BytesIO(), log, seed=746, tag=TAG, start=200, rate=500.0, seconds=3600.0, size=100,
+                        base_offsets=base, clock=lambda: clock["now"], sleep=sleep,
+                        stopped=lambda: clock["now"] >= 1001.0)
+    rows = [[int(field) for field in line.split(",")[:3]] for line in log.getvalue().splitlines()]
+    assert 690 <= nxt <= 701 and [row[0] for row in rows] == list(range(200, nxt))
+    assert [(part, offset) for _seq, part, offset in rows] == producer.layout(nxt)[200:]
+
+
+# ------------------------------------------------------- the lossy control
+
+
+def _varint(value):
+    value = (value << 1) ^ (value >> 63)
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes(out + bytes([value]))
+
+
+def _record_batch(base, values, attributes=0):
+    body = b""
+    for index, value in enumerate(values):
+        key = _varint(2) + b"k1"
+        record = b"\x00" + _varint(index * 7) + _varint(index) + key + _varint(len(value)) + value + b"\x00"
+        body += _varint(len(record)) + record
+    length = len(body) + lossy_control.BATCH_HEAD.size - 12
+    head = (base, length, 0, 2, 0, attributes, len(values) - 1, 0, 0, -1, -1, -1,
+            len(values))
+    return lossy_control.BATCH_HEAD.pack(*head) + body
+
+
+def test_the_control_reads_every_record_of_a_fetch_and_leaves_a_batch_that_is_cut_off():
+    long = b"x" * 1024
+    data = _record_batch(40, [b"a", long]) + _record_batch(42, [b"c"])
+    assert lossy_control.records_in(data) == [(40, b"a"), (41, long), (42, b"c")]
+    assert lossy_control.records_in(data[:-1]) == [(40, b"a"), (41, long)]
+    with pytest.raises(lossy_control.ProtocolError, match="only uncompressed"):
+        lossy_control.records_in(_record_batch(0, [b"a"], attributes=1))
+
+
+def test_the_control_commits_before_it_uploads_and_does_not_try_a_failed_upload_again():
+    done = []
+
+    def upload(key, body):
+        done.append(("put", key, gzip.decompress(body)))
+        if len(done) > 2:
+            raise ConnectionResetError("gone")
+        return 200
+
+    control = lossy_control.Control(1, 2, 5.0, lambda offsets: done.append(("commit", offsets)), upload,
+                                    lambda text: None)
+    control.take({0: (0, [(0, b"a"), (1, b"b"), (2, b"c")])}, now=10.0)
+    assert done == [("commit", {0: 2}), ("put", "control/p0/000000000000-000000000002.jsonl.gz", b"a\nb\n")]
+    control.take({0: (0, [(2, b"c"), (3, b"d")])}, now=11.0)  # offset 2 again: a batch is served from its first record
+    assert done[2:] == [("commit", {0: 4}), ("put", "control/p0/000000000002-000000000004.jsonl.gz", b"c\nd\n")]
+    assert control.lost == 2
+    control.take({0: (0, [])}, now=99.0)
+    assert len(done) == 4  # the lost records are not tried again
+    control.take({0: (0, [(4, b"e")])}, now=100.0)
+    control.take({0: (0, [])}, now=105.0)  # an idle tail goes after the linger
+    assert done[4] == ("commit", {0: 5})
+
+
 # ----------------------------------------------------------- kill points
 
 
@@ -950,10 +1331,12 @@ def test_every_tool_meets_the_same_kill_schedule_for_a_cell_and_repetition():
 
 
 def test_tools_json_is_the_one_list_of_tools_and_every_profile_has_a_committed_config():
-    assert {s: tuple(v["profiles"]) for s, v in TOOLS.items()} == KIND.profiles == {
-        "connect-lenses": ("exactly-once",), "vtop": ("strong", "verify-off", "verify-readback"),
-        "vector": ("acks", "disk-buffer")}
-    for spec in TOOLS.values():
+    assert {s: tuple(v["profiles"]) for s, v in {**TOOLS, **CONTROLS}.items()} == KIND.profiles == {
+        "connect-lenses": ("exactly-once", "exactly-once-small"),
+        "vtop": ("strong", "verify-off", "verify-readback", "strong-small"),
+        "vector": ("acks", "disk-buffer", "acks-small"), "lossy-control": ("commit-first",)}
+    assert KIND.controls == tuple(CONTROLS) == ("lossy-control",)
+    for spec in {**TOOLS, **CONTROLS}.values():
         compose_service = spec["service"]
         assert re.search(rf"(?m)^  {re.escape(compose_service)}:\s*$", _read("benchmarks/archive_compare/compose.yml"))
         for rel in list(spec["profiles"].values()) + list((spec.get("extra_configs") or {}).values()):
@@ -968,22 +1351,21 @@ def test_a_profile_added_to_tools_json_is_run_without_a_change_to_run_py(tmp_pat
     path.write_text(json.dumps(data))
     from archive_compare import kind as kind_module
 
-    assert tuple(kind_module.load_tools(str(path))["vector"]["profiles"]) == ("acks", "disk-buffer", "acks-small-batch")
+    assert tuple(kind_module.load_tools(str(path))["vector"]["profiles"])[-1] == "acks-small-batch"
 
 
 def test_every_tool_config_states_its_telemetry_setting_and_turns_it_off():
-    for profiles in run.CONFIGS.values():
-        for rel in profiles.values():
+    for system in TOOLS:
+        for rel in run.CONFIGS[system].values():
             assert re.search(r"(?m)^#\s*telemetry:", _read(rel)), f"{rel} does not state its telemetry setting"
     for rel in run.CONFIGS["vector"].values():
         assert re.search(r"(?m)^api:\s*\n\s+enabled:\s*false", _read(rel))
     assert 'OTEL_SDK_DISABLED: "true"' in _read("benchmarks/archive_compare/compose.yml")
-    assert re.search(r"(?m)^#\s*telemetry:", _read(TOOLS["connect-lenses"]["profiles"]["exactly-once"]))
 
 
 def test_compose_limits_are_identical_within_a_limit_class():
     limits = lab.compose_limits(_read("benchmarks/archive_compare/compose.yml"))
-    tools = {TOOLS[s]["service"]: limits.get(TOOLS[s]["service"]) for s in TOOLS}
+    tools = {spec["service"]: limits.get(spec["service"]) for spec in {**TOOLS, **CONTROLS}.values()}
     assert all(tools.values()), f"every tool declares limits: {tools}"
     assert len({tuple(sorted(v.items())) for v in tools.values()}) == 1, tools
     one = next(iter(tools.values()))
@@ -1160,7 +1542,7 @@ def test_a_tool_whose_documented_best_config_cannot_be_written_is_a_refused_row_
 
 def test_every_archive_system_is_registered_for_use_case_a():
     reg = registry.load()
-    for system in KIND.profiles:
+    for system in TOOLS:
         registry.require_runnable(reg, system, private=False, use_case="a")
     assert registry.family_order(reg, "archive")[:3] == ["connect-lenses", "vtop", "vector"]
 

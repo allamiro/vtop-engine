@@ -17,7 +17,11 @@ Cells (#746 "Cells"):
   (one in five in the `verify-readback` plans); corrupt objects committed past.
   A tool the tap saw issue no object GET is refused in this cell, not scored
   (`faults.not_applicable`): it was shown nothing corrupt. A VTOP row carries
-  its own log's read-back evidence in `note` (`faults.readback_evidence`).
+  its own log's read-back evidence in `note` (`faults.readback_evidence`);
+- `store-outage` (correctness): the store goes away several times while batches
+  are in flight and a producer writes on. A row counts what is missing only if
+  the tool met the outage and caught up after it; else it is `refused` with
+  `NO RESULT` (`outage.py`), and `assert_no_loss` exits non-zero.
 
 Profiles (#746 "Output normalisation"): VTOP `strong` (the default), the
 labelled `verify-off` (non-default, isolates the cost of verification; never in
@@ -25,7 +29,11 @@ a crash or fault cell) and the labelled `verify-readback` (non-default: BLAKE3,
 designed to verify by reading the object back, so the fault cell's corrupted GET
 reaches it; 4 MiB objects; a correctness profile, in no drain or live cell of
 a shipped plan); Vector `acks` (sink acknowledgements, memory buffer,
-`when_full: block`) and `disk-buffer`; Connect (Lenses) `exactly-once`.
+`when_full: block`) and `disk-buffer`; Connect (Lenses) `exactly-once`. The
+labelled `strong-small`, `acks-small` and `exactly-once-small` write an object
+per 1,000 records, for `store-outage`. The controls of `tools.json` are not
+products: `lossy-control` commits before it uploads, so a fault cell that does
+not show it losing records cannot see a loss.
 """
 from __future__ import annotations
 
@@ -37,6 +45,8 @@ from compare_common import schema
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRASH_CELLS = ("crash-K1", "crash-K2", "crash-K3")
 LIVE_CELLS = ("live", "live-check")  # a producer runs beside the tool
+LOSS_CELLS = ("store-outage",)  # scored for records lost, or NO RESULT (assert_no_loss)
+FAULT_CELLS = ("verify-fault", *LOSS_CELLS)
 CELLS = {
     "smoke": "correctness",
     "drain": "performance",
@@ -46,17 +56,19 @@ CELLS = {
     "crash-K3": "correctness",
     "verify-fault": "correctness",
     "live-check": "correctness",
+    "store-outage": "correctness",
 }
 
 
-def load_tools(path: str = os.path.join(HERE, "tools.json")) -> dict:
-    """tools.json's systems: the one place a tool or a profile is added (see its `_comment`)."""
+def load_tools(path: str = os.path.join(HERE, "tools.json"), part: str = "systems") -> dict:
+    """tools.json's systems (or its `controls`): the one place a tool or a profile is added (see its `_comment`)."""
     with open(path, encoding="utf-8") as handle:
-        return json.load(handle)["systems"]
+        return json.load(handle)[part]
 
 
 TOOLS = load_tools()
-PROFILES = {system: tuple(spec["profiles"]) for system, spec in TOOLS.items()}
+CONTROLS = load_tools(part="controls")
+PROFILES = {system: tuple(spec["profiles"]) for system, spec in {**TOOLS, **CONTROLS}.items()}
 
 CHECK_COLUMNS = ("records_expected", "records_present", "gaps", "duplicates", "torn_objects", "orphan_objects",
                  "unexpected")
@@ -80,11 +92,12 @@ REQUIRED = {
     "crash-K3": CHECK_COLUMNS + CRASH_COLUMNS,
     "verify-fault": CHECK_COLUMNS + FAULT_COLUMNS,
     "live-check": CHECK_COLUMNS + LIVE_COLUMNS[:3],
+    "store-outage": CHECK_COLUMNS,
 }
 
 
 def forbidden(system: str, profile: str, cell: str) -> str | None:
-    if system == "vtop" and profile == "verify-off" and (cell in CRASH_CELLS or cell == "verify-fault"):
+    if system == "vtop" and profile == "verify-off" and (cell in CRASH_CELLS or cell in FAULT_CELLS):
         return ("VTOP's verify-off profile is a deliberate weakening and is never run in a crash or fault cell; "
                 "it exists only to isolate the cost of verification in drain and live")
     return None
@@ -135,4 +148,5 @@ KIND = schema.Kind(
     forbidden=forbidden,
     check_row=check_row,
     unusable=unusable,
+    controls=tuple(CONTROLS),
 )

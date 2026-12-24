@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 
-from archive_compare.kind import KIND, LIVE_CELLS, REQUIRED
+from archive_compare.kind import KIND, LIVE_CELLS, LOSS_CELLS, REQUIRED
 from compare_common import plan as plans
 from compare_common import runner, schema
 
@@ -38,7 +38,8 @@ def environment(run_id: str, plan_name: str = "full", host_class: str = "dedicat
 
 
 def metrics(item: plans.Planned) -> dict:
-    rate = RATE[item.system] * (1.3 if item.profile == "verify-off" else 1.0) * (1 + 0.01 * item.repetition)
+    speedup = 1.3 if item.profile == "verify-off" else 1.0
+    rate = RATE.get(item.system, 20000.0) * speedup * (1 + 0.01 * item.repetition)
     size = int(item.variant["record_size"])
     out = {column: "" for column in REQUIRED[item.cell]}
     records = int(item.params.get("records", 100000))
@@ -65,6 +66,8 @@ def metrics(item: plans.Planned) -> dict:
         out.update({"corrupted_objects": 3, "corrupted_read_back": 3 if item.system == "vtop" else 0,
                     "corrupted_noticed": 3 if item.system == "vtop" else 0,
                     "corrupted_committed_past": 0 if item.system == "vtop" else 3})
+    elif item.cell in LOSS_CELLS:
+        out["note"] = "5 of 5 outages met (fixture)"
     return out
 
 

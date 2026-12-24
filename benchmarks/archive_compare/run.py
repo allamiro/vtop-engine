@@ -31,6 +31,7 @@ committed by hand in a data PR; nothing here commits.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import csv
 import json
@@ -49,8 +50,9 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from archive_compare import check_bucket, commits, faults, producer  # noqa: E402
-from archive_compare.kind import KIND, LIVE_CELLS, TOOLS  # noqa: E402
+from archive_compare import check_bucket, commits, faults, outage, producer  # noqa: E402
+from archive_compare.kind import CONTROLS, KIND, LIVE_CELLS, LOSS_CELLS  # noqa: E402
+from archive_compare.kind import TOOLS as PRODUCTS  # noqa: E402
 from compare_common import (  # noqa: E402
     capacity,
     cgroup,
@@ -73,6 +75,8 @@ RESULTS = os.path.join(HERE, "results")
 BUCKET = "bench"
 TOPIC = "bench"
 PROBE_TOPIC = "capacity-probe"  # the producer's own capacity is measured here, before the tool starts
+STOP_FILE = "stop-producing"  # in the run's logs, where the producer looks for it
+TOOLS = {**PRODUCTS, **CONTROLS}  # what a plan can name; a control has no entry in products.toml
 CONFIGS = {system: dict(spec["profiles"]) for system, spec in TOOLS.items()}
 EXTRA_CONFIGS = {system: dict(spec.get("extra_configs") or {}) for system, spec in TOOLS.items()}
 KAFKA_IMAGE = "apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7"
@@ -528,9 +532,9 @@ def read_trace(logs: str) -> list[dict[str, str]]:
 
 
 def uses_tap(cell: str) -> bool:
-    """K1 and K2 fire on the store's requests and `verify-fault` flips a read-back, so they go through the tap; every
-    other cell goes straight to the store (K3 kills at a seeded time and needs none)."""
-    return cell in ("crash-K1", "crash-K2", "verify-fault")
+    """K1 and K2 fire on the store's requests, `verify-fault` flips a read-back and `store-outage` takes the store away,
+    so they go through the tap; every other cell goes straight to the store (K3 kills at a seeded time)."""
+    return cell in ("crash-K1", "crash-K2", "verify-fault", "store-outage")
 
 
 class Runner:
@@ -541,6 +545,9 @@ class Runner:
         self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"])
 
     def describe(self, item: plans.Planned) -> dict[str, str]:
+        if item.system in CONTROLS:
+            return {"system_version": "this repository", "image_digest": lab.HARNESS_IMAGE,
+                    "config_sha256": self.env["configs"][item.system][item.profile]["sha256"]}
         reg = registry.load()
         entry = registry.product(reg, item.system)
         image = self.vtop_image if item.system == "vtop" else entry.get("image", "")
@@ -671,8 +678,17 @@ class Runner:
                 ends = producer.counts(0, total, partitions)
             elif kind:
                 out.update(self._kill_and_restart(item, tool, points, kind, container, started, timeout))
-            entries = quiesce(lambda: tool.listing(), tool.running, lambda: tool.timeline().lag(ends),
-                              quiet=QUIET_SECONDS, timeout=timeout)
+            elif item.cell == "store-outage":
+                total = self._store_outage(tool, p, seed, size, partitions, records)
+                ends = producer.counts(0, total, partitions)
+            try:
+                entries = quiesce(lambda: tool.listing(), tool.running, lambda: tool.timeline().lag(ends),
+                                  quiet=QUIET_SECONDS, timeout=float(p.get("catch_up_seconds", timeout)))
+            except runner.ToolFailed as exc:
+                if item.cell not in LOSS_CELLS:
+                    raise
+                self._outages(tool, logs)  # what happened, for whoever reads why it did not catch up
+                raise runner.CellRefused(f"{outage.NOT_CAUGHT_UP}: {exc}") from exc
             ended = time.time()
         after = tool.request_counts() if before is not None else None
         harness_requests = None
@@ -686,7 +702,17 @@ class Runner:
             unit = store.requests_by_method(idle_before, tool.request_counts())
             harness_requests = {method: unit[method] * tool.polls for method in unit}
         snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
-        result = check_bucket.check(snap, total, self.tag)
+        if item.cell == "store-outage":
+            named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
+            result = check_bucket.check(named, total, self.tag)
+            met = self._outages(tool, logs)
+            reason = outage.not_reached(item.system, met, result.gaps)
+            if reason:
+                raise runner.CellRefused(reason)
+            unnamed = check_bucket.only_in(loose, result.missing, self.tag)
+            out["note"] = outage.note(item.system, met, unnamed, len(loose))
+        else:
+            result = check_bucket.check(snap, total, self.tag)
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
                     "gaps": result.gaps, "duplicates": result.duplicates, "torn_objects": result.torn_objects,
                     "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
@@ -777,6 +803,58 @@ class Runner:
             raise runner.CellRefused(reason)
         return produced
 
+    def _store_outage(self, tool: Lab, p: dict[str, Any], seed: int, size: int, partitions: int, backlog: int) -> int:
+        """Take the store away `stops` times for `outage_seconds`, with a producer writing on beside the tool; returns
+        how many records the topic then holds.
+
+        The first outage waits for `after_puts` object PUTs, so that there is a commit before it. The next one waits
+        until the store has answered an object PUT again (at most `recover_seconds`: the tools wait up to a minute
+        between tries) and `up_seconds` more, so that each outage meets a tool at work, whatever its pace."""
+        down, up = float(p["outage_seconds"]), float(p.get("up_seconds", 15))
+        stop = os.path.join(tool.logs, STOP_FILE)
+        if os.path.exists(stop):
+            os.remove(stop)
+        base = producer.counts(0, backlog, partitions)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            feed = pool.submit(tool.produce, [
+                "live", "--seed", str(seed), "--tag", self.tag, "--size", str(size), "--rate", str(p["rate"]),
+                "--start", str(backlog), "--base-offsets", ",".join(map(str, base)), "--seconds", "3600",
+                "--stop-file", f"/logs/{STOP_FILE}", "--log", "/logs/produced.csv", "--partitions", str(partitions)],
+                4000)
+            try:
+                puts = int(p.get("after_puts", 10))
+                if not _until(lambda: feed.done() or tool.tap_ctl("/state")["put_count"] >= puts, 300, 1):
+                    raise runner.CellRefused(f"{outage.NOT_REACHED}: the tool made fewer than {puts} object PUTs in "
+                                             "300 s, so nothing was in flight to cut")
+                for _ in range(int(p["stops"])):
+                    if feed.done():
+                        break  # it failed: `result` below says why
+                    until = tool.tap_ctl("/outage", {"seconds": down})["outages"][-1]["ends_at"]
+                    time.sleep(down)
+                    _until(lambda until=until: tool.tap_ctl("/state")["last_put_ok_at"] > until or not tool.running(),
+                           float(p.get("recover_seconds", 120)), 1)
+                    time.sleep(up)
+                early = feed.done()
+            finally:
+                with open(stop, "w", encoding="utf-8"):
+                    pass
+            feed.result()
+        if early:
+            raise RuntimeError("the producer ended before the last outage")
+        total = backlog + len(commits.read_produced(tool.produced_path))
+        ends = producer.counts(0, total, partitions)
+        if tool.end_offsets() != ends:
+            raise RuntimeError(f"the topic holds {tool.end_offsets()} records a partition, the producer logged {ends}")
+        return total
+
+    def _outages(self, tool: Lab, logs: str) -> list[dict[str, Any]]:
+        """The run's outages with what the tap and VTOP's own log say of each; kept in `logs/<key>/outage.json`."""
+        ranges = outage.handed_back(tool.log_text()) if tool.system == "vtop" else []
+        met = outage.rounds(tool.tap_ctl("/state")["outages"], ranges)
+        with open(os.path.join(logs, "outage.json"), "w", encoding="utf-8") as handle:
+            json.dump(met, handle, indent=1)
+        return met
+
     def _kill_and_restart(self, item: plans.Planned, tool: Lab, points: list[kills.KillPoint], kind: str,
                           container: str, started: float, timeout: float) -> dict[str, Any]:
         """Take the schedule's kills, restarting the tool after each; returns the row's `kills` (and a `note`)."""
@@ -858,7 +936,8 @@ def readback_note(out: dict[str, Any], gets: int, log_text: str, tap_corrupted: 
 
 def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image: str, configs: dict) -> dict:
     reg = registry.load()
-    images = {s: registry.product(reg, s).get("image", "") for s in plan["systems"] if s != "vtop"}
+    images = {s: lab.HARNESS_IMAGE if s in CONTROLS else registry.product(reg, s).get("image", "")
+              for s in plan["systems"] if s != "vtop"}
     images["vtop"] = lab.image_id(vtop_image) if vtop_image else ""
     for system in plan["systems"]:
         if TOOLS[system].get("image_tag"):
@@ -951,7 +1030,7 @@ def ensure_tool_images(systems: list[str], reg: dict[str, Any], rebuild: bool) -
                 log(f"building {tag} from {spec['dockerfile']}")
                 lab.sh(["docker", "build", "-f", os.path.join(REPO, spec["dockerfile"]), "-t", tag,
                         os.path.dirname(os.path.join(REPO, spec["dockerfile"]))], timeout=3600)
-        elif system != "vtop":
+        elif system != "vtop" and system not in CONTROLS:
             lab.ensure_image(registry.product(reg, system)["image"])
 
 
@@ -1012,7 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     reg = registry.load()
     registry.check(reg)
-    for system in plan["systems"]:
+    for system in [s for s in plan["systems"] if s not in CONTROLS]:
         registry.require_runnable(reg, system, private=args.private, use_case="a")
     drift = environment.config_drift(config_paths(plan["systems"]))
     if drift:

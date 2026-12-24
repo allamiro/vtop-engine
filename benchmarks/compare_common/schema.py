@@ -69,6 +69,9 @@ class Kind(NamedTuple):
     # the CSV with its observed counts; a report leaves it out of comparative totals and says so.
     unusable: Callable[[dict[str, str]], str | None] | None = None
     rotate_systems: bool = False
+    # Systems that are not products: each is built to fail a cell, to show that the cell sees the failure. They are in
+    # `profiles` so that a run and its check know them; no run that holds one is loaded for a chart (`load_run`).
+    controls: tuple[str, ...] = ()
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -190,10 +193,11 @@ def check_rows(rows: Sequence[dict[str, str]], kind: Kind, env: dict[str, Any],
         if row["host_class"] == "hosted" and row["metric_class"] == "performance":
             problems.append(f"{where}: a performance row from a hosted runner; only correctness metrics are valid "
                             "there (#744 section 4.4)")
-        try:
-            reg.require_chartable(registry, system)
-        except reg.RegistryError as exc:
-            problems.append(f"{where}: {exc}")
+        if system not in kind.controls:
+            try:
+                reg.require_chartable(registry, system)
+            except reg.RegistryError as exc:
+                problems.append(f"{where}: {exc}")
         if kind.forbidden:
             reason = kind.forbidden(system, profile, cell)
             if reason:
@@ -239,6 +243,9 @@ def load_run(run_dir: str, kind: Kind, *, require_complete: bool = True,
         raise RunRefused(f"{run_dir}: a --private run is never charted")
     rows = read_rows(os.path.join(run_dir, f"{kind.name}.csv"), kind)
     problems = check_rows(rows, kind, env, registry)
+    controls = sorted({row["system"] for row in rows} & set(kind.controls))
+    if controls:
+        problems.append(f"it holds rows of {', '.join(controls)}, built to fail: a proof of a cell, never charted")
     plan = env.get("plan")
     if not isinstance(plan, dict):
         raise RunRefused(f"{run_dir}: environment.json records no plan")

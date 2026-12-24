@@ -21,7 +21,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from archive_compare.kind import KIND  # noqa: E402
+from archive_compare.kind import KIND, LOSS_CELLS  # noqa: E402
 from compare_common import report as creport  # noqa: E402
 from compare_common import schema  # noqa: E402
 
@@ -77,6 +77,11 @@ REPORT = creport.Report(
                        M("torn", "torn objects", "torn_objects", "lower", CRASH, reduce="sum", digits=0),
                        M("orphans", "orphan objects", "orphan_objects", "lower", CRASH, reduce="sum",
                          digits=0))),
+        creport.Chart("archive-outside-fault", "Records lost to a fault outside the tool",
+                      "store-outage: the store goes away {stops} times for {outage_seconds} s while batches are in "
+                      "flight, objects of 1,000 records. A run counts only if the tool met the fault and caught up.",
+                      (M("lost", "records lost (gaps)", "gaps", "lower", LOSS_CELLS, reduce="sum", digits=0),
+                       M("twice", "duplicate records", "duplicates", "lower", LOSS_CELLS, reduce="sum", digits=0))),
         creport.Chart("archive-verify-fault", "A corrupted read-back",
                       "The tap flips one bit in the body of a read-back of one object in {fault_one_in}. A tool that "
                       "never reads back cannot notice it: that is by design, and no speed ranking is drawn from it.",

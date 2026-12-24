@@ -15,7 +15,7 @@ Run `archive-store-kills-v0111`, host class `dedicated`, plan `hosted-store-kill
 
 This run's `seconds_to_first_object_after_restart` is not the time a restarted tool needs, and no figure on this page uses it. For each restart it took the next object of the run, even one written after a later kill and a later restart, and kept the median. A tool that wrote nothing between two kills was charged with the lives in between. Later runs measure each restart up to its own next kill, so the two are not comparable.
 
-Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written, A corrupted read-back.
+Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written, Records lost to a fault outside the tool, A corrupted read-back.
 
 ## Where VTOP is behind, level and ahead
 

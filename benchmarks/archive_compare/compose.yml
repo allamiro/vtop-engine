@@ -194,6 +194,21 @@ services:
     memswap_limit: ${TOOL_MEMORY:-2g}
     networks: [lab]
 
+  # The lossy control (compare_common/lossy_control.py): commits before it uploads, to show that a fault cell sees a
+  # loss. Not a product; in the same limit class as the tools.
+  lossy-control:
+    image: ${HARNESS_IMAGE:-python:3.12.16-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b}
+    profiles: ["lossy-control"]
+    working_dir: /bench
+    command: ["python", "-m", "compare_common.lossy_control", "--topic", "${TOPIC:-bench}", "--partitions", "${PARTITIONS:-3}"]
+    environment: *tool-env
+    volumes:
+      - ${BENCH_DIR:-..}:/bench:ro
+    cpus: ${TOOL_CPUS:-2}
+    mem_limit: ${TOOL_MEMORY:-2g}
+    memswap_limit: ${TOOL_MEMORY:-2g}
+    networks: [lab]
+
 volumes:
   kafka-data:
   minio-data:

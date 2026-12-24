@@ -98,6 +98,38 @@
          "params": {"partitions": 3}}
       ]
     },
+    "hosted-store-outage": {
+      "_comment": "The store goes away five times for 20 s while batches are in flight and a producer writes on: three runs per tool on a hosted runner, each tool with an object per 1,000 records and its documented safe settings. `archive_compare.assert_no_loss` judges it.",
+      "host_class": "hosted",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "store-outage", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 30000}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
+                    "up_seconds": 15, "recover_seconds": 120}}
+      ]
+    },
+    "hosted-controls": {
+      "_comment": "Does `store-outage` see a loss, and does it refuse to judge a run without a fault? The lossy control (it commits before it uploads) passes its smoke and must lose records; the second variant has outages of 0 s and must be `not reached`, the third 1 s to catch up in and must be `not caught up`. No VTOP image is built. `archive_compare.assert_no_loss` reads `expect`.",
+      "host_class": "hosted",
+      "systems": ["lossy-control"],
+      "profiles": {"lossy-control": ["commit-first"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "store-outage", "repetitions": 1, "minutes_per_run": 5,
+         "variants": [
+           {"record_size": 1024, "records": 30000, "stops": 5, "outage_seconds": 20, "up_seconds": 15},
+           {"record_size": 512, "records": 30000, "stops": 2, "outage_seconds": 0, "up_seconds": 5,
+            "expect": "not reached"},
+           {"record_size": 256, "records": 30000, "stops": 1, "outage_seconds": 20, "up_seconds": 5,
+            "catch_up_seconds": 1, "expect": "not caught up"}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "recover_seconds": 120}}
+      ]
+    },
     "verify-readback": {
       "_comment": "The same cell on the dedicated host, three repetitions: the run a published result comes from.",
       "host_class": "dedicated",
@@ -138,7 +170,12 @@
          "params": {"partitions": 3, "kills_per_run": 3, "kill_seed": 746}},
         {"cell": "verify-fault", "repetitions": 3, "minutes_per_run": 6,
          "variants": [{"record_size": 1024, "records": 100000}],
-         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 10}}
+         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 10}},
+        {"cell": "store-outage", "repetitions": 3, "minutes_per_run": 10,
+         "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
+                    "up_seconds": 15, "recover_seconds": 120}}
       ]
     },
     "jan-kafka-correct": {
@@ -165,6 +202,22 @@
          "profiles": {"connect-lenses": [], "vtop": ["verify-readback"], "vector": []},
          "variants": [{"record_size": 1024, "records": 100000}],
          "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 5}}
+      ]
+    },
+    "jan-store-outage": {
+      "_comment": "January 2027, the dedicated host: `hosted-store-outage` with a backlog of 300,000 records, the size of the kill cells.",
+      "host_class": "dedicated",
+      "expected_rows": 12,
+      "projected_hours": 1.6,
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "store-outage", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
+                    "up_seconds": 15, "recover_seconds": 120}}
       ]
     },
     "dec-drain": {

@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Set
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 BENCH = os.path.dirname(HERE)
@@ -52,6 +53,36 @@ def check(snapshot: checker.Snapshot, expected: int | range, tag: str) -> checke
     return checker.check(snapshot, ids, tag, is_metadata=is_metadata, is_orphan=is_orphan)
 
 
+def manifest_names(snapshot: checker.Snapshot) -> set[str]:
+    """The keys of the data objects that VTOP's manifests in the bucket name (`object.uri`, `s3://<bucket>/<key>`)."""
+    return {json.loads(body)["object"]["uri"].split("/", 3)[3] for key, body in snapshot.objects.items()
+            if key.endswith(METADATA_SUFFIXES[0])}
+
+
+def finished(snapshot: checker.Snapshot, manifests: bool) -> tuple[checker.Snapshot, dict[str, bytes]]:
+    """(the bucket as a finished batch names it, the objects that nothing names): with `manifests` (VTOP) an object is
+    finished when a manifest names it, else when it is at its final key. Metadata and orphans stay in the first part,
+    where the checker counts them; Connect's staged `.temp-upload/` objects are in both."""
+    if not manifests:
+        return snapshot, {key: body for key, body in snapshot.objects.items() if is_orphan(key)}
+    named = manifest_names(snapshot)
+    loose = {key: body for key, body in snapshot.objects.items()
+             if key not in named and not is_metadata(key) and not is_orphan(key)}
+    if loose and not named:
+        raise RuntimeError(f"{len(loose)} data objects and no manifest in the bucket: the tool names nothing it wrote")
+    return snapshot._replace(objects={k: v for k, v in snapshot.objects.items() if k not in loose}), loose
+
+
+def only_in(loose: dict[str, bytes], missing: Set[int], tag: str) -> int:
+    """How many of the `missing` records lie in one of the `loose` objects."""
+    found: set[int] = set()
+    for body in loose.values():
+        text = checker.decode(body)
+        if text is not None:
+            found.update(checker.ids_in(text, tag)[0])
+    return len(found & missing)
+
+
 def verify_records(snapshot: checker.Snapshot, seed: int, tag: str, size: int,
                    partitions: int = producer.PARTITIONS) -> tuple[int, int, list[int]]:
     """Every record read back against the seeded one: (byte-exact, equal as JSON only, sequences that differ).
@@ -59,8 +90,6 @@ def verify_records(snapshot: checker.Snapshot, seed: int, tag: str, size: int,
     A tool that stores the Kafka value as it came (VTOP, Vector) must match byte for byte; one that parses and
     writes it again (Connect's JSON converter) may differ in bytes and not in content. A line whose content differs,
     or whose id is not a record of this run, is `wrong`."""
-    import json
-
     exact = same_json = 0
     wrong: list[int] = []
     tagb = tag.encode()
