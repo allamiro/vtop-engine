@@ -51,7 +51,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from archive_compare import check_bucket, commits, faults, outage, producer, recreated  # noqa: E402
+from archive_compare import check_bucket, commits, evidence, faults, outage, producer, recreated  # noqa: E402
 from archive_compare.kind import CONTROLS, KIND, LIVE_CELLS, LOSS_CELLS  # noqa: E402
 from archive_compare.kind import TOOLS as PRODUCTS  # noqa: E402
 from compare_common import (  # noqa: E402
@@ -87,9 +87,18 @@ DEVIATIONS = [
     "content may not. The smoke counts byte-exact and JSON-equal records separately; the checker reads the id token "
     "in either form, and MiB/s is of source bytes (the value as produced), so the framing does not change it "
     "(rule 15).",
-    "Object size is set by each tool's documented threshold nearest to 'about 32 MiB uncompressed or 60 s': VTOP "
-    "`batching.max_bytes` and Vector `batch.max_bytes` count uncompressed payload; Connect (Lenses) `flush.size` "
-    "counts the staged file. The measured object sizes (p50 and p99) are reported.",
+    # Vector 0.61.0, `batch.max_bytes`: "This is based on the uncompressed size of the batched events, before they are
+    # serialized or compressed." The size of an event, not of its payload: the S3 sink batches with
+    # `as_byte_size_config`, which adds up `ByteSizeOf::size_of`, "the in-memory size of this type".
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/s3_common/sink.rs#L50-L51
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-stream/src/batcher/limiter.rs#L77-L83
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21
+    "Object size is set by each tool's documented threshold nearest to 'about 32 MiB or 60 s', and the three count "
+    "different bytes: VTOP `batching.max_bytes` the uncompressed payload; Vector `batch.max_bytes` the size of its "
+    "events in memory, which includes about 950 bytes an event beside the payload here; Connect (Lenses) `flush.size` "
+    "the staged file, which is compressed. So object counts, object sizes and PUTs per GiB are not on an equal "
+    "footing. The measured object sizes (p50 and p99) are reported.",
     "Connect's `.temp-upload/` objects (the staging step of its exactly-once commit) and `.indexes/` entries "
     "(its commit-chain bookkeeping) are counted as orphan objects and listed by name, as #746 specifies; the "
     "`.indexes/` entries are permanent by design, so Connect's orphan count has a floor.",
@@ -153,7 +162,7 @@ class Lab:
     """One Compose project: the source, the store, the offset sampler, one tool, and in some cells the tap."""
 
     def __init__(self, project: str, system: str, config: str, *, cell: str, vtop_image: str, tap: bool, logs: str,
-                 cpus: str, memory: str, partitions: int, fault_args: str = ""):
+                 cpus: str, memory: str, partitions: int, fault_args: str = "", tool_env: dict[str, str] | None = None):
         if tap:
             tap_module.refuse_in_cell(cell)  # a drain or live cell through the tap is refused (rule 17)
         self.project, self.system, self.tap, self.logs = project, system, tap, logs
@@ -166,7 +175,8 @@ class Lab:
                     "KAFKA_MEMORY": SOURCE_MEMORY, "KAFKA_IMAGE": KAFKA_IMAGE, "TOPIC": TOPIC,
                     "PARTITIONS": str(partitions), "STORE_ALIAS": "minio-real" if tap else "minio",
                     "DOCKER_SOCKET": "/var/run/docker.sock", "HARNESS_IMAGE": lab.HARNESS_IMAGE,
-                    "FAULT_ARGS": fault_args}
+                    "FAULT_ARGS": fault_args, **(tool_env or {})}
+        self.memory_kills = 0  # lives of the tool that the kernel ended for memory, as far as they were looked at
         self.env.update({k: v for k, v in (("KAFKA_CPUS", os.environ.get("VTOP_SOURCE_CPUS")),
                                            ("KAFKA_MEMORY", os.environ.get("VTOP_SOURCE_MEMORY"))) if v})
         self.profiles = ["--profile", self.service] + (["--profile", "tap"] if tap else [])
@@ -349,6 +359,24 @@ class Lab:
         name = self.container()
         return bool(name) and bool(lab.container_exit(name)["running"])
 
+    def end_of_life(self) -> dict[str, Any]:
+        """How the tool's present life stands or ended. A restart forgets it, so a kill cell asks before each."""
+        state = lab.container_exit(self.container())
+        self.memory_kills += state["oom_killed"]
+        return state
+
+    def exit_note(self) -> str:
+        """The tool's state at the end of the run, for the row's note; '' when there is no container to ask."""
+        if not self.container():
+            return ""
+        state = self.end_of_life()
+        memory = f"killed for memory {self.memory_kills}x" if self.memory_kills else "never killed for memory"
+        return f"tool at the end: {'running' if state['running'] else 'exit code ' + str(state['exit_code'])}, {memory}"
+
+    def copy_out(self, path: str, target: str) -> None:
+        """A directory of the tool's container, running or not, copied into the existing directory `target`."""
+        lab.sh(["docker", "cp", f"{self.container()}:{path}/.", target], timeout=600)
+
     def kill(self) -> float:
         docker_api.kill(self.container())
         return time.time()
@@ -409,6 +437,18 @@ def _wait(predicate: Callable[[], bool], seconds: float, what: str, interval: fl
             return
         time.sleep(interval)
     raise RuntimeError(f"{what} was not ready within {seconds:.0f} s")
+
+
+def _with(note: str | None, more: str) -> str:
+    return "; ".join(part for part in (note, more) if part)
+
+
+def _state_of(tool: Lab) -> str:
+    """`exit_note` for a run that failed: what it cannot tell must not hide the failure itself."""
+    try:
+        return tool.exit_note()
+    except (OSError, RuntimeError) as exc:
+        return f"the tool's state is not known ({str(exc)[-120:]})"
 
 
 def _until(predicate: Callable[[], bool], seconds: float, interval: float = 0.5) -> bool:
@@ -616,13 +656,17 @@ class Runner:
         if item.cell == "verify-fault":
             fault_args = f"--fault-seed {int(p.get('fault_seed', 746))} --fault-one-in {int(p.get('fault_one_in', 10))}"
         project = f"vtop746-{self.tag}-{self.index}"
+        buffer = evidence.buffer_of(item.system, item.profile, item.cell)
         tool = Lab(project, item.system, config, cell=item.cell, vtop_image=self.vtop_image, tap=tap, logs=logs,
                    cpus=self.args.tool_cpus, memory=self.args.tool_memory, partitions=int(p.get("partitions", 3)),
-                   fault_args=fault_args)
+                   fault_args=fault_args, tool_env=buffer.env if buffer else None)
         tool.down()
         try:
             tool.up_base()
-            return self._cell(item, tool, logs)
+            out = self._cell(item, tool, logs)
+            return {**out, "note": _with(out.get("note"), tool.exit_note())}
+        except (runner.ToolFailed, runner.CellRefused) as exc:
+            raise type(exc)(_with(str(exc), _state_of(tool))) from exc
         finally:
             self.kill_log.write()  # a failed run's kills too, with no gap
             try:
@@ -693,6 +737,7 @@ class Runner:
         sampler = cgroup.Sampler(container, docker_api.stats)
         total = records
         again: recreated.Recreated | None = None
+        keeper = evidence.Keeper(logs) if evidence.buffer_of(item.system, item.profile, item.cell) else None
         with sampler:
             started = tool.start_tool()
             # What happens to the running tool: one driver per kind of cell. A new fault cell adds its own here, a
@@ -702,7 +747,7 @@ class Runner:
                 total = len(produced)
                 ends = producer.counts(0, total, partitions)
             elif kind:
-                out.update(self._kill_and_restart(item, tool, points, kind, container, started, timeout))
+                out.update(self._kill_and_restart(item, tool, points, kind, container, started, timeout, keeper))
             elif item.cell == "store-outage":
                 total = self._store_outage(tool, p, seed, size, partitions, records)
                 ends = producer.counts(0, total, partitions)
@@ -761,6 +806,9 @@ class Runner:
             out["note"] = recreated.note(again, under, old.gaps, unnamed)
         else:
             result = check_bucket.check(snap, total, self.tag)
+        evidence.write_missing(logs, self.new_tag if again else self.tag, result.missing)
+        if keeper:
+            keeper.finish(snap, self.tag, bool(result.gaps))
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
                     "gaps": result.gaps, "duplicates": result.duplicates, "torn_objects": result.torn_objects,
                     "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
@@ -942,7 +990,8 @@ class Runner:
         return met
 
     def _kill_and_restart(self, item: plans.Planned, tool: Lab, points: list[kills.KillPoint], kind: str,
-                          container: str, started: float, timeout: float) -> dict[str, Any]:
+                          container: str, started: float, timeout: float,
+                          keeper: evidence.Keeper | None = None) -> dict[str, Any]:
         """Take the schedule's kills, restarting the tool after each; returns the row's `kills` (and a `note`)."""
         out: dict[str, Any] = {}
         life = started
@@ -961,6 +1010,11 @@ class Runner:
             fired += 1
             last = lab.last_log_line(container)
             _until(lambda: not tool.running(), 30)
+            tool.end_of_life()
+            if keeper:
+                path = evidence.BUFFERS[item.system, item.profile].path
+                keeper.at_kill(lambda target, path=path: tool.copy_out(path, target),
+                               [entry["key"] for entry in tool.listing()])
             if kind in ("K1", "K2"):
                 # The restarted life counts its PUTs from zero, and its trigger is armed before it starts.
                 tool.tap_ctl("/reset", {})

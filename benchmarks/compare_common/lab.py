@@ -125,7 +125,8 @@ def compose(project: str, files: Sequence[str], *args: str, env: dict[str, str] 
 
 def container_exit(name: str) -> dict[str, Any]:
     state = json.loads(sh(["docker", "inspect", name]).stdout)[0]["State"]
-    return {"running": state.get("Running"), "exit_code": state.get("ExitCode"), "error": state.get("Error", "")}
+    return {"running": state.get("Running"), "exit_code": state.get("ExitCode"), "error": state.get("Error", ""),
+            "oom_killed": bool(state.get("OOMKilled"))}
 
 
 def logs_tail(name: str, lines: int = 20) -> str:

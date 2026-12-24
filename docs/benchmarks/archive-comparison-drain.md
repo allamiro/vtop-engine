@@ -117,7 +117,7 @@ From MinIO's own request counters, never the tap. VTOP reads objects back and wr
 
 ## Objects written
 
-Object count and median object size under the same size and age thresholds.
+Object count and median object size. Each tool's threshold is 32 MiB, and each counts other bytes: not an equal footing (see "Reading this").
 
 ![Objects written](archive/img/drain/archive-objects.png)
 
@@ -136,6 +136,8 @@ Object count and median object size under the same size and age thresholds.
 | drain, 100 B | 12,116,270 | 5,372,785 (5,367,638-5,418,848) | 604,590 (604,114-604,774) | 5,366,630 (5,154,663-5,466,671) | 608,316 (608,068-609,369) |
 
 ## Reading this
+
+**Object counts, object sizes and PUTs per GiB are not on an equal footing.** Every tool closes an object at its own threshold, set to 32 MiB or 60 s for all, and the three count different bytes. VTOP counts the records' payload. Vector counts the size of its events in memory ([the option's text](https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106), [the count](https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21)), and Connect the staged file, which is compressed. In the drain run `archive-v0127-drain` (1,000,000 records of 1 KiB, 2,000,000 of 100 B) an object of Vector held about 17 MiB of payload at 1 KiB and 3 MiB at 100 B, one of VTOP 26 to 27 MiB and 21 to 24 MiB (the last one of a partition is short), and one of Connect about 163 MiB and 64 MiB. A run recorded before this was found says below, under "Deviations", that Vector's `batch.max_bytes` counts uncompressed payload. That is wrong; the measured figures are not affected.
 
 Not ranked: compression ratio (codec levels differ), JVM warm-up (excluded and recorded), each tool's exactly-once claim (the measured duplicates are the result). VTOP's `verify-off` profile is a deliberate weakening that isolates the cost of verification; it is in the CSV and the tables, never a second orange bar.
 

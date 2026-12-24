@@ -17,6 +17,7 @@ from archive_compare import (
     assert_no_loss,
     check_bucket,
     commits,
+    evidence,
     faults,
     fixture,
     outage,
@@ -34,7 +35,7 @@ ARCHIVE = os.path.join(os.path.dirname(HERE), "archive_compare")
 TAG = "abcd1234"
 WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-live", "hosted-verify-readback",
                   "hosted-store-outage", "hosted-recreated-topic", "hosted-controls",
-                  "hosted-live-age")
+                  "hosted-live-age", "hosted-disk-buffer")
 PLANS = sorted(plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"])
 
 
@@ -1806,6 +1807,103 @@ def test_the_environment_block_records_the_extra_configs_and_deviations():
     paths = run.config_paths(["connect-lenses"])
     assert TOOLS["connect-lenses"]["dockerfile"] in paths and "benchmarks/archive_compare/compose.yml" in paths
     assert any("Connect" in d and "orphan" in d for d in run.DEVIATIONS)
+
+
+# --------------------------------------------- the disk buffer's evidence, and how a tool ended
+
+
+def _buffer(target, writer_next, reader_last):
+    folder = os.path.join(target, "v2", "s3")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "buffer.db"), "wb") as handle:
+        handle.write(evidence.LEDGER.pack(writer_next, 0, 0, reader_last))
+    with open(os.path.join(folder, "buffer-data-0.dat"), "wb") as handle:
+        handle.write(b"events" * 100)
+
+
+def _kept(logs, lost, reader_last=60, known=True):
+    keeper = evidence.Keeper(str(logs))
+    keeper.at_kill(lambda target: _buffer(target, 101, 20), ["vector/a.log.gz"])
+    keeper.at_kill(lambda target: _buffer(target, 101, reader_last),
+                   ["vector/a.log.gz", "vector/b.log.gz" if known else "vector/gone.log.gz"])
+    objects = {f"vector/{name}.log.gz": gzip.compress(b"\n".join(
+        producer.record(746, TAG, seq, 100) for seq in seqs) + b"\n", mtime=0)
+        for name, seqs in (("a", range(20)), ("b", range(20, 50)), ("c", range(60, 100)))}
+    kills_seen = keeper.finish(checker.Snapshot(objects, {}, []), TAG, lost)
+    evidence.write_missing(str(logs), TAG, frozenset(range(50, 60)) if lost else frozenset())
+    return kills_seen
+
+
+def test_a_ledger_ahead_of_the_store_is_named_and_only_a_losing_run_keeps_the_buffer(tmp_path):
+    logs = tmp_path / "logs" / "vector-disk-buffer-crash-K2-1-1024"
+    logs.mkdir(parents=True)
+    first, second = _kept(logs, lost=True)
+    assert (first["lines"], first["beyond"]) == (20, 0)
+    assert (second["lines"], second["beyond"], second["ledger"]["writer_next_record"]) == (50, 10, 101)
+    held = sorted(os.path.basename(path) for path in (str(p) for p in logs.rglob("*")) if os.path.isfile(path))
+    assert held == ["buffer-data-0.dat.gz"] * 2 + ["buffer.db"] * 2 + ["buffer.json", "missing.json"]
+    assert json_load(logs / "missing.json")["missing"] == list(range(50, 60))
+    out = io.StringIO()
+    assert evidence.show(str(tmp_path), out) == 0
+    assert "10 records lost; the ledger was ahead of the store at kill 2" in out.getvalue()
+    # The same directory again, now a run that lost nothing: the files of the attempt before it are gone.
+    assert _kept(logs, lost=False, reader_last=50)[1]["beyond"] == 0
+    held = sorted(os.path.basename(path) for path in (str(p) for p in logs.rglob("*")) if os.path.isfile(path))
+    assert held == ["buffer.db"] * 2 + ["buffer.json"]
+    out = io.StringIO()
+    evidence.show(str(tmp_path), out)
+    assert "0 records lost; at no kill was the ledger seen ahead" in out.getvalue()
+
+
+def test_an_object_the_snapshot_lacks_or_a_missing_ledger_gives_no_verdict(tmp_path):
+    assert _kept(tmp_path, lost=True, known=False)[1]["beyond"] is None
+    assert evidence.read_ledger(str(tmp_path / "nothing")) is None
+    assert evidence.show(str(tmp_path / "nothing"), io.StringIO()) == 1
+
+
+def test_only_a_kill_run_with_the_disk_buffer_logs_and_keeps_it():
+    kept = evidence.buffer_of("vector", "disk-buffer", "crash-K2")
+    config = _read(TOOLS["vector"]["profiles"]["disk-buffer"])
+    assert kept.path == re.search(r"^data_dir: (\S+)$", config, re.M)[1] + "/buffer"
+    assert kept.env == {"VECTOR_LOG": "info,vector_buffers=debug"}
+    for other in (("vector", "acks", "crash-K2"), ("vector", "disk-buffer", "drain"), ("vtop", "strong", "crash-K2")):
+        assert evidence.buffer_of(*other) is None
+    assert "VECTOR_LOG: ${VECTOR_LOG:-info}" in _read("benchmarks/archive_compare/compose.yml")
+    plan = plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"]
+    def k2(name):
+        return next(cell for cell in plan[name]["cells"] if cell["cell"] == "crash-K2")
+    assert k2("hosted-disk-buffer")["repetitions"] == 10
+    for part in ("params", "variants"):  # the kills of the run that lost
+        assert k2("hosted-disk-buffer")[part] == k2("hosted-store-kills")[part]
+
+
+@pytest.mark.parametrize("fails", [None, runner.ToolFailed, runner.CellRefused])
+def test_every_row_says_how_the_tool_ended_and_whether_memory_killed_it(tmp_path, monkeypatch, fails):
+    states = [{"running": False, "exit_code": 137, "error": "", "oom_killed": True},
+              {"running": fails is None, "exit_code": 137 if fails else 0, "error": "", "oom_killed": False}]
+    monkeypatch.setattr(lab, "container_exit", lambda name: states.pop(0))
+    monkeypatch.setattr(run.Lab, "container", lambda self: "c")
+    for name in ("down", "up_base"):
+        monkeypatch.setattr(run.Lab, name, lambda self: None)
+    monkeypatch.setattr(run.Lab, "save_logs", lambda self, out_dir: None)
+    driver = run.Runner(SimpleNamespace(tool_cpus="1", tool_memory="2g"), fixture.environment("r"), str(tmp_path), "")
+    monkeypatch.setattr(driver, "ensure_images", lambda system: None)
+    monkeypatch.setattr(driver, "smoke_failed", lambda item: None)
+
+    def cell(item, tool, logs):
+        assert tool.env["VECTOR_LOG"] == "info,vector_buffers=debug"
+        tool.end_of_life()  # what a kill cell asks before it restarts the tool
+        if fails:
+            raise fails("no quiescence")
+        return {"note": "2 of 3 planned kills"}
+
+    monkeypatch.setattr(driver, "_cell", cell)
+    item = plans.Planned("vector", "disk-buffer", "crash-K2", 1, {"record_size": 1024}, {}, "correctness")
+    if fails:
+        with pytest.raises(fails, match="no quiescence; tool at the end: exit code 137, killed for memory 1x"):
+            driver.execute(item)
+    else:
+        assert driver.execute(item)["note"] == ("2 of 3 planned kills; tool at the end: running, killed for memory 1x")
 
 
 # --------------------------------------------------- resume (review of #906-#908)

@@ -10,7 +10,9 @@ name: archive comparison (VTOP, Vector, Kafka Connect S3)
 # tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault), `hosted-live` (smoke, then live-check: a
 # producer beside each tool at a small fixed rate, and at a rate no producer can write; the job fails unless
 # `compare_common.assert_live` finds the first `ok` and the second refused), `hosted-live-age` (smoke, then
-# live-check with VTOP `strong` and `age5`; `archive_compare.assert_age` judges it), `hosted-store-outage` (smoke, then
+# live-check with VTOP `strong` and `age5`; `archive_compare.assert_age` judges it), `hosted-disk-buffer` (smoke, then K2
+# ten times with Vector's disk buffer and ten times without; `archive_compare.evidence` prints what each kill left in the
+# buffer), `hosted-store-outage` (smoke, then
 # the store goes away five times while batches are in flight), `hosted-recreated-topic` (smoke, then the topic is deleted and made
 # again under its name), `hosted-controls` (these two cells with a tool built to lose records, and with no fault at all;
 # the three jobs end with `archive_compare.assert_no_loss`, which fails on a lost record of VTOP, on a control that lost
@@ -33,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live, hosted-verify-readback, hosted-store-outage, hosted-recreated-topic, hosted-controls or hosted-live-age"
+        description: "smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live, hosted-verify-readback, hosted-store-outage, hosted-recreated-topic, hosted-controls, hosted-live-age or hosted-disk-buffer"
         required: false
         default: "smoke"
   schedule:
@@ -62,7 +64,7 @@ jobs:
         run: |
           case "${PLAN}" in
             smoke|hosted-store-kills|hosted-time-kills-fault|hosted-live|hosted-verify-readback) ;;
-            hosted-store-outage|hosted-recreated-topic|hosted-controls|hosted-live-age) ;;
+            hosted-store-outage|hosted-recreated-topic|hosted-controls|hosted-live-age|hosted-disk-buffer) ;;
             *) echo "::error::plan '${PLAN}' is not one a hosted runner is valid for; the input's description lists them"; exit 1 ;;
           esac
 
@@ -113,6 +115,13 @@ jobs:
         working-directory: benchmarks
         run: |
           python3 -m archive_compare.assert_age \
+            "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: What each kill left in the disk buffer
+        if: env.PLAN == 'hosted-disk-buffer'
+        working-directory: benchmarks
+        run: |
+          python3 -m archive_compare.evidence \
             "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Upload the run directory

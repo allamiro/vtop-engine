@@ -162,6 +162,26 @@ file by its inode and by the first and the last bytes they read of it, not by it
 inherit an old position. Whole files are
 in [`link_compare`](../link_compare/), which has no cell that replaces a file under its name.
 
+## A loss with the disk buffer
+
+In the v0.11.1 round Vector with a disk buffer lost 934 of 100,000 records in one of three K2 runs
+(`archive-store-kills-v0111`), and that run's files cannot say why. No setting of ours explains it. An open report
+upstream, [vector 26564](https://github.com/vectordotdev/vector/issues/26564), describes a fault of the same outline:
+after a restart with a history in the buffer, records count as acknowledged before they are delivered, and a later
+SIGKILL loses them. A comment there reproduces it on 0.61.0, the version used here, and no fix is released. K2 kills
+right after the store's answer, and its second and third kill meet a buffer with a history. **That our loss is this fault
+is a guess until a run shows it.**
+
+`hosted-disk-buffer` is made to show it: ten K2 runs with `disk-buffer` and ten with `acks` as the control. Every kill run
+with `disk-buffer`, in any plan, logs what the buffer does (`VECTOR_LOG=info,vector_buffers=debug`; the default is
+`info`) and copies the buffer's directory after each kill, before the restart, so the tool is down a little longer than it
+was in that round. `python3 -m archive_compare.evidence <run dir>` prints, per kill, how many events the buffer's
+ledger takes for delivered and how many lines the store holds. A ledger ahead of the store is the fault described
+upstream; [`evidence.py`](evidence.py) says what the files are and what they cannot show.
+
+This is Vector's buffer alone. VTOP has none: its sources keep the position, and `strong` is in the same K2 cell. The disk
+buffer of [`spool_compare`](../spool_compare/) runs keeps no such evidence.
+
 ## Run it
 
 Needs Docker with Compose v2 and Python 3.9+. Plans are in [`plans.json`](plans.json); every flag is checked before any
@@ -179,6 +199,7 @@ Docker work. **Durations are plan settings**: a plan lists each cell's size, rep
 | `verify-readback` | `hosted-verify-readback` with three `verify-fault` runs | about 1.1 hours | the dedicated Linux host |
 | `full` | every cell at the sizes #746 names, Vector in both profiles, VTOP in `strong` and `verify-off` for `drain` and `live` | about 19.3 hours | the dedicated Linux host, in resumable pieces |
 | `hosted-store-outage` | smoke, then `store-outage` three times per tool (30,000 x 1 KiB before the tool starts); the job fails unless `assert_no_loss` passes | about 1.6 hours | a hosted runner (correctness only) |
+| `hosted-disk-buffer` | smoke, then K2 ten times with Vector's `disk-buffer` and ten times with `acks`, 22 rows | about 1.5 hours | a hosted runner (correctness only) |
 | `hosted-live-age` | smoke, then `live-check` with VTOP `strong` and `age5`, at a rate both hold and at one neither does; the job fails unless `assert_age` passes | about 0.5 hours | a hosted runner (correctness only) |
 | `hosted-recreated-topic` | smoke, then `recreated-topic` three times per tool and variant; the job fails unless `assert_no_loss` passes, which it does not for VTOP up to v0.12.11 | about 1.9 hours | a hosted runner (correctness only) |
 | `hosted-controls` | the lossy control: smoke, then the three rows per cell described above; `assert_no_loss` judges each by what it must come to | about 0.5 hours | a hosted runner (correctness only) |
@@ -259,7 +280,8 @@ understated but does not grow with the length of the run.
 The correctness plans also run on a GitHub-hosted runner:
 [`archive-compare.yml`](../../.github/workflows/archive-compare.yml) (`workflow_dispatch` with `plan` = `smoke`,
 `hosted-store-kills`, `hosted-time-kills-fault`, `hosted-live`, `hosted-verify-readback`, `hosted-store-outage`,
-`hosted-recreated-topic`, `hosted-controls` or `hosted-live-age`; `smoke` nightly, never on a pull request). The run directory is
+`hosted-recreated-topic`, `hosted-controls`, `hosted-live-age` or `hosted-disk-buffer`; `smoke` nightly, never on a pull
+request). The run directory is
 uploaded as an artifact; a data PR commits it under `results/` by hand.
 
 ## Adding a tool or a profile
@@ -296,15 +318,24 @@ A fault cell is one method and these entries:
 digests, every configuration verbatim with its sha256 and the Connect worker's, the JVM flags, the telemetry
 statement of each tool, the plan, the command that started the run and one more per resume (`commands`), the
 deviations), and `logs/<key>/` (the tool's log, the tap trace in tap cells, the
-offset commits, the producer's log, the bucket snapshot the checker read, `outage.json` or `recreated.json` in the cells that are scored for loss).
+offset commits, the producer's log, the bucket snapshot the checker read, `missing.json` with the id of every lost
+record, `outage.json` or `recreated.json` in the cells that are scored for loss, `buffer.json` and `buffer/` in kill runs
+with a disk buffer).
+
+Every row's `note` ends with the state of the tool's container: running or its exit code, and how often the kernel killed
+it for memory. A failed or refused row has it too, when the container was made.
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 
 - VTOP and Vector store the Kafka value as it came, newline-framed; Connect (Lenses) parses it with its JSON converter
   and writes it again. The checker reads the id token in either form; MiB/s is of source bytes.
-- Each tool's documented threshold nearest to "about 32 MiB uncompressed or 60 s": VTOP `batching.max_bytes` and
-  Vector `batch.max_bytes` count uncompressed payload, Connect's `flush.size` counts the staged file. The measured
-  object sizes are reported. VTOP's `verify-readback` profile uses 4 MiB instead, so a 100,000-record fault run has
+- Each tool's documented threshold nearest to "about 32 MiB or 60 s", and each counts different bytes. VTOP's
+  `batching.max_bytes` counts the uncompressed payload. Vector's `batch.max_bytes` counts
+  ["the uncompressed size of the batched events"](https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106),
+  which is [their size in memory](https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21):
+  about 950 bytes an event more than its payload here. Connect's `flush.size` counts the staged file, which is
+  compressed. So object counts, object sizes and PUTs per GiB are not on an equal footing; the measured object sizes are
+  reported. The runs up to v0.12.7 recorded that Vector counts payload, which was wrong. VTOP's `verify-readback` profile uses 4 MiB instead, so a 100,000-record fault run has
   about 25 objects for the tap's rule to select from; it is a correctness profile, and its configuration's header
   (recorded verbatim with the run) says so.
 - Connect's `.indexes/` entries are permanent bookkeeping and are counted as orphans, as the issue specifies; its
@@ -319,6 +350,46 @@ offset commits, the producer's log, the bucket snapshot the checker read, `outag
   flight when the store goes away. They are used in `store-outage` and `recreated-topic` only.
 - VTOP's `age5` closes an object 5 s after its first record, not 60 s. It is used in `jan-live-age` and its hosted proof.
 - Connect runs standalone (one worker, no internal topics).
+
+## The settings, and what the defaults are
+
+Every tool runs away from its defaults, toward one target: about 32 MiB or 60 s an object, from the start of the topic.
+None of these changes gives VTOP or Connect a protection against loss that its defaults lack: VTOP commits only after a
+strong verification, and the connector is exactly-once, by default. Vector's defaults read a new group from the end of the
+topic and do not wait for the sink, so its three marked settings are what makes it a safe archiver here.
+
+| tool | setting | ours | documented default | why |
+|---|---|---|---|---|
+| VTOP | [`batching.max_records`](../../docs/configure/reference.md) | 100,000,000 | 10,000 | the size closes an object, not the count |
+| VTOP | `batching.max_bytes` | 32 MiB | 100 MiB | the common target |
+| VTOP | `batching.max_batch_age_seconds` | 60 | 60 | the common target |
+| VTOP | `compression` | gzip, level 6 | gzip, level 6 | one codec for all |
+| VTOP | `upload.require_strong_verification`, `enable_auto_commit` | true, false | true, false | stated, not changed |
+| Vector | [`batch.max_bytes`](https://vector.dev/docs/reference/configuration/sinks/aws_s3/) | 33,554,432 | 10,000,000 | the common target, in Vector's own count |
+| Vector | `batch.timeout_secs` | 60 | 300 | the common target |
+| Vector | `buffer.max_events` (`acks`) | 10,000 | 500 | room for the batches in flight |
+| Vector | `buffer.type` (`disk-buffer`) | disk, 1 GiB | memory | the documented durable buffer |
+| Vector | `buffer.when_full` | block | block | **safety**, stated: nothing is dropped |
+| Vector | [`acknowledgements.enabled`](https://vector.dev/docs/reference/configuration/sinks/aws_s3/) | true | off | **safety**: the offset waits for the sink |
+| Vector | [`auto_offset_reset`](https://vector.dev/docs/reference/configuration/sources/kafka/) | earliest | largest | **safety**: the backlog is read at all |
+| Connect | [`tasks.max`](https://kafka.apache.org/documentation/#connectconfigs) | 3 | 1 | one task a partition |
+| Connect | [`flush.size`](https://docs.lenses.io/latest/connectors/kafka-connectors/sinks/aws-s3) | 33,554,432 | 500,000,000 | the common target, on the staged file |
+| Connect | `flush.interval` | 60 s | 3,600 s | the common target |
+| Connect | `flush.count` | 100,000,000 | 50,000 | the size closes an object, not the count |
+| Connect | `connect.s3.compression.codec` | GZIP | UNCOMPRESSED | one codec for all |
+| Connect | `connect.s3.exactly.once.enable` | true | true | stated, not changed |
+
+These are the main profiles. The others change one thing more, and their files say it: VTOP's `verify-off`,
+`verify-readback` (4 MiB) and `age5` (5 s); the three `-small` profiles (1,000 records an object), where Connect also has
+`connect.s3.error.policy=RETRY` in place of the default `THROW`, which stops the task at the first failed flush.
+`THROW` loses nothing, but the task would not come back when the store does.
+
+The defaults were checked on 2026-12-24 against the source of the pinned versions: VTOP at this commit; Vector 0.61.0
+([batch](https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L58-L67),
+[offset reset](https://github.com/vectordotdev/vector/blob/v0.61.0/src/sources/kafka.rs#L279-L281)); the connector 12.1.2
+([flush](https://github.com/lensesio/stream-reactor/blob/12.1.2/kafka-connect-cloud-common/src/main/scala/io/lenses/streamreactor/connect/cloud/common/sink/config/FlushSettings.scala));
+Kafka 4.3.2 (`tasks.max`). The buffer's 500 events, `UNCOMPRESSED` and `THROW` are from the documentation pages, which
+name no version.
 
 ## Known limits
 
