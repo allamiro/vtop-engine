@@ -28,6 +28,11 @@
 #            while the engine is stopped, and the broker does not answer while
 #            it starts: neither the ids nor the group's offsets are known then.
 #            Runs alone, after the others, because it freezes the broker.
+#   failed   batches of the old topic fail (the work directory cannot be
+#            written), so their range waits to be read again when the topic is
+#            deleted. It is lost with it: the running engine must say so at once
+#            and count it, and must not store records of the new topic as that
+#            range
 #   epoch    as away, after a broker restart, so the old topic's leader epoch
 #            is above the new one's. Runs alone, after the others.
 #   skipped  an older release (RECREATED_OLD_VTOPCTL) skips the beginning of
@@ -229,6 +234,15 @@ covered() { # topic-id
   { grep -F "(topic id $1)" "$ROOT/audit.txt" || true; } | sed -n 's/.* over \[0, \([0-9]*\)).*/\1/p' | awk '{end += $1} END {print end + 0}'
 }
 
+evidence() { # old-topic-id
+  sleep 5
+  echo "old id $1, new id $(topic_id)"; audit || echo "audit-coverage exits $?"; cat "$ROOT/audit.txt"
+  sqlite3 -header "$ROOT/state.db" "select batch_id,state,progress_start,progress_end,record_count,object_uri,manifest_uri from batches order by created_at"
+  find "$ROOT/store" -type f | while read -r f; do echo "== $f: $(wc -l <"$f") lines"; case $f in *anifest*) cat "$f" ;; *) head -n 2 "$f"; tail -n 1 "$f" ;; esac; echo; done
+  curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_(source_replay_refused|kafka_partition_events|replay_rebuilds)_total' || true
+  grep -E 'WARN|ERROR|rebuil|handed back' "$LOG" | cut -c1-900
+}
+
 # After the new topic is archived: what must hold whatever happened.
 settled() { # prefix records end-offset
   local copies id code=0 until=$((SECONDS + WAIT))
@@ -242,7 +256,7 @@ settled() { # prefix records end-offset
   audit || code=$?
   cat "$ROOT/audit.txt"
   if [ "$code" != 0 ]; then
-    case "$NAME" in busy | twice) ;; *) fail "audit-coverage exits $code" ;; esac
+    case "$NAME" in busy | failed | twice) ;; *) fail "audit-coverage exits $code" ;; esac
     if grep -qF "$id" <<<"$(grep '^FAIL' "$ROOT/audit.txt")"; then fail "audit-coverage fails for the new topic"; fi
     if grep 'hole \[' "$ROOT/audit.txt" | grep -v 'failed and never re-archived' >&2; then fail "audit-coverage names another hole than what was lost with the old topic"; fi
     say "audit-coverage names what was lost with the deleted topic, and nothing else"
@@ -274,6 +288,13 @@ scenario() {
   fi
 
   case "$NAME" in
+    failed)
+      # An engine that has just asked for the id asks by itself in a minute.
+      stop; start; until curl -sf "127.0.0.1:$PORT/metrics" >/dev/null; do sleep 0.2; done; sleep 2
+      chmod -R a-w "$ROOT/work"
+      produce lost 10; says 'its range was handed back to the source'
+      OLD_ID=$(topic_id)
+      kill -STOP "$PID"; recreate new 200; chmod -R u+w "$ROOT/work"; kill -CONT "$PID" ;;
     away | epoch | skipped)
       kill -STOP "$PID"; recreate new 200; kill -CONT "$PID" ;;
     trickle)
@@ -339,6 +360,7 @@ scenario() {
   local records=200 prefix=new end=200
   case "$NAME" in burst) records=20000 end=20000 ;; twice) records=150 prefix=again end=150 ;; trickle) end=205 ;; esac
   archived "$prefix" "$records"
+  if [ "$NAME" = failed ]; then evidence "$OLD_ID"; fi
   case "$NAME" in
     stopped | killed | twice | late)
       grep -q 'WARN.* the kafka topic .* was deleted and recreated' "$ROOT"/engine-*.log || fail "the engine did not say that the topic was recreated" ;;
@@ -358,12 +380,12 @@ scenario() {
 # ---- All of them -----------------------------------------------------------
 
 if [ $# -eq 0 ]; then
-  set -- away trickle burst busy stopped killed twice late epoch
+  set -- away trickle burst busy failed stopped killed twice late epoch
   [ -z "${RECREATED_OLD_VTOPCTL:-}" ] || set -- "$@" skipped
 fi
 for name in "$@"; do
   case "$name" in
-    away | trickle | burst | busy | stopped | killed | twice | late | epoch) ;;
+    away | trickle | burst | busy | failed | stopped | killed | twice | late | epoch) ;;
     skipped) [ -x "${RECREATED_OLD_VTOPCTL:-}" ] || die "skipped needs RECREATED_OLD_VTOPCTL" ;;
     *) die "no scenario $name" ;;
   esac
