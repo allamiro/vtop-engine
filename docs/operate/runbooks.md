@@ -256,8 +256,12 @@ manifested and never verified, and will never be archived.
 
 **What the engine already did.** It counted the gap in
 `vtop_retention_lost_records_total`, moved to the oldest offset still on the
-broker, and logged a WARN naming the topic and partition (*retention removed
-records this source had not read*). It cannot recover them. See
+broker, and logged a WARN naming the topic, the partition and the offsets
+(*retention removed records this source had not read*). It compares once a minute,
+so the line can come up to a minute after the engine went on. It cannot recover the
+records. Everything the broker still holds is read, with either
+`auto_offset_reset`. Up to v0.12.13, `latest` went on at the end of the topic
+instead, and what lay between was skipped too and not counted. See
 [retention loss](../../observability/README.md#retention-loss).
 
 **What to check.** The WARN line for the topic, partition and offsets; the
@@ -518,9 +522,8 @@ the log:
   since the engine last committed these partitions`; the counter does not rise for
   that.
 - `the log of this kafka partition ends below where the ledger has it committed`: the
-  same, found at a start by the length of the log, when the consumer group has no
-  offset for the partition. This partition is read from its beginning, and nothing has
-  to be done for it. **If the topic was recreated, check its other partitions** as
+  same, found at a start by the length of the log. This partition is read from its
+  beginning, and nothing has to be done for it. **If the topic was recreated, check its other partitions** as
   described below: one whose new log is already longer than the old position is read on
   from there, and with `auto_offset_reset: latest` one that the ledger does not name
   starts at the end of its log.
@@ -541,10 +544,16 @@ the log:
 - no such line within a minute or two: the topic kept its id, so its log was cut
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
-  ids` says so when the request fails). The engine keeps its position. If the new log is shorter
-  than that, Kafka answers out of range and `auto_offset_reset` applies. If it is
-  as long or longer, **the records below the position are skipped without an
-  error**.
+  ids` says so when the request fails). If the log is shorter than the engine's
+  position, a WARN line says `a kafka partition goes on at an offset below this
+  consumer's position`, with either `auto_offset_reset`. The partition goes on at the
+  offset where the log was cut, if the broker can tell it, and otherwise at the log's
+  first record; if the broker gives no topic ids, it is read from the start of its
+  log. Records archived before can then be archived twice, and a batch that fails is
+  read again as far as the log still holds it. Nothing has to be done for this
+  partition. If the log is as long as the position or longer, the engine keeps its
+  position, and **the records below it are skipped without an error**. So if the topic
+  was recreated, check its other partitions.
 
 Releases up to v0.12.12 never moved the position, whatever the broker said. A
 ledger can still hold such a gap. This release names it at every start, in a WARN
@@ -552,9 +561,9 @@ line: `records of the kafka topic ... are probably missing from the archive`, wi
 each partition and range.
 
 **What to check.** Only when the engine did not say that the id changed, when it says
-that the log of a partition ends below where the ledger has it committed, or when it
-says that records are probably missing. For each partition of the topic, look at the
-first object or manifest archived after the topic was recreated. Its name has the
+that the log of a partition ends below where the ledger has it committed or that a
+partition goes on below its position, or when it says that records are probably
+missing. For each partition of the topic, look at the first object or manifest archived after the topic was recreated. Its name has the
 partition and the first and last offset (`-p0-20-29-`). If it starts at the first
 offset of the new topic, usually 0, nothing was skipped. If it starts higher, the
 records before it are not in the archive. Write down each such partition and that

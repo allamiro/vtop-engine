@@ -4813,7 +4813,13 @@ impl Engine {
         // and the adapter's own bookkeeping (a window's earlier ranges, a
         // file waiting for `delete_after_commit`) sees the commit it expects.
         if let Err(e) = adapter.commit_progress(&rec.progress_end).await {
-            tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
+            // Tried on every pass, for as long as the source refuses.
+            if let Some(suppressed) = self
+                .key_notices
+                .admit("source_commit_failing", &rec.source_name)
+            {
+                tracing::warn!(batch_id = %rec.batch_id, source_name = %rec.source_name, suppressed, error = %e, "source commit still failing; retried after each pass");
+            }
             return false;
         }
         failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
@@ -6346,8 +6352,8 @@ impl Engine {
                 source = window.source(),
                 range = %window.range(),
                 "a failed range of {} was to be read again, and its topic was deleted and \
-                 recreated first. It is gone with the old topic, unless it was read shortly \
-                 after that: it is then of the new topic, which is read from its beginning",
+                 recreated first, or its log was cut short. It is gone with the old log, unless \
+                 it was read shortly after that: it is then of the new one and is read again",
                 window.source()
             );
         }
@@ -7200,9 +7206,9 @@ impl Engine {
             source = %rec.source_name,
             range = %range,
             "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
-             recreated since. It is gone with the old topic, unless it was read shortly after \
-             that: it is then of the new topic, which is read from its beginning. It is retired, \
-             so this line is not repeated",
+             recreated since, or its log was cut short. It is gone with the old log, unless it \
+             was read shortly after that: it is then of the new one and is read again. It is \
+             retired, so this line is not repeated",
             rec.batch_id,
             rec.source_name,
         );

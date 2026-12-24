@@ -116,9 +116,12 @@ nodes as `bootstrap_servers`, and then `tests/integration_kafka_cluster.rs`:
   started again and catches up while the engine reads on;
 - a follower is stopped the same way.
 
-Each requires every record committed exactly once, in order, without a
+Both require every record committed exactly once, in order, without a
 restart of the engine, and the consumer group's offset at the end of the
-partition. It runs nightly and on dispatch, and on a pull request that
+partition. A third test lets a replica that is behind take over a topic that
+allows it (`unclean.leader.election.enable`), which cuts the log short. It
+requires that ranges that fail afterwards are read again as far as the log
+still holds them. The workflow runs nightly and on dispatch, and on a pull request that
 changes the workflow, the script or the test.
 
 ## A topic that is deleted and created again
@@ -136,6 +139,11 @@ a local store and once in PostgreSQL and an S3 server, nightly and on
 dispatch, and on a pull request that changes the workflow, the script or the
 Kafka source. What an operator sees and does is in the
 [runbook](../operate/runbooks.md#vtopkafkatopicrecreated).
+
+One more run recreates nothing. With `auto_offset_reset: latest`, the records the
+engine was to read next are removed from the topic, while it is stopped and while
+it runs. Every record that is left must be archived, and exactly those that were
+removed must be counted as lost.
 
 ## A broker that is not Apache Kafka
 
