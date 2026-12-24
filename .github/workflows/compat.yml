@@ -507,7 +507,8 @@ jobs:
       # The PostgreSQL leg's ledger, run by hand as engine-crash-sweep.yml
       # runs it, with the same image pin (postgres-matrix.yml's list is where
       # the pins are refreshed). psql inside the container is what the
-      # harness reads the ledger with.
+      # harness reads the ledger with. The wait asks over TCP: over the unix
+      # socket the image's temporary first server would answer too.
       - name: Start PostgreSQL (the ledger of the postgres leg)
         if: matrix.backend == 'postgres'
         run: |
@@ -516,7 +517,7 @@ jobs:
             -e POSTGRES_USER=vtop -e POSTGRES_PASSWORD=vtop -e POSTGRES_DB=vtop \
             postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
           for _ in $(seq 1 60); do
-            docker exec upgrade-postgres pg_isready -U vtop -d vtop && exit 0
+            docker exec upgrade-postgres pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop && exit 0
             sleep 1
           done
           echo "::error::PostgreSQL did not become ready in 60 s"
