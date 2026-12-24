@@ -8,10 +8,10 @@
 //! each source unit's name once.
 //!
 //! The verdict does not change with it. A unit's generations, its holes and
-//! its unproven stretches depend on that unit's own rows and on their order,
-//! never on another unit's, so the rows are sorted by unit first and by
-//! creation second, and [`audit_unit`] judges one unit after the other. The
-//! functions it replaced are kept in `reference.rs` and compared with it.
+//! its unproven stretches depend on that unit's own rows and on their order.
+//! One fact is shared across Kafka partitions: the last id seen for their
+//! topic and group. The rows are sorted by unit first and by creation second,
+//! and [`audit_unit`] judges one unit after the other.
 
 use std::collections::{HashMap, HashSet};
 
@@ -163,16 +163,36 @@ fn topic_id(record: &BatchRecord) -> Option<&str> {
 /// Judge each incarnation of a recreated topic's partition by itself, and
 /// where it begins: the offsets of a new topic begin at 0, and a release that
 /// did not start it there went on where it stood in the old one.
+///
+/// Only the topic read last (`current`) can still be read. It can have no
+/// rows for this partition, in which case `current` is None. A failed range of
+/// any other waits for nothing: it is judged as the engine's next start
+/// retires it, also where nothing of that topic was archived.
 fn audit_incarnations(
     unit: &Unit,
     found: BTreeMap<u32, GenerationRows>,
+    current: Option<u32>,
     topic_id: impl Fn(u32) -> Option<String>,
 ) -> Vec<UnitReport> {
     let mut reports: Vec<UnitReport> = Vec::new();
-    for (number, (rows, _)) in found {
+    for (number, (mut rows, _)) in found {
         let begins = rows.iter().map(|row| row.start).min().unwrap_or(0);
         let unit = unit.clone().of_topic_id(topic_id(number));
-        let Some(mut report) = audit_unit(unit, rows, &[]) else {
+        let mut lost = None;
+        if Some(number) != current {
+            for row in rows.iter_mut().filter(|row| handed_back(row.state)) {
+                row.state = BatchState::Superseded;
+            }
+            if rows
+                .iter()
+                .all(|row| row.state != BatchState::SourceCommitted)
+            {
+                let mut report = UnitReport::nothing_committed(unit.clone());
+                report.failed_holes = failed_holes(rows.iter());
+                lost = Some(report).filter(|report| !report.failed_holes.is_empty());
+            }
+        }
+        let Some(mut report) = audit_unit(unit, rows, &[]).or(lost) else {
             continue;
         };
         if number > 0 && begins > 0 {
@@ -301,10 +321,31 @@ impl RowRanges {
         ranges.sort_unstable_by_key(|range| (range.unit, range.order()));
         stretches.sort_unstable_by_key(|stretch| (stretch.unit, stretch.order));
 
+        // A topic id belongs to every partition of the topic. The new
+        // topic can have fewer partitions, or some that are still empty,
+        // so their rows alone cannot show that the old topic is gone.
+        // Compare creation order, because the rows are grouped by unit.
+        let mut latest = HashMap::new();
+        for row in ranges.iter().filter(|row| row.has_content) {
+            if let Unit::Kafka {
+                topic,
+                consumer_group,
+                ..
+            } = &units[row.unit as usize].0
+            {
+                let entry = latest
+                    .entry((topic, consumer_group))
+                    .or_insert((row.order(), row.content));
+                if row.order() > entry.0 {
+                    *entry = (row.order(), row.content);
+                }
+            }
+        }
+
         let mut ranges = ranges.into_iter().peekable();
         let mut stretches = stretches.into_iter().peekable();
         let mut reports = Vec::new();
-        for (at, (unit, _)) in units.into_iter().enumerate() {
+        for (at, (unit, _)) in units.iter().enumerate() {
             let at = index(at);
             let mut generation = Generation::default();
             let mut incarnations = Incarnations::default();
@@ -349,11 +390,23 @@ impl RowRanges {
                 let (_, unproven) = found.entry(generation.number).or_default();
                 unproven.push((stretch.start, stretch.end));
             }
-            if !unit.contiguous() && incarnations.ids.len() > 1 {
-                reports.extend(audit_incarnations(&unit, found, |number| {
-                    topic_ids.get(&incarnations.ids[number as usize]).cloned()
-                }));
-                continue;
+            if let Unit::Kafka {
+                topic,
+                consumer_group,
+                ..
+            } = unit
+            {
+                let ids = &incarnations.ids;
+                if !ids.is_empty() {
+                    let (_, last) = latest[&(topic, consumer_group)];
+                    let current = ids.iter().position(|id| *id == last).map(index);
+                    if ids.len() > 1 || current.is_none() {
+                        reports.extend(audit_incarnations(unit, found, current, |number| {
+                            topic_ids.get(&ids[number as usize]).cloned()
+                        }));
+                        continue;
+                    }
+                }
             }
             for (number, (rows, unproven)) in found {
                 let unit = unit.clone().at_generation(number);

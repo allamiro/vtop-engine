@@ -6226,6 +6226,12 @@ impl Engine {
                 .span_bytes()
                 .is_some_and(|n| n > cap.saturating_mul(limits.1 as u64));
             if records_over || bytes_over {
+                // Skipping the cut keeps memory bounded. Kafka still needs
+                // the end to guard every read against a replacement topic.
+                #[cfg(feature = "kafka")]
+                if let Some(kafka) = adapter.as_any_mut().downcast_mut::<KafkaSource>() {
+                    kafka.guard_replay_through(&window.end);
+                }
                 let (tenant, format) = self.replay_labels(&adapter.source_type(), window.source());
                 crate::rebuild::note_too_large(
                     &window,
@@ -6346,8 +6352,9 @@ impl Engine {
                 source = window.source(),
                 range = %window.range(),
                 "a failed range of {} was to be read again, and its topic was deleted and \
-                 recreated first. It is gone with the old topic, unless it was read shortly \
-                 after that: it is then of the new topic, which is read from its beginning",
+                 recreated first. It will not be re-read: it is gone with the old topic, unless \
+                 it was read shortly after that, when it is of the new topic, which is read from \
+                 its beginning",
                 window.source()
             );
         }
@@ -7200,9 +7207,9 @@ impl Engine {
             source = %rec.source_name,
             range = %range,
             "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
-             recreated since. It is gone with the old topic, unless it was read shortly after \
-             that: it is then of the new topic, which is read from its beginning. It is retired, \
-             so this line is not repeated",
+             recreated since. It will not be re-read: it is gone with the old topic, unless it \
+             was read shortly after that, when it is of the new topic, which is read from its \
+             beginning. It is retired, so this line is not repeated",
             rec.batch_id,
             rec.source_name,
         );

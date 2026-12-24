@@ -53,7 +53,9 @@ file or spool file at one inode), committed ranges must tile. A range that
 failed and was never archived again, or a gap in a file's bytes, is lost data.
 Ranges above the last commit are pending, not holes, and overlaps are counted
 as duplicates. A Kafka topic that was deleted and recreated is a unit of its own,
-named with its topic id: ranges of the old topic do not cover a gap in the new one.
+named with its topic id: ranges of the old topic do not cover a gap in the new one,
+and a failed range of the old topic is a hole, also above its last commit, because
+nothing can read it again.
 If the new topic's ranges begin exactly where the old one's end, its first records
 were skipped, and the audit fails; that entry stays after the records are read with
 a second engine ([VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated)). If
