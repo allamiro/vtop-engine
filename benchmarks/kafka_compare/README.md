@@ -64,6 +64,10 @@ every run already had, so a run of either shape is still schema 4.
   harness runs VTOP as three single-process containers at the per-node limits Kafka's brokers get (fairness
   rule 1). Building a cluster that packs 3N processes into those three limits is not done here, so VTOP's rows
   at N > 1 are `refused` rows saying why, and the report says so.
+- **Compression.** `--compression zstd` sets the producer's `compression.type` for both systems; the default is
+  `none`. One value per run. The producer's own log must state the codec it ran with, or the run stops. The two
+  systems do different work with the batch: Kafka stores it as it came, VTOP's gateway decompresses it and stores
+  the records uncompressed. The values are random capital letters, the same for both.
 - **The end-to-end stage** is measured at 1 partition and 1 producer only (`plan.axes` gives no other cell the
   mode); a run of another shape has none, and its end-to-end figures are a 1-partition, 1-producer run's.
 
@@ -375,7 +379,7 @@ evidence charts (light and dark SVGs under `docs/assets/readme/`) from these run
 | CreateTopics | `UnsupportedVersionException: The node does not support CREATE_TOPICS` (`kafka-topics.sh --create`) | VTOP's topic is the range in the node config |
 | DescribeConfigs | `UnsupportedVersionException: The node does not support DESCRIBE_CONFIGS` (`kafka-topics.sh --describe`) | not needed by the perf tools |
 | OffsetCommit without a metadata plane | client: `Offset commit failed on partition bench-0 at offset <n>: The message format version on the broker does not support the request`; gateway: `kafka OffsetCommit refused: this gateway has no durable offset store` | `enable.auto.commit=false` for both systems |
-| compressed batches | `UnsupportedCompressionTypeException: batch 0: record batch is compressed (codec 4), which this gateway does not decompress` (zstd) | `compression.type=none` for both systems |
+| compressed batches, on engines before v0.11.0 | `UnsupportedCompressionTypeException: batch 0: record batch is compressed (codec 4), which this gateway does not decompress` (zstd) | `compression.type=none` for both systems; `--compression zstd` reads the codecs the engine under test serves from its source and refuses to start when zstd is not one of them |
 | gateway on followers | the node refuses `kafka` on any role but leader or standalone | one gateway, on the range's leader |
 | gateway on a candidate (failover, #597) | ``error: `kafka` is configured on a Candidate node: the gateway is served by a leader or standalone only — it holds one broker, and a candidate's changes with the lease (#225)`` | when #597 ran, no Kafka client could follow a VTOP failover (#751 closed that gap, and the run was not repeated); `failover.py` measures VTOP through its native client, labelled as such |
 
@@ -388,11 +392,13 @@ with `kafka.advertised_host`.
 
 ```bash
 # Every cell until it has 10 ok repetitions (at most 20 attempts), one profile per run, one system at a time.
-python3 benchmarks/kafka_compare/failover.py --profile defaults
-python3 benchmarks/kafka_compare/failover.py --profile matched-timeouts
+# <throughput-run> is a run.py run of this host and engine with at least 3 repetitions at 1 KiB: the offered rate
+# is half of what the slower system sustained there. --dry-run prints the matrix and its hours, without Docker.
+python3 benchmarks/kafka_compare/failover.py --profile defaults --rate-from <throughput-run>
+python3 benchmarks/kafka_compare/failover.py --profile matched-timeouts --rate-from <throughput-run>
 # Kafka's idempotence-off cells (#597 metric 5); the native VTOP driver has no such mode.
 python3 benchmarks/kafka_compare/failover.py --systems kafka --faults kill9_leader,partition_leader \
-  --idempotence-off kill9_leader,partition_leader
+  --idempotence-off kill9_leader,partition_leader --rate-from <throughput-run>
 # Charts and docs/benchmarks/kafka-failover.md (report.py sees failover.csv and hands it on).
 python3 benchmarks/kafka_compare/report.py benchmarks/kafka_compare/results/failover-<stamp>
 ```
@@ -400,17 +406,63 @@ python3 benchmarks/kafka_compare/report.py benchmarks/kafka_compare/results/fail
 **Cells.** A cell is (system, fault, profile, idempotence), and the report draws one only when it has at least
 10 ok repetitions (#595 rule 7); a cell with 9 is refused by name and nothing is drawn. Each cell is attempted
 until it has `--min-ok` ok rows, at most `--max-attempts` times; a refused or failed attempt stays a row and does
-not count. The faults, with #597's names, and the node each one hits (the "controller" is Kafka's active KRaft
-controller and VTOP's metadata Raft leader; on both clusters it shares a process with a replica):
+not count. Each fresh cluster is started with the partition's leader on the node the fault needs: Kafka's topic is
+created with it as the preferred replica, and VTOP's metadata group knows it first. An attempt whose
+roles moved anyway is refused, and one whose fault cannot be shown to have happened (the container still runs, the
+cut dropped no packet) or whose producer did not sustain the offered rate before it is `failed`. The faults, with
+#597's names, and the node each one hits (the "controller" is Kafka's active KRaft controller and VTOP's metadata
+Raft leader; on both clusters it shares a process with a replica):
 
 | fault | #597 | target node / action | an attempt is refused when |
 |---|---|---|---|
 | `kill9_leader` | F1 | the partition leader (`kill -9`) | the leader is also the controller |
 | `kill9_leader_controller` | F1c | the node that is both | the leader is not the controller |
 | `kill9_controller` | F2 | the controller | the controller also leads the partition |
-| `partition_leader` | F3 | the partition leader, cut off for 30 s | never |
-| `stop_leader` | F4 | the partition leader (`docker stop -t 30`) | never |
+| `partition_leader` | F3 | the partition leader, every packet dropped for 30 s | the leader moved or cannot be read |
+| `stop_leader` | F4 | the partition leader (`docker stop -t 30`) | the leader moved or cannot be read |
 | `kill9_follower` | F5 | the lowest-numbered node that is neither | the controller cannot be read |
+
+**The roles at the fault.** Observers beside the load ask who leads the partition every 0.1 s and who is the
+controller every 0.5 s, and wait at most 0.5 s for each node's answer (Kafka: `metadata_probe.py`, Metadata and
+DescribeQuorum; VTOP: `vtop/failover-driver.sh`, the range lease and the metadata group's status). The runner reads
+their files the moment before it injects. A role that moved since the node was chosen, whose last reading failed, or
+whose observer has stopped, refuses the attempt; F3 and F4 hit the leader whatever the controller is, so they publish
+the controller of that moment instead. What remains: a role that moves within about the last second before the fault can
+be missed.
+
+**The offered rate** ([`failover_rate.py`](failover_rate.py)). `--rate-from RUN` takes 50% of the slower system's
+median saturation at 1 KiB, 1 partition, 1 producer, no compression, `acks=all`, profile `defaults`, and records the
+run, both medians and the arithmetic. It refuses a run without that figure for both systems, and a run of another
+host, node limit, Kafka image, disk, volume filesystem or engine (every build input is compared, so a changed
+`Cargo.lock` or Dockerfile is another engine). `--rate N` is a number you chose; the page says so. One of the two is
+required.
+
+**The load step** ([`failover_load.py`](failover_load.py)). VTOP's figure in a throughput run is its Kafka gateway's,
+not that of the native client the cells use, which has one batch in flight: what it carries is the batch over the
+commit time. So before the control each system's own client runs unthrottled on the cluster and profile of the cells.
+VTOP's batches are then spaced at twice the measured commit time (at least 20 ms, at most 1,000 records), unless
+`--vtop-batch` fixes them, and a rate from `--rate-from` is lowered to 50% of what the slower path carried when that is
+less; a `--rate` stays as given. `environment.json` records the step (`matrix.load_step`), and the report refuses a rate
+or batch that does not follow from it. The control then has to sustain the result.
+
+**The control** ([`failover_control.py`](failover_control.py)). Before any cell, each system runs `--control-seconds`
+(300) under the run's profile with nothing injected, and `control.csv` records what the leader, its epoch and the
+controller did. Any failover is `red`: the timeouts are too short for the host, and every window measured under them
+would mix the fault with elections of the host's own making. A control is `failed`, with NO RESULT in its note, when
+its roles could not be read, it watched for less than its seconds, its producer was acknowledged at under 95% of the
+offered rate (`acked_per_sec` in `control.csv`), its acknowledgements stalled for 3 s or more, or its read-back did not
+pass. Either one ends the run with exit 1 before a cell is measured, and the report refuses the run. The shortest
+control is 60 s; `--control-seconds 0` leaves it out, and the page says so.
+
+**The partition** ([`partition.py`](partition.py)). `partition_leader` drops every packet to and from the node with
+iptables rules in the container's network namespace, so its connections stay open and time out, as they do when a
+network fails. It needs a Linux host and passwordless `sudo` for `nsenter`; the run checks that on a throwaway
+container before it starts. The rules' packet counters are read when the cut heals: a direction that dropped nothing
+is a cut that did not happen, and the attempt is `failed`. The node's process is looked up at the cut, and the scripts
+refuse to write a rule in the host's own network namespace, or in a container that has an IPv6 address, which the
+rules would not cut (the lab's networks have none). `--partition-method network-disconnect` is the earlier
+method (Docker takes the interface away, which a client sees at once) and the only one on Docker Desktop. A run uses
+one method and the page names it.
 
 **Profiles** ([`profiles.py`](profiles.py)). `defaults` changes nothing: the committed compose files and node
 configs run as they are, every timeout shipped. `matched-timeouts` gives both systems one failure-detection
@@ -430,6 +482,21 @@ would refuse. Raft elections and heartbeats stay at their defaults on both syste
 **An acknowledged record lost stops the run.** The row is written, the lost ids go to `logs/lost-ids.txt`, the
 text of a finding (run, commit, profile, cell, the read-back verdict) is printed and kept in
 `logs/loss-finding.md`, `run_state` becomes `stopped` (the report refuses the run), and `failover.py` exits 1.
+
+**Metrics 6 and 7 of #597.** Each row counts the producer's metadata work around the fault (Kafka: the client's
+`Metadata` log at DEBUG; VTOP: the driver's lease lookups), and names what each system can show afterwards about the
+change: its own record of the transition, the offset where the new leader's epoch starts, and the quorum that
+answered. An item is `present` with the digest of the file kept under `logs/<rep>/transition/`, `absent`, `unread` when
+it could not be fetched, or `not-kept` when the system has none. `unread` never reads as `absent`. The metadata counts
+cover the 60 s from the fault; failed sends and retries cover the whole repetition, and the table says so.
+
+**The clock.** On a Linux host without Docker Desktop the containers read the host's own clock, so a new run applies no
+correction (`comparable.clock: shared`). `failover-v0111-c6i4x` was made on such a host with the probe that Docker
+Desktop needs, which moved every fault 26 to 31 ms late; its page says so and its numbers are unchanged.
+
+**What the next official run covers.** `run.py` with one producer, one partition, no compression, 100 B and 1 KiB,
+group commit off and on, 3 repetitions; then `failover.py --profile matched-timeouts --rate-from` that run. zstd, 4
+producers, 6 partitions, 10 KiB, the `defaults` profile, the idempotence-off cells and 5 repetitions are not part of it.
 
 **Runs committed before the cells** (`failover-20261111T032549Z`, `failover-v0111-c6i4x`) keep their CSV
 header and their fixed repetition count; `failover_schema` tells the layouts apart by the header, so they load
@@ -452,12 +519,12 @@ default) and the VTOP side by its native client (`vtop-node produce` via
   own two key pairs. Kafka's listeners are PLAINTEXT. Both stacks drop every capability and set
   `no-new-privileges`.
   Same per-node limits, enforced as in phase 1. Shipped timeouts on both under profile `defaults`.
-- **Per repetition.** Fresh cluster; producer at `--rate` (default 5,000 records/s), `acks=all`; at 35 s the
+- **Per repetition.** Fresh cluster; producer at the offered rate (`--rate-from` or `--rate`), `acks=all`; at 35 s the
   node the cell names (table above) gets its fault (`docker kill --signal KILL`, `docker stop -t 30`, or
-  `docker network disconnect`, reconnected after 30 s); 60 s more load; then the whole partition is read
+  the partition, healed after 30 s); 60 s more load; then the whole partition is read
   back (Kafka: `kafka-console-consumer.sh`, compared as text; VTOP: `vtop-node verify`, byte-exact, in
   order). Leaders are observed every 100 ms ([`metadata_probe.py`](metadata_probe.py) for Kafka, the range
-  lease for VTOP).
+  lease for VTOP, whose three metadata voters are asked in parallel so that a dead one costs no wait).
 - **Output.** `results/failover-<stamp>/failover.csv` (one row per system, fault and repetition: unavailability
   window, time to new leader, p99 latency before and after measured from the fixed-rate schedule (a run that
   records `comparable.latency_windows`, #597: "before" holds the records acknowledged in the 30 s before the
@@ -467,8 +534,9 @@ default) and the VTOP side by its native client (`vtop-node produce` via
   acknowledged per 100 ms around the fault), `environment.json`, and `logs/` per repetition. A read-back that
   finds a lost or duplicated acknowledged record keeps the run's raw data under `logs/<rep>/evidence/` and
   makes `failover.py` exit 1. A repetition acknowledged at under 95% of the offered rate in the 30 s before the
-  fault stays ok and says so in `note` ("producer behind schedule: acked X/s of Y/s"). A repetition whose producer did not acknowledge every record (stopped at the
-  drain deadline, or exited non-zero) is a `failed` row: its gaps and latencies would leave out the unresolved
+  fault is a `failed` row ("rate not sustained before the fault: acknowledged X/s of Y/s"): its queue was already
+  growing. So is one whose producer did not acknowledge every record (stopped at the
+  drain deadline, or exited non-zero): its gaps and latencies would leave out the unresolved
   end of the outage. Its read-back verdict is still recorded.
 - **Expected noise in `logs/`.** Every Kafka `consumer.err` holds `ERROR Error processing message, terminating
   consumer process: ... TimeoutException`: that is how `kafka-console-consumer.sh` ends a read with

@@ -56,7 +56,7 @@ def config_drift(paths: Iterable[str], repo: str = REPO) -> list[str]:
     return [line[3:] for line in out.splitlines() if line.strip()]
 
 
-# What docker/Dockerfile builds the VTOP image from: kafka_compare.run.BUILD_INPUTS and lab.engine_tree() name the
+# What docker/Dockerfile builds the VTOP image from: kafka_compare.run.BUILD_INPUTS and lab.enginesource_tree() name the
 # same paths. `.cargo/config.toml` sets build flags, so a commit that changes only it is a new engine.
 ENGINE_INPUTS = ("Cargo.toml", "Cargo.lock", ".cargo", "crates", "docker")
 
@@ -65,7 +65,7 @@ class EngineRefRefused(ValueError):
     """VTOP_ENGINE_REF names no commit, or one whose engine inputs differ from the checkout's."""
 
 
-def _tree(rev: str, path: str, repo: str) -> str:
+def source_tree(rev: str, path: str, repo: str) -> str:
     """The object id of `path` at `rev`, or "" when it is not there."""
     done = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{rev}:{path}"],
                           capture_output=True, text=True)
@@ -86,7 +86,7 @@ def engine_commit(repo: str = REPO, ref: str | None = None) -> str:
     if done.returncode != 0:
         raise EngineRefRefused(f"VTOP_ENGINE_REF={ref!r} names no commit in this repository")
     sha = done.stdout.strip()
-    differ = [path for path in ENGINE_INPUTS if _tree(sha, path, repo) != _tree("HEAD", path, repo)]
+    differ = [path for path in ENGINE_INPUTS if source_tree(sha, path, repo) != source_tree("HEAD", path, repo)]
     if differ:
         raise EngineRefRefused(f"VTOP_ENGINE_REF={ref!r} ({sha[:12]}) is not the engine this checkout builds: "
                                f"{', '.join(differ)} differ from HEAD's, so the image would be misdescribed")

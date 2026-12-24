@@ -75,6 +75,10 @@ CLIENT_HEAP = "-Xms1g -Xmx1g"
 # Explicit on the command line for both systems; every other producer setting
 # is the client's default, and the client's own dump of them is recorded.
 PRODUCER_PROPS = ("acks=all", "compression.type=none")
+# `--compression` (#596's axis): the codecs of #596's matrix. One value per run, set on the client of both systems.
+RUN_COMPRESSIONS = ("none", "zstd")
+# Where the gateway names the codecs it decompresses. Read at HEAD, the commit the image is built from.
+GATEWAY_CODECS = "crates/vtop-kafka/src/codec.rs"
 # Offset commits are off for both: the gateway without a metadata plane
 # refuses OffsetCommit (a listed gap), and a consumer measurement should not
 # hinge on it either way.
@@ -208,6 +212,56 @@ def parse_group_commits(text: str) -> list[str]:
         raise SystemExit(f"--group-commit {text!r}: give distinct settings from {list(plan.GROUP_COMMITS)}, "
                          "comma-separated (off = `group_commit.enabled: false`, on = `enabled: true`)")
     return [setting for setting in plan.GROUP_COMMITS if setting in items]
+
+
+class CompressionNotApplied(Exception):
+    """The producer did not run with the codec the run asked for. Like GroupCommitNotApplied it stops the run: the
+    rows would say one codec and have measured another."""
+
+
+def producer_props(compression: str = "none") -> tuple[str, ...]:
+    """The producer properties set on the command line, the same for both systems."""
+    return PRODUCER_PROPS if compression == "none" else ("acks=all", f"compression.type={compression}")
+
+
+def gateway_codecs(source: str) -> list[str]:
+    """The codecs a gateway build decompresses, from its codec.rs; [] when the file does not say."""
+    match = re.search(r"^pub const SERVED: \[i16; \d+\] = \[([^\]]*)\];", source, re.MULTILINE)
+    return [name.strip().lower() for name in match.group(1).split(",") if name.strip()] if match else []
+
+
+def read_gateway_codecs() -> list[str]:
+    done = subprocess.run(["git", "-C", REPO, "show", f"HEAD:{GATEWAY_CODECS}"], capture_output=True, text=True)
+    return gateway_codecs(done.stdout) if done.returncode == 0 else []
+
+
+def check_compression(args: argparse.Namespace) -> None:
+    """Refuse, before any Docker work, a codec the VTOP gateway at HEAD does not decompress."""
+    codec = getattr(args, "compression", "none")
+    if codec == "none":
+        return
+    served = read_gateway_codecs()
+    if codec not in served:
+        raise SystemExit(f"--compression {codec} was asked for, but the gateway at HEAD serves "
+                         f"{', '.join(served) or 'no codec this harness can read'} ({GATEWAY_CODECS}): every VTOP "
+                         "produce would be refused. Nothing was started; use an engine that serves it, or run "
+                         "with --compression none.")
+
+
+def confirm_compression(system: str, asked: str, config: dict[str, str] | None) -> None:
+    """The producer's own config dump must name the codec asked for."""
+    ran = (config or {}).get("compression.type")
+    if ran == asked or (ran is None and asked == "none"):
+        return
+    said = f"says compression.type={ran}" if ran is not None else "could not be read"
+    raise CompressionNotApplied(f"{system}: --compression {asked} was asked for, but the producer's own config dump "
+                                f"{said}. The run is stopped: its rows would name a codec it may not have used.")
+
+
+def codec_args(ctx: dict) -> dict[str, str]:
+    """The keyword a compressed run adds to every producer call; nothing for `none`."""
+    codec = ctx.get("compression", "none")
+    return {} if codec == "none" else {"compression": codec}
 
 
 def _struct_body(source: str, name: str) -> str | None:
@@ -590,7 +644,7 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
         # the fingerprinted environment, so a run that varied it cannot pass as one that did not. Empty
         # when the run left VTOP at the node's own default.
         "vtop_group_commit": {"settings": {name: {"enabled": name == "on"} for name in group_commit_configs or {}}},
-        "producer_props": list(PRODUCER_PROPS),
+        "producer_props": list(producer_props((matrix.get("compressions") or ["none"])[0])),
         "consumer_props": list(CONSUMER_PROPS),
     }
     if matrix.get("resources"):
@@ -751,7 +805,7 @@ def smoke_records(count: int, size: int) -> list[str]:
     return records
 
 
-def smoke(system: str, count: int, size: int, partitions: int = 1) -> None:
+def smoke(system: str, count: int, size: int, partitions: int = 1, compression: str = "none") -> None:
     """Produce `count` records with acks=all and read every one back, byte-exact
     and in order, through the same client; raise on any difference (#596).
     Over more than one partition, each partition is read from its start, every record must come back once,
@@ -760,7 +814,10 @@ def smoke(system: str, count: int, size: int, partitions: int = 1) -> None:
     records = smoke_records(count, size)
     bootstrap = SYSTEM_SPEC[system]["bootstrap"]
     client(system, ["/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server", bootstrap, "--topic", TOPIC,
-                    "--command-property", "acks=all"], timeout=300, input_text="\n".join(records) + "\n")
+                    "--command-property", "acks=all",
+                    # The console producer sets compression.type from this flag alone, after its properties.
+                    *([] if compression == "none" else ["--compression-codec", compression])],
+           timeout=300, input_text="\n".join(records) + "\n")
     if partitions > 1:
         _smoke_partitions(system, records, partitions)
         return
@@ -807,10 +864,11 @@ def _smoke_partitions(system: str, records: list[str], partitions: int) -> None:
 # ------------------------------------------------------------------------------- runs
 
 
-def producer_command(system: str, records: int, size: int, rate: int, warmup: int) -> list[str]:
+def producer_command(system: str, records: int, size: int, rate: int, warmup: int,
+                     compression: str = "none") -> list[str]:
     return ["/opt/kafka/bin/kafka-producer-perf-test.sh", "--bootstrap-server", SYSTEM_SPEC[system]["bootstrap"],
             "--topic", TOPIC, "--num-records", str(records), "--record-size", str(size), "--throughput", str(rate),
-            "--warmup-records", str(warmup), "--command-property", *PRODUCER_PROPS]
+            "--warmup-records", str(warmup), "--command-property", *producer_props(compression)]
 
 
 TIMED_OUT = "timed out after"
@@ -823,8 +881,8 @@ def _captured(text: str | bytes | None) -> str:
     return text.decode(errors="replace") if isinstance(text, bytes) else text
 
 
-def run_producer(system: str, records: int, size: int, rate: int, timeout: float,
-                 info_logging: bool = False) -> tuple[perftool.ProducerResult | None, str, float, str]:
+def run_producer(system: str, records: int, size: int, rate: int, timeout: float, info_logging: bool = False,
+                 compression: str = "none") -> tuple[perftool.ProducerResult | None, str, float, str]:
     """(result or None, note, wall seconds, raw output).
 
     A run that hits `timeout` is a failed run (its container is removed by `client`). Its note names the
@@ -833,7 +891,7 @@ def run_producer(system: str, records: int, size: int, rate: int, timeout: float
     warmup = max(1, records // 5)
     started = time.monotonic()
     try:
-        done = client(system, producer_command(system, records, size, rate, warmup), timeout=timeout,
+        done = client(system, producer_command(system, records, size, rate, warmup, compression), timeout=timeout,
                       check=False, info_logging=info_logging)
     except subprocess.TimeoutExpired as exc:
         output = _captured(exc.stdout) + "\n" + _captured(exc.stderr)
@@ -904,7 +962,7 @@ def run_producers(ctx: dict, system: str, records: int, size: int, rate: int, ti
     each). One producer is `run_producer` itself."""
     count = int(ctx.get("producers", 1))
     if count == 1:
-        return run_producer(system, records, size, rate, timeout, info_logging)
+        return run_producer(system, records, size, rate, timeout, info_logging, **codec_args(ctx))
     if 0 < rate < count:
         return None, f"offered rate {rate} records/s is below one record/s for each of {count} producers", 0.0, ""
     rates = split_evenly(rate, count) if rate > 0 else [rate] * count
@@ -912,7 +970,8 @@ def run_producers(ctx: dict, system: str, records: int, size: int, rate: int, ti
 
     def one(index: int, share: int, share_rate: int) -> None:
         try:
-            outcomes[index] = run_producer(system, share, size, share_rate, timeout, info_logging)
+            outcomes[index] = run_producer(system, share, size, share_rate, timeout, info_logging,
+                                           **codec_args(ctx))
         except Exception as exc:  # a producer's own failure is its row's note, not the run's end
             outcomes[index] = (None, f"{type(exc).__name__}: {exc}"[:300], 0.0, "")
 
@@ -940,7 +999,7 @@ def base_row(ctx: dict, system: str, mode: str, size: int, rep: int, profile: st
         "vtop_commit": ctx["env"]["comparable"]["vtop_commit"], "kafka_image": KAFKA_IMAGE,
         "client": client_name(), "profile": profile, "system": system, "mode": mode,
         "record_size": size, "partitions": ctx.get("partitions", 1), "producers": ctx.get("producers", 1),
-        "compression": "none", "acks": "all",
+        "compression": ctx.get("compression", "none"), "acks": "all",
         "group_commit": group_commit, "repetition": rep, "load_basis": basis, "started_at": utc_now(),
     }
 
@@ -1108,7 +1167,8 @@ class E2eConsumer:
             sh(["docker", "rm", "-f", self.name], check=False)
 
 
-def run_e2e_once(system: str, size: int, rate: int, records: int, timeout: float, image: str) -> tuple:
+def run_e2e_once(system: str, size: int, rate: int, records: int, timeout: float, image: str,
+                 compression: str = "none") -> tuple:
     """One end-to-end repetition: the consumer (in `image`, see `ensure_e2e_image`) is ready at the end of the
     log, then the producer offers `records` at `rate`, then the consumer is read until it has them all or has
     waited E2E_IDLE_MS for one.
@@ -1116,7 +1176,7 @@ def run_e2e_once(system: str, size: int, rate: int, records: int, timeout: float
     consumer = E2eConsumer(system, records, image)
     try:
         consumer.wait_ready(E2E_READY_TIMEOUT)
-        result, note, wall, output = run_producer(system, records, size, rate, timeout)
+        result, note, wall, output = run_producer(system, records, size, rate, timeout, compression=compression)
         code, out, err = consumer.finish(E2E_IDLE_MS / 1000 + 120)
     finally:
         consumer.kill()
@@ -1230,7 +1290,7 @@ def run_e2e_cell(ctx: dict, system: str, profile: str, size: int, rate: int, gro
         cluster_up(system, ctx["vtop_image"], profile, leader_config=leader_config)
         confirm_group_commit(ctx, system, size, group_commit, logs, tag)
         log(f"{tag}: smoke - {ctx['smoke_records']} records of {size} B, produced and read back byte-exact")
-        smoke(system, ctx["smoke_records"], size)
+        smoke(system, ctx["smoke_records"], size, **codec_args(ctx))
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         reason = f"cluster refused before timing: {exc}"[:900]
         log(f"{tag}: {reason}")
@@ -1245,7 +1305,8 @@ def run_e2e_cell(ctx: dict, system: str, profile: str, size: int, rate: int, gro
     if system == "kafka" and observed_key not in ctx["env"]["observed"]:
         _observe_kafka(ctx, profile)
     log(f"{tag}: warm-up run at {rate} records/s (not recorded)")
-    _, _, _, output = run_producer(system, max(rate * 10, 1000), size, rate, ctx["sat_timeout"])
+    _, _, _, output = run_producer(system, max(rate * 10, 1000), size, rate, ctx["sat_timeout"],
+                                   **codec_args(ctx))
     _save_output(logs, f"{tag}-warmup.log", output)
     for rep in range(1, ctx["reps"] + 1):
         log(f"{tag}: end-to-end rep {rep}/{ctx['reps']} ({records} records at {rate}/s)")
@@ -1254,7 +1315,7 @@ def run_e2e_cell(ctx: dict, system: str, profile: str, size: int, rate: int, gro
         try:
             value, window, werr = measure(
                 ctx, system, functools.partial(run_e2e_once, system, size, rate, records, timeout,
-                                               ctx["e2e_image"]))
+                                               ctx["e2e_image"], **codec_args(ctx)))
             result, note, wall, output, code, out, err = value
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             row.update(offered_rate=rate, load_pct=E2E_LOAD_PCT, status="failed", note=str(exc)[:600])
@@ -1350,7 +1411,7 @@ def run_cell(ctx: dict, system: str, size: int, kafka_rates: dict[int, int] | No
         cluster_up(system, ctx["vtop_image"], leader_config=leader_config, partitions=partitions)
         confirm_group_commit(ctx, system, size, group_commit, logs, tag)
         log(f"{tag}: smoke - {ctx['smoke_records']} records of {size} B, produced and read back byte-exact")
-        smoke(system, ctx["smoke_records"], size, partitions)
+        smoke(system, ctx["smoke_records"], size, partitions, **codec_args(ctx))
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         reason = f"cluster refused before timing: {exc}"[:900]
         log(f"{tag}: {reason}")
@@ -1369,14 +1430,16 @@ def run_cell(ctx: dict, system: str, size: int, kafka_rates: dict[int, int] | No
     log(f"{tag}: warm-up run (not recorded)")
     result, note, _, output = run_producers(ctx, system, max(sat_records // 4, 1000), size, -1, ctx["sat_timeout"],
                                             info_logging=True)
+    config = None
     try:
+        config = perftool.parse_client_config(output)
         ctx["env"]["observed"].setdefault("producer_config", {})[
-            f"{system}-{size}" + (f"-gc-{group_commit}" if group_commit else "")] = \
-            perftool.parse_client_config(output)
+            f"{system}-{size}" + (f"-gc-{group_commit}" if group_commit else "")] = config
     except perftool.PerfParseError as exc:
         ctx["env"]["events"].append({"at": utc_now(), "system": system, "event": f"producer config: {exc}"})
     with open(os.path.join(logs, f"{tag}-warmup.log"), "w") as handle:
         handle.write(output)
+    confirm_compression(system, ctx.get("compression", "none"), config)
 
     saturation = []
     # The leader's group and phase counters around each saturation run of a group-commit run (#752).
@@ -1599,6 +1662,7 @@ def check_args(args: argparse.Namespace) -> tuple[list[int], dict[int, int]]:
             raise SystemExit("--resume continues the run it names and --run-id names a new one: give one of them")
         check_run_id(args.resume)
     check_group_commit(args)
+    check_compression(args)
     return sizes, sat_records
 
 
@@ -1616,7 +1680,7 @@ def build_matrix(args: argparse.Namespace, sizes: list[int], sat_records: dict[i
     load_pcts = list(stats.LOAD_FRACTIONS)
     partitions, producers = shape(args)
     matrix = {"record_sizes": sizes, "partitions": [partitions], "producers": [producers],
-              "compressions": ["none"],
+              "compressions": [getattr(args, "compression", "none")],
               "acks": ["all"], "profile": PROFILE, "profiles": [PROFILE], "repetitions": args.reps,
               "load_pcts": load_pcts, "load_bases": {"kafka": load_pcts}, "consume": not args.no_consume,
               "sat_records": {str(k): v for k, v in sat_records.items()},
@@ -1911,6 +1975,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="partitions of Kafka's topic. VTOP's rows at more than 1 are refused (its gateway "
                              "serves one partition per node process; see README). One value per run. Not 1: no "
                              "end-to-end stage")
+    parser.add_argument("--compression", choices=RUN_COMPRESSIONS, default="none",
+                        help="the producer's compression.type, for both systems. One value per run. The record "
+                             "values are random capital letters, so a codec saves what that text allows, the same for "
+                             "both. Kafka stores the compressed batch; VTOP's gateway decompresses it and stores "
+                             "the records uncompressed")
     parser.add_argument("--no-e2e", action="store_true",
                         help="leave out the end-to-end latency stage (metric 3, and the profile's latency cost)")
     parser.add_argument("--no-fsync-parity", action="store_true",
@@ -1993,6 +2062,8 @@ def _main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"{run_dir} exists; runs never overwrite each other (--resume continues one)")
         os.makedirs(run_dir)
     env = capture_environment(run_id, matrix, vtop_image, limits, disk, group_commit_configs)
+    # What the gateway under test decompresses, so the report's gap table states this engine and not phase 1's.
+    env["observed"]["vtop_gateway_codecs"] = read_gateway_codecs()
     if settings:
         env["observed"]["vtop_group_commit_keys_accepted"] = sorted(node_keys)
     if resuming:
@@ -2008,7 +2079,8 @@ def _main(argv: list[str] | None = None) -> int:
            "group_commit_configs": group_commit_configs,
            "matrix": matrix, "resources": bool(matrix.get("resources")), "e2e": bool(matrix.get("e2e")),
            "closer": make_closer(), "saturation": {}, "hist_csv": os.path.join(run_dir, schema.E2E_HIST),
-           "e2e_image": e2e_image, "producers": args.producers, "partitions": args.partitions}
+           "e2e_image": e2e_image, "producers": args.producers, "partitions": args.partitions,
+           "compression": args.compression}
     done: set[tuple] = set()
     kept: list[dict[str, str]] = []
     if resuming:

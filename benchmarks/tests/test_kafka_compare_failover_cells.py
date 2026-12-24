@@ -190,7 +190,10 @@ def _stub_cluster(monkeypatch, leader, meta_leader):
     `meta_leader` leading the metadata group. Returns the list `inject` calls land in."""
     injected = []
     monkeypatch.setattr(failover, "sh", lambda args, **_k: subprocess.CompletedProcess(args, 0, "", ""))
-    monkeypatch.setattr(failover, "vtop_up", lambda ctx, raw: (leader, 3))
+    monkeypatch.setattr(failover, "vtop_up", lambda ctx, raw, fault="": (leader, 3))
+    monkeypatch.setattr(failover, "roles_at_fault",
+                        lambda *_a: failover.control.Roles(leader, 3, meta_leader, 1))
+    monkeypatch.setattr(failover, "confirm_fault", lambda *_a: None)
     monkeypatch.setattr(failover, "vtop_meta", lambda *_a, **_k: {"current_leader": meta_leader})
     monkeypatch.setattr(failover, "inject", lambda *a: injected.append(a) or 0.0)
     monkeypatch.setattr(failover, "save_node_logs", lambda *_a, **_k: None)

@@ -4,9 +4,10 @@ Only SIGINT reached the `except BaseException` in `run.py` and `crash.py` that w
 records why and takes the clusters down. A SIGTERM (a stopped instance, a CI timeout, `kill`) ended the process
 with `run_state: running` and the clusters left up. Each runner now installs a handler for the length of its
 `main` that raises `run.Terminated`, a BaseException, so the same path runs; the signal is named in `events`.
+`failover.py` had the same gap, with a node possibly still cut off (#597).
 
-Each test runs a stubbed runner in a subprocess (Docker replaced by `kafka_compare_stub`, or by a few lambdas
-for crash.py), waits until it is inside a measurement, sends SIGTERM, and reads what it left on disk.
+Each test runs a stubbed runner in a subprocess (Docker replaced by `kafka_compare_stub` or `failover_lab`, or by a
+few lambdas for crash.py), waits until it is inside a measurement, sends SIGTERM, and reads what it left on disk.
 """
 import json
 import os
@@ -88,6 +89,31 @@ CRASH_SCRIPT = PRELUDE + textwrap.dedent("""
 """)
 
 
+FAILOVER_SCRIPT = PRELUDE + textwrap.dedent("""
+    from failover_lab import Lab
+    from kafka_compare import failover
+
+    class Patch:
+        setattr = staticmethod(setattr)
+
+    wait = time.sleep
+    lab = Lab().install(Patch, root)
+
+    def cut_and_waiting(*args):
+        print("READY", flush=True)
+        wait(120)
+
+    failover.heal = cut_and_waiting  # a node is cut off, and the partition has not been healed yet
+    try:
+        code = failover.entry(["--rate", "100", "--faults", "partition_leader", "--systems", "kafka", "--run-id",
+                               "sigterm", "--control-seconds", "0", "--min-ok", "1", "--max-attempts", "1"])
+    finally:
+        with open(os.path.join(root, "downs.json"), "w") as handle:
+            json.dump([lab.faults, lab.downs[-2:]], handle)
+    sys.exit(code)
+""")
+
+
 def terminate(tmp_path, script):
     path = tmp_path / "runner.py"
     path.write_text(script)
@@ -138,3 +164,13 @@ def test_the_handler_is_the_caller_s_again_once_main_returns():
     with run.sigterm_raises():
         assert signal.getsignal(signal.SIGTERM) is not before
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_failover_py_records_a_sigterm_as_an_interruption_and_takes_the_clusters_down(tmp_path):
+    code, root = terminate(tmp_path, FAILOVER_SCRIPT)
+    env = environment(root / "results" / "sigterm")
+    assert env["run_state"] == "interrupted"
+    assert any(event.get("signal") == "SIGTERM" and "SIGTERM" in event["event"] for event in env["events"])
+    faults, downs = json.loads((root / "downs.json").read_text())
+    assert faults == ["cut 1"] and sorted(downs) == ["kafka", "vtop"]  # the cut goes with the node's container
+    assert code == 128 + signal.SIGTERM

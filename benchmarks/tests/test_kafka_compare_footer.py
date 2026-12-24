@@ -263,7 +263,7 @@ def test_a_run_whose_disk_cannot_be_read_is_refused_before_any_docker_work(monke
     monkeypatch.setattr(module, "HERE", str(tmp_path))
     monkeypatch.setattr(module, "check_equal_limits", lambda: {"cpus": "2", "mem_limit": "2g"})
     with pytest.raises(SystemExit, match="diskutil: no such disk"):
-        module.main(["--run-id", "probe-test"])
+        module.main(["--run-id", "probe-test"] + (["--rate", "5000"] if module_name == "failover" else []))
     assert not (tmp_path / "results").exists(), "a refused run left a run directory behind"
     assert not [args for args in calls if args[:2] in (["docker", "pull"], ["docker", "build"])]
 

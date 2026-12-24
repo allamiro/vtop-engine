@@ -150,6 +150,32 @@ GATEWAY_GAPS = (
 )
 
 
+def gateway_gaps(env: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
+    """GATEWAY_GAPS as they stood for the engine this run measured. A run that recorded which codecs its gateway
+    serves (`observed.vtop_gateway_codecs`) gets a compression row for that engine; an older run keeps the row
+    it was drawn with."""
+    codecs = (env.get("observed") or {}).get("vtop_gateway_codecs")
+    if not codecs:
+        return GATEWAY_GAPS
+    asked = compression_of(env)
+    others = [codec for codec in ("gzip", "snappy", "lz4", "zstd") if codec not in codecs]
+    row = ("Compressed batches", f"producer with compression.type={' or '.join(others) or 'an unknown codec'}",
+           "UnsupportedCompressionTypeException",
+           f"The gateway decompresses {' and '.join(codecs)} and stores the records uncompressed. This run used "
+           f"compression.type={asked} for both systems.")
+    return tuple(row if gap[0] == "Compressed batches" else gap for gap in GATEWAY_GAPS)
+
+
+def compression_of(env: dict[str, Any]) -> str:
+    """The run's one codec (a run holds one value; `check_drawable` refuses more)."""
+    return (env["matrix"].get("compressions") or ["none"])[0]
+
+
+def compression_phrase(env: dict[str, Any]) -> str:
+    codec = compression_of(env)
+    return "no compression" if codec == "none" else f"{codec} compression in the producer"
+
+
 # ----------------------------------------------------------------------------- data
 
 
@@ -649,7 +675,7 @@ def write_markdown(rows, env, run_id, csv_rel: str, env_rel: str, images: dict[s
     add("")
     add("| gap | met by | exact error | what was done |")
     add("|---|---|---|---|")
-    for gap, met_by, error, done in GATEWAY_GAPS:
+    for gap, met_by, error, done in gateway_gaps(env):
         add(f"| {gap} | {met_by} | `{error}` | {done} |")
     add("")
     add("## Known gaps in this phase")
@@ -903,15 +929,23 @@ def known_gaps(env: dict[str, Any]) -> str:
     parity_slice = extra_charts.has_profile_cost(env)
     # #596's full matrix, and which parts of it this run did not cover.
     full = (("10 KiB", 10240 in sizes), ("6 partitions", 6 in partitions), ("4 producers", 4 in producers),
-            ("zstd", False), ("`fsync-parity`", profile == "fsync-parity" or parity_slice))
+            ("zstd", compression_of(env) == "zstd"), ("`fsync-parity`", profile == "fsync-parity" or parity_slice))
     missing = [name for name, covered in full if not covered]
     only = (f"profile\n  `{profile}` only." if not parity_slice else
             f"profile\n  `{profile}` in every mode, and `fsync-parity` for Kafka's end-to-end runs only.")
     lines = [
         f"- **Matrix size.** Record sizes {' and '.join(size_label(size) for size in sizes)} only; "
-        f"{_counted(partitions, 'partition')}, {_counted(producers, 'producer')}, no compression, " + only
+        f"{_counted(partitions, 'partition')}, {_counted(producers, 'producer')}, "
+        f"{compression_phrase(env)}, " + only
         + (f" #596's full matrix ({', '.join(missing)}) is not run." if missing else ""),
     ]
+    if compression_of(env) != "none":
+        codec = compression_of(env)
+        lines.append(
+            f"- **{codec} is not the same work on both sides.** Both producers compress alike (the record values are "
+            "random capital letters).\n  Kafka stores and replicates the producer's compressed batch; VTOP's gateway "
+            "decompresses it and stores and\n  replicates the records uncompressed, so its bytes written are the "
+            "uncompressed ones. MiB/s counts uncompressed\n  payload on both sides.")
     if max(partitions) == 1:
         lines.append(
             "- **One gateway, one partition.** The gateway runs on the range's leader only; a multi-partition VTOP "
@@ -966,7 +1000,7 @@ def check_drawable(rows: list[dict[str, str]], environment: dict[str, Any],
                    hist: dict[tuple, dict[int, int]] | None = None) -> None:
     """Refuse a run this report would pool or mislabel (#596): one that varies
     along a dimension it does not draw, or holds a value its text does not
-    say (it writes "no compression", `acks=all` and the environment's
+    say (it writes the matrix's compression, `acks=all` and the environment's
     profile), or rows it does not draw at all.
 
     End-to-end rows are drawn (schema 4), with their histograms; so are Kafka's
@@ -976,7 +1010,8 @@ def check_drawable(rows: list[dict[str, str]], environment: dict[str, Any],
     extra = schema.plan.extra_profiles(environment["matrix"])
     main = [row for row in rows if not (row["mode"] == "e2e" and row["system"] == "kafka"
                                         and row["profile"] in extra)]
-    for column, said, held in (("compression", "none", rows), ("acks", "all", rows), ("profile", profile, main)):
+    for column, said, held in (("compression", compression_of(environment), rows), ("acks", "all", rows),
+                               ("profile", profile, main)):
         values = sorted({row[column] for row in held})
         if values != [said]:
             raise schema.ReportRefused(
@@ -1013,6 +1048,8 @@ def build(run_dir: str, img_dir: str, doc_path: str) -> list[str]:
     run_id = run.environment["run_id"]
     m = run.environment["matrix"]
     shape = f"{_counted(m['partitions'], 'partition')}, {_counted(m['producers'], 'producer')}"
+    if compression_of(run.environment) != "none":
+        shape += f", compression.type={compression_of(run.environment)}"
     written = []
     written += throughput_chart(plt, run.rows, run.environment, run_id, "saturation",
                                 "Produce throughput at saturation, VTOP vs Apache Kafka",

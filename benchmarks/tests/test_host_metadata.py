@@ -268,7 +268,8 @@ def test_the_harnesses_take_host_disk_and_stop_probing(monkeypatch, tmp_path, mo
     monkeypatch.setattr(module, "check_equal_limits", lambda: {"cpus": "2", "mem_limit": "2g"})
     monkeypatch.setattr(module, "HERE", str(tmp_path))
     with pytest.raises(Reached):
-        module.main(["--host-disk", "EBS gp3 NVMe", "--run-id", "x"])
+        module.main(["--host-disk", "EBS gp3 NVMe", "--run-id", "x"]
+                    + (["--rate", "5000"] if module_name == "failover" else []))
 
 
 @pytest.mark.parametrize("module_name", ["run", "failover"])
