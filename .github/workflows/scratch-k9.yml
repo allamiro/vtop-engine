@@ -1,0 +1,95 @@
+name: scratch k9 failover harness
+on:
+  push:
+    branches: [scratch/k9-failover]
+permissions:
+  contents: read
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [a, b]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The released engine with this harness over it
+        run: |
+          set -eux
+          HARNESS=$(git rev-parse HEAD)
+          cp .github/k9-*.sh "$RUNNER_TEMP/"
+          git config user.name "Tamir Suliman"
+          git config user.email "279790+allamiro@users.noreply.github.com"
+          git checkout -q --detach v0.12.11
+          rm -rf benchmarks/kafka_compare
+          git checkout "$HARNESS" -- benchmarks
+          git add -A benchmarks && git commit -qm "harness under test"
+          docker pull -q ghcr.io/allamiro/vtop-engine:0.12.11
+          ENGINE=$(PYTHONPATH=benchmarks python3 -c 'from compare_common import environment as e; print(e.engine_commit()[:12])')
+          docker tag ghcr.io/allamiro/vtop-engine:0.12.11 "vtop-bench:$(git rev-parse --short=12 HEAD)"
+          docker tag ghcr.io/allamiro/vtop-engine:0.12.11 "vtop-bench:$ENGINE"
+          docker images; nproc; free -m; sudo -n true
+      - name: Proof
+        run: bash "$RUNNER_TEMP/k9-${{ matrix.part }}.sh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: k9-results-${{ matrix.part }}
+          path: benchmarks/kafka_compare/results/k9-*
+          retention-days: 3
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+      - run: |
+          pip install -q --require-hashes -r benchmarks/kafka_compare/requirements-report.txt
+          pip install -q --require-hashes -r benchmarks/kafka_compare/requirements-report-test.txt
+      - name: The whole benchmark suite and the drift check
+        run: |
+          python -m pytest -q benchmarks/tests -p no:cacheprovider
+          python benchmarks/kafka_compare/regenerate.py
+          test -z "$(git status --porcelain -- docs/benchmarks/)"
+      - name: Without the change, each new behaviour's test fails
+        run: |
+          # The harness as it was reviewed; failover_load.py stays so that the test files load.
+          git checkout -q 3db17f5c4779d7b35753c02104893db6d3580a44 -- benchmarks/kafka_compare benchmarks/compare_common
+          python -m pytest -q benchmarks/tests/test_kafka_compare_failover*.py benchmarks/tests/test_kafka_compare_sigterm.py \
+            -p no:cacheprovider --tb=line > old.txt 2>&1 && { echo "::error::the new tests pass without the change"; exit 1; }
+          grep -E "^FAILED" old.txt | cut -c1-300
+          grep -E "^E  " old.txt | sort | uniq -c | sort -rn | cut -c1-240 | head -60
+          missing=0
+          while read -r name; do
+            grep -q "^FAILED .*$name" old.txt || { echo "::error::$name does not fail without the change"; missing=1; }
+          done <<'NAMES'
+          test_a_control_that_shows_a_host_or_a_load_unfit_stops_the_run.kafka-planted0
+          test_a_control_that_shows_a_host_or_a_load_unfit_stops_the_run.vtop-planted0
+          test_a_control_that_shows_a_host_or_a_load_unfit_stops_the_run.vtop-planted1
+          test_a_repetition_that_did_not_sustain_the_rate_before_the_fault_is_not_ok
+          test_the_load_step_sets_what_the_control_and_the_cells_are_given
+          test_metric_6_says_which_counts_are_after_the_fault
+          test_a_role_that_moved_or_cannot_be_read_injects_nothing.kill9_leader-controller
+          test_a_role_that_moved_or_cannot_be_read_injects_nothing.kill9_controller-observer
+          test_a_role_that_moved_or_cannot_be_read_injects_nothing.stop_leader-unreadable
+          test_a_fault_on_the_leader_whatever_the_controller_publishes
+          test_a_voter_that_is_cut_off_costs_the_driver_nothing
+          test_a_source_run_from_another_host_disk_or_engine_is_refused
+          test_the_rules_are_never_written_in_the_hosts_own_namespace
+          test_a_container_with_an_ipv6_address_is_not_called_cut_off
+          test_the_method_asked_for_is_the_one_that_cuts
+          test_failover_py_records_a_sigterm
+          test_every_fault_is_measured_on_the_node_its_cell_names
+          test_the_page_states_the_host_the_run_was_made_on
+          test_a_control_shorter_than_a_minute_is_refused
+          NAMES
+          exit $missing
