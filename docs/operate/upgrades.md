@@ -20,6 +20,148 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.11 to v0.12.12
+
+> **With a file, whole-file or syslog spool source, the log can name directories that
+> were left out without a word before.** Up to v0.12.11, a directory that the engine's
+> user may not read was skipped, with no log line and no count. Now it counts as a read
+> error on every pass, and an alert of your own on `vtop_source_read_errors_total` can
+> page. You can look for such directories before the upgrade (step 1).
+
+A patch release with one fix for the archive engine (PR #1182). The
+cluster plane is unchanged. There is no config, format, schema, frame, default or
+feature-level step, no marker, and no one-way change. Engines and nodes can be
+upgraded in any order. The image's `latest` tag moves to 0.12.12. The Helm chart is
+0.7.19: nothing in it changed but the versions.
+
+> **Coming from v0.12.10 or earlier with a Kafka source, run `vtopctl audit-coverage`
+> before the upgrade,** as the notes for
+> [v0.12.11](#upgrading-from-v01210-to-v01211) say. Steps that bring lost records
+> back while Kafka still has them are in
+> [Troubleshooting on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/troubleshooting.md#kafka-records-that-are-missing-from-the-archive).
+>
+> **Coming from v0.12.7 or earlier with data nodes (`vtop-node`), upgrade every data
+> node:** until a range's leader runs v0.12.8 or later, repeated leader changes can lose
+> an acknowledged record. If you run only the archive engine, this does not concern you.
+> In both cases follow the steps for every release in between, as the notes for
+> [v0.12.10](#upgrading-from-v0129-to-v01210) say.
+
+1. **Directories and files that cannot be looked up are named now** (file, whole-file
+    and syslog spool sources). Every release up to v0.12.11 left out a directory that the
+    engine's user may not list, and a file whose directory this user may not search (no
+    `x`), also when the path is written without a wildcard. Now each one counts in
+    `vtop_source_read_errors_total` on every pass, and a WARN line
+    `source read failed; skipping this cycle` names it. The files are late, not lost,
+    while they are still on disk: once the directory is open, the engine archives them
+    from their first line, without a restart. v0.12.11 does that too. A file that the
+    engine may not open (mode `000`) was reported before, and still is.
+
+    The labels of the metric are `tenant` and `source_type`; the path is only in the log.
+    The alert rules shipped with this release have none on it. If you load
+    `VtopSourceReadErrors` from the rules on `main`, or have an alert of your own, it can
+    fire about 20 minutes after the upgrade.
+
+    You can look for such paths before the upgrade. You need not: after it the log names
+    them. For the pattern `/var/log/**/*.log` and an engine that runs as `vtop`:
+
+    ```bash
+    cd / && sudo -u vtop find -L /var/log -ls >/dev/null
+    ```
+
+    - `/var/log` is the last directory before the first wildcard. For a path without a
+      wildcard, give the whole path.
+    - The list of files goes to `/dev/null`. Each `Permission denied` line that is left
+      names a path the engine's user cannot get at, also when a directory above it is the
+      closed one. Give that user read and search (`r-x`) on the closed directory, or
+      narrow the pattern.
+    - No output means that nothing was found. Any other line, such as `unknown user`,
+      means that the check did not run.
+    - It works on Linux and macOS. For a container, run it inside:
+      `docker exec vtop-engine find -L /logs -ls >/dev/null`, with your container and path.
+    - It looks at the whole tree, so it can name directories that your pattern does not
+      reach, and `lost+found`, which the engine leaves out by itself. It cannot see what
+      systemd closes for the service only, for example with `ProtectHome=true`.
+
+2. **A Kafka cluster that nobody can reach counts in the same metric.** Up to v0.12.11
+    there was an ERROR line, `process cycle error`, but no count. If you have an alert on
+    the metric, silence it for planned work on the brokers.
+
+3. **The WARN `source read failed` comes once a minute for each path, no longer on every
+    pass.** Two closed directories give two lines. Whoever counts these lines sees fewer of
+    them: the number held back is in `suppressed`, and the metric counts every failure. One
+    pass names at most 100 paths, and one line more gives the number of the others.
+
+4. **`process-once` can start to write to stderr.** For a path that cannot be read it now
+    prints `source(s) could not be read`, with a WARN line on stderr, so cron can start to
+    send mail for it. It still exits 0. Up to v0.12.11 it could say `no records available`
+    for a directory that it could not list.
+
+5. **`vtopctl discover` lists such paths like any other.** It does not mark them.
+
+**Which sources.**
+
+- **File and whole files:** had the silent directories and files, fixed here.
+- **Syslog spool:** had them too, fixed here.
+  A spool that was replaced or written again is not covered, see below.
+- **Kafka:** a cluster that cannot be listed now counts.
+  A recreated topic is not covered, see below.
+
+**Known open in v0.12.12.**
+
+- A Kafka topic that is deleted and created again while the engine runs can lose
+  the first records of the new topic to the archive, as in earlier releases, and
+  a restart does not bring them. Before you recreate a topic, stop the engine and make
+  sure that `auto_offset_reset` is `earliest`; start it again afterwards. The steps for a
+  topic that was recreated are in the
+  [runbook on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/runbooks.md#vtopkafkatopicrecreated).
+- With `auto_offset_reset: latest`, a Kafka source can go on at the end of a partition
+  and skip records that are still in the topic, as in earlier releases. Use `earliest`,
+  the default. It happens when
+    - retention has removed the position that the engine wants to read from, while it was
+      stopped or before it read a failed batch again;
+    - a start finds no offset of the consumer group for the partition: the group was
+      deleted, or its offset has expired. Kafka's default is 7 days after the last commit
+      for that partition, also while the engine runs. With `earliest` nothing is skipped in
+      this case, but the engine reads the partition from its first record, so what is still
+      there is archived twice.
+- A syslog spool that is replaced, or cut short and written again in place, can lose its
+  beginning to the archive, as in earlier releases. If the new content has the same inode
+  number and the same first 4,096 bytes, and is long enough, the engine goes on at the old
+  position. The beginning of the new content, up to that position, is skipped without an
+  error. The sure way to avoid it is to put no constant header of 4 KiB or more at the
+  start of spools.
+- A syslog spool that is rotated while the object store refuses batches can lose the lines
+  of a failed batch to the archive. The engine reads such a batch again from its spool. If
+  the spool was renamed before that, and no pattern matches the new name, the lines are
+  missing. Ordinary log rotation during an outage is enough. The same happens if the engine
+  may not open the spool or its directory at the moment the batch fails.
+    - How it shows: the alert `VtopSourceReplayRefused` and an ERROR line that says
+      `it will not be re-read`. In five tries the ERROR line came only at the next start of
+      the engine. Until then a WARN, `cannot be rebuilt as first cut`, said `nothing is
+      lost`, which is wrong. If a pattern matches the new name, the lines are archived from
+      there, but the alert still comes.
+    - What to do: do not rotate spools while `vtop_failed_total` rises. To get the lines
+      archived afterwards, copy the rotated spool to a new name that a pattern matches
+      (tested). The engine archives the whole copy, so its other lines are archived twice.
+    - Other sources: file and whole-file sources follow a renamed file and do not have this,
+      unless more than 128 files have a failed batch at once. Kafka has no files.
+    - With `copytruncate`, files, whole files and spools all lose the lines of a failed
+      batch, because only the copy still has them. In three tries each, the ERROR line came
+      at once for whole files, but only at the next start for files and spools. Here too, a
+      second copy under a name that a pattern matches got the lines archived (tested for
+      all three).
+    - Found in v0.12.11; earlier releases were not checked one by one.
+- The rest of the list for [v0.12.10](#upgrading-from-v0129-to-v01210) is
+  unchanged: a syslog spool that is renamed while it is being archived, an engine
+  that is killed again and again before its batches are due, an empty SQLite
+  ledger, a replica's lost disk, a range that stays without a leader, an older copy
+  of the metadata nodes' directories, and a crash in the middle of a segment roll.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.11 reads everything this release leaves behind. The
+fault is then back.
+
 ## Upgrading from v0.12.10 to v0.12.11
 
 > **With a Kafka source, run `vtopctl audit-coverage` before the upgrade.** v0.11.0
