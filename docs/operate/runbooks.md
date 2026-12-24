@@ -256,8 +256,12 @@ manifested and never verified, and will never be archived.
 
 **What the engine already did.** It counted the gap in
 `vtop_retention_lost_records_total`, moved to the oldest offset still on the
-broker, and logged a WARN naming the topic and partition (*retention removed
-records this source had not read*). It cannot recover them. See
+broker, and logged a WARN naming the topic, the partition and the offsets
+(*retention removed records this source had not read*). It compares once a minute,
+so the line can come up to a minute after the engine went on. It cannot recover the
+records. Everything the broker still holds is read, with either
+`auto_offset_reset`. Up to v0.12.13, `latest` went on at the end of the topic
+instead, and what lay between was skipped too and not counted. See
 [retention loss](../../observability/README.md#retention-loss).
 
 **What to check.** The WARN line for the topic, partition and offsets; the
@@ -518,8 +522,7 @@ the log:
   since the engine last committed these partitions`; the counter does not rise for
   that.
 - `the log of this kafka partition ends below where the ledger has it committed`: the
-  same, found at a start by the length of the log, when the consumer group has no
-  offset for the partition. This partition is read from its beginning, and nothing has
+  same, found at a start by the length of the log. This partition is read from its beginning, and nothing has
   to be done for it. **If the topic was recreated, check its other partitions** as
   described below: one whose new log is already longer than the old position is read on
   from there, and with `auto_offset_reset: latest` one that the ledger does not name
@@ -542,9 +545,12 @@ the log:
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
   ids` says so when the request fails). The engine keeps its position. If the new log is shorter
-  than that, Kafka answers out of range and `auto_offset_reset` applies. If it is
-  as long or longer, **the records below the position are skipped without an
-  error**.
+  than that, Kafka answers out of range, and the engine reads the partition from the
+  start of its log, with either `auto_offset_reset`. A WARN line says so: `is read
+  again from the start of its log`. Records archived before can then be archived
+  twice, and nothing has to be done for this partition. If the new log is as long or
+  longer, **the records below the position are skipped without an error**, so check
+  the topic's other partitions if it was recreated.
 
 Releases up to v0.12.12 never moved the position, whatever the broker said. A
 ledger can still hold such a gap. This release names it at every start, in a WARN
@@ -552,8 +558,8 @@ line: `records of the kafka topic ... are probably missing from the archive`, wi
 each partition and range.
 
 **What to check.** Only when the engine did not say that the id changed, when it says
-that the log of a partition ends below where the ledger has it committed, or when it
-says that records are probably missing. For each partition of the topic, look at the
+that the log of a partition ends below where the ledger has it committed or is read
+again from its start, or when it says that records are probably missing. For each partition of the topic, look at the
 first object or manifest archived after the topic was recreated. Its name has the
 partition and the first and last offset (`-p0-20-29-`). If it starts at the first
 offset of the new topic, usually 0, nothing was skipped. If it starts higher, the

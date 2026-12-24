@@ -423,12 +423,11 @@ secret reference so credentials never enter serializable config.
 ### 6.4 Backend-switching policy (NOT "no migration ever")
 The state store is a replay ledger, **but the file/syslog byte cursor lives only in
 it** (rebuilt from `SOURCE_COMMITTED` rows by `seed_committed_offsets`). The Kafka
-resume position is the ledger's too, but only when the store holds a committed
-batch for the partition AND the broker reports a committed offset for the
-consumer group on it (#614; ARCHITECTURE §7.1). Otherwise - a fresh store, no
-committed batch yet, no group offset, or a broker that cannot be asked at
-startup - the partition resumes at `Offset::Stored`: the group's committed
-offset, or `auto.offset.reset` when there is none. Therefore:
+resume position is the ledger's too, when the store holds a committed batch for
+the partition (#614; ARCHITECTURE §7.1 has the cases where it is not used).
+With a fresh store, or no committed batch yet, the partition resumes at the
+group's committed offset, or where `auto_offset_reset` says when there is none.
+Therefore:
 
 ```text
 Backend switching policy:

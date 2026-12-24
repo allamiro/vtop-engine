@@ -252,9 +252,10 @@ The commit rule protects records the engine **read**. It says nothing about
 records that stopped existing before the engine got to them, and for Kafka that
 is a real and silent condition.
 
-`auto.offset.reset` is passed through to `rdkafka` and defaults to `earliest`
-(`kafka_source.rs`). Where a restart resumes a partition is decided first
-(#614):
+`auto.offset.reset` defaults to `earliest` and is passed through to `rdkafka`,
+except `latest`: that is where a partition without any position starts, and the
+engine finds that offset itself (`kafka_source.rs`). Where a restart resumes a
+partition is decided first (#614):
 
 - **From the ledger** — when the ledger holds a committed batch for the
   partition (this topic, partition and consumer group), except in the two cases
@@ -309,19 +310,25 @@ is a real and silent condition.
     that run.
 
   Under `latest` both would start at the end of the log and skip what was
-  written while the engine was down, so the ledger is used. That holds while the
-  log still reaches back to the ledger's position: if retention has removed it,
-  Kafka answers out of range, and `latest` goes on at the end of the log.
+  written while the engine was down, so the ledger is used.
 
-  Where the ledger is used without an offset of the group to compare it with, the
-  engine first asks where the partition's log ends. If that is below the ledger's
-  position, the topic was recreated or its log was cut short, and the partition is
-  read from its beginning. If the partition's leader does not answer, the
-  partition is not read yet and is asked about again. Each leader is asked by
-  itself and gets a share of the time, so the partitions of the others are read
-  meanwhile. The partition left
-  out is named in a WARN line with the reason and how long it has waited, and
-  counted as `start_deferred`.
+Before a partition is read from the ledger's position, the engine asks where its
+log ends. If that is below the position, the topic was recreated or its log was
+cut short, and the partition is read from its beginning.
+
+Under `latest`, a partition with no position in the ledger is not assigned at
+`Offset::Stored`. The engine asks for the group's committed offset and, when
+there is none, for the end of the log, and assigns the offset it got. That offset
+is the partition's position from then on, also through a new assignment. One that
+came from the end of the log is committed for the group at once. So an engine
+that stops before its first batch is archived goes on there, and not at the end
+as it is by then.
+
+If a partition's leader or the group's coordinator does not answer, the partition
+is not read yet and is asked about again. Each leader is asked by itself and gets a
+share of the time, so the partitions of the others are read meanwhile. The partition left out is named in a
+WARN line with the reason and how long it has waited, and counted as
+`start_deferred`.
 
 While running, the partition list changes in ways a restart never sees, and
 `latest` must not skip what arrived meanwhile (#675):
@@ -330,7 +337,7 @@ While running, the partition list changes in ways a restart never sees, and
   partitions when first asked for** (created moments later, or not yet known to
   the broker), or **a topic first read after the engine started** (discovery
   lists every topic each cycle, so it was created since) starts from the
-  group's committed offset, else, under `latest`, from its **beginning**:
+  group's committed offset, else, also under `latest`, from its **beginning**:
   every record in it is newer than the start `latest` promised when the engine
   began reading. Partition counts are re-checked every cycle from discovery's
   own listing (with no listing, one metadata request every 30s), so a new
@@ -338,8 +345,8 @@ While running, the partition list changes in ways a restart never sees, and
   cached. When the start cannot be established, the partition waits, never
   assigned at `Offset::Stored`.
 - **A whole re-assign** (the topic set or a partition count changed, a record
-  was rejected, a poll failed) first pins every partition that stays assigned
-  and is still waiting at `Offset::Stored` under `latest` where it started. A
+  was rejected, a poll failed) gives every partition that stays assigned the
+  offset it started at, also under `latest` and before its first record. A
   partition whose start cannot be established is left out and asked again
   10s later; every other partition is assigned and read. A partition whose
   records in a pass were all rejected or discarded is pinned at the first of
@@ -369,28 +376,39 @@ Each of these logs what happened, what the engine did and what the operator
 should check, with the topic, partition and offsets as fields, and counts in
 `vtop_kafka_partition_events_total{event}`.
 
-When retention has already removed records past that position, `auto.offset.reset`
-applies by two different routes, and both end the same way:
+When retention has already removed records past that position, the broker
+answers out of range, by two different routes that end the same way:
 
-- **After a restart** — the partition is assigned at the position above, which
-  the broker answers out-of-range (or, at `Offset::Stored`, has no committed
-  offset to resolve), and the reset applies.
+- **After a restart** — the partition is assigned at the position above.
 - **While still running** — the assignment is sticky and ordinary lag does not
   seek at all; the pass seeks only where the desired offset diverges from what
   librdkafka would deliver next. A consumer that simply falls behind therefore
-  keeps fetching forward until the broker answers out-of-range, and the reset
-  applies there.
+  keeps fetching forward until the broker answers out-of-range.
 
-Either way a consumer overtaken by retention resumes at the **new** earliest offset. Nothing queries the
-watermarks, nothing compares the resumed offset against the committed one, and
-no metric fires. The gap between them is data that was never batched, never
-manifested, never verified and never missed.
+Either way a consumer overtaken by retention goes on at the **new** first record
+of the log, under `earliest` and under `latest` (#727). Up to v0.12.13 it went on
+at the end of the log under `latest`, past every record in between. What
+retention removed was never batched, never manifested and never verified. The
+engine remembers the offset it expected when a partition delivers a later one,
+asks once a minute where the log begins, and counts what lies between in
+`vtop_retention_lost_records_total`, with a WARN line that names the offsets.
+
+The same answer comes for a position **above** the end of the log: the log was
+cut short by an unclean leader election, or the topic was recreated and the
+engine does not know it yet. It is read again from its first record. A record
+below the offset the partition was to go on at shows it, because a rewind of the
+engine's own moves that offset too. The engine then forgets what it held of the
+partition. The old committed position would otherwise move a range that fails now
+up past records that were not archived. A start does not commit a range it finds
+`VERIFIED` either when the log ends below it: the range is of the log before, and
+is done.
 
 This is not a defect in the commit rule; it is the boundary of what a
 commit-after-verification design can assert. Every guarantee in this document
 about replay safety, manifests and verification applies to a record once the
 engine has seen it. **Size retention above worst-case lag, and monitor consumer
-lag independently of VTOP**, because VTOP will not tell you.
+lag independently of VTOP**: VTOP tells you what was removed only after it is
+gone.
 
 ### 7.2 Rotation and truncation of file and spool sources
 

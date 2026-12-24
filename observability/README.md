@@ -118,9 +118,11 @@ A session the sweep is not yet due to abort does not raise it.
 ### Retention loss
 
 `vtop_retention_lost_records_total` counts records a Kafka source lost to the
-broker's retention before the engine read them. The engine detects the loss
-when a fetch is refused as out of range below the topic's oldest offset, counts
-the gap, resets to the new oldest offset and logs a WARN naming the rule:
+broker's retention before the engine read them. When the broker refuses a fetch
+because the topic now begins above it, the engine goes on at the oldest offset
+left, with either `auto_offset_reset`. Once a minute it compares the offsets
+that were passed over with where the topic begins, counts what retention removed
+of them and logs a WARN naming the rule:
 *retention removed records this source had not read: the commit rule covers
 records the engine read, and these were never read, never manifested and never
 verified.* The #98 soak saw it fire once, for 27,582,996 records, when a 120 s

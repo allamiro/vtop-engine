@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # A Kafka topic is deleted and created again under its name (#727): every
 # record of the new topic must be archived, whatever the engine was doing
-# meanwhile. A real broker and a real `vtopctl run`.
+# meanwhile. And a topic whose retention removes what the engine was to read
+# next: every record that is left must be. A real broker and a real
+# `vtopctl run`.
 #
 #   scripts/kafka-recreated-topic.sh <vtopctl> [scenario...]
 #
@@ -30,6 +32,10 @@
 #            Runs alone, after the others, because it freezes the broker.
 #   epoch    as away, after a broker restart, so the old topic's leader epoch
 #            is above the new one's. Runs alone, after the others.
+#   expired  auto.offset.reset latest; the first records after the engine's
+#            position are removed from the topic, once while the engine is
+#            stopped and once while it is frozen. Nothing is recreated: what is
+#            left is archived, and exactly what was removed is counted
 #   skipped  an older release (RECREATED_OLD_VTOPCTL) skips the beginning of
 #            the new topic: this build must name what is missing at its start,
 #            and the audit must fail. Left out when none is named and
@@ -125,6 +131,25 @@ recreate() { # prefix records
   delete
   create "$PARTITIONS"
   produce "$1" "$2"
+}
+# What retention does, without the wait for it: the log of partition 0 begins
+# at this offset now.
+remove_below() { # offset
+  docker exec -i "$BROKER" sh -c 'cat >"/tmp/$1.json" && /opt/kafka/bin/kafka-delete-records.sh --bootstrap-server localhost:9092 --offset-json-file "/tmp/$1.json"' \
+    sh "$TOPIC" >/dev/null <<<"{\"version\": 1, \"partitions\": [{\"topic\": \"$TOPIC\", \"partition\": 0, \"offset\": $1}]}"
+  local first; first=$(kafka kafka-get-offsets.sh --topic "$TOPIC" --time earliest)
+  [ "$first" = "$TOPIC:0:$1" ] || fail "SETUP: the log begins at '$first', not at $1"
+}
+# The engine asks once a minute what retention removed.
+lost() { # records
+  local until=$((SECONDS + WAIT)) counted
+  while :; do
+    counted=$(curl -sf "127.0.0.1:$PORT/metrics" | awk '/^vtop_retention_lost_records_total\{/ {n += $NF} END {print n + 0}' || true)
+    [ "$counted" != "$1" ] || break
+    [ $SECONDS -lt $until ] || fail "retention removed $1 records before they were read, and $counted are counted"
+    sleep 2
+  done
+  say "$1 records are counted as removed by retention"
 }
 write_config() {
   local state="'sqlite://$ROOT/state.db'" upload
@@ -303,6 +328,22 @@ scenario() {
       # The lookup of the group's offsets fails as well, after the ids.
       sleep 15
       docker unpause "$BROKER" >/dev/null ;;
+    expired)
+      stop; sed -i.bak 's/auto_offset_reset: earliest/auto_offset_reset: latest/' "$ROOT/config.yaml"
+      produce gone 50; produce new 200; remove_below 70
+      start; archived new 200; lost 50
+      # Frozen: what it reads next is removed before it goes on. The broker can
+      # have sent the first of those records already.
+      kill -STOP "$PID"
+      produce away 30; produce left 20; remove_below 300
+      kill -CONT "$PID"; archived left 20
+      lost $((50 + 30 - $(stored away | sort -u | wc -l)))
+      if grep -q 'read again from the start of its log' "$ROOT"/engine-*.log; then fail "a log that lost its first records is taken for one that was cut short"; fi
+      stop; start; produce later 5; archived later 5
+      [ "$(stored new | wc -l)" = 200 ] || fail "records were archived more than once"
+      audit || { cat "$ROOT/audit.txt"; fail "audit-coverage fails"; }
+      grep -qF 'gap [20, 70)' "$ROOT/audit.txt" || { cat "$ROOT/audit.txt"; fail "audit-coverage does not name the gap"; }
+      stop; say "passed"; return ;;
     killed | twice)
       kill -STOP "$PID"; recreate new 200; kill -CONT "$PID"
       says 'was deleted and recreated (its id changed)'
@@ -358,12 +399,12 @@ scenario() {
 # ---- All of them -----------------------------------------------------------
 
 if [ $# -eq 0 ]; then
-  set -- away trickle burst busy stopped killed twice late epoch
+  set -- away trickle burst busy stopped killed twice expired late epoch
   [ -z "${RECREATED_OLD_VTOPCTL:-}" ] || set -- "$@" skipped
 fi
 for name in "$@"; do
   case "$name" in
-    away | trickle | burst | busy | stopped | killed | twice | late | epoch) ;;
+    away | trickle | burst | busy | stopped | killed | twice | expired | late | epoch) ;;
     skipped) [ -x "${RECREATED_OLD_VTOPCTL:-}" ] || die "skipped needs RECREATED_OLD_VTOPCTL" ;;
     *) die "no scenario $name" ;;
   esac
