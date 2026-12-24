@@ -108,8 +108,8 @@ code and the issues on 2026-12-09, and the data-safety counts and dates
 against the register on 2026-12-23, A3's engine soak against #726 on
 2026-12-21, and what the lines say of A2, B1 and B4 against the release gate on
 2026-12-24. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 9 rows
-found and fixed in pull requests, the most recent found on 2026-12-23 (#1175, in the
+[data-safety register](data-safety-register.md): 24 labelled issues and 10 rows
+found and fixed in pull requests, the most recent found on 2026-12-23 (#1175 and #1187, in the
 Kafka source); before it, three found on 2026-12-22 (#1091,
 in promotion, and #1134, in the engine's restart position, each fixed in part,
 and #1142, in broker replication and promotion);
@@ -138,7 +138,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview`: tested nightly on every Apache Kafka line from 3.7 to 4.4 and on Redpanda, with TLS, SASL and mutual TLS listeners and on a three-broker cluster; `production` at 1.0 for the tested configurations the page names.
 - **Tests and CI:** `crates/vtop-adapters/src/kafka_source.rs`; the live-broker suite `tests/integration_kafka_to_minio.rs` including the stale-commit and stall-recovery tests; `kafka matrix` nightly on every Apache Kafka line from 3.7 to 4.4, and on pull requests that change the Kafka path; `engine crash sweep` (Kafka is its source).
 - **Open criteria:** A1 and A2, as for the engine (B2 is met: the nightly matrix has TLS and SASL listeners, mutual TLS on one `mtls` leg (PR #873) and Redpanda, and a three-broker cluster with a leader stopped mid-read); Kafka fleet mode (several engines in one group) is not built.
-- **Data-safety bugs:** five: #614 and #623 labelled, #891 and #1175 found in pull requests, all fixed; #1134 found in a pull request, fixed in part.
+- **Data-safety bugs:** six: #614 and #623 labelled, #891, #1175 and #1187 found in pull requests, all fixed; #1134 found in a pull request, fixed in part.
 - **Docs:** `install/kafka.md` states exactly what is and is not tested.
 
 ### File source

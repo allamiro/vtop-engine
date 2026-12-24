@@ -411,6 +411,10 @@ pub struct CommittedKafkaOffset {
     /// same id (a topic recreated while the adapter still held the old id)
     /// must not resume at the older one's end.
     pub newest_end: Option<i64>,
+    /// The first offset of the lowest committed range this answer covers that
+    /// the ledger still holds; retention may have deleted lower ones. `None`
+    /// when no row records where it starts.
+    pub first_start: Option<i64>,
     /// As [`CommittedCursor::passed_over`]: the higher last offset one of the
     /// ledger's two orders of its rows names, where they disagree and
     /// `end_offset` or `newest_end` is the lower one's.

@@ -427,6 +427,8 @@ jobs:
               - 'scripts/kafka-broker.sh'
               # The three-broker cluster helper (kafka-cluster.yml), the same.
               - 'scripts/kafka-cluster.sh'
+              # The recreated-topic run (kafka-recreated-topic.yml), the same.
+              - 'scripts/kafka-recreated-topic.sh'
               # The release-notes generator only ever runs during a tag build,
               # where a failure means a published release with a broken body and
               # no second chance to get it right before people see it. Lint it
@@ -1682,6 +1684,7 @@ jobs:
             scripts/check-naming.sh scripts/check-egress-claims.sh \
             scripts/check-failpoints-absent.sh scripts/kafka-broker.sh \
             scripts/gen-kafka-fixtures.sh scripts/kafka-cluster.sh \
+            scripts/kafka-recreated-topic.sh \
             scripts/update-surface-snapshots.sh \
             scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
             benchmarks/kafka_compare/crash/*.sh
