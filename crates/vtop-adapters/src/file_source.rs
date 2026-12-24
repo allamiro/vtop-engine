@@ -197,7 +197,7 @@ struct DeleteCandidate {
 }
 
 /// The ctime of a file, `(seconds, nanoseconds)`; `None` without one.
-fn ctime_of(md: &std::fs::Metadata) -> Option<(i64, i64)> {
+pub(crate) fn ctime_of(md: &std::fs::Metadata) -> Option<(i64, i64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

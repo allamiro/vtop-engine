@@ -21,7 +21,7 @@ pub use base::{DiscoveredSource, ReadResult, ReplayRange, SourceAdapter};
 pub use file_source::FileSource;
 #[cfg(feature = "kafka")]
 pub use kafka_source::KafkaSource;
-pub use syslog_spool_source::SyslogSpoolSource;
+pub use syslog_spool_source::{SeedProof, SeedState, SyslogSpoolSource};
 
 /// Make a FIFO at `path`, for the tests that check one is never opened.
 ///

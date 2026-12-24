@@ -312,6 +312,13 @@ pub trait StateStore: Send + Sync {
     /// before and after any prune.
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError>;
 
+    /// Whether the row `earlier` was written before the row `later`, as far as
+    /// the ledger keeps an order of writing beside `created_at`, which an
+    /// engine to v0.12.6 stamped with a clock that may have been set back
+    /// (#714). Always true on a store that keeps none (PostgreSQL), and false
+    /// where a row is gone.
+    async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError>;
+
     /// The latest `created_at` of any row, in any state; `None` for a ledger
     /// with no row (#714). An engine reads it once, before it writes its
     /// first row, and stamps no row at or below it: the restart cursors and
@@ -621,6 +628,9 @@ mod tests {
         }
         async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
             self.0.committed_kafka_offsets().await
+        }
+        async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError> {
+            self.0.written_before(earlier, later).await
         }
         async fn newest_created_at(
             &self,

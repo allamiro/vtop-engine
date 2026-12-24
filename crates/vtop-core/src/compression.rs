@@ -13,8 +13,9 @@ use crate::state_machine::BatchState;
 use crate::types::CompressionType;
 use flate2::write::GzEncoder;
 use flate2::Compression as GzLevel;
+use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// The buffer an uncompressed object is written through. The default 8 KiB
@@ -125,18 +126,98 @@ fn write_uncompressed<W: Write>(batch: &TelemetryBatch, inner: W) -> Result<u64,
 fn write_batch_payload<W: Write>(batch: &TelemetryBatch, writer: &mut W) -> Result<u64, VtopError> {
     let mut written = 0_u64;
     for record in &batch.records {
-        writer
-            .write_all(record)
-            .map_err(|e| VtopError::Compression(e.to_string()))?;
-        written += record.len() as u64;
-        if !batch.verbatim && !record.ends_with(b"\n") {
-            writer
-                .write_all(b"\n")
-                .map_err(|e| VtopError::Compression(e.to_string()))?;
-            written += 1;
-        }
+        written += write_record(record, batch.verbatim, writer)?;
     }
     Ok(written)
+}
+
+fn write_record<W: Write>(record: &[u8], verbatim: bool, writer: &mut W) -> Result<u64, VtopError> {
+    let mut write = |bytes: &[u8]| {
+        writer
+            .write_all(bytes)
+            .map_err(|e| VtopError::Compression(e.to_string()))
+    };
+    write(record)?;
+    if verbatim || record.ends_with(b"\n") {
+        return Ok(record.len() as u64);
+    }
+    write(b"\n")?;
+    Ok(record.len() as u64 + 1)
+}
+
+/// Whether `range`, `len` bytes of complete lines read from a source, is what
+/// the object with this `digest` was compressed from: compressed again as
+/// [`compress_batch`] does, it gives the same bytes. The digest is SHA-256 or
+/// BLAKE3, whichever the batch recorded.
+///
+/// Yes proves the bytes are the same. No does not prove they differ: another
+/// codec, level or compressor version compresses the same bytes to others.
+/// Takes a line at a time and writes no file.
+pub fn compresses_to(
+    range: impl BufRead,
+    len: u64,
+    compression: CompressionType,
+    level: i32,
+    digest: &str,
+) -> Result<bool, VtopError> {
+    let mut hashes = Hashes::default();
+    let failed = |e: std::io::Error| VtopError::Compression(e.to_string());
+    let read = match compression {
+        CompressionType::Gzip => {
+            let level = GzLevel::new(clamp_gzip_level(level));
+            let mut encoder = GzEncoder::new(&mut hashes, level);
+            let read = write_lines(range, &mut encoder)?;
+            encoder.finish().map_err(failed)?;
+            read
+        }
+        CompressionType::Zstd => {
+            let mut encoder =
+                zstd::Encoder::new(&mut hashes, clamp_zstd_level(level)).map_err(failed)?;
+            let read = write_lines(range, &mut encoder)?;
+            encoder.finish().map_err(failed)?;
+            read
+        }
+        CompressionType::None => write_lines(range, &mut hashes)?,
+    };
+    Ok(read == len
+        && (hex::encode(hashes.sha256.finalize()) == digest
+            || hashes.blake3.finalize().to_hex().as_str() == digest))
+}
+
+/// Write each line of `range` as a batch's record is written, and give the
+/// bytes read.
+fn write_lines<W: Write>(mut range: impl BufRead, writer: &mut W) -> Result<u64, VtopError> {
+    let (mut read, mut line) = (0, Vec::new());
+    loop {
+        line.clear();
+        let n = range.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(read);
+        }
+        read += n as u64;
+        if line.ends_with(b"\n") {
+            line.pop();
+        }
+        write_record(&line, false, writer)?;
+    }
+}
+
+#[derive(Default)]
+struct Hashes {
+    sha256: Sha256,
+    blake3: blake3::Hasher,
+}
+
+impl Write for Hashes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.sha256.update(bytes);
+        self.blake3.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn clamp_gzip_level(level: i32) -> u32 {
@@ -239,6 +320,40 @@ mod tests {
                 a, b,
                 "{kind:?}: two compressions of the same records differ"
             );
+        }
+    }
+
+    /// A range is recognised as what an object was made of by its digest, for
+    /// each codec and either algorithm, and nothing else is: not other bytes,
+    /// a shorter range, or another level.
+    #[test]
+    fn a_range_is_proven_by_the_digest_of_its_object() {
+        use crate::checksum::{blake3_bytes, sha256_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let lines: Vec<String> = (0..500).map(|i| format!("line {i} {}", i * i)).collect();
+        // An empty line and one that ends in a carriage return are records.
+        let mut records: Vec<&[u8]> = lines.iter().map(|l| l.as_bytes()).collect();
+        records.extend([b"".as_slice(), b"dos\r"]);
+        let batch = sealed_batch(records);
+        let range = batch.to_record_bytes();
+        let len = range.len() as u64;
+        let mut other = range.clone();
+        other[10] ^= 1;
+        for kind in [
+            CompressionType::Gzip,
+            CompressionType::Zstd,
+            CompressionType::None,
+        ] {
+            let object = compress_batch(&batch, kind, 6, dir.path()).unwrap();
+            let object = std::fs::read(object.path).unwrap();
+            for digest in [sha256_bytes(&object), blake3_bytes(&object)] {
+                let is =
+                    |range: &[u8], level| compresses_to(range, len, kind, level, &digest).unwrap();
+                assert!(is(&range, 6), "{kind:?}");
+                assert!(!is(&other, 6), "{kind:?}: other bytes");
+                assert!(!is(&range[..range.len() - 5], 6), "{kind:?}: shorter");
+                assert_eq!(is(&range, 1), kind == CompressionType::None, "{kind:?}");
+            }
         }
     }
 

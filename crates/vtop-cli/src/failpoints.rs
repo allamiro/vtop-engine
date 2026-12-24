@@ -340,6 +340,9 @@ pub(crate) mod wrap {
         async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
             self.0.committed_kafka_offsets().await
         }
+        async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError> {
+            self.0.written_before(earlier, later).await
+        }
         async fn newest_created_at(
             &self,
         ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
