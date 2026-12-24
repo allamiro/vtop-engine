@@ -15,6 +15,8 @@ from typing import NamedTuple
 
 WORKERS = 48
 MANIFEST = ".manifest.json"
+# On a bucket that `--bucket-prefix` made. Without it nothing here changes a bucket's settings, uses or deletes it.
+TAG = {"Key": "vtop-region-compare", "Value": "made by run.py"}
 
 
 class Object(NamedTuple):
@@ -111,6 +113,33 @@ class Store:
             "CreateBucketConfiguration": {"LocationConstraint": self.region}}
         self.client.create_bucket(Bucket=self.bucket, **place)
 
+    def tag(self) -> None:
+        self.client.put_bucket_tagging(Bucket=self.bucket, Tagging={"TagSet": [TAG]})
+
+    def made_here(self) -> bool:
+        """Whether the bucket has the tag that a run puts on what it creates."""
+        from botocore.exceptions import ClientError
+
+        try:
+            return TAG in self.client.get_bucket_tagging(Bucket=self.bucket)["TagSet"]
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "NoSuchTagSet":
+                return False
+            raise
+
+    def there(self) -> bool:
+        """Whether the bucket exists. Only "not there" is a no: a refusal may mean it is somebody else's, and is
+        raised."""
+        from botocore.exceptions import ClientError
+
+        try:
+            self.client.head_bucket(Bucket=self.bucket)
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                raise
+            return False
+        return True
+
     def protect(self) -> None:
         """Private, and what a round leaves behind goes away by itself after three days."""
         self.client.put_public_access_block(Bucket=self.bucket, PublicAccessBlockConfiguration=dict.fromkeys(
@@ -147,16 +176,29 @@ class Store:
     def get(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
 
+    def _uploads(self, prefix: str) -> set[tuple[str, str]]:
+        pages = self.client.get_paginator("list_multipart_uploads").paginate(Bucket=self.bucket, Prefix=prefix)
+        return {(entry["Key"], entry["UploadId"]) for page in pages for entry in page.get("Uploads", ())}
+
     def in_progress(self, sessions: Iterable[tuple[str, str]]) -> int:
         """How many of these (key, upload id) the store holds as unfinished uploads. Asked key by key: MinIO lists
         the uploads of one key only."""
-        count = 0
-        for key, upload in sessions:
-            answer = self.client.list_multipart_uploads(Bucket=self.bucket, Prefix=key)
-            count += any(entry["Key"] == key and entry["UploadId"] == upload for entry in answer.get("Uploads", ()))
-        return count
+        return sum((key, upload) in self._uploads(key) for key, upload in sessions)
+
+    def unfinished(self, prefix: str, sessions: Iterable[tuple[str, str]] = ()) -> set[tuple[str, str]]:
+        """Every unfinished upload under the prefix, and those of `sessions` (see `in_progress`)."""
+        found = self._uploads(prefix)
+        for key, _upload in sessions:
+            found |= self._uploads(key)
+        return found
+
+    def abort(self, uploads: Iterable[tuple[str, str]]) -> None:
+        for key, upload in uploads:
+            self.client.abort_multipart_upload(Bucket=self.bucket, Key=key, UploadId=upload)
 
     def empty(self, prefix: str) -> None:
+        """Nothing is left under the prefix, unfinished uploads included."""
+        self.abort(self.unfinished(prefix))
         keys = self.keys(prefix)
         for start in range(0, len(keys), 1000):
             answer = self.client.delete_objects(Bucket=self.bucket, Delete={

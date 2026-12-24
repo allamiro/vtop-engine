@@ -6,14 +6,15 @@ Cells:
   connection and store nothing. This is the proof that certificate checks are on, taken from the engine itself. No
   other run against a region counts until it has passed there;
 - `tamper` (correctness): after a clean upload, an altered object, an altered manifest and a wrong manifest key must
-  each be found. The proof that the checks of the other cells can fail;
+  each be found, by scrub with the result class that names it. The proof that the checks of the other cells can fail;
 - `smoke` (correctness): a transfer, judged by what is in the bucket. The one a hosted runner may run on any link;
 - `transfer` (performance): the same, with its times;
 - `kill` (correctness): `kill -9` while an upload is in progress, a restart, no gap and no duplicate.
 
 Three outcomes besides `ok`. `failed`: the engine or the archive is wrong. `refused` with a note that starts
 `NO RESULT`: the run did not reach the condition it is there to test (the kill came after the upload, the shaper
-changed, the calibrations disagree), so it says nothing about the engine. `refused` otherwise: the run was not
+changed, the calibrations disagree), or the harness could not look (the capture lost packets, scrub could not read the
+store, a probe had no answer), so it says nothing about the engine. `refused` otherwise: the run was not
 allowed to start or to count (certificate checks not proven). None of them is a pass, and `run.py` ends non-zero for
 each.
 """
@@ -30,6 +31,10 @@ from lib import netem
 NO_RESULT = "NO RESULT: "
 CALIBRATION_TOLERANCE = 0.10
 NOT_MEASURED = "not measured"
+# How a check's column begins when the check itself did not get through: neither clean nor a finding.
+COULD_NOT_LOOK = "could not look: "
+FOUND = "found: "
+SOURCE = "whole-file"  # the only source here, in the launch kit's spelling
 
 # ------------------------------------------------------------------ links
 
@@ -131,17 +136,18 @@ CELLS = {"untrusted": "correctness", "tamper": "correctness", "smoke": "correctn
          "kill": "correctness"}
 ARCHIVE = ("files_expected", "objects_committed", "objects_mismatched", "objects_extra", "manifests",
            "manifests_bad", "payload_bytes", "strong_verified", "failed_batches", "audit_coverage", "scrub")
-TIMES = ("seconds_to_complete", "goodput_mbps", "batch_ms_p50", "upload_ms_p50", "verify_ms_p50", "verify_share")
-LINK = ("queue_bytes", "calib_before_mbps", "calib_after_mbps", "link_reference_mbps", "goodput_fraction",
+TRAFFIC = ("engine_sent_bytes", "engine_received_bytes")
+TIMES = ("seconds_to_complete", "archived_mbps", "batch_ms_p50", "upload_ms_p50", "verify_ms_p50", "verify_share")
+LINK = ("queue_bytes", "calib_before_mbps", "calib_after_mbps", "link_reference_mbps", "archived_share_of_link",
         "shaper_drops", "retransmitted_segments")
 TLS = ("tls_verify", "tls_version", "tls_group", "tls_cipher", "rtt_connect_ms", "rtt_engine_ms", "tls_first_reply_ms",
        "connections", "handshakes", "handshakes_resumed", "handshakes_unread", "handshakes_per_batch",
        "capture_dropped")
-KILL = ("committed_at_kill", "uploads_in_flight_at_kill", "seconds_to_recover")
+KILL = ("committed_at_kill", "uploads_in_flight_at_kill", "seconds_to_recover", "uploads_left_after_recovery")
 TAMPER = ("altered_object", "altered_manifest", "wrong_key")
-METRIC_COLUMNS = ARCHIVE + TIMES + LINK + TLS + KILL + TAMPER
+METRIC_COLUMNS = ARCHIVE + TRAFFIC + TIMES + LINK + TLS + KILL + TAMPER
 
-_TRANSFER = ARCHIVE + ("seconds_to_complete",) + TLS
+_TRANSFER = ARCHIVE + TRAFFIC + ("seconds_to_complete",) + TLS
 REQUIRED = {
     "untrusted": ("tls_verify", "objects_committed", "rtt_connect_ms"),
     "tamper": _TRANSFER + TAMPER,
@@ -149,7 +155,7 @@ REQUIRED = {
     "transfer": _TRANSFER + TIMES,
     "kill": _TRANSFER + KILL,
 }
-SHAPED_COLUMNS = ("calib_before_mbps", "calib_after_mbps", "link_reference_mbps", "goodput_fraction", "shaper_drops")
+SHAPED_COLUMNS = ("calib_before_mbps", "calib_after_mbps", "link_reference_mbps", "shaper_drops")
 
 
 def transfer_problems(out: dict[str, Any]) -> list[str]:
@@ -169,9 +175,37 @@ def transfer_problems(out: dict[str, Any]) -> list[str]:
         problems.append(f"{number['strong_verified']} of {number['files_expected']} batches were verified strongly "
                         "before their source was committed")
     for check in ("audit_coverage", "scrub"):
-        if out[check] not in ("clean", "not run"):
+        if out[check] not in ("clean", "not run") and not str(out[check]).startswith(COULD_NOT_LOOK):
             problems.append(f"{check.replace('_', ' ')} says: {out[check]}")
     return problems
+
+
+def undecided(out: dict[str, Any]) -> list[str]:
+    """The checks of a transfer that did not get through, so that nobody knows what they would have found."""
+    return [f"{check.replace('_', ' ')} {out[check]}" for check in ("audit_coverage", "scrub", *TAMPER)
+            if str(out.get(check, "")).startswith(COULD_NOT_LOOK)]
+
+
+def capture_problems(row: dict[str, Any]) -> list[str]:
+    """Why the handshake columns of this row are no measurement."""
+    problems = [f"{name} is not measured" for name in (
+        "tls_version", "tls_group", "tls_cipher", "connections", "handshakes", "handshakes_per_batch",
+        "capture_dropped") if str(row[name]) == NOT_MEASURED]
+    if problems:
+        return problems
+    if int(row["capture_dropped"]):
+        problems.append(f"the capture lost {row['capture_dropped']} packets")
+    if not int(row["handshakes"]):
+        problems.append("the capture read no handshake")
+    if int(row["handshakes_unread"]) and f"unread={row['handshakes_unread']}" not in str(row["tls_group"]):
+        problems.append("connections without a readable handshake are not in the tallies")
+    return problems
+
+
+def needed_columns(cell: str, link: str) -> tuple[str, ...]:
+    shaped = SHAPED_COLUMNS if LINKS.get(link) and cell != "untrusted" else ()
+    # After a kill the time holds the pause in which the harness looks at the stopped engine: no share of a link.
+    return REQUIRED.get(cell, ()) + shaped + (("archived_share_of_link",) if shaped and cell != "kill" else ())
 
 
 def check_row(row: dict[str, str]) -> list[str]:
@@ -179,7 +213,7 @@ def check_row(row: dict[str, str]) -> list[str]:
     if row["status"] != "ok":
         return []
     cell, problems = row["cell"], []
-    needed = REQUIRED.get(cell, ()) + (SHAPED_COLUMNS if LINKS.get(row["link"]) and cell != "untrusted" else ())
+    needed = needed_columns(cell, row["link"])
     missing = [column for column in needed if row.get(column, "") == ""]
     if missing:
         return [f"an ok {cell} row lacks {', '.join(missing)}"]
@@ -189,7 +223,7 @@ def check_row(row: dict[str, str]) -> list[str]:
         if row["objects_committed"] != "0":
             problems.append("the engine stored objects over a certificate it could not have trusted")
         return problems
-    problems += transfer_problems(row)
+    problems += transfer_problems(row) + undecided(row) + capture_problems(row)
     if LINKS.get(row["link"]):
         try:
             check_calibrations(row["link"], float(row["calib_before_mbps"]), float(row["calib_after_mbps"]))
@@ -198,7 +232,7 @@ def check_row(row: dict[str, str]) -> list[str]:
     if cell == "kill" and (int(row["uploads_in_flight_at_kill"]) < 1
                            or int(row["committed_at_kill"]) >= int(row["files_expected"])):
         problems.append("the kill did not come during an upload")
-    if cell == "tamper" and any(row[column] != "found" for column in TAMPER):
+    if cell == "tamper" and any(not row[column].startswith(FOUND) for column in TAMPER):
         problems.append("a planted change was not found")
     return problems
 
@@ -209,7 +243,8 @@ KIND = schema.Kind(
     use_cases=("c",),
     # `round` is the repetition: the plan's variants are in run order, so that the regions' order can turn by one
     # from round to round. The shared `repetition` column is always 1.
-    variant_columns=("region", "link", "workload", "round"),
+    # `source` is in every row because the launch kit compares it with what the round asked for.
+    variant_columns=("source", "region", "link", "workload", "round"),
     metric_columns=METRIC_COLUMNS,
     cells=CELLS,
     profiles={"vtop": ("strong",)},

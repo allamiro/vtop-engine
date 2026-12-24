@@ -10,25 +10,25 @@
    "profiles": {"vtop": ["strong"]},
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "tamper", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 6}, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "large", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1}
     ]},
     {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 6}, "variants": [
-     {"region": "us-east-1", "link": "limited", "workload": "large", "round": 1},
-     {"region": "us-west-2", "link": "limited", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "limited", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 1}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 24}, "variants": [
-     {"region": "eu-west-1", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -39,34 +39,34 @@
    "profiles": {"vtop": ["strong"]},
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "transfer", "repetitions": 1, "minutes_per_run": 7.5, "params": {"timeout_minutes": 90}, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "large", "round": 1},
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "large", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "eu-west-1", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "us-east-1", "link": "full", "workload": "large", "round": 2, "scrub": false},
-     {"region": "eu-west-1", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "us-east-1", "link": "full", "workload": "large", "round": 3, "scrub": false},
-     {"region": "us-west-2", "link": "full", "workload": "large", "round": 3, "scrub": false}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "large", "round": 3, "scrub": false}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 5, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "large", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -77,36 +77,36 @@
    "profiles": {"vtop": ["strong"]},
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "transfer", "repetitions": 1, "minutes_per_run": 11.5, "params": {"files": 24, "timeout_minutes": 60}, "variants": [
-     {"region": "us-west-2", "link": "limited", "workload": "large", "round": 1},
-     {"region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
-     {"region": "eu-west-1", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
-     {"region": "eu-west-1", "link": "limited", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
-     {"region": "us-east-1", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
-     {"region": "us-east-1", "link": "limited", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "limited-policed", "workload": "large", "round": 2, "scrub": false, "files": 12},
-     {"region": "eu-west-1", "link": "limited", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "limited-policed", "workload": "large", "round": 2, "scrub": false, "files": 12},
-     {"region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 2, "scrub": false, "files": 12},
-     {"region": "us-west-2", "link": "limited", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 3, "scrub": false},
-     {"region": "ap-southeast-2", "link": "limited-policed", "workload": "large", "round": 3, "scrub": false, "files": 12},
-     {"region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 3, "scrub": false, "files": 12},
-     {"region": "us-west-2", "link": "limited", "workload": "large", "round": 3, "scrub": false},
-     {"region": "eu-west-1", "link": "limited", "workload": "large", "round": 3, "scrub": false},
-     {"region": "eu-west-1", "link": "limited-policed", "workload": "large", "round": 3, "scrub": false, "files": 12}
+     {"source": "whole-file", "region": "us-west-2", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
+     {"source": "whole-file", "region": "us-east-1", "link": "limited-policed", "workload": "large", "round": 1, "files": 12},
+     {"source": "whole-file", "region": "us-east-1", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited-policed", "workload": "large", "round": 2, "scrub": false, "files": 12},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-policed", "workload": "large", "round": 2, "scrub": false, "files": 12},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 2, "scrub": false, "files": 12},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-policed", "workload": "large", "round": 3, "scrub": false, "files": 12},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 3, "scrub": false, "files": 12},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited-policed", "workload": "large", "round": 3, "scrub": false, "files": 12}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 12, "params": {"files": 16, "timeout_minutes": 60}, "variants": [
-     {"region": "eu-west-1", "link": "limited", "workload": "large", "round": 1},
-     {"region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-policed", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -117,25 +117,25 @@
    "profiles": {"vtop": ["strong"]},
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "us-east-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "us-west-2", "link": "full", "workload": "small", "round": 1},
-     {"region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
-     {"region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "us-east-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "us-west-2", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "full", "workload": "small", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "transfer", "repetitions": 1, "minutes_per_run": 10, "params": {"files": 24, "timeout_minutes": 60}, "variants": [
-     {"region": "us-west-2", "link": "limited-loss1", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "limited-loss1", "workload": "large", "round": 1},
-     {"region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 1},
-     {"region": "us-east-1", "link": "limited-loss1", "workload": "large", "round": 1},
-     {"region": "eu-west-1", "link": "limited-loss1", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 2, "scrub": false},
-     {"region": "us-west-2", "link": "limited-loss1", "workload": "large", "round": 2, "scrub": false},
-     {"region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 3, "scrub": false},
-     {"region": "us-west-2", "link": "limited-loss1", "workload": "large", "round": 3, "scrub": false},
-     {"region": "eu-west-1", "link": "limited-loss1", "workload": "large", "round": 3, "scrub": false}
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-loss1", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited-loss1", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "us-east-1", "link": "limited-loss1", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited-loss1", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-loss1", "workload": "large", "round": 2, "scrub": false},
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "us-west-2", "link": "limited-loss1", "workload": "large", "round": 3, "scrub": false},
+     {"source": "whole-file", "region": "eu-west-1", "link": "limited-loss1", "workload": "large", "round": 3, "scrub": false}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 12, "params": {"files": 16, "timeout_minutes": 60}, "variants": [
-     {"region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "ap-southeast-2", "link": "limited-loss1", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -146,21 +146,21 @@
    "profiles": {"vtop": ["strong"]},
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "lab", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "tamper", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 4}, "variants": [
-     {"region": "lab", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1}
     ]},
     {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 6, "timeout_minutes": 8}, "variants": [
-     {"region": "lab", "link": "full", "workload": "large", "round": 1},
-     {"region": "lab", "link": "full", "workload": "small", "round": 1, "files": 300},
-     {"region": "lab", "link": "limited", "workload": "large", "round": 1, "files": 4},
-     {"region": "lab", "link": "limited-loss1", "workload": "large", "round": 1, "files": 4},
-     {"region": "lab", "link": "limited-policed", "workload": "large", "round": 1, "files": 4}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1},
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1, "files": 300},
+     {"source": "whole-file", "region": "lab", "link": "limited", "workload": "large", "round": 1, "files": 4},
+     {"source": "whole-file", "region": "lab", "link": "limited-loss1", "workload": "large", "round": 1, "files": 4},
+     {"source": "whole-file", "region": "lab", "link": "limited-policed", "workload": "large", "round": 1, "files": 4}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 5, "params": {"timeout_minutes": 8}, "variants": [
-     {"region": "lab", "link": "full", "workload": "large", "round": 1, "files": 24},
-     {"region": "lab", "link": "limited", "workload": "large", "round": 1, "files": 10}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1, "files": 24},
+     {"source": "whole-file", "region": "lab", "link": "limited", "workload": "large", "round": 1, "files": 10}
     ]}
    ]
   },
@@ -172,10 +172,40 @@
    "plant": "altered-object",
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "lab", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "smoke", "repetitions": 1, "minutes_per_run": 2, "params": {"files": 4}, "variants": [
-     {"region": "lab", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1}
+    ]}
+   ]
+  },
+  "plant-tamper-unseen": {
+   "_comment": "Planted: nothing is altered, so scrub must find nothing: the row must fail, or `tamper` could not.",
+   "host_class": "hosted",
+   "systems": ["vtop"],
+   "profiles": {"vtop": ["strong"]},
+   "plant": "tamper-unseen",
+   "cells": [
+    {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
+    ]},
+    {"cell": "tamper", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 4}, "variants": [
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1}
+    ]}
+   ]
+  },
+  "plant-scrub-blind": {
+   "_comment": "Planted: scrub is given a trust store that lacks the store's issuer, so it can read nothing. No result.",
+   "host_class": "hosted",
+   "systems": ["vtop"],
+   "profiles": {"vtop": ["strong"]},
+   "plant": "scrub-blind",
+   "cells": [
+    {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
+    ]},
+    {"cell": "tamper", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 4}, "variants": [
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -187,10 +217,10 @@
    "plant": "checks-off",
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "lab", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "smoke", "repetitions": 1, "minutes_per_run": 2, "params": {"files": 4}, "variants": [
-     {"region": "lab", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -202,10 +232,10 @@
    "plant": "shaper-changed",
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "lab", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "smoke", "repetitions": 1, "minutes_per_run": 4, "params": {"files": 4, "timeout_minutes": 8}, "variants": [
-     {"region": "lab", "link": "limited", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "limited", "workload": "large", "round": 1}
     ]}
    ]
   },
@@ -217,10 +247,10 @@
    "plant": "late-kill",
    "cells": [
     {"cell": "untrusted", "repetitions": 1, "minutes_per_run": 1, "params": {"files": 1}, "variants": [
-     {"region": "lab", "link": "full", "workload": "small", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "small", "round": 1}
     ]},
     {"cell": "kill", "repetitions": 1, "minutes_per_run": 3, "params": {"files": 4, "timeout_minutes": 8}, "variants": [
-     {"region": "lab", "link": "full", "workload": "large", "round": 1}
+     {"source": "whole-file", "region": "lab", "link": "full", "workload": "large", "round": 1}
     ]}
    ]
   }

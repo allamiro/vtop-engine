@@ -12,7 +12,8 @@ object back with its own client and compares SHA-256 (`check.py`). rig.py builds
 links, capture.py reads the TLS handshakes, kind.py says what a row must hold. README.md says what is measured.
 
 Ends 0 only when every planned row is there and `ok`; 3 when rows remain, 4 when a row failed, 5 when a row is
-`refused` (a run that did not reach its condition says NO RESULT), 2 when nothing was started.
+`refused` (a run that did not reach its condition says NO RESULT), 2 when nothing was started, 1 when the harness
+itself could not go on (the rows are kept, and `--resume` goes on from there).
 """
 from __future__ import annotations
 
@@ -23,10 +24,11 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 BENCH = os.path.dirname(HERE)
@@ -37,24 +39,29 @@ if BENCH not in sys.path:
 from compare_common import environment, lab, registry, runner, schema  # noqa: E402
 from compare_common import plan as plans  # noqa: E402
 from link_compare import gen  # noqa: E402
-from region_compare import capture, check, rig  # noqa: E402
+from region_compare import capture, check, cost, rig  # noqa: E402
 from region_compare import kind as region  # noqa: E402
-from region_compare.kind import KIND, NO_RESULT  # noqa: E402
+from region_compare.kind import COULD_NOT_LOOK, FOUND, KIND, NO_RESULT  # noqa: E402
 
 PLANS = os.path.join(HERE, "plans.json")
 RESULTS = os.path.join(HERE, "results")
 CONFIG = "benchmarks/region_compare/tools/vtop.yaml.in"
 TRACKED = [f"benchmarks/region_compare/{name}" for name in (
-    "tools/vtop.yaml.in", "shape.sh", "run.py", "rig.py", "check.py", "capture.py", "kind.py")]
+    "tools/vtop.yaml.in", "shape.sh", "run.py", "rig.py", "check.py", "capture.py", "kind.py", "cost.py")]
 RELEASE = re.compile(r"^v(\d+\.\d+\.\d+(-rc\.\d+)?)$")
 IMAGE = "ghcr.io/allamiro/vtop-engine"
 SEED = 747
 WORKLOADS = {"large": (48, 20 * 1024 * 1024), "small": (10_000, 4096)}
 LAB_DELAY_MS = 80
+MAX_HARNESS_FAULTS = 3  # in a row; one lost probe costs a row, a network that is gone ends the stage
+# scrub's results that are neither good nor a finding: it could not read, or could not compare.
+SCRUB_BLIND = {"limited", "unreadable", "unsupported_version"}
 # What each planted plan must come to: per cell, the status and words of the note. `--assert-planted` holds a run
 # to it, and every other row to `ok`.
 PLANTED = {
     "altered-object": {"smoke": ("failed", "do not hold what was sent")},
+    "tamper-unseen": {"tamper": ("failed", "altered_object was missed by scrub and the harness")},
+    "scrub-blind": {"tamper": ("refused", NO_RESULT + "scrub could not look")},
     "checks-off": {"untrusted": ("failed", "certificate checks are off"),
                    "smoke": ("refused", "certificate checks were not shown to be on")},
     "shaper-changed": {"smoke": ("refused", NO_RESULT + "the shaper changed")},
@@ -81,6 +88,13 @@ MEASURED = {
     "rtt_engine_ms": "the median SYN to SYN-ACK of the engine's connections, the shape's queue included",
     "tls_first_reply_ms": "the median ClientHello to ServerHello of the engine's connections",
     "handshakes_per_batch": "captured handshakes over committed batches",
+    "engine_sent_bytes, engine_received_bytes": "the engine's interface, from its start to its stop, headers and "
+                                                "repeated segments included",
+    "archived_mbps": "payload_bytes in bits over seconds_to_complete, which runs from the engine's start to its last "
+                     "commit: start-up, hashing, the upload, the read-back that verifies it, and the commit. Empty "
+                     "after a kill",
+    "archived_share_of_link": "archived_mbps over link_reference_mbps. Not how full the link was during the upload",
+    "uploads_left_after_recovery": "unfinished uploads in the store when the restarted engine had committed every file",
     "link_reference_mbps": "a UDP flood through the same shape to a peer on this host: the shape, not the long path",
 }
 
@@ -124,6 +138,90 @@ def upload_block(text: str) -> dict[str, Any]:
     return out
 
 
+class CannotClear(Exception):
+    """What an earlier attempt left cannot be removed, so the next run would be judged with it. It ends the stage."""
+
+
+def harness_faults() -> tuple[type[Exception], ...]:
+    """What a probe, a container command or a request to the store raises when it does not get through."""
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError
+    except ImportError:
+        return OSError, RuntimeError, subprocess.SubprocessError
+    return OSError, RuntimeError, subprocess.SubprocessError, BotoCoreError, ClientError
+
+
+class Limits:
+    """What one engine may use before it is stopped: bytes on its interface, and failed batches. The most a round can
+    cost rests on this (`cost.worst_usd`)."""
+
+    def __init__(self, the_rig: Any, said: rig.Log, allowed_bytes: int):
+        self.rig, self.said, self.allowed = the_rig, said, allowed_bytes
+        self.began, self.next, self.reason = the_rig.traffic(), 0.0, ""
+
+    def used(self) -> tuple[int, int]:
+        sent, received = self.rig.traffic()
+        return sent - self.began[0], received - self.began[1]
+
+    def reached(self) -> bool:
+        if not self.reason and self.said.failed > cost.MAX_FAILED_BATCHES:
+            self.reason = f"{self.said.failed} batches failed, more than the {cost.MAX_FAILED_BATCHES} a run may have"
+        if not self.reason and time.monotonic() >= self.next:
+            self.next = time.monotonic() + 1
+            used = sum(self.used())
+            if used > self.allowed:
+                self.reason = f"the engine moved {used} bytes, more than the {self.allowed} this run may use"
+        return bool(self.reason)
+
+
+class Scrubbed(NamedTuple):
+    text: str  # "clean", "could not look: ...", or what was found and how often
+    found: dict[str, int]  # by result class, the good ones left out
+    uris: set[str]  # the objects and manifests of the findings
+
+
+def read_scrub(code: int, printed: str, logged: str) -> Scrubbed:
+    """What `vtopctl --json scrub` found. Its exit code alone does not say: it is not 0 for a batch it could not read
+    either, and that is no finding."""
+    try:
+        report = json.loads(printed)
+        results = {name: count for name, count in report["results"].items() if count and name != "ok"}
+        uris = {finding[name] for finding in report["findings"] for name in ("object_uri", "manifest_uri")}
+        whole = report["passed"] and code == 0 and 0 < report["checked"] == report["committed_rows"]
+        stopped = report.get("incomplete")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return Scrubbed(f"{COULD_NOT_LOOK}exit {code}: {last_line(logged or printed)}", {}, set())
+    said = ", ".join(f"{name}={count}" for name, count in sorted(results.items()))
+    if set(results) - SCRUB_BLIND:
+        return Scrubbed(said, results, uris)
+    if whole and not results:
+        return Scrubbed("clean", {}, uris)
+    why = said or f"{report['checked']} of {report['committed_rows']} batches checked, exit {code}"
+    return Scrubbed(COULD_NOT_LOOK + (f"{why}; it stopped early" if stopped else why), results, uris)
+
+
+def read_audit(code: int, printed: str, logged: str) -> str:
+    """The same of `vtopctl --json audit-coverage --check-storage`: "clean", "could not look: ...", or the finding."""
+    try:
+        report = json.loads(printed)
+        units, storage, stopped = report["units"], report["storage"], report.get("storage_incomplete")
+        holes = sum(len(unit["failed_holes"]) + len(unit["unexplained_holes"]) for unit in units)
+        # An object that is gone is "not readable" too. The harness's own reading decides that.
+        unread = [one["problem"] for one in storage if one.get("kind") or one["problem"].startswith("not readable")]
+        wrong = [one["problem"] for one in storage if one["problem"] not in unread]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return f"{COULD_NOT_LOOK}exit {code}: {last_line(logged or printed)}"
+    if code and (wrong or holes):
+        return f"exit {code}: {len(wrong)} objects or manifests, {holes} holes: {(wrong or ['a hole'])[0][:200]}"
+    if unread or stopped:
+        return f"{COULD_NOT_LOOK}{len(unread)} not checked: {(unread or ['the ledger could not be read'])[0][:200]}"
+    return "clean" if code == 0 else f"exit {code}: {last_line(logged)}"
+
+
+def last_line(text: str) -> str:
+    return text.strip().splitlines()[-1][:300] if text.strip() else "it said nothing"
+
+
 class Harness:
     def __init__(self, the_rig: rig.Rig, targets: dict[str, rig.Target], run_dir: str, env: dict[str, Any]):
         self.rig, self.targets, self.run_dir, self.env = the_rig, targets, run_dir, env
@@ -132,6 +230,7 @@ class Harness:
         self.dataset: tuple[int, int] | None = None
         self.stores: dict[str, check.Store] = {}
         self.credentials: rig.Credentials | None = None
+        self.faults = 0  # in a row
 
     # -------------------------------------------------------------- set-up
 
@@ -172,6 +271,43 @@ class Harness:
     # --------------------------------------------------------------- a run
 
     def execute(self, item: plans.Planned) -> dict[str, Any]:
+        """The row of one run. What the harness could not do is NO RESULT and the stage goes on, unless it could not
+        do anything several times in a row."""
+        # `untrusted` sends nothing, and without it the region is lost for the whole plan: it is tried again.
+        tries = 3 if item.cell == "untrusted" else 1
+        while True:
+            out: dict[str, Any] = {}
+            tries -= 1
+            try:
+                self.attempt(item, out)
+            except runner.ToolFailed as exc:
+                out.update(status="failed", note=str(exc))
+            except harness_faults() as exc:
+                why = self.redacted(f"{type(exc).__name__}: {exc}")[:400]
+                if tries:
+                    log(f"{slug(item)} is tried again: {why}")
+                    continue
+                self.faults += 1
+                if self.faults >= MAX_HARNESS_FAULTS:
+                    raise
+                wrong = int(out.get("objects_mismatched") or 0)
+                out.update(status="failed", note=f"{wrong} objects do not hold what was sent; also: {why}") if wrong \
+                    else out.update(status="refused", note=f"{NO_RESULT}the harness could not do its part: {why}")
+                return out
+            self.faults = 0
+            return out
+
+    def spare(self, region_name: str) -> int:
+        """The bytes that the runs of this plan may still use in a region over what they should."""
+        due = {item.key(KIND.variant_columns): item for item in plans.schedule(self.env["plan"], KIND)}
+        left = cost.spare_bytes(self.env["plan"], region_name)
+        for row in schema.read_rows(os.path.join(self.run_dir, "region.csv"), KIND):
+            if row["region"] == region_name and row["engine_sent_bytes"]:
+                item = due[schema.row_key(row, KIND)]
+                left -= max(0, int(row["engine_sent_bytes"]) + int(row["engine_received_bytes"]) - expected(item))
+        return left
+
+    def attempt(self, item: plans.Planned, out: dict[str, Any]) -> None:
         target = self.targets[item.variant["region"]]
         link = region.LINKS[item.variant["link"]]
         if item.cell != "untrusted" and not self.proven(target.region):
@@ -186,7 +322,13 @@ class Harness:
             raise runner.CellRefused("certificate checks are off: " + "; ".join(problems))
         self.rig.write_config(text)
         self.rig.fresh_state()
-        out: dict[str, Any] = {"rtt_connect_ms": f"{self.rig.round_trip_ms(target):.2f}"}
+        # A run that was cut off hard is run again under the same prefix. What it left would be the engine's fault.
+        try:
+            store.empty(prefix)
+        except Exception as exc:
+            raise CannotClear(f"what an earlier attempt left of {slug(item)} could not be removed: "
+                              f"{self.redacted(str(exc))}") from exc
+        out["rtt_connect_ms"] = f"{self.rig.round_trip_ms(target):.2f}"
         try:
             if item.cell == "untrusted":
                 out.update(self.untrusted(target, store, key, prefix))
@@ -194,10 +336,10 @@ class Harness:
                 out["tls_verify"] = "on"
                 self.transfer(item, target, store, settings, prefix, link, out)
         finally:
+            self.rig.discard()  # first, or it could go on storing
             self.clear(store, prefix)
         if self.credentials and self.credentials.failure:
             log(f"the engine's credentials could not be renewed: {self.credentials.failure}")
-        return out
 
     @staticmethod
     def clear(store: check.Store, prefix: str) -> None:
@@ -237,6 +379,10 @@ class Harness:
         files, _size = workload(item)
         void: list[str] = []  # why the run did not reach its condition
         said, held, wire = rig.Log(), "", {}
+        spare, due = self.spare(target.region), expected(item)
+        if spare < due / 10:
+            raise runner.CellRefused(f"{NO_RESULT}earlier runs used up the bytes this plan may spend on repeats in "
+                                     "this region (cost.py)")
         self.rig.offload(link is None)
         try:
             if link:
@@ -247,8 +393,12 @@ class Harness:
                 out.update(queue_bytes=queue, calib_before_mbps=f"{before:.3f}")
                 dropped = int(self.rig.shape("drops"))
             resent = self.rig.retransmitted()
+            limits = Limits(self.rig, said, due + spare)
             with self.rig.captured(target.port, wire):
-                started, finished = self.upload(item, store, settings, said, files, out, void)
+                try:
+                    started, finished = self.upload(item, store, settings, prefix, said, limits, out, void)
+                finally:
+                    out.update(zip(region.TRAFFIC, limits.used()))
             out["retransmitted_segments"] = self.rig.retransmitted() - resent
             if link:
                 if self.rig.shape("show") == held:
@@ -266,22 +416,21 @@ class Harness:
                 self.rig.shape("clear")
         ledger = self.rig.ledger(target.bucket)
         self.times(said, started, out)
-        out.update(capture.columns(wire["data"], target.port, wire["dropped"], len(ledger.committed)))
+        reading = capture.columns(wire["data"], target.port, wire["dropped"], len(ledger.committed))
+        out.update(reading.columns)
+        void += [reading.fault] if reading.fault else []
         verdict = self.audit(item, store, settings, prefix, ledger, said, out)
-        problems = region.transfer_problems(out)
-        if said.unverified_commits:
-            problems.append(f"{said.unverified_commits} sources were committed before their batch was verified")
-        if item.cell == "tamper" and not problems:
+        if item.cell == "tamper" and not region.transfer_problems(out) and not region.undecided(out):
             self.tamper(store, settings, prefix, out)
-            problems += [f"{name} was {out[name]}" for name in region.TAMPER if out[name] != "found"]
         self.keep_log(slug(item), said, verdict.problems)
-        self.judge(out, problems, void, finished, files, item)
+        self.judge(out, wrongs(out, said), void + region.undecided(out), finished, files, item, limits.reason)
 
     @staticmethod
     def judge(out: dict[str, Any], problems: list[str], void: list[str], finished: bool, files: int,
-              item: plans.Planned) -> None:
+              item: plans.Planned, stopped: str = "") -> None:
         """The row's status. Wrong data is a failure whatever else happened. A run that did not reach its condition
-        is no result, and one that did not finish on a link that held is a failure."""
+        is no result, and one that did not finish on a link that held is a failure: `stopped` says which of its
+        limits it reached, when that was not the time."""
         wrong = [p for p in problems if finished or not p.endswith(("files are in the bucket", "was committed"))]
         if not finished:
             wrong = [p for p in wrong if "manifests are missing" not in p]
@@ -290,23 +439,25 @@ class Harness:
         elif void:
             out.update(status="refused", note=NO_RESULT + "; ".join(void))
         elif not finished:
-            out.update(status="failed", note=f"{out['objects_committed']} of {files} files were archived when the "
-                                             f"time for the run was up ({timeout_seconds(item) / 60:.0f} minutes)")
+            why = stopped or f"the time for the run was up ({timeout_seconds(item) / 60:.0f} minutes)"
+            out.update(status="failed", note=f"{out['objects_committed']} of {files} files were archived when {why}")
         else:
-            needed = region.REQUIRED[item.cell]
+            needed = region.needed_columns(item.cell, item.variant["link"])
             missing = [name for name in needed if out.get(name) in (None, "")]
             if missing:
                 out.update(status="failed", note=f"could not measure {', '.join(missing)}")
 
-    def upload(self, item: plans.Planned, store: check.Store, settings: dict[str, str], said: rig.Log, files: int,
-               out: dict[str, Any], void: list[str]) -> tuple[float, bool]:
-        """Run the engine until every file is committed. (when it started, whether it finished)."""
+    def upload(self, item: plans.Planned, store: check.Store, settings: dict[str, str], prefix: str, said: rig.Log,
+               limits: Limits, out: dict[str, Any], void: list[str]) -> tuple[float, bool]:
+        """Run the engine until every file is committed or a limit is reached. (when it started, whether it
+        finished)."""
+        files, _size = workload(item)
         started = self.rig.start(settings)
         reader = self.rig.follow(said)
         limit = timeout_seconds(item)
         if item.cell == "kill":
             due = files if self.plant == "late-kill" else max(1, files // 4)
-            rig.wait_for(lambda: len(said.committed) >= due or not self.rig.running(), limit, 0.02)
+            rig.wait_for(lambda: len(said.committed) >= due or not self.rig.running() or limits.reached(), limit, 0.02)
             if not self.rig.running():
                 raise runner.ToolFailed(f"the engine ended by itself before the kill: {self.last_words(said)}")
             self.rig.kill()
@@ -331,7 +482,7 @@ class Harness:
         def done() -> bool:
             return len(set(said.committed) - before) >= owed
 
-        rig.wait_for(lambda: done() or not self.rig.running(), limit)
+        rig.wait_for(lambda: done() or not self.rig.running() or limits.reached(), limit)
         if self.rig.running():
             self.rig.stop()
         elif not done():
@@ -340,6 +491,14 @@ class Harness:
         reader.join(60)
         if item.cell == "kill" and set(said.committed) - before:
             out["seconds_to_recover"] = f"{max(said.committed.values()) - killed:.2f}"
+        if item.cell == "kill":
+            # Recovery archives a cut batch again under a new key. The engine gives the old upload up after a day.
+            left = store.unfinished(prefix, cut.sessions)
+            out["uploads_left_after_recovery"] = len(left)
+            try:
+                store.abort(left)
+            except harness_faults() as exc:
+                log(f"WARNING: {len(left)} unfinished uploads were not aborted: {type(exc).__name__}")
         return started, done()
 
     def times(self, said: rig.Log, started: float, out: dict[str, Any]) -> None:
@@ -367,14 +526,11 @@ class Harness:
         verdict = check.judge(self.sent, store.bucket, store.read_all(prefix))
         out.update(verdict.columns())
         out["strong_verified"] = len(ledger.strong & set(self.sent))
-        out["audit_coverage"] = self.command(settings, "audit-coverage", "--config", "/cfg/config.yaml",
-                                             "--check-storage")
-        out["scrub"] = self.scrub(settings) if item.params.get("scrub", True) else "not run"
-        if "seconds_to_complete" in out:
-            goodput = verdict.payload_bytes * 8 / 1e6 / float(out["seconds_to_complete"])
-            out["goodput_mbps"] = f"{goodput:.3f}"
-            if out.get("link_reference_mbps"):
-                out["goodput_fraction"] = f"{goodput / float(out['link_reference_mbps']):.4f}"
+        out["audit_coverage"] = self.redacted(read_audit(*self.rig.command(
+            settings, "audit-coverage", "--config", "/cfg/config.yaml", "--check-storage")))
+        out["scrub"] = self.scrub(settings).text if item.params.get("scrub", True) else "not run"
+        if "seconds_to_complete" in out and item.cell != "kill":
+            out.update(rates(verdict.payload_bytes, float(out["seconds_to_complete"]), out.get("link_reference_mbps")))
         with open(self.kept("batches", slug(item) + ".csv"), "w", newline="", encoding="utf-8") as handle:
             fields = ("uncompressed_bytes", "total_ms", "object_upload_ms", "manifest_upload_ms", "verify_ms",
                       "commit_ms", "state_write_ms")
@@ -384,35 +540,31 @@ class Harness:
                 writer.writerow((f"{said.committed.get(batch, 0):.3f}", *(row.get(field, "") for field in fields)))
         return verdict
 
-    def command(self, settings: dict[str, str], *arguments: str) -> str:
-        code, printed = self.rig.command(settings, *arguments)
-        if code == 0:
-            return "clean"
-        last = printed.strip().splitlines()[-1] if printed.strip() else "nothing"
-        return self.redacted(f"exit {code}: {last[:300]}")
-
-    def scrub(self, settings: dict[str, str]) -> str:
-        return self.command(settings, "scrub", "--config", "/cfg/config.yaml", "--concurrency", "32")
+    def scrub(self, settings: dict[str, str]) -> Scrubbed:
+        said = read_scrub(*self.rig.command(settings, "scrub", "--config", "/cfg/config.yaml", "--concurrency", "32"))
+        return said._replace(text=self.redacted(said.text))
 
     def tamper(self, store: check.Store, settings: dict[str, str], prefix: str, out: dict[str, Any]) -> None:
-        """Alter what was stored, one thing at a time, and put it back. Each must be found by scrub, and what the
-        harness reads must fail its own check too. Clean again afterwards, or the finding was something else."""
+        """Alter what was stored, one thing at a time, and put it back. Scrub must find each, by the result class that
+        names it and at the place that was altered, and the harness must see it too. Clean again afterwards, or the
+        finding was something else."""
+        if self.plant == "scrub-blind":
+            settings = {**settings, "SSL_CERT_FILE": "/tls/stranger.pem"}
         wrong = self.scrub({**settings, "VTOP_MANIFEST_MAC": rig.new_key()})
-        out["wrong_key"] = "found" if wrong != "clean" else "missed by scrub"
+        out["wrong_key"] = found_or_not(wrong, {"unauthenticated": len(self.sent)}, None, True)
         keys = store.keys(prefix)
         for column, manifest in (("altered_object", False), ("altered_manifest", True)):
             key = next(k for k in keys if k.endswith(check.MANIFEST) is manifest)
             original = store.get(key)
-            store.put(key, altered_manifest(original) if manifest else altered(original))
+            if self.plant != "tamper-unseen":
+                store.put(key, altered_manifest(original) if manifest else altered(original))
             scrubbed = self.scrub(settings)
             verdict = check.judge(self.sent, store.bucket, store.read_all(prefix))
             store.put(key, original)
-            caught = verdict.manifests_bad if manifest else verdict.objects_mismatched
-            missed = [name for name, found in (("scrub", scrubbed != "clean"), ("the harness", caught)) if not found]
-            out[column] = f"missed by {' and '.join(missed)}" if missed else "found"
-        out["scrub"] = self.scrub(settings)
-        if out["scrub"] != "clean":
-            out["wrong_key"] = f"undecided: scrub is not clean with everything put back ({out['scrub']})"
+            out[column] = found_or_not(scrubbed, {"unauthenticated" if manifest else "mismatched": 1},
+                                       f"s3://{store.bucket}/{key}",
+                                       bool(verdict.manifests_bad if manifest else verdict.objects_mismatched))
+        out["scrub"] = self.scrub(settings).text
 
     # ------------------------------------------------------------ what is kept
 
@@ -436,6 +588,41 @@ class Harness:
                 handle.write(f"# {title}: {len(lines)}\n" + "".join(self.redacted(line) + "\n" for line in lines))
 
 
+def found_or_not(scrubbed: Scrubbed, classes: dict[str, int], uri: str | None, harness: bool) -> str:
+    """The tamper cell's column. Only the expected classes, for the altered `uri`, are a find. An exit code that is not
+    0 for another reason is neither a find nor a miss."""
+    missed = [name for name, seen in (("scrub", scrubbed.text != "clean"), ("the harness", harness)) if not seen]
+    if missed:
+        return f"missed by {' and '.join(missed)}"
+    if scrubbed.found == classes and (uri is None or uri in scrubbed.uris):
+        return FOUND + scrubbed.text
+    if scrubbed.text.startswith(COULD_NOT_LOOK):
+        return scrubbed.text
+    wanted = ", ".join(f"{name}={count}" for name, count in classes.items())
+    return f"{COULD_NOT_LOOK}scrub says {scrubbed.text}, not {wanted} at what was altered"
+
+
+def wrongs(out: dict[str, Any], said: rig.Log) -> list[str]:
+    """Everything that is the engine's or the archive's fault."""
+    problems = region.transfer_problems(out)
+    if said.unverified_commits:
+        problems.append(f"{said.unverified_commits} sources were committed before their batch was verified")
+    return problems + [f"{name} was {out[name]}" for name in region.TAMPER
+                       if str(out.get(name, "")).startswith("missed by")]
+
+
+def rates(payload_bytes: int, seconds: float, link_mbps: Any) -> dict[str, str]:
+    """`archived_mbps` and `archived_share_of_link`, as `MEASURED` defines them."""
+    archived = payload_bytes * 8 / 1e6 / seconds
+    share = {"archived_share_of_link": f"{archived / float(link_mbps):.4f}"} if link_mbps else {}
+    return {"archived_mbps": f"{archived:.3f}", **share}
+
+
+def expected(item: plans.Planned) -> int:
+    """The bytes a run's engine moves across its interface when it repeats nothing."""
+    return cost.engine_bytes(*workload(item), item.cell == "kill")
+
+
 def altered(body: bytes) -> bytes:
     """The same length, one bit different."""
     middle = len(body) // 2
@@ -451,6 +638,10 @@ def altered_manifest(body: bytes) -> bytes:
 
 def timeout_seconds(item: plans.Planned) -> float:
     return 60 * float(item.params.get("timeout_minutes", 30))
+
+
+def bucket_of(target: rig.Target) -> check.Store:
+    return check.Store(target.region, target.bucket, None, None, None)
 
 
 def lab_credentials() -> dict[str, str]:
@@ -476,6 +667,8 @@ def check_variants(plan: dict[str, Any]) -> None:
         problems.append(f"no such plant: {plan['plant']}")
     for item in plans.schedule(plan, KIND):
         variant = item.variant
+        if variant["source"] != region.SOURCE:
+            problems.append(f"{slug(item)}: the only source here is {region.SOURCE}")
         if variant["link"] not in region.LINKS or variant["workload"] not in WORKLOADS:
             problems.append(f"{slug(item)}: an unknown link or workload")
         elif item.cell == "kill" and variant["workload"] != "large":
@@ -626,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.remove_buckets:
             if not args.bucket_prefix:
                 raise plans.PlanRefused("--remove-buckets removes only what --bucket-prefix names")
-            return remove_buckets(targets)
+            return remove_buckets([bucket_of(target) for target in targets.values()])
         registry.check(registry.load())
         drift = environment.config_drift(TRACKED)
         if drift:
@@ -636,6 +829,9 @@ def main(argv: list[str] | None = None) -> int:
         if not release and environment.engine_ref_refusal():
             raise plans.PlanRefused(str(environment.engine_ref_refusal()).removeprefix("refused: "))
         image, commit = engine(release)
+        for target in targets.values():
+            if not target.lab:
+                prepare_bucket(bucket_of(target), bool(args.bucket_prefix))
     except (plans.PlanRefused, registry.RegistryError, schema.RunRefused) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
@@ -685,10 +881,13 @@ def main(argv: list[str] | None = None) -> int:
         the_rig.down()
         the_rig.up()
         with rig.Credentials(the_rig.path("aws"), lab_credentials() if in_lab else None) as harness.credentials:
-            for name in targets:
-                ensure_bucket(harness.store(name), in_lab, may_make=in_lab or bool(args.bucket_prefix))
+            if in_lab:
+                harness.store("lab").create()
             outcome = runner.run_plan(run_dir, KIND, env, lambda _item: row, harness.execute,
                                       budget_minutes=args.budget_minutes, log=lambda text: log(harness.redacted(text)))
+    except (CannotClear, *harness_faults()) as exc:
+        log(harness.redacted(f"STOPPED, and --resume {run_id} goes on from here: {type(exc).__name__}: {exc}"))
+        return 1
     finally:
         the_rig.down()
         shutil.rmtree(work, ignore_errors=True)
@@ -701,30 +900,37 @@ def main(argv: list[str] | None = None) -> int:
     return outcome_code(rows, outcome.remaining)
 
 
-def ensure_bucket(store: check.Store, lab_store: bool, may_make: bool) -> None:
-    from botocore.exceptions import ClientError
-
-    try:
-        store.client.head_bucket(Bucket=store.bucket)
-    except ClientError as exc:
-        # Only "it is not there" makes a bucket. A refusal may mean it is somebody else's.
-        if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404 or not may_make:
-            raise
+def prepare_bucket(store: check.Store, by_prefix: bool) -> None:
+    """A bucket the launch kit made is used as it is. One that `--bucket-prefix` names is made here when it is absent,
+    and otherwise it must have the tag of one that was: the name may be that of a bucket with data in it, and a run
+    would give it a three-day expiry."""
+    if not store.there():
+        if not by_prefix:
+            raise plans.PlanRefused(f"the bucket for {store.region} is not there")
         store.create()
-    if may_make and not lab_store:
-        store.protect()  # also on a bucket that is there: a run may have been cut off between the two
+        store.tag()
+    elif not by_prefix:
+        return
+    elif not store.made_here():
+        raise plans.PlanRefused(f"the bucket {store.bucket} exists and has no tag that says a run made it, so it is "
+                                "not used, changed or removed. If a run was cut off just after it made this bucket, "
+                                "it is empty: delete it by hand")
+    store.protect()  # also on a bucket that is there: a run may have been cut off between the two
 
 
-def remove_buckets(targets: dict[str, rig.Target]) -> int:
+def remove_buckets(stores: list[check.Store]) -> int:
     """Every bucket is tried; the exit status says whether all are gone."""
     left = 0
-    for name, target in targets.items():
+    for store in stores:
         try:
-            check.Store(name, target.bucket, None, None, None).remove()
-            print(f"{name}: removed")
+            if store.there():
+                if not store.made_here():
+                    raise RuntimeError("it has no tag that says a run made it")
+                store.remove()
+            print(f"{store.region}: removed")
         except Exception as exc:  # noqa: BLE001 - the next one still has to be tried
             left += 1
-            print(f"{name}: NOT removed: {exc}", file=sys.stderr)
+            print(f"{store.region}: NOT removed: {exc}", file=sys.stderr)
     return 1 if left else 0
 
 

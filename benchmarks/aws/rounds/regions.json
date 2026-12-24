@@ -9,7 +9,7 @@
   "data_gib": 50,
   "hours": 12,
   "min_hours": 6,
-  "extras_usd": 5.8,
+  "extras_usd": 6.45,
   "packages": [
     "python3-boto3",
     "openssl"

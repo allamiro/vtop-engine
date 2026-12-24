@@ -248,6 +248,21 @@ def read_ledger(directory: str, bucket: str) -> Ledger:
     return Ledger(set(names), {name for name, kind in names.items() if kind == "strong"}, sessions)
 
 
+def forwarding(outward: str, ports: list[int]) -> str:
+    """The gateway's rules: only what is named here leaves, and the engine has no other way out."""
+    return "\n".join([
+        "set -e",
+        # Docker may have made either network the way out.
+        f"ip route replace default via {OUTER[1]}",
+        f"iptables -t nat -A POSTROUTING -o {outward} -j MASQUERADE",
+        "iptables -P FORWARD DROP",
+        "iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+        f"iptables -A FORWARD -s {INNER} -d {PEER} -j ACCEPT",
+        f"iptables -A FORWARD -s {INNER} -p udp --dport 53 -j ACCEPT",
+        f"iptables -A FORWARD -s {INNER} -p tcp --dport 53 -j ACCEPT",
+        *(f"iptables -A FORWARD -s {INNER} -p tcp --dport {port} -j ACCEPT" for port in ports)])
+
+
 class Rig:
     def __init__(self, prefix: str, image: str, work: str, with_store: bool, delay_ms: int):
         self.prefix, self.image, self.work = prefix, image, work
@@ -275,17 +290,7 @@ class Rig:
         docker("network", "connect", "--ip", GATEWAY_IN, self.name("inner"), self.name("gateway"))
         self.outward = self._interface("gateway", GATEWAY_OUT)
         ports = [443, LAB_PORT] if self.with_store else [443]
-        self._sh("gateway", "\n".join([
-            "set -e",
-            # Docker may have made either network the way out.
-            f"ip route replace default via {OUTER[1]}",
-            f"iptables -t nat -A POSTROUTING -o {self.outward} -j MASQUERADE",
-            "iptables -P FORWARD DROP",
-            "iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-            f"iptables -A FORWARD -s {INNER} -d {PEER} -j ACCEPT",
-            f"iptables -A FORWARD -s {INNER} -p udp --dport 53 -j ACCEPT",
-            f"iptables -A FORWARD -s {INNER} -p tcp --dport 53 -j ACCEPT",
-            *(f"iptables -A FORWARD -s {INNER} -p tcp --dport {port} -j ACCEPT" for port in ports)]))
+        self._sh("gateway", forwarding(self.outward, ports))
         self._start("peer", "outer", PEER, f"iperf3 -s -p {CALIBRATION_PORT}")
         # tcpdump sets its user even when that is the one it has.
         self._start("wire", "inner", WIRE, "sleep infinity", "--cap-add", "SETUID", "--cap-add", "SETGID")
@@ -374,9 +379,19 @@ class Rig:
                  if line.startswith("Tcp:")]
         return int(dict(zip(*lines))["RetransSegs"])
 
+    def traffic(self) -> tuple[int, int]:
+        """Bytes sent and received so far by the engine's network namespace, headers and repeats included."""
+        for line in self._sh("wire", "cat /proc/net/dev").splitlines():
+            name, _, counters = line.partition(":")
+            if name.strip() == "eth0":
+                fields = counters.split()
+                return int(fields[8]), int(fields[0])
+        raise RuntimeError("the engine's network namespace has no eth0")
+
     @contextlib.contextmanager
     def captured(self, port: int, into: dict[str, Any]):
-        """Capture the handshakes for the length of the block; then into["data"] and into["dropped"]."""
+        """Capture the handshakes for the length of the block; then into["data"] and into["dropped"], which is None
+        when tcpdump did not say."""
         self._sh("wire", "rm -f /tmp/wire.pcap /tmp/wire.log")
         docker("exec", "-d", self.name("wire"), "sh", "-c",
                "exec tcpdump -i eth0 -n -U -Z root -B 16384 -s 0 -w /tmp/wire.pcap \"$0\" 2> /tmp/wire.log",
@@ -393,11 +408,9 @@ class Rig:
             said = self._sh("wire", "pkill -INT tcpdump\nfor i in $(seq 100); do pgrep tcpdump > /dev/null || break\n"
                                     "sleep 0.1\ndone\ncat /tmp/wire.log")
         dropped = re.search(r"(\d+) packets? dropped by kernel", said)
-        if not dropped:
-            raise RuntimeError(f"tcpdump did not say what it dropped: {said}")
         docker("cp", f"{self.name('wire')}:/tmp/wire.pcap", self.path("copy", "wire.pcap"))
         with open(self.path("copy", "wire.pcap"), "rb") as handle:
-            into.update(data=handle.read(), dropped=int(dropped[1]))
+            into.update(data=handle.read(), dropped=int(dropped[1]) if dropped else None)
 
     # ------------------------------------------------------------ the engine
 
@@ -425,6 +438,9 @@ class Rig:
                "run", "--config", "/cfg/config.yaml", env=environment)
         return _epoch(re.sub(r"(\.\d{1,9})Z$", r"\1Z", json.loads(
             docker("inspect", self.name("engine")).stdout)[0]["State"]["StartedAt"]))
+
+    def discard(self) -> None:
+        docker("rm", "-f", self.name("engine"), check=False)
 
     def follow(self, log: Log, since: float | None = None) -> threading.Thread:
         """Read the engine's log into `log` until the container stops."""
@@ -460,11 +476,11 @@ class Rig:
         docker("cp", f"{self.name('engine')}:/state", self.path("copy", "state"), timeout=600)
         return read_ledger(self.path("copy", "state"), bucket)
 
-    def command(self, environment: dict[str, str], *arguments: str, timeout: float = 3600) -> tuple[int, str]:
-        """One vtopctl command on the stopped engine's ledger: its exit code and what it printed."""
+    def command(self, environment: dict[str, str], *arguments: str, timeout: float = 3600) -> tuple[int, str, str]:
+        """One vtopctl command on the stopped engine's ledger: its exit code, its report, and what it logged."""
         done = docker("run", "--rm", *self._engine(environment), *arguments, check=False, timeout=timeout,
                       env=environment)
-        return done.returncode, done.stdout + done.stderr
+        return done.returncode, done.stdout, done.stderr
 
 
 def delivered_mbps(report: dict[str, Any]) -> float:

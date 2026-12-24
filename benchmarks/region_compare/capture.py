@@ -7,7 +7,10 @@ engine opened, without a change to the engine and without asking the server.
 The capture holds only the packets that open or close a connection and those whose payload starts like a TLS
 handshake record (`FILTER`), so it stays small beside a gigabyte of data. What it cannot read it says: a connection
 whose ServerHello was not captured whole is `unread`, never guessed, and a TLS 1.2 connection has no group here (the
-group is in a later message).
+group is in a later message), nor can a resumed one be told from a new one: it counts as not resumed.
+
+A capture that lost packets, ends inside one, or read no handshake says nothing about the connections it did see:
+every handshake column is then `not measured`, and `Reading.fault` says why (`columns`).
 """
 from __future__ import annotations
 
@@ -60,9 +63,13 @@ def packets(data: bytes) -> Iterator[tuple[float, str, int, str, int, int, int, 
     if struct.unpack(order + "I", data[20:24])[0] != 1:
         raise ValueError("the capture is not of an Ethernet interface")
     at = 24
-    while at + 16 <= len(data):
+    while at < len(data):
+        if at + 16 > len(data):
+            raise ValueError("the capture ends inside a packet")
         seconds, part, kept, _length = struct.unpack(order + "IIII", data[at:at + 16])
         frame = data[at + 16:at + 16 + kept]
+        if len(frame) != kept:
+            raise ValueError("the capture ends inside a packet")
         at += 16 + kept
         if len(frame) < 54 or frame[12:14] != b"\x08\x00" or frame[23] != 6:
             continue
@@ -155,24 +162,46 @@ def connections(data: bytes, port: int) -> list[Connection]:
     return out
 
 
-def columns(data: bytes, port: int, dropped: int, batches: int) -> dict[str, Any]:
-    """The row's TLS columns, for the `batches` that were committed while this was captured."""
+class Reading(NamedTuple):
+    columns: dict[str, Any]
+    fault: str  # why the handshakes were not measured; empty when they were
+
+
+# What is `not measured` when the capture cannot be trusted.
+COLUMNS = ("tls_version", "tls_group", "tls_cipher", "rtt_engine_ms", "tls_first_reply_ms", "connections", "handshakes",
+           "handshakes_resumed", "handshakes_unread", "handshakes_per_batch")
+
+
+def columns(data: bytes, port: int, dropped: int | None, batches: int) -> Reading:
+    """The row's TLS columns, for the `batches` that were committed while this was captured. `dropped` is None when
+    the capture did not say what it lost."""
     from region_compare.kind import NOT_MEASURED, median, tally
 
-    found = connections(data, port)
+    fault, found = "", []
+    try:
+        found = connections(data, port)
+    except ValueError as exc:
+        fault = str(exc)
     hellos = [connection.hello for connection in found if connection.hello]
+    if dropped is None:
+        fault = fault or "the capture did not say how many packets it lost"
+    elif dropped:
+        fault = fault or f"the capture lost {dropped} packets"
+    if not fault and not hellos:
+        fault = f"the capture read no handshake ({len(found)} connections seen)"
+    lost = {"capture_dropped": NOT_MEASURED if dropped is None else dropped}
+    if fault:
+        return Reading({**dict.fromkeys(COLUMNS, NOT_MEASURED), **lost}, f"the handshakes were not measured: {fault}")
     rtt = median(c.rtt_ms for c in found if c.rtt_ms is not None)
     reply = median(c.first_reply_ms for c in found if c.first_reply_ms is not None)
-    return {
-        "tls_version": tally([h.version for h in hellos]) or NOT_MEASURED,
-        "tls_group": tally([h.group or NOT_MEASURED for h in hellos]) or NOT_MEASURED,
-        "tls_cipher": tally([h.cipher for h in hellos]) or NOT_MEASURED,
+    # Opened, and no ServerHello read: refused, given up, or cut off. In the tallies too, or they would look whole.
+    unread = ["unread"] * (len(found) - len(hellos))
+    return Reading({
+        "tls_version": tally([h.version for h in hellos] + unread),
+        "tls_group": tally([h.group or NOT_MEASURED for h in hellos] + unread),
+        "tls_cipher": tally([h.cipher for h in hellos] + unread),
         "rtt_engine_ms": NOT_MEASURED if rtt is None else f"{rtt:.2f}",
         "tls_first_reply_ms": NOT_MEASURED if reply is None else f"{reply:.2f}",
         "connections": len(found), "handshakes": len(hellos),
-        "handshakes_resumed": sum(h.resumed for h in hellos),
-        # Opened, and no ServerHello read: refused, given up, or missed by the capture.
-        "handshakes_unread": len(found) - len(hellos),
-        "handshakes_per_batch": f"{len(hellos) / batches:.4f}" if batches else NOT_MEASURED,
-        "capture_dropped": dropped,
-    }
+        "handshakes_resumed": sum(h.resumed for h in hellos), "handshakes_unread": len(unread),
+        "handshakes_per_batch": f"{len(hellos) / batches:.4f}" if batches else NOT_MEASURED, **lost}, "")

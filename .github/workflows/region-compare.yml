@@ -4,8 +4,9 @@ name: cross-region cell (VTOP over TLS)
 # MinIO behind TLS with a certificate of a private authority made for the run,
 # 80 ms away. Correctness only; the times are not results.
 #
-# `lab`: every cell and every link once. `plants`: four planted faults, each of
-# which must be caught: a stored object altered before the check, an engine that
+# `lab`: every cell and every link once. `plants`: six planted faults, each of
+# which must be caught: a stored object altered before the check, a tamper cell
+# that alters nothing, a scrub that cannot read the store, an engine that
 # accepts a certificate it should not, a link that changes between its two
 # calibrations, and a kill that comes after the upload. A run that catches one
 # ends non-zero; `--assert-planted` then checks that it ended so for that reason.
@@ -100,6 +101,27 @@ jobs:
       - name: Build the lab's MinIO image
         run: docker build -q -t vtop-minio:RELEASE.2025-09-07T16-13-09Z docker/minio
 
+      - name: Only TLS leaves through the gateway
+        if: env.PLAN != 'plants'
+        working-directory: benchmarks
+        run: |
+          python3 - <<'EOF'
+          import sys, tempfile
+          from region_compare import rig
+          r = rig.Rig('way-out', '', tempfile.mkdtemp(), False, 0)
+          def ends(url):
+              said = r._sh('wire', f'curl -sS -m 10 -o /dev/null {url} 2>&1; echo "exit $?"')
+              print(url, said.strip())
+              return said.strip().endswith('exit 0')
+          try:
+              r.down()
+              r.up()
+              answers = [ends(u) for u in ('https://github.com', 'http://github.com', 'http://169.254.169.254/')]
+          finally:
+              r.down()
+          sys.exit(answers != [True, False, False])
+          EOF
+
       - name: Every cell and every link
         if: env.PLAN != 'plants'
         run: |
@@ -115,7 +137,7 @@ jobs:
         if: always() && env.PLAN != 'lab' && !cancelled()
         run: |
           failed=0
-          for plant in altered-object checks-off shaper-changed late-kill; do
+          for plant in altered-object tamper-unseen scrub-blind checks-off shaper-changed late-kill; do
             code=0
             python3 benchmarks/region_compare/run.py --plan "plant-${plant}" --no-disk-probe --run-id "plant-${plant}" \
               ${RELEASE:+--release "${RELEASE}"} || code=$?
