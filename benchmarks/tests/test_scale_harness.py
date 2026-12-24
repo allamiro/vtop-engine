@@ -7,7 +7,9 @@ and schema-valid (`schema.load_run`) whether its points passed or failed.
 
 import csv
 import json
+import math
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -259,6 +261,26 @@ def test_the_profiles_are_valid_plans_and_smoke_is_small():
         assert worst <= 350 * 60, name
     files = harness.plan("files", None, None, None, profiles)
     assert max(p["files"] for p in files["points"]) == schema.MAX_FILES
+
+
+def test_the_million_file_profile_leaves_a_slower_runner_room():
+    # Measured at 1,000,000 files on a hosted runner (run 51464576566, main at 2aceed01, SQLite and localfs): the
+    # archive took 7,661 s, and the scrub, the longest of the other steps, 581 s. The committed hosted runs of 100,000
+    # files on localfs differ by 1.65 times in the archive and 1.93 times in the scrub, so each limit is above its
+    # measurement by more than that. The harness took 1,365 s more, which no limit covers.
+    archive_seconds, scrub_seconds, own_seconds = 7661, 581, 1365
+    spec = harness.load_profiles()["hosted-million"]
+    assert spec["points"] == [{"files": 1_000_000, "file_bytes": 4096}]
+    assert spec["step_timeout_seconds"] >= 2 * scrub_seconds
+    assert spec["archive_timeout_seconds"] >= 1.65 * archive_seconds
+    limits = spec["archive_timeout_seconds"] + 6 * spec["step_timeout_seconds"]
+    assert 6 * 3600 - limits >= 1.2 * own_seconds
+    # The rate the archive's limit asks for is stated in two places.
+    needs = f"{math.ceil(1_000_000 / spec['archive_timeout_seconds'])} files a second"
+    assert needs in spec["_comment"]
+    with open(os.path.join(harness.REPO, ".github", "workflows", "scale-hosted.yml"), encoding="utf-8") as handle:
+        workflow = re.sub(r"\n#\s*", " ", handle.read())
+    assert f"1,000,000 files must archive at {needs}" in workflow
 
 
 def test_dry_run_needs_no_binary(capsys):
