@@ -290,18 +290,21 @@ range (`b0-4096` is bytes 0 to 4096) and why, and
 [`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit), which reports
 the hole. When it was the re-read of a renamed file that was refused, the line has
 the path and the inode, and the WARN line `its range was handed back` before it has
-the byte the range starts at. So has the ERROR line of releases up to v0.12.11. A
+the byte the range starts at. So has the ERROR line of releases up to v0.12.12. A
 file on a mount that is away looks deleted.
 
 **What to do.** If the line names the file a spool is now, add that name to
 `sources.syslog_spool.paths` and restart the engine: it reads that file from its
 start, so what was archived of it before is archived a second time. If a mount was
-away, restart the engine once it is back. Otherwise recover the range from another
+away, bring it back: the engine reads the range when the same file is at its path
+again, without a restart, and the counter stays as it is. Confirm it with
+`vtopctl audit-coverage`. Otherwise recover the range from another
 copy of the source data if one exists. Then look at how files are rotated: a rotation that removes or
 truncates a file before the engine has archived it loses data on every failed
 batch.
 
-**When it is safe to ignore.** Never: a range is missing from the archive.
+**When it is safe to ignore.** Never: a range is missing from the archive, at least
+until its file is back.
 
 ## VtopRecoveryLedgerWriteFailed
 

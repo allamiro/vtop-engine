@@ -43,6 +43,37 @@ struct SpoolCursor {
 }
 
 impl SpoolCursor {
+    /// Where a rewind has put the next read of the spool with `inode`, as long
+    /// as nothing was read since.
+    fn rewound_to(&self, inode: Option<u64>) -> Option<u64> {
+        let (rewound, at) = self.rewound_for?;
+        (Some(rewound) == inode && at == self.read_byte).then_some(at)
+    }
+
+    /// The range from `start` is refused because the spool with `inode` is not
+    /// at its path. Should it come back while the engine runs, it is read from
+    /// the range on: read on above it and committed, the range would pass for
+    /// archived at the next start.
+    fn stand_at_refused(
+        &mut self,
+        inode: Option<u64>,
+        content: Option<&ContentFingerprint>,
+        start: u64,
+    ) {
+        let Some(is) = inode else { return };
+        let seen = self.seen.as_ref().filter(|seen| seen.inode == inode);
+        let same = |seen: &SpoolSeen| match (&seen.content, content) {
+            (Some(seen), Some(content)) => seen.same_content(content) != Some(false),
+            _ => true,
+        };
+        let start = start.max(self.committed_byte);
+        if start < self.read_byte && seen.is_some_and(same) {
+            self.read_byte = start;
+            self.rewound_for = Some((is, start));
+            self.generations.reissue_from(start);
+        }
+    }
+
     /// The next read finds a spool with `inode`: the one the cursor stood in
     /// when that is another one, or was `replaced` in place.
     fn left(&self, path: &str, inode: Option<u64>, replaced: bool) -> Option<Replaced> {
@@ -381,6 +412,23 @@ impl SyslogSpoolSource {
                 .get(&path)
                 .and_then(|c| c.left(&path, None, true));
             self.replaced.extend(left);
+        }
+    }
+
+    /// [`SpoolCursor::stand_at_refused`] for `marker`'s path.
+    fn stand_at_refused(&mut self, marker: &ProgressMarker) {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode,
+            start_byte,
+            content_fingerprint,
+            ..
+        } = marker
+        else {
+            return;
+        };
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            cursor.stand_at_refused(*inode, content_fingerprint.as_ref(), *start_byte);
         }
     }
 
@@ -1601,8 +1649,9 @@ impl SourceAdapter for SyslogSpoolSource {
         let mut file = match continuity::open_regular_async(Path::new(path)).await {
             Ok(file) => file,
             Err(e) if continuity::no_file(&e) => {
+                self.stand_at_refused(marker);
                 return Err(gone(format!(
-                    "no spool is there; {}",
+                    "no spool is there (should it come back, the range is read then); {}",
                     self.last_seen_at(marker)
                 )));
             }
@@ -1611,6 +1660,7 @@ impl SourceAdapter for SyslogSpoolSource {
             Err(e) => {
                 let now = std::fs::metadata(path).ok().as_ref().and_then(inode_of);
                 if now.is_some() && marker_inode.is_some() && now != *marker_inode {
+                    self.stand_at_refused(marker);
                     return Err(gone(format!(
                         "file identity changed (rotation/replacement); {}",
                         self.last_seen_at(marker)
@@ -1624,13 +1674,16 @@ impl SourceAdapter for SyslogSpoolSource {
         let metadata = file.metadata().await?;
         let current_inode = inode_of(&metadata);
         if marker_inode.is_some() && marker_inode != &current_inode {
+            self.stand_at_refused(marker);
             return Err(gone(format!(
                 "file identity changed (rotation/replacement); {}",
                 self.last_seen_at(marker)
             )));
         }
         let c = self.cursors.entry(path.clone()).or_default();
-        let replay_byte = (*start_byte).max(c.committed_byte);
+        // A lower range whose read is still to come is not passed over.
+        let pending = c.rewound_to(current_inode).unwrap_or(u64::MAX);
+        let replay_byte = (*start_byte).min(pending).max(c.committed_byte);
         // Shorter than when the range was read, it was cut short, even when
         // the range starts in what is left: a spool only grows.
         let least = replay_byte.max(size_when_read.unwrap_or(0));

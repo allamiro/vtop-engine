@@ -103,6 +103,37 @@ impl FileCursor {
         rewound.map(|(inode, _)| inode).or_else(seen)
     }
 
+    /// Where a rewind has put the next read of the file with `inode`, as long
+    /// as nothing was read since.
+    fn rewound_to(&self, inode: Option<u64>) -> Option<u64> {
+        let (rewound, at) = self.rewound_for()?;
+        (Some(rewound) == inode && at == self.read_byte).then_some(at)
+    }
+
+    /// The range from `start` is refused because the file with `inode` is not
+    /// at its path. Should it come back while the engine runs, it is read from
+    /// the range on: read on above it and committed, the range would pass for
+    /// archived at the next start.
+    fn stand_at_refused(
+        &mut self,
+        inode: Option<u64>,
+        content: Option<&ContentFingerprint>,
+        start: u64,
+    ) {
+        let Some(is) = inode else { return };
+        let seen = self.seen.as_ref().filter(|seen| seen.inode == inode);
+        let same = |seen: &FileIdentity| match (seen.pages.content(), content) {
+            (Some(seen), Some(content)) => seen.same_content(content) != Some(false),
+            _ => true,
+        };
+        let start = start.max(self.committed_byte);
+        if start < self.read_byte && seen.is_some_and(same) {
+            self.read_byte = start;
+            self.set_rewound_for(Some((is, start)));
+            self.generations.reissue_from(start);
+        }
+    }
+
     fn delete_candidate(&self) -> Option<&DeleteCandidate> {
         self.rare.as_ref()?.delete_candidate.as_deref()
     }
@@ -6706,7 +6737,10 @@ impl SourceAdapter for FileSource {
         let current_inode = current.as_ref().and_then(|(inode, ..)| *inode);
         let refusal = 'refusal: {
             let Some((_, current_size, current_head, current_tail)) = current else {
-                break 'refusal Some(format!("cannot replay file {path}: no file is there"));
+                break 'refusal Some(format!(
+                    "cannot replay file {path}: no file is there (should it come back, the range \
+                     is read then)"
+                ));
             };
             if marker_inode
                 .is_some_and(|marker| current_inode.is_some() && current_inode != Some(marker))
@@ -6764,10 +6798,16 @@ impl SourceAdapter for FileSource {
                 );
                 return Ok(());
             }
+            let elsewhere = current_inode.is_none() || current_inode != *marker_inode;
+            if let Some(cursor) = self.cursors.get_mut(path).filter(|_| elsewhere) {
+                cursor.stand_at_refused(*marker_inode, marker_content.as_ref(), *start_byte);
+            }
             return Err(VtopError::RangeGone(refusal));
         }
         let c = self.cursors.entry(path.clone()).or_default();
-        c.read_byte = (*start_byte).max(c.committed_byte);
+        // A lower range whose read is still to come is not passed over.
+        let pending = c.rewound_to(current_inode).unwrap_or(u64::MAX);
+        c.read_byte = (*start_byte).min(pending).max(c.committed_byte);
         c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);

@@ -5353,6 +5353,15 @@ impl Engine {
                 // Counted, and said by the adapter: not asked for again when
                 // the path's next read finds another file there.
                 self.recorded.take_left_in(&refused);
+                if let Some(left) = self.left.as_mut() {
+                    left.given_up.get_or_insert_with(|| {
+                        VtopError::RangeGone(format!(
+                            "a failed range of {} is not archived: its file does not have it any \
+                             more",
+                            refused.path
+                        ))
+                    });
+                }
             }
         }
         let mut unfinished = std::collections::HashSet::new();

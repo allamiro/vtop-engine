@@ -1059,7 +1059,7 @@ the source was looked at, and the file is not there, is another one, or is
 shorter than it was); and any other error, which says only that this could not
 be found out. The file does not open because of its mode or that of a directory
 above it, its directory does not list, the process has no descriptor left, or
-the file source has all 128 of its own in use. Up to v0.12.11 the third was
+the file source has all 128 of its own in use. Up to v0.12.12 the third was
 taken for the second, and the range was given up and read past, with the file
 still there.
 
@@ -1089,7 +1089,10 @@ re-read, which used to be dropped.
   range is not in `vtop_source_replay_refused_total`: nothing is missing yet.
 
 A mount that is away looks like a file that is gone: the directory is there, and
-the file is not. Its range is given up until the next start that finds the file.
+the file is not. Its range is given up, named and counted. If that same file is at
+the path again, the range is read then: by the running engine, whose position in
+the file is put back to the range when it is given up, or by the next start. What
+had been read above the range can then be archived a second time.
 
 #### Ledger format note: content fingerprints (#578)
 
