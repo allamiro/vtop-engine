@@ -64,12 +64,10 @@ pub fn client_config(paths: &TlsPaths) -> Result<Arc<rustls::ClientConfig>, Stri
     Ok(Arc::new(config))
 }
 
-/// The observability plane (`vtop-observe`) and the cluster planes
-/// (`vtop-meta`) each export a `crypto_provider`. Both now re-export
-/// `vtop_tls::crypto_provider`; until then each repeated the definition and
-/// each crate's own test pinned only its own copy. This crate depends on
-/// both, so it checks that they still offer the same thing (review of #975):
-/// a crate that goes back to a copy of its own and edits it fails here.
+/// The observability plane (`vtop-observe`) repeats the cluster planes'
+/// provider (`vtop-meta`) rather than depending on vtop-meta, and each
+/// crate's own test pins only its own copy. This crate depends on both, so
+/// it checks that the two copies have not drifted apart (review of #975).
 #[cfg(test)]
 mod provider_tests {
     use rustls::crypto::CryptoProvider;
@@ -96,8 +94,8 @@ mod provider_tests {
         assert_eq!(
             offered(&cluster),
             offered(&observe),
-            "vtop-observe's provider and vtop-meta's must offer the same key-exchange \
-             groups and cipher suites, in the same order"
+            "vtop-observe's provider is a copy of vtop-meta's and must offer the same \
+             key-exchange groups and cipher suites, in the same order"
         );
         assert_eq!(
             cluster.fips(),

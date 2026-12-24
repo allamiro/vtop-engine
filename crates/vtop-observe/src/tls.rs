@@ -2,17 +2,38 @@
 //! acceptor and the OTLP client.
 //!
 //! The same provider as `vtop_meta::transport::tls::crypto_provider`, which
-//! the cluster planes use: both re-export `vtop_tls::crypto_provider`. This
-//! crate used to repeat the definition, because it does not depend on
-//! vtop-meta (that would bring the consensus stack into every process for
-//! one function). The test below still pins what it offers, and `vtop-node`
-//! still checks that the two re-exports agree.
+//! the cluster planes use. This crate does not depend on vtop-meta (it would
+//! bring the consensus stack into every process for one function), so the
+//! definition is repeated here; the two must stay the same. Each has a test
+//! pinning it, and `vtop-node`, which depends on both crates, has a test
+//! that the two offer the same groups and suites in the same order (review
+//! of #975): editing one copy and its own test fails there.
 
-/// rustls's aws-lc-rs provider with the hybrid post-quantum group first,
-/// passed to each config and never installed as the process default (more
-/// than one rustls backend can be compiled in; a process default would
-/// change what third-party callers get too).
-pub use vtop_tls::crypto_provider;
+use std::sync::Arc;
+
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+
+/// rustls's aws-lc-rs provider with an explicit key-exchange order, passed
+/// to each config and never installed as the process default (more than one
+/// rustls backend can be compiled in; a process default would change what
+/// third-party callers get too).
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: kx_groups(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    })
+}
+
+/// Most preferred first: the hybrid post-quantum group, then X25519 (which
+/// also makes rustls send an X25519 share beside the hybrid one, so a peer
+/// without the hybrid group needs no HelloRetryRequest), then the NIST
+/// curves. Set here rather than taken from rustls, whose default order moves
+/// with crate features (`prefer-post-quantum`) and versions (0.23.48 puts
+/// P-384 ahead of X25519).
+fn kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
+}
 
 #[cfg(test)]
 mod tests {
@@ -31,6 +52,7 @@ mod tests {
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
             ],
             "key-exchange groups in preference order"
         );

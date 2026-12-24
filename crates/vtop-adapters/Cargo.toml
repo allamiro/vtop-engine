@@ -25,7 +25,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
-hex = { workspace = true }
 glob = { workspace = true }
 regex = { workspace = true }
 futures = { workspace = true }

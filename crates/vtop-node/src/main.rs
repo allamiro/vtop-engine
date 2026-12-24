@@ -16,13 +16,11 @@ mod lease_watcher;
 #[cfg(test)]
 mod meta_full_disk;
 mod meta_node;
-mod meta_voters;
 mod native_auth;
 mod observe;
 mod promotion;
 #[cfg(test)]
 mod promotion_crash_sweep;
-mod replica_set_watch;
 mod rivals;
 mod tls;
 mod version_report;

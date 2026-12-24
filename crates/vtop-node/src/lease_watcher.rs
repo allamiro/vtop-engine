@@ -22,10 +22,7 @@
 //! strictly monotonic — a grant always mints `epoch + 1`, so the previous
 //! holder is fenced by construction. A follower that adopts epoch `N` is
 //! therefore agreeing to serve whoever metadata says holds `N`, and refusing
-//! everyone else: the epoch refuses every other leadership, and the holder
-//! this watcher reads with it (published first, R8) refuses a member of the
-//! replica set that copies `N` into its frames without holding the lease.
-//! Two properties keep that honest:
+//! everyone else. Two properties keep that honest:
 //!
 //! * **Adoption only moves forward.** [`InProcessFollower::adopt_fencing_epoch`]
 //!   is a `fetch_max`, so a stale read is a no-op rather than a rewind. A
@@ -84,15 +81,6 @@ impl LeasePublisher for FollowerLeasePublisher {
         self.follower
             .meta_fencing_epoch()
             .clear_lease(fencing_epoch);
-    }
-
-    fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
-        // Recorded before `promote` publishes the epoch (R8), so there is no
-        // moment in which this follower serves the epoch without knowing who
-        // may write under it.
-        self.follower
-            .meta_fencing_epoch()
-            .observe_holder(fencing_epoch, holder);
     }
 
     fn suspend(&self, fencing_epoch: u64) {
@@ -208,9 +196,6 @@ impl LeaseWatcher {
         let mut published: Option<u64> = None;
         // Reads in a row that got no answer: see `follower_retry`.
         let mut failed_reads: u32 = 0;
-        // Whether the next read comes after a short wait: see
-        // `LeaseMetadata::look_at_range_lease`.
-        let mut looks = false;
         // Consumed on the first observation of ANY outcome that tells us what
         // metadata thinks — a grant or a definite "no lease". Both are answers;
         // only an unreachable metadata plane leaves this follower ignorant.
@@ -228,10 +213,10 @@ impl LeaseWatcher {
             // watcher that is stopping has no business acting on whatever
             // that read eventually says.
             let observed = if watch_closed {
-                self.observe(looks).await
+                self.observe().await
             } else {
                 tokio::select! {
-                    observed = self.observe(looks) => observed,
+                    observed = self.observe() => observed,
                     changed = shutdown.changed() => {
                         // The VALUE decides before the closure does
                         // (review): a sender that published `true` and was
@@ -242,7 +227,7 @@ impl LeaseWatcher {
                         }
                         if changed.is_err() {
                             watch_closed = true;
-                            self.observe(looks).await
+                            self.observe().await
                         } else {
                             continue;
                         }
@@ -255,17 +240,14 @@ impl LeaseWatcher {
                 Ok(_) | Err(NotObserved::UnknownRange(_)) => 0,
             };
             match observed {
-                Ok(Some((epoch, holder))) => {
+                Ok(Some(epoch)) => {
                     if published != Some(epoch) {
                         tracing::info!(
                             range = %self.range_uuid,
                             fencing_epoch = epoch,
-                            %holder,
                             "follower adopting metadata's fencing epoch"
                         );
                     }
-                    // The holder first (R8): see `observe_holder`.
-                    self.publisher.observe_holder(epoch, holder);
                     self.publisher.promote(epoch, None, &[]);
                     published = Some(epoch);
                     if let Some(gate) = ready.take() {
@@ -313,7 +295,6 @@ impl LeaseWatcher {
                     }
                 }
             }
-            looks = wait < self.config.poll_interval;
             if watch_closed {
                 tokio::time::sleep(wait).await;
                 continue;
@@ -337,16 +318,11 @@ impl LeaseWatcher {
         }
     }
 
-    /// `Ok(Some((epoch, holder)))` when a live lease exists, `Ok(None)` when
-    /// none does.
-    async fn observe(&self, looks: bool) -> Result<Option<(u64, Uuid)>, NotObserved> {
-        let read = if looks {
-            self.admin
-                .look_at_range_lease(self.topic_uuid, self.range_uuid)
-        } else {
-            self.admin
-                .read_range_lease(self.topic_uuid, self.range_uuid)
-        };
+    /// `Ok(Some(epoch))` when a live lease exists, `Ok(None)` when none does.
+    async fn observe(&self) -> Result<Option<u64>, NotObserved> {
+        let read = self
+            .admin
+            .read_range_lease(self.topic_uuid, self.range_uuid);
         let view = tokio::time::timeout(self.config.request_timeout, read)
             .await
             .map_err(|_| NotObserved::NoAnswer("read range lease timed out".to_owned()))?
@@ -359,8 +335,6 @@ impl LeaseWatcher {
             // follower whose range uuid is simply wrong.
             return Err(NotObserved::UnknownRange(self.range_uuid));
         }
-        Ok(view
-            .lease
-            .map(|lease| (lease.fencing_epoch, lease.holder_node_uuid)))
+        Ok(view.lease.map(|lease| lease.fencing_epoch))
     }
 }

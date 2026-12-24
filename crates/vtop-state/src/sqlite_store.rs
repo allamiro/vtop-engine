@@ -15,9 +15,8 @@ use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
     VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
+use crate::store::StateStore;
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
@@ -757,15 +756,11 @@ impl SqliteStateStore {
     /// which on an idle ledger is never. A pass that deletes nothing on a
     /// file with an empty freelist (the usual idle pass) only reads two
     /// pragmas: it takes no write transaction for the engine's writers to
-    /// wait on. Returns whether it ran the reclaim: a pass that deleted rows
-    /// always does, and a NONE-mode file or an empty freelist look the same
-    /// from outside either way, so the tests read the decision here.
-    async fn reclaim_after_prune(&self, deleted: u64) -> bool {
-        let reclaim = deleted > 0 || self.holds_returnable_pages().await;
-        if reclaim {
+    /// wait on.
+    async fn reclaim_after_prune(&self, deleted: u64) {
+        if deleted > 0 || self.holds_returnable_pages().await {
             self.return_freed_pages().await;
         }
-        reclaim
     }
 
     /// Whether the file is in `auto_vacuum = INCREMENTAL` mode (2) with
@@ -942,13 +937,6 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
              LEFT JOIN broken b ON b.topic = r.topic AND b.part = r.part AND b.grp = r.grp \
                                AND b.tid = r.tid \
              WHERE r.rn = 1";
-
-/// Every row, newest first: one statement, so one instant of the ledger.
-const LIST_BATCHES: &str = concat!(
-    "SELECT ",
-    batch_columns!(),
-    " FROM batches ORDER BY created_at DESC"
-);
 
 /// See [`StateStore::newest_created_at`]. Text order is time order
 /// (`canonical_created_at`). Read once per start: a pass over an index that
@@ -1185,44 +1173,15 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
-        self.query_records(LIST_BATCHES, None).await
-    }
-
-    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
-        let mut rows = sqlx::query(LIST_BATCHES).fetch(&self.pool);
-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            visit(row_to_record(row)?)?;
-        }
-        Ok(())
-    }
-
-    async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
-        // NOT INDEXED: an index holds both columns, and rows with an equal
-        // `created_at` would come in its order instead of the table's, which
-        // is the order `LIST_BATCHES` gives them in.
-        let mut rows =
-            sqlx::query("SELECT batch_id FROM batches NOT INDEXED ORDER BY created_at DESC")
-                .fetch(&self.pool);
-        let mut ids = Vec::new();
-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            ids.push(row.get("batch_id"));
-        }
-        Ok(ids)
-    }
-
-    async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
-        // One JSON array, not one variable an id: SQLite bounds those.
-        let ids = serde_json::to_string(batch_ids)?;
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            batch_columns!(),
-            " FROM batches WHERE batch_id IN (SELECT value FROM json_each(?))"
-        ))
-        .bind(ids)
-        .fetch_all(&self.pool)
+        self.query_records(
+            concat!(
+                "SELECT ",
+                batch_columns!(),
+                " FROM batches ORDER BY created_at DESC"
+            ),
+            None,
+        )
         .await
-        .map_err(map_sqlx)?;
-        rows.into_iter().map(row_to_record).collect()
     }
 
     async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
@@ -1386,24 +1345,10 @@ impl StateStore for SqliteStateStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError> {
-        let mut cursors = Vec::new();
-        self.for_each_committed_path(source_type, &mut |files| {
-            cursors.extend(files);
-            Ok(())
-        })
-        .await?;
-        Ok(cursors)
-    }
-
-    async fn for_each_committed_path(
-        &self,
-        source_type: SourceType,
-        visit: &mut CommittedPathVisitor<'_>,
-    ) -> Result<(), VtopError> {
         // `committed_cursors`, partitioned by FILE (path and inode) instead of
         // by path (#621): the newest committed row of each file that has
         // lived at each path, the path's newest first.
-        let mut rows = sqlx::query(
+        let rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT json_extract(progress_end_json, '$.path') AS path, \
                         CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
@@ -1429,29 +1374,10 @@ impl StateStore for SqliteStateStore {
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
-        .fetch(&self.pool);
-        // A path's rows are together (`ORDER BY path`), and which of its
-        // files is the newest is known with the last of them.
-        let mut of_path: Vec<sqlx::sqlite::SqliteRow> = Vec::new();
-        loop {
-            let row = rows.try_next().await.map_err(map_sqlx)?;
-            let path = |row: &sqlx::sqlite::SqliteRow| row.get::<Option<String>, _>("path");
-            let ended = match (&row, of_path.first()) {
-                (Some(row), Some(first)) => path(row) != path(first),
-                (row, _) => row.is_none(),
-            };
-            if ended {
-                let files = cursors_of(&of_path, true);
-                of_path.clear();
-                if !files.is_empty() {
-                    visit(files)?;
-                }
-            }
-            match row {
-                Some(row) => of_path.push(row),
-                None => return Ok(()),
-            }
-        }
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(cursors_of(&rows, true))
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -2271,69 +2197,6 @@ mod tests {
     /// The test-only raw SQL hook reports a statement SQLite refuses; a test
     /// that installs a trigger through it would otherwise pass on a trigger
     /// that never existed.
-    #[tokio::test]
-    async fn rows_created_together_come_in_one_order_from_every_read() {
-        // #736: list-batches reads the ids first and the audit streams the
-        // rows; both must keep the order `list_batches` gives, ties included.
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("ties.db").display());
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        for i in 0..500 {
-            // Ids that do not ascend with the insertion, five instants.
-            let mut row = test_battery::sample_record(&format!("tie-{:03}", (i * 263) % 500));
-            row.created_at = format!("2026-01-01T00:00:0{}.000000000+00:00", i % 5);
-            store.save_batch_state(&row).await.unwrap();
-        }
-        let ids = |rows: Vec<BatchRecord>| -> Vec<String> {
-            rows.into_iter().map(|row| row.batch_id).collect()
-        };
-        let list = ids(store.list_batches().await.unwrap());
-        assert_eq!(list.len(), 500);
-        assert_eq!(store.batch_ids_newest_first().await.unwrap(), list);
-        let mut rows = Vec::new();
-        store
-            .for_each_batch(&mut |row| {
-                rows.push(row);
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(ids(rows), list);
-    }
-
-    #[tokio::test]
-    async fn a_read_of_every_row_is_one_instant() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("instant.db").display());
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        test_battery::seed_an_instant(&store).await;
-        let mut change = || {
-            let url = url.clone();
-            std::thread::spawn(move || {
-                tokio::runtime::Runtime::new().unwrap().block_on(async {
-                    let other = SqliteStateStore::connect(&url).await.unwrap();
-                    other
-                        .execute_raw("DELETE FROM batches WHERE batch_id = 'instant-0'")
-                        .await
-                        .unwrap();
-                    other
-                        .execute_raw(
-                            "UPDATE batches SET state = 'failed' WHERE batch_id = 'instant-1'",
-                        )
-                        .await
-                        .unwrap();
-                    other
-                        .save_batch_state(&test_battery::sample_record("instant-new"))
-                        .await
-                        .unwrap();
-                });
-            })
-            .join()
-            .unwrap();
-        };
-        test_battery::a_read_of_every_row_is_one_instant(&store, &mut change).await;
-    }
-
     #[tokio::test]
     async fn execute_raw_reports_a_statement_sqlite_refuses() {
         let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
@@ -3283,63 +3146,6 @@ mod tests {
         }
     }
 
-    /// The two orders of a path's rows are settled path by path as the rows
-    /// are read (#736): what is said of one path never comes from another's
-    /// rows, also with more paths than the driver reads ahead.
-    #[tokio::test]
-    async fn every_path_is_settled_on_its_own_rows() {
-        // Written last with an older time: the file of `22` is the newest.
-        let store = file_rows(&[(11, "a", 30, 2), (22, "a", 900, 1)]).await;
-        for n in 1..300 {
-            for (i, (inode, end, hour)) in [(11, 30 + n, 2), (22, 900 + n, 1)].iter().enumerate() {
-                let mut rec = test_battery::sample_record(&format!("path-{n}-{i}"));
-                rec.source_type = SourceType::File;
-                rec.progress_end = ProgressMarker::File {
-                    path: format!("/{n:03}.log"),
-                    inode: Some(*inode),
-                    start_byte: 0,
-                    end_byte: *end,
-                    file_size: *end,
-                    mtime: String::new(),
-                    content_fingerprint: None,
-                    tail_fingerprint: None,
-                    ctime: None,
-                    prefix_digest: None,
-                };
-                rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
-                store.save_batch_state(&rec).await.unwrap();
-            }
-        }
-        sqlx::query("UPDATE batches SET state = 'source_committed'")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        let mut n = 1;
-        store
-            .for_each_committed_path(SourceType::File, &mut |files| {
-                let said: Vec<_> = files
-                    .iter()
-                    .map(|c| (c.path.as_str(), c.inode, c.end_byte, c.passed_over))
-                    .collect();
-                let (path, n_of) = if n == 300 {
-                    ("/two.log".to_string(), 0)
-                } else {
-                    (format!("/{n:03}.log"), n)
-                };
-                let path = path.as_str();
-                let want = [
-                    (path, Some(22), 900 + n_of, Some(30 + n_of)),
-                    (path, Some(11), 30 + n_of, None),
-                ];
-                assert_eq!(said, want);
-                n += 1;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        assert_eq!(n, 301);
-    }
-
     /// Where a partition resumes for every way its rows can disagree (#714):
     /// at the highest end while the id's log was never cut short, and at the
     /// lower of the two newest ends once it was.
@@ -3947,281 +3753,6 @@ mod tests {
         assert!(
             cut <= limit,
             "the WAL is {cut} bytes after a checkpoint and one write; the limit is {limit}"
-        );
-    }
-
-    /// Puts about 50 pages on the file's freelist: a scratch table of 50
-    /// rows of 4,000 bytes, dropped. In either vacuum mode the pages stay on
-    /// the freelist until an `incremental_vacuum` returns them.
-    const FREE_SOME_PAGES: &str = "CREATE TABLE scratch (x BLOB); \
-         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) \
-         INSERT INTO scratch SELECT randomblob(4000) FROM n; \
-         DROP TABLE scratch";
-
-    /// Closes both pools, so the next connection to the file is the only one.
-    async fn close(store: SqliteStateStore) {
-        store.pool.close().await;
-        store.durable.close().await;
-    }
-
-    /// #726, review of #972: a prune pass that deletes nothing on a ledger
-    /// with no page to give back only reads two pragmas; it takes no write
-    /// lock, so it never waits on an engine writer. `incremental_vacuum`
-    /// takes the write lock even when it has nothing to return, so a pass
-    /// that ran it here would wait out the 10 second busy timeout behind the
-    /// writer that holds the lock for the whole pass.
-    #[tokio::test]
-    async fn an_idle_prune_pass_does_not_wait_for_a_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("idle-lock.db").display());
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        store
-            .save_batch_state(&test_battery::sample_record("kept"))
-            .await
-            .unwrap();
-        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 2);
-        assert_eq!(
-            pool_pragma(&store, "PRAGMA freelist_count").await,
-            0,
-            "the test needs a ledger with no page to give back"
-        );
-        let mut writer = sqlx::ConnectOptions::connect(&parse_sqlite_opts(&url).unwrap())
-            .await
-            .unwrap();
-        sqlx::raw_sql("BEGIN IMMEDIATE")
-            .execute(&mut writer)
-            .await
-            .unwrap();
-        let pass = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            store.prune_listed("2031-01-01T00:00:00Z", &[]),
-        )
-        .await;
-        sqlx::raw_sql("ROLLBACK")
-            .execute(&mut writer)
-            .await
-            .unwrap();
-        let deleted = pass
-            .unwrap_or_else(|_| {
-                panic!(
-                    "an idle prune pass waited 3 seconds for another writer: it took the write \
-                     lock on a ledger with no page to give back"
-                )
-            })
-            .unwrap();
-        assert_eq!(deleted, 0);
-        assert!(store.get_batch("kept").await.unwrap().is_some());
-    }
-
-    /// #726: `holds_returnable_pages` is true only for a file in
-    /// INCREMENTAL mode with pages on its freelist. A new ledger (INCREMENTAL)
-    /// with an empty freelist has none to give; after a drop it has some;
-    /// a ledger an earlier release created (NONE) with pages on its freelist
-    /// has none either, because no vacuum this code runs can return them.
-    #[tokio::test]
-    async fn only_an_incremental_file_with_free_pages_holds_returnable_pages() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("returnable.db").display());
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 2);
-        assert_eq!(pool_pragma(&store, "PRAGMA freelist_count").await, 0);
-        assert!(
-            !store.holds_returnable_pages().await,
-            "an INCREMENTAL file with an empty freelist"
-        );
-        store.execute_raw(FREE_SOME_PAGES).await.unwrap();
-        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
-        assert!(free > 0, "dropping the scratch table freed no page");
-        assert!(
-            store.holds_returnable_pages().await,
-            "an INCREMENTAL file with {free} pages on its freelist"
-        );
-
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1/state.db");
-        let db = dir.path().join("none.db");
-        std::fs::copy(&fixture, &db).unwrap();
-        let store = SqliteStateStore::connect(&format!("sqlite://{}", db.display()))
-            .await
-            .unwrap();
-        store.execute_raw(FREE_SOME_PAGES).await.unwrap();
-        assert_eq!(pool_pragma(&store, "PRAGMA auto_vacuum").await, 0);
-        let free = pool_pragma(&store, "PRAGMA freelist_count").await;
-        assert!(free > 0, "dropping the scratch table freed no page");
-        assert!(
-            !store.holds_returnable_pages().await,
-            "a NONE-mode file with {free} pages on its freelist"
-        );
-    }
-
-    /// #726: a prune pass that deleted rows always runs the reclaim (its
-    /// checkpoint copies the delete back into the file even when the vacuum
-    /// has nothing to return); a pass that deleted none runs it only when
-    /// the file holds returnable pages. An in-memory store is in NONE mode
-    /// with an empty freelist, so here the rows alone decide.
-    #[tokio::test]
-    async fn a_prune_pass_that_deleted_rows_always_reclaims() {
-        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
-        assert!(!store.holds_returnable_pages().await);
-        assert!(
-            !store.reclaim_after_prune(0).await,
-            "a pass that deleted nothing reclaimed with no page to give back"
-        );
-        for deleted in [1, 500] {
-            assert!(
-                store.reclaim_after_prune(deleted).await,
-                "a pass that deleted {deleted} row(s) did not reclaim"
-            );
-        }
-    }
-
-    async fn data_version(conn: &mut sqlx::SqliteConnection) -> i64 {
-        sqlx::query_scalar("PRAGMA data_version")
-            .fetch_one(conn)
-            .await
-            .unwrap()
-    }
-
-    /// #664: migrating a ledger already at the open version commits no
-    /// change to it: every table, column, index and trigger is there, and
-    /// the version is not written again. Another connection's `PRAGMA
-    /// data_version` moves on every commit that changes the file, and it
-    /// stays put across the migration; the write after it shows it would
-    /// have moved.
-    #[tokio::test]
-    async fn migrating_an_up_to_date_ledger_commits_no_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("current.db").display());
-        close(SqliteStateStore::connect(&url).await.unwrap()).await;
-        assert_eq!(user_version(&url).await, SQLITE_OPEN_VERSION);
-        let opts = parse_sqlite_opts(&url).unwrap();
-        let mut observer = sqlx::ConnectOptions::connect(&opts).await.unwrap();
-        let mut conn = sqlx::ConnectOptions::connect(&opts).await.unwrap();
-        let before = data_version(&mut observer).await;
-        migrate(&mut conn, Opening::Open, ONE_WAY_STEPS)
-            .await
-            .unwrap();
-        assert_eq!(
-            data_version(&mut observer).await,
-            before,
-            "migrating a ledger at version {SQLITE_OPEN_VERSION} committed a change to it"
-        );
-        sqlx::raw_sql("PRAGMA user_version = 1")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        assert_ne!(
-            data_version(&mut observer).await,
-            before,
-            "the observer did not see a write: the check above proves nothing"
-        );
-    }
-
-    /// Of the `ALTER TABLE ... ADD COLUMN` errors, only "duplicate column
-    /// name" means the column is already there. Any other one fails the
-    /// open: a ledger the engine cannot write (`query_only` here, standing
-    /// in for a read-only file or mount) that lacks a column must not open
-    /// as if it had it and fail on the first batch write instead. Once it
-    /// can be written, the same file opens and gains the column.
-    #[tokio::test]
-    async fn an_open_that_cannot_add_a_missing_column_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("read-only.db").display());
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        store
-            .execute_raw("ALTER TABLE batches DROP COLUMN sealed_at")
-            .await
-            .unwrap();
-        close(store).await;
-        let mut conn = sqlx::ConnectOptions::connect(&parse_sqlite_opts(&url).unwrap())
-            .await
-            .unwrap();
-        sqlx::raw_sql("PRAGMA query_only = ON")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        let refused = match migrate_in_transaction(&mut conn, Opening::Open, ONE_WAY_STEPS).await {
-            Ok(_) => panic!("a ledger that lacks sealed_at and cannot be written was migrated"),
-            Err(e) => e.to_string(),
-        };
-        assert!(refused.contains("readonly"), "{refused}");
-        drop(conn);
-
-        // `save_batch_state` writes sealed_at, so it fails without the column.
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        store
-            .save_batch_state(&test_battery::sample_record("after"))
-            .await
-            .unwrap();
-        assert!(store.get_batch("after").await.unwrap().is_some());
-    }
-
-    /// What a migration reports it changed decides what `migrate` tells the
-    /// operator: a column added to a table that already existed is reported
-    /// under its own name and no other, and a one-way step only when it was
-    /// taken on a file that already held a ledger (a new file is created at
-    /// the newest version, which is no step for anyone).
-    #[tokio::test]
-    async fn a_migration_reports_only_what_it_changed() {
-        let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}", dir.path().join("report.db").display());
-        let store = SqliteStateStore::connect(&url).await.unwrap();
-        store
-            .execute_raw("ALTER TABLE batches DROP COLUMN manifest_version_id")
-            .await
-            .unwrap();
-        close(store).await;
-        let mut conn = sqlx::ConnectOptions::connect(&parse_sqlite_opts(&url).unwrap())
-            .await
-            .unwrap();
-
-        let added = migrate_in_transaction(&mut conn, Opening::Open, ONE_WAY_STEPS)
-            .await
-            .unwrap();
-        assert!(
-            !added.sealed_at,
-            "adding manifest_version_id was reported as sealed_at"
-        );
-        assert!(
-            !added.verification_class,
-            "adding manifest_version_id was reported as verification_class"
-        );
-        assert!(added.steps.is_empty());
-
-        sqlx::raw_sql("ALTER TABLE batches DROP COLUMN sealed_at")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        let added = migrate_in_transaction(&mut conn, Opening::Open, ONE_WAY_STEPS)
-            .await
-            .unwrap();
-        assert!(added.sealed_at, "adding sealed_at was not reported");
-        assert!(!added.verification_class);
-
-        let added = migrate_in_transaction(&mut conn, Opening::Migrate, PROBE_STEPS)
-            .await
-            .unwrap();
-        let taken: Vec<i64> = added.steps.iter().map(|s| s.version).collect();
-        assert_eq!(
-            taken,
-            vec![SQLITE_OPEN_VERSION + 1],
-            "the step taken on an existing ledger"
-        );
-
-        let mut new = sqlx::ConnectOptions::connect(&parse_sqlite_opts("sqlite::memory:").unwrap())
-            .await
-            .unwrap();
-        let added = migrate_in_transaction(&mut new, Opening::Open, PROBE_STEPS)
-            .await
-            .unwrap();
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut new)
-            .await
-            .unwrap();
-        assert_eq!(version, SQLITE_OPEN_VERSION + 1, "a new file");
-        assert!(
-            added.steps.is_empty(),
-            "a new file created at the newest version reported a one-way step"
         );
     }
 }

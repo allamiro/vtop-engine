@@ -74,16 +74,6 @@ pub trait LeaseMetadata: Send + Sync {
         topic_uuid: Uuid,
         range_uuid: Uuid,
     ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse>;
-    /// The same read, made between two regular ones. One that nobody serves
-    /// must not make the next regular one slower
-    /// ([`AdminClient::look_at_range_lease`]).
-    async fn look_at_range_lease(
-        &self,
-        topic_uuid: Uuid,
-        range_uuid: Uuid,
-    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
-        self.read_range_lease(topic_uuid, range_uuid).await
-    }
     /// `None` when the metadata node answering predates the read.
     async fn read_range_replica_set(
         &self,
@@ -119,14 +109,6 @@ impl LeaseMetadata for AdminClient {
         range_uuid: Uuid,
     ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
         AdminClient::read_range_lease(self, topic_uuid, range_uuid).await
-    }
-
-    async fn look_at_range_lease(
-        &self,
-        topic_uuid: Uuid,
-        range_uuid: Uuid,
-    ) -> TransportResult<vtop_meta::AdminReadRangeLeaseResponse> {
-        AdminClient::look_at_range_lease(self, topic_uuid, range_uuid).await
     }
 
     async fn read_range_replica_set(
@@ -180,14 +162,6 @@ pub trait LeasePublisher: Send + Sync {
     /// demotion records the epoch as finished, and a later promotion at the
     /// same epoch would be a permanent no-op.
     fn suspend(&self, fencing_epoch: u64);
-    /// Metadata names `holder` as holding the range at `fencing_epoch` (R8),
-    /// this node included. Called for every lease that is read or acquired,
-    /// BEFORE the promote or demote that makes that epoch the one a follower
-    /// serves, so the follower can refuse a replicated write at it from any
-    /// other member of the replica set
-    /// ([`vtop_broker::MetaFencingEpoch::observe_holder`]). Defaults to
-    /// nothing, for a publisher whose node never takes replicated writes.
-    fn observe_holder(&self, _fencing_epoch: u64, _holder: Uuid) {}
 }
 
 /// Asks the replica set where its disks actually are.
@@ -3292,11 +3266,6 @@ impl Promoter {
     }
 }
 
-/// How often in one call a lease request that waited too long on its way is
-/// made again. Each time costs one more voter that hangs, and with four such
-/// voters nobody has a majority; the call's budget ends it earlier.
-const LEASE_REQUESTS_MADE_AGAIN: usize = 4;
-
 /// The least the agent waits between rounds, however long the last one took, so
 /// a run of slow rounds cannot spin.
 const MIN_ROUND_PAUSE: Duration = Duration::from_millis(50);
@@ -4604,13 +4573,6 @@ impl LeaseAgent {
             .await
             .ok()
             .map(|view| {
-                // As every lease that is read (R8): a round abandoned in the
-                // middle of an acquisition did not get that far.
-                if let Some(lease) = &view.lease {
-                    self.promoter
-                        .publisher
-                        .observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
-                }
                 view.lease
                     .filter(|lease| lease.holder_node_uuid == self.node_uuid)
                     .map(|lease| lease.fencing_epoch)
@@ -4759,40 +4721,13 @@ impl LeaseAgent {
         }
     }
 
-    /// Propose a lease request, made by `request` with its own time and id.
-    ///
-    /// The leader refuses a request that is too old, and waiting for a voter
-    /// that hangs makes it so; then a new one is made at once, within the same
-    /// budget (#727). The first may still be applied later, and changes
-    /// nothing then: a renewal never moves a deadline back or an epoch
-    /// forward, and of two grants for one range generation metadata takes one.
-    /// If that is the first, this returns the refusal of the second, and the
-    /// next round reads this node as the holder.
-    async fn propose_lease(
-        &self,
-        what: &str,
-        request: impl Fn(CommandEnvelope) -> MetadataCommand,
-    ) -> Result<vtop_meta::AdminProposeResponse, String> {
-        self.bounded(what, async {
-            for _ in 0..LEASE_REQUESTS_MADE_AGAIN {
-                match self.admin.propose(request(envelope())).await {
-                    Err(vtop_meta::transport::TransportError::TooLate(_)) => {}
-                    answer => return answer,
-                }
-            }
-            self.admin.propose(request(envelope())).await
-        })
-        .await
-    }
-
     /// Wait `delay` for the next round. A node that follows, or knows no leader,
     /// and could not read the lease looks again meanwhile, as [`follower_retry`]
     /// paces it: until it reads who leads, it refuses that node's writes (#727).
     ///
     /// A look only adopts the grant of another node. It never campaigns, renews
     /// or promotes, whatever it sees, and the next round starts when it would
-    /// have without it. One that fails does not count for the metadata client
-    /// either, whose next request would else ask the voters again later.
+    /// have without it.
     async fn wait_for_next_round(&mut self, delay: Duration) {
         let due = tokio::time::Instant::now() + delay;
         let holds = matches!(self.state, LeaseState::Held { .. });
@@ -4806,17 +4741,13 @@ impl LeaseAgent {
             tokio::time::sleep_until(look).await;
             let read = self
                 .admin
-                .look_at_range_lease(self.topic_uuid, self.range_uuid);
+                .read_range_lease(self.topic_uuid, self.range_uuid);
             let Ok(Ok(view)) = tokio::time::timeout_at(due, read).await else {
                 self.failed_reads = self.failed_reads.saturating_add(1);
                 continue;
             };
             let decision = decide(&view, self.node_uuid, now_ms());
-            if let (Some(lease), LeaseDecision::Wait { fencing_epoch }) = (&view.lease, decision) {
-                // As a round does; the holder first (R8).
-                self.promoter
-                    .publisher
-                    .observe_holder(fencing_epoch, lease.holder_node_uuid);
+            if let LeaseDecision::Wait { fencing_epoch } = decision {
                 self.promoter.lost(fencing_epoch);
                 self.observed_rival = Some(fencing_epoch);
             }
@@ -4858,14 +4789,6 @@ impl LeaseAgent {
             Err(_) => self.failed_reads.saturating_add(1),
         };
         let view = read?;
-        // Who holds it, whoever that is and before anything below makes the
-        // epoch one this node's replica serves (R8). This node's own leases
-        // too: it follows again after them, at the same epoch.
-        if let Some(lease) = &view.lease {
-            self.promoter
-                .publisher
-                .observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
-        }
         let decision = decide(&view, self.node_uuid, now_ms());
         if let Some(holder) = &self.holder {
             let seen = observed_holder(&view, now_ms());
@@ -5005,10 +4928,6 @@ impl LeaseAgent {
                 }
                 match self.acquire(expected_range_generation).await? {
                     Some(fencing_epoch) => {
-                        // As every lease that is read (R8).
-                        self.promoter
-                            .publisher
-                            .observe_holder(fencing_epoch, self.node_uuid);
                         let granted_until = Some(
                             round_started_ms
                                 .saturating_add_unsigned(duration_ms(self.config.lease_duration)?),
@@ -5266,18 +5185,18 @@ impl LeaseAgent {
     }
 
     async fn acquire(&self, expected_range_generation: u64) -> Result<Option<u64>, String> {
-        let lease_duration_ms = duration_ms(self.config.lease_duration)?;
         let response = self
-            .propose_lease("propose acquire", |env| {
-                MetadataCommand::AcquireRangeLease {
-                    env,
+            .bounded(
+                "propose acquire",
+                self.admin.propose(MetadataCommand::AcquireRangeLease {
+                    env: envelope(),
                     topic_uuid: self.topic_uuid,
                     range_uuid: self.range_uuid,
                     holder_node_uuid: self.node_uuid,
                     expected_range_generation,
-                    lease_duration_ms,
-                }
-            })
+                    lease_duration_ms: duration_ms(self.config.lease_duration)?,
+                }),
+            )
             .await?;
         Ok(match response.response {
             MetadataResponse::LeaseGranted { fencing_epoch } => Some(fencing_epoch),
@@ -5304,16 +5223,18 @@ impl LeaseAgent {
     }
 
     async fn renew(&self, fencing_epoch: u64) -> Result<bool, String> {
-        let lease_duration_ms = duration_ms(self.config.lease_duration)?;
         let response = self
-            .propose_lease("propose renew", |env| MetadataCommand::RenewRangeLease {
-                env,
-                topic_uuid: self.topic_uuid,
-                range_uuid: self.range_uuid,
-                holder_node_uuid: self.node_uuid,
-                expected_fencing_epoch: fencing_epoch,
-                lease_duration_ms,
-            })
+            .bounded(
+                "propose renew",
+                self.admin.propose(MetadataCommand::RenewRangeLease {
+                    env: envelope(),
+                    topic_uuid: self.topic_uuid,
+                    range_uuid: self.range_uuid,
+                    holder_node_uuid: self.node_uuid,
+                    expected_fencing_epoch: fencing_epoch,
+                    lease_duration_ms: duration_ms(self.config.lease_duration)?,
+                }),
+            )
             .await?;
         Ok(matches!(
             response.response,
@@ -7209,106 +7130,6 @@ mod tests {
         serving.abort();
     }
 
-    /// A tier whose range `holder` leases at epoch 4, and `node`'s client.
-    async fn leased_to(
-        holder: Uuid,
-        node: Uuid,
-    ) -> (AdminClient, Arc<ReleasingTier>, tokio::task::JoinHandle<()>) {
-        let tier = Arc::new(ReleasingTier {
-            level: vtop_meta::HOLDER_RELEASE_FEATURE_LEVEL,
-            holder,
-            epoch: 4,
-            proposals: std::sync::Mutex::new(Vec::new()),
-        });
-        let (mut clients, serving) = tls_admin(
-            Arc::clone(&tier),
-            vtop_meta::transport::AdminAuthorizer::permissive(),
-            &[&node.to_string()],
-        )
-        .await;
-        (clients.pop().unwrap(), tier, serving)
-    }
-
-    /// R8: an agent that finds a rival holding the range tells its publisher
-    /// who that is before the demotion that makes a following candidate serve
-    /// the rival's epoch, whether or not it held the range itself. In the
-    /// other order, or without it, the follower would take a write at that
-    /// epoch from any member of the replica set. It asks metadata for nothing.
-    #[tokio::test]
-    async fn a_waiting_agent_names_the_holder_before_it_serves_the_holders_epoch() {
-        let node = Uuid::from_u128(0xa1);
-        let rival = Uuid::from_u128(0xb2);
-        for (held, own_demotion) in [(None, None), (Some(3), Some(("demote", 3, None)))] {
-            let (admin, tier, serving) = leased_to(rival, node).await;
-            let publisher = Arc::new(Recorder::default());
-            let mut agent = LeaseAgent::new(
-                admin,
-                LeaseAgentConfig::default(),
-                node,
-                Uuid::from_u128(20),
-                Uuid::from_u128(21),
-                Arc::clone(&publisher) as Arc<dyn LeasePublisher>,
-                None,
-            )
-            .unwrap();
-            if let Some(fencing_epoch) = held {
-                agent.state = LeaseState::Held { fencing_epoch };
-            }
-            agent.step().await.unwrap();
-            let expected: Vec<_> = [("holder", 4, Some(rival))]
-                .into_iter()
-                .chain(own_demotion)
-                .chain([("demote", 4, None)])
-                .collect();
-            assert_eq!(
-                *publisher.calls.lock().unwrap(),
-                expected,
-                "after holding {held:?}"
-            );
-            assert!(tier.proposals.lock().unwrap().is_empty());
-            serving.abort();
-        }
-    }
-
-    /// R8, the same for a static follower, whose reader is the lease watcher:
-    /// on every poll the holder first, then the epoch.
-    #[tokio::test]
-    async fn a_lease_watcher_names_the_holder_before_it_serves_the_holders_epoch() {
-        let leader = Uuid::from_u128(0xb2);
-        let (admin, _tier, serving) = leased_to(leader, Uuid::from_u128(0xa1)).await;
-        let publisher = Arc::new(Recorder::default());
-        let watcher = crate::lease_watcher::LeaseWatcher::new(
-            admin,
-            Uuid::from_u128(20),
-            Uuid::from_u128(21),
-            crate::lease_watcher::LeaseWatcherConfig {
-                poll_interval: Duration::from_millis(10),
-                request_timeout: Duration::from_secs(5),
-            },
-            Arc::clone(&publisher) as Arc<dyn LeasePublisher>,
-            None,
-        )
-        .unwrap();
-        let (_shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-        let watching = tokio::spawn(watcher.run(shutdown_rx));
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while publisher.calls.lock().unwrap().len() < 4 {
-            assert!(
-                std::time::Instant::now() < until,
-                "the watcher published {:?}",
-                publisher.calls.lock().unwrap()
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        watching.abort();
-        let poll = [("holder", 4, Some(leader)), ("promote", 4, None)];
-        assert_eq!(
-            publisher.calls.lock().unwrap()[..4],
-            [poll, poll].concat()[..]
-        );
-        serving.abort();
-    }
-
     /// Metadata that answers a read of the lease or not, by the time since the
     /// test began, and keeps the time of each.
     struct FlakyMetadata {
@@ -7316,9 +7137,7 @@ mod tests {
         answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
         /// Whether a read made at this time gets no reply at all.
         hangs: fn(Duration) -> bool,
-        /// Every read, the looks among them.
         reads: std::sync::Mutex<Vec<Duration>>,
-        looks: std::sync::Mutex<Vec<Duration>>,
         proposals: std::sync::Mutex<Vec<Duration>>,
     }
 
@@ -7344,14 +7163,6 @@ mod tests {
             (self.answer)(now).ok_or_else(|| {
                 vtop_meta::transport::TransportError::Protocol("not enough for a quorum".to_owned())
             })
-        }
-        async fn look_at_range_lease(
-            &self,
-            topic: Uuid,
-            range: Uuid,
-        ) -> TransportResult<AdminReadRangeLeaseResponse> {
-            self.looks.lock().unwrap().push(self.began.elapsed());
-            self.read_range_lease(topic, range).await
         }
         async fn read_range_replica_set(
             &self,
@@ -7440,7 +7251,6 @@ mod tests {
             answer,
             hangs,
             reads: Default::default(),
-            looks: Default::default(),
             proposals: Default::default(),
         });
         let publisher = Arc::new(Recorder::default());
@@ -7521,9 +7331,18 @@ mod tests {
                 "{who:?}: and then as before: {gaps:?}"
             );
             assert_eq!(*publisher.suspended.lock().unwrap(), [4], "{who:?}");
-            let holders = publisher.calls.lock().unwrap();
-            let named = holders.iter().filter(|call| call.0 == "holder").count();
-            assert_eq!(named, 3, "{who:?}: every answer is published: {holders:?}");
+            let adopted = adopted(&publisher, who);
+            assert_eq!(adopted, [4; 3], "{who:?}: every answer is published");
+        }
+    }
+
+    /// The epochs whose writes `who` told its replica to take.
+    fn adopted(publisher: &Recorder, who: Reads) -> Vec<u64> {
+        if who == Reads::Watcher {
+            let promoted = publisher.promoted.lock().unwrap();
+            promoted.iter().map(|(epoch, _)| *epoch).collect()
+        } else {
+            publisher.demoted.lock().unwrap().clone()
         }
     }
 
@@ -7535,16 +7354,7 @@ mod tests {
         answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
     ) -> bool {
         let (_, publisher) = reads_in(time, who, answer).await;
-        let adopts = if who == Reads::Watcher {
-            "promote"
-        } else {
-            "demote"
-        };
-        let calls = publisher.calls.lock().unwrap();
-        calls.ends_with(&[
-            ("holder", 4, Some(Uuid::from_u128(0xb2))),
-            (adopts, 4, None),
-        ])
+        adopted(&publisher, who).last() == Some(&4)
     }
 
     /// A follower that starts while metadata does not answer has no grant yet,
@@ -7626,7 +7436,8 @@ mod tests {
             let (metadata, publisher) = run_for(POLL - TICK, Reads::Candidate, answer).await;
             assert_eq!(metadata.reads.lock().unwrap().len(), 2);
             assert!(metadata.proposals.lock().unwrap().is_empty());
-            assert!(publisher.calls.lock().unwrap().is_empty());
+            assert!(publisher.promoted.lock().unwrap().is_empty());
+            assert!(publisher.demoted.lock().unwrap().is_empty());
         }
     }
 
@@ -7674,123 +7485,6 @@ mod tests {
                 assert!(reads.len() <= 57, "{who:?}: {} reads", reads.len());
             }
         }
-    }
-
-    /// The reads after a short wait are looks, which the metadata client does
-    /// not count, and no other read is one: a client whose failures all went
-    /// uncounted would never slow down.
-    #[tokio::test(start_paused = true)]
-    async fn only_the_reads_after_a_short_wait_are_looks() {
-        for who in [Reads::Candidate, Reads::Watcher] {
-            let (metadata, _) = run_for(Duration::from_secs(9), who, |at| {
-                (at < POLL / 2).then(led_by_a_rival)
-            })
-            .await;
-            let reads = metadata.reads.lock().unwrap().clone();
-            // One with an answer, one that failed, and three looks.
-            assert!(reads.len() > 6, "{who:?}: {reads:?}");
-            assert_eq!(*metadata.looks.lock().unwrap(), reads[2..5], "{who:?}");
-        }
-    }
-
-    /// A metadata voter that does not lead, and knows of nobody who does.
-    struct NotTheLeader;
-
-    #[async_trait::async_trait]
-    impl vtop_meta::AdminHandler for NotTheLeader {
-        async fn status(&self) -> TransportResult<vtop_meta::AdminStatusResponse> {
-            Err(unused())
-        }
-        async fn propose(
-            &self,
-            _: MetadataCommand,
-        ) -> TransportResult<vtop_meta::AdminProposeResponse> {
-            Err(unused())
-        }
-        async fn init(
-            &self,
-            _: Vec<u64>,
-        ) -> TransportResult<vtop_meta::transport::AdminMembershipResponse> {
-            Err(unused())
-        }
-        async fn add_learner(
-            &self,
-            _: u64,
-        ) -> TransportResult<vtop_meta::transport::AdminMembershipResponse> {
-            Err(unused())
-        }
-        async fn change_membership(
-            &self,
-            _: Vec<u64>,
-            _: bool,
-        ) -> TransportResult<vtop_meta::transport::AdminMembershipResponse> {
-            Err(unused())
-        }
-        async fn read_range_lease(
-            &self,
-            _: vtop_meta::AdminReadRangeLeaseRequest,
-        ) -> TransportResult<AdminReadRangeLeaseResponse> {
-            Err(vtop_meta::transport::TransportError::NotLeader {
-                message: "not the metadata leader".to_owned(),
-                leader: None,
-            })
-        }
-        async fn read_segment_placement(
-            &self,
-            _: vtop_meta::transport::AdminReadSegmentPlacementRequest,
-        ) -> TransportResult<vtop_meta::transport::AdminReadSegmentPlacementResponse> {
-            Err(unused())
-        }
-    }
-
-    /// A look through the trait is a look in the real client: ten that nobody
-    /// serves bring no pause. Ten reads would, of 63 s together at the least.
-    #[tokio::test]
-    async fn the_real_client_does_not_count_a_look() {
-        let mut voters = Vec::new();
-        let mut serving = Vec::new();
-        for id in 1..=3 {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            voters.push(vtop_meta::AdminCandidate {
-                node_id: Some(vtop_meta::MetaNodeId(id)),
-                endpoint: listener.local_addr().unwrap(),
-                host: None,
-                server_name: String::new(),
-                plaintext: true,
-            });
-            let server = vtop_meta::AdminServer::plaintext(
-                Arc::new(NotTheLeader) as Arc<dyn vtop_meta::AdminHandler>,
-                vtop_meta::transport::AdminAuthorizer::permissive(),
-            )
-            .unwrap();
-            serving.push(tokio::spawn(async move { server.serve(listener).await }));
-        }
-        let pace = vtop_meta::transport::VoterPace {
-            longest_pause: Duration::from_secs(64),
-            pause_only_after: Duration::ZERO,
-            ..Default::default()
-        };
-        let client = AdminClient::plaintext(voters).unwrap().paced(pace);
-        let metadata: Arc<dyn LeaseMetadata> = Arc::new(client);
-        let looks = async {
-            for _ in 0..10 {
-                let looked = metadata
-                    .look_at_range_lease(Uuid::from_u128(20), Uuid::from_u128(21))
-                    .await;
-                assert!(
-                    matches!(
-                        looked,
-                        Err(vtop_meta::transport::TransportError::NotLeader { .. })
-                    ),
-                    "{looked:?}"
-                );
-            }
-        };
-        let done = tokio::time::timeout(Duration::from_secs(30), looks).await;
-        for task in serving {
-            task.abort();
-        }
-        assert!(done.is_ok(), "the client paused between looks");
     }
 
     /// A long outage must not turn every follower into a storm of reads: three
@@ -8053,10 +7747,8 @@ mod tests {
     }
 
     impl MetadataOf {
-        const NODE: Uuid = Uuid::from_u128(1);
         const TOPIC: Uuid = Uuid::from_u128(20);
         const RANGE: Uuid = Uuid::from_u128(21);
-        const LED: u64 = 7;
 
         /// A range nobody was granted yet, under feature level `level`.
         fn new(level: u32, nodes: &[Uuid]) -> Self {
@@ -8085,20 +7777,6 @@ mod tests {
                 env,
                 feature_level: level,
             });
-            metadata
-        }
-
-        /// A range at `epochs` epochs under feature level `level`, all held by
-        /// `NODE`. It established a promotion under `LED`, and reported nothing
-        /// for any other.
-        fn led_once(level: u32, epochs: u64) -> Self {
-            let metadata = Self::new(level, &[Self::NODE]);
-            for epoch in 1..=epochs {
-                metadata.grant(epoch, Self::NODE);
-                if epoch == Self::LED {
-                    metadata.establish(epoch, Self::NODE, 77);
-                }
-            }
             metadata
         }
 
@@ -8148,13 +7826,6 @@ mod tests {
                 .applied
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.state.lock().unwrap().apply(index, command)
-        }
-
-        fn chain(&self) -> Vec<vtop_meta::RangeTransitionRecord> {
-            self.state
-                .lock()
-                .unwrap()
-                .range_transitions(Self::TOPIC, Self::RANGE, 0, usize::MAX)
         }
     }
 
@@ -8214,77 +7885,6 @@ mod tests {
                 read_at_applied_index: 1,
             })
         }
-    }
-
-    /// #727: a candidate reads the whole chain in every round it verifies a
-    /// boundary in. After 20,000 epochs that is 79 pages, and 5 once metadata
-    /// folds the old ones, with the same floor and the same newest promotion.
-    #[tokio::test]
-    async fn the_floor_scan_of_a_long_refused_chain_stays_short() {
-        const EPOCHS: u64 = 20_000;
-        async fn scan(level: u32) -> (Option<u64>, Option<EstablishedPromotion>, usize) {
-            let admin = Arc::new(MetadataOf::led_once(level, EPOCHS));
-            let source = AdminFloorSource {
-                admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
-                topic_uuid: MetadataOf::TOPIC,
-                range_uuid: MetadataOf::RANGE,
-                round: RoundClock::default(),
-                rpc_deadline: Duration::from_secs(60),
-                scan: std::sync::Mutex::new(None),
-            };
-            let floor = source.read(EPOCHS, None, &[]).await.unwrap();
-            let newest = source.newest_established(EPOCHS);
-            let pages = admin.pages.load(std::sync::atomic::Ordering::Relaxed);
-            (floor, newest, pages)
-        }
-
-        let folding = vtop_meta::TRANSITION_FOLDING_FEATURE_LEVEL;
-        let every = scan(folding - 1).await;
-        let folded = scan(folding).await;
-        let led = EstablishedPromotion {
-            epoch: MetadataOf::LED,
-            holder: MetadataOf::NODE,
-            attested: false,
-        };
-        assert_eq!(every, (Some(77), Some(led), 79));
-        assert_eq!(folded, (Some(77), Some(led), 5));
-    }
-
-    /// #727: a holder that reports a promotion after its epoch was folded into
-    /// a run is refused by metadata, whose chain stays as it was. The refusal
-    /// is an answer: the report is not sent again, and
-    /// `an_unrecorded_boundary_is_not_exposed` shows what follows from it.
-    #[tokio::test]
-    async fn a_promotion_reported_after_its_epoch_was_folded_is_refused_once() {
-        let admin = Arc::new(MetadataOf::led_once(
-            vtop_meta::TRANSITION_FOLDING_FEATURE_LEVEL,
-            2_000,
-        ));
-        let chain = admin.chain();
-        let reporter = AdminTransitionReporter {
-            admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
-            topic_uuid: MetadataOf::TOPIC,
-            range_uuid: MetadataOf::RANGE,
-            node_uuid: MetadataOf::NODE,
-            attempt_deadline: Duration::from_secs(5),
-        };
-        let reported = reporter
-            .report(
-                500,
-                outcome_with_an_unknown_answer(),
-                Uuid::from_u128(0x577),
-            )
-            .await;
-        assert!(
-            matches!(&reported, Err(ReportFailure::Refused(why))
-                if why.contains("takes no more reports")),
-            "{reported:?}"
-        );
-        assert_eq!(
-            admin.proposals.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert_eq!(admin.chain(), chain);
     }
 
     /// A floor source that records how many probes had run when it was read.
@@ -8355,9 +7955,6 @@ mod tests {
         rivals: std::sync::Mutex<Vec<Vec<Rival>>>,
         demoted: std::sync::Mutex<Vec<u64>>,
         suspended: std::sync::Mutex<Vec<u64>>,
-        /// Every call that changes what a follower takes writes under, in
-        /// order; the holder is named by `observe_holder` only.
-        calls: std::sync::Mutex<Vec<(&'static str, u64, Option<Uuid>)>>,
         /// Outcomes reported to metadata, in order; `refuse_reports` makes
         /// every report fail, the way an unreachable metadata plane would.
         reported: std::sync::Mutex<Vec<(u64, vtop_meta::PromotionOutcome)>>,
@@ -8365,12 +7962,6 @@ mod tests {
     }
 
     impl Recorder {
-        fn called(&self, what: &'static str, fencing_epoch: u64, holder: Option<Uuid>) {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((what, fencing_epoch, holder));
-        }
         fn last_reported(&self) -> Option<vtop_meta::PromotionOutcome> {
             self.reported
                 .lock()
@@ -8405,11 +7996,7 @@ mod tests {
     }
 
     impl LeasePublisher for Recorder {
-        fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
-            self.called("holder", fencing_epoch, Some(holder));
-        }
         fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
-            self.called("promote", fencing_epoch, None);
             self.rivals.lock().unwrap().push(rivals.to_vec());
             self.promoted
                 .lock()
@@ -8417,7 +8004,6 @@ mod tests {
                 .push((fencing_epoch, committed_offset));
         }
         fn demote(&self, fencing_epoch: u64) {
-            self.called("demote", fencing_epoch, None);
             self.demoted.lock().unwrap().push(fencing_epoch);
         }
         fn suspend(&self, fencing_epoch: u64) {
@@ -12374,24 +11960,18 @@ mod tests {
             }
             fn apply_append(
                 &self,
-                peer: Option<Uuid>,
                 request: &ReplicaAppendRequest,
             ) -> Result<ReplicaAppendResponse, Refusal> {
-                ReplicaPeerHandler::apply_append(self.inner.as_ref(), peer, request)
+                ReplicaPeerHandler::apply_append(self.inner.as_ref(), request)
             }
             fn apply_append_batch(
                 &self,
-                peer: Option<Uuid>,
                 requests: &[ReplicaAppendRequest],
             ) -> Result<ReplicaAppendResponse, Refusal> {
-                ReplicaPeerHandler::apply_append_batch(self.inner.as_ref(), peer, requests)
+                ReplicaPeerHandler::apply_append_batch(self.inner.as_ref(), requests)
             }
-            fn observe_hwm(
-                &self,
-                peer: Option<Uuid>,
-                update: &CommittedHwmUpdate,
-            ) -> Result<(), Refusal> {
-                let answer = ReplicaPeerHandler::observe_hwm(self.inner.as_ref(), peer, update);
+            fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), Refusal> {
+                let answer = ReplicaPeerHandler::observe_hwm(self.inner.as_ref(), update);
                 self.marks.lock().unwrap().push(match &answer {
                     Ok(()) => Ok(update.committed_high_watermark),
                     Err((_, message)) => Err(message.clone()),
@@ -12409,13 +11989,11 @@ mod tests {
             }
             fn fence(
                 &self,
-                peer: Option<Uuid>,
                 range: &RangeIdentity,
                 epoch: u64,
                 leader: &[vtop_broker::fencing_epochs::EpochStart],
             ) -> Result<ReplicaFenceResponse, Refusal> {
-                let answer =
-                    ReplicaPeerHandler::fence(self.inner.as_ref(), peer, range, epoch, leader);
+                let answer = ReplicaPeerHandler::fence(self.inner.as_ref(), range, epoch, leader);
                 self.fences.lock().unwrap().push(match &answer {
                     Ok(_) => Ok(epoch),
                     Err((_, message)) => Err(message.clone()),

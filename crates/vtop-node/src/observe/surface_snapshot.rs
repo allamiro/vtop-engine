@@ -141,16 +141,6 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
             Box::new(ServerCollector::new(Arc::new(ServerMetrics::new())).unwrap()),
         ),
         (
-            "ReplicaWriteRefusalCollector",
-            Box::new(
-                ReplicaWriteRefusalCollector::new(MetaFencingEpoch::new(0), &range()).unwrap(),
-            ),
-        ),
-        (
-            "ReplicaSetCollector",
-            Box::new(ReplicaSetCollector::new(Arc::default(), &range()).unwrap()),
-        ),
-        (
             "PromotionRefusalCollector",
             Box::new(PromotionRefusalCollector::new(Arc::default(), &range()).unwrap()),
         ),
@@ -186,10 +176,6 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
         (
             "ConnectionLimitCollector",
             Box::new(ConnectionLimitCollector::new(ConnectionLimits::default()).unwrap()),
-        ),
-        (
-            "VoterChangeCollector",
-            Box::new(VoterChangeCollector::new().unwrap()),
         ),
     ]
 }

@@ -59,6 +59,5 @@ pub use models::{
 pub use pg_store::PgStateStore;
 pub use sqlite_store::SqliteStateStore;
 pub use store::{
-    connect_state_store, connect_state_store_with_deadline, migrate_state_store, BatchVisitor,
-    CommittedPathVisitor, StateStore,
+    connect_state_store, connect_state_store_with_deadline, migrate_state_store, StateStore,
 };

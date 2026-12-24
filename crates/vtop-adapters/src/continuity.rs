@@ -31,7 +31,6 @@
 //! the adapters decide what to do about their cursors.
 
 use std::io::Read;
-use std::num::NonZeroU16;
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use vtop_core::types::ContentFingerprint;
@@ -116,86 +115,6 @@ impl Tail {
     /// The tail a marker ending at `end` records, if it records one.
     pub fn at(end: u64, fingerprint: Option<ContentFingerprint>) -> Option<Self> {
         fingerprint.map(|fingerprint| Self { end, fingerprint })
-    }
-}
-
-/// A [`ContentFingerprint`] as a cursor keeps it. The engine has a cursor for
-/// every file, and the digest as text is an allocation of its own (#736).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Page {
-    len: NonZeroU16,
-    sha256: [u8; 32],
-}
-
-impl Page {
-    /// `None` for a fingerprint no writer produces
-    /// ([`ContentFingerprint::is_plausible`]). Callers rely on the readers of
-    /// the ledger and of the markers, which drop those before they get here:
-    /// unknown is not the safe answer everywhere. If one did get here,
-    /// `DeleteCandidate::proves` would judge a file whose tail was dropped by
-    /// its inode and first page alone, and a file whose seed page was dropped
-    /// would be read on from its offset, where a mismatch has it read from
-    /// byte 0.
-    pub fn of(fingerprint: &ContentFingerprint) -> Option<Self> {
-        if !fingerprint.is_plausible() {
-            return None;
-        }
-        Some(Self {
-            len: NonZeroU16::new(u16::try_from(fingerprint.len).ok()?)?,
-            sha256: digest_of(&fingerprint.sha256)?,
-        })
-    }
-
-    /// The fingerprint as a marker records it.
-    pub fn fingerprint(&self) -> ContentFingerprint {
-        ContentFingerprint {
-            len: u64::from(self.len.get()),
-            sha256: hex::encode(self.sha256),
-        }
-    }
-}
-
-/// The 32 bytes of a SHA-256 written as hex.
-pub(crate) fn digest_of(text: &str) -> Option<[u8; 32]> {
-    let mut digest = [0u8; 32];
-    hex::decode_to_slice(text, &mut digest).ok()?;
-    Some(digest)
-}
-
-/// The two pages a cursor knows a file by: its first (#578), and the one that
-/// ends at a position in it (#620). Side by side because each `Option<Tail>`
-/// of its own would pad 34 bytes to 48.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Pages {
-    content: Option<Page>,
-    tail: Option<Page>,
-    /// Where `tail` ends; 0 without one.
-    tail_end: u64,
-}
-
-impl Pages {
-    pub fn new(content: Option<&ContentFingerprint>, tail: Option<&Tail>) -> Self {
-        let mut pages = Self::default();
-        pages.set_content(content);
-        pages.set_tail(tail);
-        pages
-    }
-
-    pub fn set_content(&mut self, content: Option<&ContentFingerprint>) {
-        self.content = content.and_then(Page::of);
-    }
-
-    pub fn set_tail(&mut self, tail: Option<&Tail>) {
-        self.tail = tail.and_then(|tail| Page::of(&tail.fingerprint));
-        self.tail_end = self.tail.and(tail).map_or(0, |tail| tail.end);
-    }
-
-    pub fn content(&self) -> Option<ContentFingerprint> {
-        self.content.as_ref().map(Page::fingerprint)
-    }
-
-    pub fn tail(&self) -> Option<Tail> {
-        Tail::at(self.tail_end, self.tail.as_ref().map(Page::fingerprint))
     }
 }
 
@@ -728,57 +647,6 @@ mod tests {
         let mut read = String::new();
         opened.read_to_string(&mut read).await.unwrap();
         assert_eq!(read, "line\n");
-    }
-
-    /// #736: what a cursor keeps of a fingerprint gives back the very one a
-    /// marker recorded, and one no writer produces is unknown.
-    #[test]
-    fn a_page_gives_back_the_fingerprint_it_was_made_of() {
-        let mut bytes = Vec::new();
-        for n in 0..10_000u32 {
-            bytes.extend_from_slice(&n.wrapping_mul(2_654_435_761).to_le_bytes());
-            let recorded = ContentFingerprint::of_tail(&bytes).unwrap();
-            let page = Page::of(&recorded).expect("a writer's fingerprint");
-            assert_eq!(page.fingerprint(), recorded);
-        }
-        let good = ContentFingerprint::of(b"one\n").unwrap();
-        for len in [1, ContentFingerprint::MAX_LEN as u64] {
-            let edge = ContentFingerprint {
-                len,
-                ..good.clone()
-            };
-            assert_eq!(Page::of(&edge).unwrap().fingerprint(), edge);
-        }
-        let with = |len, sha256: &str| ContentFingerprint {
-            len,
-            sha256: sha256.to_string(),
-        };
-        for bad in [
-            with(0, &good.sha256),
-            with(ContentFingerprint::MAX_LEN as u64 + 1, &good.sha256),
-            with(65_536 + 4, &good.sha256),
-            with(4, &good.sha256.to_uppercase()),
-            with(4, &good.sha256[..62]),
-            with(4, &"g".repeat(64)),
-        ] {
-            assert!(!bad.is_plausible());
-            assert_eq!(Page::of(&bad), None, "{bad:?}");
-        }
-    }
-
-    /// Each page is kept, or not, whatever the other is; a tail with its end.
-    #[test]
-    fn the_two_pages_are_kept_apart() {
-        let first = ContentFingerprint::of(b"first");
-        let tail = Tail::at(90, ContentFingerprint::of(b"tail"));
-        for content in [None, first] {
-            for tail in [None, tail.clone()] {
-                let mut pages = Pages::new(content.as_ref(), tail.as_ref());
-                assert_eq!((pages.content(), pages.tail()), (content.clone(), tail));
-                pages.set_tail(None);
-                assert_eq!(pages, Pages::new(content.as_ref(), None));
-            }
-        }
     }
 
     fn seen(inode: Option<u64>, size: u64) -> Option<Observed> {
@@ -1369,9 +1237,10 @@ mod tests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedFile {
     pub inode: u64,
-    /// The first page, and the one ending at the committed point (#620),
-    /// where the marker recorded them.
-    pub pages: Pages,
+    pub content: Option<ContentFingerprint>,
+    /// The bytes ending at the committed point (#620), where the marker
+    /// recorded them.
+    pub tail: Option<Tail>,
 }
 
 impl ConfirmedFile {
@@ -1382,7 +1251,8 @@ impl ConfirmedFile {
     ) -> Option<Self> {
         inode.map(|inode| Self {
             inode,
-            pages: Pages::new(content, tail.as_ref()),
+            content: content.cloned(),
+            tail,
         })
     }
 
@@ -1409,19 +1279,18 @@ impl ConfirmedFile {
         tail: Option<&Tail>,
         min_len: u64,
     ) -> bool {
-        let (Some(mine), Some(theirs)) = (self.pages.content(), content) else {
+        let (Some(mine), Some(theirs)) = (self.content.as_ref(), content) else {
             return false;
         };
         if inode != Some(self.inode) {
             return false;
         }
-        let my_tail = self.pages.tail();
-        let tails: Vec<&Tail> = my_tail.iter().chain(tail).collect();
+        let tails: Vec<&Tail> = self.tail.iter().chain(tail).collect();
         proves_at_path(
             path,
             &Identity {
                 inode: self.inode,
-                contents: &[&mine, theirs],
+                contents: &[mine, theirs],
                 tails: &tails,
                 min_len: min_len.max(committed_byte),
             },
@@ -1447,8 +1316,10 @@ mod confirmed_file_tests {
         let path = f.path();
         let inode = std::fs::metadata(path).unwrap().ino();
         let fp = |b: &[u8]| ContentFingerprint::of(b);
-        let confirmed = |content: Option<ContentFingerprint>, tail: Option<Tail>| {
-            ConfirmedFile::of(Some(inode), content.as_ref(), tail).unwrap()
+        let confirmed = |content: Option<ContentFingerprint>, tail: Option<Tail>| ConfirmedFile {
+            inode,
+            content,
+            tail,
         };
         let newer = fp(&bytes[..21]);
         let good = confirmed(fp(&bytes[..60]), Tail::at(60, fp(&bytes[..60])));

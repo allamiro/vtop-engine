@@ -281,7 +281,7 @@ const EPOCH_JOURNAL_REMINDER: Duration = Duration::from_secs(300);
 /// the newer, so it must not write once the file is taken over. The new one
 /// has to know whether the file was left whole, or it writes it anew.
 struct EpochJournalHandle {
-    /// Held for the length of a write, and of the open.
+    /// Held for the length of a write.
     taken_over: Mutex<bool>,
     whole: AtomicBool,
 }
@@ -291,25 +291,11 @@ static OPEN_EPOCH_JOURNALS: Mutex<BTreeMap<PathBuf, Arc<EpochJournalHandle>>> =
     Mutex::new(BTreeMap::new());
 
 impl ProducerEpochJournal {
-    /// Open the journal at `path` for a replica of this process. The handle
-    /// that held it before writes no more.
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
         let handle = Arc::new(EpochJournalHandle {
             taken_over: Mutex::new(false),
             whole: AtomicBool::new(false),
         });
-        // Held until the file is recovered, so opens of one path that overlap
-        // queue behind each other and behind a write under way. It cannot
-        // deadlock. This one is free: nobody else has the handle yet. The
-        // registry is locked for the insert only, and nobody waits for a
-        // handle while holding it. The one lock waited for with this one held
-        // is the previous handle's, and every wait goes to an older handle: a
-        // writer holds its own and waits for none. An error or a panic below
-        // releases it, with the handle still not marked whole.
-        let _recovering = handle
-            .taken_over
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let previous = OPEN_EPOCH_JOURNALS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -321,11 +307,10 @@ impl ProducerEpochJournal {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             *taken_over = true;
-            // A panic in the middle of a write leaves nothing to rely on.
-            !previous.taken_over.is_poisoned() && previous.whole.load(Ordering::SeqCst)
+            previous.whole.load(Ordering::SeqCst)
         });
         let mut journal = Self::open_over(&Env::real(), path, left_whole)?;
-        journal.handle = Some(Arc::clone(&handle));
+        journal.handle = Some(handle);
         journal.set_whole(journal.whole);
         Ok(journal)
     }
@@ -971,25 +956,6 @@ pub struct MetaFencingEpoch {
     /// [`Self::published`]. Written while `state` is held, and never held
     /// across anything but the copy, so reading it cannot wait for an append.
     published: Arc<Mutex<(u64, bool)>>,
-    /// Replicated writes this view refused because the sender is not the
-    /// node metadata names as the lease holder at the write's epoch (R8).
-    /// Outside the mutex, so a scrape never waits on an append; shared by
-    /// every clone, so the count survives a candidate's role changes, which
-    /// rebuild the follower over the same view.
-    refused_not_holder: Arc<AtomicU64>,
-    /// Replicated writes refused because this view was inactive (#727).
-    /// Shared and outside the mutex for the same reasons.
-    refused_inactive: Arc<InactiveRefusals>,
-}
-
-/// See [`MetaFencingEpoch::writes_refused_view_inactive`].
-#[derive(Debug, Default)]
-struct InactiveRefusals {
-    total: AtomicU64,
-    /// Since the view was last active: the replica that refused, as its log
-    /// names it, and how many writes. Taken when the view is active again.
-    /// Locked after the view's state, never before it.
-    since_active: Mutex<Option<(String, u64)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1003,27 +969,6 @@ pub(crate) struct MetaLeaseState {
     /// that arrives before its matching grant still win when the grant is
     /// applied later.
     released_through: u64,
-    /// The node metadata named as holding the range's lease, and the epoch
-    /// it holds it at: the newest such observation (R8). Metadata mints a
-    /// fresh epoch for every grant and binds it to one holder
-    /// (`vtop_meta::state`, `acquire_range_lease` and `grant_range_lease`),
-    /// so an epoch names one writer, this node included. `None` until a lease
-    /// read publishes one, which a static epoch from configuration never does.
-    pub(crate) holder: Option<(u64, Uuid)>,
-    /// Whether the epoch and its holder come from reads of the range's lease
-    /// ([`MetaFencingEpoch::new_inactive`]) and not from the config. A
-    /// replica over such a view takes no write at an epoch whose holder it
-    /// has not read (R8).
-    pub(crate) reads_the_lease: bool,
-    /// Since when `lease_active` is false; `None` while it is true.
-    pub(crate) inactive_since: Option<Instant>,
-}
-
-impl MetaLeaseState {
-    fn deactivate(&mut self) {
-        self.lease_active = false;
-        self.inactive_since.get_or_insert_with(Instant::now);
-    }
 }
 
 impl MetaFencingEpoch {
@@ -1034,13 +979,8 @@ impl MetaFencingEpoch {
                 fencing_epoch: epoch,
                 lease_active: true,
                 released_through: 0,
-                holder: None,
-                reads_the_lease: false,
-                inactive_since: None,
             })),
             published: Arc::new(Mutex::new((epoch, true))),
-            refused_not_holder: Arc::default(),
-            refused_inactive: Arc::default(),
         }
     }
 
@@ -1052,23 +992,14 @@ impl MetaFencingEpoch {
     /// reports itself fenced. The first [`Self::set`] at `epoch` or above
     /// activates the view. (`epoch` is only a floor; a grant below it is
     /// stale by definition and stays ignored.)
-    ///
-    /// The holder comes with the authority: a replica over such a view takes no
-    /// write at an epoch until [`Self::observe_holder`] has named its holder
-    /// (R8).
     pub fn new_inactive(epoch: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(MetaLeaseState {
                 fencing_epoch: epoch,
                 lease_active: false,
                 released_through: 0,
-                holder: None,
-                reads_the_lease: true,
-                inactive_since: Some(Instant::now()),
             })),
             published: Arc::new(Mutex::new((epoch, false))),
-            refused_not_holder: Arc::default(),
-            refused_inactive: Arc::default(),
         }
     }
 
@@ -1143,47 +1074,16 @@ impl MetaFencingEpoch {
     /// so concurrent/retried observer callbacks cannot rewind fencing. A grant
     /// whose epoch was already released (possibly out of order) stays inactive.
     pub fn set(&self, epoch: u64) {
-        // Printed with the view free again: the log must not hold up an append.
-        if let Some((replica, line)) = self.activate(epoch) {
-            vtop_meta::transport::warn_rate_limited(
-                &format!("replica-view-active:{replica}"),
-                &line,
-            );
-        }
-    }
-
-    /// [`Self::set`]. When this makes a view active that refused writes while
-    /// it was not, returns the replica that refused them and what its log says
-    /// now: the end of what the refusals reported (#727).
-    fn activate(&self, epoch: u64) -> Option<(String, String)> {
-        let mut state = self.lock();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if epoch < state.fencing_epoch {
-            return None;
+            return;
         }
         state.fencing_epoch = epoch;
-        let ended = if epoch > state.released_through {
-            state.lease_active = true;
-            state.inactive_since.take()
-        } else {
-            state.deactivate();
-            None
-        };
+        state.lease_active = epoch > state.released_through;
         self.publish(&state);
-        let inactive_for = ended?.elapsed();
-        let (replica, refused) = self
-            .refused_inactive
-            .since_active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()?;
-        let line = format!(
-            "{replica}: its view of the range's lease is active again, at fencing epoch {epoch}, \
-             after {inactive_for:.1?}. It refused {refused} replicated write(s) in that time. \
-             If another node leads, that node sends it what it missed, with the next write at the \
-             latest. If `vtop_broker_follower_below_catch_up_horizon` is 1 there for this replica, \
-             it needs a rebuild instead (#727)"
-        );
-        Some((replica, line))
     }
 
     /// Locally suspend serving at `expected_epoch` WITHOUT recording a
@@ -1206,7 +1106,7 @@ impl MetaFencingEpoch {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.fencing_epoch == expected_epoch {
-            state.deactivate();
+            state.lease_active = false;
         }
         self.publish(&state);
     }
@@ -1230,72 +1130,12 @@ impl MetaFencingEpoch {
             state.released_through = expected_epoch;
         }
         if state.fencing_epoch == expected_epoch {
-            state.deactivate();
+            state.lease_active = false;
         } else if expected_epoch > state.fencing_epoch {
             state.fencing_epoch = expected_epoch;
-            state.deactivate();
+            state.lease_active = false;
         }
         self.publish(&state);
-    }
-
-    /// Record that metadata names `holder` as holding the range's lease at
-    /// `epoch` (R8), so a follower can refuse a replicated write at that
-    /// epoch from any other node.
-    ///
-    /// Publish it BEFORE the grant ([`Self::set`]) that makes `epoch` the one
-    /// this view serves. In that order no moment exists in which the view
-    /// serves an epoch whose holder it has been told and not recorded; and a
-    /// write at the previous epoch that arrives in between is refused as
-    /// superseded, because metadata has already granted a newer one.
-    ///
-    /// Record this node's own leases too: a candidate follows again at the
-    /// epoch it held, and there too only the holder may write, so nobody.
-    ///
-    /// Monotonic like the epoch: an observation for an epoch below the
-    /// view's, or below the holder already recorded, is stale and ignored.
-    pub fn observe_holder(&self, epoch: u64, holder: Uuid) {
-        let mut state = self.lock();
-        if epoch < state.fencing_epoch || state.holder.is_some_and(|(seen, _)| epoch < seen) {
-            return;
-        }
-        state.holder = Some((epoch, holder));
-    }
-
-    /// The lease holder [`Self::observe_holder`] last recorded, with its
-    /// epoch; `None` if none was.
-    pub fn holder(&self) -> Option<(u64, Uuid)> {
-        self.lock().holder
-    }
-
-    /// How many replicated writes were refused because their sender is not
-    /// the node metadata names as the lease holder at their epoch (R8).
-    pub fn writes_refused_not_holder(&self) -> u64 {
-        self.refused_not_holder.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn count_refused_not_holder(&self) {
-        self.refused_not_holder.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// How many replicated writes were refused at the epoch they name because
-    /// this view was inactive (#727): the lease had been released, or metadata
-    /// could not be read, so nobody could say that the epoch is still current.
-    pub fn writes_refused_view_inactive(&self) -> u64 {
-        self.refused_inactive.total.load(Ordering::Relaxed)
-    }
-
-    /// Count one of [`Self::writes_refused_view_inactive`], refused by
-    /// `replica`. Called with the view held, so that the refusal falls into the
-    /// inactive time it is reported with.
-    pub(crate) fn count_refused_view_inactive(&self, replica: String) {
-        self.refused_inactive.total.fetch_add(1, Ordering::Relaxed);
-        let mut since_active = self
-            .refused_inactive
-            .since_active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let refused = since_active.as_ref().map_or(0, |(_, refused)| *refused);
-        *since_active = Some((replica, refused + 1));
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, MetaLeaseState> {
@@ -4966,41 +4806,6 @@ mod tests {
         );
     }
 
-    /// A view that refused writes while it was inactive says when that is over,
-    /// once, and how many it refused (#727). One that refused none says
-    /// nothing: every read of the lease sets the view.
-    #[test]
-    fn a_view_says_that_it_is_active_again_only_after_it_refused_a_write() {
-        let lease = MetaFencingEpoch::new(5);
-        let refuse = || lease.count_refused_view_inactive("replica 7".to_owned());
-        assert_eq!(lease.activate(5), None, "it was active");
-        lease.suspend(5);
-        assert_eq!(lease.activate(5), None, "it refused nothing");
-
-        lease.suspend(5);
-        refuse();
-        lease.suspend(5);
-        refuse();
-        assert_eq!(lease.activate(4), None, "a stale grant changes nothing");
-        let (replica, line) = lease.activate(5).expect("two writes were refused");
-        assert_eq!(replica, "replica 7");
-        for part in [
-            "replica 7: ",
-            "active again, at fencing epoch 5",
-            "refused 2 ",
-        ] {
-            assert!(line.contains(part), "{part}: {line}");
-        }
-        assert_eq!(lease.activate(5), None, "said once");
-        assert_eq!(lease.writes_refused_view_inactive(), 2, "the total stays");
-
-        // An ended lease is not active again before a newer grant.
-        lease.clear_lease(5);
-        refuse();
-        assert_eq!(lease.activate(5), None, "a released epoch stays finished");
-        assert!(lease.activate(6).is_some());
-    }
-
     struct TestAuthorizer {
         leaf_der: Vec<u8>,
         principal_id: Uuid,
@@ -5528,94 +5333,6 @@ mod tests {
         let reopened = ProducerEpochJournal::open(&path).unwrap();
         assert_eq!(reopened.current(first), Some(2));
         assert_eq!(reopened.current(second), Some(5));
-    }
-
-    /// Opens of one path that overlap wait for the write under way and for
-    /// each other (#727). Before, the third open waited only for the second,
-    /// which was itself still waiting, and read the file without the epoch
-    /// the first was just taking.
-    #[test]
-    fn overlapping_opens_wait_for_a_write_and_for_each_other() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("epochs");
-        let (first, second) = (Uuid::from_u128(41), Uuid::from_u128(42));
-        let newest = || Arc::clone(&OPEN_EPOCH_JOURNALS.lock().unwrap()[&path]);
-        let mut writer = ProducerEpochJournal::open(&path).unwrap();
-        writer.accept(first, 1).unwrap();
-        let handle = newest();
-        // As `accept` holds it for the length of its write.
-        let writing = handle.taken_over.lock().unwrap();
-        let (done, opened) = std::sync::mpsc::channel();
-        let (waited, mut journals) = std::thread::scope(|scope| {
-            for _ in 0..2 {
-                let (before, done, path) = (newest(), done.clone(), &path);
-                scope.spawn(move || drop(done.send(ProducerEpochJournal::open(path).unwrap())));
-                while Arc::ptr_eq(&before, &newest()) {
-                    std::thread::yield_now();
-                }
-            }
-            let early = opened.recv_timeout(Duration::from_millis(500)).ok();
-            let waited = early.is_none();
-            writer.append(second, 5).unwrap();
-            drop(writing);
-            let mut journals = Vec::from_iter(early);
-            while journals.len() < 2 {
-                journals.push(opened.recv_timeout(Duration::from_secs(30)).unwrap());
-            }
-            (waited, journals)
-        });
-        let last = newest();
-        journals.sort_by_key(|journal| Arc::ptr_eq(journal.handle.as_ref().unwrap(), &last));
-        let [older, newer] = journals.as_mut_slice() else {
-            panic!("two opens");
-        };
-        assert_eq!(newer.current(second), Some(5), "an accepted epoch is lost");
-        assert!(waited, "an open did not wait for the write under way");
-        assert!(matches!(
-            older.accept(first, 2),
-            Err(BrokerError::Io { .. })
-        ));
-        newer.accept(first, 3).unwrap();
-        let reopened = ProducerEpochJournal::open(&path).unwrap();
-        assert_eq!(reopened.current(first), Some(3));
-        assert_eq!(reopened.current(second), Some(5));
-    }
-
-    /// An open that failed, and a holder that panicked, leave the next open
-    /// neither blocked nor taking the file for whole (#727).
-    #[test]
-    fn an_open_that_failed_or_a_panic_does_not_block_or_mislead_the_next() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("epochs");
-        let producer = Uuid::from_u128(43);
-        let newest = || Arc::clone(&OPEN_EPOCH_JOURNALS.lock().unwrap()[&path]);
-        let mut journal = ProducerEpochJournal::open(&path).unwrap();
-        journal.accept(producer, 1).unwrap();
-        let good = std::fs::read(&path).unwrap();
-        std::fs::write(&path, vec![0xFF; good.len()]).unwrap();
-        assert!(ProducerEpochJournal::open(&path).is_err());
-        let failed = newest();
-        assert!(!failed.whole.load(Ordering::SeqCst));
-        assert!(failed.taken_over.try_lock().is_ok());
-
-        std::fs::write(&path, &good).unwrap();
-        let journal = ProducerEpochJournal::open(&path).unwrap();
-        assert_eq!(journal.current(producer), Some(1));
-        let panicked = newest();
-        assert!(panicked.whole.load(Ordering::SeqCst));
-        std::thread::scope(|scope| {
-            let holder = scope.spawn(|| {
-                let _writing = panicked.taken_over.lock().unwrap();
-                panic!("in the middle of a write");
-            });
-            assert!(holder.join().is_err());
-        });
-        // The file cannot be written anew now, so an open that tries it shows.
-        let scratch = dir.path().join("epochs.rewrite");
-        std::fs::create_dir(&scratch).unwrap();
-        let journal = ProducerEpochJournal::open(&path).unwrap();
-        assert_eq!(journal.current(producer), Some(1));
-        assert!(!journal.whole, "it did not try to write the file anew");
     }
 
     /// The real-file form of #727: four bytes of an unfinished entry after a

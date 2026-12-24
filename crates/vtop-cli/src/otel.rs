@@ -53,7 +53,6 @@ mod tests {
     use opentelemetry::trace::{SpanId, Status};
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tracing_subscriber::layer::SubscriberExt;
@@ -95,108 +94,25 @@ mod tests {
         tracing::subscriber::set_default(subscriber)
     }
 
-    /// Counts the engine's spans that are open, as the binary's export does
-    /// for its final flush, which waits for them. Added outside the export's
-    /// layer, so a span is exported before it is counted closed.
-    #[derive(Clone, Default)]
-    struct OpenSpans {
-        open: Arc<AtomicUsize>,
-        /// How long the ledger's thread keeps each span it is done with.
-        ledger_holds: Duration,
-        /// How often it did.
-        held: Arc<AtomicUsize>,
-    }
-
-    impl<S: tracing::Subscriber> Layer<S> for OpenSpans {
-        fn on_new_span(
-            &self,
-            _: &tracing::span::Attributes<'_>,
-            _: &tracing::span::Id,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            self.open.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn on_exit(&self, _: &tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
-            // SQLite's worker answers a command first, then leaves the span the
-            // command came with, then drops its handle: a stop here is a stop
-            // between the answer and the drop.
-            let ledger = std::thread::current()
-                .name()
-                .is_some_and(|name| name.starts_with("sqlx-sqlite-worker"));
-            if ledger && !self.ledger_holds.is_zero() {
-                self.held.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(self.ledger_holds);
-            }
-        }
-
-        fn on_close(&self, _: tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
-            self.open.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    /// What [`capture`]'s exporter holds, read by [`finished`].
-    struct Captured {
-        exporter: InMemorySpanExporter,
-        spans: OpenSpans,
-    }
-
     /// The binary's layer over an in-memory exporter, as this thread's
     /// subscriber. Thread-local, so tests running beside this one neither
     /// see these spans nor add to them.
     fn capture() -> (
         SdkTracerProvider,
-        Captured,
-        tracing::subscriber::DefaultGuard,
-    ) {
-        capture_while_the_ledger_holds(Duration::ZERO)
-    }
-
-    fn capture_while_the_ledger_holds(
-        ledger_holds: Duration,
-    ) -> (
-        SdkTracerProvider,
-        Captured,
+        InMemorySpanExporter,
         tracing::subscriber::DefaultGuard,
     ) {
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
             .build();
-        let spans = OpenSpans {
-            ledger_holds,
-            ..OpenSpans::default()
-        };
-        let guard = subscribe(
-            tracing_subscriber::registry()
-                .with(otel::layer(&provider))
-                .with(
-                    spans
-                        .clone()
-                        .with_filter(tracing_subscriber::filter::filter_fn(otel::exported)),
-                ),
-        );
-        (provider, Captured { exporter, spans }, guard)
+        let guard = subscribe(tracing_subscriber::registry().with(otel::layer(&provider)));
+        (provider, exporter, guard)
     }
 
-    /// The exported spans, once every span has closed. A span is exported when
-    /// its last handle drops, and SQLite's worker thread still holds one for a
-    /// moment after it has answered the batch's last ledger write.
-    fn finished(provider: &SdkTracerProvider, captured: &Captured) -> Vec<SpanData> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let open = captured.spans.open.load(Ordering::SeqCst);
-            if open == 0 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{open} spans are still open 30 s after the work"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+    fn finished(provider: &SdkTracerProvider, exporter: &InMemorySpanExporter) -> Vec<SpanData> {
         provider.force_flush().unwrap();
-        let mut spans = captured.exporter.get_finished_spans().unwrap();
+        let mut spans = exporter.get_finished_spans().unwrap();
         spans.sort_by_key(|s| s.start_time);
         spans
     }
@@ -502,25 +418,6 @@ mod tests {
             "a failed batch never commits"
         );
         assert_nothing_leaked(&spans);
-    }
-
-    /// The batch span is read after SQLite's worker has let go of it, however
-    /// long that takes: without the wait in [`finished`] it is missing here.
-    #[tokio::test]
-    async fn a_batch_span_the_ledgers_thread_still_holds_is_waited_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut engine = engine(dir.path(), "mock_fail").await;
-        let (provider, captured, guard) =
-            capture_while_the_ledger_holds(Duration::from_millis(200));
-        let outcomes = engine.process_once(SourceType::File).await.unwrap();
-        drop(guard);
-        assert!(!outcomes[0].committed);
-        let spans = finished(&provider, &captured);
-        assert!(
-            captured.spans.held.load(Ordering::SeqCst) > 0,
-            "the ledger's thread was never handed a span: this test shows nothing"
-        );
-        assert_eq!(named(&spans, "batch").len(), 1);
     }
 
     /// Recovery is a trace with a span per row it decides on, and scrub a

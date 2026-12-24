@@ -241,7 +241,6 @@ impl World {
             self.metas[node] = MetaFencingEpoch::new_inactive(0);
             let opened = self.follow(node);
             if let (Ok(follower), Some(grant)) = (&opened, self.chain.last()) {
-                self.metas[node].observe_holder(grant.epoch_to, grant.holder_to);
                 follower.adopt_fencing_epoch(grant.epoch_to);
                 self.metas[node].set(grant.epoch_to);
             }
@@ -332,7 +331,6 @@ impl World {
             let Some(follower) = self.up(node) else {
                 continue;
             };
-            self.metas[node].observe_holder(epoch, node_id(candidate));
             if node != candidate {
                 follower.adopt_fencing_epoch(epoch);
             }

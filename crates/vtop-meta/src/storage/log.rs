@@ -52,7 +52,7 @@ const ENTRY_KIND_BLANK: u8 = 3;
 /// Commands are small; membership lists are bounded. Half a mebibyte leaves
 /// generous headroom while keeping a hostile frame length harmless.
 const MAX_ENTRY_PAYLOAD_BYTES: usize = 512 * 1024;
-pub(crate) const MAX_MEMBERSHIP_NODES: usize = 1024;
+const MAX_MEMBERSHIP_NODES: usize = 1024;
 const MAX_LEARNER_ADDR_BYTES: usize = 256;
 
 /// Chunk rotation threshold in production.
@@ -226,34 +226,21 @@ pub struct MetaLogEntry {
     pub payload: MetaLogPayload,
 }
 
-fn bounded_payload(payload: Vec<u8>) -> Result<Vec<u8>, CodecError> {
-    if payload.len() > MAX_ENTRY_PAYLOAD_BYTES {
-        return Err(CodecError::BoundExceeded {
-            what: "log entry payload",
-            actual: payload.len(),
-            maximum: MAX_ENTRY_PAYLOAD_BYTES,
-        });
-    }
-    Ok(payload)
-}
-
-/// Whether [`MetaLogEntry::encode_frame`] can write `command`.
-///
-/// Asked before a command is proposed: an encode error inside the append is
-/// reported to Raft as a failed disk write, which stops the leader's engine
-/// over a request it should have refused (review of #1014).
-pub(crate) fn check_command_fits(command: &MetadataCommand) -> Result<(), CodecError> {
-    bounded_payload(command.encode()?).map(drop)
-}
-
 impl MetaLogEntry {
     /// Encode the durable frame for this entry, checksum included.
     pub fn encode_frame(&self) -> Result<Vec<u8>, CodecError> {
-        let payload = bounded_payload(match &self.payload {
+        let payload = match &self.payload {
             MetaLogPayload::Normal(command) => command.encode()?,
             MetaLogPayload::Membership(membership) => membership.encode()?,
             MetaLogPayload::Blank => Vec::new(),
-        })?;
+        };
+        if payload.len() > MAX_ENTRY_PAYLOAD_BYTES {
+            return Err(CodecError::BoundExceeded {
+                what: "log entry payload",
+                actual: payload.len(),
+                maximum: MAX_ENTRY_PAYLOAD_BYTES,
+            });
+        }
         let frame_len = (FRAME_FIXED_BODY_BYTES + payload.len()) as u32;
         let mut out = Vec::with_capacity(FRAME_PREFIX_BYTES + frame_len as usize);
         out.extend_from_slice(ENTRY_MAGIC);
@@ -918,9 +905,8 @@ impl MetaLog {
                 .get(position + run)
                 .filter(|next| next.chunk_first_index == chunk_first_index)
                 .map_or(chunk.len, |next| next.offset);
-            let requested = &self.entries[position..position + run];
-            let bytes = self.read_span(&chunk.path, requested, span_end)?;
-            for location in requested {
+            let bytes = self.read_span(&chunk.path, span_start, span_end)?;
+            for location in &self.entries[position..position + run] {
                 out.push(decode_located(
                     &chunk.path,
                     &bytes,
@@ -933,49 +919,25 @@ impl MetaLog {
         Ok(out)
     }
 
-    /// The bytes of the chunk at `path` from the first of `requested` to
-    /// `end`, where the last of them ends. A file that ends sooner lost bytes
-    /// this log acknowledged: corruption, reported at the first entry that
-    /// can no longer be read.
-    fn read_span(
-        &self,
-        path: &Path,
-        requested: &[EntryLocation],
-        end: u64,
-    ) -> MetaStoreResult<Vec<u8>> {
-        let start = requested[0].offset;
-        // Offsets only grow within a chunk, and no chunk is shorter than its
-        // last entry, so this is a broken index and not a broken file.
-        debug_assert!(start < end, "the span [{start}, {end}) of {path:?}");
-        let mut bytes = vec![0_u8; (end - start) as usize];
-        let mut file = self
+    /// The bytes `[start, end)` of the chunk at `path`. A file that ends
+    /// before `end` lost bytes this log acknowledged: corruption, as it was
+    /// when a whole-chunk read came back short.
+    fn read_span(&self, path: &Path, start: u64, end: u64) -> MetaStoreResult<Vec<u8>> {
+        let mut bytes = vec![0_u8; end.saturating_sub(start) as usize];
+        let read = self
             .env
             .storage
             .open(path, OpenMode::Read)
-            .map_err(|source| io_error(path, source))?;
-        let read = file
-            .seek(SeekFrom::Start(start))
-            .and_then(|_| file.read_exact(&mut bytes));
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut bytes)
+            });
         match read {
             Ok(()) => Ok(bytes),
-            Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
-                let held = file.len().map_err(|source| io_error(path, source))?;
-                // Every entry before the last one that starts within the file
-                // is whole; that one, or the first if none does, is not.
-                let lost = requested
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.offset <= held)
-                    .unwrap_or(&requested[0]);
-                Err(corrupt(
-                    path,
-                    format!(
-                        "entry {} at byte {} is cut short: the file ends at byte {held}, and \
-                         the entries read reach byte {end}",
-                        lost.index, lost.offset
-                    ),
-                ))
-            }
+            Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => Err(corrupt(
+                path,
+                format!("the chunk ends before byte {end}, which its entries reach"),
+            )),
             Err(source) => Err(io_error(path, source)),
         }
     }

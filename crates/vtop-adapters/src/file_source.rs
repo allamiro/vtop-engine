@@ -14,14 +14,13 @@ use crate::continuity::{self, Discontinuity, Observed};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use vtop_core::checksum::{PrefixChain, PREFIX_BLOCK};
+use vtop_core::checksum::PrefixChain;
 use vtop_core::errors::VtopError;
 use vtop_core::types::{
     ContentFingerprint, PrefixDigest, ProgressMarker, SourceType, TelemetryFormat,
@@ -50,8 +49,20 @@ struct FileCursor {
     seen: Option<FileIdentity>,
     /// Which generation of the file each handed-out range was read in.
     generations: continuity::Generations,
-    /// What few cursors have; `None` when this one has none of it.
-    rare: Option<Box<Rare>>,
+    /// `(inode, read_byte)` recorded when a replay rewound this cursor: which
+    /// file the rewound position belongs to, valid only while `read_byte` is
+    /// still where the rewind put it (a later read supersedes it with `seen`).
+    rewound_for: Option<(u64, u64)>,
+    /// A committed range that covers the whole file, waiting out the quiet
+    /// period before `delete_after_commit` may remove it (#619).
+    delete_candidate: Option<DeleteCandidate>,
+    /// The file this cursor last saw has been taken over by another path's
+    /// cursor (#748): it was renamed there, and is read there from this
+    /// cursor's committed point. This cursor's committed point for it is no
+    /// longer the newest, so it is not offered again
+    /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
+    /// another file.
+    handed_on: bool,
     /// The digest of every byte of the cursor's file below a position (#748),
     /// which its reads carry on and record in their end markers: what proves
     /// a `copytruncate` copy of the file holds exactly what was archived.
@@ -61,72 +72,6 @@ struct FileCursor {
     /// (#736); taken when the path is read, or found gone. Boxed: a cursor
     /// with nothing waiting pays a pointer.
     waiting: Option<Box<Waiting>>,
-}
-
-/// What a cursor has only for a while, or never. Boxed, so that the cursor of
-/// every other file pays a pointer for it (#736).
-#[derive(Debug, Clone, Default)]
-struct Rare {
-    /// `(inode, read_byte)` recorded when a replay rewound this cursor: which
-    /// file the rewound position belongs to, valid only while `read_byte` is
-    /// still where the rewind put it (a later read supersedes it with `seen`).
-    rewound_for: Option<(u64, u64)>,
-    /// A committed range that covers the whole file, waiting out the quiet
-    /// period before `delete_after_commit` may remove it (#619). Boxed again:
-    /// after an outage many cursors can be rewound at once.
-    delete_candidate: Option<Box<DeleteCandidate>>,
-    /// The file this cursor last saw has been taken over by another path's
-    /// cursor (#748): it was renamed there, and is read there from this
-    /// cursor's committed point. This cursor's committed point for it is no
-    /// longer the newest, so it is not offered again
-    /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
-    /// another file.
-    handed_on: bool,
-}
-
-impl FileCursor {
-    fn rewound_for(&self) -> Option<(u64, u64)> {
-        self.rare.as_ref()?.rewound_for
-    }
-
-    fn set_rewound_for(&mut self, rewound_for: Option<(u64, u64)>) {
-        self.set_rare(rewound_for.is_some(), |rare| rare.rewound_for = rewound_for);
-    }
-
-    fn delete_candidate(&self) -> Option<&DeleteCandidate> {
-        self.rare.as_ref()?.delete_candidate.as_deref()
-    }
-
-    fn delete_candidate_mut(&mut self) -> Option<&mut DeleteCandidate> {
-        self.rare.as_mut()?.delete_candidate.as_deref_mut()
-    }
-
-    fn set_delete_candidate(&mut self, candidate: Option<DeleteCandidate>) {
-        self.set_rare(candidate.is_some(), |rare| {
-            rare.delete_candidate = candidate.map(Box::new);
-        });
-    }
-
-    fn handed_on(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.handed_on)
-    }
-
-    fn set_handed_on(&mut self, handed_on: bool) {
-        self.set_rare(handed_on, |rare| rare.handed_on = handed_on);
-    }
-
-    /// Change [`Self::rare`]. The box is made only for something to keep in
-    /// it (`keeps`), and dropped with the last thing in it.
-    fn set_rare(&mut self, keeps: bool, change: impl FnOnce(&mut Rare)) {
-        if self.rare.is_none() && !keeps {
-            return;
-        }
-        let rare = self.rare.get_or_insert_default();
-        change(rare);
-        if rare.rewound_for.is_none() && rare.delete_candidate.is_none() && !rare.handed_on {
-            self.rare = None;
-        }
-    }
 }
 
 /// The file a pass found at a path, kept for one it left unread (#736) to
@@ -144,15 +89,11 @@ pub(crate) struct Waiting {
 
 impl Waiting {
     pub(crate) fn of(md: &std::fs::Metadata) -> Self {
-        Self::known(dev_ino(md), md.len())
-    }
-
-    fn known(id: Option<(u64, u64)>, size: u64) -> Self {
-        let (dev, inode) = id.unwrap_or_default();
+        let (dev, inode) = dev_ino(md).unwrap_or_default();
         Self {
             dev,
             inode,
-            size,
+            size: md.len(),
             pass: 0,
         }
     }
@@ -174,39 +115,7 @@ enum PrefixState {
     /// first read from `at` re-reads the bytes after the last whole block
     /// below it and, when they give that digest, carries the chain on from
     /// the row's chain value ([`PrefixChain::resume`]).
-    Seeded { at: u64, digest: SeededDigest },
-}
-
-/// The two digests of a [`PrefixDigest`], as [`continuity::Page`] keeps one:
-/// after a restart every cursor has them until its file is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SeededDigest {
-    chain: [u8; 32],
-    sha256: [u8; 32],
-}
-
-impl SeededDigest {
-    /// `None` for a digest this build could not have written
-    /// ([`PrefixDigest::is_plausible`]), another block size included: no
-    /// chain can be carried on from it.
-    fn of(digest: &PrefixDigest) -> Option<Self> {
-        if !digest.is_plausible() {
-            return None;
-        }
-        Some(Self {
-            chain: continuity::digest_of(&digest.chain)?,
-            sha256: continuity::digest_of(&digest.sha256)?,
-        })
-    }
-
-    /// The digest as the committed row recorded it.
-    fn recorded(&self) -> PrefixDigest {
-        PrefixDigest {
-            block: PREFIX_BLOCK,
-            chain: hex::encode(self.chain),
-            sha256: hex::encode(self.sha256),
-        }
-    }
+    Seeded { at: u64, digest: PrefixDigest },
 }
 
 impl PrefixState {
@@ -262,9 +171,10 @@ impl PrefixState {
 struct DeleteCandidate {
     /// The identity the committed range was read from.
     inode: Option<u64>,
-    /// The first page, and the one ending at `end_byte` that the committed
-    /// range was read with (#620), which a legacy marker has none of.
-    pages: continuity::Pages,
+    content: Option<ContentFingerprint>,
+    /// The fingerprint of the bytes ending at `end_byte` the committed range
+    /// was read with (#620); `None` for a legacy marker.
+    tail: Option<ContentFingerprint>,
     /// Where the committed range ends: the file's whole length.
     end_byte: u64,
     /// The file's mtime when the candidate was recorded.
@@ -299,10 +209,12 @@ fn ctime_of(md: &std::fs::Metadata) -> Option<(i64, i64)> {
     }
 }
 
-/// The ctime a marker records (#619), as `mtime` is: `None` without one.
-fn ctime_at(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+/// A ctime as a marker records it (#619): RFC 3339 in UTC, up to nanosecond
+/// precision, the form `mtime` takes. `None` without one.
+fn ctime_text(md: &std::fs::Metadata) -> Option<String> {
     let (secs, nanos) = ctime_of(md)?;
-    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?)
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, u32::try_from(nanos).ok()?)?;
+    Some(at.to_rfc3339())
 }
 
 /// A marker's ctime as `(seconds, nanoseconds)`, to compare with
@@ -481,16 +393,16 @@ impl DeleteCandidate {
     /// on the inode and the length alone, and so deleted a same-inode,
     /// same-length rewrite unread.
     fn proves(&self, file: &std::fs::File) -> bool {
-        let (Some(inode), Some(content)) = (self.inode, self.pages.content()) else {
+        let (Some(inode), Some(content)) = (self.inode, self.content.as_ref()) else {
             return false;
         };
-        let tail = self.pages.tail();
+        let tail = continuity::Tail::at(self.end_byte, self.tail.clone());
         let tails: Vec<&continuity::Tail> = tail.iter().collect();
         continuity::proves(
             file,
             &continuity::Identity {
                 inode,
-                contents: &[&content],
+                contents: &[content],
                 tails: &tails,
                 min_len: self.end_byte,
             },
@@ -505,7 +417,7 @@ impl DeleteCandidate {
             return Compared::Kept(Kept::Gone);
         };
         let inode = inode_of(&md);
-        if self.inode.is_none() || self.pages.content().is_none() {
+        if self.inode.is_none() || self.content.is_none() {
             // A file still growing is simply not covered yet, which needs no
             // warning on every commit - a platform without inode numbers
             // would otherwise say "unprovable" for each one.
@@ -1053,8 +965,6 @@ pub struct FileSource {
     unfinished: std::collections::HashSet<String>,
     /// See [`Self::read_in_part`].
     read_in_part: std::collections::HashSet<String>,
-    /// See [`Self::take_at_end`].
-    at_end: std::collections::HashSet<String>,
     /// Windows a read could not rebuild as cut (a line crossed the recorded
     /// end, or the file was found replaced), for the engine to count
     /// ([`Self::take_refused_cuts`]).
@@ -1162,18 +1072,18 @@ impl Departed {
         // The read's own evidence first (the first page and the page below
         // where it stopped), else what the last commit confirmed against the
         // file at the path (the page below the committed point).
-        let (content, tail) = match (seen.pages.content(), seen.pages.tail()) {
-            (Some(content), Some(tail)) if tail.end >= committed => (content, tail),
+        let (content, tail) = match (&seen.content, &seen.tail) {
+            (Some(content), Some(tail)) if tail.end >= committed => (content.clone(), tail.clone()),
             _ => {
                 let confirmed = cursor
                     .confirmed_for
                     .as_ref()
                     .filter(|confirmed| confirmed.inode == inode)?;
                 (
-                    confirmed.pages.content()?,
+                    confirmed.content.clone()?,
                     confirmed
-                        .pages
-                        .tail()
+                        .tail
+                        .clone()
                         .filter(|tail| tail.end >= committed)?,
                 )
             }
@@ -1286,9 +1196,9 @@ impl ArchivedEnd {
 /// from the ledger (#748): what [`FileSource::recognise_rotated`] looks for
 /// a rotated file's archived end in.
 #[derive(Debug, Clone)]
-pub struct CommittedFile {
+pub struct CommittedFile<'a> {
     /// The path the file was archived under.
-    pub path: String,
+    pub path: &'a str,
     pub archived: ArchivedEnd,
     /// The length the committing batch saw the file at.
     pub observed_size: Option<u64>,
@@ -1297,108 +1207,6 @@ pub struct CommittedFile {
     /// renamed file's chain is carried on from. `None` for a row written
     /// before the field.
     pub prefix: Option<PrefixDigest>,
-}
-
-/// How many files with no seed of their own [`FileSource::wanted_rows`] tells
-/// apart by their first page. With more, every row is wanted: each first page
-/// is up to 4 KiB, and is hashed once for each length a row's first page has.
-const MAX_TOLD_APART: usize = 64;
-
-/// The committed rows a restart needs to recognise the files that were
-/// renamed or copied while the engine was stopped (#736). There is a row for
-/// every file ever archived, and only the few that can be one of the new files
-/// are kept: [`FileSource::wanted_rows`] says what to look for,
-/// [`Self::keep`] picks the rows as they are read, and
-/// [`FileSource::recognise`] decides on them.
-///
-/// The files can change in between. A row left out could then be one that
-/// counts: the only one that proves a file, or the second that forbids to
-/// choose. So nothing is decided on rows that were not picked for the file as
-/// it is by then: [`FileSource::recognise`] asks for every row instead.
-#[derive(Debug, Default)]
-pub struct WantedRows {
-    /// Every row, whatever it says.
-    every: bool,
-    /// The inodes of the new files: what a renamed file is found by.
-    inodes: std::collections::HashSet<u64>,
-    /// The first page of each new file: what a copy is found by.
-    heads: Vec<Vec<u8>>,
-    /// The digest of the first bytes of each of `heads` that has as many, by
-    /// their number. Few rows differ in it, and there is a row a file.
-    digests: HashMap<u64, Vec<String>>,
-    /// The paths left to look at for a copy; `None` before any was.
-    left: Option<std::collections::HashSet<String>>,
-    /// The rows wanted, of those read.
-    kept: Vec<CommittedFile>,
-}
-
-impl WantedRows {
-    /// Every row, for the files at `left`.
-    fn every(left: Option<std::collections::HashSet<String>>) -> Self {
-        Self {
-            every: true,
-            left,
-            ..Self::default()
-        }
-    }
-
-    /// Take the rows that are wanted of `rows`, which are to be all there are
-    /// by the time [`FileSource::recognise`] decides.
-    pub fn keep(&mut self, rows: impl IntoIterator<Item = CommittedFile>) {
-        for row in rows {
-            if self.wants(&row) {
-                self.kept.push(row);
-            }
-        }
-    }
-
-    /// Whether to keep `row`. Looks at no file.
-    fn wants(&mut self, row: &CommittedFile) -> bool {
-        let archived = &row.archived;
-        if self.every || archived.inode.is_some_and(|i| self.inodes.contains(&i)) {
-            return true;
-        }
-        // What `copied_rows` asks of a row alone, and of the first page.
-        let Some(content) = &archived.content else {
-            return false;
-        };
-        if archived.tail.is_none() || row.prefix.is_none() || archived.end_byte == 0 {
-            return false;
-        }
-        let heads = &self.heads;
-        self.digests
-            .entry(content.len)
-            .or_insert_with(|| {
-                let len = usize::try_from(content.len).unwrap_or(usize::MAX);
-                heads
-                    .iter()
-                    .filter_map(|head| head.get(..len))
-                    .map(vtop_core::checksum::sha256_bytes)
-                    .collect()
-            })
-            .contains(&content.sha256)
-    }
-
-    /// Whether every row that names `inode` was wanted.
-    fn has_all_of_inode(&self, inode: u64) -> bool {
-        self.every || self.inodes.contains(&inode)
-    }
-
-    /// Whether every row that a file starting with `head` can be a copy of
-    /// was wanted. Of the very bytes: a file that has grown within its first
-    /// page can start like rows it did not start like before.
-    fn has_all_starting_like(&self, head: &[u8]) -> bool {
-        self.every || self.heads.iter().any(|wanted| wanted == head)
-    }
-}
-
-/// A matched file whose path's cursor does not name it: new to the source, or
-/// come to the path from another one.
-struct Unnamed {
-    path: String,
-    dev: u64,
-    inode: u64,
-    len: u64,
 }
 
 /// The rows [`FileSource::recognise_rotated`] tries to prove the file
@@ -1414,24 +1222,16 @@ struct Unnamed {
 /// Only these are opened, and [`ArchivedEnd::proves_at`] then decides; it is
 /// a function of its own so this filter can be tested apart from the proof,
 /// which would reject most of what a looser filter let through.
-fn rotated_rows<'r>(
-    rows: impl IntoIterator<Item = &'r CommittedFile>,
+fn rotated_rows<'r, 'a: 'r>(
+    rows: impl IntoIterator<Item = &'r CommittedFile<'a>>,
     dev: u64,
     inode: u64,
-) -> impl Iterator<Item = &'r CommittedFile> {
+) -> impl Iterator<Item = &'r CommittedFile<'a>> {
     rows.into_iter().filter(move |row| {
         row.archived.inode == Some(inode)
-            && named_on_device(&row.path, dev)
-            && !std::fs::metadata(&row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
+            && named_on_device(row.path, dev)
+            && !std::fs::metadata(row.path).is_ok_and(|now| dev_ino(&now) == Some((dev, inode)))
     })
-}
-
-/// The regular file at `path`, opened, and its first page. `None` when it
-/// cannot be read.
-fn first_page(path: &str) -> Option<(std::fs::File, Vec<u8>)> {
-    let file = continuity::open_regular(Path::new(path)).ok()?;
-    let head = continuity::read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64).ok()?;
-    Some((file, head))
 }
 
 /// Whether the directory `path` is named in is on the filesystem `dev`
@@ -1459,13 +1259,13 @@ fn named_on_device(path: &str, dev: u64) -> bool {
 /// Only these are hashed ([`prove_copy`]). A function of its own so the
 /// filter can be tested apart from the proof, which would reject most of
 /// what a looser filter let through (#967).
-fn copied_rows<'r>(
-    committed: &'r [CommittedFile],
+fn copied_rows<'r, 'a>(
+    committed: &'r [CommittedFile<'a>],
     path: &'r str,
     inode: u64,
     len: u64,
     head: &'r [u8],
-) -> impl Iterator<Item = &'r CommittedFile> {
+) -> impl Iterator<Item = &'r CommittedFile<'a>> {
     // In this order: what the row says, then the file's first page, and only
     // then a look at the row's path - so a matched file that is no copy
     // costs no file access per row.
@@ -1482,7 +1282,7 @@ fn copied_rows<'r>(
                 .content
                 .as_ref()
                 .is_some_and(|content| content.matches_head(head))
-            && !row.archived.proves_at(Path::new(&row.path))
+            && !row.archived.proves_at(Path::new(row.path))
     })
 }
 
@@ -1587,19 +1387,12 @@ type PassRead = (
     Option<Waiting>,
 );
 
-/// A regular file a source pattern matches, with what its stat said that
-/// anything asks for later. There is one for every file at once, so the
-/// `Metadata` itself, several times this size, is not kept (#736).
-struct Matched {
-    path: String,
-    /// `None` on a platform without inodes ([`dev_ino`]).
-    id: Option<(u64, u64)>,
-    len: u64,
-}
-
 /// What the source's patterns match ([`FileSource::matched_files`]): each
-/// regular file once, and the spellings taken.
-type MatchedFiles = (Vec<Matched>, std::collections::HashSet<PathBuf>);
+/// regular file once, with its metadata, and the spellings taken.
+type MatchedFiles = (
+    Vec<(String, std::fs::Metadata)>,
+    std::collections::HashSet<PathBuf>,
+);
 
 #[cfg(test)]
 type DeleteHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
@@ -1632,7 +1425,6 @@ impl FileSource {
             reached_cut: Vec::new(),
             unfinished: Default::default(),
             read_in_part: Default::default(),
-            at_end: Default::default(),
             refused_cuts: Vec::new(),
             departed: std::collections::VecDeque::new(),
             holders: None,
@@ -1695,7 +1487,7 @@ impl FileSource {
     }
 
     /// The regular files the source's patterns match, each once, with the
-    /// identity that tells them apart (one stat per file): what discovery
+    /// metadata that told them apart (one stat per file): what discovery
     /// lists, and what [`Self::recognise_rotated`] looks at. In pattern
     /// order, each pattern's matches in `glob`'s (sorted) order. With them,
     /// the spellings already taken ([`without_dot_components`]), so
@@ -1722,130 +1514,10 @@ impl FileSource {
                 if !seen.insert(without_dot_components(&p)) {
                     continue;
                 }
-                out.push(Matched {
-                    path: p.to_string_lossy().into_owned(),
-                    id: dev_ino(&md),
-                    len: md.len(),
-                });
+                out.push((p.to_string_lossy().into_owned(), md));
             }
         }
         Ok((out, seen))
-    }
-
-    /// The matched files whose path's cursor does not name them: after every
-    /// path's own seed, the ones a restart may recognise. None with
-    /// `delete_after_commit`, which recognises nothing
-    /// ([`Self::recognise_rotated`]), and none for a bad pattern, which
-    /// discovery reports.
-    fn unnamed_files(&self) -> Vec<Unnamed> {
-        if self.delete_after_commit {
-            return Vec::new();
-        }
-        let Ok((matched, _)) = self.matched_files() else {
-            return Vec::new();
-        };
-        matched
-            .into_iter()
-            .filter_map(|Matched { path, id, len }| {
-                let (dev, inode) = id?;
-                let own_seed = self
-                    .cursors
-                    .get(&path)
-                    .and_then(|cursor| cursor.seen.as_ref())
-                    .and_then(|seen| seen.inode);
-                (own_seed != Some(inode)).then_some(Unnamed {
-                    path,
-                    dev,
-                    inode,
-                    len,
-                })
-            })
-            .collect()
-    }
-
-    /// The committed rows [`Self::recognise`] needs, once every path has its
-    /// own seed ([`Self::seed_committed_from`]). `None` when there is nothing to
-    /// recognise, and so no row to read: every matched file is the one its
-    /// path's seed names, as after a restart that nothing was rotated or
-    /// written before, or is empty, or nothing was archived yet.
-    ///
-    /// An empty file holds nothing that was archived of any file: every row
-    /// that proves one has a first page. One that is written to before the
-    /// decision was not looked for, and is decided on every row.
-    pub fn wanted_rows(&self) -> Option<WantedRows> {
-        if self.cursors.is_empty() {
-            return None;
-        }
-        let mut files = self.unnamed_files();
-        files.retain(|file| file.len > 0);
-        if files.is_empty() {
-            return None;
-        }
-        if files.len() > MAX_TOLD_APART {
-            tracing::info!(
-                event = "recognition_reads_every_row",
-                files = files.len(),
-                "{} files are new to the file source, more than the {MAX_TOLD_APART} it tells \
-                 apart while it reads the ledger: every committed row of the file source is held \
-                 in memory until these files are compared with what is archived",
-                files.len()
-            );
-            return Some(WantedRows::every(None));
-        }
-        let mut wanted = WantedRows::default();
-        for file in files {
-            wanted.inodes.insert(file.inode);
-            // A file that cannot be read now is not decided on later, unless
-            // every row is there.
-            wanted
-                .heads
-                .extend(first_page(&file.path).map(|(_, head)| head));
-        }
-        Some(wanted)
-    }
-
-    /// Resume the files that were renamed ([`Self::recognise_rotated`]) or
-    /// copied ([`Self::recognise_copies`]) while the engine was stopped, from
-    /// the rows of the ledger that `wanted` kept. Called once every path has
-    /// its own seed. Returns what it resumed and, when a file is no longer as
-    /// it was when `wanted` was made, the rows to read for what it left
-    /// undecided. Those are every row, so a second call leaves nothing.
-    pub async fn recognise(
-        &mut self,
-        wanted: &WantedRows,
-    ) -> (Vec<Recognised>, Option<WantedRows>) {
-        let mut recognised = Vec::new();
-        if wanted.left.is_none() {
-            match self.recognise_rotated(&wanted.kept, wanted) {
-                Some(renamed) => recognised = renamed,
-                None => {
-                    tracing::info!(
-                        event = "recognition_reads_every_row",
-                        "a file came to a path of the file source, or an empty one was written \
-                         to, while the ledger was read: the ledger is read again, and every \
-                         committed row of the file source held in memory until the new files are \
-                         compared with what is archived"
-                    );
-                    return (recognised, Some(WantedRows::every(None)));
-                }
-            }
-        }
-        let (copies, undecided) = self.recognise_copies(&wanted.kept, wanted).await;
-        recognised.extend(copies);
-        if undecided.is_empty() {
-            return (recognised, None);
-        }
-        tracing::info!(
-            event = "recognition_reads_every_row",
-            files = undecided.len(),
-            path = undecided.iter().min().map(String::as_str),
-            "{} new file(s) do not start with what was read of them before the ledger was: they \
-             were written to, came since, or could not be read then. The ledger is read again, and \
-             every committed row of the file source held in memory until they are compared with \
-             what is archived",
-            undecided.len()
-        );
-        (recognised, Some(WantedRows::every(Some(undecided))))
     }
 
     /// Resume the files that were rotated away, by rename, from the path
@@ -1889,48 +1561,45 @@ impl FileSource {
     /// fingerprints, and a row history pruning removed. A rotation by a
     /// running engine is resumed from what the engine knows in memory
     /// (`adopt_renamed`).
-    ///
-    /// `None`, and nothing resumed, when `committed` may lack a row of one of
-    /// the files: one that came since `wanted` was made.
-    fn recognise_rotated(
-        &mut self,
-        committed: &[CommittedFile],
-        wanted: &WantedRows,
-    ) -> Option<Vec<Recognised>> {
+    pub fn recognise_rotated(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
         let mut recognised = Vec::new();
-        // The paths a rotation can have renamed a file to.
-        let unseeded = self.unnamed_files();
-        if !unseeded
-            .iter()
-            .all(|f| f.len == 0 || wanted.has_all_of_inode(f.inode))
-        {
-            return None;
+        if self.delete_after_commit {
+            return recognised;
         }
+        let Ok((matched, _)) = self.matched_files() else {
+            // A bad pattern: discovery reports it. Nothing is skipped.
+            return recognised;
+        };
+        // The matched files whose own seed does not name them: the paths a
+        // rotation can have renamed a file to.
+        let unseeded: Vec<(String, u64, u64)> = matched
+            .into_iter()
+            .filter_map(|(path, md)| {
+                let (dev, inode) = dev_ino(&md)?;
+                let own_seed = self
+                    .cursors
+                    .get(&path)
+                    .and_then(|cursor| cursor.seen.as_ref())
+                    .and_then(|seen| seen.inode);
+                (own_seed != Some(inode)).then_some((path, dev, inode))
+            })
+            .collect();
         // How many of those name each file (review of #977).
         let mut names: HashMap<(u64, u64), usize> = HashMap::new();
-        for file in &unseeded {
-            *names.entry((file.dev, file.inode)).or_default() += 1;
+        for (_, dev, inode) in &unseeded {
+            *names.entry((*dev, *inode)).or_default() += 1;
         }
         // The rows by inode, so each file looks only at its own (review of
         // #977: not every row for every matched file).
-        let mut by_inode: HashMap<u64, Vec<&CommittedFile>> = HashMap::new();
+        let mut by_inode: HashMap<u64, Vec<&CommittedFile<'_>>> = HashMap::new();
         for row in committed {
             if let Some(inode) = row.archived.inode {
                 by_inode.entry(inode).or_default().push(row);
             }
         }
-        for Unnamed {
-            path,
-            dev,
-            inode,
-            len,
-        } in unseeded
-        {
-            if len == 0 {
-                continue;
-            }
+        for (path, dev, inode) in unseeded {
             let rows = by_inode.get(&inode).into_iter().flatten().copied();
-            let proven: Vec<&CommittedFile> = rotated_rows(rows, dev, inode)
+            let proven: Vec<&CommittedFile<'_>> = rotated_rows(rows, dev, inode)
                 .filter(|row| row.archived.proves_at(Path::new(&path)))
                 .collect();
             let Some(row) = proven
@@ -1949,9 +1618,9 @@ impl FileSource {
             // after all.
             if names.get(&(dev, inode)).is_some_and(|count| *count > 1) {
                 for from in &proven {
-                    if let Some(cursor) = self.cursors.get_mut(&from.path) {
+                    if let Some(cursor) = self.cursors.get_mut(from.path) {
                         if cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
-                            cursor.set_handed_on(true);
+                            cursor.handed_on = true;
                         }
                     }
                 }
@@ -1980,9 +1649,9 @@ impl FileSource {
             // The old path's seed names the file too, at a committed point
             // that is no longer the newest once this path archives more of
             // it: it is not offered when the file moves on again.
-            if let Some(from) = self.cursors.get_mut(&row.path) {
+            if let Some(from) = self.cursors.get_mut(row.path) {
                 if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
-                    from.set_handed_on(true);
+                    from.handed_on = true;
                 }
             }
             tracing::info!(
@@ -1997,11 +1666,11 @@ impl FileSource {
             );
             recognised.push(Recognised {
                 path,
-                from_path: row.path.clone(),
+                from_path: row.path.to_string(),
                 end_byte,
             });
         }
-        Some(recognised)
+        recognised
     }
 
     /// Resume the files that are copies of a file archived under another
@@ -2040,34 +1709,35 @@ impl FileSource {
     /// Not with `delete_after_commit`, for the reason `recognise_rotated`
     /// gives. A row written before the digest proves nothing: its copy is
     /// read from byte 0, as before.
-    ///
-    /// With them, the paths nothing was decided for, because `committed` may
-    /// lack a row their file is like: it does not start as it did when
-    /// `wanted` was made, or came since.
-    async fn recognise_copies(
-        &mut self,
-        committed: &[CommittedFile],
-        wanted: &WantedRows,
-    ) -> (Vec<Recognised>, std::collections::HashSet<String>) {
+    pub async fn recognise_copies(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
         let mut recognised = Vec::new();
-        let mut undecided = std::collections::HashSet::new();
-        for Unnamed {
-            path, inode, len, ..
-        } in self.unnamed_files()
-        {
-            let decided = |left: &std::collections::HashSet<String>| !left.contains(&path);
-            if len == 0 || wanted.left.as_ref().is_some_and(decided) {
-                continue;
-            }
-            let Some((file, head)) = first_page(&path) else {
+        if self.delete_after_commit {
+            return recognised;
+        }
+        let Ok((matched, _)) = self.matched_files() else {
+            return recognised;
+        };
+        for (path, md) in matched {
+            let Some(inode) = inode_of(&md) else {
                 continue;
             };
-            if !wanted.has_all_starting_like(&head) {
-                undecided.insert(path);
+            let cursor_inode = self
+                .cursors
+                .get(&path)
+                .and_then(|cursor| cursor.seen.as_ref())
+                .and_then(|seen| seen.inode);
+            if cursor_inode == Some(inode) {
                 continue;
             }
-            let rows: Vec<&CommittedFile> =
-                copied_rows(committed, &path, inode, len, &head).collect();
+            let Ok(file) = continuity::open_regular(Path::new(&path)) else {
+                continue;
+            };
+            let Ok(head) = continuity::read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64)
+            else {
+                continue;
+            };
+            let rows: Vec<&CommittedFile<'_>> =
+                copied_rows(committed, &path, inode, md.len(), &head).collect();
             let [row] = rows.as_slice() else {
                 if rows.len() > 1 {
                     tracing::info!(
@@ -2134,14 +1804,14 @@ impl FileSource {
                 row.path,
                 row.path
             );
-            let from_path = row.path.clone();
+            let from_path = row.path.to_string();
             recognised.push(Recognised {
                 path,
                 from_path,
                 end_byte: end,
             });
         }
-        (recognised, undecided)
+        recognised
     }
 
     /// Seed a committed byte offset (used by the replay engine on startup).
@@ -2150,7 +1820,7 @@ impl FileSource {
         c.committed_byte = committed_byte;
         c.confirmed_for = None;
         c.read_byte = committed_byte;
-        c.set_handed_on(false);
+        c.handed_on = false;
         c.prefix = None;
     }
 
@@ -2164,7 +1834,6 @@ impl FileSource {
         if let Some(cursor) = self.cursors.get_mut(path) {
             cursor.prefix = digest
                 .filter(|_| cursor.read_byte == at && cursor.committed_byte == at)
-                .and_then(|digest| SeededDigest::of(&digest))
                 .map(|digest| PrefixState::Seeded { at, digest });
         }
     }
@@ -2208,17 +1877,15 @@ impl FileSource {
     ) {
         self.seed_committed(path, committed_byte);
         if inode.is_some() || observed_size.is_some() || content.is_some() || tail.is_some() {
-            // The size feeds the truncation test; the unknown mtime keeps
+            // The size feeds the truncation test; the empty mtime keeps
             // `can_skip` false, so a seeded cursor always reads first.
             self.cursors.get_mut(path).expect("seeded above").seen = Some(FileIdentity {
                 inode,
                 file_size: observed_size.unwrap_or(0),
-                mtime: None,
+                mtime: String::new(),
                 ctime: None,
-                pages: continuity::Pages::new(
-                    content.as_ref(),
-                    continuity::Tail::at(committed_byte, tail).as_ref(),
-                ),
+                content,
+                tail: continuity::Tail::at(committed_byte, tail),
             });
         }
     }
@@ -2242,9 +1909,7 @@ impl FileSource {
     /// without a match, the newest row stands: that costs a re-read of the
     /// current file, never a skip.
     pub fn seed_choice(path: &str, newest_first: &[ArchivedEnd]) -> usize {
-        // One file has lived there, as at most paths: nothing to choose from,
-        // and no reason to look at the path.
-        let [newest, _, ..] = newest_first else {
+        let Some(newest) = newest_first.first() else {
             return 0;
         };
         let Some(current_inode) = std::fs::metadata(path).ok().and_then(|md| inode_of(&md)) else {
@@ -2319,21 +1984,21 @@ impl FileSource {
         let Some(seen) = cursor.seen.as_ref() else {
             return;
         };
-        if seen.inode.is_none()
-            || seen.pages.content().is_none()
-            || seen.file_size != committed_byte
-        {
+        if seen.inode.is_none() || seen.content.is_none() || seen.file_size != committed_byte {
             return;
         }
         let Ok(md) = std::fs::metadata(path) else {
             return;
         };
         // The seed's tail, when it is the one ending at the committed offset.
-        let tail = seen.pages.tail().filter(|tail| tail.end == committed_byte);
-        let pages = continuity::Pages::new(seen.pages.content().as_ref(), tail.as_ref());
-        let inode = seen.inode;
+        let tail = seen
+            .tail
+            .as_ref()
+            .filter(|tail| tail.end == committed_byte)
+            .map(|tail| tail.fingerprint.clone());
+        let (inode, content) = (seen.inode, seen.content.clone());
         let now = Self::identity_of(&md);
-        let same_mtime = archived_mtime.is_some_and(|archived| now.mtime_text() == archived);
+        let same_mtime = archived_mtime.is_some_and(|archived| now.mtime == archived);
         let same_ctime = archived_ctime.is_none_or(|archived| ctime_of(&md) == Some(archived));
         if now.inode != inode || now.file_size != committed_byte {
             return;
@@ -2360,16 +2025,17 @@ impl FileSource {
         let Some(cursor) = self.cursors.get_mut(path) else {
             return;
         };
-        cursor.set_delete_candidate(Some(DeleteCandidate {
+        cursor.delete_candidate = Some(DeleteCandidate {
             inode,
-            pages,
+            content,
+            tail,
             end_byte: committed_byte,
             mtime: md.modified().ok(),
             ctime: archived_ctime.or_else(|| ctime_of(&md)),
             nlink: nlink_of(&md),
             since: Instant::now(),
             told: false,
-        }));
+        });
     }
 
     /// The delete `path`'s cursor is due for: a [`DeleteCandidate`] that has
@@ -2379,7 +2045,7 @@ impl FileSource {
         if !self.delete_after_commit {
             return None;
         }
-        let candidate = self.cursors.get(path)?.delete_candidate()?.clone();
+        let candidate = self.cursors.get(path)?.delete_candidate.clone()?;
         if candidate.since.elapsed() < self.delete_quiet {
             return None;
         }
@@ -2446,7 +2112,7 @@ impl FileSource {
         let Some(candidate) = self
             .cursors
             .get(path)
-            .and_then(|c| c.delete_candidate().cloned())
+            .and_then(|c| c.delete_candidate.clone())
         else {
             return false;
         };
@@ -2472,7 +2138,7 @@ impl FileSource {
             let first = fs
                 .cursors
                 .get_mut(path)
-                .and_then(FileCursor::delete_candidate_mut)
+                .and_then(|c| c.delete_candidate.as_mut())
                 .is_some_and(|c| !std::mem::replace(&mut c.told, true));
             if first {
                 level
@@ -2610,7 +2276,7 @@ impl FileSource {
                 // again. A later commit that covers the file records a new
                 // one.
                 if let Some(c) = self.cursors.get_mut(path) {
-                    c.set_delete_candidate(None);
+                    c.delete_candidate = None;
                 }
                 let (level, mut message) = why.message(path, archived);
                 if why == Kept::MetadataMoved {
@@ -2629,7 +2295,7 @@ impl FileSource {
                 if let Some(c) = self
                     .cursors
                     .get_mut(path)
-                    .and_then(FileCursor::delete_candidate_mut)
+                    .and_then(|c| c.delete_candidate.as_mut())
                 {
                     c.since = Instant::now();
                     if ctime.is_some() {
@@ -2664,7 +2330,7 @@ impl FileSource {
                 // and said once per covering commit: the candidate is
                 // dropped because the next pass would get the same answer.
                 if let Some(c) = self.cursors.get_mut(path) {
-                    c.set_delete_candidate(None);
+                    c.delete_candidate = None;
                 }
                 self.notify(
                     "no_open_check",
@@ -2692,7 +2358,7 @@ impl FileSource {
                 if let Some(c) = self
                     .cursors
                     .get_mut(path)
-                    .and_then(FileCursor::delete_candidate_mut)
+                    .and_then(|c| c.delete_candidate.as_mut())
                 {
                     c.since = Instant::now();
                 }
@@ -2722,7 +2388,7 @@ impl FileSource {
                 if let (Some(c), Some(_)) = (
                     self.cursors
                         .get_mut(path)
-                        .and_then(FileCursor::delete_candidate_mut),
+                        .and_then(|c| c.delete_candidate.as_mut()),
                     ctime,
                 ) {
                     c.ctime = ctime;
@@ -2786,8 +2452,8 @@ impl FileSource {
         seen.inode == current.inode
             && seen.file_size == current.file_size
             // An UNKNOWN mtime never matches (#411): the identity records
-            // none when the filesystem cannot report a modified time, and
-            // letting none equal none would park this file on a skip
+            // the empty string when the filesystem cannot report a modified
+            // time, and letting "" equal "" would park this file on a skip
             // no evidence justifies. The claim is exactly that narrow
             // (review): falling through opens the file and applies the
             // adapter's append-only rules — it does not re-read content an
@@ -2795,7 +2461,7 @@ impl FileSource {
             // WITH an mtime either (the changed-mtime rewrite reads nothing
             // at EOF too). Unknown evidence forfeits the fast path; the
             // append-only contract is unchanged.
-            && seen.mtime.is_some()
+            && !seen.mtime.is_empty()
             && seen.mtime == current.mtime
             // EQUALITY, not `>=` (review). A cursor beyond the file's end is
             // not a caught-up cursor, it is an inconsistency — the file shrank
@@ -2821,9 +2487,17 @@ impl FileSource {
         FileIdentity {
             inode: inode_of(md),
             file_size: md.len(),
-            mtime: md.modified().ok().map(DateTime::from),
-            ctime: ctime_at(md),
-            pages: continuity::Pages::default(),
+            mtime: md
+                .modified()
+                .ok()
+                .map(|t| {
+                    let dt: chrono::DateTime<chrono::Utc> = t.into();
+                    dt.to_rfc3339()
+                })
+                .unwrap_or_default(),
+            ctime: ctime_text(md),
+            content: None,
+            tail: None,
         }
     }
 
@@ -2871,12 +2545,12 @@ impl FileSource {
             start_byte: start,
             end_byte: end,
             file_size: id.file_size,
-            mtime: id.mtime_text(),
-            content_fingerprint: id.pages.content(),
+            mtime: id.mtime.clone(),
+            content_fingerprint: id.content.clone(),
             tail_fingerprint: tail
                 .filter(|tail| tail.end == end)
                 .map(|tail| tail.fingerprint.clone()),
-            ctime: id.ctime.map(|at| at.to_rfc3339()),
+            ctime: id.ctime.clone(),
             prefix_digest: None,
         }
     }
@@ -2908,8 +2582,6 @@ impl FileSource {
             at_end,
         } = slice;
         self.settle_cut(path, cut);
-        // Unless the read says otherwise: its records may be set aside below.
-        self.at_end.remove(path);
         // #748: another file renamed onto this path, or this path's first
         // read from byte 0 with nothing known of it (a cursor a replay
         // positioned, or one with a seed, is not first).
@@ -2920,7 +2592,7 @@ impl FileSource {
                 cursor.seen.is_none()
                     && cursor.read_byte == 0
                     && cursor.committed_byte == 0
-                    && cursor.rewound_for().is_none()
+                    && cursor.rewound_for.is_none()
             });
         if renamed_in {
             self.note_departed(path);
@@ -2932,8 +2604,8 @@ impl FileSource {
             cursor.committed_byte = 0;
             cursor.confirmed_for = None;
             cursor.generations.discontinuity();
-            cursor.set_delete_candidate(None);
-            cursor.set_handed_on(false);
+            cursor.delete_candidate = None;
+            cursor.handed_on = false;
         }
         // A path with a window to rebuild (#626) reads it as recorded.
         if (renamed_in || first_read) && !self.cuts.contains_key(path) {
@@ -2959,11 +2631,6 @@ impl FileSource {
             }
         }
         let cursor = self.cursors.entry(path.to_string()).or_default();
-        // An archived file is opened once after a start and has nothing new:
-        // not named, or a tree of old files would be listed here whole.
-        if at_end && !records.is_empty() {
-            self.at_end.insert(path.to_string());
-        }
         // A whole file is read to its end or refused; what is added to it
         // meanwhile is the next read's, as with lines.
         if at_end || verbatim {
@@ -2991,14 +2658,8 @@ impl FileSource {
         self.hold(path, descriptor, &identity, start, end);
         ReadResult {
             progress_start: Self::marker_from(path, &identity, start, start, start_tail.as_ref()),
-            progress_end: Self::marker_from(
-                path,
-                &identity,
-                start,
-                end,
-                identity.pages.tail().as_ref(),
-            )
-            .with_prefix_digest(prefix_digest),
+            progress_end: Self::marker_from(path, &identity, start, end, identity.tail.as_ref())
+                .with_prefix_digest(prefix_digest),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -3029,8 +2690,8 @@ impl FileSource {
             cursor.confirmed_for = None;
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
-            cursor.set_delete_candidate(None);
-            cursor.set_handed_on(false);
+            cursor.delete_candidate = None;
+            cursor.handed_on = false;
             cursor.seen = Some(opened);
             // Another file, nothing of it read: the next read, from byte 0,
             // starts its digest afresh.
@@ -3070,7 +2731,7 @@ impl FileSource {
         let Some(departed) = self
             .cursors
             .get(path)
-            .filter(|cursor| !cursor.handed_on())
+            .filter(|cursor| !cursor.handed_on)
             .and_then(|cursor| Departed::of_cursor(path, cursor))
         else {
             return;
@@ -3175,8 +2836,7 @@ impl FileSource {
             .iter()
             .filter_map(|from| self.cursors.get(from).map(|cursor| (from, cursor)))
             .filter(|(_, cursor)| {
-                !cursor.handed_on()
-                    && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
+                !cursor.handed_on && cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode)
             })
             .filter_map(|(from, cursor)| Departed::of_cursor(from, cursor))
             .chain(
@@ -3208,7 +2868,7 @@ impl FileSource {
             .min_by_key(|known| known.committed)?;
         if let Some(from) = self.cursors.get_mut(&chosen.from_path) {
             if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
-                from.set_handed_on(true);
+                from.handed_on = true;
             }
         }
         self.departed.retain(|known| known.inode != inode);
@@ -3220,19 +2880,20 @@ impl FileSource {
         cursor.read_byte = at;
         cursor.committed_byte = at;
         cursor.confirmed_for = None;
-        cursor.set_delete_candidate(None);
-        cursor.set_handed_on(false);
+        cursor.delete_candidate = None;
+        cursor.handed_on = false;
         // The old cursor's digest is of its own read position, not of `at`:
         // this one records none until it reads the file from byte 0 (#748).
         cursor.prefix = None;
         // The evidence it was proven by is what the next read checks: an
-        // unknown mtime, so it is read rather than skipped.
+        // empty mtime, so it is read rather than skipped.
         cursor.seen = Some(FileIdentity {
             inode: Some(inode),
             file_size: chosen.min_len,
-            mtime: None,
+            mtime: String::new(),
             ctime: None,
-            pages: continuity::Pages::new(Some(&chosen.content), Some(&chosen.tail)),
+            content: Some(chosen.content),
+            tail: Some(chosen.tail),
         });
         tracing::info!(
             path,
@@ -3304,7 +2965,7 @@ impl FileSource {
         start: u64,
         end: u64,
     ) {
-        let (Some(inode), Some(content)) = (identity.inode, identity.pages.content()) else {
+        let (Some(inode), Some(content)) = (identity.inode, identity.content.clone()) else {
             return;
         };
         if end <= start {
@@ -3321,8 +2982,8 @@ impl FileSource {
             if held.inode == inode && descriptor.is_none() {
                 held.read_end = held.read_end.max(end);
                 held.seen_len(identity.file_size);
-                if let Some(tail) = identity.pages.tail() {
-                    held.tail = Some(tail);
+                if identity.tail.is_some() {
+                    held.tail = identity.tail.clone();
                 }
                 held.content = content;
                 held.touched = std::time::Instant::now();
@@ -3343,7 +3004,7 @@ impl FileSource {
         }
         let committed = self.cursors.get(path).map_or(0, |c| c.committed_byte);
         let mut held = HeldFile::new(file, inode, content, end, committed, identity.file_size);
-        held.tail = identity.pages.tail();
+        held.tail = identity.tail.clone();
         self.held.insert(path.to_string(), held);
     }
 
@@ -3501,8 +3162,8 @@ impl FileSource {
             });
             rotated.held.read_end = rotated.held.read_end.max(slice.end);
             rotated.held.seen_len(slice.identity.file_size);
-            if let Some(tail) = slice.identity.pages.tail() {
-                rotated.held.tail = Some(tail);
+            if slice.identity.tail.is_some() {
+                rotated.held.tail = slice.identity.tail.clone();
             }
             rotated.held.touched = std::time::Instant::now();
         }
@@ -3519,7 +3180,7 @@ impl FileSource {
                 &slice.identity,
                 slice.start,
                 slice.end,
-                slice.identity.pages.tail().as_ref(),
+                slice.identity.tail.as_ref(),
             ),
             records: slice.records,
             first_timestamp: None,
@@ -3586,7 +3247,7 @@ impl FileSource {
         whole_file: bool,
     ) -> Result<SliceRead, VtopError> {
         let mut file = tokio::fs::File::from_std(read.file);
-        let identity = Self::identity_of(&file.metadata().await?);
+        let mut identity = Self::identity_of(&file.metadata().await?);
         if identity.file_size < read.min_len || read.start > identity.file_size {
             return Err(VtopError::Source(format!(
                 "cannot re-read {path} from the file it was rotated to: that file is now {} \
@@ -3613,7 +3274,8 @@ impl FileSource {
                 )));
             }
         }
-        let content = ContentFingerprint::of(&head);
+        identity.content = ContentFingerprint::of(&head);
+        let content = identity.content.clone();
         // The page below the re-read's start, for its markers' tails (#620),
         // exactly as a read of the path takes it.
         let below_len = read.start.min(ContentFingerprint::MAX_LEN as u64);
@@ -3632,12 +3294,12 @@ impl FileSource {
             None,
         )
         .await?;
+        slice.identity.content = content;
         slice.start_tail = continuity::Tail::at(read.start, ContentFingerprint::of_tail(&below));
-        let tail = continuity::Tail::at(
+        slice.identity.tail = continuity::Tail::at(
             slice.end,
             tail_of_read(&below, &slice.records, !slice.verbatim),
         );
-        slice.identity.pages = continuity::Pages::new(content.as_ref(), tail.as_ref());
         Ok(slice)
     }
 
@@ -3886,13 +3548,6 @@ impl FileSource {
         self.read_in_part.iter().filter(there).count()
     }
 
-    /// The files whose last read since the previous call returned records and
-    /// went to the end of the file as it was then, or to a last line still
-    /// without its newline (#736). A read that returned none says so itself.
-    pub fn take_at_end(&mut self) -> std::collections::HashSet<String> {
-        std::mem::take(&mut self.at_end)
-    }
-
     /// What became, since the last call, of files that a pass had left for a
     /// later one and that were no longer at their path in their turn.
     pub fn take_lost_while_left(&mut self) -> LostWhileLeft {
@@ -4008,10 +3663,7 @@ impl FileSource {
                 .matched_files()
                 .map(|(files, _)| files)
                 .unwrap_or_default();
-            let there = look_up(
-                &lost,
-                listed.iter().map(|file| Waiting::known(file.id, file.len)),
-            );
+            let there = look_up(&lost, listed.iter().map(|(_, md)| Waiting::of(md)));
             let before = lost.len();
             lost.retain(|(path, was, why)| {
                 let moved = is_there(&there, was, why);
@@ -4509,8 +4161,7 @@ impl FileSource {
         let head = continuity::read_head(&mut file)
             .await
             .map_err(SliceError::before_judged)?;
-        let content = ContentFingerprint::of(&head);
-        opened.pages.set_content(content.as_ref());
+        opened.content = ContentFingerprint::of(&head);
         let mut discontinuity = continuity::check(
             last_seen.as_ref(),
             opened.inode,
@@ -4601,9 +4252,7 @@ impl FileSource {
             Some(PrefixState::Seeded { at, digest }) if at == start => {
                 let from = PrefixChain::block_start(at);
                 match continuity::read_ending_at(&mut file, at, at - from).await {
-                    Ok(bytes) => {
-                        PrefixChain::resume(&digest.recorded(), at, &bytes).map(PrefixState::Hashed)
-                    }
+                    Ok(bytes) => PrefixChain::resume(&digest, at, &bytes).map(PrefixState::Hashed),
                     Err(_) => None,
                 }
             }
@@ -4628,6 +4277,9 @@ impl FileSource {
             slice
         })
         .map(|mut slice| {
+            // The size and mtime are the descriptor's after the read; the
+            // content is what it held at open, which an append cannot change.
+            slice.identity.content = opened.content;
             // Only a read that returned records leaves a range to re-read
             // (#621). One that returned none - every file of an idle restart -
             // closes its duplicate here, and takes no room from one that did.
@@ -4641,13 +4293,10 @@ impl FileSource {
             // read of the file after it: one rewritten in between must not
             // be fingerprinted as what was archived (#620).
             slice.start_tail = continuity::Tail::at(start, ContentFingerprint::of_tail(&below));
-            let tail = continuity::Tail::at(
+            slice.identity.tail = continuity::Tail::at(
                 slice.end,
                 tail_of_read(&below, &slice.records, !slice.verbatim),
             );
-            // The size and mtime are the descriptor's after the read; the
-            // content is what it held at open, which an append cannot change.
-            slice.identity.pages = continuity::Pages::new(content.as_ref(), tail.as_ref());
             // And the digest of every byte below the end is carried on over
             // the same bytes, where the chain stands (#748).
             slice.prefix = match prefix {
@@ -4893,36 +4542,29 @@ fn carry_prefix(chain: &mut PrefixChain, records: &[Vec<u8>], newline_terminated
 struct FileIdentity {
     inode: Option<u64>,
     file_size: u64,
-    /// `None` where the filesystem reports none, and for a cursor that must
-    /// read the file next rather than skip it.
-    mtime: Option<DateTime<Utc>>,
+    mtime: String,
     /// The ctime from the same fstat as `mtime` (#619): for a read, the one
     /// AFTER it, so a file that stopped growing during the read still
     /// matches it. `None` without one, and for a cursor seeded from the
     /// ledger, which compares the marker's instead.
-    ctime: Option<DateTime<Utc>>,
-    /// The first page: none from a stat (which reads no content), for an
-    /// empty file, and for a cursor seeded from a row that recorded none. And
-    /// what the bytes below the cursor's position were (#620): none from a
+    ctime: Option<String>,
+    /// `None` from a stat (which reads no content), for an empty file, and
+    /// for a cursor seeded from a row that recorded none.
+    content: Option<ContentFingerprint>,
+    /// What the bytes below the cursor's position were (#620). `None` from a
     /// stat, for a read that ended at byte 0, and for a cursor seeded from a
     /// row that recorded none.
-    pages: continuity::Pages,
+    tail: Option<continuity::Tail>,
 }
 
 impl FileIdentity {
-    /// The mtime as a marker records it: RFC 3339 in UTC, up to nanosecond
-    /// precision; empty when there is none.
-    fn mtime_text(&self) -> String {
-        self.mtime.map_or_else(String::new, |at| at.to_rfc3339())
-    }
-
     /// What the next read is judged against.
     fn observed(&self) -> Observed {
         Observed {
             inode: self.inode,
             size: self.file_size,
-            content: self.pages.content(),
-            tail: self.pages.tail(),
+            content: self.content.clone(),
+            tail: self.tail.clone(),
         }
     }
 }
@@ -4966,33 +4608,24 @@ fn without_dot_components(path: &std::path::Path) -> std::path::PathBuf {
 /// without inode identity (or after a raced deletion) "unknown" must not
 /// alias with "unknown", because a false alias warning teaches operators to
 /// ignore the true ones.
-///
-/// Two walks over the entries: nearly every file has one name, and a group
-/// for each of them, with a copy of the name, was memory for every file
-/// (#736). The first walk finds the files with more than one.
-fn alias_groups<'a>(
-    entries: impl Iterator<Item = (&'a str, Option<(u64, u64)>)> + Clone,
-) -> Vec<((u64, u64), Vec<String>)> {
-    let mut once = std::collections::HashSet::new();
-    let shared: std::collections::HashSet<(u64, u64)> = entries
-        .clone()
-        .filter_map(|(_, id)| id)
-        .filter(|id| !once.insert(*id))
-        .collect();
-    drop(once);
-    let mut groups: Vec<((u64, u64), Vec<String>)> = Vec::new();
-    let mut at: HashMap<(u64, u64), usize> = HashMap::new();
+fn alias_groups(entries: &[(String, Option<(u64, u64)>)]) -> Vec<((u64, u64), Vec<String>)> {
+    let mut by_id: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+    let mut order: Vec<(u64, u64)> = Vec::new();
     for (path, id) in entries {
-        let Some(id) = id.filter(|id| shared.contains(id)) else {
-            continue;
-        };
-        let group = *at.entry(id).or_insert_with(|| {
-            groups.push((id, Vec::new()));
-            groups.len() - 1
+        let Some(id) = id else { continue };
+        let group = by_id.entry(*id).or_insert_with(|| {
+            order.push(*id);
+            Vec::new()
         });
-        groups[group].1.push(path.to_owned());
+        group.push(path.clone());
     }
-    groups
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let group = by_id.remove(&id)?;
+            (group.len() > 1).then_some((id, group))
+        })
+        .collect()
 }
 
 /// Which of this pass's alias groups deserve a warning line, given what
@@ -5025,7 +4658,7 @@ fn alias_groups<'a>(
 fn alias_groups_to_warn(
     warned: &mut HashMap<(u64, u64), BTreeSet<String>>,
     groups: Vec<((u64, u64), Vec<String>)>,
-    identities: impl Iterator<Item = Option<(u64, u64)>>,
+    identities: &[(String, Option<(u64, u64)>)],
 ) -> Vec<Vec<String>> {
     let mut to_warn = Vec::new();
     for (id, group) in groups {
@@ -5040,7 +4673,8 @@ fn alias_groups_to_warn(
         // Skipped entirely while the map is empty — the common alias-free
         // process never pays for it, and indexing every file seen this pass
         // would tax back part of what #363 reclaimed.
-        let live: std::collections::HashSet<(u64, u64)> = identities.flatten().collect();
+        let live: std::collections::HashSet<(u64, u64)> =
+            identities.iter().filter_map(|(_, id)| *id).collect();
         // A pass that discovered nothing proves nothing about any single
         // identity: an unmounted directory or a burst of stat failures looks
         // exactly like a mass delete, and forgetting on the former turns
@@ -5606,6 +5240,7 @@ impl Drop for Turn<'_> {
 #[async_trait]
 impl SourceAdapter for FileSource {
     async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+        let mut out = Vec::new();
         // ONE ENTRY PER FILE, not one per pattern that matched it (#376).
         //
         // Two globs can name the same path — `*.log` and a service prefix is
@@ -5644,7 +5279,18 @@ impl SourceAdapter for FileSource {
         // costs storage; a merge risks data. `canonicalize` looks like it
         // settles this and does not: it merges symlinks, cannot see hard
         // links at all, and has exactly the first failure above.
+        // Surviving spellings with their (device, inode), for the alias
+        // warning below (#378).
+        let mut identities: Vec<(String, Option<(u64, u64)>)> = Vec::new();
         let (matched, mut seen) = self.matched_files()?;
+        for (name, md) in matched {
+            identities.push((name.clone(), dev_ino(&md)));
+            out.push(DiscoveredSource {
+                source_type: SourceType::File,
+                source_name: name,
+                format: self.format.clone(),
+            });
+        }
         // Two surviving entries for ONE inode are archived as two sources,
         // by ruling (#378, above) — and never silently. Warned once per
         // alias-group COMPOSITION per process (#388): the duplication is
@@ -5653,9 +5299,7 @@ impl SourceAdapter for FileSource {
         // that named it no longer says what to go look at.
         let to_warn = {
             let mut warned = self.warned_aliases.lock().expect("alias map lock poisoned");
-            let names = matched.iter().map(|file| (file.path.as_str(), file.id));
-            let ids = matched.iter().map(|file| file.id);
-            alias_groups_to_warn(&mut warned, alias_groups(names), ids)
+            alias_groups_to_warn(&mut warned, alias_groups(&identities), &identities)
         };
         for group in to_warn {
             tracing::warn!(
@@ -5666,14 +5310,6 @@ impl SourceAdapter for FileSource {
                  source is meant"
             );
         }
-        let mut out: Vec<DiscoveredSource> = matched
-            .into_iter()
-            .map(|file| DiscoveredSource {
-                source_type: SourceType::File,
-                source_name: file.path,
-                format: self.format.clone(),
-            })
-            .collect();
         // A range being re-read from a rotated file is read under its source
         // path (#621), and a path with nothing at it right now - rotated away
         // with no new file created yet - matches no pattern. It stays a source
@@ -5759,9 +5395,6 @@ impl SourceAdapter for FileSource {
                 }
             }
         }
-        // Kept for the whole cycle, and it may sit in the room of the larger
-        // list it was made from.
-        out.shrink_to_fit();
         Ok(out)
     }
 
@@ -6172,17 +5805,13 @@ impl SourceAdapter for FileSource {
                 c.seen = Some(FileIdentity {
                     inode,
                     file_size: *marker_file_size,
-                    mtime: None,
+                    mtime: String::new(),
                     ctime: None,
-                    pages: continuity::Pages::new(
-                        marker_content
-                            .clone()
-                            .or_else(|| kept.and_then(|seen| seen.pages.content()))
-                            .as_ref(),
-                        continuity::Tail::at(*end_byte, marker_tail.clone())
-                            .or_else(|| kept.and_then(|seen| seen.pages.tail()))
-                            .as_ref(),
-                    ),
+                    content: marker_content
+                        .clone()
+                        .or_else(|| kept.and_then(|seen| seen.content.clone())),
+                    tail: continuity::Tail::at(*end_byte, marker_tail.clone())
+                        .or_else(|| kept.and_then(|seen| seen.tail.clone())),
                 });
             }
             tracing::info!(path, end_byte, "file source progress committed");
@@ -6214,10 +5843,8 @@ impl SourceAdapter for FileSource {
             // delete (#619) records as the file's state at this commit.
             let mut candidate = DeleteCandidate {
                 inode: *marker_inode,
-                pages: continuity::Pages::new(
-                    marker_content.as_ref(),
-                    continuity::Tail::at(*end_byte, marker_tail.clone()).as_ref(),
-                ),
+                content: marker_content.clone(),
+                tail: marker_tail.clone(),
                 end_byte: *end_byte,
                 mtime: None,
                 ctime: None,
@@ -6260,7 +5887,7 @@ impl SourceAdapter for FileSource {
                             Compared::Unchanged
                                 if marker_mtime.is_empty()
                                     || md.as_ref().is_none_or(|md| {
-                                        Self::identity_of(md).mtime_text() != *marker_mtime
+                                        Self::identity_of(md).mtime != *marker_mtime
                                             || marker_ctime
                                                 .as_deref()
                                                 .and_then(parse_ctime)
@@ -6342,7 +5969,7 @@ impl SourceAdapter for FileSource {
                     self.cursors
                         .entry(path.clone())
                         .or_default()
-                        .set_delete_candidate(Some(candidate));
+                        .delete_candidate = Some(candidate);
                     if !self.delete_quiet.is_zero() {
                         tracing::debug!(
                             path,
@@ -6448,7 +6075,7 @@ impl SourceAdapter for FileSource {
         }
         let c = self.cursors.entry(path.clone()).or_default();
         c.read_byte = (*start_byte).max(c.committed_byte);
-        c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
+        c.rewound_for = current_inode.map(|inode| (inode, c.read_byte));
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
         tracing::warn!(
@@ -6494,12 +6121,12 @@ impl SourceAdapter for FileSource {
             return Some(i128::from(replay.read_byte));
         }
         let c = self.cursors.get(path)?;
-        let (identity, content) = match c.rewound_for() {
+        let (identity, content) = match c.rewound_for {
             // A rewind checked the marker against the file it rewound.
             Some((inode, at)) if at == c.read_byte => (Some(inode), None),
             _ => (
                 c.seen.as_ref().and_then(|seen| seen.inode),
-                c.seen.as_ref().and_then(|seen| seen.pages.content()),
+                c.seen.as_ref().and_then(|seen| seen.content.as_ref()),
             ),
         };
         if marker_inode.is_some() && identity != *marker_inode {
@@ -6510,7 +6137,6 @@ impl SourceAdapter for FileSource {
         // page fingerprints a different length as it grows): unverified is
         // answered as unknown, the conservative answer (review of #578).
         if content
-            .as_ref()
             .zip(marker_content.as_ref())
             .is_some_and(|(seen, marker)| seen.same_content(marker) != Some(true))
         {
@@ -6571,7 +6197,7 @@ impl SourceAdapter for FileSource {
         if seen.inode != Some(*marker_inode) {
             return None;
         }
-        let seen_content = &seen.pages.content()?;
+        let seen_content = seen.content.as_ref()?;
         if seen_content.same_content(marker_content) == Some(false) {
             return None;
         }
@@ -6588,8 +6214,7 @@ impl SourceAdapter for FileSource {
         // - the marker's tail, and the cursor's own, must still be where they
         //   were taken.
         let marker_tail = continuity::Tail::at(*end_byte, marker_tail.clone());
-        let seen_tail = seen.pages.tail();
-        let tails: Vec<&continuity::Tail> = marker_tail.iter().chain(&seen_tail).collect();
+        let tails: Vec<&continuity::Tail> = marker_tail.iter().chain(seen.tail.as_ref()).collect();
         let proven = continuity::proves_at_path(
             Path::new(path),
             &continuity::Identity {
@@ -6674,20 +6299,6 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
 mod tests {
     use super::*;
     use std::io::Write;
-
-    /// [`super::alias_groups`] of a list.
-    fn alias_groups(entries: &[(String, Option<(u64, u64)>)]) -> Vec<((u64, u64), Vec<String>)> {
-        super::alias_groups(entries.iter().map(|(path, id)| (path.as_str(), *id)))
-    }
-
-    /// [`super::alias_groups_to_warn`] of a list.
-    fn alias_groups_to_warn(
-        warned: &mut HashMap<(u64, u64), BTreeSet<String>>,
-        groups: Vec<((u64, u64), Vec<String>)>,
-        identities: &[(String, Option<(u64, u64)>)],
-    ) -> Vec<Vec<String>> {
-        super::alias_groups_to_warn(warned, groups, identities.iter().map(|(_, id)| *id))
-    }
 
     fn write_log(lines: &[&str]) -> tempfile::NamedTempFile {
         let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -7024,89 +6635,6 @@ mod tests {
         );
     }
 
-    /// Several groups at once, their names in turn: each group is in the place
-    /// of its first name, with its names in the order they were found.
-    #[test]
-    fn alias_groups_are_in_the_order_they_were_first_seen() {
-        let entries: Vec<(String, Option<(u64, u64)>)> = [
-            ("one", Some((1, 9))),
-            ("two", Some((1, 3))),
-            ("alone", Some((1, 5))),
-            ("unknown", None),
-            ("two-b", Some((1, 3))),
-            ("other-device", Some((2, 9))),
-            ("one-b", Some((1, 9))),
-            ("two-c", Some((1, 3))),
-        ]
-        .map(|(path, id)| (path.to_owned(), id))
-        .to_vec();
-        assert_eq!(
-            alias_groups(&entries),
-            [
-                ((1, 9), ["one", "one-b"].map(str::to_owned).to_vec()),
-                (
-                    (1, 3),
-                    ["two", "two-b", "two-c"].map(str::to_owned).to_vec()
-                ),
-            ]
-        );
-    }
-
-    /// What discovery lists over a tree with every kind of second name: the
-    /// same file under two patterns and two spellings (once, by its first), a
-    /// hard link and a symlink (sources of their own, named as aliases), and
-    /// a directory whose name matches (nothing).
-    #[tokio::test]
-    async fn discovery_lists_files_in_pattern_order_and_names_their_aliases() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| format!("{}/{name}", dir.path().display());
-        for name in ["logs/z.log", "more"] {
-            std::fs::create_dir_all(at(name)).unwrap();
-        }
-        for name in ["logs/a.log", "logs/b.log", "logs/c.log", "more/w.log"] {
-            std::fs::write(at(name), name).unwrap();
-        }
-        std::fs::hard_link(at("logs/a.log"), at("logs/d.log")).unwrap();
-        std::os::unix::fs::symlink(at("logs/b.log"), at("logs/e.log")).unwrap();
-        std::fs::hard_link(at("logs/c.log"), at("more/x.log")).unwrap();
-        let patterns = ["logs/./b*", "logs/*.log", "more/*.log", "logs/a*"].map(at);
-        let fs = FileSource::new(patterns.to_vec(), TelemetryFormat::Raw, false);
-
-        for _ in 0..2 {
-            let found = fs.discover_sources().await.unwrap();
-            let found: Vec<String> = found.into_iter().map(|s| s.source_name).collect();
-            let expected = [
-                "logs/./b.log",
-                "logs/a.log",
-                "logs/c.log",
-                "logs/d.log",
-                "logs/e.log",
-                "more/w.log",
-                "more/x.log",
-            ];
-            assert_eq!(found, expected.map(at));
-
-            let id = |name: &str| dev_ino(&std::fs::metadata(at(name)).unwrap()).unwrap();
-            let aliases = [
-                ("logs/a.log", ["logs/a.log", "logs/d.log"]),
-                ("logs/b.log", ["logs/./b.log", "logs/e.log"]),
-                ("logs/c.log", ["logs/c.log", "more/x.log"]),
-            ];
-            let aliases: HashMap<_, BTreeSet<String>> = aliases
-                .into_iter()
-                .map(|(file, names)| (id(file), names.map(at).into()))
-                .collect();
-            assert_eq!(*fs.warned_aliases.lock().unwrap(), aliases);
-        }
-
-        // A file that is gone under all its names is forgotten, and only it.
-        for name in ["logs/c.log", "more/x.log"] {
-            std::fs::remove_file(at(name)).unwrap();
-        }
-        assert_eq!(fs.discover_sources().await.unwrap().len(), 5);
-        assert_eq!(fs.warned_aliases.lock().unwrap().len(), 2);
-    }
-
     /// An entry whose identity is unknown must never alias with another
     /// unknown: a false alias warning teaches operators to ignore true ones.
     #[test]
@@ -7398,8 +6926,8 @@ mod tests {
     }
 
     /// A file whose mtime the filesystem cannot report is never skipped
-    /// (#411): the identity records none there, and letting none match none
-    /// would skip an in-place rewrite that preserved inode and
+    /// (#411): the identity records the empty string there, and letting ""
+    /// match "" would skip an in-place rewrite that preserved inode and
     /// size — indefinitely, on exactly the filesystems that give the check
     /// the least to work with. Unknown must fall through to a real read.
     /// Review of #753: sources may span filesystems, and an inode number is
@@ -7413,9 +6941,10 @@ mod tests {
             seen: Some(FileIdentity {
                 inode: Some(inode),
                 file_size: 0,
-                mtime: None,
+                mtime: String::new(),
                 ctime: None,
-                pages: continuity::Pages::default(),
+                content: None,
+                tail: None,
             }),
             ..FileCursor::default()
         };
@@ -7447,162 +6976,15 @@ mod tests {
         );
     }
 
-    /// #736: the engine keeps a cursor for every file it has ever matched, in
-    /// a table whose empty places are as large. What each keeps on the heap
-    /// is measured in `tests/cursor_memory.rs`.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn a_cursor_is_small() {
-        let size = std::mem::size_of::<FileCursor>();
-        assert!(size <= 456, "a cursor is {size} bytes, at most 456");
-    }
-
-    /// #736: the box is there only while something is in it.
-    #[test]
-    fn a_cursor_has_a_box_only_for_what_is_in_it() {
-        let mut cursor = FileCursor::default();
-        cursor.set_rewound_for(None);
-        cursor.set_delete_candidate(None);
-        cursor.set_handed_on(false);
-        assert!(cursor.rare.is_none(), "nothing was set");
-        assert!(cursor.delete_candidate_mut().is_none());
-
-        let candidate = DeleteCandidate {
-            inode: Some(7),
-            pages: continuity::Pages::default(),
-            end_byte: 8,
-            mtime: None,
-            ctime: None,
-            nlink: None,
-            since: Instant::now(),
-            told: false,
-        };
-        cursor.set_handed_on(true);
-        cursor.set_rewound_for(Some((7, 3)));
-        cursor.set_delete_candidate(Some(candidate));
-        cursor.delete_candidate_mut().unwrap().told = true;
-        assert!(cursor.handed_on());
-        assert_eq!(cursor.rewound_for(), Some((7, 3)));
-        assert!(cursor.delete_candidate().unwrap().told);
-
-        // Each is let go without the others.
-        cursor.set_handed_on(false);
-        assert!(!cursor.handed_on());
-        assert_eq!(cursor.rewound_for(), Some((7, 3)));
-        cursor.set_delete_candidate(None);
-        assert!(cursor.delete_candidate().is_none());
-        assert_eq!(cursor.rewound_for(), Some((7, 3)));
-        cursor.set_rewound_for(None);
-        assert!(cursor.rare.is_none(), "nothing is left in it");
-    }
-
-    /// #736: a cursor keeps the times as instants. The marker must still hold
-    /// the very text it held when the cursor kept that, and two times are the
-    /// same instant exactly when they are the same text.
-    #[cfg(unix)]
-    #[test]
-    fn a_marker_has_the_text_of_the_times_it_always_had() {
-        fn text(at: impl Into<chrono::DateTime<chrono::Utc>>) -> String {
-            at.into().to_rfc3339()
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app.log");
-        std::fs::write(&path, "one\n").unwrap();
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
-        let day = 86_400;
-        let mut seen: Vec<(FileIdentity, String)> = Vec::new();
-        for seconds in [0, 1, 59, day, 366 * day, 1_766_448_000, 2_147_483_648] {
-            for nanos in [0, 1, 1_000, 1_000_000, 120_000_000, 999_999_999] {
-                for before_1970 in [false, true] {
-                    let apart = Duration::new(seconds, nanos);
-                    let at = if before_1970 {
-                        SystemTime::UNIX_EPOCH - apart
-                    } else {
-                        SystemTime::UNIX_EPOCH + apart
-                    };
-                    file.set_modified(at).unwrap();
-                    let md = std::fs::metadata(&path).unwrap();
-                    let (secs, nanos) = ctime_of(&md).unwrap();
-                    let changed = SystemTime::UNIX_EPOCH
-                        + Duration::new(secs as u64, u32::try_from(nanos).unwrap());
-                    let identity = FileSource::identity_of(&md);
-                    // As the filesystem keeps it, which may be coarser.
-                    let mtime = text(md.modified().unwrap());
-                    let ProgressMarker::File {
-                        mtime: recorded,
-                        ctime,
-                        ..
-                    } = FileSource::marker_from("/a", &identity, 0, 4, None)
-                    else {
-                        unreachable!("a file's marker");
-                    };
-                    assert_eq!(recorded, mtime);
-                    assert_eq!(ctime, Some(text(changed)));
-                    assert_eq!(
-                        ctime.as_deref().and_then(parse_ctime),
-                        ctime_of(&md),
-                        "the ctime reads back as the same instant"
-                    );
-                    seen.push((identity, mtime));
-                }
-            }
-        }
-        for (a, a_text) in &seen {
-            for (b, b_text) in &seen {
-                assert_eq!(a.mtime == b.mtime, a_text == b_text, "{a_text} {b_text}");
-            }
-        }
-        let unknown = FileIdentity {
-            mtime: None,
-            ctime: None,
-            ..seen[0].0.clone()
-        };
-        let ProgressMarker::File { mtime, ctime, .. } =
-            FileSource::marker_from("/a", &unknown, 0, 4, None)
-        else {
-            unreachable!("a file's marker");
-        };
-        assert_eq!((mtime.as_str(), ctime), ("", None), "unknown stays unknown");
-    }
-
-    /// #736: a seeded cursor keeps the row's two digests as bytes, and proves
-    /// the file against the very digest the row recorded.
-    #[test]
-    fn a_seeded_digest_is_the_one_the_row_recorded() {
-        let mut chain = PrefixChain::new();
-        for n in 0..10_000u32 {
-            chain.update(&n.wrapping_mul(2_654_435_761).to_le_bytes());
-            let recorded = chain.digest();
-            let seeded = SeededDigest::of(&recorded).expect("a digest this build wrote");
-            assert_eq!(seeded.recorded(), recorded);
-        }
-        let good = chain.digest();
-        for bad in [
-            PrefixDigest {
-                block: PREFIX_BLOCK * 2,
-                ..good.clone()
-            },
-            PrefixDigest {
-                chain: good.chain.to_uppercase(),
-                ..good.clone()
-            },
-            PrefixDigest {
-                sha256: good.sha256[..62].to_string(),
-                ..good.clone()
-            },
-        ] {
-            assert_eq!(SeededDigest::of(&bad), None, "{bad:?}");
-        }
-    }
-
     #[test]
     fn a_file_whose_mtime_cannot_be_read_is_never_skipped() {
         let identity = FileIdentity {
             inode: Some(42),
             file_size: 7,
-            mtime: None,
+            mtime: String::new(),
             ctime: None,
-            pages: continuity::Pages::default(),
+            content: None,
+            tail: None,
         };
         let cursor = FileCursor {
             read_byte: 7,
@@ -8401,36 +7783,6 @@ mod tests {
     /// such fault in the pass budget, which pushed its leg past its job
     /// limit).
     const PASS_DEADLINE: Duration = Duration::from_secs(20);
-
-    /// #736: a file is at its end once a read left nothing complete in it, a
-    /// limit that stops exactly there included. A read that stopped short is
-    /// not, and neither is a file that was not opened again.
-    #[tokio::test]
-    async fn a_pass_tells_which_files_it_read_to_their_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f.log").to_string_lossy().into_owned();
-        std::fs::write(&path, "1\n2\n3\n4\npart").unwrap();
-        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
-        let sources = [src(&path)];
-        let mut at_end = Vec::new();
-        for max_records in [2, 10] {
-            read_pass(&mut fs, &sources, max_records).await;
-            at_end.push(fs.take_at_end().contains(&path));
-        }
-        // Two of four lines; then the other two, before the unfinished one.
-        assert_eq!(at_end, [false, true]);
-        std::fs::write(&path, "1\n2\n3\n4\npart 5\n6\n").unwrap();
-        read_pass(&mut fs, &sources, 2).await;
-        assert!(fs.take_at_end().contains(&path), "stopped at the end");
-        read_pass(&mut fs, &sources, 2).await;
-        assert!(fs.take_at_end().is_empty(), "unchanged, so not opened");
-
-        // A read that found nothing is not named.
-        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
-        std::fs::write(&path, "part").unwrap();
-        read_pass(&mut fs, &sources, 1).await;
-        assert!(fs.take_at_end().is_empty());
-    }
 
     /// One read pass over `sources`, which fails the test if it has not
     /// finished by [`PASS_DEADLINE`].
@@ -11102,7 +10454,7 @@ mod tests {
         fs.commit_progress(&read[0].progress_end).await.unwrap();
         assert!(Path::new(&path).exists());
         assert!(
-            fs.cursors[&path].delete_candidate().is_some(),
+            fs.cursors[&path].delete_candidate.is_some(),
             "a failed rename dropped the candidate"
         );
         assert!(
@@ -11216,7 +10568,7 @@ mod tests {
             .await
             .unwrap();
         fs.commit_progress(&read[0].progress_end).await.unwrap();
-        assert!(fs.cursors[&path].delete_candidate().is_some());
+        assert!(fs.cursors[&path].delete_candidate.is_some());
 
         std::fs::remove_file(&path).unwrap();
         std::thread::sleep(quiet * 2);
@@ -11228,7 +10580,7 @@ mod tests {
         assert!(
             fs.cursors
                 .get(&path)
-                .is_none_or(|c| c.delete_candidate().is_none()),
+                .is_none_or(|c| c.delete_candidate.is_none()),
             "the file is gone, yet its delete candidate is kept to be retried"
         );
     }
@@ -11380,7 +10732,7 @@ mod tests {
                 "{name}: touched after the commit, and deleted"
             );
             assert!(
-                fs.cursors[&path].delete_candidate().is_none(),
+                fs.cursors[&path].delete_candidate.is_none(),
                 "{name}: kept for good, not retried every pass"
             );
             assert!(
@@ -11718,7 +11070,7 @@ mod tests {
         );
         after.arm_delete_from_seed(&path, Some(&mtime), None);
         assert!(
-            after.cursors[&path].delete_candidate().is_some(),
+            after.cursors[&path].delete_candidate.is_some(),
             "a row with no ctime arms the delete, as before"
         );
         pass_after(&mut after, &path, quiet).await;
@@ -12361,7 +11713,7 @@ mod tests {
              open"
         );
         assert!(
-            fs.cursors[&path].delete_candidate().is_none(),
+            fs.cursors[&path].delete_candidate.is_none(),
             "a refusal that cannot change is not retried on every pass"
         );
         assert!(
@@ -12822,7 +12174,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
         assert!(!other.path().join("aside").exists());
         assert!(
-            fs.cursors[&path].delete_candidate().is_some(),
+            fs.cursors[&path].delete_candidate.is_some(),
             "kept to be tried again once the cause is fixed"
         );
         assert!(
@@ -13944,10 +13296,8 @@ mod tests {
         let candidate = |content: Option<ContentFingerprint>, tail: Option<ContentFingerprint>| {
             DeleteCandidate {
                 inode: Some(inode),
-                pages: continuity::Pages::new(
-                    content.as_ref(),
-                    continuity::Tail::at(end, tail).as_ref(),
-                ),
+                content,
+                tail,
                 end_byte: end,
                 mtime: None,
                 ctime: None,
@@ -14186,7 +13536,8 @@ mod tests {
         let content = ContentFingerprint::of(b"one\ntwo\n");
         let candidate = |inode, content: Option<ContentFingerprint>, end_byte| DeleteCandidate {
             inode,
-            pages: continuity::Pages::new(content.as_ref(), None),
+            content,
+            tail: None,
             end_byte,
             mtime: None,
             ctime: None,
@@ -14336,14 +13687,11 @@ mod tests {
         assert_eq!(seeded(Some(7), None, None, None).unwrap().inode, Some(7));
         assert_eq!(seeded(None, Some(40), None, None).unwrap().file_size, 40);
         assert_eq!(
-            seeded(None, None, page.clone(), None)
-                .unwrap()
-                .pages
-                .content(),
+            seeded(None, None, page.clone(), None).unwrap().content,
             page
         );
         assert_eq!(
-            seeded(None, None, None, page.clone()).unwrap().pages.tail(),
+            seeded(None, None, None, page.clone()).unwrap().tail,
             continuity::Tail::at(8, page)
         );
     }
@@ -14455,7 +13803,7 @@ mod tests {
                 tail.clone(),
             );
             fs.arm_delete_from_seed(&path, Some(&mtime), ctime);
-            fs.cursors[&path].delete_candidate().is_some()
+            fs.cursors[&path].delete_candidate.is_some()
         };
         assert!(
             armed(inode, size, content.clone(), ctime.as_deref()),
@@ -14494,7 +13842,7 @@ mod tests {
             // A row from before the ctime was recorded: the mtime is what
             // is compared, and it is put back below.
             fs.arm_delete_from_seed(path, Some(&mtime), None);
-            fs.cursors[path].delete_candidate().is_some()
+            fs.cursors[path].delete_candidate.is_some()
         };
         let set_mtime = |path: &str| {
             std::fs::File::options()
@@ -14666,9 +14014,10 @@ mod tests {
         let identity = |inode| FileIdentity {
             inode: Some(inode),
             file_size: 8,
-            mtime: None,
+            mtime: String::new(),
             ctime: None,
-            pages: continuity::Pages::new(ContentFingerprint::of(b"one\ntwo\n").as_ref(), None),
+            content: ContentFingerprint::of(b"one\ntwo\n"),
+            tail: None,
         };
         let inode = held.inode;
         let run = |held: HeldFile, read_inode: u64| {
@@ -14700,9 +14049,10 @@ mod tests {
         let identity = |inode: u64, size: u64| FileIdentity {
             inode: Some(inode),
             file_size: size,
-            mtime: None,
+            mtime: String::new(),
             ctime: None,
-            pages: continuity::Pages::new(ContentFingerprint::of(b"one\ntwo\n").as_ref(), None),
+            content: ContentFingerprint::of(b"one\ntwo\n"),
+            tail: None,
         };
         let fresh = |read_end| {
             let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
@@ -14857,9 +14207,10 @@ mod tests {
             identity: FileIdentity {
                 inode: Some(inode),
                 file_size: 30,
-                mtime: None,
+                mtime: String::new(),
                 ctime: None,
-                pages: continuity::Pages::default(),
+                content: None,
+                tail: None,
             },
             discontinuity: None,
             start_tail: None,
@@ -15594,11 +14945,7 @@ mod tests {
         fs.commit_progress(&marker).await.unwrap();
         let seen = fs.cursors[&path].seen.as_ref().unwrap();
         assert_eq!(seen.inode, Some(inode));
-        assert_eq!(
-            seen.pages.content(),
-            page,
-            "a legacy row names none of its own"
-        );
+        assert_eq!(seen.content, page, "a legacy row names none of its own");
     }
 
     /// A batch read in a generation the file has left is stale even when the
@@ -15991,16 +15338,14 @@ mod tests {
             "/a".to_owned(),
             FileCursor {
                 read_byte: 9,
-                rare: Some(Box::new(Rare {
-                    rewound_for: Some((41, 5)),
-                    ..Rare::default()
-                })),
+                rewound_for: Some((41, 5)),
                 seen: Some(FileIdentity {
                     inode: Some(42),
                     file_size: 9,
-                    mtime: None,
+                    mtime: String::new(),
                     ctime: None,
-                    pages: continuity::Pages::default(),
+                    content: None,
+                    tail: None,
                 }),
                 ..FileCursor::default()
             },
@@ -16096,46 +15441,10 @@ mod tests {
             row.tail.clone(),
         );
         fs.arm_delete_from_seed(&path, Some(&row.mtime), row.ctime.as_deref());
-        let candidate = fs.cursors[&path].delete_candidate().unwrap();
-        assert_eq!(
-            candidate.pages.tail(),
-            continuity::Tail::at(row.end, row.tail.clone())
-        );
+        let candidate = fs.cursors[&path].delete_candidate.as_ref().unwrap();
+        assert_eq!(candidate.tail, row.tail);
         assert_eq!(candidate.end_byte, row.end);
-        assert_eq!(candidate.pages.content(), row.content);
-    }
-
-    /// A commit arms it with both pages of its marker, for the check the
-    /// delete makes when the quiet period is over.
-    #[tokio::test]
-    async fn a_delete_armed_by_a_commit_carries_both_pages_of_its_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app.log").to_string_lossy().into_owned();
-        // Longer than a page, so that the first and the last are not the same.
-        std::fs::write(&path, header() + &body("old", 0..50)).unwrap();
-        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, true)
-            .with_delete_quiet_period(Duration::from_secs(3600));
-        let read = fs
-            .read_batch_candidates(&src(&path), 1_000, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
-        fs.commit_progress(&read[0].progress_end).await.unwrap();
-        let ProgressMarker::File {
-            end_byte,
-            content_fingerprint: Some(first),
-            tail_fingerprint: Some(last),
-            ..
-        } = &read[0].progress_end
-        else {
-            panic!("a marker with both pages: {:?}", read[0].progress_end);
-        };
-        assert_ne!(first, last);
-        let candidate = fs.cursors[&path].delete_candidate().unwrap();
-        assert_eq!(candidate.pages.content().as_ref(), Some(first));
-        assert_eq!(
-            candidate.pages.tail(),
-            continuity::Tail::at(*end_byte, Some(last.clone()))
-        );
+        assert_eq!(candidate.content, row.content);
     }
 
     /// A path whose file cannot be opened - for a reason other than being
@@ -16193,72 +15502,40 @@ mod tests {
         (row, Some(*file_size))
     }
 
-    /// What the source holds of every path, to compare two of them by.
-    #[cfg(unix)]
-    fn cursors_text(fs: &FileSource) -> std::collections::BTreeMap<&str, String> {
-        fs.cursors
-            .iter()
-            .map(|(path, cursor)| (path.as_str(), format!("{cursor:?}")))
-            .collect()
-    }
-
-    /// The rows of `committed` that a restart keeps, and what it asked for
-    /// (#736).
-    #[cfg(unix)]
-    fn picked(
-        fs: &FileSource,
-        committed: &[CommittedFile],
-    ) -> Option<(Vec<CommittedFile>, WantedRows)> {
-        let mut wanted = fs.wanted_rows()?;
-        wanted.keep(committed.iter().cloned());
-        Some((wanted.kept.clone(), wanted))
-    }
-
     /// A restart over `pattern`: every path's own seed from `rows` (one
     /// file per path here), as the engine's seed gives it, then the
-    /// recognition the engine runs after it. Recognised from the rows a
-    /// restart keeps, which must come to the same as every row (#736).
+    /// recognition the engine runs after it.
     #[cfg(unix)]
     fn restart_over(
         pattern: &str,
         rows: &[(String, ArchivedEnd, Option<u64>)],
         delete_after_commit: bool,
     ) -> (FileSource, Vec<Recognised>) {
-        let seeded = || {
-            let mut fs = FileSource::new(
-                vec![pattern.to_string()],
-                TelemetryFormat::Raw,
-                delete_after_commit,
+        let mut fs = FileSource::new(
+            vec![pattern.to_string()],
+            TelemetryFormat::Raw,
+            delete_after_commit,
+        );
+        for (path, row, size) in rows {
+            fs.seed_committed_from(
+                path,
+                row.end_byte,
+                row.inode,
+                *size,
+                row.content.clone(),
+                row.tail.clone(),
             );
-            for (path, row, size) in rows {
-                fs.seed_committed_from(
-                    path,
-                    row.end_byte,
-                    row.inode,
-                    *size,
-                    row.content.clone(),
-                    row.tail.clone(),
-                );
-            }
-            fs
-        };
-        let committed: Vec<CommittedFile> = rows
+        }
+        let committed: Vec<CommittedFile<'_>> = rows
             .iter()
             .map(|(path, archived, size)| CommittedFile {
-                path: path.clone(),
+                path: path.as_str(),
                 archived: archived.clone(),
                 observed_size: *size,
                 prefix: None,
             })
             .collect();
-        let mut fs = seeded();
-        let recognised = picked(&fs, &committed).map_or_else(Vec::new, |(rows, wanted)| {
-            fs.recognise_rotated(&rows, &wanted).unwrap()
-        });
-        let mut whole = seeded();
-        let from_every_row = whole.recognise_rotated(&committed, &WantedRows::every(None));
-        assert_eq!(Some(&recognised), from_every_row.as_ref());
-        assert_eq!(cursors_text(&fs), cursors_text(&whole));
+        let recognised = fs.recognise_rotated(&committed);
         (fs, recognised)
     }
 
@@ -16532,24 +15809,20 @@ mod tests {
         );
         let before = format!("{:?}", fs.cursors.get(&at));
         let gone = p("gone.log");
-        let rows = [
+        let recognised = fs.recognise_rotated(&[
             CommittedFile {
-                path: at.clone(),
+                path: &at,
                 archived: own,
                 observed_size: own_size,
                 prefix: None,
             },
             CommittedFile {
-                path: gone,
+                path: &gone,
                 archived: lower,
                 observed_size: lower_size,
                 prefix: None,
             },
-        ];
-        assert!(fs.wanted_rows().is_none(), "the seed names the only file");
-        let recognised = fs
-            .recognise_rotated(&rows, &WantedRows::every(None))
-            .unwrap();
+        ]);
         assert!(recognised.is_empty(), "{recognised:?}");
         assert_eq!(format!("{:?}", fs.cursors.get(&at)), before);
         assert_eq!(lines_of(&mut fs, &at).await, vec!["three"]);
@@ -16668,10 +15941,10 @@ mod tests {
             row(&gone, None),
             row(&in_gone_dir, Some(ia)),
         ];
-        let committed: Vec<CommittedFile> = rows
+        let committed: Vec<CommittedFile<'_>> = rows
             .iter()
             .map(|(path, inode)| CommittedFile {
-                path: path.clone(),
+                path: path.as_str(),
                 archived: ArchivedEnd {
                     inode: *inode,
                     end_byte: 1,
@@ -16684,7 +15957,7 @@ mod tests {
             .collect();
         let tried = |dev: u64| {
             rotated_rows(&committed, dev, ia)
-                .map(|row| (row.path.as_str(), row.archived.inode))
+                .map(|row| (row.path, row.archived.inode))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -17104,57 +16377,35 @@ mod tests {
         rows: &[CopyRow],
         delete_after_commit: bool,
     ) -> (FileSource, Vec<Recognised>) {
-        let committed = committed_files(rows);
-        let mut fs = seeded_from(pattern, &committed, delete_after_commit);
-        let copies = match picked(&fs, &committed) {
-            None => Vec::new(),
-            Some((rows, wanted)) => {
-                let renamed = fs.recognise_rotated(&rows, &wanted);
-                assert_eq!(renamed, Some(vec![]), "nothing here is renamed");
-                let (copies, undecided) = fs.recognise_copies(&rows, &wanted).await;
-                assert!(undecided.is_empty(), "nothing changed: {undecided:?}");
-                copies
-            }
-        };
-        (fs, copies)
-    }
-
-    #[cfg(unix)]
-    fn committed_files(rows: &[CopyRow]) -> Vec<CommittedFile> {
-        rows.iter()
-            .map(|(path, archived, size, prefix)| CommittedFile {
-                path: path.clone(),
-                archived: archived.clone(),
-                observed_size: *size,
-                prefix: prefix.clone(),
-            })
-            .collect()
-    }
-
-    /// A source over `pattern` with every path's own seed, one row a path.
-    #[cfg(unix)]
-    fn seeded_from(
-        pattern: &str,
-        committed: &[CommittedFile],
-        delete_after_commit: bool,
-    ) -> FileSource {
         let mut fs = FileSource::new(
             vec![pattern.to_string()],
             TelemetryFormat::Raw,
             delete_after_commit,
         );
-        for row in committed {
+        for (path, row, size, prefix) in rows {
             fs.seed_committed_from(
-                &row.path,
-                row.archived.end_byte,
-                row.archived.inode,
-                row.observed_size,
-                row.archived.content.clone(),
-                row.archived.tail.clone(),
+                path,
+                row.end_byte,
+                row.inode,
+                *size,
+                row.content.clone(),
+                row.tail.clone(),
             );
-            fs.seed_prefix_digest(&row.path, row.archived.end_byte, row.prefix.clone());
+            fs.seed_prefix_digest(path, row.end_byte, prefix.clone());
         }
-        fs
+        let committed: Vec<CommittedFile<'_>> = rows
+            .iter()
+            .map(|(path, archived, size, prefix)| CommittedFile {
+                path: path.as_str(),
+                archived: archived.clone(),
+                observed_size: *size,
+                prefix: prefix.clone(),
+            })
+            .collect();
+        let renamed = fs.recognise_rotated(&committed);
+        assert!(renamed.is_empty(), "nothing here is renamed: {renamed:?}");
+        let copies = fs.recognise_copies(&committed).await;
+        (fs, copies)
     }
 
     /// logrotate's `copytruncate`: copy `from` to `to`, then truncate `from`
@@ -17497,10 +16748,10 @@ mod tests {
             }),
             ("a path that still holds its bytes", still_held.clone()),
         ];
-        let committed: Vec<CommittedFile> = rows
+        let committed: Vec<CommittedFile<'_>> = rows
             .iter()
             .map(|(_, (path, archived, size, prefix))| CommittedFile {
-                path: path.clone(),
+                path: path.as_str(),
                 archived: archived.clone(),
                 observed_size: *size,
                 prefix: prefix.clone(),
@@ -17516,356 +16767,6 @@ mod tests {
             })
             .collect();
         assert_eq!(tried, vec!["the good row"]);
-
-        // What a restart keeps of them (#736): what the row alone rules out
-        // is left out, what takes a look at the file or a path is not. The
-        // row of the copy's own inode is kept for a rename.
-        let mut wanted = WantedRows {
-            inodes: [inode].into(),
-            heads: vec![head.clone()],
-            ..WantedRows::default()
-        };
-        let kept: Vec<&str> = rows
-            .iter()
-            .zip(&committed)
-            .filter(|(_, row)| wanted.wants(row))
-            .map(|((what, _), _)| *what)
-            .collect();
-        assert_eq!(
-            kept,
-            vec![
-                "the good row",
-                "the file's own path",
-                "the file's own inode",
-                "no inode",
-                "ending past the file",
-                "seen longer than the file",
-                "a path that still holds its bytes",
-            ]
-        );
-    }
-
-    /// The row of `path` archived to `end` when it held `text`, by a source
-    /// that read it from byte 0.
-    #[cfg(unix)]
-    fn row_of(path: &str, text: &[u8], end: usize) -> CommittedFile {
-        CommittedFile {
-            path: path.to_string(),
-            archived: ArchivedEnd {
-                inode: std::fs::metadata(path).ok().as_ref().and_then(inode_of),
-                end_byte: end as u64,
-                content: ContentFingerprint::of(text),
-                tail: ContentFingerprint::of_tail(&text[..end]),
-            },
-            observed_size: Some(text.len() as u64),
-            prefix: Some(digest_of(&text[..end])),
-        }
-    }
-
-    /// #736: the rows kept for a new file are all that it can be a copy of,
-    /// whatever length it has by the time it is decided on, or it is not
-    /// decided on. A row's first page is shorter than the file's where the
-    /// original was read below 4 KiB, and longer where the file still is.
-    #[cfg(unix)]
-    #[test]
-    fn no_row_a_file_can_be_a_copy_of_is_left_out_at_any_length() {
-        const SIZES: [usize; 8] = [1, 2, 100, 4_095, 4_096, 4_097, 5_000, 9_000];
-        let dir = tempfile::tempdir().unwrap();
-        let text: Vec<u8> = (0..9_000u32).map(|i| b'a' + (i % 23) as u8).collect();
-        // Originals that are gone, archived at each size.
-        let rows: Vec<CommittedFile> = SIZES
-            .iter()
-            .map(|size| {
-                let gone = dir.path().join(format!("gone-{size}.log"));
-                let mut row = row_of(&gone.to_string_lossy(), &text[..*size], *size);
-                row.archived.inode = Some(1);
-                row
-            })
-            .collect();
-        let (mut shorter, mut longer, mut undecided) = (0, 0, 0);
-        for noted in SIZES {
-            let page = |size: usize| text[..size.min(ContentFingerprint::MAX_LEN)].to_vec();
-            let mut wanted = WantedRows {
-                heads: vec![b"another file\n".to_vec(), page(noted)],
-                ..WantedRows::default()
-            };
-            let kept: Vec<CommittedFile> = rows
-                .iter()
-                .filter(|row| wanted.wants(row))
-                .cloned()
-                .collect();
-            for size in SIZES {
-                let head = page(size);
-                let accepted = |rows: &[CommittedFile]| -> Vec<u64> {
-                    copied_rows(rows, "copy", 2, size as u64, &head)
-                        .map(|row| row.archived.end_byte)
-                        .collect()
-                };
-                let of_all = accepted(&rows);
-                assert_eq!(of_all.len(), SIZES.iter().filter(|s| **s <= size).count());
-                if !wanted.has_all_starting_like(&head) {
-                    assert_ne!(page(noted), head);
-                    undecided += 1;
-                    continue;
-                }
-                assert_eq!(
-                    accepted(&kept),
-                    of_all,
-                    "noted at {noted}, decided at {size}"
-                );
-                for end in of_all {
-                    let of_row = (end as usize).min(ContentFingerprint::MAX_LEN);
-                    shorter += usize::from(of_row < head.len());
-                }
-                longer += rows.len() - kept.len();
-            }
-        }
-        assert!(shorter > 0 && longer > 0 && undecided > 0);
-    }
-
-    /// Every row of `committed`, wanted or not.
-    #[cfg(unix)]
-    fn every_row(committed: &[CommittedFile]) -> WantedRows {
-        WantedRows {
-            kept: committed.to_vec(),
-            ..WantedRows::every(None)
-        }
-    }
-
-    /// Numbers for a generated case, the same at every run.
-    #[cfg(unix)]
-    struct Draw(u64);
-
-    #[cfg(unix)]
-    impl Draw {
-        fn below(&mut self, n: usize) -> usize {
-            // SplitMix64.
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut x = self.0;
-            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            ((x ^ (x >> 31)) % n as u64) as usize
-        }
-
-        fn one_in(&mut self, n: usize) -> bool {
-            self.below(n) == 0
-        }
-
-        /// A file's content: the start of one of a few texts, which share
-        /// their first lines or their whole first page.
-        fn text(&mut self) -> Vec<u8> {
-            let page = "0123456789abcde\n".repeat(256);
-            let (whole, cuts): (String, &[usize]) = match self.below(4) {
-                0 => ("one\ntwo\nthree\nfour\n".into(), &[4, 8, 14, 19]),
-                1 => ("one\ntwo\nTHREE\nFOUR\n".into(), &[4, 8, 14, 19]),
-                2 => (page + "five\nsix\n", &[16, 4_080, 4_096, 4_101, 4_105]),
-                _ => (page + "FIVE\nSIX\n", &[16, 4_080, 4_096, 4_101, 4_105]),
-            };
-            whole.as_bytes()[..cuts[self.below(cuts.len())]].to_vec()
-        }
-    }
-
-    /// #736: what a restart decides on the rows it kept is what it decides on
-    /// every row, for generated ledgers and files: renamed, copied, copied and
-    /// truncated, grown, rewritten or gone while the engine was stopped, with
-    /// first pages that many share, and changed once more between the moment
-    /// the rows are picked and the decision.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_kept_rows_decide_what_every_row_decides() {
-        let (mut resumed, mut left_to_two, mut read_again, mut dropped) = (0, 0, 0, 0);
-        let mut changed_an_answer = 0;
-        for round in 0..3_000 {
-            let mut draw = Draw(round);
-            let dir = tempfile::tempdir().unwrap();
-            let p = |name: String| dir.path().join(name).to_string_lossy().into_owned();
-            // What was archived before the stop.
-            let mut committed = Vec::new();
-            for n in 0..1 + draw.below(4) {
-                let (path, text) = (p(format!("app{n}.log")), draw.text());
-                std::fs::write(&path, &text).unwrap();
-                let end = match draw.below(3) {
-                    0 => text.iter().position(|b| *b == b'\n').unwrap() + 1,
-                    _ => text.len(),
-                };
-                let mut row = row_of(&path, &text, end);
-                match draw.below(20) {
-                    0 => row.archived.inode = None,
-                    1 => row.archived.content = None,
-                    2 => row.archived.tail = None,
-                    3 => row.prefix = None,
-                    4 => row.archived.end_byte = 0,
-                    5 => row.observed_size = None,
-                    _ => {}
-                }
-                committed.push(row);
-            }
-            // What became of each file: `new` is a name nothing was archived
-            // under.
-            let step = |draw: &mut Draw, path: &str, new: &str| match draw.below(9) {
-                0 | 1 => drop(std::fs::rename(path, new)),
-                2 | 3 => {
-                    if std::fs::copy(path, new).is_ok() {
-                        std::fs::write(path, "").unwrap();
-                    }
-                }
-                4 => drop(std::fs::copy(path, new)),
-                5 => {
-                    let at = std::fs::OpenOptions::new().append(true).open(path);
-                    if let Ok(mut file) = at {
-                        file.write_all(b"three\nfour\n").unwrap();
-                    }
-                }
-                6 => std::fs::write(path, draw.text()).unwrap(),
-                7 => {
-                    // Another file at the path. The one it replaces is kept,
-                    // so that its inode is not used again at once.
-                    let _ = std::fs::rename(path, format!("{path}.kept"));
-                    std::fs::write(path, draw.text()).unwrap();
-                }
-                _ if draw.one_in(3) => std::fs::write(new, "").unwrap(),
-                _ => std::fs::write(new, draw.text()).unwrap(),
-            };
-            for (n, row) in committed.iter().enumerate() {
-                for turn in 0..1 + draw.below(2) {
-                    step(&mut draw, &row.path, &p(format!("new{n}{turn}.log")));
-                }
-            }
-            let pattern = p("*.log".into());
-            let mut fs = seeded_from(&pattern, &committed, false);
-            let mut whole = seeded_from(&pattern, &committed, false);
-            let first = picked(&fs, &committed);
-
-            // The files as they are when it is decided.
-            if first.is_some() && draw.one_in(2) {
-                let mut there: Vec<_> = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path().to_string_lossy().into_owned())
-                    .filter(|path| path.ends_with(".log"))
-                    .collect();
-                there.sort();
-                let path = &there[draw.below(there.len())];
-                step(&mut draw, path, &p("late.log".into()));
-            }
-
-            let Some((rows, wanted)) = first else {
-                continue;
-            };
-            dropped += committed.len() - rows.len();
-            let (of_all, none) = whole.recognise(&every_row(&committed)).await;
-            assert!(none.is_none(), "every row was there");
-            let (mut of_kept, again) = fs.recognise(&wanted).await;
-            if let Some(mut wanted) = again {
-                read_again += 1;
-                // Would the rows at hand have come to the same?
-                let mut hasty = seeded_from(&pattern, &committed, false);
-                let at_hand = every_row(&rows);
-                changed_an_answer += usize::from(hasty.recognise(&at_hand).await.0 != of_all);
-                wanted.keep(committed.iter().cloned());
-                assert_eq!(wanted.kept.len(), committed.len());
-                let (rest, none) = fs.recognise(&wanted).await;
-                assert!(none.is_none(), "round {round}: every row was there");
-                of_kept.extend(rest);
-            }
-            let sorted = |mut found: Vec<Recognised>| {
-                found.sort_by(|a, b| a.path.cmp(&b.path));
-                found
-            };
-            let (of_kept, of_all) = (sorted(of_kept), sorted(of_all));
-            assert_eq!(of_kept, of_all, "round {round}");
-            assert_eq!(cursors_text(&fs), cursors_text(&whole), "round {round}");
-            resumed += of_all.len();
-            for file in whole.unnamed_files() {
-                let Some((_, head)) = first_page(&file.path) else {
-                    continue;
-                };
-                let rows = copied_rows(&committed, &file.path, file.inode, file.len, &head);
-                left_to_two += usize::from(rows.count() > 1);
-            }
-        }
-        let seen = [resumed, left_to_two, read_again, changed_an_answer, dropped];
-        println!(
-            "resumed, left to two originals, read again, of which with another answer, rows not \
-             kept: {seen:?}"
-        );
-        assert!(seen.iter().all(|n| *n >= 10), "{seen:?} shows too little");
-    }
-
-    /// #736: an empty new file is a copy of nothing, so no row is read for it,
-    /// however many there are. One that has grown by the time of the decision
-    /// is decided on every row.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn no_row_is_read_for_an_empty_file_until_it_grows() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
-        let archived = |name: &str, text: &str| {
-            std::fs::write(p(name), text).unwrap();
-            let row = row_of(&p(name), text.as_bytes(), text.len());
-            std::fs::rename(p(name), p(&format!("{name}.kept"))).unwrap();
-            row
-        };
-        let committed = [archived("a.log", "\n"), archived("b.log", "one\n")];
-        let mut fs = seeded_from(&p("*.log"), &committed, false);
-        for n in 0..=MAX_TOLD_APART {
-            std::fs::write(p(&format!("empty{n}.log")), "").unwrap();
-        }
-        assert!(fs.wanted_rows().is_none(), "every new file is empty");
-
-        std::fs::write(p("copy-of-a.log"), "\n").unwrap();
-        let (rows, wanted) = picked(&fs, &committed).unwrap();
-        assert_eq!(rows.len(), 1, "one byte is enough to be looked for");
-        assert!(!wanted.every, "the empty files do not count");
-        let mut other = seeded_from(&p("*.log"), &committed, false);
-        let (found, again) = other.recognise(&wanted).await;
-        assert!(again.is_none(), "nothing is left to decide: {again:?}");
-        let found: Vec<(String, u64)> = found.into_iter().map(|f| (f.path, f.end_byte)).collect();
-        assert_eq!(found, [(p("copy-of-a.log"), 1)]);
-
-        std::fs::write(p("empty0.log"), "one\ntwo\n").unwrap();
-        // Another file renamed over one of them.
-        std::fs::rename(p("a.log.kept"), p("empty1.log")).unwrap();
-        let (mut found, again) = fs.recognise(&wanted).await;
-        let mut wanted = again.expect("two files have grown");
-        assert!(wanted.every);
-        wanted.keep(committed.iter().cloned());
-        let (rest, none) = fs.recognise(&wanted).await;
-        assert!(none.is_none());
-        found.extend(rest);
-        let mut found: Vec<(String, u64)> =
-            found.into_iter().map(|f| (f.path, f.end_byte)).collect();
-        found.sort();
-        let want = [("copy-of-a.log", 1), ("empty0.log", 4), ("empty1.log", 1)];
-        assert_eq!(found, want.map(|(name, end)| (p(name), end)));
-    }
-
-    /// #736: with more new files than are told apart every row is kept, and
-    /// the files are recognised as before.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn many_new_files_are_recognised_from_every_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = |name: String| dir.path().join(name).to_string_lossy().into_owned();
-        for new in [MAX_TOLD_APART, MAX_TOLD_APART + 1] {
-            let committed: Vec<CommittedFile> = (0..new)
-                .map(|n| {
-                    let (path, text) = (p(format!("a{n}")), format!("file {new} {n}\n"));
-                    std::fs::write(&path, &text).unwrap();
-                    let row = row_of(&path, text.as_bytes(), text.len());
-                    std::fs::rename(&path, p(format!("b{n}"))).unwrap();
-                    row
-                })
-                .collect();
-            let mut fs = seeded_from(&p("*".into()), &committed, false);
-            let (rows, wanted) = picked(&fs, &committed).unwrap();
-            assert_eq!(wanted.every, new > MAX_TOLD_APART);
-            assert_eq!(rows.len(), new);
-            let (renamed, again) = fs.recognise(&wanted).await;
-            assert_eq!((renamed.len(), again.is_none()), (new, true));
-            for n in 0..new {
-                std::fs::remove_file(p(format!("b{n}"))).unwrap();
-            }
-        }
     }
 
     /// #748: every read records the digest of every byte below its end,

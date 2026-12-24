@@ -101,8 +101,9 @@ const MAX_BACKOFF_ROUNDS: u32 = 32;
 /// last one read is a lower bound.
 ///
 /// Returns `false` when the budget ran out. The client is then pointed at
-/// its next candidate (#634 review), unless it left the silent one already
-/// (#727).
+/// its next candidate (#634 review): it moves its preference only on an
+/// answer, so an endpoint that accepts and never answers would otherwise be
+/// asked first by every later request.
 pub async fn read_level(
     admin: &AdminClient,
     level: &ClusterFeatureLevel,

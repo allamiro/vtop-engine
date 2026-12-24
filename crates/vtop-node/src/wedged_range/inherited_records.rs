@@ -32,7 +32,6 @@ const B: usize = 1;
 const C: usize = 2;
 const PRODUCER: Uuid = Uuid::from_u128(0xB1);
 const OTHER_PRODUCER: Uuid = Uuid::from_u128(0xB2);
-const THIRD_PRODUCER: Uuid = Uuid::from_u128(0xB3);
 /// How long a session takes to open, at most, and an announced mark to arrive.
 const SESSION: Duration = Duration::from_millis(500);
 
@@ -90,8 +89,7 @@ impl Sessions {
             if connected.iter().any(|open| Arc::ptr_eq(open, &follower)) {
                 continue;
             }
-            let fenced =
-                follower.fence_sent_by(Some(node_id(self.me)), epoch, &leader.epoch_starts());
+            let fenced = follower.fence(epoch, &leader.epoch_starts());
             if let Ok(answer) = fenced {
                 let history = FencedHistory {
                     node_id: node_id(node),
@@ -107,7 +105,7 @@ impl Sessions {
         if let Some(mark) = announced {
             for follower in self.fenced_at(mark.fencing_epoch) {
                 // One that refuses it is told again at the next pass.
-                let _ = follower.observe_hwm_sent_by(Some(node_id(self.me)), &mark);
+                let _ = follower.observe_hwm(&mark);
             }
         }
     }
@@ -130,7 +128,7 @@ impl ReplicaSet for Sessions {
                 break;
             }
             let stored = follower
-                .apply_append_batch_sent_by(Some(node_id(self.me)), requests)
+                .apply_append_batch(requests)
                 .is_ok_and(|answer| answer.local_committed_offset >= leader_committed_offset);
             follower_acks += usize::from(stored && reach == Records::Arrive);
         }
@@ -142,7 +140,7 @@ impl ReplicaSet for Sessions {
 
     fn propagate_committed_hwm(&self, update: &CommittedHwmUpdate) {
         for follower in self.fenced_at(update.fencing_epoch) {
-            let _ = follower.observe_hwm_sent_by(Some(node_id(self.me)), update);
+            let _ = follower.observe_hwm(update);
         }
     }
 
@@ -354,10 +352,6 @@ impl LeasePublisher for Process {
         }
     }
 
-    fn observe_holder(&self, fencing_epoch: u64, holder: Uuid) {
-        self.meta.observe_holder(fencing_epoch, holder);
-    }
-
     fn suspend(&self, fencing_epoch: u64) {
         match self.leading() {
             Some(leading) => leading.publisher.suspend(fencing_epoch),
@@ -436,7 +430,7 @@ impl Nodes {
             loop {
                 let range = metadata.range();
                 if let Some(lease) = range.lease {
-                    process.observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
+                    let _ = lease;
                 }
                 if range.fencing_epoch > 0 {
                     process.observe(range.fencing_epoch);
@@ -672,7 +666,6 @@ async fn b_serves_late(nodes: &mut Nodes, epoch: u64, at: u64) {
         "the case is gone, metadata refuses a late report: {answer:?}"
     );
     let process = nodes.open(B);
-    process.observe_holder(epoch, node_id(B));
     process.observe(epoch);
     let own = nodes.cluster.replica(B);
     own.apply_append(&ReplicaAppendRequest {
@@ -727,21 +720,20 @@ async fn an_acknowledged_record_survives(v2: bool, b_led: BLed) {
             nodes.next_leader(Some(third)).await
         }
     };
-    let written = if v2 {
-        nodes.publish_the_marker(last)
+    if v2 {
+        nodes.publish_the_marker(last).expect("a majority is up");
     } else {
-        let last = nodes.produce(last, THIRD_PRODUCER, 0, "last");
-        last.map(Some).map_err(|refused| format!("{refused:?}"))
-    };
+        nodes
+            .produce(last, OTHER_PRODUCER, 0, "last")
+            .expect("a majority is up");
+    }
     let (held, _) = nodes.read(last);
-    for value in acknowledged.into_iter().rev() {
+    for value in acknowledged {
         assert!(
             held.iter().any(|record| record == value),
-            "{value:?} was acknowledged, and {last:?} does not show it: {held:?}. Its first \
-             write: {written:?}"
+            "{value:?} was acknowledged and is gone: {last:?} has {held:?}"
         );
     }
-    written.expect("a majority is up");
 }
 
 #[tokio::test(start_paused = true)]

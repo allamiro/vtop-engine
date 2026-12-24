@@ -13,11 +13,8 @@
 //! version marker, and the effective-config report, which has one too. A test
 //! reads this crate's sources and fails for any other place that prints JSON.
 
-use std::io::Write;
-
 use serde::Serialize;
 use serde_json::Value;
-use vtop_core::errors::VtopError;
 
 /// The current version of every stamped report. They share one number: a
 /// report changing incompatibly is the event that matters, not which one.
@@ -39,105 +36,6 @@ pub fn stamp(mut value: Value) -> Value {
 /// call a command made before it had a version.
 pub fn pretty<T: Serialize + ?Sized>(report: &T) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(&stamp(serde_json::to_value(report)?))
-}
-
-/// A pretty-printed JSON array written a row at a time (#736): the pieces
-/// [`JsonRows::row`] gives, then [`JsonRows::end`], are the text of
-/// [`serde_json::to_string_pretty`] of the whole array. Until the end is
-/// written the text is not valid JSON, so output that stopped at an error
-/// cannot be taken for a complete one.
-pub struct JsonRows {
-    /// The line break and indentation before each row.
-    indent: &'static str,
-    end: &'static str,
-    started: bool,
-}
-
-impl JsonRows {
-    /// An array that is the whole output.
-    pub fn top_level() -> Self {
-        Self {
-            indent: "\n  ",
-            end: "\n]",
-            started: false,
-        }
-    }
-
-    /// An array in a field of the outermost object.
-    pub fn nested() -> Self {
-        Self {
-            indent: "\n    ",
-            end: "\n  ]",
-            started: false,
-        }
-    }
-
-    /// The next row's text, with what separates it from the one before.
-    pub fn row<T: Serialize + ?Sized>(&mut self, row: &T) -> Result<String, serde_json::Error> {
-        // Through `Value`, as `pretty` goes: it orders the keys. A line break
-        // inside a string is escaped, so every one here is layout.
-        let text = serde_json::to_string_pretty(&serde_json::to_value(row)?)?;
-        let before = if self.started { "," } else { "[" };
-        self.started = true;
-        Ok(format!(
-            "{before}{}{}",
-            self.indent,
-            text.replace('\n', self.indent)
-        ))
-    }
-
-    /// What closes the array.
-    pub fn end(&self) -> &'static str {
-        if self.started {
-            self.end
-        } else {
-            "[]"
-        }
-    }
-}
-
-/// Standard output for a report that is printed in pieces (#736).
-///
-/// Stdout itself writes at every line break, so a reader that takes one line
-/// and closes the pipe (`| head -n 1`) is gone before the next line is
-/// written, however short the report is. Held back here, a report of less
-/// than [`Printer::HELD`] is one write, as it is when it is one string. A
-/// write that fails is an error for the command to return, where `print!`
-/// panics.
-pub struct Printer<W: Write = std::io::Stdout>(std::io::BufWriter<W>);
-
-impl Printer {
-    pub fn stdout() -> Self {
-        Self::to(std::io::stdout())
-    }
-}
-
-impl<W: Write> Printer<W> {
-    /// Bytes held before they are written.
-    pub const HELD: usize = 64 * 1024;
-
-    pub fn to(out: W) -> Self {
-        Self(std::io::BufWriter::with_capacity(Self::HELD, out))
-    }
-
-    pub fn text(&mut self, text: &str) -> Result<(), VtopError> {
-        self.0.write_all(text.as_bytes()).map_err(not_written)
-    }
-
-    pub fn line(&mut self, line: &str) -> Result<(), VtopError> {
-        self.text(line)?;
-        self.text("\n")
-    }
-
-    /// Write what is held. A report that ends without this may lose its end
-    /// and not say so.
-    pub fn flush(&mut self) -> Result<(), VtopError> {
-        self.0.flush().map_err(not_written)
-    }
-}
-
-fn not_written(error: std::io::Error) -> VtopError {
-    VtopError::Other(format!("the output could not be written: {error}"))
 }
 
 /// `serde_json::json!` of a stamped report.
@@ -162,15 +60,9 @@ pub const NOT_STAMPED: &[(&str, usize, &str, &str)] = &[
     ),
     (
         "commands.rs",
-        1,
-        "process-once --json",
-        "an array of rows: a row gains fields, the array has nowhere to put one",
-    ),
-    (
-        "commands.rs",
-        0,
-        "discover --json and list-batches --json, whose rows `JsonRows` prints",
-        "arrays of rows, as the one above",
+        3,
+        "discover --json, process-once --json, list-batches --json",
+        "arrays of rows: a row gains fields, the array has nowhere to put one",
     ),
     (
         "commands.rs",
@@ -209,89 +101,6 @@ mod tests {
         assert_eq!(stamped["report_version"], 1);
         assert_eq!(stamped["status"], "ok");
         assert_eq!(stamped["passed"], true);
-    }
-
-    #[test]
-    fn rows_written_one_at_a_time_are_the_text_of_the_whole_array() {
-        let row = |name: &str| {
-            serde_json::json!({
-                "name": name, "empty": [], "none": {}, "nested": {"list": [1, 2], "a": "b"},
-            })
-        };
-        let rows = [row("a"), row("line\nbreak \"quoted\""), row("\u{e9}")];
-        for count in 0..=rows.len() {
-            let rows = &rows[..count];
-            let written = |mut json: JsonRows| {
-                let mut text = String::new();
-                for row in rows {
-                    text.push_str(&json.row(row).unwrap());
-                    assert!(
-                        serde_json::from_str::<Value>(&text).is_err(),
-                        "output cut short here would read as complete: {text}"
-                    );
-                }
-                text + json.end()
-            };
-            assert_eq!(
-                written(JsonRows::top_level()),
-                serde_json::to_string_pretty(rows).unwrap()
-            );
-            assert_eq!(
-                format!("{{\n  \"rows\": {}\n}}", written(JsonRows::nested())),
-                serde_json::to_string_pretty(&serde_json::json!({ "rows": rows })).unwrap()
-            );
-        }
-    }
-
-    /// A reader that counts the writes, and is gone after `takes` of them.
-    struct Reader {
-        takes: usize,
-        writes: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
-    }
-
-    impl Write for Reader {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let mut writes = self.writes.borrow_mut();
-            if writes.len() == self.takes {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            writes.push(String::from_utf8(bytes.to_vec()).unwrap());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_short_report_is_one_write_and_a_failed_write_is_an_error() {
-        let writes = std::rc::Rc::default();
-        let reader = |takes| Reader {
-            takes,
-            writes: std::rc::Rc::clone(&writes),
-        };
-        let mut out = Printer::to(reader(1));
-        for line in ["one", "two", "three"] {
-            out.line(line).unwrap();
-        }
-        out.flush().unwrap();
-        drop(out);
-        assert_eq!(*writes.borrow(), ["one\ntwo\nthree\n"]);
-
-        // The reader is gone: said at the flush, or where the held bytes
-        // are over the limit, and never a panic.
-        let mut out = Printer::to(reader(1));
-        out.line("four").unwrap();
-        let error = out.flush().unwrap_err().to_string();
-        assert!(error.contains("could not be written"), "{error}");
-        let mut out = Printer::to(reader(1));
-        let mut lines = 0;
-        while out.line("a line of a report").is_ok() {
-            lines += 1;
-            assert!(lines < 100_000, "a failed write was not reported");
-        }
-        assert!(lines > 1_000);
     }
 
     #[test]

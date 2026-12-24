@@ -14,7 +14,6 @@ use vtop_log::{LogError, RetentionBlocked, RetentionOutcome};
 #[derive(Debug, Default)]
 pub struct RetentionStats {
     retained_bytes: AtomicU64,
-    producer_state_bytes: AtomicU64,
     bound_bytes: AtomicU64,
     passes_blocked: [AtomicU64; RetentionBlocked::ALL.len()],
     failures: AtomicU64,
@@ -22,8 +21,6 @@ pub struct RetentionStats {
     reclaimed_segments: AtomicU64,
     /// 0 = not blocked; otherwise 1 + the index of the reason in `ALL`.
     blocked_now: AtomicU8,
-    /// The blocked state the log last named, as `blocked_now` is.
-    logged: AtomicU8,
     last_pass_failed: AtomicBool,
     /// A pass has SUCCEEDED, so `retained_bytes` and `blocked_now` are
     /// measurements. A first pass that failed measured nothing, and its zero
@@ -44,9 +41,6 @@ pub struct RetentionSnapshot {
     /// Content bytes after the latest successful pass; `None` while no pass
     /// has succeeded (only failures so far).
     pub retained_bytes: Option<u64>,
-    /// Producer sidecar bytes after the latest successful pass, as
-    /// `retained_bytes` is.
-    pub producer_state_bytes: Option<u64>,
     /// The bound the latest pass ran against.
     pub bound_bytes: u64,
     /// Whether the latest successful pass ended above the bound, and why.
@@ -135,8 +129,6 @@ impl RetentionStats {
         self.last_pass_failed.store(false, Ordering::Relaxed);
         self.retained_bytes
             .store(outcome.retained_bytes, Ordering::Relaxed);
-        self.producer_state_bytes
-            .store(outcome.producer_state_bytes, Ordering::Relaxed);
         self.reclaimed_bytes
             .fetch_add(outcome.bytes_removed, Ordering::Relaxed);
         self.reclaimed_segments
@@ -153,13 +145,12 @@ impl RetentionStats {
         // Acquire) sees the size and blocked state this pass measured, not
         // the zero/unblocked defaults a first pass is still replacing.
         self.measured.store(true, Ordering::Release);
-        if self.worth_a_line(before, now) {
+        if before != now {
             match outcome.blocked {
                 Some(reason) => eprintln!(
-                    "retention on {what} cannot reach its bound ({bound_bytes} bytes; {} in \
-                     records and {} in producer state retained): blocked by {}",
+                    "retention on {what} cannot reach its bound ({bound_bytes} bytes; {} retained): \
+                     blocked by {}",
                     outcome.retained_bytes,
-                    outcome.producer_state_bytes,
                     match reason {
                         RetentionBlocked::CommittedFloor =>
                             "the committed floor - a follower or the quorum mark is behind, \
@@ -167,37 +158,14 @@ impl RetentionStats {
                         RetentionBlocked::ActiveSegment =>
                             "the active segment, which is never reclaimed - the bound is \
                              smaller than one segment",
-                        RetentionBlocked::ProducerState =>
-                            "the producer state kept beside the records, which fit the bound \
-                             without it and are not reclaimed below half of it for this. Raise \
-                             retention.max_total_bytes, or use larger segments so that fewer \
-                             copies of it are kept. The range can cross its bound at every \
-                             roll, which is not logged again: vtop_broker_retention_blocked \
-                             has the current state",
                     }
                 ),
                 None => eprintln!(
                     "retention on {what} is back under its bound ({} of {bound_bytes} bytes)",
-                    outcome.retained_bytes + outcome.producer_state_bytes
+                    outcome.retained_bytes
                 ),
             }
         }
-    }
-
-    /// Whether the change from `before` to `now` is logged. A range whose
-    /// sidecars need about half the bound goes over it at a roll and back
-    /// under it a few appends later, at every roll, so `producer_state` is
-    /// named once, until another state is or the policy changes.
-    fn worth_a_line(&self, before: u8, now: u8) -> bool {
-        let producer_state = 1 + index(RetentionBlocked::ProducerState) as u8;
-        if before == now
-            || (before == producer_state && now == 0)
-            || now == self.logged.load(Ordering::Relaxed)
-        {
-            return false;
-        }
-        self.logged.store(now, Ordering::Relaxed);
-        true
     }
 
     /// A reading for an exporter; `None` before any pass has run (retention
@@ -208,8 +176,6 @@ impl RetentionStats {
         let measured = self.measured.load(Ordering::Acquire);
         (bound_bytes > 0).then(|| RetentionSnapshot {
             retained_bytes: measured.then(|| self.retained_bytes()),
-            producer_state_bytes: measured
-                .then(|| self.producer_state_bytes.load(Ordering::Relaxed)),
             bound_bytes,
             blocked: self.blocked_now(),
             last_pass_failed: self.last_pass_failed.load(Ordering::Relaxed),
@@ -231,7 +197,6 @@ impl RetentionStats {
         self.bound_bytes.store(0, Ordering::Relaxed);
         self.measured.store(false, Ordering::Relaxed);
         self.blocked_now.store(0, Ordering::Relaxed);
-        self.logged.store(0, Ordering::Relaxed);
         self.last_pass_failed.store(false, Ordering::Relaxed);
     }
 
@@ -280,7 +245,6 @@ mod tests {
             segments_removed: usize::from(removed > 0),
             bytes_removed: removed,
             retained_bytes: retained,
-            producer_state_bytes: 0,
             blocked,
         }
     }
@@ -309,36 +273,6 @@ mod tests {
         assert_eq!(stats.blocked_now(), None);
         assert_eq!(stats.reclaimed_bytes(), 350);
         assert_eq!(stats.reclaimed_segments(), 1);
-    }
-
-    /// A range that crosses its bound at every roll says so once; every other
-    /// change is logged, and so is the same state under a new policy.
-    #[test]
-    fn a_range_that_crosses_its_bound_at_every_roll_is_logged_once() {
-        let state = |reason| 1 + index(reason) as u8;
-        let producer = state(RetentionBlocked::ProducerState);
-        let floor = state(RetentionBlocked::CommittedFloor);
-        let stats = RetentionStats::default();
-        let logged = |states: &[u8]| {
-            let mut before = 0;
-            let mut lines = Vec::new();
-            for &now in states {
-                if stats.worth_a_line(before, now) {
-                    lines.push(now);
-                }
-                before = now;
-            }
-            lines
-        };
-        assert_eq!(
-            logged(&[0, producer, producer, 0, producer, 0, producer, 0]),
-            [producer]
-        );
-        stats.change_policy(|| {});
-        assert_eq!(
-            logged(&[producer, 0, floor, floor, 0, floor, 0, producer, floor, producer]),
-            [producer, floor, 0, floor, 0, producer, floor, producer]
-        );
     }
 
     #[test]
@@ -381,7 +315,6 @@ mod tests {
         let snapshot = stats.snapshot().expect("the failure is reported");
         assert!(snapshot.last_pass_failed);
         assert_eq!(snapshot.retained_bytes, None, "a size nothing measured");
-        assert_eq!(snapshot.producer_state_bytes, None);
         stats.record("t", 100, &Ok(outcome(0, 70, None)));
         assert_eq!(stats.snapshot().unwrap().retained_bytes, Some(70));
     }

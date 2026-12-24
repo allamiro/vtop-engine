@@ -13,22 +13,12 @@ description = "Replay-safe SQLite and feature-gated PostgreSQL state stores for 
 test-support = []
 # The Postgres-compatible backend (Phase 3), for an HA fleet sharing one durable
 # ledger. Off by default so the single-node SQLite build pulls no Postgres deps.
-#
-# sqlx's TLS is rustls on aws-lc-rs, with webpki-roots as before (the same
-# trust as the ring stack it replaces). sqlx builds its own ClientConfig from
-# `rustls::crypto::aws_lc_rs::default_provider()` and takes none from us, so
-# the groups it offers are rustls's default: X25519MLKEM768, P-384, X25519,
-# P-256 on 0.23.49, pinned by tests/pg_tls_group.rs. Nothing else may turn on
-# a `tls-rustls-ring*` feature of sqlx: sqlx-core picks ring whenever one is
-# on, whatever else is.
-postgres = ["sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-webpki"]
 
 [dependencies]
 vtop-core = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
-# Reading a statement's rows as they arrive (#736).
-futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -38,10 +28,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# tests/pg_tls_group.rs: a recording TLS server and a sniffer that read what
-# sqlx offered and negotiated, and the NamedGroup values to compare with.
-vtop-tls = { workspace = true, features = ["testkit"] }
-rustls = { workspace = true }
 # Captures the messages an operator reads, for the tests that assert them.
 tracing-subscriber = { workspace = true }
 # `start_paused` for the deadline tests: a hang must fail by never finishing in
@@ -61,17 +47,4 @@ required-features = ["postgres"]
 # Needs the postgres backend only; no database is involved.
 [[test]]
 name = "connect_deadline"
-required-features = ["postgres"]
-
-# What sqlx's TLS offers and negotiates, against loopback TLS servers this
-# test starts. No database is involved.
-[[test]]
-name = "pg_tls_group"
-required-features = ["postgres"]
-
-# The same, through a sniffer in front of a real PostgreSQL server with TLS
-# on. Skips unless VTOP_TEST_POSTGRES_TLS_UPSTREAM is set
-# (.github/workflows/postgres-matrix.yml sets it).
-[[test]]
-name = "pg_tls_live"
 required-features = ["postgres"]

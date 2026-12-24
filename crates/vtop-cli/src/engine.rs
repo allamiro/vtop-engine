@@ -89,73 +89,6 @@ struct LeftBehind {
     settled: Vec<BatchOutcome>,
 }
 
-/// What `run` archives of a file or spool source as soon as it has read it
-/// (#736): what was waiting when it started. A batch's age counts from its
-/// first read in this process, so without this a restart holds everything it
-/// finds for `max_batch_age_seconds`, and an engine that is killed more often
-/// than that archives nothing that does not fill a batch.
-///
-/// Once a file that returned records has been read to its end, its buffer is
-/// sealed. That is once per file and start, but for a file that grows while a
-/// backlog larger than one pass is read: those passes seal what they read in
-/// any case. A file with nothing new when the engine started, and one that
-/// appears later, are sealed by the thresholds alone, or every new file would
-/// be archived in one more object.
-///
-/// It waits for the file's earlier windows to commit. While the store is down
-/// an engine that is killed again and again would otherwise seal one window
-/// more at each start and rebuild all the earlier ones, with a ledger row for
-/// each.
-struct CatchUp {
-    /// Until a pass has read and left no file for a later one.
-    first_passes: bool,
-    /// Files that returned records in those passes, or could not be read, and
-    /// whether the last read went to their end. Each until its buffer is
-    /// sealed, or it turns out to hold nothing. A file deleted before that can
-    /// leave its name here: a later file at that path is sealed early once.
-    waiting: HashMap<String, bool>,
-}
-
-impl CatchUp {
-    fn new() -> Self {
-        Self {
-            first_passes: true,
-            waiting: HashMap::new(),
-        }
-    }
-
-    /// Whether a read of `name` that returned records, or failed, matters.
-    fn wants(&self, name: &str) -> bool {
-        self.first_passes || self.waiting.contains_key(name)
-    }
-
-    /// Account for a pass that returned records of `read`, or could not read
-    /// them, and found the end of `at_end`. `left_none`: it left no file for a
-    /// later pass.
-    fn after_pass(
-        &mut self,
-        read: std::collections::HashSet<String>,
-        at_end: &std::collections::HashSet<String>,
-        left_none: bool,
-    ) {
-        self.waiting
-            .extend(read.into_iter().map(|name| (name, false)));
-        for (name, ended) in &mut self.waiting {
-            *ended |= at_end.contains(name);
-        }
-        self.first_passes &= !left_none;
-    }
-
-    /// Whether all that waited in `name` has been read.
-    fn has_read(&self, name: &str) -> bool {
-        self.waiting.get(name).is_some_and(|ended| *ended)
-    }
-
-    fn is_done(&self) -> bool {
-        !self.first_passes && self.waiting.is_empty()
-    }
-}
-
 /// Outcome of processing a single batch.
 #[derive(Debug, Clone)]
 pub struct BatchOutcome {
@@ -3577,9 +3510,6 @@ pub struct Engine {
     /// Set for the shutdown flush: a flush finishes what is buffered and
     /// takes in no new files (review of #1046, N3).
     shutting_down: bool,
-    /// Per file and spool source type, what [`Engine::run_until`] still seals
-    /// early after its start (#736). Empty before it, and once that is done.
-    catch_up: HashMap<SourceType, CatchUp>,
     /// How many files with new data the last file pass left for a later one
     /// (#736), for `process-once` to report.
     files_left: usize,
@@ -4205,7 +4135,6 @@ impl Engine {
             upload_slots_debt: Arc::new(AtomicUsize::new(0)),
             file_sources_per_pass: MAX_FILE_SOURCES_PER_PASS,
             shutting_down: false,
-            catch_up: HashMap::new(),
             files_left: 0,
             sources_not_read: 0,
             lost_while_left: LostWhileLeft::default(),
@@ -4374,14 +4303,14 @@ impl Engine {
     /// finding comes back pending, for the caller to commit after publishing.
     pub(crate) async fn scrub_held(
         &self,
-        batches: crate::scrub::CommittedBatches<'_>,
+        rows: Vec<crate::scrub::ScrubRow>,
         opts: &crate::scrub::ScrubOptions,
         held: &crate::scrub::RunLock,
     ) -> Result<crate::scrub::ScrubReport, VtopError> {
         crate::scrub::scrub_held(
             self.backend.as_ref(),
             &self.manifest_keyring,
-            batches,
+            rows,
             opts,
             held,
         )
@@ -4968,11 +4897,6 @@ impl Engine {
                 cap.saturating_mul(self.config.batching.max_bytes),
             )
         };
-        // The sources that returned records, or could not be read, as far as
-        // this start still catches up on them ([`CatchUp`]).
-        let mut with_data = std::collections::HashSet::new();
-        let mut nothing_more = std::collections::HashSet::new();
-        let mut pass_failed = false;
         // Bound what this pass reads (#736): the files already buffered or in
         // flight count against it, so what a pass adds is bounded and so is
         // what passes add up to while earlier batches are still on the wire.
@@ -5011,7 +4935,6 @@ impl Engine {
                 }
                 failed_read_ms += read_started.elapsed().as_millis() as u64;
                 failed_sources += sources.len();
-                pass_failed = true;
                 tracing::warn!(source_type = %source_type, error = %e, "adapter read pass failed; skipping this cycle");
             }
             Ok(report) => {
@@ -5069,38 +4992,12 @@ impl Engine {
                                     .inc();
                             }
                             failed_sources += 1;
-                            if self
-                                .catch_up
-                                .get(source_type)
-                                .is_some_and(|c| c.wants(&source.source_name))
-                            {
-                                // Sealed early once it can be read.
-                                with_data.insert(source.source_name.clone());
-                            }
                             tracing::warn!(source = %source.source_name, error = %e, "source read failed; skipping this cycle");
                             continue;
                         }
                     };
                     let got: usize = reads.iter().map(|r| r.records.len()).sum();
-                    // A read, or a stat, that finds nothing more is at the
-                    // end too, if it is waited for.
-                    if got == 0
-                        && !reads.is_empty()
-                        && self
-                            .catch_up
-                            .get(source_type)
-                            .is_some_and(|c| c.waiting.contains_key(&source.source_name))
-                    {
-                        nothing_more.insert(source.source_name.clone());
-                    }
                     if got > 0 {
-                        if self
-                            .catch_up
-                            .get(source_type)
-                            .is_some_and(|c| c.wants(&source.source_name))
-                        {
-                            with_data.insert(source.source_name.clone());
-                        }
                         productive_sources += 1;
                         records_read += got;
                     } else {
@@ -5216,10 +5113,8 @@ impl Engine {
             }
         }
         let mut unfinished = std::collections::HashSet::new();
-        let mut at_end = std::collections::HashSet::new();
         if let Some(files) = bounded_pass(adapter) {
             unfinished = files.take_unfinished();
-            at_end = files.take_at_end();
             // Their paths were read, but not the files an earlier pass had
             // found there.
             self.lost_while_left = files.take_lost_while_left();
@@ -5248,11 +5143,6 @@ impl Engine {
                 );
                 admitted = Some(taken);
             }
-        }
-        at_end.extend(nothing_more);
-        if let Some(catch_up) = self.catch_up.get_mut(source_type) {
-            let left_none = !pass_failed && admitted.is_none();
-            catch_up.after_pass(with_data, &at_end, left_none);
         }
         if let Some(left) = self.left.as_mut() {
             let of = |s: &&DiscoveredSource| unfinished.contains(&s.source_name);
@@ -5306,25 +5196,8 @@ impl Engine {
         // Only the files it took in this pass (review of #1046, S2): buffers
         // it was already filling are counted in the room and keep to their
         // thresholds, so a wide live tree is not cut into small batches. A
-        // pass that read every file with new data seals nothing early, but
-        // for what a start found waiting ([`CatchUp`]).
+        // pass that read every file with new data seals nothing early.
         let mut flush_keys: Vec<(SourceType, String)> = Vec::new();
-        let catch_up = self.catch_up.get(source_type);
-        // Asked only while there is something to catch up on.
-        let uncommitted = catch_up.map(|_| {
-            let mut sources = self.uncommitted_sources(source_type);
-            // Sealed in this pass, below.
-            sources.extend(discontinued.iter().map(|b| b.source.source_name.as_str()));
-            sources
-        });
-        // A window handed back needs no check of its own: the buffers above it
-        // were dropped, and reading goes on from its start or the committed
-        // point, whichever is higher. One still recorded below a buffer is
-        // archived, is being read under another cut, or can no longer be read.
-        let caught_up = |name: &str| {
-            catch_up.is_some_and(|c| c.has_read(name))
-                && uncommitted.as_ref().is_some_and(|u| !u.contains(name))
-        };
         for (key, buf) in self.pending.iter() {
             if &buf.source.source_type != source_type || buf.is_empty() {
                 continue;
@@ -5342,40 +5215,12 @@ impl Engine {
             if let Some(reason) = buf.should_seal(now) {
                 tracing::info!(source = %buf.source.source_name, ?reason, "batch_seal_threshold");
                 flush_keys.push(key.clone());
-            } else if caught_up(&key.1) {
-                tracing::info!(source = %buf.source.source_name, "batch_seal_caught_up");
-                flush_keys.push(key.clone());
             } else if force_flush
                 || admitted
                     .as_ref()
                     .is_some_and(|taken| taken.contains(&key.1))
             {
                 flush_keys.push(key.clone());
-            }
-        }
-
-        // Sealed for whatever reason, or nothing was left to seal: done with.
-        let over: Vec<String> = catch_up.map_or_else(Vec::new, |c| {
-            let sealed: std::collections::HashSet<&str> =
-                flush_keys.iter().map(|(_, name)| name.as_str()).collect();
-            let mut in_use = self.recorded.sources();
-            in_use.extend(uncommitted.iter().flatten().copied());
-            let buffered = self.pending.iter().filter(|(_, buf)| !buf.is_empty());
-            in_use.extend(buffered.map(|((_, name), _)| name.as_str()));
-            c.waiting
-                .iter()
-                .filter(|(_, ended)| **ended)
-                .map(|(name, _)| name)
-                .filter(|name| sealed.contains(name.as_str()) || !in_use.contains(name.as_str()))
-                .cloned()
-                .collect()
-        });
-        if let Some(catch_up) = self.catch_up.get_mut(source_type) {
-            for name in &over {
-                catch_up.waiting.remove(name);
-            }
-            if catch_up.is_done() {
-                self.catch_up.remove(source_type);
             }
         }
 
@@ -5645,35 +5490,6 @@ impl Engine {
         PassLimit { files, bytes }
     }
 
-    /// Seal what this start finds waiting in files and spools as soon as it is
-    /// read ([`CatchUp`]). Not Kafka: a poll does not tell that a partition has
-    /// nothing more, and it would cost an object per partition and start. Not
-    /// `whole_file`: a file still being written would become two objects.
-    fn start_catch_up(&mut self) {
-        let file = self.config.sources.file.as_ref();
-        let whole_file = file.is_some_and(|f| f.whole_file);
-        self.catch_up = [SourceType::File, SourceType::SyslogSpool]
-            .into_iter()
-            .filter(|source_type| self.adapters.contains_key(source_type))
-            .filter(|source_type| !(whole_file && *source_type == SourceType::File))
-            .map(|source_type| (source_type, CatchUp::new()))
-            .collect();
-    }
-
-    /// The sources of `source_type` with a sealed window that has not
-    /// committed: on the wire, or VERIFIED and held.
-    fn uncommitted_sources(&self, source_type: &SourceType) -> std::collections::HashSet<&str> {
-        let on_the_wire = self.inflight.get(source_type).into_iter().flatten();
-        let held = self
-            .unsettled
-            .iter()
-            .filter(|row| &row.source_type == source_type);
-        on_the_wire
-            .map(|batch| batch.window.source())
-            .chain(held.map(|row| row.source_name.as_str()))
-            .collect()
-    }
-
     /// Bytes held by the batches of `source_type` that have not settled.
     fn inflight_bytes(&self, source_type: &SourceType) -> usize {
         self.inflight
@@ -5919,7 +5735,6 @@ impl Engine {
                     self.unsettled.push(Unsettled::held_in_process(
                         &v.batch_id,
                         source_type,
-                        window.source(),
                         committed_at_hold,
                     ));
                     outcomes.push(Pipeline::hold_verified(v));
@@ -5933,11 +5748,8 @@ impl Engine {
                             if outcome.committed {
                                 self.cycle_had_commit = true;
                             } else {
-                                self.unsettled.push(Unsettled::commit_failed(
-                                    &batch_id,
-                                    source_type,
-                                    window.source(),
-                                ));
+                                self.unsettled
+                                    .push(Unsettled::commit_failed(&batch_id, source_type));
                             }
                             outcomes.push(outcome)
                         }
@@ -5948,11 +5760,8 @@ impl Engine {
                             // after a restart. Keep going so the batches
                             // after it still commit.
                             tracing::error!(batch_id, error = %e, "commit failed after verify");
-                            self.unsettled.push(Unsettled::commit_failed(
-                                &batch_id,
-                                source_type,
-                                window.source(),
-                            ));
+                            self.unsettled
+                                .push(Unsettled::commit_failed(&batch_id, source_type));
                             first_err.get_or_insert(e);
                         }
                     }
@@ -6943,27 +6752,25 @@ impl Engine {
         if paths.is_empty() {
             return;
         }
-        // Only the rows of those paths are kept (#736).
-        let mut archived: Vec<(String, Vec<ArchivedEnd>)> = Vec::new();
-        let keep = &mut |rows: Vec<vtop_state::CommittedCursor>| {
-            if paths.contains(&rows[0].path) {
-                let ends = rows.iter().map(archived_end).collect();
-                archived.push((rows[0].path.clone(), ends));
+        let rows = match self.store.committed_cursors_by_file(SourceType::File).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    paths = ?paths,
+                    error = %e,
+                    "recovery could not read what is already archived of rotated files; their \
+                     failed ranges are re-read from their start, which may archive part of them \
+                     again"
+                );
+                return;
             }
-            Ok(())
         };
-        let read = self.store.for_each_committed_path(SourceType::File, keep);
-        if let Err(e) = read.await {
-            tracing::warn!(
-                paths = ?paths,
-                error = %e,
-                "recovery could not read what is already archived of rotated files; their \
-                 failed ranges are re-read from their start, which may archive part of them \
-                 again"
-            );
-            return;
-        }
-        for (path, archived) in archived {
+        for path in paths {
+            let archived: Vec<ArchivedEnd> = rows
+                .iter()
+                .filter(|row| row.path == path)
+                .map(archived_end)
+                .collect();
             files.raise_rotated_replay_floor(&path, &archived);
         }
     }
@@ -7353,10 +7160,10 @@ impl Engine {
         // file. The seed is then the row of the file at the path, when that
         // file is positively identified (`FileSource::seed_choice`); otherwise
         // the newest row, as before.
-        //
-        // Taken a path at a time, as the store reads them (#736): there is a
-        // row for every file ever archived, and holding them all took several
-        // times what the cursors they seed take.
+        let file_rows = self
+            .store
+            .committed_cursors_by_file(SourceType::File)
+            .await?;
         let spool_cursors = self
             .store
             .committed_cursors(SourceType::SyslogSpool)
@@ -7364,38 +7171,57 @@ impl Engine {
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();
-        if let Some(fs) = self
-            .adapters
-            .get_mut(&SourceType::File)
-            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
-        {
-            self.store
-                .for_each_committed_path(SourceType::File, &mut |files| {
-                    disagreements.extend(seed_path(fs, files));
-                    Ok(())
-                })
-                .await?;
-            // After every path's own seed (#748): a file renamed away from
-            // the path it was archived under while the engine was stopped,
-            // and matched under its new name, resumes at the end of what was
-            // archived of it, when it is proven to be that file. So does a
-            // copy of a file archived under another path (`copytruncate`),
-            // when every byte below that end is proven the same. Otherwise
-            // the file is read from byte 0, as before.
-            //
-            // The ledger is read again for that, when a file that is not empty
-            // is there that no seed names, and only the rows that can be one of
-            // those files are kept (#736). If a file changed since they were
-            // picked, once more, for every row.
-            let mut wanted = fs.wanted_rows();
-            while let Some(mut picked) = wanted {
-                self.store
-                    .for_each_committed_path(SourceType::File, &mut |files| {
-                        picked.keep(files.into_iter().map(committed_file));
-                        Ok(())
+        if let Some(a) = self.adapters.get_mut(&SourceType::File) {
+            if let Some(fs) = a.as_any_mut().downcast_mut::<FileSource>() {
+                // The store answers each path's files together, newest first.
+                for files in file_rows.chunk_by(|a, b| a.path == b.path) {
+                    let archived: Vec<ArchivedEnd> = files.iter().map(archived_end).collect();
+                    let c = &files[FileSource::seed_choice(&files[0].path, &archived)];
+                    disagreements.extend(Disagreement::of_file(c));
+                    fs.seed_committed_from(
+                        &c.path,
+                        c.end_byte,
+                        c.inode,
+                        c.observed_size,
+                        c.content_fingerprint.clone(),
+                        c.tail_fingerprint.clone(),
+                    );
+                    // The digest of every byte below the seed (#748), carried
+                    // on by the first read once the file is proven to hold
+                    // them still.
+                    fs.seed_prefix_digest(&c.path, c.end_byte, c.prefix_digest.clone());
+                    // A file archived but not yet deleted before the restart
+                    // (#619): re-armed only if it still has the mtime and
+                    // the ctime the committed batch saw (a row from before
+                    // the ctime was recorded has none, and arms on the
+                    // mtime alone, as before).
+                    fs.arm_delete_from_seed(
+                        &c.path,
+                        c.observed_mtime.as_deref(),
+                        c.observed_ctime.as_deref(),
+                    );
+                }
+                // After every path's own seed (#748): a file renamed away
+                // from the path it was archived under while the engine was
+                // stopped, and matched under its new name, resumes at the
+                // end of what was archived of it, when it is proven to be
+                // that file; otherwise it is read from byte 0, as before.
+                let committed: Vec<CommittedFile<'_>> = file_rows
+                    .iter()
+                    .map(|row| CommittedFile {
+                        path: row.path.as_str(),
+                        archived: archived_end(row),
+                        observed_size: row.observed_size,
+                        prefix: row.prefix_digest.clone(),
                     })
-                    .await?;
-                (_, wanted) = fs.recognise(&picked).await;
+                    .collect();
+                fs.recognise_rotated(&committed);
+                // Then a copy of a file archived under another path, made
+                // while the engine was stopped (`copytruncate`, #748): resumed
+                // at the end of what was archived of the original when every
+                // byte below it is proven the same; otherwise read from byte
+                // 0, as before.
+                fs.recognise_copies(&committed).await;
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
@@ -7609,7 +7435,6 @@ impl Engine {
         mut shutdown: impl ShutdownRequests,
     ) -> Result<(), VtopError> {
         self.recover().await?;
-        self.start_catch_up();
         let types: Vec<SourceType> = self.adapters.keys().cloned().collect();
         let idle = Duration::from_millis(self.config.batching.idle_poll_interval_ms);
         // Whether the cycle before this one read anything: see the idle
@@ -7667,8 +7492,7 @@ impl Engine {
                     self.failure_streak,
                     u64::from(Utc::now().timestamp_subsec_nanos()),
                 )
-            } else if self.cycle_had_data || (self.cycle_had_commit && !self.catch_up.is_empty()) {
-                // A commit can be what a file's early seal waited for.
+            } else if self.cycle_had_data {
                 Duration::ZERO
             } else if previous_had_data {
                 // One empty pass right after a productive one is not idleness:
@@ -7719,8 +7543,6 @@ impl Engine {
         // next start reads it like data that arrives after the flush. It
         // takes in no new files (review of #1046, N3): see `file_read_room`.
         self.shutting_down = true;
-        // The flush seals all it holds; nothing is left to catch up on.
-        self.catch_up.clear();
         let flush = async {
             let mut first_failure: Option<String> = None;
             for st in &types {
@@ -8367,7 +8189,6 @@ pub(crate) fn unit_key(marker: &ProgressMarker) -> String {
 struct Unsettled {
     batch_id: String,
     source_type: SourceType,
-    source_name: String,
     /// Held back by recovery above a range being read again, rather than
     /// left by a source commit that failed.
     held_back: bool,
@@ -8392,7 +8213,6 @@ impl Unsettled {
         Self {
             batch_id: rec.batch_id.clone(),
             source_type: rec.source_type.clone(),
-            source_name: rec.source_name.clone(),
             held_back: true,
             committed_at_hold,
             count_verified: true,
@@ -8405,7 +8225,6 @@ impl Unsettled {
         Self {
             batch_id: rec.batch_id.clone(),
             source_type: rec.source_type.clone(),
-            source_name: rec.source_name.clone(),
             held_back: false,
             committed_at_hold: None,
             count_verified: true,
@@ -8419,13 +8238,11 @@ impl Unsettled {
     fn held_in_process(
         batch_id: &str,
         source_type: &SourceType,
-        source_name: &str,
         committed_at_hold: Option<i128>,
     ) -> Self {
         Self {
             batch_id: batch_id.to_owned(),
             source_type: source_type.clone(),
-            source_name: source_name.to_owned(),
             held_back: true,
             committed_at_hold,
             count_verified: false,
@@ -8434,11 +8251,10 @@ impl Unsettled {
     }
 
     /// The pipeline verified the row in this process and its commit failed.
-    fn commit_failed(batch_id: &str, source_type: &SourceType, source_name: &str) -> Self {
+    fn commit_failed(batch_id: &str, source_type: &SourceType) -> Self {
         Self {
             batch_id: batch_id.to_owned(),
             source_type: source_type.clone(),
-            source_name: source_name.to_owned(),
             held_back: false,
             committed_at_hold: None,
             count_verified: false,
@@ -8702,53 +8518,6 @@ fn source_for_marker(requested: &DiscoveredSource, marker: &ProgressMarker) -> D
     }
 }
 
-/// Seed the cursor of a path from the files that have lived there, the newest
-/// first and never none, and give where its rows disagree (#714).
-fn seed_path(
-    fs: &mut FileSource,
-    mut files: Vec<vtop_state::CommittedCursor>,
-) -> Option<Disagreement> {
-    let archived: Vec<ArchivedEnd> = files.iter().map(archived_end).collect();
-    let c = files.swap_remove(FileSource::seed_choice(&files[0].path, &archived));
-    let disagreement = Disagreement::of_file(&c);
-    fs.seed_committed_from(
-        &c.path,
-        c.end_byte,
-        c.inode,
-        c.observed_size,
-        c.content_fingerprint,
-        c.tail_fingerprint,
-    );
-    // The digest of every byte below the seed (#748), carried on by the first
-    // read once the file is proven to hold them still.
-    fs.seed_prefix_digest(&c.path, c.end_byte, c.prefix_digest);
-    // A file archived but not yet deleted before the restart (#619): re-armed
-    // only if it still has the mtime and the ctime the committed batch saw (a
-    // row from before the ctime was recorded has none, and arms on the mtime
-    // alone, as before).
-    fs.arm_delete_from_seed(
-        &c.path,
-        c.observed_mtime.as_deref(),
-        c.observed_ctime.as_deref(),
-    );
-    disagreement
-}
-
-/// What the file source looks for a renamed or copied file in (#748).
-fn committed_file(row: vtop_state::CommittedCursor) -> CommittedFile {
-    CommittedFile {
-        path: row.path,
-        archived: ArchivedEnd {
-            inode: row.inode,
-            end_byte: row.end_byte,
-            content: row.content_fingerprint,
-            tail: row.tail_fingerprint,
-        },
-        observed_size: row.observed_size,
-        prefix: row.prefix_digest,
-    }
-}
-
 /// What the file adapter needs of a committed row to judge which file it was
 /// read from (#621): its inode, end, first page and the page below its end.
 fn archived_end(row: &vtop_state::CommittedCursor) -> ArchivedEnd {
@@ -8770,7 +8539,6 @@ trait BoundedPass {
     fn deferred_last_pass(&self) -> &[usize];
     fn take_admitted(&mut self) -> std::collections::HashSet<String>;
     fn take_unfinished(&mut self) -> std::collections::HashSet<String>;
-    fn take_at_end(&mut self) -> std::collections::HashSet<String>;
     fn take_lost_while_left(&mut self) -> LostWhileLeft;
     fn read_in_part(&self) -> usize;
 }
@@ -8793,9 +8561,6 @@ macro_rules! bounded_pass_source {
             }
             fn take_unfinished(&mut self) -> std::collections::HashSet<String> {
                 <$source>::take_unfinished(self)
-            }
-            fn take_at_end(&mut self) -> std::collections::HashSet<String> {
-                <$source>::take_at_end(self)
             }
             fn take_lost_while_left(&mut self) -> LostWhileLeft {
                 <$source>::take_lost_while_left(self)
@@ -8854,8 +8619,7 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
         "{ranges} range(s) that failed earlier were read again only in part and are not archived. \
          The next run reads them again from their start. If it stops there too, see the WARN \
          for that source in the log: if a record is longer than `max_bytes`, set the limit back \
-         to what it was when the range failed. If there is none and the source is Kafka, raise \
-         `source_poll_wait_ms`"
+         to what it was when the range failed"
     )
 }
 
@@ -13176,161 +12940,6 @@ mod tests {
         );
     }
 
-    /// #736: a restart keeps the committed rows that a new file can have come
-    /// from, picked for the file as it was when they were read. A file that has
-    /// changed since is decided on every row: the only row that proves it, or
-    /// the second that forbids to choose, may not have been kept.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_new_file_that_changes_while_the_ledger_is_read_is_decided_on_every_row() {
-        struct Case {
-            name: &'static str,
-            /// Archived, then gone, each from a path of its own.
-            originals: &'static [&'static str],
-            /// The new file when the rows are picked, if there is one.
-            new: Option<&'static str>,
-            /// Whether an empty one is there too.
-            empty: bool,
-            /// Written to its end after that.
-            appended: &'static str,
-            /// Renamed over it after that: the first original, with a line more.
-            renamed_over: bool,
-            reads: usize,
-            resumes_at: Option<u64>,
-        }
-        let case = Case {
-            name: "",
-            originals: &["one\ntwo\n"],
-            new: Some("one\ntwo\nthree\n"),
-            empty: false,
-            appended: "",
-            renamed_over: false,
-            reads: 2,
-            resumes_at: Some(8),
-        };
-        let cases = [
-            Case {
-                name: "no new file",
-                new: None,
-                reads: 1,
-                resumes_at: None,
-                ..case
-            },
-            Case {
-                name: "an empty new file",
-                new: Some(""),
-                reads: 1,
-                resumes_at: None,
-                ..case
-            },
-            Case {
-                name: "a copy",
-                ..case
-            },
-            Case {
-                name: "a copy, and an empty file",
-                empty: true,
-                ..case
-            },
-            Case {
-                name: "a copy of one of two",
-                originals: &["one\n", "one\ntwo\n"],
-                resumes_at: Some(0),
-                ..case
-            },
-            Case {
-                name: "a copy still being written: its original was not kept",
-                new: Some("on"),
-                appended: "e\ntwo\nthree\n",
-                reads: 3,
-                ..case
-            },
-            Case {
-                name: "a copy still being written: one of two originals was not kept",
-                originals: &["one\n", "one\ntwo\n"],
-                new: Some("one\n"),
-                appended: "two\nthree\n",
-                reads: 3,
-                resumes_at: Some(0),
-                ..case
-            },
-            Case {
-                name: "a renamed file that came since",
-                new: Some("another\n"),
-                renamed_over: true,
-                reads: 3,
-                ..case
-            },
-        ];
-        for case in cases {
-            let name = case.name;
-            let dir = tempfile::tempdir().unwrap();
-            let (spool, gone) = (dir.path().join("spool"), dir.path().join("gone"));
-            std::fs::create_dir(&spool).unwrap();
-            std::fs::create_dir(&gone).unwrap();
-            let config = || {
-                file_config(
-                    dir.path().join("work").to_str().unwrap(),
-                    &format!("sqlite://{}", dir.path().join("state.db").display()),
-                    vec![spool.join("*.log").to_string_lossy().into_owned()],
-                    "mock",
-                )
-            };
-            let streams = || StreamsConfig { streams: vec![] };
-            for (n, text) in case.originals.iter().enumerate() {
-                std::fs::write(spool.join(format!("app{n}.log")), text).unwrap();
-            }
-            {
-                let mut engine = Engine::new(config(), streams()).await.unwrap();
-                engine.run_source(SourceType::File, true).await.unwrap();
-                let archived = committed_file_ranges(&engine).await;
-                assert_eq!(archived.len(), case.originals.len(), "{name}: {archived:?}");
-            }
-            // Out of the pattern's sight, so that no new file gets the inode.
-            for n in 0..case.originals.len() {
-                let file = format!("app{n}.log");
-                std::fs::rename(spool.join(&file), gone.join(&file)).unwrap();
-            }
-            let new = spool.join("new.log");
-            if let Some(text) = case.new {
-                std::fs::write(&new, text).unwrap();
-            }
-            if case.empty {
-                std::fs::write(spool.join("empty.log"), "").unwrap();
-            }
-
-            let mut engine = Engine::new(config(), streams()).await.unwrap();
-            let ledger = FaultyLedger::install(&mut engine, &[]).await;
-            let (at, from) = (new.clone(), gone.join("app0.log"));
-            *ledger.after_second.lock().unwrap() = Some(Box::new(move || {
-                if case.renamed_over {
-                    append_line(&from, "three");
-                    std::fs::rename(&from, &at).unwrap();
-                }
-                let mut file = std::fs::OpenOptions::new().append(true).open(&at).unwrap();
-                file.write_all(case.appended.as_bytes()).unwrap();
-            }));
-            engine.recover().await.unwrap();
-            let reads = ledger.paths_read.load(std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(reads, case.reads, "{name}: reads of the ledger");
-
-            engine.run_source(SourceType::File, true).await.unwrap();
-            let new = new.to_string_lossy();
-            let ranges: Vec<(u64, u64)> = engine
-                .store
-                .list_batches()
-                .await
-                .unwrap()
-                .iter()
-                .filter(|row| row.source_name == new)
-                .map(file_range)
-                .collect();
-            let want: Vec<(u64, u64)> =
-                case.resumes_at.map(|from| (from, 14)).into_iter().collect();
-            assert_eq!(ranges, want, "{name}");
-        }
-    }
-
     /// A ledger write [`FaultyLedger`] can refuse: a row's insert, or a
     /// transition to the named state. `mark_failed`, `mark_verified` and
     /// `mark_source_committed` count as transitions to theirs.
@@ -13346,27 +12955,19 @@ mod tests {
     struct FaultyLedger {
         inner: Arc<dyn StateStore>,
         armed: std::sync::Mutex<Vec<LedgerWrite>>,
-        /// How often the committed files were read path by path, and what to
-        /// do at the end of the second time (#736).
-        paths_read: std::sync::atomic::AtomicUsize,
-        after_second: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FaultyLedger {
         /// Put `engine`'s own store behind a ledger that refuses `writes`.
-        async fn install(engine: &mut Engine, writes: &[LedgerWrite]) -> Arc<Self> {
+        async fn install(engine: &mut Engine, writes: &[LedgerWrite]) {
             let stand_in = vtop_state::connect_state_store("sqlite::memory:")
                 .await
                 .unwrap();
             let inner = std::mem::replace(&mut engine.store, Arc::from(stand_in));
-            let ledger = Arc::new(FaultyLedger {
+            engine.store = Arc::new(FaultyLedger {
                 inner,
                 armed: std::sync::Mutex::new(writes.to_vec()),
-                paths_read: Default::default(),
-                after_second: Default::default(),
             });
-            engine.store = ledger.clone();
-            ledger
         }
 
         fn refuse(&self, write: LedgerWrite) -> Result<(), VtopError> {
@@ -13432,23 +13033,6 @@ mod tests {
         ) -> Result<Vec<vtop_state::CommittedCursor>, VtopError> {
             self.inner.committed_cursors_by_file(source_type).await
         }
-        async fn for_each_committed_path(
-            &self,
-            source_type: SourceType,
-            visit: &mut vtop_state::CommittedPathVisitor<'_>,
-        ) -> Result<(), VtopError> {
-            self.inner
-                .for_each_committed_path(source_type, visit)
-                .await?;
-            let before = self
-                .paths_read
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let after_second = self.after_second.lock().unwrap().take_if(|_| before == 1);
-            if let Some(change) = after_second {
-                change();
-            }
-            Ok(())
-        }
         async fn committed_kafka_offsets(
             &self,
         ) -> Result<Vec<vtop_state::CommittedKafkaOffset>, VtopError> {
@@ -13461,21 +13045,6 @@ mod tests {
         }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.inner.list_batches().await
-        }
-        async fn for_each_batch(
-            &self,
-            visit: &mut vtop_state::BatchVisitor<'_>,
-        ) -> Result<(), VtopError> {
-            self.inner.for_each_batch(visit).await
-        }
-        async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
-            self.inner.batch_ids_newest_first().await
-        }
-        async fn batches_by_ids(
-            &self,
-            batch_ids: &[String],
-        ) -> Result<Vec<BatchRecord>, VtopError> {
-            self.inner.batches_by_ids(batch_ids).await
         }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.inner.list_incomplete_batches().await
@@ -14145,981 +13714,6 @@ mod tests {
         );
     }
 
-    /// `pattern` as the one file or spool source of a config whose ledger
-    /// outlives an engine, and whose age threshold seals nothing in a test.
-    fn restart_config(
-        dir: &std::path::Path,
-        pattern: &std::path::Path,
-        of: &SourceType,
-    ) -> VtopConfig {
-        let ledger = format!("sqlite://{}", dir.join("state.db").display());
-        let paths = vec![pattern.to_string_lossy().into_owned()];
-        let mut cfg = file_config(
-            dir.join("work").to_str().unwrap(),
-            &ledger,
-            paths.clone(),
-            "mock",
-        );
-        if *of == SourceType::SyslogSpool {
-            cfg.sources.file = None;
-            cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
-                enabled: true,
-                paths,
-            });
-        }
-        cfg.batching.max_batch_age_seconds = 3_600;
-        cfg
-    }
-
-    /// An engine as `run_until` has it when its first pass begins.
-    async fn just_started(cfg: &VtopConfig, store: Arc<dyn UploadBackend>) -> Engine {
-        let mut engine = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
-            .await
-            .unwrap();
-        engine.backend = store;
-        engine.recover().await.unwrap();
-        engine.start_catch_up();
-        engine
-    }
-
-    /// The ranges that committed, in order: one entry per batch.
-    async fn committed_ranges(engine: &Engine) -> Vec<(i128, i128)> {
-        let mut ranges: Vec<_> = engine
-            .store
-            .list_batches()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|row| row.state == BatchState::SourceCommitted)
-            .map(unit_range)
-            .collect();
-        ranges.sort_unstable();
-        ranges
-    }
-
-    /// Unforced passes, as the run loop makes them, until exactly `expected`
-    /// has committed and nothing is on the wire.
-    async fn passes_until_committed(
-        case: &str,
-        engine: &mut Engine,
-        of: &SourceType,
-        expected: &[(i128, i128)],
-    ) {
-        for _ in 0..500 {
-            let _ = engine.run_source(of.clone(), false).await;
-            if engine.inflight.values().all(VecDeque::is_empty)
-                && committed_ranges(engine).await == expected
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        panic!(
-            "{case}: after 500 passes {:?} had committed, not {expected:?}, and {} buffer(s) were held",
-            committed_ranges(engine).await,
-            engine.pending.len(),
-        );
-    }
-
-    /// Three more passes seal nothing: what they read waits in `held` buffers.
-    async fn nothing_more_is_sealed(case: &str, engine: &mut Engine, of: &SourceType, held: usize) {
-        nothing_more_is_sealed_in(3, case, engine, of, held).await;
-    }
-
-    async fn nothing_more_is_sealed_in(
-        passes: usize,
-        case: &str,
-        engine: &mut Engine,
-        of: &SourceType,
-        held: usize,
-    ) {
-        let before = engine.store.list_batches().await.unwrap().len();
-        for _ in 0..passes {
-            engine.run_source(of.clone(), false).await.unwrap();
-        }
-        assert_eq!(
-            engine.store.list_batches().await.unwrap().len(),
-            before,
-            "{case}: sealed before a threshold"
-        );
-        let waiting = engine.pending.values().filter(|b| !b.is_empty()).count();
-        assert_eq!(waiting, held, "{case}: buffers held");
-    }
-
-    fn file_len(path: &std::path::Path) -> i128 {
-        i128::from(std::fs::metadata(path).unwrap().len())
-    }
-
-    /// The data objects in `store`, without their manifests, each of which
-    /// must have been written once.
-    fn objects_written_once(case: &str, store: &vtop_upload::MockBackend) -> Vec<String> {
-        let objects: Vec<String> = store
-            .object_uris()
-            .into_iter()
-            .filter(|uri| !uri.ends_with(".manifest.json"))
-            .collect();
-        for uri in &objects {
-            assert_eq!(store.version_count(uri), 1, "{case}: {uri} written again");
-        }
-        objects
-    }
-
-    /// #736: what waited in a file or a spool when the engine started is
-    /// archived as soon as it is read, and not after `max_batch_age_seconds`
-    /// more. What is written later waits for the thresholds as before.
-    #[tokio::test]
-    async fn what_a_start_finds_waiting_is_sealed_when_it_is_read() {
-        for of in [SourceType::File, SourceType::SyslogSpool] {
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            std::fs::write(&input, "line 1\nline 2\n").unwrap();
-            let cfg = restart_config(dir.path(), &input, &of);
-            let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-            let case = of.to_string();
-            passes_until_committed(&case, &mut engine, &of, &[(0, 14)]).await;
-            append_line(&input, "line 3");
-            nothing_more_is_sealed(&case, &mut engine, &of, 1).await;
-        }
-    }
-
-    /// The same through [`Engine::run_until`] itself, stopped only once the
-    /// manifest is in the store.
-    #[tokio::test]
-    async fn run_archives_what_it_finds_waiting_before_any_threshold_or_stop() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "waiting when the engine started\n").unwrap();
-        let cfg = restart_config(dir.path(), &input, &SourceType::File);
-        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
-            .await
-            .unwrap();
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        engine.backend = store.clone();
-        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
-        let driver = async {
-            while !store
-                .object_uris()
-                .iter()
-                .any(|uri| uri.ends_with(".manifest.json"))
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            stop.send("test-stop").unwrap();
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(engine.run_until(ChannelShutdown(requests)), driver)
-        })
-        .await
-        .expect("nothing was archived in 20 s: the first window waited for its age");
-        result.unwrap();
-        assert_eq!(committed_ranges(&engine).await.len(), 1);
-    }
-
-    /// What a start seals early of a file that was renamed or copied while the
-    /// engine was stopped begins where the file was archived to, also when the
-    /// ledger had to be read a second and a third time to know that (#736).
-    #[tokio::test]
-    async fn a_file_recognised_at_a_start_is_sealed_early_from_where_it_was_archived() {
-        let dir = tempfile::tempdir().unwrap();
-        let (src, gone) = (dir.path().join("src"), dir.path().join("gone"));
-        std::fs::create_dir(&src).unwrap();
-        std::fs::create_dir(&gone).unwrap();
-        std::fs::write(src.join("a.log"), "line 1\nline 2\n").unwrap();
-        std::fs::write(src.join("b.log"), "one\ntwo\n").unwrap();
-        let cfg = restart_config(dir.path(), &src.join("*.log"), &SourceType::File);
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        {
-            let mut first = just_started(&cfg, store.clone()).await;
-            let done = first.run_source(SourceType::File, true).await.unwrap();
-            assert!(
-                done.len() == 2 && done.iter().all(|b| b.committed),
-                "{done:?}"
-            );
-        }
-        std::fs::rename(src.join("a.log"), src.join("a-renamed.log")).unwrap();
-        append_line(&src.join("a-renamed.log"), "line 3");
-        std::fs::rename(src.join("b.log"), gone.join("b.log")).unwrap();
-        // Still being written when the rows are picked.
-        let copy = src.join("b-copy.log");
-        std::fs::write(&copy, "o").unwrap();
-
-        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
-            .await
-            .unwrap();
-        engine.backend = store.clone();
-        let ledger = FaultyLedger::install(&mut engine, &[]).await;
-        *ledger.after_second.lock().unwrap() = Some(Box::new(move || {
-            let mut file = std::fs::OpenOptions::new().append(true).open(copy).unwrap();
-            file.write_all(b"ne\ntwo\nthree\n").unwrap();
-        }));
-        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
-        let driver = async {
-            let manifests = || {
-                let uris = store.object_uris().into_iter();
-                uris.filter(|uri| uri.ends_with(".manifest.json")).count()
-            };
-            while manifests() < 4 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            stop.send("test-stop").unwrap();
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::join!(engine.run_until(ChannelShutdown(requests)), driver)
-        })
-        .await
-        .expect("nothing was archived in 20 s: the files waited for their age");
-        result.unwrap();
-        let reads = ledger.paths_read.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(reads, 3, "reads of the ledger");
-        let mut ranges: Vec<_> = engine
-            .store
-            .list_batches()
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let name = row.source_name.rsplit('/').next().unwrap().to_string();
-                (name, file_range(row), row.state)
-            })
-            .collect();
-        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let done = BatchState::SourceCommitted;
-        let want = [
-            ("a-renamed.log", (14, 21), done),
-            ("a.log", (0, 14), done),
-            ("b-copy.log", (8, 14), done),
-            ("b.log", (0, 8), done),
-        ];
-        assert_eq!(
-            ranges,
-            want.map(|(name, range, state)| (name.to_string(), range, state))
-        );
-    }
-
-    /// A file with nothing new when the engine started, and one that appears
-    /// later, are sealed by the thresholds: otherwise each new file would
-    /// cost an object more.
-    #[tokio::test]
-    async fn only_what_waited_at_the_start_is_sealed_early() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::write(src.join("a.log"), "line 1\n").unwrap();
-        let cfg = restart_config(dir.path(), &src.join("*.log"), &of);
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        {
-            let mut first = just_started(&cfg, store.clone()).await;
-            let done = first.run_source(of.clone(), true).await.unwrap();
-            assert!(done.len() == 1 && done[0].committed, "{done:?}");
-        }
-        let mut engine = just_started(&cfg, store).await;
-        nothing_more_is_sealed("nothing new", &mut engine, &of, 0).await;
-        append_line(&src.join("a.log"), "line 2");
-        nothing_more_is_sealed("a line in an old file", &mut engine, &of, 1).await;
-        std::fs::write(src.join("b.log"), "line 1\n").unwrap();
-        nothing_more_is_sealed("a new file", &mut engine, &of, 2).await;
-    }
-
-    /// More than one window waited: full windows by size, then the rest at
-    /// once, and not cut short where a pass stopped reading.
-    #[tokio::test]
-    async fn a_file_of_several_windows_is_sealed_by_size_and_its_rest_at_once() {
-        for of in [SourceType::File, SourceType::SyslogSpool] {
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            // 25 lines of 8 bytes.
-            let lines: String = (0..25).map(|n| format!("line {n:02}\n")).collect();
-            std::fs::write(&input, lines).unwrap();
-            let mut cfg = restart_config(dir.path(), &input, &of);
-            cfg.batching.max_records = 10;
-            let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-            let case = of.to_string();
-            let expected = [(0, 80), (80, 160), (160, 200)];
-            passes_until_committed(&case, &mut engine, &of, &expected).await;
-            append_line(&input, "line 25");
-            nothing_more_is_sealed(&case, &mut engine, &of, 1).await;
-        }
-    }
-
-    /// A pass that stops at a limit has not read the file to its end, so what
-    /// it read is held for the next one and not cut short there.
-    #[tokio::test]
-    async fn a_read_that_stops_at_a_limit_is_not_the_end_of_the_file() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        // Six lines of 15 bytes fit in a read of 100, and are not a window.
-        let lines: String = (0..20).map(|n| format!("a line, no {n:03}\n")).collect();
-        assert_eq!(lines.len(), 300);
-        std::fs::write(&input, lines).unwrap();
-        let mut cfg = restart_config(dir.path(), &input, &of);
-        cfg.batching.max_bytes = 100;
-        let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-        nothing_more_is_sealed_in(1, "stopped at the limit", &mut engine, &of, 1).await;
-        for _ in 0..500 {
-            let _ = engine.run_source(of.clone(), false).await;
-            if committed_ranges(&engine).await.last().map(|r| r.1) == Some(300) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        assert_committed_without_a_gap("read to its end", &engine, 300).await;
-    }
-
-    /// The end of the file does not cut short a window that is being rebuilt
-    /// (#626): that is sealed at its recorded end and nowhere else.
-    #[tokio::test]
-    async fn a_window_being_rebuilt_is_held_at_the_end_of_the_file() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "line 1\n").unwrap();
-        let cfg = restart_config(dir.path(), &input, &of);
-        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
-            .await
-            .unwrap();
-        engine.backend = Arc::new(vtop_upload::MockBackend::new());
-        engine.run_source(of.clone(), false).await.unwrap();
-        for buf in engine.pending.values_mut() {
-            buf.rebuild_end = Some(1_000);
-        }
-        engine.start_catch_up();
-        append_line(&input, "line 2");
-        nothing_more_is_sealed("held for its recorded end", &mut engine, &of, 1).await;
-        let read = engine.catch_up[&of].has_read(&input.to_string_lossy());
-        assert!(read, "the file was read to its end");
-    }
-
-    /// A backlog wider than a pass may hold: the pass that reads the last of
-    /// it seals like the ones before, also when passes were skipped while the
-    /// uploads were full.
-    #[tokio::test]
-    async fn the_last_pass_over_a_backlog_seals_what_it_read() {
-        for (of, width) in [
-            (SourceType::File, 8),
-            (SourceType::File, 1),
-            (SourceType::SyslogSpool, 8),
-            (SourceType::SyslogSpool, 1),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut engine, _store, src) = backlog_engine(&of, dir.path(), 11, |cfg| {
-                cfg.batching.max_batch_age_seconds = 3_600;
-                cfg.batching.max_concurrent_batches = width;
-            })
-            .await;
-            engine.start_catch_up();
-            engine.run_source(of.clone(), false).await.unwrap();
-            assert!(
-                engine.catch_up[&of].first_passes && engine.files_left_for_next_run() >= 7,
-                "{of} {width}: the start is over when no file is left for a later pass"
-            );
-            for _ in 0..500 {
-                engine.run_source(of.clone(), false).await.unwrap();
-                if committed_names(&engine).await.len() >= 11 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            assert_eq!(committed_names(&engine).await, names(0..11), "{of} {width}");
-            append_line(&src.join("f01.log"), "later");
-            nothing_more_is_sealed("a later line", &mut engine, &of, 1).await;
-        }
-    }
-
-    /// A file read in part and then left for a later pass has not been read
-    /// to its end: what is held of it waits for the rest and is not cut short.
-    #[tokio::test]
-    async fn a_file_left_for_a_later_pass_is_not_at_its_end() {
-        for of in [SourceType::File, SourceType::SyslogSpool] {
-            let dir = tempfile::tempdir().unwrap();
-            // Six lines of 15 bytes fit in a read of 100, and are not a window.
-            let lines: String = (0..20).map(|n| format!("a line, no {n:03}\n")).collect();
-            for name in ["a.log", "b.log"] {
-                std::fs::write(dir.path().join(name), &lines).unwrap();
-            }
-            let mut cfg = restart_config(dir.path(), &dir.path().join("*.log"), &of);
-            cfg.batching.max_bytes = 100;
-            cfg.batching.max_concurrent_batches = 2;
-            let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-            let case = of.to_string();
-            nothing_more_is_sealed_in(1, &case, &mut engine, &of, 2).await;
-            // The two buffers fill this room, so the pass reads on in one file.
-            engine.config.batching.max_concurrent_batches = 1;
-            engine.run_source(of.clone(), false).await.unwrap();
-            assert_eq!(engine.files_left_for_next_run(), 1, "{case}");
-            let b = dir.path().join("b.log").to_string_lossy().into_owned();
-            assert!(!engine.catch_up[&of].has_read(&b), "{case}");
-            let held = &engine.pending[&(of.clone(), b.clone())];
-            assert_eq!(held.batcher.len(), 6, "{case}");
-            let sealed = engine.store.list_batches().await.unwrap();
-            assert!(sealed.iter().all(|row| row.source_name != b), "{case}");
-            for _ in 0..500 {
-                let _ = engine.run_source(of.clone(), false).await;
-                if committed_ranges(&engine)
-                    .await
-                    .iter()
-                    .filter(|r| r.1 == 300)
-                    .count()
-                    == 2
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            let ranges = committed_ranges(&engine).await;
-            let bytes: i128 = ranges.iter().map(|(start, end)| end - start).sum();
-            assert_eq!(bytes, 600, "{case}: each line once: {ranges:?}");
-        }
-    }
-
-    /// The complete lines are archived; a last line still being written stays
-    /// in the file, and is not the reason for another early object.
-    #[tokio::test]
-    async fn an_unfinished_last_line_does_not_hold_the_lines_before_it() {
-        for (of, max_bytes) in [
-            (SourceType::File, 1_000),
-            (SourceType::File, 16),
-            (SourceType::SyslogSpool, 1_000),
-            (SourceType::SyslogSpool, 16),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            std::fs::write(&input, "line 1\nline 2\nlin").unwrap();
-            let mut cfg = restart_config(dir.path(), &input, &of);
-            // 14 of the 17 bytes: the first read stops at this limit, and the
-            // next one finds no complete line.
-            cfg.batching.max_bytes = max_bytes;
-            let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-            let case = of.to_string();
-            passes_until_committed(&case, &mut engine, &of, &[(0, 14)]).await;
-            append_line(&input, "e 3");
-            nothing_more_is_sealed(&case, &mut engine, &of, 1).await;
-        }
-    }
-
-    /// #626 and #736 together: a window that failed before the restart is
-    /// rebuilt as first cut, also when that takes two passes, and only what
-    /// was written after it is a second object.
-    #[tokio::test]
-    async fn a_failed_window_is_rebuilt_as_first_cut_before_the_rest_is_sealed_early() {
-        let of = SourceType::File;
-        for max_records in [10_000, 10] {
-            let case = format!("max_records {max_records}");
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            std::fs::write(&input, "").unwrap();
-            append_lines(&input, 1..=20);
-            let first_cut = file_len(&input);
-            let mut cfg = restart_config(dir.path(), &input, &of);
-            let store = Arc::new(vtop_upload::MockBackend::new());
-            store.set_failing_put_suffix(Some(".manifest.json"));
-            {
-                let mut before = just_started(&cfg, store.clone()).await;
-                let failed = before.run_source(of.clone(), true).await.unwrap();
-                assert_eq!(failed[0].final_state, BatchState::Failed, "{case}");
-            }
-            let first = objects_written_once(&case, &store);
-            assert_eq!(first.len(), 1, "{case}: {first:?}");
-            append_line(&input, "line 21");
-            store.set_failing_put_suffix(None);
-            cfg.batching.max_records = max_records;
-            let mut engine = just_started(&cfg, store.clone()).await;
-            let expected = [(0, first_cut), (first_cut, file_len(&input))];
-            passes_until_committed(&case, &mut engine, &of, &expected).await;
-            let objects = objects_written_once(&case, &store);
-            assert_eq!(objects.len(), 2, "{case}: {objects:?}");
-            assert!(objects.contains(&first[0]), "{case}: {objects:?}");
-        }
-    }
-
-    /// Passes until `rows` rows are in the ledger, then a few more: the rows.
-    async fn rows_after(rows: usize, engine: &mut Engine, of: &SourceType) -> Vec<BatchRecord> {
-        for _ in 0..500 {
-            let _ = engine.run_source(of.clone(), false).await;
-            if engine.store.list_batches().await.unwrap().len() >= rows {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        for _ in 0..5 {
-            let _ = engine.run_source(of.clone(), false).await;
-        }
-        engine.store.list_batches().await.unwrap()
-    }
-
-    /// A store in front of `inner` whose uploads hang, as in an outage.
-    fn hangs(inner: &Arc<vtop_upload::MockBackend>) -> Arc<GatedObjects> {
-        let mut store = GatedObjects::new();
-        Arc::get_mut(&mut store).unwrap().inner = inner.clone();
-        // Never opened. The manifest's too: an object that is there already is
-        // not put again.
-        let _ = (store.gate(""), store.gate_manifest(""));
-        store
-    }
-
-    /// Two starts in a row whose store fails while the early window is
-    /// uploaded, with a line added between them. The second start does not
-    /// seal that line beside a window that has not committed. The third
-    /// archives the window under its first key and the rest as a second
-    /// object, both without waiting for the age; no third.
-    #[tokio::test]
-    async fn two_starts_that_fail_to_upload_leave_no_object_more() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "line 1\nline 2\n").unwrap();
-        let mut cfg = restart_config(dir.path(), &input, &of);
-        cfg.batching.source_poll_wait_ms = 10;
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        store.set_failing_put_suffix(Some(".manifest.json"));
-        let mut seen = 0;
-        for start in 1..=2 {
-            let mut engine = just_started(&cfg, store.clone()).await;
-            // The window is tried, fails, and is tried again.
-            let rows = rows_after(seen + 2, &mut engine, &of).await;
-            assert!(rows.len() >= seen + 2, "start {start}: {rows:?}");
-            for row in &rows {
-                assert_eq!(unit_range(row), (0, 14), "start {start}: {row:?}");
-            }
-            assert!(committed_ranges(&engine).await.is_empty());
-            seen = rows.len();
-            drop(engine);
-            if start == 1 {
-                append_line(&input, "line 3");
-            }
-        }
-        let tried = objects_written_once("two failed starts", &store);
-        assert_eq!(tried.len(), 1, "{tried:?}");
-        store.set_failing_put_suffix(None);
-        let mut engine = just_started(&cfg, store.clone()).await;
-        passes_until_committed("third start", &mut engine, &of, &[(0, 14), (14, 21)]).await;
-        let objects = objects_written_once("third start", &store);
-        assert_eq!(objects.len(), 2, "{objects:?}");
-        assert!(objects.contains(&tried[0]), "{objects:?}");
-    }
-
-    /// An engine that is killed again and again while its uploads hang, over a
-    /// file that grows. Each start writes ONE ledger row, for the one window
-    /// it rebuilds; the rest is sealed only once that has committed. Then
-    /// every byte is archived once, in two objects.
-    #[tokio::test]
-    async fn ten_starts_killed_while_uploading_archive_every_byte_once() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "").unwrap();
-        let mut cfg = restart_config(dir.path(), &input, &of);
-        cfg.batching.source_poll_wait_ms = 10;
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        for life in 1..=10 {
-            append_lines(&input, life..=life);
-            let mut engine = just_started(&cfg, hangs(&store)).await;
-            let rows = rows_after(life, &mut engine, &of).await;
-            assert_eq!(rows.len(), life, "one row for each start: {rows:?}");
-        }
-        assert!(store.object_uris().is_empty(), "every upload hung");
-        let mut engine = just_started(&cfg, store.clone()).await;
-        let expected = [(0, 7), (7, file_len(&input))];
-        passes_until_committed("the store is back", &mut engine, &of, &expected).await;
-        assert_eq!(objects_written_once("the store is back", &store).len(), 2);
-        assert_eq!(engine.store.list_batches().await.unwrap().len(), 12);
-    }
-
-    /// A row that is VERIFIED and held counts as an earlier window too: the
-    /// rest of the file is sealed when it has settled.
-    #[tokio::test]
-    async fn the_early_seal_waits_for_a_verified_row_that_is_held() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "line 1\n").unwrap();
-        let cfg = restart_config(dir.path(), &input, &of);
-        let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-        // It is gone from the ledger, so the end of the first pass settles it.
-        engine.unsettled.push(Unsettled::commit_failed(
-            "held",
-            &of,
-            &input.to_string_lossy(),
-        ));
-        nothing_more_is_sealed_in(1, "a row is held", &mut engine, &of, 1).await;
-        assert!(engine.unsettled.is_empty(), "the row has settled");
-        passes_until_committed("settled", &mut engine, &of, &[(0, 7)]).await;
-    }
-
-    /// An attempt failed, its retry was VERIFIED, and the engine was killed
-    /// before the commit. Recovery commits the retry, so the failed attempt is
-    /// no earlier window to wait for, though it is still recorded.
-    #[tokio::test]
-    async fn the_early_seal_does_not_wait_for_an_attempt_whose_retry_committed() {
-        for of in [SourceType::File, SourceType::SyslogSpool] {
-            let case = of.to_string();
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            std::fs::write(&input, "line 1\n").unwrap();
-            let cfg = restart_config(dir.path(), &input, &of);
-            let store = Arc::new(vtop_upload::MockBackend::new());
-            store.set_failing_put_suffix(Some(".manifest.json"));
-            {
-                let mut before = just_started(&cfg, store.clone()).await;
-                let inner = before.adapters.remove(&of).unwrap();
-                let no_commits = FailingCommits {
-                    inner,
-                    failures: usize::MAX,
-                    no_rewinds: false,
-                };
-                before.adapters.insert(of.clone(), Box::new(no_commits));
-                let failed = before.run_source(of.clone(), true).await.unwrap();
-                assert_eq!(failed[0].final_state, BatchState::Failed, "{case}");
-                store.set_failing_put_suffix(None);
-                let retried = before.run_source(of.clone(), true).await.unwrap();
-                assert!(!retried[0].committed, "{case}: {retried:?}");
-                let rows = before.store.list_batches().await.unwrap();
-                let verified = rows.iter().filter(|r| r.state == BatchState::Verified);
-                assert_eq!((rows.len(), verified.count()), (2, 1), "{case}: {rows:?}");
-            }
-            append_line(&input, "line 2");
-            let mut engine = just_started(&cfg, store.clone()).await;
-            assert_eq!(committed_ranges(&engine).await, [(0, 7)], "{case}");
-            assert_eq!(engine.recorded.len(), 1, "{case}: the failed attempt");
-            passes_until_committed(&case, &mut engine, &of, &[(0, 7), (7, 14)]).await;
-            assert_eq!(objects_written_once(&case, &store).len(), 2);
-        }
-    }
-
-    /// The same over a file with a failed window at the start, sealed by the
-    /// shutdown flush. This held before there was an early seal (v0.12.7):
-    /// one row for each start, and no more.
-    #[tokio::test]
-    async fn a_start_over_a_failed_window_adds_one_ledger_row() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "line 0\n").unwrap();
-        let mut cfg = restart_config(dir.path(), &input, &of);
-        cfg.batching.source_poll_wait_ms = 10;
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        store.set_failing_put_suffix(Some(".manifest.json"));
-        {
-            let mut before = just_started(&cfg, store.clone()).await;
-            let failed = before.run_source(of.clone(), true).await.unwrap();
-            assert_eq!(failed[0].final_state, BatchState::Failed);
-        }
-        store.set_failing_put_suffix(None);
-        for life in 1..=10 {
-            append_lines(&input, life..=life);
-            let mut engine = just_started(&cfg, hangs(&store)).await;
-            let rows = rows_after(1 + life, &mut engine, &of).await;
-            assert_eq!(rows.len(), 1 + life, "{rows:?}");
-        }
-    }
-
-    /// `whole_file` keeps one object for one file: what is there of a file
-    /// still being written at the start waits for the rest, as before.
-    #[tokio::test]
-    async fn a_whole_file_still_being_written_at_a_start_stays_one_object() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.bin");
-        std::fs::write(&input, "the first half, ").unwrap();
-        let mut cfg = restart_config(dir.path(), &input, &of);
-        cfg.sources.file.as_mut().unwrap().whole_file = true;
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        let mut engine = just_started(&cfg, store.clone()).await;
-        nothing_more_is_sealed("half written", &mut engine, &of, 1).await;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&input)
-            .unwrap();
-        f.write_all(b"and the second").unwrap();
-        nothing_more_is_sealed("written", &mut engine, &of, 1).await;
-        engine.run_source(of.clone(), true).await.unwrap();
-        assert_eq!(committed_ranges(&engine).await, [(0, file_len(&input))]);
-        assert_eq!(objects_written_once("whole", &store).len(), 1);
-    }
-
-    /// A file copied and truncated, before the start or between two of its
-    /// first passes: the new content is archived at once too, from its byte 0.
-    #[tokio::test]
-    async fn a_truncated_file_is_sealed_early_from_its_new_start() {
-        let of = SourceType::File;
-        for before_the_start in [true, false] {
-            let case = format!("truncated before the start: {before_the_start}");
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            std::fs::write(&input, "line 1\nline 2\nline 3\n").unwrap();
-            let mut cfg = restart_config(dir.path(), &input, &of);
-            cfg.batching.max_records = 2;
-            let store = Arc::new(vtop_upload::MockBackend::new());
-            let mut engine = just_started(&cfg, store.clone()).await;
-            // The first pass reads two of the three lines.
-            engine
-                .run_source(of.clone(), before_the_start)
-                .await
-                .unwrap();
-            if before_the_start {
-                assert_eq!(committed_ranges(&engine).await, [(0, 14)], "{case}");
-                drop(engine);
-                std::fs::write(&input, "new\n").unwrap();
-                engine = just_started(&cfg, store).await;
-            } else {
-                std::fs::write(&input, "new\n").unwrap();
-            }
-            passes_until_committed(&case, &mut engine, &of, &[(0, 4), (0, 14)]).await;
-        }
-    }
-
-    /// A first pass that fails has read nothing, so the next one still counts
-    /// as the first.
-    #[tokio::test]
-    async fn a_failed_first_pass_does_not_use_up_the_early_seal() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "line 1\nline 2\n").unwrap();
-        let cfg = restart_config(dir.path(), &input, &of);
-        let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-        let files = engine.adapters.remove(&of).unwrap();
-        let none = FileSource::new(
-            vec![input.to_string_lossy().into_owned()],
-            vtop_core::types::TelemetryFormat::Raw,
-            false,
-        );
-        engine
-            .adapters
-            .insert(of.clone(), Box::new(FailsItsPass(Box::new(none))));
-        for _ in 0..2 {
-            let _ = engine.run_source(of.clone(), false).await;
-        }
-        assert!(engine.pending.is_empty());
-        engine.adapters.insert(of.clone(), files);
-        passes_until_committed("after two failed passes", &mut engine, &of, &[(0, 14)]).await;
-    }
-
-    /// Delegates to the real adapter, but the first `failures` reads of the
-    /// source whose name ends in `name` fail, as an open can when the process
-    /// is short of descriptors.
-    struct FailsFirstReads {
-        inner: Box<dyn SourceAdapter>,
-        name: &'static str,
-        failures: usize,
-    }
-
-    #[async_trait::async_trait]
-    impl SourceAdapter for FailsFirstReads {
-        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
-            self.inner.discover_sources().await
-        }
-        async fn read_batch_candidates(
-            &mut self,
-            source: &DiscoveredSource,
-            max_records: usize,
-            max_bytes: usize,
-            max_wait: Duration,
-        ) -> Result<Vec<ReadResult>, VtopError> {
-            if self.failures > 0 && source.source_name.ends_with(self.name) {
-                self.failures -= 1;
-                return Err(VtopError::Source("test: too many open files".into()));
-            }
-            self.inner
-                .read_batch_candidates(source, max_records, max_bytes, max_wait)
-                .await
-        }
-        async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
-            self.inner.commit_progress(marker).await
-        }
-        async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
-            self.inner.replay_from_marker(marker).await
-        }
-        fn source_type(&self) -> SourceType {
-            self.inner.source_type()
-        }
-        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-            self.inner.as_any_mut()
-        }
-    }
-
-    /// A file with nothing new whose first read fails is not waited for once a
-    /// read has found that out: its next line keeps to the thresholds.
-    #[tokio::test]
-    async fn an_archived_file_that_cannot_be_read_at_first_is_not_sealed_early() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        std::fs::write(&input, "line 1\n").unwrap();
-        let cfg = restart_config(dir.path(), &input, &of);
-        let store = Arc::new(vtop_upload::MockBackend::new());
-        {
-            let mut first = just_started(&cfg, store.clone()).await;
-            first.run_source(of.clone(), true).await.unwrap();
-        }
-        let mut engine = just_started(&cfg, store).await;
-        let inner = engine.adapters.remove(&of).unwrap();
-        engine.adapters.insert(
-            of.clone(),
-            Box::new(FailsFirstReads {
-                inner,
-                name: "in.log",
-                failures: 1,
-            }),
-        );
-        nothing_more_is_sealed("nothing new", &mut engine, &of, 0).await;
-        assert!(engine.catch_up.is_empty(), "still waited for");
-        append_line(&input, "line 2");
-        nothing_more_is_sealed("a later line", &mut engine, &of, 1).await;
-        assert_eq!(committed_ranges(&engine).await, [(0, 7)]);
-    }
-
-    /// The same for one file: the others are archived meanwhile, and it is
-    /// when it can be read.
-    #[tokio::test]
-    async fn a_file_that_cannot_be_read_at_first_is_sealed_when_it_is() {
-        let of = SourceType::File;
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::write(src.join("a.log"), "line 1\n").unwrap();
-        std::fs::write(src.join("b.log"), "line 1\nline 2\n").unwrap();
-        let cfg = restart_config(dir.path(), &src.join("*.log"), &of);
-        let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-        let inner = engine.adapters.remove(&of).unwrap();
-        engine.adapters.insert(
-            of.clone(),
-            Box::new(FailsFirstReads {
-                inner,
-                name: "b.log",
-                failures: 2,
-            }),
-        );
-        passes_until_committed("b.log fails twice", &mut engine, &of, &[(0, 7), (0, 14)]).await;
-    }
-
-    /// A stop, and a second one, while the early window is on its way: the
-    /// object is stored, its manifest is not. As for a window the shutdown
-    /// flush sealed, nothing commits that was not verified, a stop that left
-    /// it uncommitted is an error, and the next start archives it under the
-    /// key it has.
-    #[tokio::test]
-    async fn a_stop_while_the_early_window_uploads_commits_it_verified_or_not_at_all() {
-        let of = SourceType::File;
-        for case in ["the upload ends", "the upload fails", "a second stop"] {
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("in.log");
-            std::fs::write(&input, "line 1\nline 2\n").unwrap();
-            let cfg = restart_config(dir.path(), &input, &of);
-            let mut engine = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
-                .await
-                .unwrap();
-            let store = GatedObjects::new();
-            let manifest = store.gate_manifest("");
-            engine.backend = store.clone();
-            let inner = engine.adapters.remove(&of).unwrap();
-            let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
-            let permits = Arc::new(tokio::sync::Semaphore::new(0));
-            engine.adapters.insert(
-                of.clone(),
-                Box::new(GatedAdapter {
-                    inner,
-                    arrived,
-                    permits: permits.clone(),
-                }),
-            );
-            let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
-            let driver = async {
-                // The first pass seals; the stop is seen right after it.
-                arrivals.recv().await.expect("the first pass starts");
-                stop.send("first-stop").unwrap();
-                permits.add_permits(1);
-                arrivals.recv().await.expect("the shutdown flush starts");
-                while store.data_objects().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                permits.add_permits(1);
-                match case {
-                    "the upload ends" => manifest.add_permits(100),
-                    "the upload fails" => {
-                        store.inner.set_failing_put_suffix(Some(".manifest.json"));
-                        manifest.add_permits(100);
-                    }
-                    _ => stop.send("second-stop").unwrap(),
-                }
-                std::future::pending::<()>().await
-            };
-            let result = tokio::time::timeout(Duration::from_secs(20), async {
-                tokio::select! {
-                    result = engine.run_until(ChannelShutdown(requests)) => result,
-                    () = driver => unreachable!("the driver never finishes"),
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("{case}: the stop did not end the run"));
-
-            let first = store.data_objects();
-            assert_eq!(first.len(), 1, "{case}: {first:?}");
-            let committed = committed_ranges(&engine).await;
-            if case == "the upload ends" {
-                assert!(result.is_ok(), "{case}: {result:?}");
-                assert_eq!(committed, [(0, 14)], "{case}");
-            } else {
-                let error = result.expect_err(case).to_string();
-                let cause = match case {
-                    "a second stop" => "second-stop",
-                    _ => "shutdown flush incomplete",
-                };
-                assert!(error.contains(cause), "{case}: {error}");
-                assert!(committed.is_empty(), "{case}: {committed:?}");
-            }
-            drop(engine);
-
-            store.inner.set_failing_put_suffix(None);
-            append_line(&input, "line 3");
-            let mut engine = just_started(&cfg, store.inner.clone()).await;
-            passes_until_committed(case, &mut engine, &of, &[(0, 14), (14, 21)]).await;
-            let objects = objects_written_once(case, &store.inner);
-            assert_eq!(objects.len(), 2, "{case}: {objects:?}");
-            assert!(objects.contains(&first[0]), "{case}: {objects:?}");
-        }
-    }
-
-    /// Only files and spools: a Kafka poll does not say that a partition has
-    /// nothing more, and it would cost an object per partition and start.
-    #[tokio::test]
-    async fn a_kafka_source_is_not_sealed_early_at_a_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.log");
-        let cfg = restart_config(dir.path(), &input, &SourceType::File);
-        let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
-        assert!(engine.catch_up.contains_key(&SourceType::File));
-        let adapter = engine.adapters.remove(&SourceType::File).unwrap();
-        engine.adapters.insert(SourceType::Kafka, adapter);
-        engine.start_catch_up();
-        assert!(engine.catch_up.is_empty());
-    }
-
-    #[test]
-    fn catching_up_waits_for_each_file_that_had_data_to_reach_its_end() {
-        let set = |names: &[&str]| -> std::collections::HashSet<String> {
-            names.iter().map(|name| name.to_string()).collect()
-        };
-        let mut state = CatchUp::new();
-        // `b` was stopped by a limit, and files were left for a later pass.
-        state.after_pass(set(&["a", "b"]), &set(&["a"]), false);
-        assert!(state.has_read("a") && !state.has_read("b"));
-        assert!(state.wants("anything"), "the first passes go on");
-        // The last of the first passes. `idle` returned no records.
-        state.after_pass(set(&["b", "c"]), &set(&["c", "idle"]), true);
-        assert!(state.has_read("a") && !state.has_read("b") && state.has_read("c"));
-        assert!(!state.has_read("idle") && !state.wants("idle"));
-        // Read again from below, after a window failed: not at its end now.
-        state.after_pass(set(&["c"]), &set(&["b"]), true);
-        assert!(state.has_read("b") && !state.has_read("c"));
-        for name in ["a", "b", "c"] {
-            assert!(!state.is_done());
-            state.waiting.remove(name);
-        }
-        assert!(state.is_done());
-    }
-
     /// An adapter whose whole read pass fails, as a Kafka consumer's does when
     /// it cannot assign.
     struct FailsItsPass(Box<dyn SourceAdapter>);
@@ -15311,7 +13905,6 @@ mod tests {
             assert!(note.starts_with("7 "), "{note}");
             assert!(!note.contains("no records available"), "{note}");
         }
-        assert!(ranges_unfinished_note(7).contains("raise `source_poll_wait_ms`"));
         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
         assert!(sources_not_read_note(7, 3).contains("3 of them"));
     }
@@ -16995,26 +15588,9 @@ mod tests {
         }
     }
 
-    /// Lets the first pass go by, over a file that is still empty, holds the
-    /// next one at its start, and gives it `line` to read. The line was not
-    /// waiting when the engine started, so that pass buffers it (#736) and
-    /// only the shutdown flush can seal it.
-    async fn hold_the_pass_that_buffers(
-        line: &str,
-        dir: &std::path::Path,
-        arrivals: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
-        permits: &tokio::sync::Semaphore,
-    ) {
-        arrivals.recv().await.expect("the first pass starts");
-        permits.add_permits(1);
-        arrivals.recv().await.expect("the next pass starts");
-        append_line(&dir.join("in.log"), line);
-    }
-
     /// An engine over one file holding `lines`, with thresholds no test here
-    /// trips (so data is only ever sealed by the shutdown flush, or by the
-    /// first pass when it was there at the start), its file adapter behind a
-    /// [`GatedAdapter`], and a mock backend.
+    /// trips (so data is only ever sealed by the shutdown flush), its file
+    /// adapter behind a [`GatedAdapter`], and a mock backend.
     async fn gated_engine(
         dir: &std::path::Path,
         lines: &[&str],
@@ -17105,20 +15681,18 @@ mod tests {
     #[tokio::test]
     async fn a_stop_requested_mid_cycle_is_honoured_after_that_cycle_with_the_flush() {
         let dir = tempfile::tempdir().unwrap();
-        // If the stop were missed, only another cycle could follow. It would
-        // take the flush's permit, the one after it would find none, and the
-        // timeout would fire.
-        let (mut engine, mut arrivals, permits) = gated_engine(dir.path(), &[], 20).await;
+        // A long idle interval: if the stop were missed, nothing but another
+        // cycle or a minute's sleep could follow, and the timeout would fire.
+        let (mut engine, mut arrivals, permits) = gated_engine(
+            dir.path(),
+            &["buffered, never sealed by a threshold"],
+            60_000,
+        )
+        .await;
         let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
 
         let driver = async {
-            hold_the_pass_that_buffers(
-                "buffered, never sealed by a threshold",
-                dir.path(),
-                &mut arrivals,
-                &permits,
-            )
-            .await;
+            arrivals.recv().await.expect("the first cycle starts");
             // The cycle is mid-flight: this is the moment the old loop had
             // no listener for.
             stop.send("test-stop").unwrap();
@@ -17144,7 +15718,7 @@ mod tests {
         );
         assert!(
             permits.available_permits() == 0 && arrivals.try_recv().is_err(),
-            "after the first, exactly two passes must run — the held cycle and the flush; another \
+            "exactly two passes must run — the held cycle and the flush; another \
              normal cycle in between means the stop was not observed at the next \
              select, the window a busy engine kept missing (#526)"
         );
@@ -17537,17 +16111,12 @@ mod tests {
     #[tokio::test]
     async fn a_second_stop_during_the_shutdown_flush_abandons_it_with_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut engine, mut arrivals, permits) = gated_engine(dir.path(), &[], 20).await;
+        let (mut engine, mut arrivals, permits) =
+            gated_engine(dir.path(), &["held when the flush is abandoned"], 60_000).await;
         let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
 
         let driver = async {
-            hold_the_pass_that_buffers(
-                "held when the flush is abandoned",
-                dir.path(),
-                &mut arrivals,
-                &permits,
-            )
-            .await;
+            arrivals.recv().await.expect("the first cycle starts");
             stop.send("first-stop").unwrap();
             permits.add_permits(1);
             // The flush is now held at its start, as a flush stuck on an
@@ -17587,19 +16156,14 @@ mod tests {
     #[tokio::test]
     async fn stops_queued_before_the_first_is_observed_do_not_abandon_the_flush() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut engine, mut arrivals, permits) = gated_engine(dir.path(), &[], 20).await;
+        let (mut engine, mut arrivals, permits) =
+            gated_engine(dir.path(), &["flushed despite two queued stops"], 60_000).await;
         let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
 
         // Grant every pass; the run's own return ends the race, so an
         // abandoned flush surfaces as the `Err` asserted below, not a hang.
         let driver = async {
-            hold_the_pass_that_buffers(
-                "flushed despite two queued stops",
-                dir.path(),
-                &mut arrivals,
-                &permits,
-            )
-            .await;
+            arrivals.recv().await.expect("the first cycle starts");
             // Both kinds arrive while the pass is held open, as a Ctrl-C
             // followed by a supervisor's SIGTERM would.
             stop.send("SIGINT").unwrap();
@@ -17856,7 +16420,8 @@ mod tests {
     #[tokio::test]
     async fn a_read_error_in_the_shutdown_flush_still_flushes_the_buffer_and_exits_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut engine, mut arrivals, permits) = gated_engine(dir.path(), &[], 20).await;
+        let (mut engine, mut arrivals, permits) =
+            gated_engine(dir.path(), &["buffered before the source broke"], 60_000).await;
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inner = engine.adapters.remove(&SourceType::File).unwrap();
         engine.adapters.insert(
@@ -17869,13 +16434,8 @@ mod tests {
         let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
 
         let driver = async {
-            hold_the_pass_that_buffers(
-                "buffered before the source broke",
-                dir.path(),
-                &mut arrivals,
-                &permits,
-            )
-            .await;
+            // First pass reads the line into a buffer that no threshold seals.
+            arrivals.recv().await.expect("the first cycle starts");
             stop.send("test-stop").unwrap();
             permits.add_permits(1);
             // The flush pass: its read fails, the buffer must still flush.

@@ -12,7 +12,6 @@ pub mod env;
 mod producer_snapshot;
 pub mod proof;
 mod retention_intent;
-mod roll_intent;
 mod segment;
 mod segment_set;
 pub mod sim;
@@ -31,7 +30,7 @@ pub use segment::{
 };
 pub use segment_set::{
     ReconfigureOutcome, RetentionBlocked, RetentionOutcome, RetentionPolicy, SegmentSet,
-    UnprovenRoll, CONDEMNED_MARKER, REPAIR_LOCK_FILE, REPAIR_OWNER_MARKER,
+    CONDEMNED_MARKER, REPAIR_LOCK_FILE, REPAIR_OWNER_MARKER,
 };
 pub use transfer::{
     sealed_artifact_path, SegmentPresence, SegmentReceiver, StagedSegment, TransferArtifact,

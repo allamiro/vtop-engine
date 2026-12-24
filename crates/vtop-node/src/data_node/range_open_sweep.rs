@@ -13,8 +13,9 @@
 //! is a power loss before an operation or inside a write, or a kill before an
 //! operation, after which the page cache survives.
 //!
-//! Every workload here crosses segment rolls, and a crash inside a roll must
-//! not keep the node down either.
+//! Two crashes of a segment roll already kept a node down before that refusal
+//! existed, and still do: see [`refused_after_a_roll`]. The sweeps accept those
+//! two refusals, by name, and no other.
 
 use super::*;
 use crate::config::SegmentFormatConfig;
@@ -32,7 +33,6 @@ use vtop_protocol::{CommittedHwmUpdate, ProduceRecord, ReplicaAppendRequest};
 
 const SEED: u64 = 0x5eed_0727;
 const DIR: &str = "/node";
-const ROLL_MARKER: &str = "range.roll-intent";
 const EPOCH: u64 = 18;
 const FORMATS: [SegmentFormatConfig; 2] = [SegmentFormatConfig::V1, SegmentFormatConfig::V2];
 
@@ -176,6 +176,22 @@ enum Fault {
     KilledBefore(u64),
 }
 
+/// Whether `fault` hits a segment roll: after the old tail became a sealed
+/// segment and before the new one has its commit boundary.
+fn hits_a_roll(trace: &[TraceEntry], fault: Fault) -> bool {
+    let (Fault::PowerLossBefore(op)
+    | Fault::PowerLossDuringWrite { op, .. }
+    | Fault::KilledBefore(op)) = fault;
+    let mut rolling = false;
+    for entry in trace.iter().take_while(|entry| entry.index < op) {
+        if entry.kind == TraceKind::Rename {
+            let name = entry.path.file_name().unwrap().to_str().unwrap();
+            rolling = name.ends_with(".active") || (rolling && !name.contains(".commit."));
+        }
+    }
+    rolling
+}
+
 fn faults_in(trace: &[TraceEntry]) -> Vec<Fault> {
     let mut faults = Vec::new();
     for entry in trace {
@@ -228,32 +244,75 @@ fn interrupted(fault: Fault, work: impl FnOnce(&Env) -> Result<(), String>) -> (
     (sim, env)
 }
 
-fn assert_starts_and_serves(env: &Env, format: SegmentFormatConfig, context: &str) {
-    let node = start(env, format)
-        .unwrap_or_else(|error| panic!("the node must start again ({context}): {error}"));
+/// What a crash in the middle of a roll leaves, and a start refuses.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterARoll {
+    /// The old tail is sealed and there is no new one.
+    NoTail,
+    /// Nearly all of the new tail's header was written. A shorter piece is
+    /// recognised and removed; one this long is kept as evidence (#410).
+    HeaderCutLate,
+}
+
+fn refused_after_a_roll(refusal: &str) -> Option<AfterARoll> {
+    let first = segment_path(0);
+    if refusal.contains("its tail was sealed without a successor") {
+        Some(AfterARoll::NoTail)
+    } else if refusal.contains("quarantined")
+        && refusal.contains("incomplete segment header")
+        && !refusal.contains(first.to_str().unwrap())
+    {
+        Some(AfterARoll::HeaderCutLate)
+    } else {
+        None
+    }
+}
+
+fn segment_path(base_offset: u64) -> PathBuf {
+    path(&format!("{}.active", vtop_log::segment_stem(base_offset)))
+}
+
+/// The node starts and takes the next record. After a crash in a roll it may
+/// refuse instead; then giving the range a new tail is all it needs, so
+/// nothing was lost and the refusal is not the one for lost records.
+fn assert_starts_and_serves(
+    env: &Env,
+    format: SegmentFormatConfig,
+    context: &str,
+) -> Option<AfterARoll> {
+    let started = start(env, format);
+    let left = started
+        .as_ref()
+        .err()
+        .and_then(|refusal| refused_after_a_roll(refusal));
+    let started = match left {
+        None => started,
+        Some(AfterARoll::HeaderCutLate) => return left,
+        Some(AfterARoll::NoTail) => {
+            let refusal = started.err().unwrap_or_default();
+            assert!(
+                refusal.contains("`vtopctl node repair --seal-tail`"),
+                "the operator is not told what to do ({context}): {refusal}"
+            );
+            SegmentSet::adopt_in(env, DIR, Uuid::from_u128(0xEB))
+                .unwrap_or_else(|error| panic!("the range takes no new tail ({context}): {error}"));
+            start(env, format)
+        }
+    };
+    let node =
+        started.unwrap_or_else(|error| panic!("the node must start again ({context}): {error}"));
     let next = node.next_offset();
     append(&node, next)
         .unwrap_or_else(|error| panic!("nothing is accepted at {next} ({context}): {error}"));
+    left
 }
 
 type Life = fn(&InProcessFollower) -> Result<(), String>;
 
-fn always(_env: &Env) -> bool {
-    true
-}
-
-fn never(_env: &Env) -> bool {
-    false
-}
-
-fn in_a_roll(env: &Env) -> bool {
-    env.storage.exists(&path(ROLL_MARKER)).unwrap()
-}
-
 /// Every crash point of a node that starts on an empty disk and does `life`.
-/// Where the crash left what `twice` looks for, power is also lost at every
-/// operation of the start after it.
-fn sweep(name: &str, life: Life, twice: fn(&Env) -> bool, expect: impl Fn(&InProcessFollower)) {
+/// `twice` also loses power at every operation of the start after the crash.
+/// A crash may leave the range without a usable tail only inside a roll.
+fn sweep(name: &str, life: Life, twice: bool, expect: impl Fn(&InProcessFollower)) {
     for format in FORMATS {
         let live = |env: &Env| start(env, format).and_then(|node| life(&node));
         let (sim, env) = new_disk();
@@ -264,8 +323,11 @@ fn sweep(name: &str, life: Life, twice: fn(&Env) -> bool, expect: impl Fn(&InPro
         for fault in faults_in(&trace) {
             let context = format!("{name}, {format:?}, {fault:?}, seed {SEED:#x}");
             let (_sim, env) = interrupted(fault, live);
-            let twice = twice(&env);
-            assert_starts_and_serves(&env, format, &context);
+            let left = assert_starts_and_serves(&env, format, &context);
+            assert!(
+                left.is_none() || hits_a_roll(&trace, fault),
+                "no roll was under way, and there is no usable tail: {left:?} ({context})"
+            );
             if !twice {
                 continue;
             }
@@ -278,42 +340,43 @@ fn sweep(name: &str, life: Life, twice: fn(&Env) -> bool, expect: impl Fn(&InPro
                 }
                 sim.reboot();
                 let context = format!("{context}, then power loss at step {step} of the start");
-                assert_starts_and_serves(&env, format, &context);
+                let left = assert_starts_and_serves(&env, format, &context);
+                assert_eq!(left, None, "a start rolls nothing ({context})");
             }
         }
     }
 }
 
 #[test]
-fn a_crash_while_a_range_is_created_or_served_does_not_keep_the_node_down() {
+fn a_crash_while_a_range_is_created_or_served_is_not_taken_for_lost_records() {
     sweep(
         "first start",
         |_| Ok(()),
-        always,
+        true,
         |node| {
             assert_eq!(node.next_offset(), 0);
         },
     );
-    sweep("serving", serve, never, |node| {
+    sweep("serving", serve, false, |node| {
         assert_eq!(node.next_offset(), 6);
         assert_eq!(node.cluster_committed().get(), 6);
     });
 }
 
 #[test]
-fn a_crash_while_the_log_is_cut_does_not_keep_the_node_down() {
-    sweep("cut to zero", cut_to_zero, never, |node| {
+fn a_crash_while_the_log_is_cut_is_not_taken_for_lost_records() {
+    sweep("cut to zero", cut_to_zero, false, |node| {
         assert_eq!(node.next_offset(), 2);
     });
-    sweep("cut to the mark", cut_to_the_mark, never, |node| {
+    sweep("cut to the mark", cut_to_the_mark, false, |node| {
         assert_eq!(node.next_offset(), 5);
         assert_eq!(node.cluster_committed().get(), 4);
     });
 }
 
 #[test]
-fn a_crash_during_retention_does_not_keep_the_node_down() {
-    sweep("retention", retain, never, |node| {
+fn a_crash_during_retention_is_not_taken_for_lost_records() {
+    sweep("retention", retain, false, |node| {
         assert_eq!(node.next_offset(), 9);
         assert!(node.sealed_prefix_end().is_some());
     });
@@ -326,172 +389,6 @@ fn a_crash_during_retention_does_not_keep_the_node_down() {
             set.base_offset() > 0,
             "{format:?}: retention deleted nothing"
         );
-    }
-}
-
-#[test]
-fn a_crash_while_a_start_finishes_a_roll_does_not_keep_the_node_down() {
-    let one_roll: Life = |node| (0..3).try_for_each(|offset| append(node, offset));
-    sweep("one roll", one_roll, in_a_roll, |node| {
-        assert_eq!(node.next_offset(), 3);
-        assert_eq!(node.sealed_prefix_end(), Some(2));
-    });
-}
-
-/// A range without its newest segment looks almost like one whose node died in
-/// a roll, but the missing records may have been acknowledged. Whatever is
-/// left of that segment, the node stays down.
-#[test]
-fn deleting_the_newest_segment_is_not_taken_for_an_interrupted_roll() {
-    let kept: [&[&str]; 4] = [&[], &["producers"], &["commit"], &["commit", "producers"]];
-    for format in FORMATS {
-        for left in kept {
-            let (_sim, env) = new_disk();
-            let node = start(&env, format).unwrap();
-            for offset in 0..5 {
-                append(&node, offset).unwrap();
-            }
-            drop(node);
-            let stem = vtop_log::segment_stem(4);
-            for extension in ["active", "commit", "producers"] {
-                if !left.contains(&extension) {
-                    env.storage
-                        .remove_file(&path(&format!("{stem}.{extension}")))
-                        .unwrap();
-                }
-            }
-            for attempt in 0..2 {
-                assert!(
-                    start(&env, format).is_err(),
-                    "{format:?}: started at attempt {attempt} without offset 4, beside {left:?}"
-                );
-            }
-        }
-    }
-}
-
-/// The disk of a node killed in the last roll that appending `records` records
-/// takes, after it sealed the segment and before the next one existed.
-fn killed_in_a_roll(format: SegmentFormatConfig, records: u64) -> (SimStorage, Env) {
-    let live = |env: &Env| {
-        let node = start(env, format)?;
-        (0..records).try_for_each(|offset| append(&node, offset))
-    };
-    let (sim, env) = new_disk();
-    live(&env).unwrap();
-    for op in (0..sim.op_count()).rev() {
-        let (sim, env) = interrupted(Fault::KilledBefore(op), live);
-        let has_tail = files(&env)
-            .iter()
-            .any(|(path, _)| path.extension().is_some_and(|name| name == "active"));
-        if in_a_roll(&env) && !has_tail {
-            return (sim, env);
-        }
-    }
-    panic!("{format:?}: {records} records take no roll");
-}
-
-/// Every file of the directory with its content.
-fn files(env: &Env) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files: Vec<_> = env
-        .storage
-        .read_dir(Path::new(DIR))
-        .unwrap()
-        .into_iter()
-        .map(|entry| {
-            let bytes = env.storage.read(&entry.path).unwrap();
-            (entry.path, bytes)
-        })
-        .collect();
-    files.sort();
-    files
-}
-
-fn write_marker(env: &Env, bytes: &[u8]) {
-    if in_a_roll(env) {
-        env.storage.remove_file(&path(ROLL_MARKER)).unwrap();
-    }
-    let mut marker = env
-        .storage
-        .open(&path(ROLL_MARKER), OpenMode::CreateNew)
-        .unwrap();
-    marker.write_all(bytes).unwrap();
-    marker.sync_data().unwrap();
-    env.storage.sync_dir(Path::new(DIR)).unwrap();
-}
-
-/// Only the marker of the very roll that was cut off proves that no segment
-/// was deleted. With any other the node stays down, says why, and changes
-/// nothing.
-#[test]
-fn only_the_marker_of_the_roll_that_stopped_starts_a_node_without_a_tail() {
-    for format in FORMATS {
-        let (_sim, env) = killed_in_a_roll(format, 5);
-        let own = env.storage.read(&path(ROLL_MARKER)).unwrap();
-        assert_eq!(start(&env, format).unwrap().next_offset(), 4, "{format:?}");
-
-        let (_sim, earlier) = killed_in_a_roll(format, 3);
-        let earlier = earlier.storage.read(&path(ROLL_MARKER)).unwrap();
-        let mut damaged = own;
-        damaged[20] ^= 1;
-        for (marker, reason) in [
-            (None, "There is no /node/range.roll-intent"),
-            (Some(damaged), "it is damaged or from a newer release"),
-            (Some(earlier), "it is from another roll"),
-        ] {
-            let (_sim, env) = killed_in_a_roll(format, 5);
-            match marker {
-                Some(bytes) => write_marker(&env, &bytes),
-                None => env.storage.remove_file(&path(ROLL_MARKER)).unwrap(),
-            }
-            // The producer snapshot of a segment that does not exist is always
-            // removed: it is a copy of what the segment before it holds.
-            let orphan = path(&format!("{}.producers", vtop_log::segment_stem(4)));
-            let mut before = files(&env);
-            before.retain(|(path, _)| *path != orphan);
-            for _ in 0..2 {
-                let refused = start(&env, format).map(drop).unwrap_err();
-                assert!(refused.contains(reason), "{format:?}: {refused}");
-                assert!(refused.contains("--seal-tail"), "{format:?}: {refused}");
-            }
-            assert_eq!(files(&env), before, "{format:?}, {reason}");
-        }
-    }
-}
-
-/// A marker beside a tail is of a roll that is over. A start removes it, so
-/// that it cannot speak for a tail that is deleted later.
-#[test]
-fn a_marker_left_beside_a_tail_does_not_outlive_the_next_start() {
-    for format in FORMATS {
-        let (_sim, env) = killed_in_a_roll(format, 5);
-        let marker = env.storage.read(&path(ROLL_MARKER)).unwrap();
-        for started_in_between in [false, true] {
-            let (_sim, env) = new_disk();
-            let node = start(&env, format).unwrap();
-            for offset in 0..5 {
-                append(&node, offset).unwrap();
-            }
-            drop(node);
-            write_marker(&env, &marker);
-            if started_in_between {
-                assert_eq!(start(&env, format).unwrap().next_offset(), 5);
-                assert!(!in_a_roll(&env), "{format:?}: the marker is still there");
-            }
-            let stem = vtop_log::segment_stem(4);
-            for extension in ["active", "commit", "producers"] {
-                env.storage
-                    .remove_file(&path(&format!("{stem}.{extension}")))
-                    .unwrap();
-            }
-            // Without that start the marker does speak for the deleted tail,
-            // which shows that it is the start that prevents it.
-            assert_eq!(
-                start(&env, format).is_err(),
-                started_in_between,
-                "{format:?}"
-            );
-        }
     }
 }
 
@@ -627,6 +524,20 @@ fn a_crash_during_a_repair_does_not_look_like_lost_segment_files() {
                 if started.is_ok() {
                     break;
                 }
+            }
+            // The one directory another run does not finish. The operator is
+            // told to repair into a new one.
+            if started
+                .as_ref()
+                .err()
+                .and_then(|refusal| refused_after_a_roll(refusal))
+                == Some(AfterARoll::HeaderCutLate)
+            {
+                assert!(
+                    matches!(fault, Fault::PowerLossDuringWrite { .. }),
+                    "{context}"
+                );
+                continue;
             }
             let node = started.unwrap_or_else(|error| {
                 panic!("the repaired node must start ({context}): {error}")

@@ -484,7 +484,9 @@ impl MetaRaftStore {
                                     entry.index,
                                     entry.term,
                                     command,
-                                    storage.state().replayed_response(entry.index, command),
+                                    storage
+                                        .state()
+                                        .applied_response(command.envelope().request_id),
                                 ),
                                 MetaLogPayload::Membership(membership) => {
                                     Some(applied_membership_record(

@@ -319,15 +319,6 @@ impl RecordedWindows {
             .map(|w| end_position(&w.end))
     }
 
-    /// The sources with a recorded window.
-    pub(crate) fn sources(&self) -> std::collections::HashSet<&str> {
-        self.by_unit
-            .values()
-            .flatten()
-            .map(|(_, w)| w.source())
-            .collect()
-    }
-
     /// Record whether the source bounds the re-read of the window recorded at
     /// `start`.
     pub(crate) fn set_bounded(&mut self, start: &ProgressMarker, bounded: bool) {

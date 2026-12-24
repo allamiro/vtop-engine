@@ -30,9 +30,8 @@ use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
+use crate::store::StateStore;
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::{ConnectOptions, Row};
 use std::net::IpAddr;
@@ -247,20 +246,7 @@ pub struct PgStateStore {
 }
 
 fn map_sqlx(e: sqlx::Error) -> VtopError {
-    let text = redact_postgres_urls(&e.to_string());
-    match e.as_database_error().and_then(|db| db.code()) {
-        Some(code) if refused(&code) => VtopError::StateRefused(text),
-        _ => VtopError::State(text),
-    }
-}
-
-/// Whether an SQLSTATE says that asking again gets the same answer: a refused
-/// login (class 28), no such database or schema, and class 42: no such table
-/// or column, or no privilege on it.
-fn refused(sqlstate: &str) -> bool {
-    sqlstate.starts_with("28")
-        || sqlstate.starts_with("42")
-        || matches!(sqlstate, "3D000" | "3F000")
+    VtopError::State(redact_postgres_urls(&e.to_string()))
 }
 
 /// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix)` row of a cursor
@@ -656,13 +642,6 @@ impl PgStateStore {
     }
 }
 
-/// Every row, newest first: one statement, so one instant of the ledger.
-const LIST_BATCHES: &str = concat!(
-    "SELECT ",
-    batch_columns!(),
-    " FROM batches ORDER BY created_at DESC"
-);
-
 #[async_trait]
 impl StateStore for PgStateStore {
     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
@@ -822,38 +801,15 @@ impl StateStore for PgStateStore {
     }
 
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
-        self.query_records(LIST_BATCHES, None).await
-    }
-
-    async fn for_each_batch(&self, visit: &mut BatchVisitor<'_>) -> Result<(), VtopError> {
-        let mut rows = sqlx::query(LIST_BATCHES).fetch(&self.pool);
-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            visit(row_to_record(row)?)?;
-        }
-        Ok(())
-    }
-
-    async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
-        let mut rows =
-            sqlx::query("SELECT batch_id FROM batches ORDER BY created_at DESC").fetch(&self.pool);
-        let mut ids = Vec::new();
-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            ids.push(row.get("batch_id"));
-        }
-        Ok(ids)
-    }
-
-    async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
-        let rows = sqlx::query(concat!(
-            "SELECT ",
-            batch_columns!(),
-            " FROM batches WHERE batch_id = ANY($1)"
-        ))
-        .bind(batch_ids)
-        .fetch_all(&self.pool)
+        self.query_records(
+            concat!(
+                "SELECT ",
+                batch_columns!(),
+                " FROM batches ORDER BY created_at DESC"
+            ),
+            None,
+        )
         .await
-        .map_err(map_sqlx)?;
-        rows.into_iter().map(row_to_record).collect()
     }
 
     async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
@@ -990,23 +946,9 @@ impl StateStore for PgStateStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError> {
-        let mut cursors = Vec::new();
-        self.for_each_committed_path(source_type, &mut |files| {
-            cursors.extend(files);
-            Ok(())
-        })
-        .await?;
-        Ok(cursors)
-    }
-
-    async fn for_each_committed_path(
-        &self,
-        source_type: SourceType,
-        visit: &mut CommittedPathVisitor<'_>,
-    ) -> Result<(), VtopError> {
         // See the SQLite implementation (#621): `committed_cursors`,
         // partitioned by path and inode instead of by path.
-        let mut rows = sqlx::query(
+        let rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT progress_end_json::jsonb ->> 'path' AS path, \
                         progress_end_json::jsonb ->> 'inode' AS inode, \
@@ -1030,23 +972,10 @@ impl StateStore for PgStateStore {
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
-        .fetch(&self.pool);
-        // A path's rows are together (`ORDER BY path`). One that cannot be
-        // read as a cursor is passed over.
-        let mut files: Vec<CommittedCursor> = Vec::new();
-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            let Some(cursor) = committed_cursor_of(&row) else {
-                continue;
-            };
-            if files.first().is_some_and(|first| first.path != cursor.path) {
-                visit(std::mem::take(&mut files))?;
-            }
-            files.push(cursor);
-        }
-        if !files.is_empty() {
-            visit(files)?;
-        }
-        Ok(())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(rows.iter().filter_map(committed_cursor_of).collect())
     }
 
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {

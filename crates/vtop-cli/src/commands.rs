@@ -558,106 +558,6 @@ pub async fn dispatch(cli: Cli) -> i32 {
     code
 }
 
-/// `discover`: the sources, one after the other (#736). The array is not built
-/// first, which took several times the memory of the list itself.
-fn print_sources(
-    sources: Vec<vtop_adapters::base::DiscoveredSource>,
-    json: bool,
-) -> Result<(), VtopError> {
-    let mut rows = crate::report::JsonRows::top_level();
-    let mut out = crate::report::Printer::stdout();
-    if !json {
-        out.line(&format!("{:<14} {:<8} SOURCE", "TYPE", "FORMAT"))?;
-    }
-    for s in sources {
-        if json {
-            let row = serde_json::json!({
-                "source_type": s.source_type.as_str(),
-                "source_name": s.source_name,
-                "format": s.format.as_str(),
-            });
-            out.text(&rows.row(&row)?)?;
-        } else {
-            out.line(&format!(
-                "{:<14} {:<8} {}",
-                s.source_type, s.format, s.source_name
-            ))?;
-        }
-    }
-    if json {
-        out.line(rows.end())?;
-    }
-    out.flush()
-}
-
-/// Rows `list-batches` reads and prints at a time.
-const LIST_PAGE: usize = 500;
-
-/// `list-batches`: the ledger's rows, newest first, a page at a time (#736).
-///
-/// The ids are read first and each page of rows by its ids, so no statement
-/// is open while a page is printed: a pager left open over the output would
-/// otherwise hold a snapshot, and SQLite's WAL or PostgreSQL's dead rows
-/// would grow behind it. A row that a prune deletes before its page is left
-/// out, and a row is printed as it was when its page was read.
-async fn print_batches(store: &dyn vtop_state::StateStore, json: bool) -> Result<(), VtopError> {
-    let ids = store.batch_ids_newest_first().await?;
-    let mut rows = crate::report::JsonRows::top_level();
-    let mut out = crate::report::Printer::stdout();
-    let mut header = !json;
-    // Nothing is printed before the first page was read: a ledger that cannot
-    // be read at all prints no table. An error later leaves a JSON array
-    // without its end, which does not parse.
-    let mut pages = ids.chunks(LIST_PAGE);
-    let mut page = pages.next().unwrap_or_default();
-    loop {
-        let mut found: std::collections::HashMap<String, vtop_state::BatchRecord> = store
-            .batches_by_ids(page)
-            .await?
-            .into_iter()
-            .map(|row| (row.batch_id.clone(), row))
-            .collect();
-        if std::mem::take(&mut header) {
-            out.line(&format!(
-                "{:<18} {:<10} {:<14} SOURCE",
-                "STATE", "RECORDS", "TYPE"
-            ))?;
-        }
-        for b in page.iter().filter_map(|id| found.remove(id)) {
-            if json {
-                let row = serde_json::json!({
-                    "batch_id": b.batch_id,
-                    "state": b.state.as_str(),
-                    "source_type": b.source_type.as_str(),
-                    "source_name": b.source_name,
-                    "object_uri": b.object_uri,
-                    "record_count": b.record_count,
-                });
-                out.text(&rows.row(&row)?)?;
-            } else {
-                out.line(&format!(
-                    "{:<18} {:<10} {:<14} {}",
-                    b.state,
-                    b.record_count.unwrap_or(0),
-                    b.source_type,
-                    b.source_name
-                ))?;
-            }
-        }
-        match pages.next() {
-            Some(next) => page = next,
-            None => break,
-        }
-        // Before the ledger is asked again: a page is on its way to the
-        // reader while the next one is read. The last page goes with the end.
-        out.flush()?;
-    }
-    if json {
-        out.line(rows.end())?;
-    }
-    out.flush()
-}
-
 /// What `process-once` prints on stdout and on stderr: its batches, then the
 /// `notes` on what it did not archive.
 ///
@@ -746,7 +646,26 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            print_sources(engine.discover().await?, cli.json)
+            let sources = engine.discover().await?;
+            if cli.json {
+                let v: Vec<_> = sources
+                    .iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "source_type": s.source_type.as_str(),
+                            "source_name": s.source_name,
+                            "format": s.format.as_str(),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{:<14} {:<8} SOURCE", "TYPE", "FORMAT");
+                for s in sources {
+                    println!("{:<14} {:<8} {}", s.source_type, s.format, s.source_name);
+                }
+            }
+            Ok(())
         }
         Command::ProcessOnce { source, config } => {
             let (cfg, streams) = load(config)?;
@@ -910,22 +829,15 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            // Counted from whole rows, not by the database: a row this release
-            // cannot read fails the command, as it fails every other.
-            let mut total = 0usize;
+            let batches = engine.store.list_batches().await?;
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-            engine
-                .store
-                .for_each_batch(&mut |b| {
-                    total += 1;
-                    *counts.entry(b.state.to_string()).or_default() += 1;
-                    Ok(())
-                })
-                .await?;
+            for b in &batches {
+                *counts.entry(b.state.to_string()).or_default() += 1;
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&counts)?);
             } else {
-                println!("total batches: {total}");
+                println!("total batches: {}", batches.len());
                 for (state, n) in counts {
                     println!("  {state:<18} {n}");
                 }
@@ -943,7 +855,35 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            print_batches(engine.store.as_ref(), cli.json).await
+            let batches = engine.store.list_batches().await?;
+            if cli.json {
+                let v: Vec<_> = batches
+                    .iter()
+                    .map(|b| {
+                        serde_json::json!({
+                            "batch_id": b.batch_id,
+                            "state": b.state.as_str(),
+                            "source_type": b.source_type.as_str(),
+                            "source_name": b.source_name,
+                            "object_uri": b.object_uri,
+                            "record_count": b.record_count,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("{:<18} {:<10} {:<14} SOURCE", "STATE", "RECORDS", "TYPE");
+                for b in batches {
+                    println!(
+                        "{:<18} {:<10} {:<14} {}",
+                        b.state,
+                        b.record_count.unwrap_or(0),
+                        b.source_type,
+                        b.source_name
+                    );
+                }
+            }
+            Ok(())
         }
         Command::VerifyManifest { manifest, config } => {
             let (cfg, streams) = load(config)?;
@@ -1158,55 +1098,49 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .unwrap_or_else(|| crate::coverage::default_digest_dir(&cfg));
             // Read-only construction: an audit may run beside a live engine.
             let engine = Engine::new_on_existing_ledger(cfg, streams).await?;
-            let (mut report, storage) = crate::coverage::audit_ledger(
-                engine.store.as_ref(),
-                &digest_dir,
+            let ledger = engine.store.list_batches().await?;
+            let (digested, digest_files) = crate::coverage::read_digests(&digest_dir)?;
+            let (ledger_rows, digest_rows) = (ledger.len(), digested.len());
+            let all: Vec<_> = ledger.into_iter().chain(digested).collect();
+            let storage = if *check_storage {
+                Some(crate::coverage::check_storage(engine.backend.as_ref(), &all).await)
+            } else {
+                None
+            };
+            let orphans = crate::coverage::orphans(
+                &all,
                 &crate::coverage::OrphanOptions {
                     limit: *orphans_limit as usize,
                     after: orphans_after.clone(),
                 },
-            )
-            .await?;
-            if *check_storage {
-                let checked = storage
-                    .run(
-                        engine.backend.as_ref(),
-                        engine.store.as_ref(),
-                        &digest_dir,
-                        crate::coverage::STORAGE_PAGE,
-                    )
-                    .await;
-                report.storage = Some(checked.findings);
-                report.storage_incomplete = checked.incomplete;
-            }
-            let publish = report.settles_the_metrics();
-            if let Some(path) = metrics_file.as_ref().filter(|_| publish) {
+            );
+            let report = crate::coverage::AuditReport {
+                ledger_rows,
+                digest_rows,
+                digest_files,
+                units: crate::coverage::audit(all),
+                storage,
+                orphans,
+            };
+            if let Some(path) = metrics_file {
                 crate::coverage::write_textfile(
                     path,
                     &report.prometheus_text(chrono::Utc::now().timestamp()),
                 )?;
             }
-            let (verdict, passed) = (report.verdict(), report.passed());
-            let mut out = crate::report::Printer::stdout();
             if cli.json {
-                report.write_json(&mut |text| out.text(text))?;
-                out.line("")?;
+                println!("{}", crate::report::pretty(&report)?);
             } else {
-                report.write_lines(&mut |line| out.line(&line))?;
+                for line in report.lines() {
+                    println!("{line}");
+                }
             }
-            out.flush()?;
-            if passed {
+            if report.passed() {
                 Ok(())
             } else {
-                let kept = match metrics_file {
-                    Some(path) if !publish => {
-                        format!("; {} was left as it was", path.display())
-                    }
-                    _ => String::new(),
-                };
-                Err(VtopError::Other(format!(
-                    "{verdict} (see the report above){kept}"
-                )))
+                Err(VtopError::Other(
+                    "coverage audit FAILED (see the report above)".into(),
+                ))
             }
         }
         Command::Scrub {
@@ -1231,9 +1165,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             )?;
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine_name = cfg.engine.name.clone();
-            // The run's locks and where the cursor was before it, for its audit
-            // record. Out here, so that they are there however the run ends.
-            let mut held = None;
+            // Whether this run moved the cursor: what its audit record says.
+            let mut cursor_moved = false;
             let scrubbed: Result<(), VtopError> = async {
                 let digest_dir = digest_dir
                     .clone()
@@ -1242,27 +1175,24 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 let retention_mode =
                     crate::object_lock::scrub_retention_mode(&cfg, *check_retention)?;
                 let check_receipts = cfg.manifest.verification_receipts || *require_receipts;
-                // Less only for an operator who set a limit below the default of
-                // 30 seconds.
-                let patience = std::time::Duration::from_secs(
-                    cfg.engine.state_store_timeout_seconds.saturating_mul(4),
-                )
-                .min(crate::scrub::LEDGER_PATIENCE);
                 // Read-only construction, as for audit-coverage: a scrub may run
                 // beside a live engine.
                 let engine = Engine::new_on_existing_ledger(cfg, streams).await?;
-                let batches =
-                    crate::scrub::CommittedBatches::read(engine.store.as_ref(), &digest_dir)
-                        .await?
-                        .with_patience(patience);
+                let ledger = engine.store.list_batches().await?;
+                let (digested, digest_files) = crate::coverage::read_digests(&digest_dir)?;
                 let digest_warning = crate::scrub::missing_digests_warning(
                     retention_days,
                     &digest_dir,
-                    batches.sources().digest_files,
+                    digest_files,
                 );
                 if let Some(warning) = &digest_warning {
                     tracing::warn!("{warning}");
                 }
+                let sources = crate::scrub::RowSources {
+                    ledger_rows: ledger.len(),
+                    digest_rows: digested.len(),
+                    digest_files,
+                };
                 let to_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
                 let opts = crate::scrub::ScrubOptions {
                     concurrency: *concurrency as usize,
@@ -1282,11 +1212,6 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 // overwritten from this run's older snapshot. Held to the end of
                 // this arm.
                 let lock = crate::scrub::lock_run(cursor_file.as_deref(), metrics_file.as_deref())?;
-                let cursor_was = cursor_file
-                    .as_deref()
-                    .map(crate::scrub::cursor_position)
-                    .transpose()?;
-                let (lock, _) = &*held.insert((lock, cursor_was));
                 // Read BEFORE the scrub, and only an absent file is a first run:
                 // the totals and last-success time carry forward from it, so a
                 // file that exists and cannot be read would otherwise be replaced
@@ -1311,46 +1236,21 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     (Some(cursor), Some(_)) => Some(crate::scrub::CursorSnapshot::take(cursor)?),
                     _ => None,
                 };
-                let mut report = engine.scrub_held(batches, &opts, lock).await?;
+                let mut report = engine
+                    .scrub_held(crate::scrub::committed_rows(ledger, digested), &opts, &lock)
+                    .await?;
+                report.sources = sources;
                 report.warnings.extend(digest_warning);
-                // Unpublished, the run does not count, so the cursor goes back
-                // as it does when the file cannot be written: the next run
-                // checks this slice again.
-                let publish = report.settles_the_metrics();
-                let mut stuck = String::new();
-                if let Some(snapshot) = snapshot.as_ref().filter(|_| !publish) {
-                    match snapshot.restore(lock) {
-                        Ok(()) => report.cursor_put_back(),
-                        // It stays as the run saved it, past batches that no
-                        // metric counts and that nothing was wrong with.
-                        Err(e) => {
-                            report.pending_cursor = None;
-                            stuck = format!("; the cursor could NOT be put back ({e})");
-                        }
+                // The report first, so the findings reach stdout whatever happens
+                // to the metrics file.
+                if cli.json {
+                    println!("{}", crate::report::pretty(&report)?);
+                } else {
+                    for line in report.lines() {
+                        println!("{line}");
                     }
                 }
-                // The report first, so the findings reach stdout whatever happens
-                // to the metrics file; and the metrics file whatever happens to
-                // the report, or a full disk behind stdout would keep every run
-                // on the same slice with its findings in no metric.
-                let printed = (|| -> Result<(), VtopError> {
-                    let mut out = crate::report::Printer::stdout();
-                    if cli.json {
-                        out.line(&crate::report::pretty(&report)?)?;
-                    } else {
-                        for line in report.lines() {
-                            out.line(&line)?;
-                        }
-                    }
-                    out.flush()
-                })();
-                let kept = match metrics_file {
-                    Some(path) if !publish => {
-                        format!("; {} was left as it was", path.display())
-                    }
-                    _ => String::new(),
-                };
-                if let Some(path) = metrics_file.as_ref().filter(|_| publish) {
+                if let Some(path) = metrics_file {
                     let written = crate::coverage::write_textfile(
                         path,
                         &report
@@ -1361,7 +1261,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                         // alerts read. Put the cursor back, so the next run checks
                         // this slice again and publishes what it finds.
                         let undone = match &snapshot {
-                            Some(snapshot) => match snapshot.restore(lock) {
+                            Some(snapshot) => match snapshot.restore(&lock) {
                                 Ok(()) => "; the cursor was put back, so the next run checks \
                                        this slice again"
                                     .to_string(),
@@ -1369,54 +1269,37 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                             },
                             None => String::new(),
                         };
-                        let unprinted = match printed {
-                            Ok(()) => String::new(),
-                            Err(error) => format!("; {error}; {}", report.tally()),
-                        };
                         return Err(VtopError::Other(format!(
-                            "scrub metrics file {} could not be written ({error}){undone}{unprinted}",
+                            "scrub metrics file {} could not be written ({error}){undone}",
                             path.display()
                         )));
                     }
-                } else if let Err(error) = printed {
-                    // What the run found is nowhere, so the cursor does not pass it.
-                    return Err(VtopError::Other(format!(
-                        "{error}; {}{kept}{stuck}",
-                        report.tally()
-                    )));
                 }
-                // Published (the metrics file when asked for, else the report):
+                // Published (the report, and the metrics file when asked for):
                 // only now may the cursor pass this run's findings.
                 if let Some(pending) = report.pending_cursor.take() {
-                    pending.commit(lock)?;
+                    pending.commit(&lock)?;
+                    cursor_moved = true;
                 }
-                if let (Err(error), Some(path)) = (printed, metrics_file) {
-                    return Err(VtopError::Other(format!(
-                        "{error}; the run is counted in {}: {}",
-                        path.display(),
-                        report.tally()
-                    )));
+                drop(lock);
+                if report.passed {
+                    Ok(())
+                } else {
+                    Err(VtopError::Other(format!(
+                        "scrub FAILED: {} finding(s) (see the report above)",
+                        report.findings.len()
+                    )))
                 }
-                report
-                    .outcome()
-                    .map_err(|error| VtopError::Other(format!("{error}{kept}{stuck}")))
             }
             .await;
             // A run that writes a cursor changes what the next run checks:
             // its record says whether the cursor moved (#694). Not refused
             // when the audit file fails: the scrub reads, it does not delete.
             if let Some(cursor) = cursor_file {
-                // Asked of the file, still under the run's lock: the report
-                // names where a run with findings will leave the cursor, and
-                // a run that could not publish them left it before the first.
-                let cursor_moved = match &held {
-                    Some((_, Some(was))) => crate::scrub::cursor_moved(cursor, was),
-                    _ => false,
-                };
-                // Success: the run completed, or it moved the cursor and then
-                // failed, as over a report it could not print. Failure: it
-                // ended on an error, or with findings, and the cursor is
-                // where it was.
+                // Success: the run completed, whether or not it found
+                // anything (a run with nothing left to check keeps the
+                // cursor where it is). Failure: it stopped on an error
+                // before it could move the cursor.
                 let outcome = if cursor_moved || scrubbed.is_ok() {
                     vtop_observe::audit::Outcome::Success
                 } else {

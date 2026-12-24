@@ -1649,21 +1649,6 @@ async fn live_receipts_with_the_mac_off_only_what_the_ledger_holds_is_checked() 
 
 // ---- 5. the audit of coverage -----------------------------------------------------------------
 
-/// What `audit-coverage --check-storage` finds at the object store.
-async fn check_storage(engine: &Engine) -> Vec<vtop_cli::coverage::StorageFinding> {
-    use vtop_cli::coverage::{audit_ledger, OrphanOptions, STORAGE_PAGE};
-    let digests = std::path::Path::new("/nonexistent/no-digests");
-    let store = engine.store.as_ref();
-    let (_, check) = audit_ledger(store, digests, &OrphanOptions::default())
-        .await
-        .unwrap();
-    let checked = check
-        .run(engine.backend.as_ref(), store, digests, STORAGE_PAGE)
-        .await;
-    assert!(checked.incomplete.is_none(), "{checked:?}");
-    checked.findings
-}
-
 /// `audit-coverage --check-storage` asks the store about each committed
 /// object with a HEAD: present, and of the recorded size. It reports an
 /// object deleted behind the ledger and one replaced by another size. A
@@ -1673,7 +1658,8 @@ async fn check_storage(engine: &Engine) -> Vec<vtop_cli::coverage::StorageFindin
 #[ignore = "requires an S3-compatible endpoint"]
 async fn live_check_storage_sees_a_deleted_or_resized_object_not_a_same_size_replacement() {
     let a = Archive::new("coverage", &plain_bucket(), 3, Setup::default()).await;
-    let clean = check_storage(&a.engine).await;
+    let records = a.rows.clone();
+    let clean = vtop_cli::coverage::check_storage(a.engine.backend.as_ref(), &records).await;
     assert!(clean.is_empty(), "{clean:?}");
 
     a.delete(&a.object_uri(0)).await;
@@ -1682,7 +1668,7 @@ async fn live_check_storage_sees_a_deleted_or_resized_object_not_a_same_size_rep
     a.put(&a.object_uri(1), &same_size).await;
     a.put(&a.object_uri(2), FORGED_OBJECT).await;
 
-    let found = check_storage(&a.engine).await;
+    let found = vtop_cli::coverage::check_storage(a.engine.backend.as_ref(), &records).await;
     let mut batches: Vec<&str> = found.iter().map(|f| f.batch_id.as_str()).collect();
     batches.sort();
     let mut want = vec![a.rows[0].batch_id.as_str(), a.rows[2].batch_id.as_str()];

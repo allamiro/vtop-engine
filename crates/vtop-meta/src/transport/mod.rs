@@ -29,15 +29,13 @@ mod maybe_tls;
 mod no_delay;
 pub mod peer;
 pub mod tls;
-pub mod voters;
 pub mod wire;
 
 pub use admin::{
     predates_audit_tail_read, predates_cluster_change_request, predates_cluster_versions_read,
     refuses_holder_release, refuses_lineage_verdicts, refuses_promote_unproven,
     refuses_version_report, resolve_endpoint, stub_status, AdminCandidate, AdminClient,
-    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeFailed, ClusterChangeSent,
-    ProposalCaller,
+    AdminHandler, AdminServer, ClusterChangeDone, ClusterChangeSent, ProposalCaller,
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{
@@ -54,7 +52,6 @@ pub use tls::{
     assert_peer_identity, build_client_connector, build_server_acceptor, common_name_from_cert,
     meta_node_id_from_cert, server_name, TlsMaterial,
 };
-pub use voters::{PassedOver, VoterChange, VoterChangeHook, VoterPace};
 pub use wire::{
     read_frame, write_frame, AdminAddLearnerRequest, AdminAuditTailEntry,
     AdminChangeMembershipRequest, AdminClusterChange, AdminClusterChangeRequest, AdminError,

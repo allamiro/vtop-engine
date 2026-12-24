@@ -251,7 +251,7 @@ impl Node {
 
     /// As its lease watcher does: metadata granted `epoch` to `holder`.
     fn observes(&self, epoch: u64, holder: usize) {
-        self.meta.observe_holder(epoch, node_id(holder));
+        let _ = holder;
         self.meta.set(epoch);
     }
 }
@@ -433,13 +433,12 @@ impl Cluster {
     fn elect(&self, node: usize, voter: usize, epoch: u64) -> Leader {
         self.up(node);
         self.up(voter);
-        self.nodes[node].meta.observe_holder(epoch, node_id(node));
         self.nodes[voter].observes(epoch, node);
         let candidate = self.followers.lock().unwrap()[node].take().unwrap();
         let own = candidate.fence_locally(epoch).expect("its own grant");
         let vote = self
             .follower(voter)
-            .fence_sent_by(Some(node_id(node)), epoch, &candidate.epoch_starts())
+            .fence(epoch, &candidate.epoch_starts())
             .expect("the voter is fenced");
         candidate.quiesce().unwrap();
         drop(candidate);
@@ -941,8 +940,7 @@ fn a_report_promises_a_return_only_where_it_can_end_the_wait() {
     }
 }
 
-/// A safeguard: metadata takes one established promotion for an epoch, so a
-/// second one at the epoch a leader serves is not expected. Should it come, a
+/// A leader can be promoted again at the epoch it serves, under a live lease. A
 /// boundary that waits goes on waiting meanwhile: a read in between would be
 /// told that the log ends at the mark. The new promotion can also end the wait,
 /// and that is reported.
@@ -1178,28 +1176,26 @@ impl ReplicaPeerHandler for Gate {
 
     fn apply_append(
         &self,
-        peer: Option<Uuid>,
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, Refusal> {
         self.takes_records()?;
-        self.inner.apply_append_sent_by(peer, request)
+        self.inner.apply_append(request)
     }
 
     fn apply_append_batch(
         &self,
-        peer: Option<Uuid>,
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, Refusal> {
         self.takes_records()?;
-        self.inner.apply_append_batch_sent_by(peer, requests)
+        self.inner.apply_append_batch(requests)
     }
 
-    fn observe_hwm(&self, peer: Option<Uuid>, update: &CommittedHwmUpdate) -> Result<(), Refusal> {
+    fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), Refusal> {
         self.open()?;
         if self.no_marks.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let answer = self.inner.observe_hwm_sent_by(peer, update);
+        let answer = self.inner.observe_hwm(update);
         self.note(format!(
             "mark {} at {}: {answer:?}",
             update.committed_high_watermark, update.fencing_epoch
@@ -1221,14 +1217,13 @@ impl ReplicaPeerHandler for Gate {
 
     fn fence(
         &self,
-        peer: Option<Uuid>,
         range: &RangeIdentity,
         epoch: u64,
         leader_epoch_starts: &[EpochStart],
     ) -> Result<ReplicaFenceResponse, Refusal> {
         self.open()?;
         let inner = self.inner.as_ref();
-        let answer = ReplicaPeerHandler::fence(inner, peer, range, epoch, leader_epoch_starts);
+        let answer = ReplicaPeerHandler::fence(inner, range, epoch, leader_epoch_starts);
         self.note(format!("fence at {epoch}: {answer:?}"));
         let answer = answer?;
         self.accepted
@@ -1586,11 +1581,7 @@ fn a_mark_told_without_a_round_ends_where_the_epoch_starts() {
     let leader = network.leader();
     promote_v1(&leader.broker, 2, 1, &[]);
     let quiet = network.gate(C);
-    assert!(
-        within(PATIENCE, || quiet.marks_at(2) > 0),
-        "the new leader told no mark: {}",
-        quiet.log()
-    );
+    assert!(within(PATIENCE, || quiet.marks_at(2) > 0));
     let told = CommittedHwmUpdate {
         range: range(),
         fencing_epoch: 2,

@@ -881,9 +881,7 @@ pub(crate) fn load_admin_config(path: &Path) -> Result<MetaAdminConfig, String> 
 /// nothing else would tell them.
 fn note_redirects(client: &AdminClient) {
     let followed = client.redirects_followed();
-    // Not when it was only slow, or another voter answered in its place: then
-    // the redirects came from others (#727).
-    if followed > 0 && client.configured_endpoint_redirected() {
+    if followed > 0 {
         eprintln!(
             "note: followed {followed} leader redirect(s); the configured endpoint is not the \
              metadata leader"
@@ -891,7 +889,7 @@ fn note_redirects(client: &AdminClient) {
     }
 }
 
-pub(crate) fn connect(config: &MetaAdminConfig) -> Result<AdminClient, String> {
+fn connect(config: &MetaAdminConfig) -> Result<AdminClient, String> {
     // Dialed the way the metadata node listens (#294): under TLS with the
     // operator's identity, or plaintext with none — the node's own choice,
     // matched here rather than guessed.
@@ -953,21 +951,7 @@ pub(crate) fn connect(config: &MetaAdminConfig) -> Result<AdminClient, String> {
         Some(material) => AdminClient::with_candidates(material, candidates),
         None => AdminClient::plaintext(candidates),
     }
-    .map(|client| client.on_voter_change(std::sync::Arc::new(note_voter_change)))
     .map_err(|error| error.to_string())
-}
-
-/// Say on stderr when a metadata voter did not serve the command and another
-/// one did (#727): the operator may have named the one that is ill. A redirect
-/// to the leader is [`note_redirects`]' to report.
-fn note_voter_change(change: &vtop_meta::transport::VoterChange) {
-    if change.reason != vtop_meta::transport::PassedOver::NotLeader {
-        eprintln!(
-            "note: metadata voter {} did not serve this command ({}); {} did. Look at the first \
-             one's process, disk and log",
-            change.from, change.detail, change.to
-        );
-    }
 }
 
 /// Dispatch `vtopctl meta` and return a process exit code.
@@ -1492,7 +1476,6 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
                         "transitions": transitions.iter().zip(&audit.records).map(|(view, record)| transition_json(view, record)).collect::<Vec<_>>(),
                         "summary": {
                             "transitions": audit.records.len(),
-                            "folded_epochs": audit.folded_epochs,
                             "broken_links": audit.broken_links,
                             "vote_disagreements": audit.vote_disagreements,
                             "boundary_regressions": audit.boundary_regressions,
@@ -1507,13 +1490,6 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             } else {
                 for (view, record) in transitions.iter().zip(&audit.records) {
                     println!("{}", transition_line(view, record));
-                }
-                if audit.folded_epochs > 0 {
-                    println!(
-                        "{} old epoch(s) with no recorded promotion are folded: the cluster \
-                         kept no record of each one's holder and outcome",
-                        audit.folded_epochs
-                    );
                 }
                 println!(
                     "{} transition(s) from epoch {from_epoch} (read at applied index {}); links: {} broken; votes: {} disagree; attested: {}; mac: {} verified, {} unsigned, {} unverified, {} MISMATCH",
@@ -2716,16 +2692,11 @@ fn print_audit_tail(
             }
         };
         let Some(event) = crate::audit::tail_event(apply_index, record, *served_by) else {
-            let what = match record.subject {
-                vtop_meta::AuditSubject::Command { kind } => format!("command kind {kind}"),
-                vtop_meta::AuditSubject::MembershipIntent { operation } => {
-                    format!("membership operation {operation}")
-                }
-            };
             eprintln!(
-                "warning: the entry at log index {apply_index} names {what}, which this \
-                 vtopctl does not know (a newer release's), and is not shown; upgrade vtopctl \
-                 to read it"
+                "warning: the entry at log index {apply_index} names command kind {}, which \
+                 this vtopctl does not know (a newer release's), and is not shown; upgrade \
+                 vtopctl to read it",
+                record.subject_kind
             );
             continue;
         };
@@ -2744,7 +2715,6 @@ fn print_audit_tail(
             let outcome = match record.outcome {
                 vtop_meta::AttributedOutcome::Applied => "applied",
                 vtop_meta::AttributedOutcome::Rejected { .. } => "rejected",
-                vtop_meta::AttributedOutcome::Recorded => "recorded",
             };
             writeln!(
                 out,
@@ -3067,9 +3037,6 @@ pub struct ChainAudit {
     /// chain with its tail missing. A grant that lands mid-read only makes
     /// the chain longer, never shorter, so "at least" is the right bound.
     pub reaches_current: Option<(u64, bool)>,
-    /// Epochs covered by records of more than one (#727): not a failure, but
-    /// who held each of them and why it was refused is no longer known.
-    pub folded_epochs: u64,
     pub broken_links: usize,
     pub vote_disagreements: usize,
     /// Promotions whose boundary fell below one an earlier promotion
@@ -3299,15 +3266,6 @@ impl EpochCrossCheck {
     }
 }
 
-/// How many epochs a record that covers more than one covers (#727); `None`
-/// for a record of one epoch. From feature level 11 metadata folds a run of a
-/// range's old epochs into one record, if none has a recorded promotion.
-fn folded_epochs(view: &AdminTransitionView) -> Option<u64> {
-    view.epoch_to
-        .checked_sub(view.epoch_from)
-        .filter(|epochs| *epochs > 1)
-}
-
 /// Hold each replica's epoch vector to the chain (#240): every epoch a
 /// replica wrote under must have been granted, and the HOLDER's first write
 /// under its epoch may not sit below the boundary its promotion proved
@@ -3317,8 +3275,7 @@ fn folded_epochs(view: &AdminTransitionView) -> Option<u64> {
 /// tail, legitimately below the boundary, as the leader replicates what it
 /// missed. A new leader's own epoch may start ABOVE its boundary (it keeps
 /// the longer tail it was elected for); never below. Epochs below
-/// `from_epoch` were not read, and are not judged. An epoch inside a folded
-/// record was granted, and proved no boundary (#727).
+/// `from_epoch` were not read, and are not judged.
 pub fn cross_check_epoch_vectors(
     chain: &[AdminTransitionView],
     from_epoch: u64,
@@ -3351,11 +3308,6 @@ pub fn cross_check_epoch_vectors(
             (view.epoch_to, (view.holder_to, boundary, attested))
         })
         .collect();
-    let folded: Vec<std::ops::RangeInclusive<u64>> = chain
-        .iter()
-        .filter(|view| folded_epochs(view).is_some())
-        .map(|view| view.epoch_from + 1..=view.epoch_to)
-        .collect();
     let replicas = vectors
         .iter()
         .map(|(node_uuid, addr, vector)| {
@@ -3369,7 +3321,6 @@ pub fn cross_check_epoch_vectors(
                     .iter()
                     .filter(|start| start.epoch >= from_epoch)
                     .filter_map(|start| match granted.get(&start.epoch) {
-                        None if folded.iter().any(|run| run.contains(&start.epoch)) => None,
                         None => Some(EpochFinding::StrayEpoch {
                             epoch: start.epoch,
                             start_offset: start.start_offset,
@@ -3488,18 +3439,7 @@ pub fn audit_transitions(
     // is followed by a grant from nobody, legitimately.
     // Epoch 0 is the range's genesis, established by no transition: asked
     // from 0, the first record to expect is the one that made epoch 1.
-    //
-    // From feature level 11 a record may stand for a run of epochs (#727). It
-    // must still begin where the one before it ended; only the first record
-    // read may begin earlier, when `from_epoch` lies inside its run. It is
-    // believed only where metadata folds: it records no promotion, and it
-    // ends below the range's newest epochs. Anything else would let one record
-    // cover up missing ones.
-    let mut expected = from_epoch.max(1);
-    let newest_old = views
-        .last()
-        .map_or(0, |view| view.epoch_to)
-        .saturating_sub(vtop_meta::RETAINED_TRANSITION_EPOCHS);
+    let mut expected_to = from_epoch.max(1);
     // The highest boundary published so far along the chain (#449): every
     // later promotion's boundary is held to it.
     let mut highest_published: Option<u64> = match prior_published {
@@ -3509,25 +3449,8 @@ pub fn audit_transitions(
             None
         }
     };
-    for (position, view) in views.iter().enumerate() {
-        let link_ok = match folded_epochs(view) {
-            None => view.epoch_to == expected && view.epoch_from.checked_add(1) == Some(expected),
-            Some(epochs) => {
-                audit.folded_epochs += epochs;
-                let begins = view.epoch_from + 1;
-                let promoted = matches!(
-                    view.outcome,
-                    TransitionOutcome::Reported {
-                        outcome: PromotionOutcome::Established { .. },
-                        ..
-                    }
-                );
-                (begins == expected
-                    || position == 0 && (begins..=view.epoch_to).contains(&expected))
-                    && view.epoch_to <= newest_old
-                    && !promoted
-            }
-        };
+    for view in views {
+        let link_ok = view.epoch_to == expected_to && view.epoch_from + 1 == view.epoch_to;
         let regressed_below = match &view.outcome {
             TransitionOutcome::Reported {
                 outcome:
@@ -3549,7 +3472,7 @@ pub fn audit_transitions(
         if !link_ok {
             audit.broken_links += 1;
         }
-        expected = view.epoch_to.saturating_add(1);
+        expected_to = view.epoch_to + 1;
         let vote = match &view.outcome {
             TransitionOutcome::Reported {
                 outcome:
@@ -3792,7 +3715,7 @@ fn outcome_text(view: &AdminTransitionView, record: &TransitionAudit) -> String 
 /// presenting the last pass as a snapshot.
 ///
 /// `Ok(None)` is a range that does not exist.
-pub(crate) async fn read_chain_consistently<F, Fut>(
+async fn read_chain_consistently<F, Fut>(
     mut fetch: F,
     from_epoch: u64,
     limit: u16,
@@ -3842,11 +3765,8 @@ where
 }
 
 fn transition_line(view: &AdminTransitionView, record: &TransitionAudit) -> String {
-    let folded = folded_epochs(view)
-        .map(|epochs| format!(" folded={epochs}"))
-        .unwrap_or_default();
     format!(
-        "epoch {}->{}{folded} holder {}->{} grant={} granted_at_ms={} apply_index={} link={} outcome={} mac={}",
+        "epoch {}->{} holder {}->{} grant={} granted_at_ms={} apply_index={} link={} outcome={} mac={}",
         view.epoch_from,
         view.epoch_to,
         view.holder_from
@@ -3925,7 +3845,6 @@ fn transition_json(view: &AdminTransitionView, record: &TransitionAudit) -> serd
     serde_json::json!({
         "epoch_from": view.epoch_from,
         "epoch_to": view.epoch_to,
-        "folded_epochs": folded_epochs(view),
         "boundary_regressed_below": record.regressed_below,
         "holder_from": view.holder_from,
         "holder_to": view.holder_to,
@@ -4379,132 +4298,6 @@ mod tests {
         assert!(cross_check_epoch_vectors(&chain, 1, &vectors[..1])
             .verdict()
             .is_ok());
-    }
-
-    /// #727: from feature level 11 a run of old epochs with no recorded
-    /// promotion is one record. The audit takes it for the epochs it covers, says
-    /// how many, and verifies its MAC like any other. A record that covers
-    /// epochs metadata would not fold is a broken link: it may stand in for
-    /// evidence that is missing.
-    #[test]
-    fn a_folded_run_of_epochs_is_audited_as_what_it_covers() {
-        const OLD: u64 = 87_021;
-        const CURRENT: u64 = OLD + vtop_meta::RETAINED_TRANSITION_EPOCHS;
-        let (topic, range) = (Uuid::from_u128(0x70), Uuid::from_u128(0x71));
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let key = [0x11_u8; 32];
-        let reported = |outcome: PromotionOutcome| TransitionOutcome::Reported {
-            outcome,
-            reported_at_ms: 1,
-            reported_apply_index: 1,
-        };
-        let refused = || {
-            reported(PromotionOutcome::Refused {
-                reason: vtop_meta::PromotionRefusal::QuorumUnavailable,
-            })
-        };
-        let led = || {
-            reported(PromotionOutcome::Established {
-                boundary_offset: None,
-                sealed_prefix_end: None,
-                quorum: Vec::new(),
-                votes: 0,
-                required: 0,
-                attestation: None,
-            })
-        };
-        let covering = |epoch_from: u64, epoch_to: u64, outcome: TransitionOutcome| {
-            let mut view = AdminTransitionView {
-                epoch_from,
-                epoch_to,
-                holder_from: Some(a),
-                holder_to: b,
-                grant: GrantKind::Election,
-                granted_at_ms: 1_000,
-                granted_apply_index: 10,
-                outcome,
-                mac: None,
-            };
-            view.mac = Some(view.record().mac(&key, topic, range).unwrap());
-            view
-        };
-        let mut chain = vec![
-            covering(0, 1, led()),
-            covering(1, 500, refused()),
-            covering(500, 501, led()),
-            covering(501, OLD, TransitionOutcome::Pending),
-        ];
-        chain.extend((OLD..CURRENT).map(|epoch| covering(epoch, epoch + 1, refused())));
-        let audit = |chain: &[AdminTransitionView], from_epoch: u64| {
-            audit_transitions(
-                chain,
-                Some(&key),
-                topic,
-                range,
-                from_epoch,
-                Some(CURRENT),
-                Some(None),
-            )
-            .unwrap()
-        };
-
-        let whole = audit(&chain, 1);
-        assert_eq!(whole.verdict(), Ok(()));
-        assert_eq!(whole.folded_epochs, 499 + (OLD - 501));
-        assert_eq!(whole.verified, chain.len());
-        let line = transition_line(&chain[1], &whole.records[1]);
-        assert!(line.starts_with("epoch 1->500 folded=499 holder"));
-        let json = transition_json(&chain[1], &whole.records[1]);
-        assert_eq!(json["folded_epochs"], 499);
-        assert!(!transition_line(&chain[0], &whole.records[0]).contains("folded"));
-        assert!(transition_json(&chain[0], &whole.records[0])["folded_epochs"].is_null());
-        // Asked from an epoch inside a run, the run is the first record read.
-        assert_eq!(audit(&chain[3..], 40_000).verdict(), Ok(()));
-        assert_eq!(audit(&chain[1..], 2).verdict(), Ok(()));
-
-        // A folded record holds no promotion, a run begins where the
-        // record before it ended, and the newest epochs are never folded.
-        let broken = |position: usize, view: AdminTransitionView| {
-            let mut chain = chain.clone();
-            chain[position] = view;
-            let audit = audit(&chain, 1);
-            (audit.broken_links, audit.records[position].link_ok)
-        };
-        assert_eq!(broken(1, covering(1, 500, led())), (1, false));
-        assert_eq!(broken(1, covering(2, 500, refused())), (1, false));
-        assert_eq!(broken(1, covering(0, 500, refused())), (1, false));
-        let mut hidden = chain.clone();
-        hidden.splice(3..5, [covering(501, OLD + 1, refused())]);
-        assert_eq!(audit(&hidden, 1).broken_links, 1);
-        assert!(!audit(&chain[3..], 501).records[0].link_ok);
-        assert!(!audit(&chain[1..], 501).records[0].link_ok);
-
-        // A replica may hold any epoch of a run: each was granted. One above
-        // the chain was not.
-        let start = |epoch, start_offset| ReplicaEpochStart {
-            epoch,
-            start_offset,
-        };
-        let vectors = [(
-            b,
-            "b:1".to_owned(),
-            Ok(vec![
-                start(1, 0),
-                start(2, 0),
-                start(500, 0),
-                start(70_000, 9),
-                start(OLD, 9),
-                start(CURRENT, 9),
-                start(CURRENT + 1, 9),
-            ]),
-        )];
-        assert_eq!(
-            cross_check_epoch_vectors(&chain, 1, &vectors).replicas[0].findings,
-            [EpochFinding::StrayEpoch {
-                epoch: CURRENT + 1,
-                start_offset: 9
-            }]
-        );
     }
 
     /// The chain is accepted only as ONE applied state (review): pages that
@@ -5542,7 +5335,7 @@ transport: plaintext
                     vouched_by: 1,
                     recorded_at_ms: 1_794_657_600_250,
                 },
-                subject: vtop_meta::AuditSubject::Command { kind: 3 },
+                subject_kind: 3,
                 subject_digest: [0x5a; 32],
                 outcome: vtop_meta::AttributedOutcome::Applied,
             },

@@ -624,23 +624,8 @@ async fn an_archive_with_per_attempt_keys_still_recovers_scrubs_and_audits() {
         unit.committed_through,
         std::fs::metadata(&input).unwrap().len()
     );
-    let storage = check_storage(&engine).await;
+    let storage = vtop_cli::coverage::check_storage(backend.as_ref(), &rows).await;
     assert!(storage.is_empty(), "{storage:?}");
-}
-
-/// What `audit-coverage --check-storage` finds at the object store.
-async fn check_storage(engine: &Engine) -> Vec<vtop_cli::coverage::StorageFinding> {
-    use vtop_cli::coverage::{audit_ledger, OrphanOptions, STORAGE_PAGE};
-    let digests = std::path::Path::new("/nonexistent/no-digests");
-    let store = engine.store.as_ref();
-    let (_, check) = audit_ledger(store, digests, &OrphanOptions::default())
-        .await
-        .unwrap();
-    let checked = check
-        .run(engine.backend.as_ref(), store, digests, STORAGE_PAGE)
-        .await;
-    assert!(checked.incomplete.is_none(), "{checked:?}");
-    checked.findings
 }
 
 // ---- Every condition the key scheme touches (#626) ------------------------

@@ -56,6 +56,7 @@ jobs:
     timeout-minutes: 330
     env:
       PLAN: ${{ inputs.plan || 'smoke' }}
+      VTOP_ENGINE_REF: v0.12.11
     steps:
       - name: The plan input is one a hosted runner is valid for
         run: |
@@ -66,6 +67,8 @@ jobs:
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -80,7 +83,7 @@ jobs:
       - name: Run the plan
         run: |
           set -o pipefail
-          python3 benchmarks/archive_compare/run.py --plan "${PLAN}" --host-class hosted --tool-cpus 1 \
+          python3 benchmarks/archive_compare/run.py --plan "${PLAN}" --tools vtop --host-class hosted --tool-cpus 1 \
             --no-disk-probe --run-id "archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --max-hours 5 \
             2>&1 | tee "${RUNNER_TEMP}/archive-run.log"
 

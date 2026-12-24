@@ -161,9 +161,6 @@ impl NodeObservability {
                 &connection_limits,
             ))?))
             .map_err(|error| format!("register listener connection limits: {error}"))?;
-        registry
-            .register(Box::new(VoterChangeCollector::new()?))
-            .map_err(|error| format!("register metadata voter changes: {error}"))?;
         Ok(Self {
             registry,
             gate: ReadinessGate::starting("node is still starting"),
@@ -557,7 +554,6 @@ impl Collector for MetaStateCollector {
 /// failing - and how far over.
 struct RetentionGauges {
     retained_bytes: IntGaugeVec,
-    producer_state_bytes: IntGaugeVec,
     bound_bytes: IntGaugeVec,
     blocked: IntGaugeVec,
     failing: IntGaugeVec,
@@ -572,12 +568,6 @@ impl RetentionGauges {
                 "Content bytes the range holds after the latest retention pass",
                 &["topic", "range"],
             )?,
-            producer_state_bytes: gauge_vec(
-                "broker_retention_producer_state_bytes",
-                "Bytes of the producer sidecars kept beside the range's segments after the \
-                 latest retention pass; they count toward the bound",
-                &["topic", "range"],
-            )?,
             bound_bytes: gauge_vec(
                 "broker_retention_bound_bytes",
                 "The range's retention bound in bytes (absent while retention is disabled)",
@@ -587,9 +577,7 @@ impl RetentionGauges {
                 "broker_retention_blocked",
                 "1 while the latest retention pass ended above the bound, by reason: \
                  committed_floor (the oldest segment holds records a follower or the quorum \
-                 mark has not passed), active_segment (the bound is smaller than one segment) \
-                 or producer_state (the records fit the bound and the producer sidecars beside \
-                 them do not)",
+                 mark has not passed) or active_segment (the bound is smaller than one segment)",
                 &["topic", "range", "reason"],
             )?,
             failing: gauge_vec(
@@ -607,10 +595,9 @@ impl RetentionGauges {
         })
     }
 
-    fn members(&self) -> [&dyn Collector; 6] {
+    fn members(&self) -> [&dyn Collector; 5] {
         [
             &self.retained_bytes,
-            &self.producer_state_bytes,
             &self.bound_bytes,
             &self.blocked,
             &self.failing,
@@ -645,7 +632,6 @@ impl RetentionGauges {
         let Some(snapshot) = snapshot else {
             for vec in [
                 &self.retained_bytes,
-                &self.producer_state_bytes,
                 &self.bound_bytes,
                 &self.blocked,
                 &self.failing,
@@ -656,14 +642,12 @@ impl RetentionGauges {
         };
         // A size only once a pass has measured one: a failed first pass
         // exports its failure, not a retained size of zero.
-        for (gauge, measured) in [
-            (&self.retained_bytes, snapshot.retained_bytes),
-            (&self.producer_state_bytes, snapshot.producer_state_bytes),
-        ] {
-            match measured {
-                Some(bytes) => gauge.with_label_values(range).set(bytes as i64),
-                None => gauge.reset(),
-            }
+        match snapshot.retained_bytes {
+            Some(bytes) => self
+                .retained_bytes
+                .with_label_values(range)
+                .set(bytes as i64),
+            None => self.retained_bytes.reset(),
         }
         self.bound_bytes
             .with_label_values(range)
@@ -2415,158 +2399,6 @@ impl Collector for ConnectionLimitCollector {
 }
 
 // ---------------------------------------------------------------------------
-// Metadata clients: changes of voter (#727)
-// ---------------------------------------------------------------------------
-
-/// Times a metadata client of this process went to another voter, by why it
-/// left the one before ([`crate::meta_voters`]).
-pub struct VoterChangeCollector {
-    changes: CounterFamily,
-}
-
-impl VoterChangeCollector {
-    fn new() -> Result<Self, String> {
-        Ok(Self {
-            changes: CounterFamily::new(
-                "meta_client_voter_changes_total",
-                "Times a metadata client of this process went to another voter, by why it left \
-                 the one before: unreachable, no_answer, error (it said that it cannot serve, \
-                 as when its Raft core stopped or it has no quorum) or not_leader (normal after an election)",
-                &["reason"],
-            )?,
-        })
-    }
-}
-
-impl Collector for VoterChangeCollector {
-    fn desc(&self) -> Vec<&Desc> {
-        vec![&self.changes.desc]
-    }
-
-    fn collect(&self) -> Vec<MetricFamily> {
-        vec![self.changes.family(
-            crate::meta_voters::VOTER_CHANGES
-                .snapshot()
-                .map(|(reason, count)| (vec![reason], count)),
-        )]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Replica plane: writes refused by the lease holder check (R8)
-// ---------------------------------------------------------------------------
-
-/// Replicated writes this node's replica of the range refused, by reason
-/// (R8, #727).
-///
-/// `reason="not_lease_holder"`: an append, a high-water mark or a fence from
-/// a member of the replica set at an epoch metadata granted to another node.
-/// A healthy cluster never counts one: the sender is either a node writing
-/// without the lease (a stale or misconfigured role, a compromised member) or
-/// one whose replica certificate's CN is not its node UUID.
-///
-/// `reason="lease_view_inactive"`: an append or a high-water mark at the epoch
-/// this replica serves, while its view of the lease was inactive because
-/// metadata could not be read or the lease had ended. One lease read that
-/// fails can count a few; it should not go on.
-///
-/// Both are read from the range's shared lease view, so a candidate's counts
-/// survive its role changes; exported from the first scrape, at zero.
-pub struct ReplicaWriteRefusalCollector {
-    lease: vtop_broker::MetaFencingEpoch,
-    range_labels: [String; 2],
-    refused: CounterFamily,
-}
-
-impl ReplicaWriteRefusalCollector {
-    pub fn new(
-        lease: vtop_broker::MetaFencingEpoch,
-        range: &vtop_protocol::RangeIdentity,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            lease,
-            range_labels: [range.topic.clone(), range.range_id.to_string()],
-            refused: CounterFamily::new(
-                "broker_replica_writes_refused_total",
-                "Replicated writes (appends, high-water marks, fences) this replica refused, by \
-                 reason; not_lease_holder is a member of the replica set writing at an epoch \
-                 metadata granted to another node, lease_view_inactive is a write while this \
-                 replica could not read the range's lease or the lease had ended",
-                &["topic", "range", "reason"],
-            )?,
-        })
-    }
-}
-
-impl Collector for ReplicaWriteRefusalCollector {
-    fn desc(&self) -> Vec<&Desc> {
-        vec![&self.refused.desc]
-    }
-
-    fn collect(&self) -> Vec<MetricFamily> {
-        let [topic, range] = &self.range_labels;
-        let reason = |reason, count| (vec![topic.as_str(), range.as_str(), reason], count);
-        vec![self.refused.family([
-            reason("not_lease_holder", self.lease.writes_refused_not_holder()),
-            reason(
-                "lease_view_inactive",
-                self.lease.writes_refused_view_inactive(),
-            ),
-        ])]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Replica set: configured against recorded
-// ---------------------------------------------------------------------------
-
-/// Whether this node's configured replica set differs from the one metadata
-/// recorded for the range (#727): such a node cannot lead it, and while
-/// another one does nothing else says so. No series until metadata has
-/// answered once, and none on a node without a lease, whose set nothing
-/// records. After that the last answer stands while metadata does not answer
-/// this node, and can be out of date: the record can change meanwhile.
-pub struct ReplicaSetCollector {
-    agreement: Arc<crate::replica_set_watch::ReplicaSetAgreement>,
-    range_labels: [String; 2],
-    mismatch: IntGaugeVec,
-}
-
-impl ReplicaSetCollector {
-    pub fn new(
-        agreement: Arc<crate::replica_set_watch::ReplicaSetAgreement>,
-        range: &vtop_protocol::RangeIdentity,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            agreement,
-            range_labels: [range.topic.clone(), range.range_id.to_string()],
-            mismatch: gauge_vec(
-                "broker_replica_set_mismatch",
-                "1 while this node's configured replica set is not the one metadata recorded for \
-                 the range, so this node cannot lead it; 0 also while none is recorded",
-                &["topic", "range"],
-            )?,
-        })
-    }
-}
-
-impl Collector for ReplicaSetCollector {
-    fn desc(&self) -> Vec<&Desc> {
-        self.mismatch.desc()
-    }
-
-    fn collect(&self) -> Vec<MetricFamily> {
-        if let Some(differs) = self.agreement.differs() {
-            let [topic, range] = &self.range_labels;
-            self.mismatch
-                .with_label_values(&[topic.as_str(), range.as_str()])
-                .set(i64::from(differs));
-        }
-        self.mismatch.collect()
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Promotion
 // ---------------------------------------------------------------------------
 
@@ -3273,7 +3105,6 @@ mod tests {
 
         *view.snapshot.lock().unwrap() = Some(RetentionSnapshot {
             retained_bytes: Some(900),
-            producer_state_bytes: Some(70),
             bound_bytes: 500,
             blocked: Some(RetentionBlocked::CommittedFloor),
             last_pass_failed: false,
@@ -3301,27 +3132,17 @@ mod tests {
             "{text}"
         );
         assert!(
-            line(&text, "vtop_broker_retention_producer_state_bytes{")
-                .is_some_and(|l| l.ends_with(" 70")),
-            "{text}"
-        );
-        assert!(
             line(&text, "vtop_broker_retention_bound_bytes{").is_some_and(|l| l.ends_with(" 500")),
             "{text}"
         );
 
         *view.snapshot.lock().unwrap() = Some(RetentionSnapshot {
             retained_bytes: Some(400),
-            producer_state_bytes: Some(300),
             bound_bytes: 500,
-            blocked: Some(RetentionBlocked::ProducerState),
+            blocked: None,
             last_pass_failed: true,
         });
         let text = scrape(&registry);
-        assert!(
-            blocked(&text, "producer_state").is_some_and(|l| l.ends_with(" 1")),
-            "{text}"
-        );
         assert!(
             blocked(&text, "committed_floor").is_some_and(|l| l.ends_with(" 0")),
             "{text}"
@@ -3340,7 +3161,6 @@ mod tests {
             "vtop_broker_retention_last_pass_failed{",
             "vtop_broker_retention_blocked{",
             "vtop_broker_retention_retained_bytes{",
-            "vtop_broker_retention_producer_state_bytes{",
             "vtop_broker_retention_bound_bytes{",
         ] {
             assert!(
@@ -3847,34 +3667,6 @@ mod tests {
             text.contains("# TYPE vtop_kafka_requests_refused_total counter"),
             "{text}"
         );
-    }
-
-    /// Both reasons a replica counts refused writes under have a series from the
-    /// first scrape, so that an alert on one is not raised by the other (#727).
-    #[test]
-    fn refused_replicated_writes_are_exported_by_reason() {
-        let range = vtop_protocol::RangeIdentity {
-            topic: "events".to_owned(),
-            topic_epoch: 1,
-            range_id: Uuid::from_u128(21),
-            range_generation: 0,
-        };
-        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
-        registry
-            .register(Box::new(
-                ReplicaWriteRefusalCollector::new(vtop_broker::MetaFencingEpoch::new(1), &range)
-                    .unwrap(),
-            ))
-            .unwrap();
-        let text = scrape(&registry);
-        for reason in ["not_lease_holder", "lease_view_inactive"] {
-            let series = format!(
-                "vtop_broker_replica_writes_refused_total{{topic=\"events\",range=\"{}\",\
-                 reason=\"{reason}\"}} 0",
-                range.range_id
-            );
-            assert!(text.contains(&series), "{series}: {text}");
-        }
     }
 
     /// #636: a promotion refused for want of provable lineage is counted

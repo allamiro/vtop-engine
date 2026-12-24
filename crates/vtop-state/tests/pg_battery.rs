@@ -75,38 +75,6 @@ async fn postgres_backend_passes_battery_and_enforces_invariant_at_db() {
         )
         .await
         .unwrap();
-    // A refusal is told apart from an outage, which a reader waits out: no
-    // such table, no such database, and a login that is refused.
-    let missing = admin.batches_by_ids(&["any".to_owned()]).await.unwrap_err();
-    let mut refusals = vec![missing];
-    // The last two only of a server on this machine. In front of a managed
-    // one there may be a pooler, which refuses with codes of its own, and a
-    // service may lock a login that is wrong too often.
-    let (address, query) = migrator_conn.split_once('?').map_or(
-        (migrator_conn.as_str(), String::new()),
-        |(address, query)| (address, format!("?{query}")),
-    );
-    if let Some((login, database)) = address.split_once("@localhost:5432/") {
-        let (user, _) = login.rsplit_once(':').unwrap();
-        for elsewhere in [
-            format!("{login}@localhost:5432/vtop_no_such_database{query}"),
-            format!("{user}:not-the-password@localhost:5432/{database}{query}"),
-        ] {
-            refusals.push(match PgStateStore::connect(&elsewhere).await {
-                Ok(_) => panic!("connected to a database that must refuse"),
-                Err(refusal) => refusal,
-            });
-        }
-    } else {
-        eprintln!("not a local server; skipping the refused login and the missing database");
-    }
-    for refusal in refusals {
-        assert!(
-            matches!(refusal, vtop_core::errors::VtopError::StateRefused(_)),
-            "{refusal:?}"
-        );
-        assert!(refusal.to_string().starts_with("state store error: "));
-    }
     let err = match PgStateStore::connect(&migrator_conn).await {
         Ok(_) => panic!("runtime connect must not create a missing schema"),
         Err(err) => err,
@@ -651,33 +619,6 @@ $fn$ LANGUAGE plpgsql;",
     test_battery::verification_class_before_restart(&store).await;
     let restarted = PgStateStore::connect(&runtime_conn).await.unwrap();
     test_battery::verification_class_after_restart(&restarted).await;
-
-    // ---- 2c'. #736: a read of every row is one instant of the ledger, while
-    // another identity prunes, moves and inserts rows.
-    test_battery::seed_an_instant(&store).await;
-    let mut change = || {
-        let url = migrator_conn.clone();
-        std::thread::spawn(move || {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let other = PgStateStore::connect(&url).await.unwrap();
-                other
-                    .execute_raw("DELETE FROM batches WHERE batch_id = 'instant-0'")
-                    .await
-                    .unwrap();
-                other
-                    .execute_raw("UPDATE batches SET state = 'failed' WHERE batch_id = 'instant-1'")
-                    .await
-                    .unwrap();
-                other
-                    .save_batch_state(&test_battery::sample_record("instant-new"))
-                    .await
-                    .unwrap();
-            });
-        })
-        .join()
-        .unwrap();
-    };
-    test_battery::a_read_of_every_row_is_one_instant(&store, &mut change).await;
 
     // ---- 2d. Review of #664: `vtopctl migrate` adding a column while an
     // engine runs. The runtime store's statements are prepared and cached

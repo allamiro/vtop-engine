@@ -2,13 +2,11 @@
 //!
 //! A metadata write that fails ends the voter's Raft core for good. The
 //! process around it used to stay up: its admin endpoint kept answering every
-//! read with an error that names no other node, and a client took any answer
-//! that was not a redirect as final and kept asking the node that gave it. In
+//! read with an error that names no other node, and a client takes any answer
+//! that is not a redirect as final and keeps asking the node that gave it. In
 //! steady state that node is the leader, so one full disk on the metadata
 //! leader left every lease agent and every follower's lease watcher asking a
-//! dead voter while two healthy ones had a leader. The voter's process now
-//! ends, and a client leaves a voter that does not serve it; the last tests
-//! here take the first away and hold the second to it alone.
+//! dead voter while two healthy ones had a leader.
 //!
 //! # What is real here
 //!
@@ -234,11 +232,6 @@ impl Voter {
     fn kill(&mut self) -> Ended {
         let process = self.process.take().expect("a started voter");
         let _ = process.kill.send(());
-        let until = Instant::now() + PATIENCE;
-        while !process.thread.is_finished() {
-            assert!(Instant::now() < until, "voter {} outlives a kill", self.id);
-            std::thread::sleep(Duration::from_millis(5));
-        }
         process.thread.join().unwrap()
     }
 
@@ -294,21 +287,11 @@ async fn within<T>(
 
 /// A loopback address nothing listens on. The voters name each other in their
 /// configuration, so the ports are chosen before any of them starts.
-///
-/// Not a port the system picks: it can give the same one to another listener or
-/// to an outgoing connection before the voter binds it, and then that voter does
-/// not start, or is another cluster's. Those ports begin at 32768 on Linux.
 fn free_address() -> SocketAddr {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    // Test processes that run at the same time begin at different places.
-    let begin = u64::from(std::process::id()) * 97;
-    loop {
-        let port = 10_000 + (begin + NEXT.fetch_add(1, Ordering::Relaxed)) % 22_000;
-        let address = SocketAddr::from(([127, 0, 0, 1], port as u16));
-        if std::net::TcpListener::bind(address).is_ok() {
-            return address;
-        }
-    }
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
 }
 
 struct Cluster {
@@ -365,12 +348,11 @@ impl Cluster {
     /// `count` voters with a leader, two data nodes and one range.
     async fn start(count: u64) -> Self {
         let cluster = Self::uninitialised(count).await;
-        let client = cluster.voters[0].client();
-        let init = client.init((1..=count).collect());
-        let Ok(formed) = tokio::time::timeout(PATIENCE, init).await else {
-            panic!("init is not answered: {}", cluster.states().await);
-        };
-        formed.unwrap();
+        cluster.voters[0]
+            .client()
+            .init((1..=count).collect())
+            .await
+            .unwrap();
         for (node_uuid, addr) in [(NODE_A, "10.0.0.1:9400"), (NODE_B, "10.0.0.2:9400")] {
             let answer = cluster
                 .propose(MetadataCommand::RegisterNode {
@@ -412,17 +394,10 @@ impl Cluster {
         let client = self.client();
         let until = Instant::now() + PATIENCE;
         loop {
-            let asked = client.propose(command.clone());
-            let why = match tokio::time::timeout(Duration::from_secs(2), asked).await {
-                Ok(Ok(answer)) => return answer.response,
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => "no answer in 2 s".to_owned(),
-            };
-            assert!(
-                Instant::now() < until,
-                "nobody took {command:?}: {why}; {}",
-                self.states().await
-            );
+            if let Some(answer) = within(client.propose(command.clone())).await {
+                return answer.response;
+            }
+            assert!(Instant::now() < until, "nobody took {command:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -486,22 +461,20 @@ impl Cluster {
 
     /// The lease agent a data node runs for the range.
     fn agent(&self, node_uuid: Uuid, publisher: Arc<Published>) -> Running {
-        let pace = LeaseAgentConfig {
-            lease_duration: LEASE,
-            renew_interval: Duration::from_millis(400),
-            poll_interval: Duration::from_millis(100),
-        };
-        Self::agent_over(self.client(), pace, node_uuid, publisher)
-    }
-
-    fn agent_over(
-        client: AdminClient,
-        pace: LeaseAgentConfig,
-        node_uuid: Uuid,
-        publisher: Arc<Published>,
-    ) -> Running {
-        let agent =
-            LeaseAgent::new(client, pace, node_uuid, TOPIC, RANGE, publisher, None).unwrap();
+        let agent = LeaseAgent::new(
+            self.client(),
+            LeaseAgentConfig {
+                lease_duration: LEASE,
+                renew_interval: Duration::from_millis(400),
+                poll_interval: Duration::from_millis(100),
+            },
+            node_uuid,
+            TOPIC,
+            RANGE,
+            publisher,
+            None,
+        )
+        .unwrap();
         let (stop, stopping) = watch::channel(false);
         Running {
             stop,
@@ -511,12 +484,8 @@ impl Cluster {
 
     /// The lease watcher a follower runs for the range.
     fn watcher(&self, publisher: Arc<Published>) -> Running {
-        Self::watcher_over(self.client(), publisher)
-    }
-
-    fn watcher_over(client: AdminClient, publisher: Arc<Published>) -> Running {
         let watcher = LeaseWatcher::new(
-            client,
+            self.client(),
             TOPIC,
             RANGE,
             LeaseWatcherConfig {
@@ -817,460 +786,6 @@ async fn a_client_that_was_asking_the_stopped_leader_reaches_the_new_one() {
     }
 }
 
-/// How a voter that no longer works meets its clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unwell {
-    /// It accepts connections and never answers, like a process that hangs.
-    Silent,
-    /// It answers every request with the error of its stopped Raft core, like
-    /// a metadata node of v0.12.2 or older after a full disk.
-    OnlyErrors,
-    /// It works until it is sent a proposal, and hangs from then on with the
-    /// proposal unread by its Raft core.
-    HangsOnAProposal,
-    /// The same, one step later: the proposal is committed, and the answer
-    /// never leaves.
-    HangsOnTheAnswer,
-}
-
-/// The admin address clients know a voter by. It passes connections on until
-/// it is told how the voter is unwell; the port never closes, so no client is
-/// helped along by a refused connection.
-struct Front {
-    address: SocketAddr,
-    unwell: watch::Sender<Option<Unwell>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Front {
-    async fn of(voter: SocketAddr) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (unwell, _) = watch::channel(None);
-        let state = unwell.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                tokio::spawn(Self::connection(client, voter, state.clone()));
-            }
-        });
-        Self {
-            address,
-            unwell,
-            task,
-        }
-    }
-
-    async fn connection(
-        mut client: tokio::net::TcpStream,
-        voter: SocketAddr,
-        state: watch::Sender<Option<Unwell>>,
-    ) {
-        use vtop_meta::transport::{read_frame, wire, write_frame, AdminError, VtpmFrame};
-        let unwell = *state.borrow();
-        match unwell {
-            None => {
-                if let Ok(mut voter) = tokio::net::TcpStream::connect(voter).await {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut voter).await;
-                }
-            }
-            Some(Unwell::Silent) => {
-                let _held_open = client;
-                std::future::pending::<()>().await;
-            }
-            Some(Unwell::OnlyErrors) => {
-                let error = VtpmFrame {
-                    kind: vtop_meta::transport::wire::KIND_ADMIN_ERROR,
-                    payload: AdminError {
-                        message: "when Write Logs: no space left on device".to_owned(),
-                        not_leader: None,
-                    }
-                    .encode()
-                    .unwrap(),
-                };
-                while read_frame(&mut client).await.is_ok() {
-                    if write_frame(&mut client, &error).await.is_err() {
-                        return;
-                    }
-                }
-            }
-            Some(Unwell::HangsOnAProposal | Unwell::HangsOnTheAnswer) => {
-                while let Ok(request) = read_frame(&mut client).await {
-                    let proposal = request.kind == wire::KIND_ADMIN_PROPOSE_REQ;
-                    if proposal && unwell == Some(Unwell::HangsOnAProposal) {
-                        state.send_replace(Some(Unwell::Silent));
-                        return std::future::pending().await;
-                    }
-                    let mut voter = tokio::net::TcpStream::connect(voter).await.unwrap();
-                    write_frame(&mut voter, &request).await.unwrap();
-                    let answer = read_frame(&mut voter).await.unwrap();
-                    if proposal {
-                        state.send_replace(Some(Unwell::Silent));
-                        return std::future::pending().await;
-                    }
-                    if write_frame(&mut client, &answer).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    fn is(&self, unwell: Unwell) {
-        self.unwell.send_replace(Some(unwell));
-    }
-
-    /// Wait until the proposal this voter hangs on has come.
-    async fn hangs(&self) {
-        let until = Instant::now() + PATIENCE;
-        while *self.unwell.borrow() != Some(Unwell::Silent) {
-            assert!(Instant::now() < until, "precondition: a proposal comes");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-}
-
-impl Drop for Front {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// The client a data node builds for these lease settings, knowing the voters
-/// by their fronts.
-fn client_over(fronts: &[Front], pace: LeaseAgentConfig) -> AdminClient {
-    let candidates = (1..)
-        .zip(fronts)
-        .map(|(id, front)| candidate(id, front.address))
-        .collect();
-    AdminClient::plaintext(candidates)
-        .unwrap()
-        .paced(vtop_meta::transport::VoterPace::of_lease(
-            pace.lease_duration,
-            pace.renew_interval,
-            pace.poll_interval,
-        ))
-}
-
-/// For whoever meets a failure here on a change that has nothing to do with it.
-const DISK_FIRST: &str = "Look at the machine's disk first: while its writes stall for seconds, \
-                          the voters elect no leader and no client can renew a lease";
-
-/// The client half with no help from the voter (#727): the metadata leader
-/// stops working while a data node holds the range through it, and its
-/// address goes on taking connections.
-///
-/// Invariant (liveness): two voters are healthy, so the holder keeps its lease
-/// at the same epoch and never stops serving. One lease length and a bit is
-/// watched, because a lease that is no longer renewed lasts that long.
-///
-/// Before clients went to another voter, both ways ended with the lease lapsed
-/// and the holder demoted.
-async fn the_lease_outlives_a_metadata_leader_that_is(unwell: Unwell) {
-    // A renewal is due every 2 s, so an election on a loaded machine may cost
-    // a round or two without costing the lease.
-    let pace = LeaseAgentConfig {
-        lease_duration: Duration::from_secs(10),
-        renew_interval: Duration::from_secs(2),
-        poll_interval: Duration::from_millis(300),
-    };
-    let watched = pace.lease_duration + Duration::from_secs(3);
-    let mut cluster = Cluster::start(3).await;
-    let mut fronts = Vec::new();
-    for voter in &cluster.voters {
-        fronts.push(Front::of(voter.admin).await);
-    }
-    let client = || client_over(&fronts, pace);
-    let (served, followed) = (
-        Arc::new(Published::default()),
-        Arc::new(Published::default()),
-    );
-    let running = [
-        Cluster::agent_over(client(), pace, NODE_A, Arc::clone(&served)),
-        Cluster::watcher_over(client(), Arc::clone(&followed)),
-    ];
-    let until = Instant::now() + PATIENCE;
-    while served.epoch().is_none() || followed.epoch() != served.epoch() {
-        assert!(Instant::now() < until, "precondition: a holder, a follower");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let epoch = served.epoch().unwrap();
-
-    let ill = cluster.leader(None).await;
-    fronts[ill].is(unwell);
-    let ill_since_ms = now_ms();
-    cluster.voters[ill].kill();
-    let until = Instant::now() + watched;
-    while Instant::now() < until {
-        assert_eq!(
-            served.epoch(),
-            Some(epoch),
-            "the holder stopped serving {} ms after voter {} was {unwell:?}, with two healthy \
-             voters: {}. {DISK_FIRST}",
-            now_ms() - ill_since_ms,
-            cluster.voters[ill].id,
-            cluster.states().await
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // Waited for, because one look can fall between two leaders, or when the
-    // leader cannot reach its quorum in time: a slow disk that holds a voter up
-    // for 300 ms is enough. The claim is the same. A lease that lapsed is
-    // granted again only at a higher epoch, and the holder must not have
-    // stopped serving meanwhile either.
-    let (lease, _) = cluster
-        .wait_for_lease(|_| true)
-        .await
-        .unwrap_or_else(|| panic!("no healthy voter leads for {PATIENCE:?}. {DISK_FIRST}"));
-    assert_eq!(
-        (lease.holder_node_uuid, lease.fencing_epoch),
-        (NODE_A, epoch)
-    );
-    assert_eq!(
-        served.epoch(),
-        Some(epoch),
-        "the holder stopped serving while no voter told the lease. {DISK_FIRST}"
-    );
-    assert!(
-        lease
-            .expires_at_ms
-            .is_some_and(|expires| expires > now_ms()),
-        "the lease lapsed: {lease:?}. {DISK_FIRST}"
-    );
-    let until = Instant::now() + PATIENCE;
-    while followed.epoch() != Some(epoch) {
-        assert!(
-            Instant::now() < until,
-            "the follower lost epoch {epoch}: it is at {:?}",
-            followed.epoch()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    for running in running {
-        running.stop().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_lease_outlives_a_metadata_leader_that_never_answers() {
-    the_lease_outlives_a_metadata_leader_that_is(Unwell::Silent).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_lease_outlives_a_metadata_leader_that_answers_only_errors() {
-    the_lease_outlives_a_metadata_leader_that_is(Unwell::OnlyErrors).await;
-}
-
-/// The metadata leader hangs on the renewal itself, after it answered the read
-/// before it. At the defaults the client waits a second, and by then the copy
-/// it sends to the next voter is older than a metadata leader accepts.
-///
-/// Invariant (liveness): the round that met the hang still renews the lease, at
-/// the same epoch. The voters are real, and so is their judgement of the age.
-///
-/// Before the request was made again, the round waited for the silent voter
-/// until its 5 s were over, and the renewal came with the next one, 7 s after
-/// the hang.
-///
-/// A round can also be lost with nothing wrong with the client: on a stalled
-/// disk the two healthy voters have needed 5 s and more to elect a leader, or
-/// to write what it was sent. So the test writes to them itself. A round lost
-/// although they took those writes for [`ENOUGH_FOR_A_CLIENT`] is the client's
-/// fault, at once; one lost without that says nothing, and the hang is tried
-/// again. The test passes only with a round that met the hang and renewed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_leader_that_hangs_on_the_renewal_does_not_cost_the_round() {
-    let round = LeaseAgentConfig::default().renew_interval;
-    let mut lost = Vec::new();
-    while lost.len() < 3 {
-        let (took, usable) = renewal_after_a_hang().await;
-        println!("renewed {took:?} after the leader hung; writes were taken for {usable:?}");
-        if took < round {
-            return;
-        }
-        assert!(
-            usable < ENOUGH_FOR_A_CLIENT,
-            "the round that met the hang did not renew: the lease was renewed {took:?} later, \
-             and within that round the healthy voters took writes for {usable:?} on end"
-        );
-        lost.push((took, usable));
-    }
-    panic!(
-        "this machine is too slow for the test: in {} rounds the healthy voters never took \
-         writes for {ENOUGH_FOR_A_CLIENT:?} on end (renewed after, writes taken for): {lost:?}. \
-         {DISK_FIRST}",
-        lost.len()
-    );
-}
-
-/// A client at the default pace asks a voter that redirected again after 1.5 s
-/// at most, and makes a request that got too old again at once.
-const ENOUGH_FOR_A_CLIENT: Duration = Duration::from_secs(2);
-
-/// Let the metadata leader hang on a renewal. How long after that the lease was
-/// renewed, and [`usable_for`] of the healthy voters within the round.
-async fn renewal_after_a_hang() -> (Duration, Duration) {
-    let pace = LeaseAgentConfig::default();
-    let mut cluster = Cluster::start(3).await;
-    let mut fronts = Vec::new();
-    for voter in &cluster.voters {
-        fronts.push(Front::of(voter.admin).await);
-    }
-    let served = Arc::new(Published::default());
-    let agent = Cluster::agent_over(
-        client_over(&fronts, pace),
-        pace,
-        NODE_A,
-        Arc::clone(&served),
-    );
-    let until = Instant::now() + PATIENCE;
-    while served.epoch().is_none() {
-        assert!(Instant::now() < until, "precondition: a holder");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let epoch = served.epoch().unwrap();
-    let (before, _) = cluster
-        .wait_for_lease(|_| true)
-        .await
-        .expect("precondition: a lease");
-
-    let ill = cluster.leader(None).await;
-    fronts[ill].is(Unwell::HangsOnAProposal);
-    fronts[ill].hangs().await;
-    let hung = Instant::now();
-    cluster.voters[ill].kill();
-    let healthy = cluster
-        .voters
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != ill)
-        .map(|(_, voter)| (voter.id, voter.admin))
-        .collect();
-    let round_ends = hung + pace.renew_interval;
-    let (renewed, usable) = tokio::join!(
-        async {
-            let (lease, _) = cluster
-                .wait_for_lease(|lease| lease.expires_at_ms > before.expires_at_ms)
-                .await
-                .unwrap_or_else(|| {
-                    panic!("the lease is not renewed for {PATIENCE:?}. {DISK_FIRST}")
-                });
-            (lease, hung.elapsed(), now_ms())
-        },
-        usable_for(healthy, round_ends),
-    );
-    let (lease, took, seen_ms) = renewed;
-    // Also after a lost round: a lease that was renewed before its deadline is
-    // the same one, and its holder went on serving. The 2 s are for the answer
-    // to reach the holder, which stops by itself at the deadline it knows.
-    let in_time = before
-        .expires_at_ms
-        .is_some_and(|deadline| seen_ms + 2_000 < deadline);
-    if took < pace.renew_interval || in_time {
-        assert_eq!(
-            (lease.holder_node_uuid, lease.fencing_epoch),
-            (NODE_A, epoch)
-        );
-        assert_eq!(served.epoch(), Some(epoch), "it never stopped serving");
-    }
-    agent.stop().await;
-    (took, usable)
-}
-
-/// The longest time on end, until `until`, in which one of these voters took
-/// every write, each within half a second. Every voter is asked by a client of
-/// its own, so no answer depends on how a client chooses between voters.
-async fn usable_for(voters: Vec<(u64, SocketAddr)>, until: Instant) -> Duration {
-    let mut longest = Duration::ZERO;
-    let mut since = None;
-    while Instant::now() < until {
-        let began = Instant::now();
-        let mut taken = false;
-        for (id, admin) in &voters {
-            let client = AdminClient::plaintext(vec![candidate(*id, *admin)]).unwrap();
-            let write = client.propose(some_write());
-            let limit = Duration::from_millis(500);
-            if matches!(tokio::time::timeout(limit, write).await, Ok(Ok(_))) {
-                taken = true;
-                break;
-            }
-        }
-        since = taken.then(|| since.unwrap_or(began));
-        if let Some(since) = since {
-            longest = longest.max(since.elapsed());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    longest
-}
-
-/// The metadata leader hangs on the grant, with it committed or not. Both
-/// times the node serves the range at one epoch, the first, and metadata has
-/// its promotion on record: no lease that nobody serves under, and no epoch
-/// for the copy.
-async fn one_epoch_when_the_leader_hangs_on(ill_with: Unwell) {
-    let pace = LeaseAgentConfig::default();
-    let mut cluster = Cluster::start(3).await;
-    let mut fronts = Vec::new();
-    for voter in &cluster.voters {
-        fronts.push(Front::of(voter.admin).await);
-    }
-    let ill = cluster.leader(None).await;
-    fronts[ill].is(ill_with);
-    let served = Arc::new(Published::default());
-    let agent = Cluster::agent_over(
-        client_over(&fronts, pace),
-        pace,
-        NODE_A,
-        Arc::clone(&served),
-    );
-    fronts[ill].hangs().await;
-    let hung = Instant::now();
-    cluster.voters[ill].kill();
-    while served.epoch().is_none() {
-        assert!(
-            hung.elapsed() < PATIENCE,
-            "nobody serves the range {PATIENCE:?} after the hang; the lease is {:?}",
-            cluster.lease().await
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    println!("{ill_with:?}: served {:?} after the hang", hung.elapsed());
-    assert_eq!(served.epoch(), Some(1));
-    let (lease, _) = cluster.wait_for_lease(|_| true).await.expect("a lease");
-    assert_eq!((lease.holder_node_uuid, lease.fencing_epoch), (NODE_A, 1));
-    let until = Instant::now() + PATIENCE;
-    let recorded = loop {
-        let healthy = cluster.voters[cluster.leader(Some(ill)).await].client();
-        let asked = healthy.read_range_transitions(TOPIC, RANGE, 0, 16);
-        if let Some(recorded) = within(asked).await {
-            break recorded;
-        }
-        assert!(Instant::now() < until, "nobody tells the transitions");
-    };
-    assert_eq!(recorded.transitions.len(), 1, "{recorded:?}");
-    assert!(
-        matches!(
-            recorded.transitions[0].outcome,
-            vtop_meta::TransitionOutcome::Reported {
-                outcome: vtop_meta::PromotionOutcome::Established { .. },
-                ..
-            }
-        ),
-        "{recorded:?}"
-    );
-    agent.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_grant_the_leader_hung_on_is_made_again_and_served() {
-    one_epoch_when_the_leader_hangs_on(Unwell::HangsOnAProposal).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_grant_whose_answer_was_lost_is_served_at_its_epoch() {
-    one_epoch_when_the_leader_hangs_on(Unwell::HangsOnTheAnswer).await;
-}
-
 /// How long a voter that must stay up is watched.
 const WATCHED: Duration = Duration::from_secs(3);
 
@@ -1310,15 +825,11 @@ async fn a_removed_voter_stays_up() {
             .filter(|(index, _)| *index != removed)
             .map(|(_, voter)| voter.id)
             .collect();
-        // The client waits for a membership change without a limit, and one of
-        // the kept voters may not be up.
-        let client = cluster.voters[leader].client();
-        let change = client.change_membership(kept.clone(), false);
-        let Ok(changed) = tokio::time::timeout(PATIENCE, change).await else {
-            let states = cluster.states().await;
-            panic!("the change of the voters to {kept:?} is not answered: {states}");
-        };
-        changed.unwrap();
+        cluster.voters[leader]
+            .client()
+            .change_membership(kept, false)
+            .await
+            .unwrap();
         let ended = cluster.voters[removed].ended(WATCHED).await;
         assert!(
             ended.is_none(),
