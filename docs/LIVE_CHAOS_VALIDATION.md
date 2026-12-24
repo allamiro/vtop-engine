@@ -778,7 +778,8 @@ kills the engine with `SIGKILL` at every failpoint, against a real source
 (a Kafka broker, a file, or a syslog spool file), the lab's MinIO and a
 ledger (SQLite, or PostgreSQL), restarts it and checks what the restart made
 of it. Seven legs
-run the same script with different knobs (see "The legs" below).
+run the same script with different knobs (see "The legs" below), and four more
+run it at the engine's default width ("Two batches that fail in an outage").
 
 **System model.** One crash-recovery engine process; a partially synchronous
 network; honest processes. The fault is the `SIGKILL`; two legs also hold a
@@ -861,13 +862,69 @@ leg reads one file written once.
 | `before_insert` to `after_ledger_checksummed`, and `mid_object_put` | 0 | no object of the batch is in the store yet; the replay builds it from the source |
 | every later point | one batch (`ENGINE_SWEEP_BATCH_RECORDS`, 20) | the store holds the batch's object while its range is uncommitted; a replay that cannot rebuild the same bytes writes a second object ([ARCHITECTURE](ARCHITECTURE.md) section 13, item 3) |
 
-The sweep runs one batch at a time through upload and verification
+The seven legs run one batch at a time through upload and verification
 (`batching.max_concurrent_batches: 1`). Batches stay in flight across cycles
 ([ARCHITECTURE](ARCHITECTURE.md) section 5.2), so a batch read after the one
 the kill interrupts can already be VERIFIED and waiting for it to commit; the
 order check therefore accepts the failpoint's state on any row, not only the
 newest. Such a waiting row is committed by recovery, not replayed, so the
 extra copies allowed stay at one batch.
+
+**Two batches that fail in an outage.** With one batch in flight no two batches
+of one unit (a partition, a file) can fail together. The engine's default is
+eight, and the loss that #1175 fixed in the Kafka source needs two: while the
+engine still had it, the `sqlite-kafka-store-outage` leg was green on each of
+the six nights from 2026-12-18 to 2026-12-23. The four
+`ordered_outage` legs leave `max_concurrent_batches` out of the config, so the
+default applies, and make that failure on purpose, in both orders:
+
+| Leg | Source |
+|---|---|
+| `sqlite-kafka-ordered-outage` | Kafka, one partition |
+| `sqlite-file-ordered-outage` | a file, line by line |
+| `sqlite-whole-file-ordered-outage` | a file with `whole_file: true`: a read is one record, and a file that grows is read again from where the last read ended, so one file does have two batches in flight |
+| `sqlite-spool-ordered-outage` | a syslog spool file |
+
+A stopped MinIO fails every upload at once, and chance decides which failure the
+engine hears of first. So `scripts/live-chaos/engine/outage-proxy.py` stands in
+front of MinIO and is the outage: it leaves the upload of a data object without
+an answer, and cuts the connection of the one the harness names. A round:
+
+1. A batch is archived, so the source has a committed position.
+2. The outage begins. Two more batches are written, and both uploads wait.
+3. The first one is cut until the engine gives it up and hands its range back to
+   the source. The range is read again, and its new upload waits.
+4. The second one is cut, and fails.
+5. The outage ends and a fourth batch is written. Its commit would pass a range
+   that was skipped.
+
+`upper_first` fails the later range first, `lower_first` the earlier one. Each
+order runs without a kill, with a `SIGKILL` while the store is still away, and
+with a kill at five failpoints after the outage:
+`after_object_put_before_ledger`, `after_manifest_put_before_ledger`,
+`before_source_commit`, `after_source_commit_before_ledger` and
+`after_ledger_source_committed`. That is fourteen rounds a leg. The kill is in
+the first batch to reach the failpoint after the outage. In the `upper_first`
+rounds of `before_source_commit` and `after_source_commit_before_ledger` it is in
+the second, except for a whole file ("Which rounds can show a skipped range"
+says why). The failpoints before an object is stored are not run: they would
+fire while the two batches are being built.
+
+A round passes only if it proves it got there, from two records that do not
+depend on each other: the proxy's events (both uploads waited before the first
+was cut, and the right one was cut first) and the engine's log (the first batch
+failed and was handed back before the second one failed). The `upper_first`
+rounds whose kill must come after a commit prove that too: at the kill the ledger
+is committed at least to the end of the lower failed range. A round that cannot
+show it has found nothing out: it prints `NO RESULT` with what was not seen, the
+other rounds still run, and the leg exits 3. After that the invariants above
+apply. Extra copies allowed:
+
+| Round | Kafka, file, spool | Whole file |
+|---|---|---|
+| no kill, `lower_first` | 0 | 0 |
+| no kill, `upper_first` | 0 | one batch: the re-read of a whole file is not cut where the upper window started, so both archive it |
+| a kill | one batch | three batches, the ones not committed at the kill, for the same reason |
 
 **Running it.**
 
@@ -894,6 +951,9 @@ ENGINE_SWEEP_FAULT=host_loss ENGINE_SWEEP_BACKEND=postgres ENGINE_SWEEP_PG_CONTA
 # store outage / ENOSPC (the latter mounts a tmpfs: root or passwordless sudo)
 ENGINE_SWEEP_FAULT=store_outage CHAOS_PROFILE=debug scripts/live-chaos/engine/run-sweep.sh
 ENGINE_SWEEP_FAULT=enospc CHAOS_PROFILE=debug scripts/live-chaos/engine/run-sweep.sh
+# two batches that fail in an outage: kafka, file, whole_file or syslog_spool
+ENGINE_SWEEP_FAULT=ordered_outage ENGINE_SWEEP_SOURCE=whole_file CHAOS_PROFILE=debug scripts/live-chaos/engine/run-sweep.sh
+ENGINE_SWEEP_FAULT=ordered_outage ENGINE_SWEEP_POINTS=upper_first-none CHAOS_PROFILE=debug scripts/live-chaos/engine/run-sweep.sh
 ```
 
 Knobs (`ENGINE_SWEEP_POINTS`, `ENGINE_SWEEP_BACKEND`, `ENGINE_SWEEP_SOURCE`,
@@ -912,7 +972,8 @@ and legs); the five commit-boundary points (`mid_object_put`,
 `sqlite-kafka` leg on a pull request that changes the engine, the ledger, the
 upload path, the adapters or the harness (and every leg, with those five
 points, on a pull request that changes the workflow itself, since the nightly
-runs only from `main`). The job is a matrix over the legs;
+runs only from `main`; an `ordered_outage` leg always runs its fourteen rounds,
+unless a dispatch names some). The job is a matrix over the legs;
 its check names are `engine crash sweep (real Kafka, MinIO) (<leg>)`. The
 PostgreSQL image is the one `postgres-matrix.yml` pins for major 18.
 
@@ -932,6 +993,69 @@ on one laptop. Every leg passed, with no duplicate at any point:
 | `sqlite-kafka-enospc` | 495 s | 12 to 13 s, then 25 to 28 s once the staging write needs space |
 
 The five pull-request points of the `sqlite-kafka` leg take about 55 s.
+
+The four `ordered_outage` legs were measured in CI, on GitHub's `ubuntu-24.04`
+runners, with 80 records a round
+([run](https://github.com/allamiro/vtop-engine/actions/runs/51485206448), 56 of 56
+rounds reached the shape and passed). The job's time includes the build:
+
+| Leg | Fourteen rounds | Per round | Job | Extra copies seen |
+|---|---|---|---|---|
+| `sqlite-kafka-ordered-outage` | 367 s | 22 to 29 s | 19 min 9 s | none |
+| `sqlite-file-ordered-outage` | 93 s | 5 to 8 s | 5 min 36 s | none |
+| `sqlite-whole-file-ordered-outage` | 236 s | 15 to 19 s | 12 min 1 s | none, one or two batches (at most the bound above) |
+| `sqlite-spool-ordered-outage` | 106 s | 6 to 10 s | 9 min 48 s | none |
+
+How long a job takes depends mostly on the runner's build: in an
+[earlier run](https://github.com/allamiro/vtop-engine/actions/runs/51480988961),
+with twelve rounds, the same four took 5 to 8 minutes each.
+
+**Which rounds can show a skipped range.** The Kafka source of v0.12.10 still has
+the fault. Files, whole files and syslog spools never had it: their rewind is
+held back by the committed byte alone (#1175). For them the same mistake was
+planted in the adapters: where an earlier rewind landed was taken for a commit.
+
+| Round | Kafka, v0.12.10 | File and spool, planted | Whole file, planted |
+|---|---|---|---|
+| `upper_first-none` | lost 3 of 3 | lost 2 of 2 | lost 2 of 2 |
+| `upper_first-before_source_commit` | lost 3 of 3 | lost 3 of 3 | passed 3 of 3 |
+| `upper_first-after_source_commit_before_ledger` | lost 3 of 3 | lost 3 of 3 | passed 3 of 3 |
+| `upper_first-after_ledger_source_committed` | lost 5 of 5 | lost 5 of 5 | lost 5 of 5 |
+
+([Kafka](https://github.com/allamiro/vtop-engine/actions/runs/51488149201),
+[planted](https://github.com/allamiro/vtop-engine/actions/runs/51485211791)). A
+loss was always 20 of 80 records, the lower failed batch, and
+`vtopctl audit-coverage` named the range as a hole. In an earlier run
+`upper_first-none` alone lost
+[15 of 15 times](https://github.com/allamiro/vtop-engine/actions/runs/51473230150)
+on v0.12.10.
+
+**The other ten rounds are no protection against that fault**, nor are the two
+that passed for a whole file. They reach the shape and still cannot fail, for one
+of two reasons:
+
+- in `lower_first` the lower range goes back first, so nothing is skipped;
+- in the other `upper_first` rounds the kill comes before the ledger holds a
+  commit above the skipped range. The restart then reads every failed range
+  again and heals the gap. Once the ledger holds such a commit, a restart retires
+  the range as `SUPERSEDED` and the loss is final.
+
+On v0.12.10 nine of the ten were run two or three times each, and none lost a record
+([run](https://github.com/allamiro/vtop-engine/actions/runs/51475761663)); the
+tenth, `lower_first-after_ledger_source_committed`, passed 2 of 2 times in the
+Kafka run above. What these rounds do check is that a restart with two failed
+batches of one unit loses nothing and archives no more twice than the table above
+allows.
+
+Two of the kills are one batch later for that reason. With one of them moved back
+to the first batch, the round ends as `NO RESULT`, the next one still runs, and
+the leg exits 3 (both runs above; Kafka, file and spool). A whole file's stay in the
+first batch, because one re-read can take in both ranges and a third commit is
+then not certain; `after_ledger_source_committed` needs none.
+
+With a width of one set in the harness, the Kafka and file legs end as
+`NO RESULT` with exit code 3
+([run](https://github.com/allamiro/vtop-engine/actions/runs/51469763344)).
 
 **What a broken commit order looks like.** With `mark_verified` moved behind
 the source commit (a deliberate mutation of the engine: the ledger's
@@ -960,9 +1084,14 @@ offset comparison could not.
 `kill -9` does not model (the page cache survives it), stays with
 `crates/vtop-cli/tests/ledger_power_loss.rs`; PostgreSQL with the file source
 (the two knobs are independent, but the nightly runs the PostgreSQL ledger
-only with Kafka); a PostgreSQL outage while the engine runs; and a kill with
-the store down or the disk full combined with the file source or PostgreSQL
-(the fault legs run the `sqlite-kafka` shape).
+only with Kafka); a PostgreSQL outage while the engine runs; a full disk
+combined with the file source, the spool source or PostgreSQL; and a store
+outage combined with PostgreSQL. For the ordered outages: three or more batches
+of one unit, in every order; more than one partition or file at
+once; a failed ledger write in place of a failed upload; a broker, rather than
+the store, that goes away; and a file or spool renamed, truncated or replaced
+during the outage. The proxy ends an upload by closing its connection, so
+an answer that is an error or arrives late is not covered either.
 
 ## Engine upgrade under load (#743)
 
