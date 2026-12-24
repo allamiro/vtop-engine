@@ -1,0 +1,68 @@
+{
+ "name": "mem",
+ "description": "scratch: data node memory, faults at the end",
+ "duration_s": 19200,
+ "first_fault_after_s": 18300,
+ "fault_interval_s": 120,
+ "quiet_tail_s": 120,
+ "fault_cycle": [
+  "range_leader_kill",
+  "partition",
+  "pause",
+  "disk_full",
+  "clock_step",
+  "meta_leader_kill"
+ ],
+ "fault_hold_s": {
+  "range_leader_kill": 5,
+  "meta_leader_kill": 5,
+  "partition": 20,
+  "pause": 15,
+  "disk_full": 20,
+  "clock_step": 20
+ },
+ "clock_step_seconds": [
+  3600,
+  -3600
+ ],
+ "recovery_timeout_s": 120,
+ "node_down_abort_s": 600,
+ "failed_recoveries_abort": 3,
+ "no_ack_abort_s": 900,
+ "rate_records_per_s": 20,
+ "batch": 10,
+ "value_bytes": 512,
+ "sample_interval_s": 10,
+ "read_interval_s": 900,
+ "max_segment_bytes": 4194304,
+ "retention_bytes": 67108864,
+ "data_tmpfs_mib": 256,
+ "criteria": {
+  "trend_window_fraction": 0.8,
+  "trend_min_pairs": 200,
+  "trend": {
+   "rss_bytes": {
+    "max_growth_pct": 5,
+    "min_abs_growth": 33554432
+   },
+   "open_fds": {
+    "max_growth_pct": 5,
+    "min_abs_growth": 16
+   },
+   "data_dir_bytes": {
+    "max_growth_pct": 10,
+    "min_abs_growth": 16777216
+   },
+   "meta_dir_bytes": {
+    "max_growth_pct": 10,
+    "min_abs_growth": 8388608
+   }
+  },
+  "max_rss_bytes": 2147483648,
+  "min_samples_fraction": 0.9,
+  "max_sample_gap_s": 300,
+  "min_acked_fraction": 0.5,
+  "max_read_gap_s": 3600,
+  "max_epochs_per_fault": 4
+ }
+}
