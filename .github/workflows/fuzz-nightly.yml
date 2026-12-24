@@ -318,14 +318,22 @@ jobs:
   # that falls back under its threshold fails the night and lists the mutants
   # the tests missed.
   #
-  # The legs take up to two hours (vtop-adapters measured 110 minutes); the
-  # budget leaves room for a slow runner, which the old 120 minutes did not:
-  # four of the first six nights cancelled a leg part-way, and a cancelled run
-  # has no score at all.
+  # A leg cancelled at its limit has no score at all, so a leg is cut up
+  # before it comes near it. The vtop-adapters files were one leg until it ran
+  # into 200 minutes on 2026-12-21 and 2026-12-23. file_source.rs now runs as
+  # shards (cargo-mutants --shard k/n), and the job mutants-file-source scores
+  # them together. round-robin, because mutants that hang until the timeout
+  # lie next to each other in the file and would all fall into one slice.
+  #
+  # To cut file_source.rs into more shards, add a leg and change the n of
+  # every one. Forgetting one cannot pass: the gate refuses unless every
+  # mutant of the file was tested exactly once.
+  #
+  # MEASURED: TBD
   mutants:
-    name: mutation (${{ matrix.gate && 'gated' || 'report only' }}) ${{ matrix.package }}
+    name: mutation (${{ matrix.gate && 'gated' || matrix.shard && format('shard {0}', matrix.shard) || 'report only' }}) ${{ matrix.leg }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 240
     if: github.event_name != 'workflow_dispatch' || inputs.mutation
     strategy:
       fail-fast: false
@@ -335,7 +343,8 @@ jobs:
           # each file's score after the tests of #729 (base.rs 107 of 109 =
           # 0.982, multipart.rs 180 of 180 = 1.000), minus 5 points, rounded
           # down. base.rs's two survivors are equivalent mutants (fuzz/README.md).
-          - package: vtop-upload
+          - leg: vtop-upload
+            package: vtop-upload
             files: crates/vtop-upload/src/base.rs crates/vtop-upload/src/multipart.rs
             gate: >-
               crates/vtop-upload/src/base.rs=0.93
@@ -344,31 +353,48 @@ jobs:
           # Gated: each file's score after the tests of #729 (continuity.rs
           # 79 of 82 = 0.963, rotated.rs 33 of 34 = 0.971, file_source.rs 497
           # of 510 = 0.975; the nightly measured 0.759, 0.765 and 0.741),
-          # minus 5 points, rounded down.
-          - package: vtop-adapters
-            files: crates/vtop-adapters/src/continuity.rs crates/vtop-adapters/src/rotated.rs crates/vtop-adapters/src/file_source.rs
+          # minus 5 points, rounded down. file_source.rs's threshold is in the
+          # job mutants-file-source: a shard has only a part of its score.
+          - leg: vtop-adapters-continuity
+            package: vtop-adapters
+            files: crates/vtop-adapters/src/continuity.rs crates/vtop-adapters/src/rotated.rs
             gate: >-
               crates/vtop-adapters/src/continuity.rs=0.91
               crates/vtop-adapters/src/rotated.rs=0.92
-              crates/vtop-adapters/src/file_source.rs=0.92
+          - leg: vtop-adapters-file-source-0
+            package: vtop-adapters
+            files: crates/vtop-adapters/src/file_source.rs
+            shard: 0/3
+          - leg: vtop-adapters-file-source-1
+            package: vtop-adapters
+            files: crates/vtop-adapters/src/file_source.rs
+            shard: 1/3
+          - leg: vtop-adapters-file-source-2
+            package: vtop-adapters
+            files: crates/vtop-adapters/src/file_source.rs
+            shard: 2/3
           # Recovery: the ledger's claims, fences and the store's recovery
           # reads. Gated: each file's score after the tests of #729 (fence.rs
           # 36 of 38 = 0.947, sqlite_store.rs 67 of 71 = 0.944, store.rs 13
           # of 14 = 0.929), minus 5 points, rounded down.
-          - package: vtop-state
+          - leg: vtop-state
+            package: vtop-state
             files: crates/vtop-state/src/store.rs crates/vtop-state/src/fence.rs crates/vtop-state/src/sqlite_store.rs
             gate: >-
               crates/vtop-state/src/store.rs=0.87
               crates/vtop-state/src/fence.rs=0.89
               crates/vtop-state/src/sqlite_store.rs=0.89
     env:
+      LEG: ${{ matrix.leg }}
       PACKAGE: ${{ matrix.package }}
       FILES: ${{ matrix.files }}
       GATE: ${{ matrix.gate }}
-      # A pull request that changes this file runs a gated leg in full, so
-      # the gate is proven on the PR head; a report-only leg only lists its
-      # mutants there (two hours would prove nothing the listing does not).
-      RUN_IN_FULL: ${{ github.event_name != 'pull_request' || matrix.gate != '' }}
+      SHARD: ${{ matrix.shard }}
+      # A pull request that changes this file runs a gated leg in full, and a
+      # shard of a gated file too, so the gate is proven on the PR head; a
+      # report-only leg only lists its mutants there (two hours would prove
+      # nothing the listing does not).
+      RUN_IN_FULL: ${{ github.event_name != 'pull_request' || matrix.gate != '' || matrix.shard != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -420,9 +446,22 @@ jobs:
         env:
           ARGS: ${{ steps.args.outputs.args }}
         run: |
+          shard=""
+          if [ -n "$SHARD" ]; then shard="--shard $SHARD --sharding round-robin"; fi
           # shellcheck disable=SC2086
-          cargo mutants --package "$PACKAGE" $ARGS \
+          cargo mutants --package "$PACKAGE" $ARGS $shard \
             --timeout 300 --no-shuffle | tail -40 || true
+      # The mutants of all the shards together: what the gate over them
+      # compares the outcomes with. No colors, which CARGO_TERM_COLOR would
+      # put into the names.
+      - name: List the mutants of every shard
+        if: env.SHARD != ''
+        env:
+          ARGS: ${{ steps.args.outputs.args }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo mutants --package "$PACKAGE" $ARGS --colors never --list > mutants.out/all-mutants.txt
+          echo "$(wc -l < mutants.out/all-mutants.txt) mutant(s) in all the shards"
       # The script decides, not cargo-mutants' exit code: it refuses a run
       # that is not evidence (no end time, a failed baseline, a gated file
       # with no viable mutant) and names every survivor.
@@ -435,21 +474,52 @@ jobs:
             # shellcheck disable=SC2086
             python3 scripts/mutants-gate.py $GATE_ARGS \
               --outcomes mutants.out/outcomes.json \
-              --title "Mutation testing (gated): $PACKAGE" \
+              --title "Mutation testing (gated): $LEG" \
               --summary "$GITHUB_STEP_SUMMARY"
           else
+            kind="report only"
+            if [ -n "$SHARD" ]; then kind="shard $SHARD, gated with the others"; fi
             python3 scripts/mutants-gate.py --report-only \
               --outcomes mutants.out/outcomes.json \
-              --title "Mutation testing (report only): $PACKAGE" \
+              --title "Mutation testing ($kind): $LEG" \
               --summary "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && env.RUN_IN_FULL == 'true'
         with:
-          name: mutants-${{ matrix.package }}-${{ github.run_id }}
+          name: mutants-${{ matrix.leg }}-${{ github.run_id }}
           path: |
             mutants.out/outcomes.json
+            mutants.out/all-mutants.txt
             mutants.out/missed.txt
             mutants.out/timeout.txt
           if-no-files-found: ignore
           retention-days: 30
+
+  # The gate on file_source.rs, over all its shards: the same threshold on the
+  # same score as when the file was one leg. It runs when another leg failed
+  # too, and refuses when a shard left no finished outcomes or a mutant of the
+  # file was not tested.
+  mutants-file-source:
+    name: mutation (gated) vtop-adapters-file-source
+    needs: mutants
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.mutation) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-vtop-adapters-file-source-*-${{ github.run_id }}
+          path: shards
+      - name: Gate the score over all the shards
+        run: |
+          outcomes=""
+          for f in shards/*/outcomes.json; do outcomes="$outcomes --outcomes $f"; done
+          lists=(shards/*/all-mutants.txt)
+          # shellcheck disable=SC2086
+          python3 scripts/mutants-gate.py $outcomes \
+            --all-mutants "${lists[0]}" \
+            --file-min-score crates/vtop-adapters/src/file_source.rs=0.92 \
+            --title "Mutation testing (gated): vtop-adapters-file-source" \
+            --summary "$GITHUB_STEP_SUMMARY"

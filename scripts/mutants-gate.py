@@ -20,19 +20,30 @@ maintainer's rule on #729 sets thresholds per file (its measured score minus
 the run, as with --expect-file. --min-score, when also given, gates the
 total.
 
+A campaign cut up with cargo-mutants' `--shard k/n` is gated as one run: give
+--outcomes once per shard, and with --all-mutants the list `cargo mutants
+--list` prints for the same files without --shard. Every shard must be
+evidence by itself, and every listed mutant must have been tested exactly
+once, so a shard that is missing, repeated or cut with another n is refused
+and never read as a better score.
+
 Exit codes:
   0  every threshold given is met (or --report-only)
   1  the total is below --min-score, or a file is below its --file-min-score
   2  the run is not evidence: the file is missing or not JSON, the run did
      not finish (no `end_time`), the baseline failed, a mutant has an outcome this script does not classify, there
-     are no viable mutants, or a file named by --expect-file or
-     --file-min-score has none
+     are no viable mutants, a file named by --expect-file or
+     --file-min-score has none, or the mutants tested are not the ones
+     --all-mutants lists
 
 Usage:
   scripts/mutants-gate.py --outcomes mutants.out/outcomes.json --min-score 0.90 \\
       [--expect-file crates/vtop-core/src/replay.rs ...] [--summary FILE]
   scripts/mutants-gate.py --outcomes mutants.out/outcomes.json \\
       --file-min-score crates/vtop-state/src/fence.rs=0.85 [...] [--summary FILE]
+  scripts/mutants-gate.py --outcomes shard-0/outcomes.json --outcomes shard-1/outcomes.json \\
+      --all-mutants all-mutants.txt \\
+      --file-min-score crates/vtop-adapters/src/file_source.rs=0.92 [...] [--summary FILE]
   scripts/mutants-gate.py --outcomes mutants.out/outcomes.json --report-only
 """
 
@@ -102,6 +113,53 @@ def tally(document):
     return files, survivors
 
 
+def load(path):
+    """One outcomes.json, parsed."""
+    try:
+        return json.loads(pathlib.Path(path).read_text())
+    except OSError as error:
+        raise NotEvidence(f"cannot read {path}: {error}") from error
+    except json.JSONDecodeError as error:
+        raise NotEvidence(f"{path} is not JSON: {error}") from error
+
+
+def tally_all(paths):
+    """`tally` over every shard, and how often each mutant was tested."""
+    files, survivors, tested = collections.OrderedDict(), [], collections.Counter()
+    for path in paths:
+        document = load(path)
+        try:
+            shard_files, shard_survivors = tally(document)
+        except NotEvidence as refusal:
+            raise NotEvidence(f"{path}: {refusal}") from None
+        for file, counts in shard_files.items():
+            files.setdefault(file, collections.Counter()).update(counts)
+        survivors.extend(shard_survivors)
+        tested.update(
+            describe(entry["scenario"]["Mutant"]) for entry in document["outcomes"] if entry["scenario"] != "Baseline"
+        )
+    return files, survivors, tested
+
+
+def check_complete(tested, list_path):
+    """Refuse unless each mutant in the list was tested, once, and no other."""
+    try:
+        lines = pathlib.Path(list_path).read_text().splitlines()
+    except OSError as error:
+        raise NotEvidence(f"cannot read {list_path}: {error}") from error
+    listed = collections.Counter(line for line in lines if line)
+    absent = list((listed - tested).elements())
+    if absent:
+        raise NotEvidence(
+            f"{len(absent)} of the {sum(listed.values())} listed mutants have no outcome (is a shard missing?), "
+            f"the first: {absent[0]}"
+        )
+    extra = list((tested - listed).elements())
+    if extra:
+        why = "were tested more than once" if extra[0] in listed else "are not in the list"
+        raise NotEvidence(f"{len(extra)} outcomes {why} of {list_path}, the first: {extra[0]}")
+
+
 def file_score(counts):
     return score(counts["CaughtMutant"], counts["MissedMutant"], counts["Timeout"])
 
@@ -155,7 +213,10 @@ def render(files, survivors, total, threshold, report_only, file_thresholds=None
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--outcomes", default="mutants.out/outcomes.json")
+    parser.add_argument(
+        "--outcomes", action="append", help="once per shard (default: mutants.out/outcomes.json)"
+    )
+    parser.add_argument("--all-mutants", metavar="LIST", help="what `cargo mutants --list` prints without --shard")
     parser.add_argument("--min-score", type=float)
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--expect-file", action="append", default=[])
@@ -163,6 +224,11 @@ def main(argv=None):
     parser.add_argument("--summary", help="append a Markdown report to this file")
     parser.add_argument("--title", default="Mutation testing")
     args = parser.parse_args(argv)
+
+    outcomes = args.outcomes or ["mutants.out/outcomes.json"]
+    if len(outcomes) > 1 and args.all_mutants is None:
+        print("mutants gate: several --outcomes need --all-mutants, or a missing shard would not show")
+        return 2
 
     file_thresholds = collections.OrderedDict()
     for text in args.file_min_score:
@@ -185,13 +251,9 @@ def main(argv=None):
             return 2
 
     try:
-        try:
-            document = json.loads(pathlib.Path(args.outcomes).read_text())
-        except OSError as error:
-            raise NotEvidence(f"cannot read {args.outcomes}: {error}") from error
-        except json.JSONDecodeError as error:
-            raise NotEvidence(f"{args.outcomes} is not JSON: {error}") from error
-        files, survivors = tally(document)
+        files, survivors, tested = tally_all(outcomes)
+        if args.all_mutants is not None:
+            check_complete(tested, args.all_mutants)
         caught = sum(c["CaughtMutant"] for c in files.values())
         missed = sum(c["MissedMutant"] for c in files.values())
         timeout = sum(c["Timeout"] for c in files.values())

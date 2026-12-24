@@ -154,9 +154,11 @@ the tests missed, and fails below `MUTANTS_MIN_SCORE`, set in the job.
 `detect.rs` and `batch.rs` stay in the report-only job.
 
 The nightly workflow mutates the verify, recovery and file-continuity code in
-`vtop-upload`, `vtop-adapters` and `vtop-state`, one job per crate:
+`vtop-upload`, `vtop-adapters` and `vtop-state`: one job each for
+`vtop-upload` and `vtop-state`, and four for `vtop-adapters`, whose files take
+too long for one:
 
-| Leg | Files | Measured (nightly, then this change) | Nightly |
+| Crate | Files | Measured (nightly, then this change) | Nightly |
 |---|---|---|---|
 | `vtop-state` (recovery: claims, fences, the ledger) | `store.rs`, `fence.rs`, `sqlite_store.rs` | 0.786, 0.763, 0.831, then 0.929, 0.947, 0.944 | **gated** at 0.87, 0.89, 0.89 |
 | `vtop-upload` (verify) | `base.rs`, `multipart.rs` | 0.641, 0.708, then 0.982, 1.000 | **gated** at 0.93, 0.95 |
@@ -166,6 +168,16 @@ A gated leg fails the nightly run when any of its files scores below its own
 threshold (`scripts/mutants-gate.py --file-min-score FILE=SCORE`), and lists
 every mutant the tests missed. A pull request that changes the nightly
 workflow runs every gated leg in full.
+
+For `vtop-adapters`, one leg runs `continuity.rs` and `rotated.rs`, and three
+legs run a third of the mutants of `file_source.rs` each (cargo-mutants'
+`--shard k/3 --sharding round-robin`). A shard only reports its score. When
+the legs are done, the job `mutation (gated) vtop-adapters-file-source` puts
+the three outcomes together and gates the file on its score over all of them,
+with the threshold in the table. It refuses unless every mutant that
+`cargo mutants --list` prints for the file was tested exactly once
+(`scripts/mutants-gate.py --all-mutants`), so a missing or unfinished shard
+fails the night.
 
 The `vtop-adapters` mutants still alive after the tests (17 of 626 in the
 last full run, none excluded) are ones no test can tell from the original:
