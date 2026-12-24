@@ -14,6 +14,8 @@ mod kafka_topic_id;
 mod listing;
 mod rotated;
 pub mod syslog_spool_source;
+#[cfg(test)]
+mod test_logs;
 pub mod warn_limit;
 mod write_lease;
 

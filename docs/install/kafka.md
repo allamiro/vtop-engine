@@ -127,14 +127,14 @@ The [kafka recreated topic](https://github.com/allamiro/vtop-engine/blob/main/.g
 workflow runs `vtopctl run` against an Apache Kafka 4.4.0 broker while its
 topic is deleted and created again under the same name
 (`scripts/kafka-recreated-topic.sh`): with the broker out of reach, with a
-producer that writes on, with batches of the old topic under way, with the
-engine stopped, stopped and started again while the broker does not answer,
-killed in the middle of the change, and killed with a second recreation before
-the next start. Each requires every record of the new topic
-in the store, from its first offset. It runs once with the ledger in SQLite and
-a local store and once in PostgreSQL and an S3 server, nightly and on
-dispatch, and on a pull request that changes the workflow, the script or the
-Kafka source. What an operator sees and does is in the
+producer that writes on, with batches of the old topic under way, with a failed
+batch of it still to be read again, with the engine stopped, stopped and started
+again while the broker does not answer, killed in the middle of the change, and
+killed with a second recreation before the next start. Each requires every record
+of the new topic in the store, from its first offset. It runs once with the
+ledger in SQLite and a local store and once in PostgreSQL and an S3 server,
+nightly and on dispatch, and on a pull request that changes the workflow, the
+script or the Kafka source. What an operator sees and does is in the
 [runbook](../operate/runbooks.md#vtopkafkatopicrecreated).
 
 ## A broker that is not Apache Kafka
