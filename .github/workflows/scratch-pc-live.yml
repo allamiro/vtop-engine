@@ -1,0 +1,70 @@
+name: scratch pc live
+on:
+  push:
+    branches: [recreated-live]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  KAFKA_CLUSTER_NAME: vtop-kafka-cluster
+defaults:
+  run:
+    shell: bash
+jobs:
+  live:
+    name: ${{ matrix.code }} the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        code: [with, without, cluster]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - if: matrix.code == 'without'
+        run: |
+          git checkout b32bd8e99d9f8e8ddd81443b3148e72d3088d1d8 -- crates
+          python3 - <<'PY'
+          p = "tests/integration_kafka_to_minio.rs"
+          s = open(p).read()
+          a = "    fn source_replaced(&self, marker: &ProgressMarker) -> bool {\n        self.inner.source_replaced(marker)\n    }\n"
+          assert s.count(a) == 1
+          open(p, "w").write(s.replace(a, ""))
+          PY
+          git diff --stat HEAD
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - if: matrix.code != 'cluster'
+        run: bash scripts/kafka-broker.sh up apache/kafka:4.3.1 plain && bash scripts/kafka-broker.sh seed
+      - if: matrix.code != 'cluster'
+        run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - if: matrix.code == 'cluster'
+        run: |
+          export KAFKA_CLUSTER_NAME=vtop-kafka-cluster
+          image=$(sed -n 's/^      KAFKA_IMAGE: //p' .github/workflows/kafka-cluster.yml)
+          bash scripts/kafka-cluster.sh up "$image" && bash scripts/kafka-cluster.sh seed
+          bash scripts/kafka-cluster.sh client-env | tee -a "$GITHUB_ENV"
+      - name: recreated topics
+        run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored --nocapture --test-threads 3 recreated a_restart_with 2>&1 | tee recreated.log
+      - name: the whole live suite
+        if: always() && matrix.code != 'without'
+        run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+      - name: a leader and a follower restart
+        if: always() && matrix.code == 'cluster'
+        run: cargo test --locked -p vtop-cli --test integration_kafka_cluster -- --ignored --test-threads=1
