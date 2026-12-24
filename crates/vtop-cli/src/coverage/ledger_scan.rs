@@ -8,10 +8,10 @@
 //! each source unit's name once.
 //!
 //! The verdict does not change with it. A unit's generations, its holes and
-//! its unproven stretches depend on that unit's own rows and on their order,
-//! never on another unit's, so the rows are sorted by unit first and by
-//! creation second, and [`audit_unit`] judges one unit after the other. The
-//! functions it replaced are kept in `reference.rs` and compared with it.
+//! its unproven stretches depend on that unit's own rows and on their order.
+//! One fact is shared across Kafka partitions: which topic id their topic and
+//! group read last ([`topics_read_last`]). The rows are sorted by unit first
+//! and by creation second, and [`audit_unit`] judges one unit after the other.
 
 use std::collections::{HashMap, HashSet};
 
@@ -160,18 +160,102 @@ fn topic_id(record: &BatchRecord) -> Option<&str> {
     }
 }
 
+/// For each topic and consumer group, the [`hash128`] of the id the topic has
+/// now, as far as the rows tell: the one the engine began to read last. A topic
+/// id belongs to every partition of the topic, and the new topic can have fewer
+/// of them, or some that are still empty, so the rows of all partitions are
+/// looked at together. `ranges` are sorted by unit and then by creation.
+///
+/// It is not the id of the row created last. A row is created when its batch is
+/// sealed, and one of the old topic can be sealed after the first of the new.
+///
+/// An id begins with its first row. It begins again when brokers that lag have
+/// named another id meanwhile: the engine then reads the topic from its
+/// beginning, so a row starts below what its partition has committed under that
+/// id. A batch sealed late does not, for it goes on from there. A row without
+/// an id does not say which topic exists, and is left out.
+///
+/// What the rows cannot tell, and the wrong topic is taken for the last one:
+///
+/// - A batch sealed late is the first row of its id in any partition. Its topic
+///   is taken for the newer one.
+/// - A batch sealed late holds a failed range that was read again, below one of
+///   the same topic that was archived and has been committed since. It looks
+///   like a new beginning of its topic.
+/// - An id came back after another one, and no partition has a row under it that
+///   starts below what is committed under it: nothing was, or the log now begins
+///   above that. The other topic stays the last one.
+///
+/// A failed range of the topic that exists is then a hole although it will be
+/// read again, and one of the topic that is gone is pending.
+fn topics_read_last<'u>(
+    units: &'u [(Unit, u32)],
+    ranges: &[RowRange],
+) -> HashMap<(&'u str, &'u str), u128> {
+    // Per id: its first row, and the last one it began again with.
+    type Began = (Order, Option<Order>);
+    let mut topics: HashMap<(&str, &str), HashMap<u128, Began>> = HashMap::new();
+    // How far the partition at hand is committed under each id.
+    let mut committed: HashMap<u128, u64> = HashMap::new();
+    let mut partition = None;
+    for row in ranges.iter().filter(|row| row.has_content) {
+        let Unit::Kafka {
+            topic,
+            consumer_group,
+            ..
+        } = &units[row.unit as usize].0
+        else {
+            continue;
+        };
+        if partition.replace(row.unit) != Some(row.unit) {
+            committed.clear();
+        }
+        let through = committed.entry(row.content).or_default();
+        let again = (row.start < *through).then(|| row.order());
+        if row.state == BatchState::SourceCommitted {
+            *through = (*through).max(row.end);
+        }
+        let ids = topics
+            .entry((topic.as_str(), consumer_group.as_str()))
+            .or_default();
+        let (first, last) = ids.entry(row.content).or_insert((row.order(), None));
+        *first = (*first).min(row.order());
+        *last = (*last).max(again);
+    }
+    let read_last = |ids: HashMap<u128, Began>| {
+        let ids = ids.into_iter();
+        ids.max_by_key(|(_, (first, again))| again.unwrap_or(*first))
+            .map(|(id, _)| id)
+    };
+    topics
+        .into_iter()
+        .filter_map(|(topic, ids)| Some((topic, read_last(ids)?)))
+        .collect()
+}
+
 /// Judge each incarnation of a recreated topic's partition by itself, and
 /// where it begins: the offsets of a new topic begin at 0, and a release that
 /// did not start it there went on where it stood in the old one.
+///
+/// Only the topic read last (`current`) can still be read. It can have no
+/// rows for this partition, in which case `current` is None. A failed range of
+/// any other waits for nothing: it is judged as the engine's next start
+/// retires it, also where nothing of that topic was archived.
 fn audit_incarnations(
     unit: &Unit,
     found: BTreeMap<u32, GenerationRows>,
+    current: Option<u32>,
     topic_id: impl Fn(u32) -> Option<String>,
 ) -> Vec<UnitReport> {
     let mut reports: Vec<UnitReport> = Vec::new();
-    for (number, (rows, _)) in found {
+    for (number, (mut rows, _)) in found {
         let begins = rows.iter().map(|row| row.start).min().unwrap_or(0);
         let unit = unit.clone().of_topic_id(topic_id(number));
+        if Some(number) != current {
+            for row in rows.iter_mut().filter(|row| handed_back(row.state)) {
+                row.state = BatchState::Superseded;
+            }
+        }
         let Some(mut report) = audit_unit(unit, rows, &[]) else {
             continue;
         };
@@ -301,10 +385,11 @@ impl RowRanges {
         ranges.sort_unstable_by_key(|range| (range.unit, range.order()));
         stretches.sort_unstable_by_key(|stretch| (stretch.unit, stretch.order));
 
+        let read_last = topics_read_last(&units, &ranges);
         let mut ranges = ranges.into_iter().peekable();
         let mut stretches = stretches.into_iter().peekable();
         let mut reports = Vec::new();
-        for (at, (unit, _)) in units.into_iter().enumerate() {
+        for (at, (unit, _)) in units.iter().enumerate() {
             let at = index(at);
             let mut generation = Generation::default();
             let mut incarnations = Incarnations::default();
@@ -349,15 +434,35 @@ impl RowRanges {
                 let (_, unproven) = found.entry(generation.number).or_default();
                 unproven.push((stretch.start, stretch.end));
             }
-            if !unit.contiguous() && incarnations.ids.len() > 1 {
-                reports.extend(audit_incarnations(&unit, found, |number| {
-                    topic_ids.get(&incarnations.ids[number as usize]).cloned()
-                }));
-                continue;
+            if let Unit::Kafka {
+                topic,
+                consumer_group,
+                ..
+            } = unit
+            {
+                let ids = &incarnations.ids;
+                if !ids.is_empty() {
+                    let last = read_last[&(topic.as_str(), consumer_group.as_str())];
+                    let current = ids.iter().position(|id| *id == last).map(index);
+                    if ids.len() > 1 || current.is_none() {
+                        reports.extend(audit_incarnations(unit, found, current, |number| {
+                            topic_ids.get(&ids[number as usize]).cloned()
+                        }));
+                        continue;
+                    }
+                }
             }
             for (number, (rows, unproven)) in found {
                 let unit = unit.clone().at_generation(number);
-                reports.extend(audit_unit(unit, rows, &unproven));
+                let mut report = audit_unit(unit, rows, &unproven);
+                // Of a topic with one id, named where a range of it failed.
+                if let Some(report) = report.as_mut().filter(|r| !r.failed_holes.is_empty()) {
+                    if let Some(id) = incarnations.ids.first() {
+                        let id = topic_ids.get(id).cloned();
+                        report.unit = report.unit.clone().of_topic_id(id);
+                    }
+                }
+                reports.extend(report);
             }
         }
         reports

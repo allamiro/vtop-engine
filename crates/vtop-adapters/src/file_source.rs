@@ -14469,6 +14469,7 @@ mod tests {
     impl Events {
         /// Record this thread's events until the guard is dropped.
         fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            crate::test_logs::keep_every_line_capturable();
             let events = Self::default();
             let guard = tracing::subscriber::set_default(events.clone());
             (events, guard)
