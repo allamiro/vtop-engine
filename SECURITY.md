@@ -101,7 +101,9 @@ Out of scope:
   shared key, not a public-key signature;
 - findings that need an already-compromised host, or a credential the security
   model treats as trusted (storage credentials, the state-store URL, the
-  manifest MAC key);
+  manifest MAC key). What a writer to the bucket or the database can make VTOP
+  commit, accept or hide is in scope; that it can delete or read what its
+  credential allows is not a finding;
 - a cluster-plane listener that its operator switched to plaintext.
 
 A data loss that needs no attacker is a bug, not a vulnerability. Report it
