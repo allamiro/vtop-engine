@@ -538,6 +538,15 @@ the log:
   and nothing is read again yet. It takes the other id only when that is given
   `answers_needed` times in a row, a minute apart. Look for a broker that has lost
   contact with its controller.
+- `a failed range of ... was to be read again, and its topic was deleted and
+  recreated first` (ERROR): a batch had not been archived when the topic was
+  deleted. The range is lost, and counted in `vtop_source_replay_refused_total`. See
+  the `hole` line below.
+- `a kafka partition with a failed range to read again is not read yet`: a batch
+  failed, and the broker does not say whether the topic is still the one it was read
+  from. The engine asks every 30 seconds and reads the partition once it knows.
+  Nothing is skipped, but the topic's retention goes on. Bring back the brokers, or
+  let the engine's principal describe the topic.
 - no such line within a minute or two: the topic kept its id, so its log was cut
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic

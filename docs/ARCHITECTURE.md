@@ -361,6 +361,14 @@ While running, the partition list changes in ways a restart never sees, and
   again (a duplicate, never a gap). A range of the old topic that is still in
   flight is archived and settles without a source commit; one that failed is
   gone with the topic, and is reported and retired (SUPERSEDED).
+  A failed range is never read again on an id that is up to a minute old: the
+  offsets of the new log would be archived as that range, and the loss would
+  have no name. The engine asks for the id before it reads the range, and once
+  more before it keeps what it read, because the topic can be recreated in
+  between. Only the id the range was read under lets it go on. With another one
+  the range is reported in the same pass. With no answer, no id, or the id of an
+  older topic, the partition is not read (`start_deferred`) and the engine asks
+  again after 30 seconds; other partitions are read.
   Without a topic id (a broker before Kafka 2.8, or one that refuses to say) the
   engine keeps its position, and the records of the new log below it are skipped:
   see [VtopKafkaTopicRecreated](operate/runbooks.md#vtopkafkatopicrecreated).
