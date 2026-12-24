@@ -40,7 +40,7 @@ evidence, and a night that passes says nothing about how often it passes.
 | Load | 5 records per second of 512 bytes, quorum produce, without a stop. Each producer session is a new producer epoch on whichever node holds the lease; when a fault ends a session, the next one starts on the current holder. Every batch is recorded (`produce --history`). |
 | Reads | Every 15 minutes the range is read from the leader's log start to its committed high watermark, and every record it holds is recorded (`verify --dump --from-offset`). |
 | Faults | One every hour from hour 1, cycling through six kinds, none in the last hour: 167 in all, 27 or 28 of each kind. |
-| Sampled | Every 30 s, per node: whether its process is up, its resident memory and open files, which process lifetime it is, its Raft term and role (metadata) or its lease, epoch, log start and offsets (data), the size of its data directory, and a data node's free disk. A metadata node's directory size is recorded and not judged: no limit has been set for it yet. |
+| Sampled | Every 30 s, per node: whether its process is up, its resident memory and open files, which process lifetime it is, its Raft term and role (metadata) or its lease, epoch, log start and offsets (data), the size of its data directory, and a data node's free disk. At the start, every hour and at the end, the cluster is asked for its feature level (`vtopctl meta node-versions`). |
 | At the end | The producer stops, the range is read once more, the followers take the tail, every node is stopped with `SIGTERM`, and every segment of every replica is checked with `vtopctl segment verify` (the active tail is sealed first). |
 
 The rate is low on purpose. The soak is about time and faults, not
@@ -88,6 +88,7 @@ these holds:
 | Recoveries fail one after another | 3 in a row | 2 in a row | `failed_recoveries_abort` |
 | The producer has nothing acknowledged | 1 h | 5 min | `no_ack_abort_s` |
 | The sampler has recorded nothing | 10 min | 4 min | twice `criteria.max_sample_gap_s` |
+| The cluster's feature level is below 11, or it did not say | at the start | at the start | none ([Feature level](#feature-level)) |
 
 A node a fault stopped counts from the end of that fault, and only if it did
 not come back. A node counts as down only while the samples find it down too,
@@ -96,8 +97,8 @@ unrecorded counts from the first sample that found it down. A node is out of
 the replica set while it does not answer, or holds less than the cluster had
 committed one sample earlier (a metadata node: less than the others had
 applied). That catches a replica that runs but gets no replication session. The
-last rule is a fault of the harness, not of the cluster, and its reason says
-so: without samples nothing more can be judged. A profile whose time limits are
+sampler's rule is a fault of the harness, not of the cluster, and its reason
+says so: without samples nothing more can be judged. A profile whose time limits are
 shorter than its longest fault hold and `recovery_timeout_s` together is
 refused, because it would abort a run that is still in time.
 
@@ -106,8 +107,9 @@ The driver then prints `=== SOAK ABORTED EARLY: <reason> ===`, writes
 further fault, and does everything a full run does at its end: the producer
 stops, the range is read once more, every segment is verified, the history is
 checked and the evaluator judges it all. The verdict's first line is the abort,
-the criterion below fails, and the harness exits 1, as for any failed run. The
-nodes are stopped, so nothing is left running; whatever started the harness (a
+and it is never a pass: FAIL (exit 1) when a criterion found a fault, which
+each rule about the cluster does, and NO RESULT (exit 2) when none did, as when
+the sampler stopped. The nodes are stopped, so nothing is left running; whatever started the harness (a
 systemd unit, a rented host) can end with it.
 
 Neither a full disk nor a damaged record keeps a failed run going: the run
@@ -149,7 +151,17 @@ after the dead-node drill.
 
 ## Pass or fail
 
-`cluster_soak_eval.py` decides. A criterion with nothing to judge fails.
+`cluster_soak_eval.py` decides, and gives one of three answers:
+
+| Verdict | Exit | When |
+|---|---|---|
+| PASS | 0 | every criterion was judged and holds |
+| FAIL | 1 | at least one criterion found a fault, however short the run was |
+| NO RESULT | 2 | no fault was found, but at least one criterion could not be judged: too few samples, no sampler, a run that ended early or was stopped, an input missing or unreadable |
+
+Each criterion carries the same answer in `verdict.json` (`result`). Only PASS
+is evidence. NO RESULT means the run has to be repeated, not that the cluster
+is sound.
 
 | Criterion | Pass when |
 |---|---|
@@ -159,14 +171,18 @@ after the dead-node drill.
 | Every planned fault landed and the cluster recovered | all 167, each landed, each recovered |
 | Recovery is within the timeout | the slowest at most 600 s |
 | No unplanned exit | no node exited unless a fault stopped it |
+| The kernel killed nothing for memory | the host's count of such kills (`oom_kill` in `/proc/vmstat`, in every sample) did not move. A node it killed is FAIL, named here and under the unplanned exits; anything else it killed (the producer, a reader, the harness) means the host was too small, NO RESULT |
 | Every replica came back into the set | within the recovery timeout (600 s; the smoke 120 s) of the end of each fault, and in it at the end |
 | **No acknowledged record was lost** | `check_history.py` finds the history valid: every acknowledged record seen at its offset (below the last read's log start, by the reads before it), none twice, none reordered, nothing visible that nobody wrote, nothing an earlier read saw rewritten later, the high watermark never back |
 | The producer kept acknowledging | at least half the offered records acknowledged |
 | The range was read throughout | reads at least half as often as scheduled, no gap over an hour, and the final read |
 | No read found the leader serving what the log forbids | no read stopped on a record served at or above the committed high watermark, offsets going backwards, or the watermark going back mid-read (`verify` gives up before it records such a read, so the driver marks it) |
-| **One leader per epoch** | no fencing epoch led by two data nodes (every `role=leader` the nodes logged, and every sample in which one said it leads), and no Raft term led by two metadata nodes (sampled) |
-| **Bounded memory and disk** | no growth trend in any node's memory or open files, or in a data directory, over the last 80% of the run (the engine soak's fit, [How a trend is judged](SOAK_VALIDATION.md#how-a-trend-is-judged): memory and open files by comparing the peaks of a node's processes, or, with fewer comparable processes than the profile's `trend_min_lifetimes` (default 8), within each process and projected over the longest; the data directory, which outlives a process, across that window, restarts included; growth over both 5% and 32 MiB for memory, 5% and 16 files, 10% and 16 MiB for the data directory), and every node under 2 GiB |
+| **One leader per epoch** | at least one logged leadership, no missing or unreadable data node lifetime log, no fencing epoch led by two data nodes (every `role=leader` the nodes logged, and every sample in which one said it leads), and no Raft term led by two metadata nodes (sampled) |
+| **Bounded memory and disk** | no growth trend in any node's memory or open files, or in a data directory, over the last 80% of the run (the engine soak's fit, [How a trend is judged](SOAK_VALIDATION.md#how-a-trend-is-judged): memory and open files by comparing the peaks of a node's processes, or, with fewer comparable processes than the profile's `trend_min_lifetimes` (default 8), within each process and projected over the longest; the data directory, which outlives a process, across that window, restarts included; growth over both 5% and 32 MiB for memory, 5% and 16 files, 10% and 16 MiB for the data directory), and every node under 2 GiB. The peak memory in the last fifth must also stay within the same growth limits relative to the preceding three fifths |
 | **Bounded data directories** | every data directory stayed under the ceiling its settings and version give (below), 83 MiB here, and had levelled off by the end: the median size of the last 21 hours at most one segment and its producer sidecar, 7 MiB, over that of the 21 hours before |
+| **Bounded metadata directories** | every metadata directory was measured throughout, shows no growth trend (over both 10% and 8 MiB, fitted as the data directory is), and stayed within separate limits of 10.8 MiB for the log and 7.2 MiB for the rest. The peak in the last quarter grew by at most 3 MiB over the preceding quarter ([Metadata limits](#metadata-limits)) |
+| **The epoch moves with the faults only** | the range's fencing epoch grew by at most 4 from each fault to the next and before the first, with at most 0.9 per fault on average over the full plan. The metadata record count grew by at most one per epoch plus eight |
+| The run exercised the fix it is there to try | the cluster itself said it ran at feature level 11 or higher, at the start and at the end ([Feature level](#feature-level)) |
 | **`vtopctl segment verify` clean on every replica** | every segment of all three data nodes verifies |
 
 A data directory holds more than records. Every segment after the first also
@@ -189,6 +205,54 @@ archived run of one, gets the older ceiling.
 An earlier fixed 96 MiB left the sidecars out, and the first soak, on a v0.12
 release, went over it (#727).
 
+### Metadata limits
+
+The first soak's epoch grew by 86,934 over 167 faults, because replicas kept
+taking the range from each other, and every epoch left a record in metadata that
+nothing removed (#727). The limits come from that run and from two three-hour
+runs of the fixed code
+([run](https://github.com/allamiro/vtop-engine/actions/runs/51463385017), 17
+faults each, held as long as in `7d`, every 10 minutes). One used the soak's
+lease settings. The other renewed leases every 20 ms, which put 388,000 commands
+through metadata, more than the 296,000 of a week.
+
+| Limit | `7d` | Fixed code | First soak |
+|---|---|---|---|
+| Epochs from one fault to the next | 4 | at most 1, 9 over 17 faults | 520 on average; about 6 in its first six hours, before it lost a node |
+| Growth of a metadata directory over the last 80% | 10% and 8 MiB | under 2 MiB, a week made from the fast run | not measured; about 23 MiB, calculated |
+| Size of a metadata directory | 18 MiB | 12.6 MiB at most | not measured; over 30 MiB at its end, calculated |
+
+- **Epochs.** A takeover takes one, and one that has to be tried again takes one
+  more. It is judged between faults and not as an average, so that an hour of it
+  in a quiet week fails.
+- **Growth.** The directory rises and falls by one 8 MiB log chunk, about every
+  30 hours at this load. The limit is that chunk.
+- **Size.** Calculated: one chunk, 1 MiB of log that no snapshot has replaced
+  yet, and three snapshots of 2 MiB, plus a fifth. The sampler counts each file once so a log purge between measurements cannot inflate the snapshot size. A failed scan leaves a gap. The `smoke` profile has the
+  same limit, and does not run long enough to come near it.
+
+The first soak's directory sizes are calculated from its epochs: a snapshot of
+87,021 such records was measured at 13.7 MB, about 157 bytes each.
+
+### Feature level
+
+The fix for the first run's metadata growth, folding a range's old epochs into
+one record, is on only from cluster feature level 11. A new cluster starts at
+level 3 and stays there until an operator raises it. The soak raises it with
+`vtopctl meta enable-features` to the level the binaries support, read from
+their source (`binaries.json`), and then asks the cluster what it runs at, at
+the start and at the end. Below 11 the verdict is FAIL, "did not exercise the
+fix", and the run stops at its start. So a release up to v0.12, whose level is
+lower, no longer passes this soak. An archived run from before the level was
+asked for is judged by the level it was raised to: FAIL below 11, otherwise NO
+RESULT.
+
+Level 11 is needed for folding, but it does not make folding happen. Metadata
+folds only epochs more than 1,024 behind the newest, and a healthy week takes
+at most 150 epochs over 167 faults under the average limit. The verdict gives the newest epoch and
+says whether it was past that. Folding itself is covered by tests
+(`crates/vtop-meta/tests/transition_folding.rs`), not by a soak that passes.
+
 The history check is the one #728 built for the live-chaos scenarios, run over
 the whole week. Under retention a read starts at the leader's log start
 (`verify --from-offset`), and the checker reads a reclaimed prefix from the
@@ -204,8 +268,8 @@ namespaces (on Ubuntu 24.04, `sysctl kernel.apparmor_restrict_unprivileged_usern
 
 ```bash
 git fetch --tags origin
-scripts/live-chaos/soak/cluster-soak.sh --release v0.12.0-rc.2 smoke /var/lib/vtop-cluster-soak/smoke-1   # first: about 15 minutes
-scripts/live-chaos/soak/cluster-soak.sh --release v0.12.0-rc.2 7d /var/lib/vtop-cluster-soak/7d-1
+scripts/live-chaos/soak/cluster-soak.sh --release v0.13.0-rc.1 smoke /var/lib/vtop-cluster-soak/smoke-1   # first: about 15 minutes
+scripts/live-chaos/soak/cluster-soak.sh --release v0.13.0-rc.1 7d /var/lib/vtop-cluster-soak/7d-1
 ```
 
 To run binaries built from a checkout instead, build them and leave out
@@ -226,10 +290,15 @@ Kafka-source command. Before anything starts, it asks both binaries' own
 harness newer than the binaries fail in the first second instead of hours in.
 
 Run it under `nohup`, `tmux` or a systemd unit: the run is the driver's
-process. The host needs about 1 GiB of RAM for the tmpfs data directories and
+process. A unit needs `OOMPolicy=continue`. With systemd's default, one node
+that the kernel kills for memory ends the whole unit, and the run with it, before
+anything is judged. With it, the kill is recorded, the node is started again and
+the verdict is FAIL. The host needs about 1 GiB of RAM for the tmpfs data directories and
 the nodes, and a few gigabytes for the history check at the end; the run
 directory grows to a few gigabytes (the history and the logs). The exit status
-is the verdict's: 0 pass, 1 fail, 2 the run could not start.
+is the verdict's: 0 pass, 1 fail, 2 no result (the run could not start, or
+recorded too little to judge). Treat 1 and 2 alike: only 0 lets the next step
+start.
 
 ### Soaking a release
 
@@ -281,12 +350,13 @@ python3 scripts/live-chaos/soak/cluster_soak_eval.py --profile RUN/profile.json 
 | File | What it is |
 |---|---|
 | `profile.json` | the profile the run used |
-| `binaries.json` | what ran: the release's tag and archive SHA-256, or a build's paths; each binary's SHA-256 and version; the harness's commit; the feature level |
+| `binaries.json` | what ran: the release's tag and archive SHA-256, or a build's paths; each binary's SHA-256 and version; the harness's commit; the feature level the cluster is raised to |
 | `release/` | with `--release`: the archive, its bundle and `SHA256SUMS` as downloaded, and the extracted binaries |
-| `events.jsonl` | the run's events: node starts and exits, each fault's start, end and recovery, producer sessions, reads, the end |
+| `events.jsonl` | the run's events: node starts and exits, the feature level the cluster gave at the start, every hour and at the end, each fault's start, end and recovery, producer sessions, reads, the end |
 | `aborted.json` | only when the driver stopped the run early: why, which node, since when |
 | `events-lost.txt`, `events-damaged.txt`, `samples-damaged.txt` | only when there were any: the events that could not be recorded, and how many damaged lines the early-stop check skipped |
-| `samples.jsonl` | the per-node samples, and the records acknowledged by then; a node that is down says since when (`node_down_since`) |
+| `kernel-oom.txt` | only when there is any and the kernel's log could be read (as root, on most hosts): what it logged since the host booted of processes killed for memory, their size included |
+| `samples.jsonl` | the per-node samples, the records acknowledged by then, and how many processes the kernel had killed for memory; a node that is down says since when (`node_down_since`) |
 | `history/produce.jsonl`, `history/reads.jsonl` | the operation history |
 | `history-check.json` | the history checker's summary |
 | `leaders.jsonl` | every leadership a data node logged, with its epoch |
@@ -323,8 +393,11 @@ No release has passed the 7-day soak yet.
   checked for linearizability: the soak records no lease or other
   control-plane operations, only the sampled lease state above, so the
   control-plane checks of the history checker (#728) do not run on it.
-- The trend limits were chosen before any seven-day run existed; the first
-  real run is what tells whether they are right.
+- Folding of old epochs, which a healthy week does not reach
+  ([Feature level](#feature-level)).
+- The trend limits of memory, open files and the data directories were chosen
+  before any seven-day run existed; the first real run is what tells whether
+  they are right.
 - A leak that a restart gives back is not seen: comparing a node's processes
   by their peaks bounds the peak one reaches, and each restart starts it
   again. A node the faults rarely restart has fewer comparable processes than

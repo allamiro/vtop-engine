@@ -38,16 +38,20 @@
 #
 # What the run records, in RUN_DIR:
 #   profile.json      the profile the run used
-#   events.jsonl      run_start, node_start, node_exit, fault_start, fault_end,
-#                     recovered, produce_session, read, soak_aborted,
-#                     producer_stopped, run_end (cluster_soak.py event)
+#   events.jsonl      run_start, node_start, node_exit, feature_level,
+#                     fault_start, fault_end, recovered, produce_session, read,
+#                     soak_aborted, producer_stopped, run_end (cluster_soak.py
+#                     event)
 #   aborted.json      only when the driver stopped the run early, because it
 #                     could no longer pass (cluster_soak.py abort-check): why,
 #                     which node, since when. The end of the run is the same
 #                     (final read, segment verify, history check, verdict),
-#                     and the verdict is a failure that begins with the abort.
+#                     and the verdict begins with the abort and is never a
+#                     pass.
 #   samples.jsonl     every `sample_interval_s`, per node: up, lifetime, memory,
 #                     open files, data directory size, and its gauges
+#   kernel-oom.txt    what the kernel's log says of processes it killed for
+#                     memory since the host booted, if any and if readable
 #   history/          the operation history (#728): every produced batch and
 #                     every read
 #   leaders.jsonl     every `role=leader` a data node logged, with its epoch
@@ -56,7 +60,8 @@
 #   binaries.json     what ran: a release's tag, archive and its SHA-256 (as
 #                     SHA256SUMS lists it), or a build's paths; each binary's
 #                     SHA-256 and --version; this harness's commit; the
-#                     feature level and where it was read
+#                     feature level the cluster is raised to and where it was
+#                     read (what it ran at is in events.jsonl)
 #   history-check.json, verdict.json, verdict.txt: the checker's and the
 #                     evaluator's answers (verdict.json carries binaries.json
 #                     as `soaked`)
@@ -64,7 +69,8 @@
 #
 # The verdict is cluster_soak_eval.py over those files; re-run it over an
 # archived run directory to get the same answer. Exit status: 0 the verdict
-# passed, 1 it failed, 2 the run could not start.
+# passed, 1 it failed, 2 no result: the run could not start, or it recorded too
+# little to say (stopped early with no fault found, too few samples).
 #
 # Needs Linux with unprivileged user, mount and network namespaces (as live-chaos
 # scenarios 05 and 06 do), iptables, gcc (the clock shim), python3, and the
@@ -126,6 +132,7 @@ SOAK_COMMANDS=(
   "VTOPCTL meta range-lease:--config --topic-uuid --range-uuid"
   "VTOPCTL meta init:--config --members"
   "VTOPCTL meta enable-features:--config --level"
+  "VTOPCTL meta node-versions:--config"
   "VTOPCTL meta create-topic:--config --name --topic-uuid --root-range-uuid"
   "VTOPCTL meta register-node:--config --node-uuid --addr"
   "VTOPCTL segment verify:--require"
@@ -185,6 +192,73 @@ feature_level_of() {
   sed -n 's/^pub const SUPPORTED_FEATURE_LEVEL: u32 = \([0-9][0-9]*\);.*/\1/p' <<< "$source"
 }
 
+# --- the outer half: run the soak in its namespace, then judge it --------------
+# run_inner <command...>: run it to its end, also when this shell is told to
+# stop. STOPPED names the signal; the command gets SIGTERM, and SIGKILL if it is
+# still there after 20 s.
+INNER="" STOPPED="" KILLER=""
+stop_inner() {
+  [[ -z "$STOPPED" ]] || return 0
+  STOPPED="$1"
+  [[ -n "$INNER" ]] || return 0
+  kill -TERM "$INNER" 2> /dev/null || true
+  { sleep 20; kill -KILL "$INNER"; } > /dev/null 2>&1 &
+  KILLER=$!
+}
+run_inner() {
+  local code
+  trap 'stop_inner SIGTERM' TERM
+  trap 'stop_inner SIGINT' INT
+  "$@" &
+  INNER=$!
+  while :; do
+    code=0
+    wait "$INNER" || code=$?
+    # A signal ends `wait` as well; the run has ended when its process has.
+    kill -0 "$INNER" 2> /dev/null || break
+  done
+  [[ -z "$KILLER" ]] || kill "$KILLER" 2> /dev/null || true
+  return "$code"
+}
+
+# kill_leftovers: SIGKILL what the run started and did not stop itself, because
+# its driver was killed: nodes, the producer, the sampler. All of them, and
+# nothing else, have VTOP_SOAK_RUN in their environment.
+kill_leftovers() {
+  local environ pid try found
+  for try in 1 2 3 4 5; do
+    found=false
+    for environ in /proc/[0-9]*/environ; do
+      grep -qzxF -- "VTOP_SOAK_RUN=$RUN_DIR" "$environ" 2> /dev/null || continue
+      pid="${environ#/proc/}" pid="${pid%/environ}"
+      kill -KILL "$pid" 2> /dev/null || continue
+      found=true
+    done
+    [[ "$found" == true ]] || return 0
+    [[ "$try" != 1 ]] || log "the driver left processes of the run behind; killed them"
+    sleep 0.5
+  done
+}
+
+# judge: the evaluator's verdict, in verdict.txt and as the status: 0 PASS, 1
+# FAIL, 2 NO RESULT. An evaluator that was killed or said nothing is no result,
+# and a disk with no room for verdict.txt does not change the answer.
+judge() {
+  local said code try
+  for try in 1 2; do
+    code=0
+    said="$(python3 "$SOAK_DIR/cluster_soak_eval.py" --profile "$RUN_DIR/profile.json" --run-dir "$RUN_DIR")" || code=$?
+    # Killed, by the signal that stopped this harness too: once more.
+    (( code > 128 && try == 1 )) || break
+  done
+  if ! [[ "$code" =~ ^[012]$ ]] || ! grep -q "^cluster soak verdict" <<< "$said"; then
+    said="cluster soak verdict: NO RESULT: the evaluator did not finish (exit $code)${said:+$'\n'$said}"
+    code=2
+  fi
+  { echo "$said" > "$RUN_DIR/verdict.txt"; } 2> /dev/null || log "WARNING: no room to write verdict.txt" >&2
+  return "$code"
+}
+
 if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
   parse_soak_args "$@" || exit 2
   # The outer half: check what can be checked before the namespace, run the
@@ -196,7 +270,7 @@ if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
     || { echo "$RUN_DIR already holds a run; give each run its own directory" >&2; exit 2; }
   record=()
   if [[ -n "$RELEASE" ]]; then
-    require_command gh "Install the GitHub CLI and sign in (or set GH_TOKEN); --release downloads with it."
+    (require_command gh "Install the GitHub CLI and sign in (or set GH_TOKEN); --release downloads with it.") || exit 2
     FEATURE_LEVEL="$(feature_level_of "$RELEASE")" && [[ -n "$FEATURE_LEVEL" ]] \
       || { echo "cannot read SUPPORTED_FEATURE_LEVEL at $RELEASE: is the tag in this clone (git fetch --tags)?" >&2; exit 2; }
     fetch_soak_release "$RELEASE" "$RUN_DIR" \
@@ -212,39 +286,52 @@ if [[ "${VTOP_SOAK_INNER:-0}" != "1" ]]; then
       || { echo "cannot read this checkout's SUPPORTED_FEATURE_LEVEL" >&2; exit 2; }
     record=(--feature-level-source "working tree:crates/vtop-meta/src/command.rs")
   fi
-  require_binaries
+  # A subshell each: what is missing ends the shell with 1, and that is FAIL here.
+  (require_binaries) || exit 2
   require_soak_commands || { echo "the binaries cannot run this harness; nothing was run" >&2; exit 2; }
   "${SOAK_PY[@]}" binaries "$RUN_DIR/binaries.json" --vtop-node "$VTOP_NODE" --vtopctl "$VTOPCTL" \
     --feature-level "$FEATURE_LEVEL" "${record[@]}" || exit 2
-  require_network_namespace
-  WORKDIR="$RUN_DIR" require_mount_namespace
-  require_command gcc "Install GCC; the clock step builds scenario 07's shim."
+  (require_network_namespace) || exit 2
+  (WORKDIR="$RUN_DIR" require_mount_namespace) || exit 2
+  (require_command gcc "Install GCC; the clock step builds scenario 07's shim.") || exit 2
   code=0
-  unshare -Urnm env VTOP_SOAK_INNER=1 CHAOS_VTOP_NODE="$VTOP_NODE" CHAOS_VTOPCTL="$VTOPCTL" \
+  run_inner unshare -Urnm env VTOP_SOAK_INNER=1 VTOP_SOAK_RUN="$RUN_DIR" CHAOS_VTOP_NODE="$VTOP_NODE" CHAOS_VTOPCTL="$VTOPCTL" \
     CHAOS_SOAK_FEATURE_LEVEL="$FEATURE_LEVEL" bash "$0" "$PROFILE_ARG" "$RUN_DIR" || code=$?
-  log "the soak's driver exited with status $code; judging what it recorded"
+  log "the soak's driver exited with status $code${STOPPED:+ after $STOPPED}; judging what it recorded"
+  kill_leftovers
+  if [[ -n "$STOPPED" ]]; then
+    "${SOAK_PY[@]}" event "$RUN_DIR" soak_aborted 'rule="stopped"' harness_fault=true \
+      "reason=\"the harness was stopped from outside ($STOPPED)\"" || true
+  fi
+  # What the kernel says of a process it killed for memory: which, and how big.
+  # Its log is often closed to all but root, and samples.jsonl counts them too.
+  oom="$(dmesg 2> /dev/null | grep -iE 'oom-kill|out of memory|killed process' || true)"
+  [[ -z "$oom" ]] || { echo "$oom" > "$RUN_DIR/kernel-oom.txt"; } 2> /dev/null || true
   # From the logs, which outlive the run's namespace, so a run that ended
   # early is judged on the leaderships it did log.
   if [[ -d "$RUN_DIR/work/logs" ]]; then
-    "${SOAK_PY[@]}" leaders "$RUN_DIR/work/logs" > "$RUN_DIR/leaders.jsonl" || true
+    # A partial list can hide a second leader between two samples.
+    if ! "${SOAK_PY[@]}" leaders "$RUN_DIR/work/logs" > "$RUN_DIR/leaders.jsonl.partial" \
+        || ! mv "$RUN_DIR/leaders.jsonl.partial" "$RUN_DIR/leaders.jsonl"; then
+      log "could not collect all leaderships from the data node logs" >&2
+      rm -f "$RUN_DIR/leaders.jsonl" || true
+    fi
   fi
+  # Judged once before the history check and once with it: after a week the check
+  # takes minutes and gigabytes, and whoever stopped the run may not wait for it.
+  judge || true
   histories=("$RUN_DIR"/history/*.jsonl)
   if [[ -e "${histories[0]}" ]]; then
     python3 "$SCRIPT_DIR/history/check_history.py" "${histories[@]}" \
       > "$RUN_DIR/history-check.json" 2> "$RUN_DIR/history-check.stderr" || true
   fi
   verdict=0
-  python3 "$SOAK_DIR/cluster_soak_eval.py" --profile "$RUN_DIR/profile.json" --run-dir "$RUN_DIR" \
-    > "$RUN_DIR/verdict.txt" || verdict=$?
-  cat "$RUN_DIR/verdict.txt"
+  judge || verdict=$?
+  cat "$RUN_DIR/verdict.txt" || true
   # The trap would print PASS or FAILED for the outer shell; the verdict is
   # what this run says.
   trap - EXIT
-  case "$verdict" in
-    0) exit 0 ;;
-    1) exit 1 ;;
-    *) exit 2 ;;
-  esac
+  exit "$verdict"
 fi
 
 # --- inside the user, mount and network namespace ------------------------------
@@ -416,16 +503,44 @@ start_node_named() { # <name> [env assignments...]
   esac
 }
 
-# stop_node_named <name> <signal> — stop it on purpose and wait for it to go.
+# node_gone <pid>: whether the process has exited.
+node_gone() { ! kill -0 "$1" 2> /dev/null || [[ "$(ps -o stat= -p "$1" 2> /dev/null)" == Z* ]]; }
+
+# oom_kills — the processes this host's kernel has killed for memory since it
+# booted, nothing when it does not say.
+oom_kills() {
+  local key value
+  while read -r key value; do
+    [[ "$key" != oom_kill ]] || echo "$value"
+  done 2> /dev/null < "${1:-/proc/vmstat}" || true
+}
+OOM_KILLS="$(oom_kills)" OOM_SEEN_AT=-60
+# note_memory_kills: sets OOM to true while the kernel killed something for memory
+# within the last minute. It counts a kill before the process is gone.
+note_memory_kills() {
+  local killed
+  killed="$(oom_kills)"
+  if [[ "$killed" != "$OOM_KILLS" ]]; then OOM_KILLS="$killed" OOM_SEEN_AT=$SECONDS; fi
+  OOM=true
+  (( SECONDS - OOM_SEEN_AT < 60 )) || OOM=false
+}
+unplanned_exit() { # <name> <pid>
+  event node_exit "node=$1" "pid=$2" planned=false "oom=$OOM"
+  log "UNPLANNED: $1 (pid $2) exited$([[ "$OOM" == false ]] || echo ", within a minute of a kill for memory")"
+}
+
+# stop_node_named <name> <signal> — stop it on purpose and wait for it to go. One
+# that had already gone by itself is no planned exit.
 stop_node_named() {
   local name="$1" signal="$2" pid deadline=$((SECONDS + STOP_TIMEOUT_SECONDS))
   pid="$(node_pid "$name")"
   touch "$WORKDIR/nodes/$name.down"
   rm -f "$WORKDIR/nodes/$name.pid"
   [[ -n "$pid" ]] || return 0
+  if node_gone "$pid"; then note_memory_kills; unplanned_exit "$name" "$pid"; return 0; fi
   kill "-$signal" "$pid" 2> /dev/null || true
   kill -CONT "$pid" 2> /dev/null || true
-  while kill -0 "$pid" 2> /dev/null && [[ "$(ps -o stat= -p "$pid" 2> /dev/null)" != Z* ]]; do
+  until node_gone "$pid"; do
     if (( SECONDS >= deadline )); then kill -9 "$pid" 2> /dev/null || true; fi
     sleep 0.1
   done
@@ -440,14 +555,14 @@ ALL_NODES=(meta-1 meta-2 meta-3 data-1 data-2 data-3)
 # waits, and with it the check that the run can still pass.
 watch_nodes() {
   local name pid retry
+  note_memory_kills
   for name in "${ALL_NODES[@]}"; do
     [[ -e "$WORKDIR/nodes/$name.down" ]] && continue
     pid="$(node_pid "$name")"
     if [[ -n "$pid" ]]; then
-      kill -0 "$pid" 2> /dev/null && [[ "$(ps -o stat= -p "$pid" 2> /dev/null)" != Z* ]] && continue
+      node_gone "$pid" || continue
       rm -f "$WORKDIR/nodes/$name.pid"
-      event node_exit "node=$name" "pid=$pid" planned=false
-      log "UNPLANNED: $name (pid $pid) exited; starting it again"
+      unplanned_exit "$name" "$pid"
     fi
     retry="$(cat "$WORKDIR/nodes/$name.retry" 2> /dev/null || echo 0)"
     (( SECONDS >= retry )) || continue
@@ -523,6 +638,38 @@ current_lease() {
     return 0
   done
   return 1
+}
+# record_feature_level <when> (start, hourly, end): the level the cluster says it is at, as the event
+# `feature_level`, null when no metadata node answered within a minute. The raise
+# asked for is in binaries.json; this is what the cluster ran at.
+record_feature_level() {
+  local id level deadline=$((SECONDS + 60))
+  while :; do
+    for id in 1 2 3; do
+      level="$(timeout --kill-after=2 "$LEASE_READ_TIMEOUT" \
+        "$VTOPCTL" --json meta node-versions --config "$(emit_admin_config "$id")" 2> /dev/null \
+        | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["feature_level"]))' 2> /dev/null)" || continue
+      event feature_level "when=\"$1\"" "level=$level"
+      return 0
+    done
+    (( SECONDS < deadline )) || break
+    sleep 2
+  done
+  event feature_level "when=\"$1\"" level=null
+}
+# Check between the start and end as well. A low level at any point fails
+# the run even if a later check reports the expected level.
+LEVEL_INTERVAL=$((DURATION / 6 < 3600 ? DURATION / 6 : 3600))
+level_loop() {
+  local next
+  while :; do
+    next=$((SECONDS + LEVEL_INTERVAL))
+    while (( SECONDS < next )); do
+      [[ ! -e "$RUN_DIR/stop-sampler" ]] || return 0
+      sleep 1
+    done
+    record_feature_level hourly
+  done
 }
 range_leader() { # echoes the data node ordinal holding the range
   local holder epoch
@@ -767,7 +914,7 @@ await_recovery() {
   done
   why="no acknowledgement within ${RECOVERY_TIMEOUT} s of the fault's end"
   [[ "$SOAK_ABORTED" == false ]] || why="the run was aborted while it waited"
-  event recovered "id=$1" ok=false "recovery_s=$((SECONDS - started))" \
+  event recovered "id=$1" ok=false "recovery_s=$((SECONDS - started))" "aborted=$SOAK_ABORTED" \
     "detail=\"$why${down:+; down:$down}\""
   return 1
 }
@@ -816,11 +963,30 @@ for n in 1 2 3; do
 done
 FIRST="$(await_range_leader)" || fail "no candidate took the range"
 log "metadata leader $META_LEADER; range leader data-$FIRST"
+record_feature_level start
+
+# sampler_loop: the sampler, started again when it ends before the run does. The
+# verdict allows the gap (criteria.max_sample_gap_s); a week without samples it
+# does not.
+sampler_loop() {
+  local pid
+  while [[ ! -e "$RUN_DIR/stop-sampler" ]]; do
+    "${SOAK_PY[@]}" sampler "$RUN_DIR" "$WORKDIR" "$SAMPLE_INTERVAL" 2>> "$WORKDIR/logs/sampler.log" &
+    pid=$!
+    echo "$pid" >> "$WORKDIR/pids"
+    wait "$pid" || true
+    [[ ! -e "$RUN_DIR/stop-sampler" ]] || break
+    event sampler_stopped
+    sleep 1
+  done
+}
 
 # The load starts now. The fault plan's times count from the run's start,
 # bring-up included.
 event load_start
-"${SOAK_PY[@]}" sampler "$RUN_DIR" "$WORKDIR" "$SAMPLE_INTERVAL" 2> "$WORKDIR/logs/sampler.log" &
+sampler_loop &
+echo $! >> "$WORKDIR/pids"
+level_loop &
 echo $! >> "$WORKDIR/pids"
 producer_loop &
 PRODUCER_LOOP_PID=$!
@@ -904,6 +1070,7 @@ for (( attempt = 0; attempt < attempts && SECONDS < deadline; attempt++ )); do
   sleep 5
 done
 event final_read "ok=$final_ok"
+record_feature_level end
 
 # Let the followers take the tail before they stop.
 leader="$(range_leader 2> /dev/null || echo)"

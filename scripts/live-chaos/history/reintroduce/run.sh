@@ -236,7 +236,7 @@ for ((i = 1; i <= RUNS; i++)); do
     code=0
     CHAOS_KEEP=1 CHAOS_WORKDIR="$wd" CHAOS_PROFILE=debug \
       CHAOS_VTOP_NODE="$NODE_BIN" CHAOS_VTOPCTL="$CTL_BIN" CHAOS_611_SEED="$seed" \
-      CHAOS_38_SEED="$seed" CHAOS_38_RIVAL=1 \
+      CHAOS_611_FORMAT=v2 CHAOS_38_SEED="$seed" CHAOS_38_RIVAL=1 \
       bash "$CHAOS/scenarios/$scenario.sh" > "$OUT/run-$i-$scenario.log" 2>&1 || code=$?
     read -r data control kinds <<< "$(judge "$wd")"
     log "run $i $scenario seed=$seed: scenario exit $code, data history $data, control history $control, violations $kinds ($((SECONDS - started))s)"

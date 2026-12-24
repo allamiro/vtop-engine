@@ -10,8 +10,10 @@ import copy
 import io
 import json
 import math
+import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -20,12 +22,26 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cluster_soak as cs  # noqa: E402
 import cluster_soak_eval as ce  # noqa: E402
 
 NODES = ("meta-1", "meta-2", "meta-3", "data-1", "data-2", "data-3")
+
+
+def epoch_times(profile):
+    """When a clean run's epoch moves: at each fault that takes the range from its
+    leader, by the targets cluster-soak.sh picks in turn. Five of the seven faults
+    of a smoke, as every run of a fixed build recorded, and 80 of a week's 167."""
+    seen, times = {}, []
+    for fault in cs.build_plan(profile):
+        turn = seen[fault.kind] = seen.get(fault.kind, -1) + 1
+        if {"range_leader_kill": True, "meta_leader_kill": False, "partition": turn % 3 == 0, "pause": turn % 2 == 0,
+                "disk_full": turn % 2 == 1, "clock_step": turn % 2 == 0}[fault.kind]:
+            times.append(fault.at_s + 2)
+    return times
 
 
 def healthy_run(profile):
@@ -46,9 +62,11 @@ def healthy_run(profile):
     for name, since, until in stops:
         node_events += [{"elapsed_s": since, "kind": "node_exit", "node": name, "planned": True},
                         {"elapsed_s": until, "kind": "node_start", "node": name}]
+    moved = epoch_times(profile)
     t = 0.0
     while t <= duration:
         nodes = {}
+        epoch = 1.0 + sum(at <= t for at in moved)
         for name in NODES:
             kind = name.split("-")[0]
             if any(stopped == name and since <= t < until for stopped, since, until in stops):
@@ -64,21 +82,30 @@ def healthy_run(profile):
                 "metrics": {},
             }
             if kind == "meta":
-                entry["metrics"] = {"vtop_meta_raft_term": 3.0, "vtop_meta_raft_last_applied_index": 10.0 + t}
+                entry["data_dir_bytes"] = 1_000_000 + wobble
+                entry["log_bytes"] = 600_000 + wobble
+                entry["metrics"] = {"vtop_meta_raft_term": 3.0, "vtop_meta_raft_last_applied_index": 10.0 + t,
+                                    "vtop_meta_state_records": 14 + epoch}
                 if name == "meta-1":
                     entry["metrics"]["raft_leader"] = True
             else:
                 entry["data_dir_bytes"] = 2_000_000 + wobble
                 entry["metrics"] = {
                     "vtop_broker_candidate_leading": 1.0 if name == "data-1" else 0.0,
-                    "vtop_broker_held_fencing_epoch": 1.0,
+                    "vtop_broker_held_fencing_epoch": epoch,
                     "vtop_broker_local_committed_offset": float(int(t) * profile["rate_records_per_s"]),
                     "vtop_broker_cluster_committed_offset": float(int(t) * profile["rate_records_per_s"]),
                 }
             nodes[name] = entry
-        samples.append({"elapsed_s": t, "acked": int(t) * profile["rate_records_per_s"], "nodes": nodes})
+        # The host's kernel had killed three processes for memory before the run.
+        samples.append({"elapsed_s": t, "acked": int(t) * profile["rate_records_per_s"], "oom_kills": 3, "nodes": nodes})
         t += interval
-    events = [{"elapsed_s": 0.0, "kind": "run_start"}, {"elapsed_s": 1.0, "kind": "load_start"}, *node_events]
+    events = [
+        {"elapsed_s": 0.0, "kind": "run_start"},
+        {"elapsed_s": 0.9, "kind": "feature_level", "when": "start", "level": cs.FOLDING_FEATURE_LEVEL},
+        {"elapsed_s": 1.0, "kind": "load_start"},
+        *node_events,
+    ]
     for fault in cs.build_plan(profile):
         events += [
             {"elapsed_s": fault.at_s, "kind": "fault_start", "id": fault.id, "fault": fault.kind},
@@ -91,8 +118,11 @@ def healthy_run(profile):
         events.append({"elapsed_s": t + 2, "kind": "read", "ok": True})
         t += profile["read_interval_s"]
     events += [
+        *({"elapsed_s": float(at), "kind": "feature_level", "when": "hourly", "level": cs.FOLDING_FEATURE_LEVEL}
+          for at in range(cs.level_interval_s(profile), duration, cs.level_interval_s(profile))),
         {"elapsed_s": duration - 5.0, "kind": "producer_stopped"},
         {"elapsed_s": duration - 4.0, "kind": "final_read", "ok": True},
+        {"elapsed_s": duration - 3.0, "kind": "feature_level", "when": "end", "level": cs.FOLDING_FEATURE_LEVEL},
         {"elapsed_s": float(duration), "kind": "run_end"},
     ]
     leaders = [{"node": "data-1", "lifetime": 1, "epoch": 1, "log": "data-candidate-1-1.log", "line": 9}]
@@ -113,6 +143,37 @@ def verdict(profile, run):
 
 def failed(result):
     return {c["id"] for c in result["criteria"] if not c["passed"]}
+
+
+def interpolate(table, x):
+    """The value at `x` on straight lines through `table`, sorted by x."""
+    for (x0, y0), (x1, y1) in zip(table, table[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return table[-1][1]
+
+
+# The range's fencing epoch in the first seven-day run, by hour, as recorded in
+# its samples (#727, 2026-12-22). Its data node was lost in hour 11.
+FIRST_RUN_EPOCHS = [(0, 1), (6, 39), (11, 47), (12, 414), (24, 5_585), (60, 25_924), (108, 53_074), (168, 86_935)]
+
+
+# Metadata commands a second at the soak's lease settings (run 51463385017).
+META_COMMANDS_PER_S = 0.489
+
+
+def meta_directory(t, epochs, rate=META_COMMANDS_PER_S):
+    """A metadata directory's log and the rest of it after `t` seconds, as run 51463385017 showed
+    it: a log of 155 bytes a command in chunks of 8 MiB, the full one removed
+    once a snapshot replaced it, and two snapshots, taken every 5,000 commands,
+    of 30 bytes for each of the last 65,536 commands. An epoch's record that
+    nothing folds adds 157 bytes to each."""
+    commands, chunk = rate * t, 8 * 2**20
+    log = commands * 155
+    log = log if log < chunk else log % chunk + 6_000 * 155
+    taken = commands // 5_000
+    snapshots = 2 * (30 * min(taken * 5_000, 65_536) + 157 * epochs) if taken else 0
+    return log, snapshots
 
 
 class Profiles(unittest.TestCase):
@@ -213,6 +274,12 @@ class Evaluator(unittest.TestCase):
                 node.pop("metrics", None)
         self.assertIn("samples", failed(verdict(self.profile, self.run)))
 
+    def test_samples_cannot_replace_the_leadership_log(self):
+        self.run["leaders"] = []
+        self.assertEqual(verdict(self.profile, self.run)["result"], "NO RESULT")
+        self.run["samples"][40]["nodes"]["data-2"]["metrics"]["vtop_broker_candidate_leading"] = 1.0
+        self.assertEqual(verdict(self.profile, self.run)["result"], "FAIL")
+
     def test_two_data_nodes_leading_one_epoch_fails(self):
         self.run["leaders"].append({"node": "data-3", "lifetime": 2, "epoch": 1, "log": "x", "line": 1})
         self.assertEqual(failed(verdict(self.profile, self.run)), {"one_range_leader_per_epoch"})
@@ -303,9 +370,21 @@ class Evaluator(unittest.TestCase):
         self.run["history"]["acknowledged_records"] = 10
         self.assertEqual(failed(verdict(self.profile, self.run)), {"progress"})
 
-    def test_a_run_that_ended_early_fails(self):
+    def test_a_run_that_ended_early_is_no_result(self):
         self.run["events"] = [e for e in self.run["events"] if e["kind"] != "run_end"]
-        self.assertIn("run_completed", failed(verdict(self.profile, self.run)))
+        result = verdict(self.profile, self.run)
+        self.assertEqual((failed(result), result["result"]), ({"run_completed"}, "NO RESULT"))
+
+    def test_a_run_nobody_sampled_is_no_result(self):
+        self.run["samples"] = []
+        result = verdict(self.profile, self.run)
+        self.assertEqual((result["result"], result["passed"]), ("NO RESULT", False))
+        self.assertNotIn("FAIL", {c["result"] for c in result["criteria"]})
+
+    def test_a_fault_found_outweighs_what_could_not_be_judged(self):
+        self.run["events"] = [e for e in self.run["events"] if e["kind"] != "run_end"]
+        self.run["finals"]["replicas"]["data-2"]["failed"] = ["00000000000000000040.segment"]
+        self.assertEqual(verdict(self.profile, self.run)["result"], "FAIL")
 
     def test_a_run_directory_is_judged_from_its_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -322,8 +401,10 @@ class Evaluator(unittest.TestCase):
             self.assertEqual(set(saved["inputs"]), {"samples.jsonl", "events.jsonl", "leaders.jsonl",
                                                     "finals.json", "history-check.json"})
             (run_dir / "events.jsonl").write_text("not json\n")
-            with contextlib.redirect_stderr(io.StringIO()):
+            out = io.StringIO()
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(out):
                 self.assertEqual(ce.main(["--profile", "smoke", "--run-dir", str(run_dir)]), 2)
+            self.assertIn("NO RESULT", out.getvalue())
 
 
 MiB = 2**20
@@ -578,8 +659,8 @@ class TrendsAcrossProcesses(unittest.TestCase):
 
 
 def shell_function(script, name):
-    """The text of `name() { ... }` in the shell script (it ends at a line that is just `}`)."""
-    found = re.search(r"^%s\(\) \{\n.*?^\}\n" % re.escape(name), script, re.S | re.M)
+    """The text of `name() { ... }` in the shell script, on one line or to a line that is just `}`."""
+    found = re.search(r"^%s\(\) \{(?:[^\n]*\}\n|[^\n]*\n.*?^\}\n)" % re.escape(name), script, re.S | re.M)
     assert found, name
     return found.group(0)
 
@@ -792,7 +873,7 @@ def harness_functions(*names):
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
 class MetadataDirectories(unittest.TestCase):
-    """The metadata nodes' data directories are sampled, not judged (#727)."""
+    """The metadata nodes' data directories are sampled and judged (#727)."""
 
     def test_the_harness_samples_every_metadata_directory(self):
         script = HARNESS.read_text()
@@ -806,30 +887,174 @@ class MetadataDirectories(unittest.TestCase):
         for n in (1, 2, 3):
             self.assertEqual(layout[f"meta-{n}"]["data_dir"], f"$WORKDIR/meta-{n}")
 
+    def test_compaction_cannot_turn_a_log_chunk_into_snapshot_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "origin").write_text("0")
+            data = root / "meta"
+            data.mkdir()
+            chunk = data / "old.vmlog"
+            chunk.write_bytes(b"x" * 65536)
+            layout = {"meta-1": {"kind": "meta", "metrics": "unused", "data_dir": str(data)}}
+            stat = os.lstat
+
+            def compact(path):
+                result = stat(path)
+                if Path(path) == chunk:
+                    chunk.unlink()
+                return result
+
+            with patch.object(cs.os, "lstat", compact):
+                node = cs.sample_once(root, root, layout)["nodes"]["meta-1"]
+            self.assertGreater(node["log_bytes"], 0)
+            self.assertEqual(node["data_dir_bytes"], node["log_bytes"])
+
+    def test_unreadable_directory_is_a_gap_in_both_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "origin").write_text("0")
+            layout = {"meta-1": {"kind": "meta", "metrics": "unused", "data_dir": str(root)}}
+            with patch.object(cs.os, "scandir", side_effect=PermissionError):
+                node = cs.sample_once(root, root, layout)["nodes"]["meta-1"]
+            self.assertIsNone(node["data_dir_bytes"])
+            self.assertIsNone(node["log_bytes"])
+
     def test_a_sample_records_a_metadata_directory_even_while_the_node_is_down(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "origin").write_text("0")
             data = tmp / "meta-1"
             data.mkdir()
-            (data / "chunk").write_bytes(b"x" * 65536)
+            (data / "log-0000.vmlog").write_bytes(b"x" * 65536)
+            (data / "snapshots").mkdir()
+            (data / "snapshots" / "snap-1").write_bytes(b"x" * 131072)
             layout = {
                 "meta-1": {"kind": "meta", "metrics": "127.0.0.1:1", "data_dir": str(data)},
                 "meta-2": {"kind": "meta", "metrics": "127.0.0.1:1", "data_dir": str(tmp / "none")},
             }
             row = cs.sample_once(tmp, tmp, layout)
-            self.assertGreaterEqual(row["nodes"]["meta-1"]["data_dir_bytes"], 65536)
+            # The snapshots count, and the log is known on its own.
+            self.assertGreaterEqual(row["nodes"]["meta-1"]["data_dir_bytes"], 65536 + 131072)
+            self.assertGreaterEqual(row["nodes"]["meta-1"]["log_bytes"], 65536)
+            self.assertLess(row["nodes"]["meta-1"]["log_bytes"], 131072)
             self.assertIsNone(row["nodes"]["meta-2"]["data_dir_bytes"])
             written = json.loads((tmp / "samples.jsonl").read_text())
             self.assertEqual(written["nodes"], row["nodes"])
 
-    def test_a_metadata_directory_is_not_judged(self):
-        profile = cs.load("7d")
-        run = healthy_run(profile)
-        for n, sample in enumerate(run["samples"]):
+    @classmethod
+    def setUpClass(cls):
+        cls.week = healthy_run(cs.load("7d"))
+
+    def judged(self, size_at):
+        """The week's verdict with metadata directories of `size_at(t)`: the bytes
+        of the log and of the rest."""
+        for sample in self.week["samples"]:
+            log, rest = size_at(sample["elapsed_s"])
             for name in ("meta-1", "meta-2", "meta-3"):
-                sample["nodes"][name]["data_dir_bytes"] = 1_000_000 * (n + 1)
-        self.assertEqual(failed(verdict(profile, run)), set())
+                sample["nodes"][name].update(log_bytes=int(log), data_dir_bytes=int(log + rest))
+        result = verdict(cs.load("7d"), self.week)
+        return failed(result), result["result"]
+
+    def test_a_healthy_weeks_directories_pass(self):
+        # The epochs of one a fault, at several speeds of the load.
+        for rate in (0.4, META_COMMANDS_PER_S, 0.6):
+            self.assertEqual(self.judged(lambda t, rate=rate: meta_directory(t, t / 7560, rate)), (set(), "PASS"), rate)
+
+    def test_the_model_is_the_measured_run(self):
+        # The fast run: 388,000 commands, a peak of 12.6 MiB, 1.88 MiB a snapshot.
+        peak = max(sum(meta_directory(t, 10)) for t in range(0, 7 * 86400, 600)) / 2**20
+        self.assertAlmostEqual(peak, 12.6, delta=0.3)
+        self.assertGreater(cs.META_DIR_CEILING / 2**20, peak * 1.3)
+
+    def test_the_first_runs_growth_fails_by_its_trend_its_ceiling_and_its_end(self):
+        # That run did not measure these directories: its epochs did, each a
+        # record that nothing folded.
+        found = self.judged(lambda t: meta_directory(t, interpolate(FIRST_RUN_EPOCHS, t / 3600)))
+        self.assertEqual(found, ({"trend_meta_dir_bytes", "ceiling_meta_rest_bytes", "level_meta_dir_bytes"}, "FAIL"))
+
+    def test_each_part_of_the_directory_has_its_own_ceiling(self):
+        for part, size in (("log", (cs.META_LOG_CEILING + 1, 0)), ("rest", (0, cs.META_REST_CEILING + 1))):
+            self.assertEqual(self.judged(lambda t, size=size: size), ({f"ceiling_meta_{part}_bytes"}, "FAIL"))
+        self.assertEqual(self.judged(lambda t: (cs.META_LOG_CEILING, cs.META_REST_CEILING)), (set(), "PASS"))
+        # Sizes written out, so that a ceiling cannot be moved without this test.
+        self.assertEqual((cs.META_LOG_CEILING, cs.META_REST_CEILING), (11_324_621, 7_549_747))
+
+    def test_growth_that_never_reaches_the_old_ceiling_fails(self):
+        # Four shapes a trend and one ceiling for the whole directory let through.
+        week, day, mib = cs.load("7d")["duration_s"], 86400, 2**20
+        late = lambda t: max(t / week - 0.8, 0) / 0.2  # noqa: E731
+
+        def rebuilt(t):  # what two snapshots hold, and the leak since the last rebuild
+            log, rest = meta_directory(t, t / 7560)
+            return log, rest + 18 * mib * (t % (2 * day)) / week
+
+        shapes = {
+            "flat, then up to 17.9 MiB in the last fifth": lambda t: (8 * mib, 1.9 * mib + 8 * mib * late(t)),
+            "steady from 4 to 13.5 MiB": lambda t: (2 * mib, 2 * mib + 9.5 * mib * t / week),
+            "18 MiB a week, rebuilt small every two days": rebuilt,
+        }
+        for name, shape in shapes.items():
+            found, result = self.judged(shape)
+            self.assertEqual(result, "FAIL", name)
+            self.assertLessEqual(found, {"trend_meta_dir_bytes", "ceiling_meta_rest_bytes", "level_meta_dir_bytes"}, name)
+
+    def test_directories_nobody_measured_are_no_result(self):
+        for profile in (cs.load("7d"), cs.load("smoke")):
+            for since in (0, profile["duration_s"] / 2):
+                run = healthy_run(profile)
+                for sample in run["samples"]:
+                    if sample["elapsed_s"] >= since:
+                        sample["nodes"]["meta-2"]["data_dir_bytes"] = None
+                result = verdict(profile, run)
+                self.assertEqual(result["result"], "NO RESULT")
+                self.assertIn("meta_dir_samples", failed(result))
+                self.assertLessEqual(failed(result), {"meta_dir_samples", "trend_meta_dir_bytes", "level_meta_dir_bytes"})
+
+    def test_a_directory_whose_log_was_not_measured_is_no_result(self):
+        run = healthy_run(cs.load("smoke"))
+        for sample in run["samples"]:
+            sample["nodes"]["meta-2"]["log_bytes"] = None
+        result = verdict(cs.load("smoke"), run)
+        self.assertEqual((failed(result), result["result"]), ({"meta_dir_samples"}, "NO RESULT"))
+
+    def test_fewer_than_three_metadata_nodes_is_no_result(self):
+        run = healthy_run(cs.load("smoke"))
+        for sample in run["samples"]:
+            del sample["nodes"]["meta-3"]
+        self.assertEqual(ce.outcome(ce.check_meta_dir_samples(cs.load("smoke"), run["samples"])), "NO RESULT")
+        self.assertEqual(verdict(cs.load("smoke"), run)["result"], "NO RESULT")
+
+    def test_records_that_grow_by_themselves_fail(self):
+        # 60,000 records over a week whose range moved 80 times.
+        for more, expected in ((cs.META_RECORDS_MARGIN, "PASS"), (cs.META_RECORDS_MARGIN + 1, "FAIL"), (60_000, "FAIL")):
+            run = healthy_run(cs.load("smoke"))
+            for sample in run["samples"]:
+                held = sample["nodes"]["meta-2"].get("metrics")
+                if held:
+                    held["vtop_meta_state_records"] += more * sample["elapsed_s"] / 720
+            result = verdict(cs.load("smoke"), run)
+            self.assertEqual((failed(result), result["result"]), (set() if expected == "PASS" else {"meta_records"}, expected))
+        for sample in run["samples"]:
+            for node in sample["nodes"].values():
+                node.get("metrics", {}).pop("vtop_meta_state_records", None)
+        result = verdict(cs.load("smoke"), run)
+        self.assertEqual((failed(result), result["result"]), ({"meta_records"}, "NO RESULT"))
+
+    def test_memory_that_rises_at_the_end_fails(self):
+        # 150 MiB more in the last fifth, in one process that never restarts.
+        week = cs.load("7d")
+        for sample in self.week["samples"]:
+            at = sample["elapsed_s"] / week["duration_s"]
+            sample["nodes"]["meta-2"]["rss_bytes"] = int((20 + 750 * max(at - 0.8, 0)) * 2**20)
+        try:
+            found = ce.check_memory_levels(week, self.week["samples"])
+            self.assertEqual(ce.outcome(found), "FAIL")
+            self.assertIn("meta-2", found.detail)
+            self.assertNotIn("data-1", found.detail)
+        finally:
+            for sample in self.week["samples"]:
+                sample["nodes"]["meta-2"]["rss_bytes"] = 50_000_000
+        self.assertEqual(ce.outcome(ce.check_memory_levels(week, self.week["samples"])), "PASS")
 
 
 class HarnessArguments(unittest.TestCase):
@@ -963,7 +1188,8 @@ class EarlyAbort(unittest.TestCase):
 
     def setUp(self):
         self.profile = cs.load("7d")
-        self.up = [ev(5, "node_start", node=name) for name in NODES] + [ev(20, "load_start")]
+        self.up = [ev(5, "node_start", node=name) for name in NODES]
+        self.up += [ev(19, "feature_level", when="start", level=11), ev(20, "load_start")]
 
     def decide(self, events, now, samples=None, profile=None, down=()):
         if samples is None:
@@ -1091,6 +1317,36 @@ class EarlyAbort(unittest.TestCase):
     def test_samples_that_do_not_say_what_was_acknowledged_decide_nothing(self):
         samples = [{"elapsed_s": float(t), "nodes": {}} for t in range(0, 50000, 30)]
         self.assertIsNone(self.decide([], 50000, samples))
+
+    def level(self, now, *said):
+        return cs.abort_decision([ev(at, "feature_level", when="x", level=level) for at, level in said], [], now, self.profile)
+
+    def test_a_level_below_the_fix_aborts_at_once_whenever_it_is_said(self):
+        for said, rule in (([(1, 10)], "feature_level"), ([(1, 11), (3600, 9)], "feature_level"), ([(1, 11)], None), ([(1, 12)], None)):
+            self.assertEqual((self.level(4000, *said) or {}).get("rule"), rule, said)
+        found = self.level(2, (1, 9))
+        self.assertIn("runs at feature level 9", found["reason"])
+        self.assertNotIn("harness_fault", found)
+
+    def test_a_level_nobody_said_aborts_once_it_was_asked_for_twice_more(self):
+        # The event at the start was lost, or no node answered it: the week does
+        # not go on to an end that could only be no result.
+        limit = 2 * cs.level_interval_s(self.profile) + 120
+        self.assertLess(limit, 3 * 3600)
+        for said in ([], [(1, None)], [(1, None), (3600, None)]):
+            self.assertIsNone(self.level(limit - 1, *said))
+            found = self.level(limit, *said)
+            self.assertEqual((found["rule"], found["harness_fault"]), ("feature_level", True))
+            self.assertIn("has not said", found["reason"])
+        self.assertIsNone(self.level(limit, (1, None), (3600, 11)))
+
+    def test_the_driver_asks_for_the_level_as_often_as_the_check_expects(self):
+        found = re.search(r"^LEVEL_INTERVAL=(.*)$", HARNESS.read_text(), re.M)[1]
+        for name in ("7d", "smoke"):
+            profile = cs.load(name)
+            done = subprocess.run(["bash", "-c", f"DURATION={profile['duration_s']}; echo {found}"],
+                                  capture_output=True, text=True, check=True)
+            self.assertEqual(int(done.stdout), cs.level_interval_s(profile))
 
     def test_a_healthy_run_is_never_aborted(self):
         # At every check the driver makes: every 30 s for a week, with every
@@ -1229,7 +1485,7 @@ class AbortCheckCommand(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.run_dir = Path(tmp.name)
         (self.run_dir / "origin").write_text(repr(cs.time.monotonic() - 1000))
-        self.write([ev(5, "node_start", node="data-1"), ev(20, "load_start")])
+        self.write([ev(5, "node_start", node="data-1"), ev(19, "feature_level", when="start", level=11), ev(20, "load_start")])
         self.sample([])
 
     def write(self, events):
@@ -1310,6 +1566,248 @@ class Scraping(unittest.TestCase):
             thread.join()
 
 
+def set_epochs(run, epoch_at):
+    for sample in run["samples"]:
+        for node in sample["nodes"].values():
+            if node["kind"] == "data" and node.get("metrics"):
+                node["metrics"]["vtop_broker_held_fencing_epoch"] = float(int(epoch_at(sample["elapsed_s"])))
+
+
+class EpochChurn(unittest.TestCase):
+    """A range that keeps changing leaders by itself fails (#727)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.week = cs.load("7d")
+        cls.healthy = healthy_run(cls.week)
+
+    def setUp(self):
+        self.profile = cs.load("smoke")
+        self.run_ = healthy_run(self.profile)
+
+    def judge(self, profile=None, run=None):
+        run = run or self.run_
+        return ce.check_epoch_churn(profile or self.profile, run["samples"], run["events"])
+
+    def test_the_first_runs_epochs_fail_and_only_this_criterion(self):
+        run = copy.deepcopy(self.healthy)
+        set_epochs(run, lambda t: interpolate(FIRST_RUN_EPOCHS, t / 3600))
+        result = verdict(self.week, run)
+        self.assertEqual((failed(result), result["result"]), ({"epoch_churn"}, "FAIL"))
+        found = next(c for c in result["criteria"] if c["id"] == "epoch_churn")
+        self.assertIn("86934 epochs over 167 faults (520.6 a fault)", found["observed"])
+
+    def test_the_loop_fails_from_its_first_hour(self):
+        # The first run up to hour 12: 47 epochs in eleven hours, then 367 in one.
+        run = copy.deepcopy(self.healthy)
+        loop = [(0, 1), (11, 12), (12, 379), (168, 379 + 156)]
+        set_epochs(run, lambda t: interpolate(loop, t / 3600))
+        found = self.judge(self.week, run)
+        self.assertEqual(ce.outcome(found), "FAIL")
+        self.assertIn("after fault #11", found.observed)
+
+    def test_an_hour_of_churn_in_a_quiet_week_fails(self):
+        # 100 epochs in one hour are 0.6 a fault over the week.
+        run = copy.deepcopy(self.healthy)
+        faults = [f.at_s + 2 for f in cs.build_plan(self.week)]
+        set_epochs(run, lambda t: 1 + sum(at <= t for at in faults) + 100 * min(max(t / 3600 - 90, 0), 1))
+        self.assertEqual(ce.outcome(self.judge(self.week, run)), "FAIL")
+
+    def test_the_most_a_fault_may_cost_passes_and_one_more_fails(self):
+        limit = self.profile["criteria"]["max_epochs_per_fault"]
+        third = cs.build_plan(self.profile)[2].at_s + 2
+        for most, expected in ((limit, "PASS"), (limit + 1, "FAIL")):
+            set_epochs(self.run_, lambda t, most=most: 1 + most * (t >= third))
+            self.assertEqual(ce.outcome(self.judge()), expected, most)
+
+    def test_the_smokes_before_the_fixes_fail_and_those_after_them_pass(self):
+        # Epochs over the seven faults of a smoke, 23 recorded runs: always 5
+        # since the fixes of #727, 7 to 9 before, 3 or 4 of them after the clock step.
+        for epochs, expected in ((5, "PASS"), (6, "PASS"), (7, "FAIL"), (8, "FAIL"), (9, "FAIL")):
+            fifth = cs.build_plan(self.profile)[4].at_s + 2
+            moved = epoch_times(self.profile)
+            set_epochs(self.run_, lambda t, more=epochs - 5: 1 + sum(at <= t for at in moved) + more * (t >= fifth))
+            found = self.judge()
+            self.assertEqual(ce.outcome(found), expected, found.observed)
+            if expected == "FAIL":
+                self.assertIn("too many on average", found.detail)
+
+    def test_the_average_is_judged_over_a_whole_plan_only(self):
+        # The first faults of the cycle all move the epoch; an aborted run has no more.
+        self.run_["events"] = [e for e in self.run_["events"] if not (e["kind"].startswith("fault") and e["elapsed_s"] > 300)]
+        self.run_["samples"] = [s for s in self.run_["samples"] if s["elapsed_s"] < 350]
+        found = self.judge()
+        self.assertEqual(ce.outcome(found), "NO RESULT", found.observed)
+
+    def test_the_newest_epoch_any_node_holds_counts(self):
+        # Two nodes are behind: a loop on the third is still a loop.
+        for sample in self.run_["samples"]:
+            held = sample["nodes"]["data-3"].get("metrics")
+            if held:
+                held["vtop_broker_held_fencing_epoch"] = 1.0 + sample["elapsed_s"] / 5
+        self.assertEqual(ce.outcome(self.judge()), "FAIL")
+
+    def test_churn_before_the_first_fault_and_after_the_last_fails(self):
+        for since, where in ((20, "before the first fault"), (660, "after fault #7")):
+            set_epochs(self.run_, lambda t, since=since: 1 + min(max(t - since, 0), 30))
+            found = self.judge()
+            self.assertEqual(ce.outcome(found), "FAIL", found.observed)
+            self.assertIn(where, found.detail)
+
+    def test_epochs_nobody_recorded_or_recorded_for_part_of_the_run_are_no_result(self):
+        for sample in self.run_["samples"]:
+            if sample["elapsed_s"] > 300:
+                for node in sample["nodes"].values():
+                    node.get("metrics", {}).pop("vtop_broker_held_fencing_epoch", None)
+        self.assertEqual(ce.outcome(self.judge()), "NO RESULT")
+        self.assertEqual(ce.outcome(self.judge(run={"samples": [], "events": self.run_["events"]})), "NO RESULT")
+        # No fault was injected: nothing to hold the epochs against.
+        quiet = healthy_run(self.profile)
+        set_epochs(quiet, lambda t: 1)
+        quiet["events"] = []
+        self.assertEqual(ce.outcome(self.judge(run=quiet)), "NO RESULT")
+
+    def test_churn_seen_before_the_records_stop_still_fails(self):
+        set_epochs(self.run_, lambda t: 1 + t / 5)
+        self.run_["samples"] = [s for s in self.run_["samples"] if s["elapsed_s"] < 300]
+        self.assertEqual(ce.outcome(self.judge()), "FAIL")
+
+
+class MemoryKills(unittest.TestCase):
+    """A process the kernel killed for memory is in the verdict (#727)."""
+
+    def setUp(self):
+        self.profile = cs.load("smoke")
+        self.run_ = healthy_run(self.profile)
+
+    def kill(self, at):
+        for sample in self.run_["samples"]:
+            if sample["elapsed_s"] >= at:
+                sample["oom_kills"] += 1
+
+    def find(self, result):
+        return next(c for c in result["criteria"] if c["id"] == "no_memory_kill")
+
+    def test_a_node_killed_for_memory_fails_and_is_named(self):
+        self.kill(300)
+        self.run_["events"].append(
+            {"elapsed_s": 301.0, "kind": "node_exit", "node": "meta-2", "planned": False, "oom": True})
+        result = verdict(self.profile, self.run_)
+        self.assertEqual((failed(result), result["result"]), ({"no_memory_kill", "no_unplanned_exit"}, "FAIL"))
+        self.assertIn("meta-2 at 301 s", self.find(result)["detail"])
+        exits = next(c for c in result["criteria"] if c["id"] == "no_unplanned_exit")
+        self.assertIn("meta-2 at 301 s, within a minute of a kill for memory", exits["detail"])
+
+    def test_anything_else_killed_for_memory_is_no_result(self):
+        self.kill(300)
+        result = verdict(self.profile, self.run_)
+        self.assertEqual((failed(result), result["result"]), ({"no_memory_kill"}, "NO RESULT"))
+
+    def test_a_count_nobody_recorded_is_no_result(self):
+        for sample in self.run_["samples"]:
+            sample["oom_kills"] = None
+        self.assertEqual(self.find(verdict(self.profile, self.run_))["result"], "NO RESULT")
+
+    def test_a_checker_that_was_killed_does_not_hide_the_fault_that_was_found(self):
+        # It leaves an empty history-check.json; the node's exit is still there.
+        exit_ = {"elapsed_s": 301.0, "kind": "node_exit", "node": "meta-2", "planned": False, "oom": True}
+        for extra, expected in (([exit_], (1, "FAIL")), ([], (2, "NO RESULT"))):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                rows = {**self.run_, "events": self.run_["events"] + extra}
+                for name in ("samples", "events", "leaders"):
+                    (tmp / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows[name]))
+                (tmp / "finals.json").write_text(json.dumps(self.run_["finals"]))
+                (tmp / "history-check.json").write_text("")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = ce.main(["--profile", "smoke", "--run-dir", str(tmp)])
+                saved = json.loads((tmp / "verdict.json").read_text())
+                self.assertEqual((code, saved["result"]), expected)
+                self.assertEqual(next(c for c in saved["criteria"] if c["id"] == "history")["result"], "NO RESULT")
+
+
+class FeatureLevel(unittest.TestCase):
+    """A run below the level of the fix has not run the fix (#727)."""
+
+    def setUp(self):
+        self.profile = cs.load("smoke")
+        self.run_ = healthy_run(self.profile)
+
+    def judge(self, soaked=None):
+        result = ce.evaluate(self.profile, *(self.run_[k] for k in ("samples", "events", "leaders", "finals", "history")),
+                             soaked=soaked)
+        return result, next(c for c in result["criteria"] if c["id"] == "feature_level")
+
+    def say(self, **levels):
+        self.run_["events"] = [e for e in self.run_["events"] if e["kind"] != "feature_level"]
+        self.run_["events"] += [ev(self.profile["duration_s"] if when == "end" else 1,
+                                    "feature_level", when=when, level=level) for when, level in levels.items()]
+
+    def test_the_level_and_the_count_are_the_ones_in_the_source(self):
+        meta = cs.REPO_ROOT / "crates" / "vtop-meta" / "src"
+        for path, name, value in (("command.rs", "TRANSITION_FOLDING_FEATURE_LEVEL: u32", cs.FOLDING_FEATURE_LEVEL),
+                                  ("state.rs", "RETAINED_TRANSITION_EPOCHS: u64", cs.RETAINED_TRANSITION_EPOCHS)):
+            self.assertIn(f"pub const {name} = {value};", (meta / path).read_text())
+
+    def test_a_run_below_the_level_fails_whatever_else_it_shows(self):
+        for levels in ({"start": 10, "end": 10}, {"start": 10}, {"start": None, "end": 9}, {"start": 11, "end": 3}):
+            self.say(**levels)
+            result, found = self.judge()
+            self.assertEqual((failed(result), result["result"]), ({"feature_level"}, "FAIL"), levels)
+            self.assertIn("did not exercise the fix", found["detail"])
+
+    def test_two_early_answers_do_not_prove_the_level_at_the_end(self):
+        self.say(start=11, hourly=11)
+        self.assertEqual(self.judge()[0]["result"], "NO RESULT")
+        self.run_["events"].append(ev(2, "feature_level", when="end", level=11))
+        self.assertEqual(self.judge()[0]["result"], "NO RESULT")
+
+    def test_a_higher_level_passes(self):
+        self.say(start=12, end=12)
+        self.assertTrue(self.judge()[0]["passed"])
+
+    def test_a_level_nobody_could_read_is_no_result(self):
+        for levels in ({}, {"start": 11}, {"start": 11, "end": None}, {"end": 11}):
+            self.say(**levels)
+            result, _ = self.judge({"feature_level": 11})
+            self.assertEqual((failed(result), result["result"]), ({"feature_level"}, "NO RESULT"), levels)
+
+    def test_the_first_run_is_judged_by_the_level_it_was_raised_to(self):
+        self.say()
+        _, found = self.judge({"feature_level": 9})
+        self.assertEqual(found["result"], "FAIL")
+        self.assertIn("raised to 9", found["observed"])
+
+    def test_it_says_whether_the_folding_threshold_was_reached(self):
+        said = self.judge()[1]["observed"]
+        self.assertIn("folding was not exercised", said)
+        self.assertIn("past 1024", said)
+        set_epochs(self.run_, lambda t: 1 + 2 * t)
+        self.assertIn("the threshold for folding old epochs", self.judge()[1]["observed"])
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_the_driver_records_what_the_cluster_says(self):
+        script = HARNESS.read_text()
+        self.assertEqual(re.findall(r"^record_feature_level (\w+)$", script, re.M), ["start", "end"])
+        body = shell_function(script, "record_feature_level") + "record_feature_level start\n"
+        stubs = ('LEASE_READ_TIMEOUT=5\nVTOPCTL="$1"\nemit_admin_config() { echo "$1"; }\n'
+                 'event() { echo "event $*"; }\nsleep() { SECONDS=$((SECONDS + 30)); }\n'
+                 'timeout() { shift 2; "$@"; }\n')
+        for answer, expected in (
+            # The first node does not answer; the second does.
+            ('[[ "$*" == *" 2" ]] && echo \'{"feature_level": 11, "nodes": []}\'', 'event feature_level when="start" level=11'),
+            ("exit 1", 'event feature_level when="start" level=null'),
+            ("echo '{}'", 'event feature_level when="start" level=null'),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                ctl = Path(tmp) / "vtopctl"
+                ctl.write_text(f"#!/usr/bin/env bash\n{answer}\n")
+                ctl.chmod(0o755)
+                done = subprocess.run(["bash", "-c", "set -euo pipefail\n" + stubs + body, "drive", str(ctl)],
+                                      capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, expected), done.stderr)
+
+
 class AbortedRunsVerdict(unittest.TestCase):
     """An aborted run is never a pass, whatever else it recorded."""
 
@@ -1335,28 +1833,29 @@ class AbortedRunsVerdict(unittest.TestCase):
                 code = ce.main(["--profile", "smoke", "--run-dir", str(run_dir)])
             return code, out.getvalue(), json.loads((run_dir / "verdict.json").read_text())
 
-    def test_an_aborted_run_fails_the_ran_to_completion_criterion(self):
+    def test_an_aborted_run_with_no_fault_found_is_no_result(self):
         # Everything else about the run is healthy, to the last sample.
         code, text, saved = self.judge(json.dumps(self.ABORTED))
-        self.assertEqual(code, 1)
+        self.assertEqual((code, saved["result"], saved["passed"]), (2, "NO RESULT", False))
         self.assertEqual(failed(saved), {"ran_to_completion"})
         criterion = next(c for c in saved["criteria"] if c["id"] == "ran_to_completion")
         self.assertIn("data-1", criterion["observed"])
         self.assertIn("600 s", criterion["observed"])
         self.assertTrue(text.startswith("SOAK ABORTED EARLY at 600 s: data-1 has been down since 300 s"), text)
+        self.assertIn("\ncluster soak verdict (smoke): NO RESULT\n", text)
         self.assertEqual(saved["aborted"]["node"], "data-1")
         self.assertIn("aborted.json", saved["inputs"])
 
     def test_the_event_alone_is_enough(self):
         code, text, saved = self.judge(events=[ev(600, "soak_aborted", **{
             k: v for k, v in self.ABORTED.items() if k != "elapsed_s"})])
-        self.assertEqual((code, failed(saved)), (1, {"ran_to_completion"}))
+        self.assertEqual((code, failed(saved)), (2, {"ran_to_completion"}))
         self.assertTrue(text.startswith("SOAK ABORTED EARLY at 600 s"), text)
 
     def test_a_damaged_abort_record_is_still_an_abort(self):
         for damaged in ("", "{", "[]", "{}", "null"):
             code, text, saved = self.judge(damaged)
-            self.assertEqual((code, failed(saved)), (1, {"ran_to_completion"}), damaged)
+            self.assertEqual((code, failed(saved)), (2, {"ran_to_completion"}), damaged)
             self.assertTrue(text.startswith("SOAK ABORTED EARLY"), text)
 
     def test_a_run_end_that_says_aborted_is_enough_when_nothing_else_was_written(self):
@@ -1364,8 +1863,63 @@ class AbortedRunsVerdict(unittest.TestCase):
             if event["kind"] == "run_end":
                 event["aborted"] = "stopped early by the driver"
         code, text, saved = self.judge()
-        self.assertEqual((code, failed(saved)), (1, {"run_completed", "ran_to_completion"}))
+        self.assertEqual((code, failed(saved)), (2, {"run_completed", "ran_to_completion"}))
         self.assertTrue(text.startswith("SOAK ABORTED EARLY"), text)
+
+    def test_the_fault_that_stopped_a_run_fails_it(self):
+        # One case for each rule of abort_decision that is about the cluster:
+        # the run is stopped, and what stopped it is a fault and not "no result".
+        def node_down(run):
+            for sample in run["samples"]:
+                if sample["elapsed_s"] >= 300:
+                    sample["nodes"]["data-1"] = {"kind": "data", "lifetime": 1, "up": False, "node_down_since": 300.0}
+
+        def restart_loop(run):
+            run["events"] += [ev(at, "node_exit", node="data-1", planned=False) for at in (310, 340, 370)]
+
+        def failed_recoveries(run):
+            for event in run["events"]:
+                if event["kind"] == "recovered" and event["id"] in (3, 4):
+                    event["ok"] = False
+
+        cases = {
+            "node_down": (node_down, "replicas_return"),
+            "replica_out": (lambda run: stick(run, "data-3", 300), "replicas_return"),
+            "restart_loop": (restart_loop, "no_unplanned_exit"),
+            "failed_recoveries": (failed_recoveries, "faults_executed"),
+            "no_acknowledgement": (lambda run: None, "progress"),
+            "feature_level": (
+                lambda run: run["events"].append(ev(1, "feature_level", when="start", level=10)), "feature_level"),
+        }
+        for rule, (spoil, criterion) in cases.items():
+            with self.subTest(rule):
+                self.run = healthy_run(self.profile)
+                spoil(self.run)
+                # Nothing was recorded after the abort but the end stage.
+                self.run["samples"] = [s for s in self.run["samples"] if s["elapsed_s"] <= 620]
+                self.run["events"] = [e for e in self.run["events"]
+                                      if e["elapsed_s"] <= 620 or not e["kind"].startswith(("fault", "recovered", "node"))]
+                code, text, saved = self.judge(json.dumps({**self.ABORTED, "rule": rule}))
+                results = {c["id"]: c["result"] for c in saved["criteria"]}
+                self.assertEqual((code, saved["result"], results[criterion]), (1, "FAIL", "FAIL"), results)
+                self.assertEqual(results["ran_to_completion"], "NO RESULT")
+                self.assertTrue(text.startswith("SOAK ABORTED EARLY"), text)
+
+    def test_a_sampler_that_stopped_is_no_result(self):
+        # The harness stopped the run for a fault of its own.
+        self.run["samples"] = [s for s in self.run["samples"] if s["elapsed_s"] <= 300]
+        self.run["events"] = [e for e in self.run["events"]
+                              if e["elapsed_s"] <= 540 or not e["kind"].startswith(("fault", "recovered", "node"))]
+        # The abort ended the wait for the last recovery.
+        self.run["events"].append(ev(541, "recovered", id=5, ok=False, aborted=True, recovery_s=3))
+        code, text, saved = self.judge(json.dumps({"rule": "sampler_stopped", "node": None, "since_s": 300.0,
+                                                   "elapsed_s": 541.0, "harness_fault": True,
+                                                   "reason": "the sampler has recorded nothing since 300 s"}))
+        self.assertEqual((code, saved["result"]), (2, "NO RESULT"), text)
+        results = {c["id"]: c["result"] for c in saved["criteria"]}
+        self.assertNotIn("FAIL", results.values())
+        for criterion in ("samples", "faults_executed", "epoch_churn", "meta_dir_samples"):
+            self.assertEqual(results[criterion], "NO RESULT", criterion)
 
     def test_a_run_archived_before_the_abort_limits_can_still_be_judged(self):
         old = {k: v for k, v in self.profile.items() if k not in cs.ABORT_KEYS}
@@ -1375,6 +1929,14 @@ class AbortedRunsVerdict(unittest.TestCase):
             self.assertEqual(cs.load(str(path), judging=True)["name"], "smoke")
             with self.assertRaisesRegex(cs.ProfileError, "node_down_abort_s"):
                 cs.load(str(path))
+            # Nor one from before the epochs and the metadata directory were judged.
+            old["criteria"] = {k: v for k, v in old["criteria"].items() if k != "max_epochs_per_fault"}
+            old["criteria"]["trend"] = {k: v for k, v in old["criteria"]["trend"].items() if k != "meta_dir_bytes"}
+            path.write_text(json.dumps(old))
+            week = cs.load("7d")["criteria"]
+            judged = cs.load(str(path), judging=True)["criteria"]
+            self.assertEqual(judged["max_epochs_per_fault"], week["max_epochs_per_fault"])
+            self.assertEqual(judged["trend"]["meta_dir_bytes"], week["trend"]["meta_dir_bytes"])
 
     def test_a_run_nobody_aborted_says_so(self):
         code, text, saved = self.judge()
@@ -1391,8 +1953,9 @@ class DriverStopsEarly(unittest.TestCase):
 
     STUBS = """
 set -euo pipefail
-RUN_DIR="$1" PROFILE=smoke DURATION=9999 RECOVERY_TIMEOUT=60 ABORT_CHECK_INTERVAL=0
-ABORT_CHECK_AT=0 SOAK_ABORTED=false EVENTS_LOST=0
+RUN_DIR="$1" PROFILE=smoke DURATION=9999 RECOVERY_TIMEOUT=60 STOP_TIMEOUT_SECONDS=5 ABORT_CHECK_INTERVAL=0
+ABORT_CHECK_AT=0 SOAK_ABORTED=false EVENTS_LOST=0 OOM_KILLS=3 OOM_SEEN_AT=-60
+oom_kills() { cat "$RUN_DIR/oom" 2> /dev/null || echo 3; }
 WORKDIR="$RUN_DIR/work"; mkdir -p "$WORKDIR/nodes"
 ALL_NODES=(meta-1 data-1)
 log() { echo "log $*"; }
@@ -1413,7 +1976,9 @@ said() { FAULT_TARGET="$1" FAULT_DETAIL="$2"; }
 
     def drive(self, body, abort_on, **env):
         script = HARNESS.read_text()
-        functions = "".join(shell_function(script, n) for n in ("check_abort", "watch_nodes", "soak_sleep", "await_recovery", "run_faults"))
+        functions = "".join(shell_function(script, n) for n in (
+            "node_gone", "note_memory_kills", "unplanned_exit", "stop_node_named",
+            "check_abort", "watch_nodes", "soak_sleep", "await_recovery", "run_faults"))
         with tempfile.TemporaryDirectory() as tmp:
             done = subprocess.run(["bash", "-c", self.STUBS + functions + body, "drive", tmp],
                                   capture_output=True, text=True, timeout=60, check=False,
@@ -1431,11 +1996,251 @@ said() { FAULT_TARGET="$1" FAULT_DETAIL="$2"; }
         self.assertEqual(done.stdout.count("=== SOAK ABORTED EARLY"), 1, done.stdout)
         self.assertTrue(done.stdout.rstrip().endswith("end stage, aborted=true"), done.stdout)
 
+    def test_a_node_the_kernel_killed_for_memory_is_recorded_as_that(self):
+        # The count moves while the process is still going away.
+        gone = 'node_pid() { [[ "$1" == data-1 && -e "$RUN_DIR/dead" ]] && echo 4194999 || echo $$; }\n'
+        for before, oom in (('echo 4 > "$RUN_DIR/oom"; watch_nodes;', "true"), ("", "false")):
+            done = self.drive(gone + before + 'touch "$RUN_DIR/dead"\nwatch_nodes\n', 99)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"event node_exit node=data-1 pid=4194999 planned=false oom={oom}", done.stdout)
+
+    def test_the_harness_reads_the_kernels_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vmstat = Path(tmp) / "vmstat"
+            vmstat.write_text("nr_free_pages 12\noom_kill 7\noom_kill_disable 9\n")
+            script = shell_function(HARNESS.read_text(), "oom_kills") + 'oom_kills "$1"; oom_kills "$1.none"; echo end\n'
+            done = subprocess.run(["bash", "-c", script, "oom", str(vmstat)], capture_output=True, text=True, check=False)
+            self.assertEqual((done.stdout, done.stderr), ("7\nend\n", ""))
+            self.assertEqual(cs.oom_kills(vmstat), 7)
+            self.assertIsNone(cs.oom_kills(Path(tmp) / "none"))
+
     def test_a_check_that_breaks_is_reported_and_does_not_end_the_run(self):
         done = self.drive('soak_sleep 2\necho "aborted=$SOAK_ABORTED"\n', 1, ABORT_CODE="2")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("event abort_check_failed exit_code=2", done.stdout)
         self.assertTrue(done.stdout.rstrip().endswith("aborted=false"), done.stdout)
+
+
+    def test_a_node_already_gone_when_a_fault_stops_it_is_no_planned_exit(self):
+        gone = 'node_pid() { echo 4194999; }\n'
+        for killed, oom in (('echo 4 > "$RUN_DIR/oom";', "true"), ("", "false")):
+            done = self.drive(gone + killed + "stop_node_named data-1 KILL\n", 99)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"event node_exit node=data-1 pid=4194999 planned=false oom={oom}", done.stdout)
+            self.assertNotIn("planned=true", done.stdout)
+        done = self.drive('sleep 60 & P=$!\nnode_pid() { echo $P; }\nstop_node_named data-1 KILL\n', 99)
+        self.assertIn('planned=true signal="KILL"', done.stdout, done.stderr)
+
+    def test_the_sampler_is_started_again_until_the_run_stops_it(self):
+        body = shell_function(HARNESS.read_text(), "sampler_loop") + """
+mkdir -p "$WORKDIR/logs"
+SAMPLE_INTERVAL=1
+sleep() { :; }
+one_sampler() {  # killed twice, then told to stop
+  local n; n=$(( $(cat "$RUN_DIR/samplers" 2> /dev/null || echo 0) + 1 )); echo "$n" > "$RUN_DIR/samplers"
+  (( n < 3 )) || touch "$RUN_DIR/stop-sampler"
+  return 137
+}
+SOAK_PY=(one_sampler)
+sampler_loop
+echo "samplers $(cat "$RUN_DIR/samplers")"
+"""
+        done = self.drive(body, 99)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count("event sampler_stopped"), 2, done.stdout)
+        self.assertIn("samplers 3", done.stdout)
+        # And the harness runs it so.
+        self.assertRegex(HARNESS.read_text(), r"(?m)^sampler_loop &$")
+        self.assertRegex(HARNESS.read_text(), r"(?m)^level_loop &$")
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class OuterHalf(unittest.TestCase):
+    """cluster-soak.sh from its arguments to its exit status, with a stand-in for
+    the namespace and for what runs in it. Its status is all that whoever starts
+    the soak sees: 0 PASS, 1 FAIL, 2 NO RESULT."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.healthy = healthy_run(cs.load("smoke"))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.run_dir, self.recorded, self.bin = self.tmp / "run", self.tmp / "recorded", self.tmp / "bin"
+        self.recorded.mkdir()
+        self.bin.mkdir()
+        flags = " ".join(sorted(set(re.findall(r"--[a-z-]+", harness_functions()))))
+        for name in ("vtop-node", "vtopctl"):
+            self.command(name, f"echo '{flags}'")
+        for name in ("ip", "iptables", "mount", "gcc", "timeout"):
+            self.command(name, "exit 0")
+        self.command("dmesg", "exit 1")
+        # The probes pass; the run itself is `inner`, given the run directory.
+        self.command("unshare", f'[[ "$*" == *VTOP_SOAK_INNER=1* ]] || exit 0\nexec bash "{self.tmp}/inner" "${{@: -1}}"')
+        self.inner()
+
+    def command(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        path.chmod(0o755)
+
+    def inner(self, then="exit 0"):
+        (self.tmp / "inner").write_text(f'cp -R "{self.recorded}/." "$1/"\necho 0 > "$1/origin"\ntouch "$1/ready"\n{then}\n')
+
+    def record(self, events=(), without=()):
+        run = self.healthy
+        rows = {**run, "events": [e for e in run["events"] if e["kind"] not in without] + list(events)}
+        for name in ("samples", "events", "leaders"):
+            (self.recorded / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows[name]))
+        (self.recorded / "finals.json").write_text(json.dumps(run["finals"]))
+        (self.recorded / "history-check.json").write_text(json.dumps(run["history"]))
+        (self.recorded / "profile.json").write_text(json.dumps(cs.load("smoke")))
+
+    def start(self, **env):
+        return subprocess.Popen(
+            ["bash", str(HARNESS), "smoke", str(self.run_dir)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={"PATH": f"{self.bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(self.tmp),
+                 "CHAOS_VTOP_NODE": str(self.bin / "vtop-node"), "CHAOS_VTOPCTL": str(self.bin / "vtopctl"), **env})
+
+    def soak(self, **env):
+        process = self.start(**env)
+        out, err = process.communicate(timeout=120)
+        said = self.run_dir / "verdict.txt"
+        return process.returncode, said.read_text() if said.is_file() else "", out + err
+
+    EXIT = ev(300, "node_exit", node="meta-2", planned=False)
+
+    def test_the_status_is_the_verdicts(self):
+        for events, without, code, result in (([], (), 0, "PASS"), ([self.EXIT], (), 1, "FAIL"), ([], ("run_end",), 2, "NO RESULT")):
+            with self.subTest(result):
+                self.record(events, without)
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                status, said, log = self.soak()
+                self.assertEqual(status, code, log)
+                self.assertIn(f"cluster soak verdict (smoke): {result}\n", said)
+                self.assertEqual(json.loads((self.run_dir / "verdict.json").read_text())["result"], result)
+
+    def test_a_failed_log_extraction_cannot_pass_on_samples(self):
+        self.record()
+        logs = self.recorded / "work" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "data-candidate-2-2.log").mkdir()
+        status, said, log = self.soak()
+        self.assertEqual(status, 2, log)
+        self.assertIn("leaders.jsonl", said)
+        self.assertFalse((self.run_dir / "leaders.jsonl").exists())
+
+    def test_a_missing_lifetime_log_cannot_hide_behind_another_leader(self):
+        self.record()
+        logs = self.recorded / "work" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "data-candidate-1-1.log").write_text("data_node_role_changed role=leader epoch=1\n")
+        nodes = logs.parent / "nodes"
+        nodes.mkdir()
+        (nodes / "data-1.life").write_text("2")
+        status, said, log = self.soak()
+        self.assertEqual(status, 2, log)
+        self.assertIn("leaders.jsonl", said)
+
+    def test_an_unreadable_input_does_not_hide_a_node_exit(self):
+        self.record([self.EXIT])
+        path = self.recorded / "history-check.json"
+        path.unlink()
+        path.mkdir()
+        status, said, log = self.soak()
+        self.assertEqual(status, 1, log)
+        self.assertIn("history-check.json", said)
+        self.assertIn("meta-2", said)
+
+    def test_a_driver_that_was_killed_is_judged_by_what_it_recorded(self):
+        self.inner("kill -KILL $$")
+        for events, code in (([], 2), ([self.EXIT], 1)):
+            self.record(events, ("run_end",))
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            self.assertEqual(self.soak()[0], code)
+
+    def test_a_harness_told_to_stop_stops_the_run_and_judges_it(self):
+        self.inner('trap "touch \\"$1/stopped\\"; exit 143" TERM\nwhile :; do sleep 0.1; done')
+        for number, name in ((signal.SIGTERM, "SIGTERM"), (signal.SIGINT, "SIGINT")):
+            for events, code in (([], 2), ([self.EXIT], 1)):
+                with self.subTest(name, code=code):
+                    self.record(events, ("run_end",))
+                    shutil.rmtree(self.run_dir, ignore_errors=True)
+                    process = self.start()
+                    for _ in range(600):
+                        if (self.run_dir / "ready").exists():
+                            break
+                        time.sleep(0.1)
+                    time.sleep(0.5)
+                    process.send_signal(number)
+                    out, err = process.communicate(timeout=60)
+                    self.assertEqual(process.returncode, code, out + err)
+                    self.assertTrue((self.run_dir / "stopped").exists())
+                    self.assertTrue((self.run_dir / "verdict.txt").read_text().startswith("SOAK ABORTED EARLY"))
+                    saved = json.loads((self.run_dir / "verdict.json").read_text())
+                    self.assertEqual(saved["aborted"]["rule"], "stopped")
+                    self.assertIn(name, saved["aborted"]["reason"])
+
+    def evaluator(self, body):
+        """python3, but `body` for the evaluator."""
+        self.command("python3", f'[[ "$1" != *cluster_soak_eval.py ]] || {{ {body}; }}\nexec "{sys.executable}" "$@"')
+
+    def test_an_evaluator_that_does_not_finish_is_no_result(self):
+        self.record([self.EXIT])
+        for body in ("kill -KILL $$", "exit 1", "exit 0", "echo Traceback; exit 1", "exit 3"):
+            with self.subTest(body):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                self.evaluator(body)
+                status, said, log = self.soak()
+                self.assertEqual(status, 2, log)
+                self.assertTrue(said.startswith("cluster soak verdict: NO RESULT: the evaluator did not finish"), said)
+
+    def test_an_evaluator_killed_once_is_asked_again(self):
+        self.record([self.EXIT])
+        self.evaluator(f'[[ -e "{self.tmp}/killed" ]] || {{ touch "{self.tmp}/killed"; kill -KILL $$; }}')
+        self.assertEqual(self.soak()[0], 1)
+
+    def test_a_record_that_cannot_be_written_does_not_change_the_status(self):
+        # What the kernel said, and the verdict's text: their names are taken.
+        self.command("dmesg", "echo 'Out of memory: Killed process 7 (vtop-node)'")
+        self.record([self.EXIT])
+        for name in ("kernel-oom.txt", "verdict.txt"):
+            (self.recorded / name).mkdir()
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            self.assertEqual(self.soak()[0], 1, name)
+
+    def test_what_the_kernel_said_is_kept(self):
+        self.command("dmesg", "echo 'Out of memory: Killed process 7 (vtop-node)'")
+        self.record()
+        self.soak()
+        self.assertIn("Killed process 7", (self.run_dir / "kernel-oom.txt").read_text())
+
+    def test_a_run_that_cannot_start_is_no_result(self):
+        self.record()
+        for name, env in (("no binary", {"CHAOS_VTOP_NODE": str(self.tmp / "none")}), ("no namespaces", {})):
+            with self.subTest(name):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                if not env:
+                    self.command("unshare", "exit 1")
+                status, said, log = self.soak(**env)
+                self.assertEqual((status, said), (2, ""), log)
+                self.assertFalse((self.run_dir / "events.jsonl").exists())
+
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "needs /proc")
+    def test_what_a_killed_driver_left_running_is_killed_and_nothing_else(self):
+        other = subprocess.Popen(["sleep", "60"], env={**os.environ, "VTOP_SOAK_RUN": str(self.run_dir) + "-other"})
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.inner(f'VTOP_SOAK_RUN="$1" sleep 60 > /dev/null 2>&1 &\necho $! > "{self.tmp}/left"\nkill -KILL $$')
+        self.record(without=("run_end",))
+        status, _, log = self.soak()
+        self.assertEqual(status, 2)
+        self.assertIn("left processes of the run behind", log)
+        left = Path("/proc", (self.tmp / "left").read_text().strip(), "stat")
+        self.assertTrue(not left.exists() or left.read_text().split()[2] == "Z")
+        self.assertIsNone(other.poll())
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
