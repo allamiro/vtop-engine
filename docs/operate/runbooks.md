@@ -276,11 +276,13 @@ notice.
 **What it means.** A batch failed and its source refused to hand the range
 back for re-reading, or refused the re-read. For a file source: the file was
 truncated, replaced or rewritten in place, or rotated away and then removed,
-compressed or truncated before the re-read. That range is missing from the
-archive.
+compressed or truncated before the re-read. For a Kafka source: the topic was
+deleted and created again before the re-read
+([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from
+the archive.
 
 **What the engine already did.** It counted the range in
-`vtop_source_replay_refused_total` and logged an ERROR with the path. It did
+`vtop_source_replay_refused_total` and logged an ERROR with the path or topic. It did
 not archive anything in place of the missing range.
 
 **What to check.** The ERROR line for the path and range, and
@@ -1006,6 +1008,15 @@ the log:
   and nothing is read again yet. It takes the other id only when that is given
   `answers_needed` times in a row, a minute apart. Look for a broker that has lost
   contact with its controller.
+- `a failed range of ... was to be read again, and its topic was deleted and
+  recreated first` (ERROR): a batch had not been archived when the topic was
+  deleted. The range is lost, and counted in `vtop_source_replay_refused_total`. See
+  the `hole` line below.
+- `a kafka partition with a failed range to read again is not read yet`: a batch
+  failed, and the broker does not say whether the topic is still the one it was read
+  from. The engine asks every 30 seconds and reads the partition once it knows.
+  Nothing is skipped, but the topic's retention goes on. Bring back the brokers, or
+  let the engine's principal describe the topic.
 - no such line within a minute or two: the topic kept its id, so its log was cut
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
@@ -1037,8 +1048,8 @@ tell the topics apart in ranges that were recorded without an id.
 
 A `hole` with `failed and never re-archived` under the old topic's id is something
 else: a batch that was read, but not archived, before the engine found the change. An
-ERROR line at the time names it. There are two cases, and the ledger cannot tell them
-apart:
+ERROR line at the time names it, and the audit lists it as soon as a batch of the new
+topic is in the ledger. There are two cases, and the ledger cannot tell them apart:
 
 - it was read from the old topic: its records went with that topic;
 - it was read from the new topic in the minute before the change was found, and still

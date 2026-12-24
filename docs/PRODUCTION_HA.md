@@ -609,7 +609,8 @@ ranges tile:
   records);
 - a Kafka topic that was deleted and recreated is judged once per topic id; a new
   topic whose ranges begin exactly where the old one's end, above offset 0, was
-  not read from its beginning, which is a finding;
+  not read from its beginning, which is a finding; a failed range of the old topic
+  is a hole also above that topic's last commit (nothing can read it again);
 - ranges above the last committed point, and VERIFIED ranges held back from
   committing, are pending, not holes;
 - overlapping commits are counted as duplicates (expected under
