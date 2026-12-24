@@ -15,6 +15,10 @@
 //! fail during that window and requires the engine to come through it on its
 //! own, without a restart.
 //!
+//! One test breaks that model on purpose: a topic with two replicas that allows
+//! an unclean leader election loses its last records when a replica that is
+//! behind takes over. The records below the cut must still be archived.
+//!
 //! The cluster is started by `scripts/kafka-cluster.sh`, which prints the two
 //! variables this file reads:
 //!
@@ -38,11 +42,13 @@
 //! `integration_kafka_to_minio.rs` runs against the same cluster in the same
 //! job, so every live test also runs on three brokers.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use vtop_adapters::kafka_source::build_client_config;
+use vtop_adapters::base::{DiscoveredSource, SourceAdapter};
+use vtop_adapters::kafka_source::{build_client_config, KafkaSource};
 use vtop_core::config::KafkaSourceConfig;
-use vtop_core::types::ProgressMarker;
+use vtop_core::types::{ProgressMarker, SourceType, TelemetryFormat};
 
 #[path = "kafka_broker_env.rs"]
 mod broker_env;
@@ -111,16 +117,19 @@ fn unique(tag: &str) -> String {
 
 /// Create `topic`: one partition, replication 3, `min.insync.replicas` 2.
 async fn create_replicated_topic(topic: &str) {
-    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::admin::{NewTopic, TopicReplication};
+    let topic = NewTopic::new(topic, 1, TopicReplication::Fixed(3));
+    create_topic(topic.set("min.insync.replicas", "2")).await;
+}
+
+async fn create_topic(topic: rdkafka::admin::NewTopic<'_>) {
+    use rdkafka::admin::{AdminClient, AdminOptions};
     let admin: AdminClient<_> = build_client_config(&kafka_cfg("vtop-it-admin"))
         .unwrap()
         .create()
         .expect("admin client");
     admin
-        .create_topics(
-            &[NewTopic::new(topic, 1, TopicReplication::Fixed(3)).set("min.insync.replicas", "2")],
-            &AdminOptions::new(),
-        )
+        .create_topics(&[topic], &AdminOptions::new())
         .await
         .expect("create_topics call failed")
         .pop()
@@ -186,6 +195,11 @@ fn leader_of(topic: &str) -> i32 {
 
 /// Partition 0 of `topic` has all three replicas in sync again.
 fn wait_in_sync(topic: &str) {
+    wait_for_in_sync(topic, 3);
+}
+
+/// Partition 0 of `topic` has exactly `replicas` replicas in sync.
+fn wait_for_in_sync(topic: &str, replicas: usize) {
     use rdkafka::consumer::{BaseConsumer, Consumer};
     let probe: BaseConsumer = build_client_config(&kafka_cfg("vtop-it-metadata"))
         .unwrap()
@@ -202,12 +216,12 @@ fn wait_in_sync(topic: &str) {
                     .and_then(|t| t.partitions().first())
                     .map(|p| p.isr().len())
             });
-        if isr == Some(3) {
+        if isr == Some(replicas) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "partition 0 of {topic} did not get three replicas back in sync (in sync: {isr:?})"
+            "partition 0 of {topic} did not get to {replicas} replicas in sync (in sync: {isr:?})"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -431,4 +445,159 @@ async fn a_follower_stopped_mid_read_changes_nothing() {
 
     assert_tiles(&ranges, 200);
     assert_eq!(group_offset(&topic, &group), Some(200));
+}
+
+/// The records partition 0 of `topic` holds now, by offset.
+fn log_of(topic: &str) -> BTreeMap<i64, Vec<u8>> {
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::message::Message;
+    use rdkafka::topic_partition_list::TopicPartitionList;
+    let mut config = build_client_config(&kafka_cfg(&unique("log"))).unwrap();
+    config.set("enable.partition.eof", "false");
+    let probe: BaseConsumer = config.create().unwrap();
+    let limit = Duration::from_secs(30);
+    let (low, high) = probe.fetch_watermarks(topic, 0, limit).unwrap();
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(topic, 0, rdkafka::Offset::Offset(low))
+        .unwrap();
+    probe.assign(&tpl).unwrap();
+    let deadline = Instant::now() + FAILOVER_BUDGET;
+    let mut log = BTreeMap::new();
+    while log.last_key_value().is_none_or(|(last, _)| last + 1 < high) {
+        assert!(Instant::now() < deadline, "read {topic} to {high}");
+        if let Some(Ok(record)) = probe.poll(Duration::from_secs(1)) {
+            let payload = record.payload().unwrap_or_default().to_vec();
+            log.insert(record.offset(), payload);
+        }
+    }
+    log
+}
+
+/// One pass of `source` over `topic`, ten records at most: the first offset and
+/// the records. Nothing while no broker answers.
+async fn read_ten(source: &mut KafkaSource, topic: &str) -> Option<(i64, Vec<Vec<u8>>)> {
+    let of = DiscoveredSource {
+        source_type: SourceType::Kafka,
+        source_name: topic.to_owned(),
+        format: TelemetryFormat::Cef,
+    };
+    let pass = source
+        .read_all_batch_candidates(&[of], 10, 1 << 20, Duration::from_secs(1))
+        .await;
+    let outcomes = match pass {
+        Ok(report) => report.outcomes,
+        Err(e) => {
+            eprintln!("a pass failed: {e}");
+            return None;
+        }
+    };
+    for outcome in outcomes {
+        for read in outcome.result.unwrap_or_default() {
+            match &read.progress_start {
+                ProgressMarker::Kafka { start_offset, .. } if !read.records.is_empty() => {
+                    return Some((*start_offset, read.records));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// #727: a replica that is behind takes over (an unclean leader election), and
+/// the log is cut to where that replica ends. The engine has read to 99 and
+/// committed 0 to 29, and the log is cut at 55. The ranges 40 to 49 and 50 to
+/// 59 fail after that. The records of them that the log still holds are read
+/// again, and so is everything written since.
+#[tokio::test]
+#[ignore = "requires a three-broker Kafka cluster (scripts/kafka-cluster.sh)"]
+async fn a_log_cut_by_an_unclean_leader_election_is_read_again_below_the_cut() {
+    use rdkafka::admin::{NewTopic, TopicReplication};
+    let _cluster = one_node_down_at_a_time().await;
+    let nodes = nodes();
+    for reset in ["earliest", "latest"] {
+        let topic = unique("unclean");
+        let replicas: &[&[i32]] = &[&[1, 2]];
+        let new = NewTopic::new(&topic, 1, TopicReplication::Variable(replicas));
+        let new = new.set("unclean.leader.election.enable", "true");
+        create_topic(new.set("min.insync.replicas", "1")).await;
+        produce(&topic, 0, 55);
+        wait_for_in_sync(&topic, 2);
+
+        // One replica has 0 to 54 and stops. The other takes 55 to 99.
+        let ahead = leader_of(&topic);
+        let behind = if ahead == 1 { 2 } else { 1 };
+        let stopped = Stopped::node(&nodes[(behind - 1) as usize]);
+        wait_for_in_sync(&topic, 1);
+        produce(&topic, 55, 100);
+
+        let mut cfg = kafka_cfg(&format!("vtop-it-{topic}"));
+        cfg.topic_include_regex = format!("^{topic}$");
+        cfg.auto_offset_reset = "earliest".into();
+        let range = |start_offset, end_offset| ProgressMarker::Kafka {
+            topic: topic.clone(),
+            partition: 0,
+            start_offset,
+            end_offset,
+            consumer_group: cfg.consumer_group.clone(),
+            topic_id: None,
+        };
+        if reset == "latest" {
+            // A group with an offset, so that `latest` starts at 0 too.
+            let mut first = KafkaSource::new(cfg.clone(), TelemetryFormat::Cef).unwrap();
+            while read_ten(&mut first, &topic).await.is_none() {}
+            first.commit_progress(&range(0, 9)).await.unwrap();
+        }
+        cfg.auto_offset_reset = reset.into();
+        let mut source = KafkaSource::new(cfg.clone(), TelemetryFormat::Cef).unwrap();
+        let deadline = Instant::now() + FAILOVER_BUDGET;
+        let mut read: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+        while read.last_key_value().is_none_or(|(last, _)| *last < 99) {
+            assert!(Instant::now() < deadline, "read to 99");
+            if let Some((start, records)) = read_ten(&mut source, &topic).await {
+                read.extend((start..).zip(records));
+            }
+        }
+        source.commit_progress(&range(0, 29)).await.unwrap();
+
+        // The replica that is behind is the only one left.
+        let gone = Stopped::node(&nodes[(ahead - 1) as usize]);
+        stopped.start();
+        while leader_of(&topic) != behind {
+            assert!(Instant::now() < deadline + FAILOVER_BUDGET, "a new leader");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        produce(&topic, 1000, 1030);
+        let log = log_of(&topic);
+        assert_eq!(log.last_key_value().map(|(last, _)| *last), Some(84));
+
+        // The engine goes on below its position, and the ranges fail.
+        let deadline = Instant::now() + FAILOVER_BUDGET;
+        let (at, records) = loop {
+            assert!(Instant::now() < deadline, "nothing is read after the cut");
+            if let Some(read) = read_ten(&mut source, &topic).await {
+                break read;
+            }
+        };
+        eprintln!("FOUND {reset}: the log was cut at 55, and the client went on at {at}");
+        let mut since: BTreeMap<i64, Vec<u8>> = (at..).zip(records).collect();
+        for (start, end) in [(50, 59), (40, 49)] {
+            let failed = source.replay_from_marker(&range(start, end)).await;
+            assert!(failed.is_ok(), "{reset}: {start}..={end}: {failed:?}");
+        }
+        while since.last_key_value().is_none_or(|(last, _)| *last < 84) {
+            assert!(
+                Instant::now() < deadline,
+                "read to 84, got {:?}",
+                since.keys()
+            );
+            if let Some((start, records)) = read_ten(&mut source, &topic).await {
+                since.extend((start..).zip(records));
+            }
+        }
+        let missing: Vec<i64> = (40..=84).filter(|o| since.get(o) != log.get(o)).collect();
+        assert!(missing.is_empty(), "{reset}: not read again: {missing:?}");
+        gone.start();
+        wait_for_in_sync(&topic, 2);
+    }
 }

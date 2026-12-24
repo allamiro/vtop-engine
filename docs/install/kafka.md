@@ -116,9 +116,12 @@ nodes as `bootstrap_servers`, and then `tests/integration_kafka_cluster.rs`:
   started again and catches up while the engine reads on;
 - a follower is stopped the same way.
 
-Each requires every record committed exactly once, in order, without a
+Both require every record committed exactly once, in order, without a
 restart of the engine, and the consumer group's offset at the end of the
-partition. It runs nightly and on dispatch, and on a pull request that
+partition. A third test lets a replica that is behind take over a topic that
+allows it (`unclean.leader.election.enable`), which cuts the log short. It
+requires that ranges that fail afterwards are read again as far as the log
+still holds them. The workflow runs nightly and on dispatch, and on a pull request that
 changes the workflow, the script or the test.
 
 ## A topic that is deleted and created again

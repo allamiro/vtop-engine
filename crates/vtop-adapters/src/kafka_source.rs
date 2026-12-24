@@ -2614,6 +2614,10 @@ impl KafkaSource {
     /// Records below `first` can be in the log still, and a range of them that
     /// fails is read again as before: so the frontier is never raised here. It
     /// is lowered to `first`, because nothing from there on is committed.
+    ///
+    /// In the log of another topic, records below `first` were never read. A
+    /// new topic id shows that. Without one the partition is read from the
+    /// start of its log.
     fn log_went_back(&mut self, key: &(String, i32), was: i64, first: i64) {
         count_partition_event("recreated_or_truncated");
         self.partitions.suspects.insert(key.0.clone());
@@ -2625,8 +2629,10 @@ impl KafkaSource {
             "a kafka partition goes on at an offset below this consumer's position: its log was \
              cut short (unclean leader election), or the topic was deleted and recreated. Records \
              archived before can be archived twice. The engine asks for the topic's id now, and \
-             reads a recreated topic from its beginning. If the topic was recreated and no line \
-             says so, check its other partitions: see VtopKafkaTopicRecreated in the runbooks"
+             reads a recreated topic from its beginning. If the broker gives no topic ids, it \
+             reads this partition from the start of its log. If the topic was recreated and no \
+             other line says so, check its other partitions: see VtopKafkaTopicRecreated in the \
+             runbooks"
         );
         let through = self.old_log_through(key, was);
         let frontier = self.known_committed.get(key).map(|at| (*at).min(first));
@@ -2643,6 +2649,9 @@ impl KafkaSource {
         };
         self.read_again.insert(key.clone(), log);
         self.placed_in_other_log(key);
+        if first > 0 && self.topic_ids.current(&key.0).is_none() {
+            self.from_beginning.insert(key.clone());
+        }
         self.cursors
             .entry(key.clone())
             .or_default()
@@ -7873,6 +7882,8 @@ mod tests {
             let key = tp("t", 0);
             let held = src.resumed_by.entry("t".to_owned()).or_default();
             held.entry(0).or_default().placed_at = Some(30);
+            let id = Some("inc-1".to_owned());
+            src.topic_ids.ids.insert("t".to_owned(), id);
             src.known_committed.insert(key.clone(), 30);
             src.cursors.entry(key.clone()).or_default().last_read_offset = Some(99);
             src.log_went_back(&key, 100, 55);
@@ -7903,6 +7914,24 @@ mod tests {
             let read = read_t(&mut src, 10).await.unwrap();
             assert_eq!(read_range(&read), (40, 49), "{reset}");
         }
+    }
+
+    /// The client goes on at 55 in a log that ended below the position, and the
+    /// broker gives no topic id. The topic can have been recreated, so what is
+    /// below 55 is read too.
+    #[tokio::test]
+    async fn a_log_that_went_back_without_a_topic_id_is_read_from_its_start() {
+        let (_cluster, cfg) = mock_topic(60, "earliest");
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        let key = tp("t", 0);
+        src.known_committed.insert(key.clone(), 30);
+        src.cursors.entry(key.clone()).or_default().last_read_offset = Some(99);
+        src.log_went_back(&key, 100, 55);
+        let read = read_t(&mut src, 10).await.unwrap();
+        assert_eq!(read_range(&read), (0, 9));
+        assert_eq!(src.known_committed[&key], 0);
+        src.replay_from_marker(&range_of_t(0, 9)).await.unwrap();
+        assert_eq!(src.position(&key), Some(0), "a range that failed");
     }
 
     /// The log is another one now, and it was read past where a range of the

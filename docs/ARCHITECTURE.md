@@ -393,15 +393,31 @@ engine remembers the offset it expected when a partition delivers a later one,
 asks once a minute where the log begins, and counts what lies between in
 `vtop_retention_lost_records_total`, with a WARN line that names the offsets.
 
-The same answer comes for a position **above** the end of the log: the log was
-cut short by an unclean leader election, or the topic was recreated and the
-engine does not know it yet. It is read again from its first record. A record
-below the offset the partition was to go on at shows it, because a rewind of the
-engine's own moves that offset too. The engine then forgets what it held of the
-partition. The old committed position would otherwise move a range that fails now
-up past records that were not archived. A start does not commit a range it finds
-`VERIFIED` either when the log ends below it: the range is of the log before, and
-is done.
+A position **above** the end of the log means that the log was cut short by an
+unclean leader election, or that the topic was recreated and the engine does not
+know it yet. The partition goes on at the offset where the log was cut, if the
+broker can tell it, and otherwise at the log's first record. The engine sees it
+by a record below the offset the partition was to go on at: a rewind of its own
+moves that offset too. If the broker gives no topic ids, nothing tells the two
+cases apart, and the partition is read from the start of its log.
+
+Ranges of the log before can still be under way then, and their offsets do not
+say which log they are of:
+
+- A committed position above that offset is lowered to it. It is never raised:
+  the log still holds what is below the cut, and a range there that fails is read
+  again as before.
+- A range that begins at or above that offset and ends above what was read since
+  is of the log before. It is settled without a commit, and one that failed is
+  gone.
+- Any other range that ends below the old position can be of either log. It is
+  settled, and the group's offset follows it only where it goes on from the last
+  one. It does not move the position that a later rewind is held to. Records can
+  be archived twice for that, and none is passed over.
+
+A start does not commit a range it finds `VERIFIED` either when the log ends below
+it, or when the partition's leader does not say where the log ends. The range is
+archived and done, and the partition goes on from its own position.
 
 This is not a defect in the commit rule; it is the boundary of what a
 commit-after-verification design can assert. Every guarantee in this document
