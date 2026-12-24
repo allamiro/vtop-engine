@@ -1,0 +1,100 @@
+name: spool guard tests (throwaway)
+on:
+  push:
+    branches: ["bench/736-try-guard"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  BASE: a0179294
+jobs:
+  tests:
+    name: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [the cases fail without the change, after, faults 0, faults 1, faults 2]
+    services:
+      postgres:
+        image: postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          for try in 1 2 3; do
+            sudo timeout 240 apt-get update && sudo timeout 240 apt-get install -y --no-install-recommends \
+              cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config && exit 0
+          done
+          exit 1
+      - name: The new cases must fail without the change
+        if: matrix.engine == 'the cases fail without the change'
+        run: |
+          set -euo pipefail
+          cp crates/vtop-cli/tests/clock_steps.rs /tmp/
+          git checkout -q "$BASE" -- crates
+          cp /tmp/clock_steps.rs crates/vtop-cli/tests/
+          git status --short crates
+          t="cargo test -p vtop-cli --no-default-features --features postgres --test clock_steps --locked --no-fail-fast"
+          $t --no-run
+          $t -- spool > out.txt 2>&1 || true
+          sed -n '/^failures:/,$p' out.txt
+          grep -E '^test .*FAILED$' out.txt | sed -E 's/^test ([^ ]+) .*/\1/' | LC_ALL=C sort -u > failed.txt
+          echo "Fail without the change: $(wc -l < failed.txt)"; cat failed.txt
+          # Green only if exactly the cases of this change fail.
+          diff guard_before.txt failed.txt
+      - name: Format and clippy
+        if: matrix.engine == 'after'
+        run: |
+          cargo fmt --all --check
+          cargo clippy -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+          cargo clippy -p vtop-state -p vtop-cli --all-targets --locked --features vtop-state/postgres,vtop-cli/postgres -- -D warnings
+      - name: Both ledgers
+        if: (success() || failure()) && matrix.engine == 'after'
+        run: |
+          set -euo pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres --test clock_steps --locked --no-fail-fast
+          cargo test -p vtop-state --features postgres,test-support --test pg_battery --locked
+      - name: Everything
+        if: (success() || failure()) && matrix.engine == 'after'
+        run: cargo test -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --locked --no-fail-fast
+      # Every fault must turn at least one test red.
+      - name: Planted faults
+        if: startsWith(matrix.engine, 'faults')
+        env:
+          PART: ${{ matrix.engine }}
+        run: |
+          set +e -uo pipefail
+          for fault in $(python3 guard_faults.py | awk -v p="${PART#faults }" 'NR % 3 == p'); do
+            echo "::group::$fault"
+            git checkout -q crates; python3 guard_faults.py "$fault" || exit 1
+            { cargo test -p vtop-adapters --lib --no-default-features --locked --no-fail-fast -- syslog_spool
+              cargo test -p vtop-state --lib --locked --no-fail-fast
+              cargo test -p vtop-cli --lib --locked --no-fail-fast -- a_start_that_cannot_record
+              cargo test -p vtop-cli --no-default-features --features postgres --test clock_steps --locked --no-fail-fast -- spool; } > out.txt 2>&1
+            grep -E '^error|test result|FAILED|timed out' out.txt
+            echo "::endgroup::"
+            if grep -q '^error\[' out.txt; then echo "$fault: DOES NOT BUILD"
+            elif grep -q '\.\.\. FAILED' out.txt; then
+              echo "$fault: seen by $(grep -E '\.\.\. FAILED' out.txt | sed 's/^test //; s/ \.\.\. FAILED//' | sort -u | tr '\n' ' ')"
+            else echo "$fault: NOT SEEN"; fi
+          done | tee summary.txt
+          echo; echo SUMMARY; grep -E ': (seen by|NOT SEEN|DOES NOT)' summary.txt
+          ! grep -qE 'NOT SEEN|DOES NOT' summary.txt
