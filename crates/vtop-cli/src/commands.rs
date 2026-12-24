@@ -780,6 +780,11 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .count();
             let unfinished = engine.ranges_unfinished(&source_type);
             let in_part = engine.sources_read_in_part(&source_type);
+            let behind = if source_type == SourceType::File {
+                engine.files_left_behind()
+            } else {
+                0
+            };
             let uncommitted = outcomes.iter().filter(|o| !o.committed).count();
             let mut notes = Vec::new();
             if left > 0 {
@@ -788,6 +793,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if not_read > 0 {
                 let unnamed = engine.sources_not_named();
                 notes.push(crate::engine::sources_not_read_note(not_read, unnamed));
+            }
+            if behind > 0 {
+                notes.push(crate::engine::files_left_behind_note(behind));
             }
             if in_part > 0 {
                 notes.push(crate::engine::sources_read_in_part_note(in_part));
@@ -807,6 +815,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     files_left = left,
                     sources_not_read = not_read,
                     sources_read_in_part = in_part,
+                    files_left_behind = behind,
                     ranges_not_handed_back = refused,
                     ranges_unfinished = unfinished,
                     batches_not_committed = uncommitted,

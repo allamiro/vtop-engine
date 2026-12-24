@@ -1,0 +1,902 @@
+//! A file renamed to a name no source pattern matches is read to its end
+//! ([`super::follow`]), line by line and as whole files.
+
+use super::tests::{src, Events};
+use super::*;
+use std::io::Write;
+use std::sync::Mutex;
+
+/// A source over files in a directory of its own, what its passes returned,
+/// and what of that is not committed.
+struct Run {
+    dir: tempfile::TempDir,
+    fs: FileSource,
+    max_records: usize,
+    reads: Vec<ReadResult>,
+    lines: Vec<String>,
+}
+
+fn lines_of(read: &ReadResult) -> Vec<String> {
+    let text = read.records.iter().map(|r| String::from_utf8_lossy(r));
+    // A whole file is one record.
+    text.flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
+fn range(marker: &ProgressMarker) -> (String, Option<u64>, u64, u64) {
+    let ProgressMarker::File {
+        path,
+        inode,
+        start_byte,
+        end_byte,
+        ..
+    } = marker
+    else {
+        panic!("a file marker");
+    };
+    (path.clone(), *inode, *start_byte, *end_byte)
+}
+
+fn append(path: &str, text: &str) {
+    let mut options = std::fs::OpenOptions::new();
+    let mut file = options.create(true).append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn inode_at(path: &str) -> u64 {
+    inode_of(&std::fs::metadata(path).unwrap()).unwrap()
+}
+
+impl Run {
+    fn new(whole: bool, patterns: &[&str]) -> Self {
+        Self::with(whole, patterns, false)
+    }
+
+    fn with(whole: bool, patterns: &[&str], delete: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let patterns = patterns
+            .iter()
+            .map(|pattern| dir.path().join(pattern).display().to_string())
+            .collect();
+        let fs = FileSource::with_mode(patterns, TelemetryFormat::Raw, delete, whole)
+            .with_delete_quiet_period(Duration::ZERO);
+        Self {
+            dir,
+            fs,
+            max_records: 100,
+            reads: Vec::new(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn at(&self, name: &str) -> String {
+        self.dir.path().join(name).display().to_string()
+    }
+
+    /// One pass as the engine makes it: a discovery, and a read of what it
+    /// found. The lines it returned.
+    async fn pass(&mut self) -> Vec<String> {
+        let sources = self.fs.discover_sources().await.unwrap();
+        self.pass_over(&sources).await
+    }
+
+    async fn pass_over(&mut self, sources: &[DiscoveredSource]) -> Vec<String> {
+        let report = self
+            .fs
+            .read_all_batch_candidates(sources, self.max_records, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        for outcome in report.outcomes {
+            let reads = outcome.result.unwrap_or_default();
+            for read in reads.into_iter().filter(|read| !read.is_empty()) {
+                got.extend(lines_of(&read));
+                self.reads.push(read);
+            }
+        }
+        self.lines.extend(got.iter().cloned());
+        got
+    }
+
+    async fn commit(&mut self) {
+        for read in std::mem::take(&mut self.reads) {
+            self.fs.commit_progress(&read.progress_end).await.unwrap();
+        }
+    }
+
+    /// Read `text` at `path` and commit it.
+    async fn archived(&mut self, name: &str, text: &str) {
+        std::fs::write(self.at(name), text).unwrap();
+        self.pass().await;
+        self.commit().await;
+        assert_eq!(self.lines, text.lines().collect::<Vec<_>>(), "the control");
+    }
+
+    /// Pass and commit until three passes in a row return nothing.
+    async fn settle(&mut self) {
+        let mut idle = 0;
+        for _ in 0..100 {
+            idle = if self.pass().await.is_empty() {
+                idle + 1
+            } else {
+                0
+            };
+            self.commit().await;
+            if idle == 3 {
+                return;
+            }
+        }
+        panic!("the source did not go quiet: {:?}", self.lines);
+    }
+}
+
+const MODES: [(&str, bool); 2] = [("lines", false), ("whole files", true)];
+
+/// The fault: `app.log` is read and committed, gets two more lines, and is
+/// renamed to a name no pattern matches; a new `app.log` is started. The two
+/// lines were never read. They are, before the new file's, under the path they
+/// were written at and with the inode and offsets of the old file.
+#[tokio::test]
+async fn what_was_not_read_before_a_rename_to_an_unlisted_name_is_read() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\ntwo\n").await;
+        let (at, old) = (run.at("app.log"), inode_at(&run.at("app.log")));
+        append(&at, "three\nfour\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        let new = inode_at(&at);
+
+        let mut ranges = Vec::new();
+        for _ in 0..4 {
+            run.pass().await;
+            ranges.extend(run.reads.iter().map(|read| {
+                let (_, _, from, _) = range(&read.progress_start);
+                let (path, inode, _, end) = range(&read.progress_end);
+                (path, inode, from, end)
+            }));
+            run.commit().await;
+        }
+        assert_eq!(
+            run.lines,
+            ["one", "two", "three", "four", "fresh"],
+            "{mode}"
+        );
+        assert_eq!(
+            ranges,
+            [(at.clone(), Some(old), 8, 19), (at, Some(new), 0, 6)],
+            "{mode}"
+        );
+        assert_eq!(run.fs.take_left_behind(), 0, "{mode}");
+        assert!(run.fs.take_refused_rereads().is_empty(), "{mode}");
+    }
+}
+
+/// The same with the last window read but not committed when the file is
+/// renamed, whether its batch is committed before the rest is read or after.
+#[tokio::test]
+async fn a_window_in_flight_at_the_rename_is_neither_lost_nor_read_twice() {
+    for (mode, whole) in MODES {
+        for late in [false, true] {
+            let case = format!("{mode}, committed late: {late}");
+            let mut run = Run::new(whole, &["app.log"]);
+            let at = run.at("app.log");
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            run.pass().await;
+            append(&at, "three\n");
+            std::fs::rename(&at, run.at("app.log.1")).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+            if !late {
+                run.commit().await;
+            }
+            run.pass().await;
+            run.pass().await;
+            run.settle().await;
+            assert_eq!(run.lines, ["one", "two", "three", "fresh"], "{case}");
+        }
+    }
+}
+
+/// With nothing at the path no pattern matches anything. The path stays a
+/// source until the file that left it is read to its end.
+#[tokio::test]
+async fn a_file_renamed_with_nothing_in_its_place_is_read_to_its_end() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let at = run.at("app.log");
+        append(&at, "two\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "two"], "{mode}");
+        assert!(
+            run.fs.discover_sources().await.unwrap().is_empty(),
+            "{mode}: and then it is none"
+        );
+        std::fs::write(&at, "fresh\n").unwrap();
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "two", "fresh"], "{mode}");
+    }
+}
+
+/// `compress` without `delaycompress`: the file is gone before the next pass.
+#[tokio::test]
+async fn a_file_removed_while_it_is_held_is_read_to_its_end() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let at = run.at("app.log");
+        append(&at, "two\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        std::fs::remove_file(run.at("app.log.1")).unwrap();
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "two", "fresh"], "{mode}");
+    }
+}
+
+/// The descriptor follows the file, whatever it is called next.
+#[tokio::test]
+async fn a_file_renamed_twice_is_read_to_its_end() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let at = run.at("app.log");
+        append(&at, "two\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        std::fs::rename(run.at("app.log.1"), run.at("app.log.2")).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "two", "fresh"], "{mode}");
+    }
+}
+
+/// A writer goes on writing to the renamed file until it opens the path again,
+/// also when nothing was unread at the rename. What it writes is read for as
+/// long as the file is looked at, which every new line extends; the new file
+/// is read meanwhile. Then the descriptor is closed.
+#[tokio::test]
+async fn what_is_written_after_the_rename_is_read_until_the_file_stops_growing() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "").unwrap();
+        run.pass().await;
+        for n in 0..5 {
+            append(&rotated, &format!("late {n}\n"));
+            append(&at, &format!("fresh {n}\n"));
+            run.pass().await;
+            run.pass().await;
+            run.commit().await;
+        }
+        run.settle().await;
+        let mut got = run.lines.clone();
+        got.sort();
+        let mut all: Vec<String> = (0..5).map(|n| format!("fresh {n}")).collect();
+        all.extend((0..5).map(|n| format!("late {n}")));
+        all.push("one".to_owned());
+        assert_eq!(got, all, "{mode}");
+
+        assert_eq!(run.fs.rotated.len(), 1, "{mode}: still looked at");
+        run.fs.linger = Duration::ZERO;
+        run.pass().await;
+        assert!(run.fs.rotated.is_empty(), "{mode}: and then let go");
+    }
+}
+
+/// A renamed file is looked at for a minute after it last grew.
+#[test]
+fn a_renamed_file_is_looked_at_for_a_minute() {
+    let fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+    assert_eq!(fs.linger, Duration::from_secs(60));
+}
+
+/// A writer that never opens the path again: the file at the path has every
+/// other read from the first end of the old one on.
+#[tokio::test]
+async fn a_renamed_file_that_never_stops_growing_does_not_keep_the_new_one_waiting() {
+    let mut run = Run::new(false, &["app.log"]);
+    run.archived("app.log", "one\n").await;
+    let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+    std::fs::rename(&at, &rotated).unwrap();
+    std::fs::write(&at, "fresh\n").unwrap();
+    for n in 0..6 {
+        append(&rotated, &format!("late {n}\n"));
+        run.pass().await;
+        run.commit().await;
+    }
+    assert!(run.lines.contains(&"fresh".to_owned()), "{:?}", run.lines);
+    assert!(run.lines.contains(&"late 3".to_owned()), "{:?}", run.lines);
+}
+
+/// A second and a third rotation while a long rest of the first file is still
+/// being read, one line a pass: the file at the path is held from the pass
+/// that finds it, so nothing of it is lost either, and the files are read in
+/// the order they were written.
+#[tokio::test]
+async fn files_rotated_while_an_earlier_one_is_read_on_are_read_too() {
+    let mut run = Run::new(false, &["app.log"]);
+    run.archived("app.log", "a0\n").await;
+    run.max_records = 1;
+    let at = run.at("app.log");
+    append(&at, "a1\na2\na3\na4\na5\na6\n");
+    std::fs::rename(&at, run.at("app.log.1")).unwrap();
+    std::fs::write(&at, "b1\n").unwrap();
+    assert_eq!(run.pass().await, ["a1"]);
+    append(&at, "b2\n");
+    std::fs::rename(&at, run.at("app.log.2")).unwrap();
+    std::fs::write(&at, "").unwrap();
+    assert_eq!(run.pass().await, ["a2"]);
+    // Empty when the last pass found it.
+    append(&at, "c1\nc2\n");
+    std::fs::rename(&at, run.at("app.log.3")).unwrap();
+    std::fs::write(&at, "d1\n").unwrap();
+    run.settle().await;
+    assert_eq!(
+        run.lines,
+        ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "b1", "b2", "c1", "c2", "d1"]
+    );
+}
+
+/// `logrotate` with `create` leaves an empty file. What is written to it and
+/// renamed away before the next pass is read, once a pass has seen it empty.
+#[tokio::test]
+async fn a_file_seen_empty_is_read_when_it_is_renamed_before_the_next_pass() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "").unwrap();
+        run.pass().await;
+        append(&at, "one\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        std::fs::write(&at, "two\n").unwrap();
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "two"], "{mode}");
+    }
+}
+
+/// The file is renamed after the pass has looked where it is, and before it
+/// opens the path: the read finds the new file. Whether the old one is read
+/// on through its descriptor is decided by a listing made after that - under
+/// a listed name it is a source, and its lines would be archived twice.
+#[tokio::test]
+async fn a_rename_between_the_look_and_the_read_loses_nothing_and_repeats_nothing() {
+    for (mode, whole) in MODES {
+        for pattern in ["app.log", "app.log*"] {
+            let case = format!("{mode}, {pattern}");
+            let mut run = Run::new(whole, &[pattern]);
+            run.archived("app.log", "one\n").await;
+            let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+            append(&at, "two\n");
+            let once = Mutex::new(Some((at.clone(), rotated)));
+            run.fs.read_delay = Some(Box::new(move |_| {
+                if let Some((at, rotated)) = once.lock().unwrap().take() {
+                    std::fs::rename(&at, rotated).unwrap();
+                    std::fs::write(&at, "fresh\n").unwrap();
+                }
+                Duration::ZERO
+            }));
+            run.settle().await;
+            let mut got = run.lines.clone();
+            got.sort();
+            assert_eq!(got, ["fresh", "one", "two"], "{case}");
+            assert_eq!(run.fs.take_left_behind(), 0, "{case}");
+        }
+    }
+}
+
+/// A file renamed to a listed name is read there and nowhere else, also one
+/// that gets that name only while it is looked at after its end.
+#[tokio::test]
+async fn a_file_under_a_listed_name_is_read_only_there() {
+    for (mode, whole) in MODES {
+        for by_way_of in [None, Some("elsewhere")] {
+            let case = format!("{mode}, by way of {by_way_of:?}");
+            let mut run = Run::new(whole, &["app.log", "old.*"]);
+            run.archived("app.log", "one\n").await;
+            let at = run.at("app.log");
+            append(&at, "two\n");
+            let mut from = at.clone();
+            if let Some(name) = by_way_of {
+                std::fs::rename(&at, run.at(name)).unwrap();
+                from = run.at(name);
+                run.settle().await;
+            }
+            std::fs::rename(from, run.at("old.1")).unwrap();
+            append(&run.at("old.1"), "three\n");
+            std::fs::write(&at, "fresh\n").unwrap();
+            run.settle().await;
+            let mut got = run.lines.clone();
+            got.sort();
+            assert_eq!(got, ["fresh", "one", "three", "two"], "{case}");
+            assert!(run.fs.rotated.is_empty(), "{case}: let go");
+        }
+    }
+}
+
+/// Without a descriptor there is no way back to the file, and that is said:
+/// the inode, and from which byte on lines may be missing. Not for a file a
+/// pattern matches under its new name.
+#[tokio::test]
+async fn a_file_no_descriptor_was_kept_on_is_reported() {
+    for (mode, whole) in MODES {
+        for (pattern, said) in [("app.log", 1), ("app.log*", 0)] {
+            let case = format!("{mode}, {pattern}");
+            let mut run = Run::new(whole, &[pattern]);
+            run.fs = run.fs.with_hold_limits(0, Duration::from_secs(3600));
+            run.archived("app.log", "one\n").await;
+            let at = run.at("app.log");
+            append(&at, "two\n");
+            std::fs::rename(&at, run.at("app.log.1")).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+            let (events, _guard) = Events::capture();
+            run.settle().await;
+            assert_eq!(run.fs.take_left_behind(), said, "{case}");
+            assert_eq!(
+                events.levels("while no descriptor was kept on it"),
+                vec![tracing::Level::WARN; said],
+                "{case}"
+            );
+            assert_eq!(run.lines.contains(&"two".to_owned()), said == 0, "{case}");
+            assert!(run.lines.contains(&"fresh".to_owned()), "{case}");
+        }
+    }
+}
+
+/// A batch of the rest fails after its file was renamed and more was written
+/// to it: the window read again ends where the failed one did, so its object
+/// is the same one, and the lines after it are read next.
+#[tokio::test]
+async fn a_failed_batch_of_the_rest_is_read_again_to_the_same_offsets() {
+    let mut run = Run::new(false, &["app.log"]);
+    run.archived("app.log", "one\n").await;
+    let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+    append(&at, "two\nthree\n");
+    std::fs::rename(&at, &rotated).unwrap();
+    std::fs::write(&at, "fresh\n").unwrap();
+    assert_eq!(run.pass().await, ["two", "three"]);
+    let failed = run.reads.remove(0);
+    let (start, end) = (failed.progress_start, failed.progress_end);
+    append(&rotated, "four\n");
+    run.fs.replay_from_marker(&start).await.unwrap();
+    let as_cut = ReplayRange {
+        start: start.clone(),
+        end: end.clone(),
+    };
+    assert_eq!(run.fs.bound_replays(&[as_cut]), [true]);
+
+    run.lines.clear();
+    run.pass().await;
+    let again = &run.reads[0];
+    assert_eq!(range(&again.progress_start), range(&start));
+    assert_eq!(range(&again.progress_end), range(&end));
+    assert!(run.fs.take_refused_cuts().is_empty());
+    run.settle().await;
+    assert_eq!(run.lines, ["two", "three", "four", "fresh"]);
+}
+
+/// "Could not find out" is not "gone": the read of the rest fails for a while.
+/// The descriptor is kept, the file at the path is read in between, no range
+/// is counted as refused, and the rest is read once it can be.
+#[tokio::test]
+async fn a_rest_that_cannot_be_read_for_a_while_is_read_later() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let at = run.at("app.log");
+        append(&at, "two\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        // A descriptor whose reads fail: one on a directory.
+        let broken = std::fs::File::open(run.dir.path()).unwrap();
+        run.fs.follow_departures().await;
+        let good = std::mem::replace(&mut run.fs.rotated[0].held.file, broken);
+        for _ in 0..4 {
+            run.pass().await;
+        }
+        assert_eq!(run.lines, ["one", "fresh"], "{mode}");
+        run.fs.rotated[0].held.file = good;
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "fresh", "two"], "{mode}");
+        assert!(run.fs.take_refused_rereads().is_empty(), "{mode}");
+        assert_eq!(run.fs.take_left_behind(), 0, "{mode}");
+    }
+}
+
+/// A rest that can never be read is given up, and said with how much it is:
+/// a whole file whose rest is over `max_bytes`, and a file cut short. The file
+/// at the path is read all the same.
+#[tokio::test]
+async fn a_rest_that_can_never_be_read_is_reported_and_given_up() {
+    for (mode, whole) in [("a rest over max_bytes", true), ("cut short", false)] {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+        append(&at, &"x".repeat((1 << 20) + 1));
+        append(&at, "\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        if !whole {
+            run.fs.follow_departures().await;
+            let file = std::fs::File::options().write(true).open(&rotated);
+            file.unwrap().set_len(2).unwrap();
+        }
+        let (events, _guard) = Events::capture();
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "fresh"], "{mode}");
+        assert_eq!(run.fs.take_left_behind(), 1, "{mode}");
+        assert_eq!(
+            events.levels("it is not archived. Look for the file"),
+            [tracing::Level::ERROR],
+            "{mode}"
+        );
+        assert!(run.fs.take_refused_rereads().is_empty(), "{mode}");
+        assert!(run.fs.rotated.is_empty(), "{mode}");
+    }
+}
+
+/// A last line without a newline is never archived. It is read once, not in
+/// every pass, and said when the file is let go.
+#[tokio::test]
+async fn a_last_line_without_a_newline_is_said_when_the_file_is_let_go() {
+    let mut run = Run::new(false, &["app.log"]);
+    run.archived("app.log", "one\n").await;
+    let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+    append(&at, "two\nhal");
+    std::fs::rename(&at, &rotated).unwrap();
+    std::fs::write(&at, "fresh\n").unwrap();
+    run.settle().await;
+    assert_eq!(run.lines, ["one", "two", "fresh"]);
+    assert!(
+        run.fs.discover_sources().await.unwrap().len() == 1 && !run.fs.rotated[0].replaying(),
+        "nothing to read"
+    );
+    append(&rotated, "f\nunfin");
+    run.settle().await;
+    assert_eq!(run.lines, ["one", "two", "fresh", "half"]);
+    let (events, _guard) = Events::capture();
+    run.fs.linger = Duration::ZERO;
+    run.pass().await;
+    assert_eq!(
+        events.levels("ends in 5 bytes without a newline"),
+        [tracing::Level::WARN]
+    );
+    assert!(run.fs.rotated.is_empty());
+}
+
+/// Many files renamed at once: their rests take turns within the bound of a
+/// pass, as any other read, and are all read.
+#[tokio::test]
+async fn the_rests_of_many_files_stay_within_the_bound_of_a_pass() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["*.log"]);
+        for n in 0..6 {
+            std::fs::write(run.at(&format!("{n}.log")), format!("{n} a\n")).unwrap();
+        }
+        run.pass().await;
+        run.commit().await;
+        for n in 0..6 {
+            let at = run.at(&format!("{n}.log"));
+            append(&at, &format!("{n} b\n"));
+            std::fs::rename(&at, format!("{at}.1")).unwrap();
+            std::fs::write(&at, format!("{n} c\n")).unwrap();
+        }
+        for pass in 0..12 {
+            let limit = PassLimit {
+                files: 2,
+                bytes: usize::MAX,
+            };
+            run.fs.limit_next_pass(Some(limit), Default::default());
+            let got = run.pass().await;
+            assert!(got.len() <= 2, "{mode}, pass {pass}: {got:?}");
+            run.commit().await;
+        }
+        let mut got = run.lines.clone();
+        got.sort();
+        let all: Vec<String> = (0..6)
+            .flat_map(|n| ["a", "b", "c"].map(|of| format!("{n} {of}")))
+            .collect();
+        assert_eq!(got, all, "{mode}");
+    }
+}
+
+/// At the limit, a descriptor kept only in case its file is renamed gives way
+/// to one a range is not committed of, the longest without a new line first,
+/// and never the other way round.
+#[tokio::test]
+async fn a_descriptor_kept_for_a_rename_gives_way_to_one_with_a_range_in_flight() {
+    let mut run = Run::new(false, &["*.log"]);
+    run.fs = run.fs.with_hold_limits(3, Duration::from_secs(3600));
+    for name in ["idle.log", "live.log"] {
+        std::fs::write(run.at(name), "1\n").unwrap();
+        run.pass().await;
+        run.commit().await;
+    }
+    std::fs::write(run.at("busy.log"), "1\n").unwrap();
+    run.pass().await;
+    let held = |run: &Run| {
+        let mut names: Vec<String> = run.fs.held.keys().cloned().collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        held(&run),
+        ["busy.log", "idle.log", "live.log"].map(|name| run.at(name)),
+        "the control"
+    );
+    append(&run.at("live.log"), "2\n");
+    run.pass().await;
+    run.reads.retain(|read| {
+        let (path, ..) = range(&read.progress_end);
+        path.ends_with("busy.log")
+    });
+    let live = run.at("live.log");
+    run.fs.held.get_mut(&live).unwrap().committed = 4;
+    for name in ["n1.log", "n2.log", "n3.log"] {
+        std::fs::write(run.at(name), "1\n").unwrap();
+        run.pass().await;
+        assert!(held(&run).contains(&run.at("busy.log")), "in flight");
+        assert!(run.fs.held.len() + run.fs.rotated.len() <= 3);
+    }
+    assert!(!held(&run).contains(&run.at("idle.log")));
+}
+
+/// A file that has just been renamed with lines unread is not the one that
+/// gives way.
+#[tokio::test]
+async fn a_file_renamed_with_lines_unread_does_not_give_way() {
+    let mut run = Run::new(false, &["*.log"]);
+    run.fs = run.fs.with_hold_limits(2, Duration::from_secs(3600));
+    for name in ["a.log", "b.log"] {
+        std::fs::write(run.at(name), "1\n").unwrap();
+        run.pass().await;
+        run.commit().await;
+    }
+    append(&run.at("a.log"), "2\n");
+    std::fs::rename(run.at("a.log"), run.at("a.gone")).unwrap();
+    assert!(run.fs.close_one(&Default::default(), false));
+    let held: Vec<&String> = run.fs.held.keys().collect();
+    assert_eq!(held, [&run.at("a.log")], "b.log had nothing unread");
+    assert!(
+        !run.fs.close_one(&Default::default(), false),
+        "and it is the only one left"
+    );
+}
+
+/// `delete_after_commit` proves with a lease that nobody has the file open,
+/// and our own descriptors count. The one kept on a file with two names is
+/// kept under one of them: whichever is deleted first, both go.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_descriptor_kept_for_a_rename_does_not_stop_the_delete_of_its_file() {
+    for (mode, whole) in MODES {
+        let mut run = Run::with(whole, &["*.log"], true);
+        let (a, b) = (run.at("a.log"), run.at("b.log"));
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        run.pass().await;
+        assert_eq!(run.fs.held.len(), 2, "{mode}: held under both names");
+        run.commit().await;
+        for _ in 0..6 {
+            run.pass().await;
+            run.commit().await;
+        }
+        let left: Vec<bool> = [&a, &b].map(|path| Path::new(path).exists()).to_vec();
+        assert_eq!(left, [false, false], "{mode}: {:?}", run.fs.notices);
+        assert!(run.fs.held.is_empty(), "{mode}: closed with the delete");
+    }
+}
+
+/// `delete_after_commit` never deletes a file that was renamed to a name that
+/// is no source, though it is read to its end.
+#[tokio::test]
+async fn a_file_renamed_to_an_unlisted_name_is_read_and_not_deleted() {
+    for (mode, whole) in MODES {
+        let mut run = Run::with(whole, &["app.log"], true);
+        run.fs.delete_quiet = Duration::from_secs(3600);
+        run.archived("app.log", "one\n").await;
+        let (at, rotated) = (run.at("app.log"), run.at("app.log.1"));
+        append(&at, "two\n");
+        std::fs::rename(&at, &rotated).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        run.fs.delete_quiet = Duration::ZERO;
+        run.settle().await;
+        assert_eq!(run.lines, ["one", "two", "fresh"], "{mode}");
+        assert!(Path::new(&rotated).exists(), "{mode}");
+    }
+}
+
+/// Windows of the renamed file and of the new one can have the same offsets.
+/// A commit of the first is not taken for one of the second: that would lose
+/// the record of the second's, whose commit would then move the read position
+/// back.
+#[tokio::test]
+async fn a_commit_of_the_renamed_file_is_not_one_of_the_file_at_the_path() {
+    let mut run = Run::new(false, &["app.log"]);
+    let at = run.at("app.log");
+    std::fs::write(&at, "").unwrap();
+    run.pass().await;
+    append(&at, "old\n");
+    std::fs::rename(&at, run.at("app.log.1")).unwrap();
+    std::fs::write(&at, "new\n").unwrap();
+    while run.reads.len() < 2 {
+        run.pass().await;
+    }
+    append(&at, "more\n");
+    run.pass().await;
+    assert_eq!(run.lines, ["old", "new", "more"]);
+    let ends: Vec<ProgressMarker> = run.reads.drain(..).map(|r| r.progress_end).collect();
+    assert_eq!(range(&ends[0]).3, range(&ends[1]).3, "the same offsets");
+    run.fs.commit_progress(&ends[0]).await.unwrap();
+    run.fs.commit_progress(&ends[1]).await.unwrap();
+    assert_eq!(run.pass().await, Vec::<String>::new(), "nothing twice");
+}
+
+/// A file that waited for its turn in a bounded pass and was renamed is not
+/// reported as lost when its descriptor is kept: it is read.
+#[tokio::test]
+async fn a_held_file_renamed_while_it_waits_for_its_turn_is_read_and_not_reported() {
+    let mut run = Run::new(false, &["*.log"]);
+    for name in ["a.log", "b.log"] {
+        std::fs::write(run.at(name), "1\n").unwrap();
+    }
+    run.pass().await;
+    run.commit().await;
+    for name in ["a.log", "b.log"] {
+        append(&run.at(name), "2\n");
+    }
+    let one = PassLimit {
+        files: 1,
+        bytes: usize::MAX,
+    };
+    run.fs.limit_next_pass(Some(one), Default::default());
+    assert_eq!(run.pass().await, ["2"]);
+    assert_eq!(run.fs.waiting, 1, "b.log waits");
+    std::fs::rename(run.at("b.log"), run.at("b.gone")).unwrap();
+    std::fs::write(run.at("b.log"), "3\n").unwrap();
+    run.settle().await;
+    assert_eq!(run.lines, ["1", "1", "2", "2", "3"]);
+    assert_eq!(run.fs.take_lost_while_left(), LostWhileLeft::default());
+}
+
+/// What a start says of a file that is not where it was archived. `rows` is
+/// what is archived of it, `size` how long it was then.
+async fn said_at_start(
+    pattern: &str,
+    archived: usize,
+    text: &str,
+    change: impl FnOnce(&str),
+) -> (Vec<(tracing::Level, String)>, usize, Vec<String>) {
+    let mut run = Run::new(false, &[pattern]);
+    let at = run.at("app.log");
+    std::fs::write(&at, text).unwrap();
+    let bytes = text.as_bytes();
+    run.fs.seed_committed_from(
+        &at,
+        archived as u64,
+        Some(inode_at(&at)),
+        Some(bytes.len() as u64),
+        ContentFingerprint::of(bytes),
+        ContentFingerprint::of_tail(&bytes[..archived]),
+    );
+    change(&at);
+    let (events, _guard) = Events::capture();
+    run.fs.report_left_behind();
+    let count = run.fs.take_left_behind();
+    let said: Vec<(tracing::Level, String)> = events
+        .all()
+        .into_iter()
+        .filter(|(level, _)| *level <= tracing::Level::WARN)
+        .collect();
+    run.settle().await;
+    assert_eq!(
+        run.fs.take_left_behind(),
+        0,
+        "nothing said again by the first read"
+    );
+    (said, count, run.lines)
+}
+
+/// At a start no descriptor is left. A file that was renamed to an unlisted
+/// name since is looked for, and what is not archived of it is said and not
+/// read.
+#[tokio::test]
+async fn a_start_says_what_is_not_archived_of_a_file_renamed_while_stopped() {
+    let rename = |at: &str| {
+        std::fs::rename(at, format!("{at}.1")).unwrap();
+        std::fs::write(at, "fresh\n").unwrap();
+    };
+    let (said, count, lines) = said_at_start("app.log", 4, "one\ntwo\n", rename).await;
+    assert_eq!((said.len(), count), (1, 1), "{said:?}");
+    assert!(said[0].1.contains("4 bytes of "), "{said:?}");
+    assert!(said[0].1.contains("app.log.1 are not archived"), "{said:?}");
+    assert_eq!(lines, ["fresh"], "it is not read");
+
+    // Lines written after the last read are counted too.
+    let (said, ..) = said_at_start("app.log", 8, "one\ntwo\n", |at| {
+        append(at, "three\n");
+        rename(at);
+    })
+    .await;
+    assert!(said[0].1.contains("6 bytes of "), "{said:?}");
+
+    // All of it is archived: nothing to say.
+    let (said, count, _) = said_at_start("app.log", 8, "one\ntwo\n", rename).await;
+    assert_eq!((said.len(), count), (0, 0), "{said:?}");
+
+    // A pattern matches its new name: it is read there.
+    let (said, count, _) = said_at_start("app.log*", 4, "one\ntwo\n", rename).await;
+    assert_eq!((said.len(), count), (0, 0), "{said:?}");
+}
+
+/// A file that cannot be found is said so when another is at its path, or
+/// when it was seen longer than what is archived of it. One that is gone with
+/// its path and was archived whole was cleaned up.
+#[tokio::test]
+async fn a_start_says_which_file_it_cannot_find() {
+    let compress = |at: &str| {
+        // Another inode for the new file, whatever the filesystem reuses.
+        std::fs::write(format!("{at}.new"), "fresh\n").unwrap();
+        std::fs::remove_file(at).unwrap();
+        std::fs::rename(format!("{at}.new"), at).unwrap();
+    };
+    let (said, count, _) = said_at_start("app.log", 8, "one\ntwo\n", compress).await;
+    assert_eq!((said.len(), count), (1, 1), "{said:?}");
+    assert!(said[0].1.contains("cannot be found"), "{said:?}");
+    assert!(said[0].1.contains("after byte 8 is not in"), "{said:?}");
+    assert!(!said[0].1.contains("at least"), "{said:?}");
+
+    let (said, ..) = said_at_start("app.log", 4, "one\ntwo\n", compress).await;
+    assert!(said[0].1.contains("at least 8 bytes"), "{said:?}");
+
+    let remove = |at: &str| std::fs::remove_file(at).unwrap();
+    let (said, count, _) = said_at_start("app.log", 8, "one\ntwo\n", remove).await;
+    assert_eq!((said.len(), count), (0, 0), "{said:?}");
+    let (said, count, _) = said_at_start("app.log", 4, "one\ntwo\n", remove).await;
+    assert_eq!((said.len(), count), (1, 1), "{said:?}");
+}
+
+/// A file with the inode of the archived one is not that file unless it has
+/// its first page and the page below its archived end.
+#[tokio::test]
+async fn a_start_does_not_take_another_file_with_the_same_inode_for_the_archived_one() {
+    let (said, ..) = said_at_start("app.log", 4, "one\ntwo\n", |at| {
+        std::fs::rename(at, format!("{at}.1")).unwrap();
+        // The same file, other content.
+        std::fs::write(format!("{at}.1"), "other\nlines\n").unwrap();
+        std::fs::write(at, "fresh\n").unwrap();
+    })
+    .await;
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].1.contains("cannot be found"), "{said:?}");
+}
+
+/// The file source itself, one file at a time ([`SourceAdapter::
+/// read_batch_candidates`]), does the same.
+#[tokio::test]
+async fn a_read_of_one_source_finishes_a_renamed_file_too() {
+    let mut run = Run::new(false, &["app.log"]);
+    let at = run.at("app.log");
+    std::fs::write(&at, "one\n").unwrap();
+    let mut got = Vec::new();
+    for n in 0..4 {
+        let source = src(&at);
+        let reads = run
+            .fs
+            .read_batch_candidates(&source, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        for read in reads {
+            got.extend(lines_of(&read));
+            run.fs.commit_progress(&read.progress_end).await.unwrap();
+        }
+        if n == 0 {
+            append(&at, "two\n");
+            std::fs::rename(&at, run.at("app.log.1")).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+        }
+    }
+    assert_eq!(got, ["one", "two", "fresh"]);
+}

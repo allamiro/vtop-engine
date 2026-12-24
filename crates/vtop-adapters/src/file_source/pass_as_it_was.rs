@@ -1,7 +1,7 @@
 //! The read pass as it was before #736 made it keep only what must wait, for
 //! `pass_tests` to compare the pass with. It held a job, an outcome and a path
 //! for every file until the last read had ended. Its text is unchanged but for
-//! what `Seen` counts, the delay a test gives a read, a deleted file's
+//! what `Seen` counts, the files read on after a rename (`follow`), the delay a test gives a read, a deleted file's
 //! outcome, which has no variant of its own any more, and the shape of what
 //! the patterns match. It knows no path that could not be looked up.
 
@@ -56,6 +56,7 @@ impl FileSource {
         // Expired rotated descriptors are closed first: one still open on a
         // file would make its delete's lease fail.
         self.expire_rotated();
+        self.follow_departures().await;
         let due: Vec<(usize, DeleteJob)> = sources
             .iter()
             .enumerate()
@@ -231,6 +232,7 @@ impl FileSource {
                 result,
             });
         }
+        self.report_unheld();
         // The reads overlapped, so the pass's wall-clock is one shared bucket
         // (splitting per source would double-count it): productive if ANY file
         // yielded, else failed if ANY file errored, else empty. File reads

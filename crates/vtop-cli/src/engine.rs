@@ -3612,6 +3612,8 @@ pub struct Engine {
     /// What the same passes found of files that had changed before their
     /// turn (#736). The lost ones are among the sources not read.
     lost_while_left: LostWhileLeft,
+    /// See [`Self::files_left_behind`].
+    files_left_behind: usize,
     /// The batches a [`Engine::process_once`] settled that ended in an error.
     settled_before_error: Vec<BatchOutcome>,
     /// Set for each pass of [`Engine::process_once`], to be filled with the
@@ -4232,6 +4234,7 @@ impl Engine {
             sources_not_read: 0,
             read_warnings: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
+            files_left_behind: 0,
             settled_before_error: Vec::new(),
             left: None,
             only: None,
@@ -4591,6 +4594,14 @@ impl Engine {
     /// their turn to names that were not in its list.
     pub fn files_left_for_next_run(&self) -> usize {
         self.files_left
+    }
+
+    /// How many files were renamed or removed while they held bytes that are,
+    /// or may be, not archived, since this engine started: found by the
+    /// recovery at the start, or by a pass. No source pattern matches the
+    /// names they have now. Each is logged with its path and inode.
+    pub fn files_left_behind(&self) -> usize {
+        self.files_left_behind
     }
 
     /// How many sources the last pass could not read, or every pass of the
@@ -5312,6 +5323,7 @@ impl Engine {
         // buffers to seal at once below.
         let mut admitted: Option<std::collections::HashSet<String>> = None;
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
+            self.files_left_behind += files.take_left_behind();
             for path in files.take_refused_rereads() {
                 self.count_refused_replay_of(source_type, &path);
             }
@@ -7061,6 +7073,16 @@ impl Engine {
                 .collect();
             self.bound_windows(adapter.as_mut(), windows);
             self.adapters.insert(source_type, adapter);
+        }
+        // After the rewinds: a file with a range that is read again is read to
+        // its end with it.
+        if let Some(files) = self
+            .adapters
+            .get_mut(&SourceType::File)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
+        {
+            files.report_left_behind();
+            self.files_left_behind += files.take_left_behind();
         }
         recovery_span.record("committed", summary.committed);
         recovery_span.record("replay_required", summary.replay_required);
@@ -9161,6 +9183,18 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
          for that source in the log: if a record is longer than `max_bytes`, set the limit back \
          to what it was when the range failed. If there is none and the source is Kafka, raise \
          `source_poll_wait_ms`"
+    )
+}
+
+/// What `process-once` says when files were renamed or removed while they held
+/// bytes that are, or may be, not archived. Like [`files_left_note`], it does
+/// not quote the line that ends a drain.
+pub(crate) fn files_left_behind_note(files: usize) -> String {
+    format!(
+        "{files} file(s) were renamed or removed since they were last read, and hold or may hold \
+         data that is not archived. The log says which: look for \"archive\" at WARN. Copy what \
+         is missing to a name a source pattern matches, and have a pattern match the names files \
+         are rotated to"
     )
 }
 
@@ -15977,6 +16011,7 @@ mod tests {
     fn the_lines_that_say_a_backlog_is_not_drained_do_not_hold_the_line_that_says_it_is() {
         for note in [
             files_left_note(7),
+            files_left_behind_note(7),
             sources_not_read_note(7, 0),
             sources_not_read_note(7, 3),
             ranges_not_handed_back_note(7),
