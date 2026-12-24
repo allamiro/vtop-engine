@@ -1,0 +1,639 @@
+//! A watched file renamed to a name no source pattern matches is read to its
+//! end by the engine that was reading it.
+//!
+//! `logrotate` with a pattern for `app.log` alone is the common case: the file
+//! becomes `app.log-20260101`, a new `app.log` is created, and whatever the
+//! engine had not read by the rename is reachable only through the descriptor
+//! it kept. The adapter's own tests (`file_source::follow_tests`) hold each
+//! rule of that. These run the real `vtopctl`, line by line and with
+//! `whole_file`, on a SQLite ledger and, when `VTOP_TEST_POSTGRES` names a role
+//! that may create databases, on PostgreSQL (`--features postgres`; they drop
+//! and create the `vtop_renamed_*` databases):
+//!
+//! - the engine is stopped with SIGSTOP while the file grows and is renamed, so
+//!   that every line written then is unread at the rename;
+//! - the engine is not running at the rename: the lines are not archived, and
+//!   both `run` and `process-once` say so;
+//! - with `--features failpoints`, the engine is killed while it archives the
+//!   rest of the renamed file, before and after the ledger has a row for it.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use vtop_core::state_machine::BatchState;
+use vtop_core::types::ProgressMarker;
+use vtop_state::{SqliteStateStore, StateStore};
+
+/// How long the engine may take over anything it is waited for: a debug build
+/// on a shared runner. The fault these tests are for never ends at all.
+const BOUND: Duration = Duration::from_secs(90);
+
+/// Lines archived before the rename, and lines not read by then.
+const READ: usize = 1_000;
+const UNREAD: usize = 30_000;
+
+#[derive(Clone, Copy, Debug)]
+enum LedgerKind {
+    Sqlite,
+    Postgres,
+}
+
+enum Ledger {
+    Sqlite(PathBuf),
+    #[cfg(feature = "postgres")]
+    Postgres(String),
+}
+
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_ledger(name: &str) -> Option<Ledger> {
+    let Ok(admin) = std::env::var("VTOP_TEST_POSTGRES") else {
+        eprintln!("VTOP_TEST_POSTGRES not set; skipping {name} on PostgreSQL");
+        return None;
+    };
+    // One at a time: CREATE DATABASE copies template1, which must be idle.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, _) = admin.rsplit_once('/').unwrap();
+    let url = format!("{base}/vtop_renamed_{name}");
+    block_on(async {
+        vtop_state::migrate_state_store(&admin).await.unwrap();
+        let on = vtop_state::PgStateStore::connect(&admin).await.unwrap();
+        for sql in [
+            format!("DROP DATABASE IF EXISTS vtop_renamed_{name}"),
+            format!("CREATE DATABASE vtop_renamed_{name}"),
+        ] {
+            // `execute_raw` takes literals; a test process is short.
+            on.execute_raw(Box::leak(sql.into_boxed_str()))
+                .await
+                .unwrap();
+        }
+        vtop_state::migrate_state_store(&url).await.unwrap();
+    });
+    Some(Ledger::Postgres(url))
+}
+
+#[cfg(not(feature = "postgres"))]
+fn postgres_ledger(name: &str) -> Option<Ledger> {
+    eprintln!("built without the postgres feature; skipping {name} on PostgreSQL");
+    None
+}
+
+struct Lab {
+    dir: tempfile::TempDir,
+    ledger: Ledger,
+    config: PathBuf,
+    /// The path the pattern names, and the name the file is renamed to.
+    input: PathBuf,
+    rotated: PathBuf,
+}
+
+impl Lab {
+    /// `None` when the ledger is PostgreSQL and there is none to test on.
+    fn new(kind: LedgerKind, name: &str, whole_file: bool) -> Option<Self> {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = if whole_file { "whole" } else { "lines" };
+        let ledger = match kind {
+            LedgerKind::Sqlite => Ledger::Sqlite(dir.path().join("state.db")),
+            LedgerKind::Postgres => postgres_ledger(&format!("{name}_{mode}"))?,
+        };
+        let state_store = match &ledger {
+            Ledger::Sqlite(path) => format!("\"sqlite://{}\"", path.display()),
+            #[cfg(feature = "postgres")]
+            Ledger::Postgres(url) => {
+                use std::os::unix::fs::PermissionsExt;
+                // A PostgreSQL URL is taken only from a secret reference.
+                let file = dir.path().join("state-store-url");
+                std::fs::write(&file, url).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+                format!("{{ file: \"{}\" }}", file.display())
+            }
+        };
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        let input = dir.path().join("logs/app.log");
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"engine:
+  name: vtop-renamed-test
+  tenant: default
+  state_store: {state_store}
+  work_dir: "{work}"
+  log_level: info
+batching:
+  max_records: 10000
+  max_bytes: 104857600
+  max_batch_age_seconds: 1
+  idle_poll_interval_ms: 200
+compression:
+  type: none
+checksum:
+  algorithm: sha256
+sources:
+  file:
+    enabled: true
+    whole_file: {whole_file}
+    paths:
+      - "{input}"
+upload:
+  backend: localfs
+  local_path: "{store}"
+  bucket: "telemetry-data"
+  prefix: "renamed"
+  region: us-east-1
+"#,
+                work = dir.path().join("work").display(),
+                input = input.display(),
+                store = dir.path().join("store").display(),
+            ),
+        )
+        .unwrap();
+        Some(Self {
+            rotated: dir.path().join("logs/app.log-20260101"),
+            dir,
+            ledger,
+            config,
+            input,
+        })
+    }
+
+    fn vtopctl(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+        command
+            .env_remove("RUST_LOG")
+            .env_remove("VTOP_LOG_FORMAT")
+            .env_remove("VTOP_FAILPOINT")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Start `vtopctl run`, to be killed at `failpoint` if there is one.
+    fn run(&self, failpoint: Option<&str>) -> Running {
+        let log = self.dir.path().join("engine.log");
+        let out = std::fs::File::create(&log).unwrap();
+        let mut command = self.vtopctl();
+        command
+            .args(["--log-level", "info", "run", "--config"])
+            .arg(&self.config)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out);
+        if let Some(point) = failpoint {
+            command.env("VTOP_FAILPOINT", point);
+        }
+        Running {
+            child: command.spawn().expect("spawn vtopctl run"),
+            log,
+        }
+    }
+
+    fn process_once(&self) -> Output {
+        let out = self
+            .vtopctl()
+            .args(["process-once", "--source", "file", "--config"])
+            .arg(&self.config)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", said(&out));
+        out
+    }
+
+    /// Rename the file to a name no pattern matches, as `logrotate` does.
+    fn rotate(&self) {
+        std::fs::rename(&self.input, &self.rotated).unwrap();
+    }
+
+    /// How often each line is in the archive's objects, by its number.
+    fn archived(&self) -> BTreeMap<usize, usize> {
+        let mut found = BTreeMap::new();
+        let mut dirs = vec![self.dir.path().join("store")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if !path.to_string_lossy().ends_with(".json") {
+                    // An object still being written may be cut anywhere.
+                    let text = std::fs::read(&path).unwrap_or_default();
+                    for line in String::from_utf8_lossy(&text).split_inclusive('\n') {
+                        let number = line
+                            .strip_suffix('\n')
+                            .and_then(|l| l.strip_prefix("line-"));
+                        if let Some(Ok(number)) = number.map(str::parse) {
+                            *found.entry(number).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The committed ranges of the file with `inode`, sorted. Every row of it
+    /// must name the path it was listed under.
+    fn committed(&self, inode: u64) -> Vec<(u64, u64)> {
+        let rows = block_on(async {
+            let store: Arc<dyn StateStore> = match &self.ledger {
+                Ledger::Sqlite(path) => Arc::new(
+                    SqliteStateStore::connect(&format!("sqlite://{}", path.display()))
+                        .await
+                        .unwrap(),
+                ),
+                #[cfg(feature = "postgres")]
+                Ledger::Postgres(url) => {
+                    Arc::new(vtop_state::PgStateStore::connect(url).await.unwrap())
+                }
+            };
+            store.list_batches().await.unwrap()
+        });
+        let mut ranges = Vec::new();
+        for row in rows {
+            let ProgressMarker::File {
+                path,
+                inode: Some(of),
+                start_byte,
+                ..
+            } = &row.progress_start
+            else {
+                panic!("a file row without a file marker or an inode: {row:?}");
+            };
+            let ProgressMarker::File { end_byte, .. } = &row.progress_end else {
+                panic!("a file row without a file marker: {row:?}");
+            };
+            assert_eq!(Path::new(path), self.input, "the path of a row: {row:?}");
+            if *of == inode && row.state == BatchState::SourceCommitted {
+                ranges.push((*start_byte, *end_byte));
+            }
+        }
+        ranges.sort_unstable();
+        ranges
+    }
+}
+
+/// `vtopctl run`, killed if a failed assertion unwinds past it.
+struct Running {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Running {
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// The end of the log, for a failure message.
+    fn tail(&self) -> String {
+        let log = self.log();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
+    }
+
+    fn signal(&self, signal: &str) {
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -{signal} failed");
+    }
+
+    /// Wait until `done`, while the engine runs.
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        let started = Instant::now();
+        while !done(self) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!(
+                    "vtopctl run ended ({status}) before {what}:\n{}",
+                    self.tail()
+                );
+            }
+            assert!(
+                started.elapsed() < BOUND,
+                "not after {BOUND:?}: {what}\n{}",
+                self.tail()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Stop it where it is, and wait until it is stopped.
+    fn freeze(&mut self) {
+        self.signal("STOP");
+        self.until("the engine is stopped", |engine| {
+            let state = Command::new("ps")
+                .args(["-o", "stat=", "-p"])
+                .arg(engine.child.id().to_string())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&state.stdout)
+                .trim()
+                .starts_with('T')
+        });
+    }
+
+    fn end(&mut self) -> ExitStatus {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                started.elapsed() < BOUND,
+                "still running after {BOUND:?}:\n{}",
+                self.tail()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn stop(&mut self) {
+        self.signal("TERM");
+        let status = self.end();
+        assert!(status.success(), "{status}:\n{}", self.tail());
+    }
+}
+
+/// Append lines `from..to` to `path`, making the file if there is none.
+fn write_lines(path: &Path, from: usize, to: usize) {
+    let text: String = (from..to).map(|i| format!("line-{i:08}\n")).collect();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn said(out: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Lines `0..to` that are not archived, counted.
+fn missing(archived: &BTreeMap<usize, usize>, to: usize) -> usize {
+    (0..to).filter(|i| !archived.contains_key(i)).count()
+}
+
+/// Whether sorted `ranges` cover `[0, len)` once each.
+fn tiles(ranges: &[(u64, u64)], len: u64) -> bool {
+    let end = ranges
+        .iter()
+        .try_fold(0, |at, &(start, end)| (start == at).then_some(end));
+    end == Some(len)
+}
+
+/// The engine is frozen, the file grows, it is renamed to a name no pattern
+/// matches and a new file takes the path. Once the engine goes on, every line
+/// of both files is archived once, with no fault and no replay.
+fn a_running_engine_reads_a_renamed_file_to_its_end(kind: LedgerKind) {
+    for whole_file in [false, true] {
+        let Some(lab) = Lab::new(kind, "running", whole_file) else {
+            return;
+        };
+        write_lines(&lab.input, 0, READ);
+        let inode = std::fs::metadata(&lab.input).unwrap().ino();
+        let mut engine = lab.run(None);
+        engine.until("the first lines are archived", |_| {
+            missing(&lab.archived(), READ) == 0
+        });
+
+        engine.freeze();
+        write_lines(&lab.input, READ, READ + UNREAD);
+        lab.rotate();
+        let all = READ + UNREAD + 500;
+        write_lines(&lab.input, READ + UNREAD, all);
+        engine.signal("CONT");
+
+        engine.until("every line of both files is archived", |_| {
+            missing(&lab.archived(), all) == 0
+        });
+        engine.stop();
+
+        let archived = lab.archived();
+        let twice = archived.values().filter(|&&n| n > 1).count();
+        assert_eq!(
+            (archived.len(), twice),
+            (all, 0),
+            "whole_file {whole_file}: lines, and lines archived twice\n{}",
+            engine.tail()
+        );
+        let ranges = lab.committed(inode);
+        let len = std::fs::metadata(&lab.rotated).unwrap().len();
+        assert!(
+            tiles(&ranges, len),
+            "whole_file {whole_file}: {ranges:?} of {len} bytes"
+        );
+        let new = std::fs::metadata(&lab.input).unwrap();
+        assert!(tiles(&lab.committed(new.ino()), new.len()));
+
+        // Nothing of it is left to say at the next start.
+        let out = lab.process_once();
+        assert!(!said(&out).contains("renamed"), "{}", said(&out));
+    }
+}
+
+/// No descriptor outlives the process: what is written to the file while no
+/// engine runs, before the rename, is not archived. A start says which file
+/// holds it and how much; the new file is read as ever.
+fn a_start_says_what_a_file_renamed_while_stopped_still_holds(kind: LedgerKind) {
+    for whole_file in [false, true] {
+        let Some(lab) = Lab::new(kind, "stopped", whole_file) else {
+            return;
+        };
+        write_lines(&lab.input, 0, READ);
+        lab.process_once();
+        assert_eq!(missing(&lab.archived(), READ), 0);
+
+        let archived = std::fs::metadata(&lab.input).unwrap().len();
+        write_lines(&lab.input, READ, READ + 200);
+        let unread = std::fs::metadata(&lab.input).unwrap().len() - archived;
+        lab.rotate();
+        let all = READ + 200 + 300;
+        write_lines(&lab.input, READ + 200, all);
+
+        let warning = format!(
+            "{unread} bytes of {} are not archived",
+            lab.rotated.display()
+        );
+        let once = lab.process_once();
+        assert!(said(&once).contains(&warning), "{}", said(&once));
+        let stdout = String::from_utf8_lossy(&once.stdout);
+        assert!(
+            stdout.contains("1 file(s) were renamed or removed since they were last read"),
+            "whole_file {whole_file}: {stdout}"
+        );
+        assert_eq!(
+            missing(&lab.archived(), all),
+            200,
+            "whole_file {whole_file}"
+        );
+
+        // What the message says to do: a name a pattern matches. Nothing but
+        // the path itself matches here, so the copy waits its turn there.
+        std::fs::rename(&lab.input, lab.dir.path().join("aside")).unwrap();
+        std::fs::copy(&lab.rotated, &lab.input).unwrap();
+        lab.process_once();
+        assert_eq!(missing(&lab.archived(), all), 0, "whole_file {whole_file}");
+    }
+}
+
+/// `run` says the same as `process-once` does at its start.
+fn a_running_engine_says_what_was_renamed_before_it_started(kind: LedgerKind) {
+    let Some(lab) = Lab::new(kind, "restarted", false) else {
+        return;
+    };
+    write_lines(&lab.input, 0, READ);
+    let mut engine = lab.run(None);
+    engine.until("the first lines are archived", |_| {
+        missing(&lab.archived(), READ) == 0
+    });
+    engine.stop();
+    write_lines(&lab.input, READ, READ + 200);
+    lab.rotate();
+    write_lines(&lab.input, READ + 200, READ + 500);
+
+    let mut engine = lab.run(None);
+    engine.until("the new file is archived", |_| {
+        lab.archived().contains_key(&(READ + 499))
+    });
+    engine.stop();
+    let warning = format!("of {} are not archived", lab.rotated.display());
+    assert_eq!(
+        engine.log().matches(&warning).count(),
+        1,
+        "{}",
+        engine.tail()
+    );
+}
+
+/// Kill the engine at `point` of the second batch, which holds the rest of a
+/// file renamed while the engine was frozen.
+#[cfg(feature = "failpoints")]
+fn killed_over_the_rest(lab: &Lab, point: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    write_lines(&lab.input, 0, READ);
+    let mut engine = lab.run(Some(&format!("{point}:2")));
+    engine.until("the first lines are committed", |engine| {
+        missing(&lab.archived(), READ) == 0 && engine.log().contains("source_committed")
+    });
+    engine.freeze();
+    write_lines(&lab.input, READ, READ + 2_000);
+    lab.rotate();
+    // Empty, so that the second batch is of the renamed file.
+    std::fs::write(&lab.input, "").unwrap();
+    engine.signal("CONT");
+    let status = engine.end();
+    assert_eq!(
+        status.signal(),
+        Some(9),
+        "{point}: {status}\n{}",
+        engine.tail()
+    );
+    assert!(engine.log().contains(&format!("failpoint {point} fired")));
+}
+
+/// Killed before the ledger has a row for the rest: nothing tells the next
+/// start of it but the file itself, which it finds, and names.
+#[cfg(feature = "failpoints")]
+fn killed_before_the_rest_has_a_row_the_next_start_names_the_file(kind: LedgerKind) {
+    for whole_file in [false, true] {
+        let Some(lab) = Lab::new(kind, "before_row", whole_file) else {
+            return;
+        };
+        killed_over_the_rest(&lab, vtop_cli::failpoints::BEFORE_INSERT);
+        let out = lab.process_once();
+        let warning = format!("of {} are not archived", lab.rotated.display());
+        assert!(said(&out).contains(&warning), "{}", said(&out));
+        assert!(said(&out).contains("1 file(s) were renamed or removed"));
+    }
+}
+
+/// Killed at any step after that: the row names the file by inode, and the
+/// next start archives what is missing of it from under its new name.
+#[cfg(feature = "failpoints")]
+fn killed_once_the_rest_has_a_row_the_next_start_archives_it(kind: LedgerKind) {
+    use vtop_cli::failpoints;
+    for (case, point) in [
+        failpoints::AFTER_INSERT,
+        failpoints::AFTER_LEDGER_CHECKSUMMED,
+        failpoints::BEFORE_SOURCE_COMMIT,
+        failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for whole_file in [false, true] {
+            let Some(lab) = Lab::new(kind, &format!("row_{case}"), whole_file) else {
+                return;
+            };
+            killed_over_the_rest(&lab, point);
+            let inode = std::fs::metadata(&lab.rotated).unwrap().ino();
+            let len = std::fs::metadata(&lab.rotated).unwrap().len();
+            let mut said_at_start = String::new();
+            for _ in 0..3 {
+                said_at_start.push_str(&said(&lab.process_once()));
+            }
+            assert_eq!(
+                missing(&lab.archived(), READ + 2_000),
+                0,
+                "{point}, whole_file {whole_file}:\n{said_at_start}"
+            );
+            let ranges = lab.committed(inode);
+            assert!(
+                tiles(&ranges, len),
+                "{point}, whole_file {whole_file}: {ranges:?} of {len} bytes"
+            );
+            assert!(
+                !said_at_start.contains("not archived"),
+                "{point}, whole_file {whole_file}:\n{said_at_start}"
+            );
+        }
+    }
+}
+
+/// Each case on both ledgers, as tests of their own.
+macro_rules! on_each_ledger {
+    ($($(#[$when:meta])* $name:ident),+ $(,)?) => {
+        mod sqlite {
+            $($(#[$when])* #[test] fn $name() { super::$name(super::LedgerKind::Sqlite) })+
+        }
+        mod postgres {
+            $($(#[$when])* #[test] fn $name() { super::$name(super::LedgerKind::Postgres) })+
+        }
+    };
+}
+
+on_each_ledger!(
+    a_running_engine_reads_a_renamed_file_to_its_end,
+    a_start_says_what_a_file_renamed_while_stopped_still_holds,
+    a_running_engine_says_what_was_renamed_before_it_started,
+    #[cfg(feature = "failpoints")]
+    killed_before_the_rest_has_a_row_the_next_start_names_the_file,
+    #[cfg(feature = "failpoints")]
+    killed_once_the_rest_has_a_row_the_next_start_archives_it,
+);
