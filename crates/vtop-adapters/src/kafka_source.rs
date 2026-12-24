@@ -1375,6 +1375,29 @@ struct ResumedPartition {
     other_log: bool,
 }
 
+/// The log of a partition as it is now, after it went back under this process
+/// (`log_went_back`).
+#[derive(Debug, Clone, Copy)]
+struct ReadAgain {
+    /// The first offset read of it. What is below is the same in both logs,
+    /// where the log was cut short.
+    from: i64,
+    /// How far it was read. A range that begins at `from` or above and ends
+    /// above this was read from the log before.
+    read: i64,
+}
+
+/// Offsets that a partition may have had in two logs, its present one and one
+/// before: see [`KafkaSource::either_log`].
+#[derive(Debug, Clone, Copy)]
+struct EitherLog {
+    /// Every range of the log before ends at or below this.
+    through: i64,
+    /// How far the group's offset may follow the present log: everything from
+    /// where that is read to here is committed.
+    group_to: i64,
+}
+
 /// Where the ledger has a partition committed to: see
 /// [`KafkaSource::resume_points`].
 #[derive(Debug)]
@@ -1519,17 +1542,21 @@ pub struct KafkaSource {
     /// retention removed is a part of these; compaction and transaction
     /// markers leave the others (`report_retention_gaps`).
     jumps: HashMap<(String, i32), Vec<(i64, i64)>>,
-    /// Partitions whose log went back under this process (`log_went_back`):
-    /// how far the log as it is now was read. What ends above that was read
-    /// from the log before.
-    read_again: HashMap<(String, i32), i64>,
+    /// Partitions whose log went back under this process.
+    read_again: HashMap<(String, i32), ReadAgain>,
+    /// Partitions of which ranges of a log before can still be under way. The
+    /// offsets of a range do not say which log it is of, and the topic id does
+    /// not either where the log was cut short or the broker gives none. So one
+    /// that ends within them is settled and does not move the frontier: a
+    /// later rewind may read records twice, and passes over none.
+    either_log: HashMap<(String, i32), EitherLog>,
     /// How far each partition's log is known to reach: past what was read of
     /// it, or where its leader said it ends. A range above that was read from
     /// another log, or the log has grown since (`log_holds`).
     log_reaches: HashMap<(String, i32), i64>,
-    /// Partitions whose leader did not say where the log ends when a range was
-    /// to be committed, and when it is asked again.
-    end_unknown: HashMap<(String, i32), Instant>,
+    /// When a leader may next be asked where a log ends for a range to be
+    /// committed, after one did not answer (`log_holds`).
+    ends_asked_again: Option<Instant>,
     /// Retention loss observed but not yet delivered, per topic (#361). The
     /// bookmark above dedupes OBSERVATION; this accumulator guarantees
     /// DELIVERY: the count reaches the engine only on a pass that returns
@@ -1662,7 +1689,8 @@ impl KafkaSource {
             jumps: HashMap::new(),
             read_again: HashMap::new(),
             log_reaches: HashMap::new(),
-            end_unknown: HashMap::new(),
+            either_log: HashMap::new(),
+            ends_asked_again: None,
             pending_lost: BTreeMap::new(),
             paused: Vec::new(),
             cuts: HashMap::new(),
@@ -2196,7 +2224,7 @@ impl KafkaSource {
         self.jumps.retain(|key, _| other(key));
         self.read_again.retain(|key, _| other(key));
         self.log_reaches.retain(|key, _| other(key));
-        self.end_unknown.retain(|key, _| other(key));
+        self.either_log.retain(|key, _| other(key));
         self.stored_since.retain(|key, _| other(key));
         self.pin_deferred.retain(|key, _| other(key));
         self.has_commit.retain(|key| other(key));
@@ -2415,6 +2443,9 @@ impl KafkaSource {
         self.born_deferred.remove(key);
         self.partitions.settle_born(key);
         self.known_committed.insert(key.clone(), low);
+        if let Some(either) = self.either_log.get_mut(key) {
+            either.group_to = low;
+        }
         self.group_at.remove(key);
         let cur = self.cursors.entry(key.clone()).or_default();
         cur.last_read_offset = None;
@@ -2492,16 +2523,34 @@ impl KafkaSource {
              be archived twice. Check the topic's other partitions if it was recreated: see \
              VtopKafkaTopicRecreated in the runbooks"
         );
+        let through = self.old_log_through(key, self.position(key).unwrap_or(0));
         self.forget_partitions(&|of| of == key);
         self.from_beginning.insert(key.clone());
+        let group_to = 0;
+        let either = EitherLog { through, group_to };
+        self.either_log.insert(key.clone(), either);
         // A range without a topic id, handed back later, can be of the log
         // before: it must not move the partition forward.
         self.recreated.insert(key.0.clone());
+        self.placed_in_other_log(key);
+        None
+    }
+
+    /// The highest end a range of the log before `key`'s present one can have:
+    /// `position` was held in it.
+    fn old_log_through(&self, key: &(String, i32), position: i64) -> i64 {
+        let either = self.either_log.get(key).map(|either| either.through);
+        let read = self.log_reaches.get(key).copied();
+        position.max(either.unwrap_or(0)).max(read.unwrap_or(0))
+    }
+
+    /// Where the ledger placed `key` is no position in its log, whatever id
+    /// comes later (`judge_topic`).
+    fn placed_in_other_log(&mut self, key: &(String, i32)) {
         let held = self.resumed_by.get_mut(&key.0);
         if let Some(held) = held.and_then(|of_topic| of_topic.get_mut(&key.1)) {
             held.other_log = true;
         }
-        None
     }
 
     /// Which incarnation of its topic `marker` was read from.
@@ -2509,6 +2558,7 @@ impl KafkaSource {
         let ProgressMarker::Kafka {
             topic,
             partition,
+            start_offset,
             end_offset,
             topic_id,
             ..
@@ -2516,8 +2566,8 @@ impl KafkaSource {
         else {
             return Incarnation::Current;
         };
-        let read = self.read_again.get(&(topic.clone(), *partition));
-        if read.is_some_and(|read| end_offset >= read) {
+        let again = self.read_again.get(&(topic.clone(), *partition));
+        if again.is_some_and(|log| *start_offset >= log.from && *end_offset >= log.read) {
             return Incarnation::Other;
         }
         match (self.topic_ids.current(topic), topic_id.as_deref()) {
@@ -2527,50 +2577,43 @@ impl KafkaSource {
         }
     }
 
-    /// Whether the log of `key` reaches `offset`. Its leader is asked only for
-    /// an offset above all that was read of the log or heard of its end, so
-    /// never for a range this process read. An error when the leader does not
-    /// answer: the range stays uncommitted and is tried again after a later
-    /// pass, and the leader is not asked for each such range in turn.
-    fn log_holds(&mut self, key: &(String, i32), offset: i64) -> Result<bool, VtopError> {
-        let reaches = |src: &Self| src.log_reaches.get(key).is_some_and(|end| offset <= *end);
-        if reaches(self) {
+    /// Whether the log of `key` reaches `offset`, or why that is not known. Its
+    /// leader is asked only for an offset above all that was read of the log or
+    /// heard of its end, so never for a range this process read. After a leader
+    /// did not answer, none is asked for `STALL_CHECK_INTERVAL`: recovery has a
+    /// range to commit for many partitions, one after the other, and the wait
+    /// for a leader that is away must not be paid for each.
+    fn log_holds(&mut self, key: &(String, i32), offset: i64) -> Result<bool, String> {
+        if self.log_reaches.get(key).is_some_and(|end| offset <= *end) {
             return Ok(true);
         }
-        let unknown = |why: String| {
-            VtopError::Source(format!(
-                "where the log of {}[{}] ends, which shows whether a range up to {offset} is of \
-                 it, could not be asked: {why}",
-                key.0, key.1
-            ))
-        };
-        let now = Instant::now();
-        if self.end_unknown.get(key).is_some_and(|again| now < *again) {
-            return Err(unknown("its leader did not answer a moment ago".to_owned()));
+        if self.ends_asked_again.is_some_and(|at| Instant::now() < at) {
+            return Err("a partition's leader did not answer a moment ago".to_owned());
         }
-        let consumer = self.consumer()?;
+        let consumer = self.consumer().map_err(|e| e.to_string())?;
         let mut answers =
             list_offsets_by_leader(consumer, std::slice::from_ref(key), Offset::End, |_| None);
-        match answers.remove(key) {
-            Some(Ok(end)) => {
-                self.end_unknown.remove(key);
+        let answer = answers.remove(key);
+        match answer.unwrap_or_else(|| Err("no answer".to_owned())) {
+            Ok(end) => {
                 self.log_reaches.insert(key.clone(), end);
                 Ok(offset <= end)
             }
-            other => {
-                let again = Instant::now() + STALL_CHECK_INTERVAL;
-                self.end_unknown.insert(key.clone(), again);
-                let why = other.and_then(Result::err);
-                Err(unknown(why.unwrap_or_else(|| "no answer".to_owned())))
+            Err(why) => {
+                self.ends_asked_again = Some(Instant::now() + STALL_CHECK_INTERVAL);
+                Err(why)
             }
         }
     }
 
     /// The partition `key` was to go on at `was` and delivered `first`, below
-    /// it. No rewind did that: it moves `was` too. The log was cut short, or
-    /// is another topic's, and it is read again from its start. So everything
-    /// held of the partition goes: the committed offset would move a range
-    /// that fails now up past what was read of this log.
+    /// it. No rewind did that: it moves `was` too. The log was cut short, or is
+    /// another topic's. The client goes on where the log was cut, if the broker
+    /// can tell it, and otherwise at the first record.
+    ///
+    /// Records below `first` can be in the log still, and a range of them that
+    /// fails is read again as before: so the frontier is never raised here. It
+    /// is lowered to `first`, because nothing from there on is committed.
     fn log_went_back(&mut self, key: &(String, i32), was: i64, first: i64) {
         count_partition_event("recreated_or_truncated");
         self.partitions.suspects.insert(key.0.clone());
@@ -2579,14 +2622,27 @@ impl KafkaSource {
             partition = key.1,
             position = was,
             offset = first,
-            "a kafka partition is read again from the start of its log: the log ended below this \
-             consumer's position, because it was cut short (unclean leader election) or the topic \
-             was deleted and recreated. Records archived before can be archived twice. The \
-             engine asks for the topic's id now, and reads a recreated topic from its beginning"
+            "a kafka partition goes on at an offset below this consumer's position: its log was \
+             cut short (unclean leader election), or the topic was deleted and recreated. Records \
+             archived before can be archived twice. The engine asks for the topic's id now, and \
+             reads a recreated topic from its beginning. If the topic was recreated and no line \
+             says so, check its other partitions: see VtopKafkaTopicRecreated in the runbooks"
         );
+        let through = self.old_log_through(key, was);
+        let frontier = self.known_committed.get(key).map(|at| (*at).min(first));
         self.forget_partitions(&|of| of == key);
-        self.known_committed.insert(key.clone(), first);
-        self.read_again.insert(key.clone(), first);
+        if let Some(frontier) = frontier {
+            self.known_committed.insert(key.clone(), frontier);
+        }
+        let group_to = frontier.unwrap_or(first);
+        let either = EitherLog { through, group_to };
+        self.either_log.insert(key.clone(), either);
+        let log = ReadAgain {
+            from: first,
+            read: first,
+        };
+        self.read_again.insert(key.clone(), log);
+        self.placed_in_other_log(key);
         self.cursors
             .entry(key.clone())
             .or_default()
@@ -3714,7 +3770,7 @@ impl KafkaSource {
             .retain(|(topic, _), _| live.contains(topic.as_str()));
         self.log_reaches
             .retain(|(topic, _), _| live.contains(topic.as_str()));
-        self.end_unknown
+        self.either_log
             .retain(|(topic, _), _| live.contains(topic.as_str()));
     }
 
@@ -5086,8 +5142,8 @@ impl SourceAdapter for KafkaSource {
             let cur = self.cursors.entry((topic.clone(), p)).or_default();
             if !part.records.is_empty() && !went_back_since.contains(&(idx, p)) {
                 cur.last_read_offset = Some(part.end_offset);
-                if let Some(read) = self.read_again.get_mut(&(topic.clone(), p)) {
-                    *read = (*read).max(part.end_offset + 1);
+                if let Some(log) = self.read_again.get_mut(&(topic.clone(), p)) {
+                    log.read = log.read.max(part.end_offset + 1);
                 }
                 let reaches = self.log_reaches.entry((topic.clone(), p)).or_default();
                 *reaches = (*reaches).max(part.end_offset + 1);
@@ -5159,6 +5215,7 @@ impl SourceAdapter for KafkaSource {
         let ProgressMarker::Kafka {
             topic,
             partition,
+            start_offset,
             end_offset,
             ..
         } = marker
@@ -5234,20 +5291,65 @@ impl SourceAdapter for KafkaSource {
             }
         }
 
-        // A range that a start finds VERIFIED and not committed can be of a log
-        // that was cut short or replaced since. Committed, it would put the
-        // group and every later rewind past records of the log as it is.
-        // Nothing of the log before is left to commit, so the row is done.
-        if !self.log_holds(&key, commit_at)? {
-            tracing::warn!(
+        // A range that can be of the log before this one is settled and is no
+        // commit of this log. The group's offset follows where the range goes
+        // on from it, for lag monitoring; the frontier does not.
+        let either = self.either_log.get(&key).copied();
+        let either = either.filter(|either| commit_at <= either.through);
+        let goes_on = |at: EitherLog| *start_offset <= at.group_to && commit_at > at.group_to;
+        if either.is_some_and(|either| !goes_on(either)) {
+            tracing::info!(
                 topic,
                 partition,
                 end_offset,
                 "no kafka offset committed: the range is archived and verified, and the log of \
-                 this partition ends below it, because the topic was deleted and recreated or \
-                 the log was cut short. The partition is read on from its own position"
+                 this partition may have been another one when it was read"
             );
             return Ok(());
+        }
+
+        // A range that a start finds VERIFIED and not committed can be of a log
+        // that was cut short or replaced since. Committed, it would put the
+        // group and every later rewind past records of the log as it is.
+        // Nothing of the log before is left to commit, so the row is done.
+        //
+        // It is done too where the leader does not say: the log may have grown
+        // past the range when it does. The partition goes on from the ledger's
+        // position, below the range, so at worst it is archived twice.
+        if either.is_none() {
+            match self.log_holds(&key, commit_at) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        topic,
+                        partition,
+                        end_offset,
+                        "no kafka offset committed: the range is archived and verified, and the \
+                         log of this partition ends below it, because the topic was deleted and \
+                         recreated or the log was cut short. The partition is read on from its \
+                         own position"
+                    );
+                    return Ok(());
+                }
+                Err(why) => {
+                    let subject = format!("unasked:{}:{}", key.0, key.1);
+                    if let Some(suppressed) = self.warnings.allow(&subject, Instant::now()) {
+                        tracing::warn!(
+                            topic,
+                            partition,
+                            end_offset,
+                            why = %why,
+                            suppressed,
+                            "no kafka offset committed: the range is archived and verified, and \
+                             whether the log of this partition still reaches it could not be \
+                             asked (see why). Nothing is skipped: the partition is read on from \
+                             its own position, so the range can be archived twice. Check the \
+                             partition's leader if this repeats"
+                        );
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         let consumer = self.consumer()?;
@@ -5257,6 +5359,14 @@ impl SourceAdapter for KafkaSource {
         consumer
             .commit(&tpl, rdkafka::consumer::CommitMode::Sync)
             .map_err(|e| VtopError::Source(format!("kafka commit: {e}")))?;
+
+        if either.is_some() {
+            if let Some(either) = self.either_log.get_mut(&key) {
+                either.group_to = commit_at;
+            }
+            self.group_at.insert(key, commit_at);
+            return Ok(());
+        }
 
         // What THIS process committed: the partition's frontier from now on is
         // known here, and a stale commit by another engine must not be asked
@@ -5300,6 +5410,12 @@ impl SourceAdapter for KafkaSource {
                     || end_offset < start_offset
                     || self.incarnation(&range.start) != Incarnation::Current
                 {
+                    return false;
+                }
+                // Not the records it had: the log was cut short below its end,
+                // and may not reach that far again for long.
+                let again = self.read_again.get(&(topic.clone(), *partition));
+                if again.is_some_and(|log| *end_offset >= log.from) {
                     return false;
                 }
                 let cuts = self.cuts.entry((topic.clone(), *partition)).or_default();
@@ -5445,9 +5561,9 @@ impl SourceAdapter for KafkaSource {
                 if incarnation == Incarnation::Other {
                     return Err(VtopError::Source(format!(
                         "the range {topic}[{partition}] from offset {start_offset} is gone: the \
-                         topic was deleted and recreated since it was read. If it was read \
-                         shortly after that, it is of the new topic, which is read from its \
-                         beginning"
+                         topic was deleted and recreated since it was read, or its log was cut \
+                         short. If it was read shortly after that, it is of the new log, which \
+                         is read from where it begins to differ"
                     )));
                 }
                 // Reads assign() from the cursor, so rewinding means resetting
@@ -5558,7 +5674,8 @@ impl SourceAdapter for KafkaSource {
             .map(|&frontier| i128::from(frontier))
     }
 
-    /// A range of a topic that was deleted and recreated since it was read.
+    /// A range of a topic that was deleted and recreated since it was read, or
+    /// of the part of the log that was cut off.
     fn source_replaced(&self, marker: &ProgressMarker) -> bool {
         self.foreign_group(marker).is_none() && self.incarnation(marker) == Incarnation::Other
     }
@@ -7689,7 +7806,7 @@ mod tests {
     /// The range is of the log before, also when the broker gives no id: it is
     /// not committed, whether it comes before the log is read or after. So a
     /// range that fails is read again, and so does the start after a stop.
-    /// While the leader does not answer the range waits.
+    /// The same while the leader does not answer.
     #[tokio::test]
     async fn a_verified_range_of_the_log_before_is_not_committed() {
         let marker = |start_offset, end_offset| ProgressMarker::Kafka {
@@ -7717,11 +7834,8 @@ mod tests {
                 placed(&mut src, 4_999_999);
                 if before {
                     cluster.partition_leader("t", 0, None).unwrap();
-                    assert!(src.commit_progress(&left).await.is_err(), "{reset}");
-                    cluster.partition_leader("t", 0, Some(1)).unwrap();
-                    assert!(src.commit_progress(&left).await.is_err(), "not asked again");
-                    src.end_unknown.clear();
                     src.commit_progress(&left).await.unwrap();
+                    cluster.partition_leader("t", 0, Some(1)).unwrap();
                 }
                 let read = read_t(&mut src, 20).await.unwrap();
                 assert_eq!(read_range(&read), (0, 9), "{reset}, {before}");
@@ -7743,6 +7857,132 @@ mod tests {
                 let read = read_t(&mut src, 20).await.unwrap();
                 assert_eq!(read_range(&read), (0, 9), "{reset}, {before}: next start");
             }
+        }
+    }
+
+    /// An unclean leader election cut the log at 55, and the client goes on
+    /// there. The partition is committed to 30, and ranges up to 99 are under
+    /// way. Records below the cut are in the log still: a range of them that
+    /// fails is read again, also one that reaches past the cut. One from above
+    /// it is gone.
+    #[tokio::test]
+    async fn a_failed_range_below_the_cut_of_a_log_is_read_again() {
+        for reset in ["latest", "earliest"] {
+            let (_cluster, cfg) = mock_topic(60, reset);
+            let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+            let key = tp("t", 0);
+            let held = src.resumed_by.entry("t".to_owned()).or_default();
+            held.entry(0).or_default().placed_at = Some(30);
+            src.known_committed.insert(key.clone(), 30);
+            src.cursors.entry(key.clone()).or_default().last_read_offset = Some(99);
+            src.log_went_back(&key, 100, 55);
+            assert_eq!(src.position(&key), Some(55), "{reset}");
+            assert_eq!(src.known_committed[&key], 30, "{reset}: not raised");
+            assert!(src.resumed_by["t"][&0].other_log, "{reset}");
+
+            // Archived now: of the old log, and settled without a commit.
+            for (start, end) in [(60, 69), (50, 59)] {
+                src.commit_progress(&range_of_t(start, end)).await.unwrap();
+                assert_eq!(src.known_committed[&key], 30, "{reset}: {start}");
+            }
+            let gone = src.replay_from_marker(&range_of_t(60, 69)).await;
+            assert!(gone.is_err(), "{reset}: {gone:?}");
+            assert_eq!(src.position(&key), Some(55), "{reset}");
+            let window = |start, end| crate::base::ReplayRange {
+                start: range_of_t(start, start),
+                end: range_of_t(start, end),
+            };
+            // A window that reaches past the cut does not end where it did.
+            let bounded = src.bound_replays(&[window(40, 49), window(50, 59)]);
+            assert_eq!(bounded, [true, false], "{reset}");
+            for (start, end) in [(50, 59), (40, 49)] {
+                let range = range_of_t(start, end);
+                src.replay_from_marker(&range).await.unwrap();
+                assert_eq!(src.position(&key), Some(start), "{reset}");
+            }
+            let read = read_t(&mut src, 10).await.unwrap();
+            assert_eq!(read_range(&read), (40, 49), "{reset}");
+        }
+    }
+
+    /// The log is another one now, and it was read past where a range of the
+    /// one before ends, before that range is archived. The range is settled,
+    /// and moves neither the frontier nor the group's offset: a range of the
+    /// present log that fails later is read again. What is past every range of
+    /// the old log is committed as always.
+    #[tokio::test]
+    async fn a_range_of_the_log_before_is_not_committed_after_the_log_grew_past_it() {
+        for reset in ["latest", "earliest"] {
+            let (_cluster, cfg) = mock_topic(60, reset);
+            let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+            let key = tp("t", 0);
+            // As after reading a log up to 39 and committing up to 29.
+            src.known_committed.insert(key.clone(), 30);
+            src.cursors.entry(key.clone()).or_default().last_read_offset = Some(39);
+            src.log_went_back(&key, 40, 0);
+            for start in [0, 10, 20, 30] {
+                let read = read_t(&mut src, 10).await.unwrap();
+                assert_eq!(read_range(&read), (start, start + 9), "{reset}");
+            }
+            let group = |src: &mut KafkaSource| {
+                let answers = src.group_committed_answers(&[tp("t", 0)]);
+                answers.unwrap()[&tp("t", 0)]
+            };
+            src.commit_progress(&range_of_t(20, 29)).await.unwrap();
+            assert_eq!(group(&mut src), None, "{reset}: of the old log");
+            src.replay_from_marker(&range_of_t(10, 19)).await.unwrap();
+            assert_eq!(src.position(&key), Some(10), "{reset}: it failed");
+
+            // The group's offset follows what goes on from the start.
+            src.commit_progress(&range_of_t(0, 9)).await.unwrap();
+            src.commit_progress(&range_of_t(10, 19)).await.unwrap();
+            assert_eq!(group(&mut src), Some(20), "{reset}");
+            assert_eq!(src.known_committed[&key], 0, "{reset}");
+            for start in [10, 20, 30, 40] {
+                let read = read_t(&mut src, 10).await.unwrap();
+                assert_eq!(read_range(&read), (start, start + 9), "{reset}");
+            }
+            src.commit_progress(&range_of_t(40, 49)).await.unwrap();
+            assert_eq!(group(&mut src), Some(50), "{reset}");
+            assert_eq!(src.known_committed[&key], 50, "{reset}: past the old log");
+        }
+    }
+
+    /// At a start, a range is VERIFIED and its partition's leader is away, so
+    /// nothing tells whether the log still reaches it. The log can have grown
+    /// past it when the leader is back: it moves no frontier then either. No
+    /// other leader is asked for the next range meanwhile.
+    #[tokio::test]
+    async fn a_verified_range_no_leader_was_asked_about_moves_no_frontier() {
+        let (cluster, cfg) = mock_topic(60, "earliest");
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        let key = tp("t", 0);
+        cluster.partition_leader("t", 0, None).unwrap();
+        // The engine tries a range again after a pass if it is refused.
+        let refused = src.commit_progress(&range_of_t(40, 49)).await.is_err();
+        cluster.partition_leader("t", 0, Some(1)).unwrap();
+        assert!(src.log_holds(&tp("t", 0), 60).is_err(), "not asked again");
+        for start in [0, 10, 20, 30, 40] {
+            let read = read_t(&mut src, 20).await.unwrap();
+            assert_eq!(read_range(&read), (start, start + 9));
+        }
+        if refused {
+            src.commit_progress(&range_of_t(40, 49)).await.unwrap();
+        }
+        src.replay_from_marker(&range_of_t(20, 29)).await.unwrap();
+        assert_eq!(src.position(&key), Some(20), "a range that failed");
+        src.ends_asked_again = None;
+        assert_eq!(src.log_holds(&key, 60), Ok(true));
+    }
+
+    fn range_of_t(start_offset: i64, end_offset: i64) -> ProgressMarker {
+        ProgressMarker::Kafka {
+            topic: "t".into(),
+            partition: 0,
+            start_offset,
+            end_offset,
+            consumer_group: "vtop-engine".into(),
+            topic_id: None,
         }
     }
 
