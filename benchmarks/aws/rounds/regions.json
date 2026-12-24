@@ -1,0 +1,68 @@
+{
+  "name": "regions",
+  "issues": [
+    747
+  ],
+  "about": "Whole files over TLS to buckets in four regions, over the full link and three limited ones, with a kill during an upload. The extras are the transfer between the regions, the requests and the trail. benchmarks/region_compare/README.md has the steps before and after.",
+  "instance_type": "m6i.xlarge",
+  "root_gib": 30,
+  "data_gib": 50,
+  "hours": 14,
+  "min_hours": 7,
+  "extras_usd": 8.5,
+  "packages": [
+    "python3-boto3",
+    "openssl"
+  ],
+  "kernel_modules": [
+    "sch_netem",
+    "sch_tbf",
+    "sch_ingress",
+    "cls_u32",
+    "act_police"
+  ],
+  "bucket_regions": [
+    "us-east-1",
+    "us-west-2",
+    "eu-west-1",
+    "ap-southeast-2"
+  ],
+  "gate": {
+    "minutes": 60,
+    "stages": [
+      {
+        "kind": "region",
+        "plan": "smoke"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "full",
+      "kind": "region",
+      "plan": "jan-regions",
+      "minutes": 300,
+      "sources": [
+        "whole-file"
+      ]
+    },
+    {
+      "name": "limited",
+      "kind": "region",
+      "plan": "jan-limited",
+      "minutes": 270,
+      "sources": [
+        "whole-file"
+      ]
+    },
+    {
+      "name": "loss1",
+      "kind": "region",
+      "plan": "jan-loss1",
+      "minutes": 120,
+      "sources": [
+        "whole-file"
+      ]
+    }
+  ]
+}
