@@ -10,17 +10,22 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::file_source::{
-    CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
+    ctime_of, CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting,
+    MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use vtop_core::errors::VtopError;
-use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
+use vtop_core::types::{
+    CompressionType, ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat,
+};
 
 #[derive(Debug, Clone, Default)]
 struct SpoolCursor {
@@ -39,6 +44,189 @@ struct SpoolCursor {
     /// `(inode, read_byte)` recorded when a replay validated and rewound this
     /// cursor; valid only while `read_byte` is still where the rewind put it.
     rewound_for: Option<(u64, u64)>,
+    /// Until the first read after a restart: what the seeded position is
+    /// checked against ([`SyslogSpoolSource::prove_seed_by`]).
+    unproven: Option<SeedProof>,
+}
+
+/// The range a restart's position ends, as the ledger has it. The inode, the
+/// length and the first page do not tell a spool from one that took its place
+/// at the same inode number, or was written again in place, while the engine
+/// was stopped, and starts alike. A spool marker records no page below its
+/// end; the digest of the object does say what the range held.
+#[derive(Debug, Clone)]
+pub struct SeedProof {
+    pub start_byte: u64,
+    pub end_byte: u64,
+    /// The spool's length when the range was read.
+    pub size: Option<u64>,
+    /// When the range's batch was queued: after the read, by up to the batch
+    /// age, so a change in between is not later than this.
+    pub created_at: DateTime<Utc>,
+    pub object_digest: String,
+    /// How this engine compresses.
+    pub compression: CompressionType,
+    pub level: i32,
+}
+
+impl SeedProof {
+    /// Whether the spool can have changed since the range was archived: its
+    /// length is another, or its ctime, which no process can set, is later. A
+    /// row created ahead of the clock (it was set back, #714) tells nothing of
+    /// a ctime: every one is earlier.
+    fn changed(&self, md: &std::fs::Metadata) -> bool {
+        let ctime = ctime_of(md)
+            .and_then(|(secs, nanos)| DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?));
+        self.size != Some(md.len())
+            || ctime.is_some_and(|ctime| ctime > self.created_at)
+            || self.created_at > Utc::now()
+    }
+
+    /// The bytes a check of the spool at `path` reads now: none when it did
+    /// not change, or cannot be asked.
+    pub fn cost_at(&self, path: &str) -> u64 {
+        std::fs::metadata(path).map_or(0, |md| self.cost(&md) as u64)
+    }
+
+    fn length(&self) -> u64 {
+        self.end_byte.saturating_sub(self.start_byte)
+    }
+
+    /// The bytes [`Self::check`] reads.
+    fn cost(&self, md: &std::fs::Metadata) -> usize {
+        if self.changed(md) {
+            usize::try_from(self.length()).unwrap_or(usize::MAX)
+        } else {
+            0
+        }
+    }
+
+    /// Whether a changed spool still holds the archived range. A failure to
+    /// read it says neither, and nor does a check that `stop` ended. Leaves
+    /// the descriptor at an arbitrary position.
+    async fn check(
+        &self,
+        file: &tokio::fs::File,
+        md: &std::fs::Metadata,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Checked, VtopError> {
+        // One range in the compressor at a time, whatever is read beside it.
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        if !self.changed(md) {
+            return Ok(Checked::Holds);
+        }
+        let _one = ONE.lock().await;
+        let file = file.try_clone().await?.into_std().await;
+        let (proof, md, stop) = (self.clone(), md.clone(), stop.clone());
+        let holds = tokio::task::spawn_blocking(move || proof.compare(file, &md, &stop, || ()))
+            .await
+            .map_err(|e| VtopError::Source(format!("checking a spool's archived range: {e}")))??;
+        Ok(match holds {
+            Some(true) => Checked::Holds,
+            Some(false) => Checked::Not(Discontinuity::NotTheArchived {
+                start: self.start_byte,
+                end: self.end_byte,
+            }),
+            None => Checked::Stopped,
+        })
+    }
+
+    /// Whether `file` holds the archived range, and still does once it is
+    /// read. A spool can be written again in the seconds that takes. A new
+    /// length or ctime does not tell: a spool in use gets both all the time.
+    /// So the first page and the page below the range's end are looked at
+    /// again. `None` when `stop` ended it. `meanwhile` is for the tests.
+    fn compare(
+        &self,
+        mut file: std::fs::File,
+        md: &std::fs::Metadata,
+        stop: &AtomicBool,
+        meanwhile: impl FnOnce(),
+    ) -> Result<Option<bool>, VtopError> {
+        use std::io::Seek;
+        let pages = self.pages(&mut file)?;
+        file.seek(std::io::SeekFrom::Start(self.start_byte))?;
+        let Some(holds) = self.compresses(&file, stop)? else {
+            return Ok(None);
+        };
+        meanwhile();
+        let now = file.metadata()?;
+        let untouched = now.len() == md.len() && ctime_of(&now) == ctime_of(md);
+        let still = untouched || (now.len() >= md.len() && self.pages(&mut file)? == pages);
+        Ok(Some(holds && still))
+    }
+
+    /// Whether the archived object is what the range, read from `spool`,
+    /// compresses to; `None` when `stop` was set before all of it was read.
+    fn compresses(
+        &self,
+        spool: impl std::io::Read,
+        stop: &AtomicBool,
+    ) -> Result<Option<bool>, VtopError> {
+        let range = std::io::Read::take(UntilStopped { spool, stop }, self.length());
+        let holds = vtop_core::compression::compresses_to(
+            std::io::BufReader::with_capacity(1 << 16, range),
+            self.length(),
+            self.compression,
+            self.level,
+            &self.object_digest,
+        );
+        match holds {
+            Err(_) if stop.load(Ordering::Relaxed) => Ok(None),
+            holds => holds.map(Some),
+        }
+    }
+
+    /// The first page of the spool and the one below the range's end.
+    fn pages(&self, file: &mut std::fs::File) -> std::io::Result<[Vec<u8>; 2]> {
+        use std::io::{Read, Seek};
+        const PAGE: u64 = 4096;
+        let mut page = |start: u64| {
+            let mut page = Vec::new();
+            file.seek(std::io::SeekFrom::Start(start))?;
+            let len = PAGE.min(self.end_byte - start);
+            (&*file).take(len).read_to_end(&mut page)?;
+            Ok::<_, std::io::Error>(page)
+        };
+        Ok([page(0)?, page(self.end_byte.saturating_sub(PAGE))?])
+    }
+}
+
+/// What the check of a seeded position found.
+#[derive(Debug, PartialEq)]
+enum Checked {
+    Holds,
+    Not(Discontinuity),
+    /// The engine is stopping. The position is as unknown as before.
+    Stopped,
+}
+
+/// A spool whose reads fail once `stop` is set.
+struct UntilStopped<'a, R> {
+    spool: R,
+    stop: &'a AtomicBool,
+}
+
+impl<R: std::io::Read> std::io::Read for UntilStopped<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("the engine is stopping"));
+        }
+        self.spool.read(buf)
+    }
+}
+
+/// What [`SyslogSpoolSource::settle_seed`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedState {
+    /// The position stands, or there was none to check.
+    Settled,
+    /// The spool does not hold what the ledger has for it: read from byte 0.
+    Refused,
+    /// There is no spool at the path.
+    Gone,
+    /// It could not be read. The next read tries again.
+    Undecided,
 }
 
 /// Identity of a spool file as a read last observed it: enough to prove,
@@ -97,6 +285,11 @@ pub struct SyslogSpoolSource {
     lost_while_left: LostWhileLeft,
     /// See [`Self::read_in_part`].
     read_in_part: HashSet<String>,
+    /// When the passes began to check seeded positions; `None` when none is
+    /// left to check.
+    checking_since: Option<std::time::Instant>,
+    /// See [`Self::stop_of_checks`].
+    stop_checks: Arc<AtomicBool>,
 }
 
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
@@ -121,7 +314,17 @@ impl SyslogSpoolSource {
             waiting: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
             read_in_part: Default::default(),
+            checking_since: None,
+            stop_checks: Default::default(),
         }
+    }
+
+    /// While this is set, a read pass checks no seeded position: the check
+    /// that runs ends at its next read, and its spool and those still to be
+    /// checked are left as a full pass leaves them. For an engine that stops
+    /// while the pass runs.
+    pub fn stop_of_checks(&self) -> Arc<AtomicBool> {
+        self.stop_checks.clone()
     }
 
     /// Bound the next [`SourceAdapter::read_all_batch_candidates`], as
@@ -361,6 +564,7 @@ impl SyslogSpoolSource {
         max_records: usize,
         max_bytes: usize,
         turn: Option<Turn<'_>>,
+        stop: &Arc<AtomicBool>,
     ) -> JobOutcome {
         if let Some(why) = &job.unseen {
             let error = unseen_error(&job.path, why);
@@ -370,17 +574,29 @@ impl SyslogSpoolSource {
             };
             return JobOutcome::Read(Err(failed), false);
         }
-        let want = job.want.map(|want| want.min(max_bytes));
+        // What a seeded position's check reads counts as the pass's bytes: a
+        // start over many changed spools checks some of them in each pass.
+        let checked = job.checked;
+        let want = match job.want {
+            None if checked == 0 => None,
+            want => Some(want.unwrap_or(0).min(max_bytes).saturating_add(checked)),
+        };
+        // `None` when the engine is stopping, and the check of the spool's
+        // position with it: left like one the bound left.
         let read = Self::read_slice(
             job.path,
             job.start,
             max_records,
             max_bytes,
             job.last_seen,
+            job.unproven.map(|proof| (proof, stop)),
             job.cut,
         );
         let Some(turn) = turn else {
-            return JobOutcome::Read(read.await, false);
+            return match read.await.transpose() {
+                None => JobOutcome::Deferred,
+                Some(read) => JobOutcome::Read(read, false),
+            };
         };
         let (budget, file) = (turn.budget, turn.file);
         let returned = |read: &Result<SpoolSlice, SpoolReadError>| {
@@ -394,7 +610,9 @@ impl SyslogSpoolSource {
             // read. If it returns records all the same, it takes the room at
             // its turn or is dropped unapplied, for a later pass to read
             // again.
-            let read = read.await;
+            let Some(read) = read.await.transpose() else {
+                return JobOutcome::Deferred;
+            };
             let got = returned(&read);
             return match got {
                 Some(got) if !turn.keep(got).await => JobOutcome::Deferred,
@@ -404,9 +622,13 @@ impl SyslogSpoolSource {
         if !turn.take(want).await {
             return JobOutcome::Deferred;
         }
-        let read = read.await;
+        let Some(read) = read.await.transpose() else {
+            budget.settle(want, file, None);
+            return JobOutcome::Deferred;
+        };
         let got = returned(&read);
-        budget.settle(want, file, got);
+        let used = got.or((checked > 0).then_some(0));
+        budget.settle(want, file, used.map(|used| used.saturating_add(checked)));
         JobOutcome::Read(read, file && got.is_some())
     }
 
@@ -503,11 +725,15 @@ impl SyslogSpoolSource {
                 max_records - records,
                 budget,
                 last_seen,
+                // Settled by the read before the cut.
+                None,
                 cut,
             )
             .await
             {
-                Ok(slice) => {
+                // Only a check can be ended, and there is none here.
+                Ok(None) => return,
+                Ok(Some(slice)) => {
                     let reached = self.settle_cut(path, slice.cut);
                     let read = self.apply_slice(path, slice);
                     *room = room.saturating_sub(record_bytes(&read.records));
@@ -566,6 +792,74 @@ impl SyslogSpoolSource {
         }
     }
 
+    /// Check the position [`Self::seed_committed_from`] gave `path` against
+    /// the range it ends, before anything is read above it. A spool of the
+    /// length the range's read saw and no later ctime is taken as unchanged.
+    /// Any other is read there and compressed again: the same digest proves
+    /// it, another one starts the spool at byte 0. Done by the first read, in
+    /// the bound of its pass, or by [`Self::settle_seed`].
+    pub fn prove_seed_by(&mut self, path: &str, proof: SeedProof) {
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            cursor.unproven = (proof.end_byte > 0).then_some(proof);
+        }
+    }
+
+    /// The bytes [`Self::settle_seed`] reads for `path`.
+    pub fn seed_cost(&self, path: &str) -> u64 {
+        let proof = self.cursors.get(path).and_then(|c| c.unproven.as_ref());
+        proof.map_or(0, |proof| proof.cost_at(path))
+    }
+
+    /// Check a seeded position now, for a decision that rests on it before the
+    /// first read.
+    pub async fn settle_seed(&mut self, path: &str) -> SeedState {
+        let Some(cursor) = self.cursors.get(path) else {
+            return SeedState::Settled;
+        };
+        let Some(proof) = &cursor.unproven else {
+            return SeedState::Settled;
+        };
+        let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
+        let state = Self::holds(path, last_seen, proof).await;
+        let cursor = self.cursors.entry(path.to_string()).or_default();
+        match state {
+            SeedState::Settled => cursor.unproven = None,
+            SeedState::Refused => *cursor = SpoolCursor::default(),
+            SeedState::Gone | SeedState::Undecided => {}
+        }
+        state
+    }
+
+    /// Check one archived range, of a read that saw `last_seen`, against the
+    /// spool at `path` now. A spool that is another one by its inode, length
+    /// or first page is `Settled`: every user of a position finds that itself.
+    pub async fn holds(path: &str, last_seen: Option<Observed>, proof: &SeedProof) -> SeedState {
+        let judged = async {
+            let mut file = continuity::open_regular_async(Path::new(path)).await?;
+            let md = file.metadata().await?;
+            let head = continuity::read_head(&mut file).await?;
+            let (inode, size, at) = (inode_of(&md), md.len(), proof.end_byte);
+            if continuity::check(last_seen.as_ref(), inode, size, &head, at).is_some() {
+                return Ok(Checked::Holds);
+            }
+            // Not ended by a stop: recovery looks for one between its checks.
+            proof.check(&file, &md, &Default::default()).await
+        };
+        match judged.await {
+            Ok(Checked::Holds) => SeedState::Settled,
+            Ok(Checked::Not(why)) => {
+                tracing::warn!(path, previous_read_byte = proof.end_byte, "{why}");
+                SeedState::Refused
+            }
+            Ok(Checked::Stopped) => SeedState::Undecided,
+            Err(VtopError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => SeedState::Gone,
+            Err(error) => {
+                tracing::warn!(path, %error, "could not check a spool against its last archived range");
+                SeedState::Undecided
+            }
+        }
+    }
+
     /// A read failed after finding the spool replaced or truncated: restart the
     /// cursor on the new content as a successful read would
     /// (`FileSource::apply_failed_read`).
@@ -583,6 +877,7 @@ impl SyslogSpoolSource {
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
             cursor.seen = Some(seen);
+            cursor.unproven = None;
         }
         failed.error
     }
@@ -610,6 +905,7 @@ impl SyslogSpoolSource {
             cursor.confirmed_for = None;
             cursor.generations.discontinuity();
         }
+        cursor.unproven = None;
         if at_end {
             self.read_in_part.remove(path);
         } else {
@@ -740,24 +1036,26 @@ impl SyslogSpoolSource {
     ///
     /// `last_seen` is what the cursor last observed of the spool; the open
     /// descriptor is judged against it before any byte is read, and a rotated
-    /// or truncated spool restarts at byte 0 (#558).
+    /// or truncated spool restarts at byte 0 (#558). `None` when the flag with
+    /// `unproven` ended the check of its position: nothing is known of the spool
+    /// or read of it.
     async fn read_slice(
         path: String,
         start: u64,
         max_records: usize,
         max_bytes: usize,
         last_seen: Option<Observed>,
+        unproven: Option<(SeedProof, &Arc<AtomicBool>)>,
         cut: Option<(u64, Option<u64>)>,
-    ) -> Result<SpoolSlice, SpoolReadError> {
+    ) -> Result<Option<SpoolSlice>, SpoolReadError> {
         let mut file = continuity::open_regular_async(Path::new(&path))
             .await
             .map_err(SpoolReadError::before_judged)?;
-        let mut opened = Self::seen_of(
-            &file
-                .metadata()
-                .await
-                .map_err(SpoolReadError::before_judged)?,
-        );
+        let md = file
+            .metadata()
+            .await
+            .map_err(SpoolReadError::before_judged)?;
+        let mut opened = Self::seen_of(&md);
         // The first page, through the same descriptor (#578; see
         // `FileSource::read_slice`).
         let head = continuity::read_head(&mut file)
@@ -771,6 +1069,20 @@ impl SyslogSpoolSource {
             &head,
             start,
         );
+        let discontinuity = match (discontinuity, unproven) {
+            (None, Some((proof, stop))) => match proof.check(&file, &md, stop).await {
+                Ok(Checked::Holds) => None,
+                Ok(Checked::Not(why)) => Some(why),
+                Ok(Checked::Stopped) => return Ok(None),
+                Err(error) => {
+                    return Err(SpoolReadError {
+                        error,
+                        restart: None,
+                    })
+                }
+            },
+            (found, _) => found,
+        };
         let start = if discontinuity.is_some() { 0 } else { start };
         // A failure from here still restarts the cursor on what the judgement
         // found (see `FileSource::read_slice`, review of #564).
@@ -798,7 +1110,7 @@ impl SyslogSpoolSource {
             if let Some((end, _)) = cut_refused {
                 slice.cut = CutOutcome::Refused(end, "the spool under the range was replaced");
             }
-            slice
+            Some(slice)
         })
         .map_err(|error| SpoolReadError { error, restart })
     }
@@ -935,6 +1247,9 @@ struct SpoolJob {
     path: String,
     start: u64,
     last_seen: Option<Observed>,
+    unproven: Option<SeedProof>,
+    /// The bytes the check of `unproven` reads.
+    checked: usize,
     cut: Option<(u64, Option<u64>)>,
     /// The file the stat before the read found; `None` when it failed.
     found: Option<Waiting>,
@@ -963,7 +1278,8 @@ impl SpoolJob {
 enum JobOutcome {
     /// It was read; `true` when the read took a file of the pass's bound.
     Read(Result<SpoolSlice, SpoolReadError>, bool),
-    /// The pass's bound was used up: left for a later pass, nothing read.
+    /// The pass's bound was used up, or the engine is stopping: left for a
+    /// later pass, nothing read.
     Deferred,
 }
 
@@ -1136,9 +1452,19 @@ impl SourceAdapter for SyslogSpoolSource {
             .get(&path)
             .and_then(|c| c.seen.as_ref())
             .map(SpoolSeen::observed);
+        let unproven = self.cursors.get(&path).and_then(|c| c.unproven.clone());
         let cut = self.next_cut(&path, start);
-        match Self::read_slice(path.clone(), start, max_records, max_bytes, last_seen, cut).await {
-            Ok(slice) => {
+        let read = Self::read_slice(
+            path.clone(),
+            start,
+            max_records,
+            max_bytes,
+            last_seen,
+            unproven.map(|proof| (proof, &self.stop_checks)),
+            cut,
+        );
+        match read.await {
+            Ok(Some(slice)) => {
                 let reached = self.settle_cut(&path, slice.cut);
                 let mut reads = vec![self.apply_slice(&path, slice)];
                 if reached {
@@ -1149,6 +1475,7 @@ impl SourceAdapter for SyslogSpoolSource {
                 }
                 Ok(reads)
             }
+            Ok(None) => Ok(Vec::new()),
             Err(failed) => Err(self.apply_failed_read(&path, failed)),
         }
     }
@@ -1200,12 +1527,19 @@ impl SourceAdapter for SyslogSpoolSource {
                             current.file_size
                         }
                     });
+                    let unproven = cursor.unproven.clone();
+                    let checked = match (&unproven, &md) {
+                        (Some(proof), Some(md)) => proof.cost(md),
+                        _ => 0,
+                    };
                     let cut = self.next_cut(&path, start);
                     jobs.push(SpoolJob {
                         index,
                         path,
                         start,
                         last_seen,
+                        unproven,
+                        checked,
                         cut,
                         found,
                         unseen: unseen
@@ -1232,6 +1566,20 @@ impl SourceAdapter for SyslogSpoolSource {
             );
         }
 
+        let to_check = jobs.iter().filter(|job| job.checked > 0);
+        let to_check: Vec<String> = to_check.map(|job| job.path.clone()).collect();
+        let stop = self.stop_checks.clone();
+        let stopping = || stop.load(Ordering::Relaxed);
+        if !to_check.is_empty() && self.checking_since.is_none() && !stopping() {
+            self.checking_since = Some(started);
+            tracing::info!(
+                spools = to_check.len(),
+                bytes = jobs.iter().map(|job| job.checked as u64).sum::<u64>(),
+                "checking the spools that changed since they were archived, each against its last \
+                 archived range, before they are read on"
+            );
+        }
+
         let limit = self.pass_limit.take();
         let continuing = std::mem::take(&mut self.pass_continuing);
         if limit.is_some() {
@@ -1247,6 +1595,7 @@ impl SourceAdapter for SyslogSpoolSource {
                     passed: false,
                     file: !continuing.contains(&job.path),
                 });
+                let stop = &stop;
                 async move {
                     SpoolRead {
                         index: job.index,
@@ -1254,7 +1603,7 @@ impl SourceAdapter for SyslogSpoolSource {
                         path: job.path.clone(),
                         begun: job.begun(),
                         found: job.found,
-                        outcome: Self::run_job(job, max_records, max_bytes, turn).await,
+                        outcome: Self::run_job(job, max_records, max_bytes, turn, stop).await,
                     }
                 }
             }))
@@ -1336,6 +1685,23 @@ impl SourceAdapter for SyslogSpoolSource {
                 source_index,
                 result,
             });
+        }
+        let settled = |path: &String| self.cursors.get(path).is_none_or(|c| c.unproven.is_none());
+        let left = to_check.iter().filter(|path| !settled(path)).count();
+        if left == 0 || stopping() {
+            if let Some(since) = self.checking_since.take() {
+                let elapsed_ms = since.elapsed().as_millis() as u64;
+                if left == 0 {
+                    tracing::info!(elapsed_ms, "checked the spools that changed");
+                } else {
+                    tracing::info!(
+                        elapsed_ms,
+                        spools_left = left,
+                        "stopping before every spool that changed is checked. Nothing was read of \
+                         the ones left; the next start checks them"
+                    );
+                }
+            }
         }
         // ONE ORDER OUT, whatever order the work happened in: source order
         // is part of this report's contract and a skip must not change it.
@@ -1433,6 +1799,8 @@ impl SourceAdapter for SyslogSpoolSource {
                 c.read_byte = *end_byte;
             }
             if recovered {
+                // Its own range was checked, not the seed's.
+                c.unproven = None;
                 let prior = c.seen.as_ref();
                 let inode = (*marker_inode)
                     .or(prior.and_then(|seen| seen.inode))
@@ -1565,6 +1933,9 @@ impl SourceAdapter for SyslogSpoolSource {
             return None;
         };
         let c = self.cursors.get(path)?;
+        if c.unproven.is_some() {
+            return None;
+        }
         let seen = c.seen.as_ref()?;
         if seen.inode != Some(*marker_inode) {
             return None;
@@ -1787,6 +2158,11 @@ mod tests {
         let mut s = SyslogSpoolSource::new(vec![path.clone()]);
         s.seed_committed_from(&path, 40, Some(inode), Some(100), content);
         assert_eq!(s.committed_through(&marker), Some(40), "the spool read");
+        // A seed that is still to be checked retires nothing.
+        let mut unproven = seeded_with(std::slice::from_ref(&path), 40, &old[..40]);
+        assert_eq!(unproven.committed_through(&marker), None);
+        unproven.cursors.get_mut(&path).unwrap().unproven = None;
+        assert!(unproven.committed_through(&marker).is_some());
 
         std::fs::OpenOptions::new()
             .write(true)
@@ -3344,6 +3720,239 @@ mod tests {
         paths.extend(spools_in(dir.path(), "d", 2, |i| format!("new {i}\n")));
         assert_eq!(bounded(&mut s, &paths, limit(2)).await, [7, 8]);
         assert!(s.deferred_last_pass().is_empty(), "nothing with new data");
+    }
+
+    /// A source seeded with the first `end` bytes of each spool archived, by a
+    /// row created just now for an object of `held`.
+    fn seeded_with(paths: &[String], end: usize, held: &[u8]) -> SyslogSpoolSource {
+        let mut s = SyslogSpoolSource::new(vec![]);
+        for path in paths {
+            let head = std::fs::read(path).unwrap();
+            let inode = inode_of(&std::fs::metadata(path).unwrap());
+            let content = ContentFingerprint::of(&head[..end]);
+            s.seed_committed_from(path, end as u64, inode, Some(end as u64), content);
+            s.prove_seed_by(
+                path,
+                SeedProof {
+                    start_byte: 0,
+                    end_byte: end as u64,
+                    size: Some(end as u64),
+                    created_at: Utc::now(),
+                    object_digest: vtop_core::checksum::sha256_bytes(held),
+                    compression: CompressionType::None,
+                    level: 0,
+                },
+            );
+        }
+        s
+    }
+
+    /// A spool that cannot be read is neither the archived one nor another:
+    /// its position is not used and not dropped until it can be.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_that_cannot_be_read_is_decided_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (held, state, lines) in [
+            ("one\n", SeedState::Settled, vec!["two"]),
+            ("ONE\n", SeedState::Refused, vec!["one", "two"]),
+        ] {
+            let paths = spools_in(dir.path(), "f", 1, |_| "one\ntwo\n".to_owned());
+            let path = &paths[0];
+            let mode = |bits| {
+                let mode = std::fs::Permissions::from_mode(bits);
+                std::fs::set_permissions(path, mode).unwrap();
+            };
+            let mut s = seeded_with(&paths, 4, held.as_bytes());
+            mode(0);
+            if std::fs::File::open(path).is_ok() {
+                return; // Run as root: nothing is unreadable.
+            }
+            assert_eq!(s.settle_seed(path).await, SeedState::Undecided);
+            s.read_batch_candidates(&sources(&paths)[0], 100, 100, Duration::ZERO)
+                .await
+                .unwrap_err();
+            let cursor = &s.cursors[path];
+            assert!(cursor.unproven.is_some() && cursor.read_byte == 4);
+            mode(0o600);
+            // By the first read, or asked for before it.
+            let mut asked = seeded_with(&paths, 4, held.as_bytes());
+            assert_eq!(asked.settle_seed(path).await, state);
+            for s in [&mut s, &mut asked] {
+                let report = s
+                    .read_all_batch_candidates(&sources(&paths), 100, 100, Duration::ZERO)
+                    .await
+                    .unwrap();
+                let reads = report.outcomes[0].result.as_ref().unwrap();
+                let got: Vec<_> = reads[0]
+                    .records
+                    .iter()
+                    .map(|r| String::from_utf8_lossy(r))
+                    .collect();
+                assert_eq!(got, lines);
+                assert!(s.cursors[path].unproven.is_none());
+            }
+        }
+    }
+
+    /// What the checks read counts as bytes of the pass: a start over many
+    /// changed spools does not check them all in one.
+    #[tokio::test]
+    async fn the_checks_of_seeded_positions_are_within_the_bound_of_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let archived = "x".repeat(999) + "\n";
+        let paths = spools_in(dir.path(), "f", 5, |_| archived.clone() + "new\n");
+        let mut s = seeded_with(&paths, 1000, archived.as_bytes());
+        let room = PassLimit {
+            files: 100,
+            bytes: 2500,
+        };
+        let mut checked = Vec::new();
+        for _ in 0..3 {
+            s.limit_next_pass(Some(room), HashSet::new());
+            s.read_all_batch_candidates(&sources(&paths), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let left = paths.iter().filter(|p| s.cursors[*p].unproven.is_some());
+            checked.push(5 - left.count());
+        }
+        assert_eq!(checked, [2, 4, 5]);
+    }
+
+    /// A spool that is written again after its range is read and before the
+    /// check ends is not taken for the archived one. One that grows meanwhile,
+    /// as a spool in use does, is.
+    #[test]
+    fn a_spool_written_again_during_its_check_is_not_the_archived_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let archived: String = (0..300).map(|i| format!("{i:>63}\n")).collect();
+        let same_page = |rest: &str| format!("{}{rest}", &archived[..4096]);
+        let other = "x\n".repeat(20_000);
+        for (name, now, holds) in [
+            ("untouched", None, true),
+            ("grown", Some(format!("{archived}more\n")), true),
+            ("same bytes again", Some(archived.clone()), true),
+            ("longer", Some(same_page(&other)), false),
+            (
+                "of the same length",
+                Some(same_page(&other)[..19_200].into()),
+                false,
+            ),
+            ("shorter", Some(archived[..9600].to_owned()), false),
+            (
+                "another first page",
+                Some(format!("y{}", &archived[1..])),
+                false,
+            ),
+        ] {
+            let path = dir.path().join("spool");
+            std::fs::write(&path, &archived).unwrap();
+            let proof = SeedProof {
+                start_byte: 6400,
+                end_byte: archived.len() as u64,
+                size: None,
+                created_at: Utc::now(),
+                object_digest: vtop_core::checksum::sha256_bytes(&archived.as_bytes()[6400..]),
+                compression: CompressionType::None,
+                level: 0,
+            };
+            let file = std::fs::File::open(&path).unwrap();
+            let md = file.metadata().unwrap();
+            // Later than the ctime of the first content, however coarse.
+            std::thread::sleep(Duration::from_millis(20));
+            let again = || {
+                if let Some(now) = now {
+                    std::fs::write(&path, now).unwrap();
+                }
+            };
+            let stop = AtomicBool::new(false);
+            let found = proof.compare(file, &md, &stop, again).unwrap();
+            assert_eq!(found, Some(holds), "{name}");
+        }
+    }
+
+    /// Ended between two of its reads, a check says nothing of the spool,
+    /// whatever it read so far and whatever the rest holds.
+    #[test]
+    fn a_check_of_a_spool_that_is_cut_short_says_nothing_of_it() {
+        /// Sets the flag with its `.1`th read.
+        struct StopAt<'a>(&'a [u8], usize, &'a AtomicBool);
+        impl std::io::Read for StopAt<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 -= 1;
+                self.2.store(self.1 == 0, Ordering::Relaxed);
+                std::io::Read::read(&mut self.0, buf)
+            }
+        }
+        let archived = format!("{}\n", "x".repeat(99)).repeat(3000);
+        let proof = SeedProof {
+            start_byte: 0,
+            end_byte: archived.len() as u64,
+            size: None,
+            created_at: Utc::now(),
+            object_digest: vtop_core::checksum::sha256_bytes(archived.as_bytes()),
+            compression: CompressionType::None,
+            level: 0,
+        };
+        let changed = archived.replacen('x', "y", 1);
+        for (spool, holds) in [(&archived, true), (&changed, false)] {
+            // 300,000 bytes, 64 KiB at a time: five reads.
+            for (at, found) in [(1, None), (3, None), (100, Some(holds))] {
+                let stop = AtomicBool::new(false);
+                let spool = StopAt(spool.as_bytes(), at, &stop);
+                assert_eq!(proof.compresses(spool, &stop).unwrap(), found, "{at}");
+            }
+        }
+    }
+
+    /// The engine stops: a pass leaves the spools it did not check as it found
+    /// them, and reads the one that needs no check in the room they give back.
+    #[tokio::test]
+    async fn a_pass_that_is_told_to_stop_leaves_the_spools_it_has_to_check() {
+        let dir = tempfile::tempdir().unwrap();
+        // They hold what was archived of them, or they do not.
+        for (held, lines) in [("one\n", 1), ("ONE\n", 2)] {
+            let mut paths = spools_in(dir.path(), "f", 2, |_| "one\ntwo\n".to_owned());
+            let mut s = seeded_with(&paths, 4, held.as_bytes());
+            paths.extend(spools_in(dir.path(), "g", 1, |_| "new\n".to_owned()));
+            let stop = s.stop_of_checks();
+            stop.store(true, Ordering::Relaxed);
+            let one = s
+                .read_batch_candidates(&sources(&paths)[0], 100, 100, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(one.is_empty());
+            let one_file = PassLimit {
+                files: 1,
+                bytes: 100,
+            };
+            for room in [None, Some(one_file)] {
+                s.cursors.remove(&paths[2]);
+                s.limit_next_pass(room, HashSet::new());
+                let report = s
+                    .read_all_batch_candidates(&sources(&paths), 100, 100, Duration::ZERO)
+                    .await
+                    .unwrap();
+                let read = |i: usize| report.outcomes[i].result.as_ref().unwrap();
+                // Not an empty read: that would say the spool has no more.
+                assert!(read(0).is_empty() && read(1).is_empty());
+                assert_eq!(read(2)[0].records, [b"new"]);
+                assert_eq!(s.deferred_last_pass(), [0, 1]);
+                for path in &paths[..2] {
+                    let cursor = &s.cursors[path];
+                    assert!(cursor.unproven.is_some() && cursor.read_byte == 4);
+                }
+            }
+            stop.store(false, Ordering::Relaxed);
+            let report = s
+                .read_all_batch_candidates(&sources(&paths[..2]), 100, 100, Duration::ZERO)
+                .await
+                .unwrap();
+            for outcome in report.outcomes {
+                assert_eq!(outcome.result.unwrap()[0].records.len(), lines);
+            }
+        }
     }
 
     /// A read into a buffer the engine holds takes bytes, not a file.

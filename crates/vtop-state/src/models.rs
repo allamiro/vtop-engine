@@ -358,6 +358,58 @@ pub struct CommittedCursor {
     /// last. `None` where the orders agree, and always on a store that keeps
     /// no order of writing (PostgreSQL).
     pub passed_over: Option<u64>,
+    /// The range the row archived, which ends at `end_byte`: what tells
+    /// whether a spool that changed since still holds it. Only
+    /// [`StateStore::committed_cursors`](crate::StateStore::committed_cursors)
+    /// answers it. `None` for a row whose object was not checksummed. Read
+    /// from columns every ledger has: no migration.
+    pub range: Option<ArchivedRange>,
+}
+
+/// See [`CommittedCursor::range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedRange {
+    pub batch_id: String,
+    pub start_byte: u64,
+    /// The row's `created_at`: when the batch was queued, after its read.
+    pub created_at: String,
+    /// The digest of the compressed object, SHA-256 or BLAKE3.
+    pub object_digest: String,
+}
+
+impl ArchivedRange {
+    /// `first` and `last` are the row's start and end markers. A batch of
+    /// several reads starts where its first read did, and its end marker names
+    /// only the last one's start. Markers that do not name one spool leave the
+    /// end marker's own range, and one that cannot be read leaves all of the
+    /// spool: the digest then fits neither, and a changed spool is read again
+    /// from byte 0.
+    pub(crate) fn of_row(
+        batch_id: Option<String>,
+        first: Option<String>,
+        last: Option<String>,
+        created_at: Option<String>,
+        object_digest: Option<String>,
+    ) -> Option<Self> {
+        let marker = |json: String| serde_json::from_str::<ProgressMarker>(&json).ok();
+        let range = match (first.and_then(marker), last.and_then(marker)) {
+            (Some(first), Some(last)) => Some(ProgressMarker::spanning(&first, &last)),
+            (_, last) => last,
+        };
+        let start_byte = match range {
+            Some(
+                ProgressMarker::SyslogSpool { start_byte, .. }
+                | ProgressMarker::File { start_byte, .. },
+            ) => start_byte,
+            _ => 0,
+        };
+        Some(Self {
+            batch_id: batch_id?,
+            start_byte,
+            created_at: created_at?,
+            object_digest: object_digest.filter(|digest| !digest.is_empty())?,
+        })
+    }
 }
 
 /// Where the ledger says a Kafka partition resumes, for one consumer group and

@@ -12,7 +12,7 @@
 //! only after the batch reaches `VERIFIED`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,11 +20,12 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
+use vtop_adapters::continuity::Observed;
 use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
-use vtop_adapters::{FileSource, SyslogSpoolSource};
+use vtop_adapters::{FileSource, SeedProof, SeedState, SyslogSpoolSource};
 use vtop_core::batch::{AdaptiveBatcher, BatchLimits, SealReason, TelemetryBatch};
 use vtop_core::compression::compress_batch;
 use vtop_core::config::{ResolvedStateStore, StreamConfig, StreamsConfig, VtopConfig};
@@ -6338,6 +6339,20 @@ impl Engine {
     /// resolves incomplete batches without ever advancing source progress for
     /// unverified data.
     pub async fn recover(&mut self) -> Result<RecoverySummary, VtopError> {
+        self.recover_unless(|| None).await
+    }
+
+    /// [`Engine::recover`], which `stop` can end between two checks of a
+    /// spool ([`Self::settle_spool`]), and only there. The checks can take
+    /// minutes and write nothing to the ledger; all of them come before the
+    /// first decision is recorded. So a stop comes before everything recovery
+    /// changes, or is seen after all of it. Dropping the future instead could
+    /// fall between two writes for one row. With no spool to check, `stop` is
+    /// not asked: recovery of the other sources is as before.
+    async fn recover_unless(
+        &mut self,
+        mut stop: impl FnMut() -> Option<&'static str> + Send,
+    ) -> Result<RecoverySummary, VtopError> {
         // One trace per scan (#683), a child span per row it decides on.
         let recovery_span = spans::recovery();
         // A clock behind the ledger is said at the start, not when the first
@@ -6371,14 +6386,68 @@ impl Engine {
         let mut rewinds = RewindPlan::default();
         // VERIFIED rows that still check out against storage. Their source
         // commits wait until every replay decision is known (see below).
-        let mut verified: Vec<(BatchRecord, Recheck)> = Vec::new();
+        // A range of a spool that is no longer there (`Refused`) is in the
+        // archive, and says nothing of where to read the one there now.
+        let mut verified: Vec<(BatchRecord, Recheck, SeedState)> = Vec::new();
         // The windows handed back, to be re-read up to where each ended
         // (#626), once every rewind has been applied.
         let mut scanned: Vec<RecordedWindow> = Vec::new();
-        for rec in incomplete {
+        // The paths whose spool does not hold what the ledger has for it.
+        let mut refused = std::collections::HashSet::new();
+        // Each path's committed row that a start takes the position from.
+        let mut newest = HashMap::new();
+        let checking = self.announce_spool_checks(&incomplete);
+        let since = std::time::Instant::now();
+        let mut spools = Vec::with_capacity(incomplete.len());
+        for rec in &incomplete {
+            if checking {
+                summary.stopped_by = stop();
+                if summary.stopped_by.is_some() {
+                    return Ok(summary);
+                }
+            }
+            spools.push(self.settle_spool(rec, &mut refused).await);
+        }
+        let marked =
+            |rec: &BatchRecord| rec.error_message.as_deref() == Some(RANGE_NOT_IN_ITS_SPOOL);
+        if spools.iter().any(|spool| *spool != SeedState::Settled) || incomplete.iter().any(marked)
+        {
+            newest = self.newest_spool_rows().await;
+        }
+        if checking {
+            let elapsed_ms = since.elapsed().as_millis() as u64;
+            tracing::info!(
+                elapsed_ms,
+                "recovery checked the spools of unfinished batches"
+            );
+        }
+        for (rec, spool) in incomplete.into_iter().zip(spools) {
             let action = next_recovery_action(rec.state);
             tracing::info!(batch_id = %rec.batch_id, state = %rec.state, ?action, "recovery_scan");
             let row = spans::recovery_row(&recovery_span, &rec, action);
+            let to_commit = action == RecoveryAction::RetrySourceCommit;
+            if to_commit && spool == SeedState::Undecided {
+                // Its commit would move the position of a spool that may be
+                // another one by now.
+                tracing::warn!(
+                    batch_id = %rec.batch_id,
+                    "recovery: not committing a VERIFIED range of a spool that could not be read; \
+                     the next start decides"
+                );
+                summary.still_pending += 1;
+                spans::decide(&row, "held_spool_unread");
+                continue;
+            }
+            if !to_commit && (spool != SeedState::Settled || marked(&rec)) {
+                self.leave_unarchived(&rec, &mut summary).await?;
+                // Not from a spool that is missing or is not the ledger's.
+                let passed = spool == SeedState::Settled && self.passed(&newest, &rec).await;
+                if !passed {
+                    rewinds.hold(&rec.progress_start);
+                }
+                spans::decide(&row, "replay_required");
+                continue;
+            }
             match action {
                 RecoveryAction::RetrySourceCommit => {
                     // The ledger says VERIFIED, but that was true of STORAGE at
@@ -6434,6 +6503,12 @@ impl Engine {
                         rewinds.hold(&rec.progress_start);
                         summary.still_pending += 1;
                         spans::decide(&row, "held_unsupported_version");
+                        continue;
+                    }
+                    if recheck == Recheck::Failed && spool != SeedState::Settled {
+                        self.leave_unarchived(&rec, &mut summary).await?;
+                        rewinds.hold(&rec.progress_start);
+                        spans::decide(&row, "replay_required");
                         continue;
                     }
                     if recheck == Recheck::Failed {
@@ -6518,7 +6593,7 @@ impl Engine {
                     // The commit itself waits for every replay decision; see
                     // `recovery_commit` below.
                     spans::decide(&row, "recheck_passed");
-                    verified.push((rec, recheck));
+                    verified.push((rec, recheck, spool));
                 }
                 RecoveryAction::None => spans::decide(&row, "none"),
                 _ if self.committed_past(&rec) => {
@@ -6710,16 +6785,33 @@ impl Engine {
         // commits it once the source has caught up. A lower range whose replay
         // decision could not be recorded holds it back too, though nothing
         // rewinds for it (#639).
-        for (rec, recheck) in verified {
+        for (rec, recheck, spool) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
-            if rewinds.holds_back(&rec.progress_start) {
+            let held = rewinds.holds_back(&rec.progress_start);
+            let move_source = spool != SeedState::Refused;
+            if held && !move_source && self.archived_since(&newest, &rec).await.is_none() {
+                // The source is not moved for it, but the ledger is where the
+                // next start takes the position from: as the newest row, this
+                // one would put it past the range below, once its spool is
+                // back or the settings it was compressed with are.
+                spans::decide(&commit_span, "held_back");
+                tracing::warn!(
+                    batch_id = %rec.batch_id,
+                    "recovery: not recording a VERIFIED range as committed: a range below it in the \
+                     same spool is not known to be archived, and nothing was archived of the spool \
+                     since. It stays VERIFIED and a later start records it; nothing to do"
+                );
+                summary.still_pending += 1;
+                continue;
+            }
+            if held && move_source {
                 spans::decide(&commit_span, "held_back");
                 tracing::warn!(
                     batch_id = %rec.batch_id,
                     "recovery: not committing a VERIFIED range above a range of the same source that is \
-                     being read again or is held (its replay decision could not be recorded, or a newer \
-                     release wrote it); it stays VERIFIED, and is committed once the source has committed \
-                     past it; nothing to do"
+                     being read again or is held (its replay decision could not be recorded, its spool is \
+                     not known to hold it any more, or a newer release wrote it); it stays VERIFIED, and \
+                     is committed once the source has committed past it; nothing to do"
                 );
                 summary.still_pending += 1;
                 let at_hold = self
@@ -6744,7 +6836,8 @@ impl Engine {
                 continue;
             }
             let committed_before = summary.committed;
-            self.commit_recovered(&rec, recheck, &mut summary).await?;
+            self.commit_recovered(&rec, recheck, move_source, &mut summary)
+                .await?;
             if summary.committed > committed_before {
                 spans::decide(&commit_span, "committed");
             } else {
@@ -7111,12 +7204,252 @@ impl Engine {
         Ok(())
     }
 
+    /// The proof of a spool range that is to be committed: itself, against its
+    /// own object. `None` for a range that rests on the seed, or that was not
+    /// checksummed.
+    fn proof_of(&self, rec: &BatchRecord) -> Option<(String, Observed, SeedProof)> {
+        // An empty digest: the batch was not checksummed.
+        let digest = rec.object_sha256.as_ref().filter(|d| !d.is_empty())?;
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode,
+            end_byte,
+            file_size,
+            content_fingerprint,
+            ..
+        } = &rec.progress_end
+        else {
+            return None;
+        };
+        if next_recovery_action(rec.state) != RecoveryAction::RetrySourceCommit {
+            return None;
+        }
+        let proof = SeedProof {
+            start_byte: u64::try_from(start_position(&ProgressMarker::spanning(
+                &rec.progress_start,
+                &rec.progress_end,
+            )))
+            .unwrap_or(0),
+            end_byte: *end_byte,
+            size: *file_size,
+            created_at: rec.created_at.parse().unwrap_or_default(),
+            object_digest: digest.clone(),
+            compression: self.config.compression.kind,
+            level: self.config.compression.level,
+        };
+        let seen = Observed {
+            inode: *inode,
+            size: file_size.unwrap_or(0),
+            content: content_fingerprint.clone(),
+            tail: None,
+        };
+        Some((path.clone(), seen, proof))
+    }
+
+    /// Whether `rec`'s spool still is the one the ledger has, asked before
+    /// anything is decided for the row. A range to be committed is checked
+    /// itself, since its commit moves the position to its end. Any other rests
+    /// on the position the ledger gave the spool
+    /// ([`SyslogSpoolSource::settle_seed`]); the paths where that is refused
+    /// are kept in `refused`. Every other source answers by itself.
+    async fn settle_spool(
+        &mut self,
+        rec: &BatchRecord,
+        refused: &mut std::collections::HashSet<String>,
+    ) -> SeedState {
+        if rec.source_type != SourceType::SyslogSpool || self.spools().is_none() {
+            return SeedState::Settled;
+        }
+        if let Some((path, seen, proof)) = self.proof_of(rec) {
+            return SyslogSpoolSource::holds(&path, Some(seen), &proof).await;
+        }
+        let Some(spools) = self.spools() else {
+            return SeedState::Settled;
+        };
+        let path = marker_source_name(&rec.progress_end);
+        if refused.contains(path) {
+            return SeedState::Refused;
+        }
+        let state = spools.settle_seed(path).await;
+        if state == SeedState::Refused {
+            refused.insert(path.to_owned());
+        }
+        state
+    }
+
+    fn spools(&mut self) -> Option<&mut SyslogSpoolSource> {
+        let adapter = self.adapters.get_mut(&SourceType::SyslogSpool)?;
+        adapter.as_any_mut().downcast_mut::<SyslogSpoolSource>()
+    }
+
+    /// What ends the checks of spools in a pass of `source_type`: `None` for
+    /// every other source.
+    fn spool_checks_stop(&mut self, source_type: &SourceType) -> Option<Arc<AtomicBool>> {
+        if *source_type != SourceType::SyslogSpool {
+            return None;
+        }
+        self.spools().map(|spools| spools.stop_of_checks())
+    }
+
+    /// Say what the checks of `rows` ([`Self::settle_spool`]) will read:
+    /// nothing else happens until they are done. False when there is nothing
+    /// to check.
+    fn announce_spool_checks(&mut self, rows: &[BatchRecord]) -> bool {
+        let mut seeds = std::collections::HashSet::new();
+        let (mut ranges, mut bytes) = (0, 0);
+        for rec in rows {
+            let path = marker_source_name(&rec.progress_end);
+            let cost = if let Some((path, _, proof)) = self.proof_of(rec) {
+                proof.cost_at(&path)
+            } else if rec.source_type == SourceType::SyslogSpool && seeds.insert(path) {
+                self.spools().map_or(0, |spools| spools.seed_cost(path))
+            } else {
+                0
+            };
+            ranges += u64::from(cost > 0);
+            bytes += cost;
+        }
+        if ranges > 0 {
+            tracing::info!(
+                ranges,
+                bytes,
+                "recovery checks the spools of unfinished batches that changed, before anything \
+                 is read"
+            );
+        }
+        ranges > 0
+    }
+
+    /// An uncommitted range of a spool that does not hold what the ledger has
+    /// for it, or could not be asked: REPLAY_REQUIRED for good. What is read of
+    /// the spool from here on may be another spool's, and its commits say
+    /// nothing of this range, so no later start retires it as SUPERSEDED,
+    /// which would call it archived; the reason in its row tells.
+    /// A start that cannot write it must not archive what the spool holds now:
+    /// the next one would find that archived, and nothing that tells this
+    /// range apart from it.
+    ///
+    /// The caller has the range hold the VERIFIED ones above it, at this start
+    /// and at every later one that finds the row marked, until the spool was
+    /// read past it ([`Self::passed`]): the commit of one would move the
+    /// position past what may still be in the spool and is in no object.
+    async fn leave_unarchived(
+        &self,
+        rec: &BatchRecord,
+        summary: &mut RecoverySummary,
+    ) -> Result<(), VtopError> {
+        let recorded = async {
+            let id = &rec.batch_id;
+            self.store.mark_failed(id, RANGE_NOT_IN_ITS_SPOOL).await?;
+            self.store
+                .update_batch_state(id, BatchState::ReplayRequired, &BatchPatch::default())
+                .await
+        };
+        if let Err(error) = recorded.await {
+            tracing::error!(
+                batch_id = %rec.batch_id,
+                source_name = %rec.source_name,
+                %error,
+                "recovery could not record that a range of {} is not archived, and stops before \
+                 anything is read. Check the state store (disk space, permissions, connectivity) \
+                 and start the engine again; no data is at risk",
+                rec.source_name
+            );
+            return Err(error);
+        }
+        summary.still_pending += 1;
+        self.count_refused_replay(&rec.source_type, &rec.progress_start);
+        summary.replay_required += 1;
+        summary.not_handed_back.push(rec.source_type.clone());
+        tracing::error!(
+            batch_id = %rec.batch_id,
+            source_name = %rec.source_name,
+            start = start_position(&rec.progress_start),
+            end = end_position(&rec.progress_end),
+            "a range of {} is not archived by its batch and will not be re-read: \
+             {RANGE_NOT_IN_ITS_SPOOL} (it was replaced or written again, the compression \
+             settings or the compressor changed, or it could not be read at a start). What the \
+             spool holds is read as usual, and the range is archived only if it is in it",
+            rec.source_name
+        );
+        Ok(())
+    }
+
+    /// See [`SpoolSeeds::newest`].
+    async fn newest_spool_rows(&self) -> HashMap<String, vtop_state::CommittedCursor> {
+        match self.store.committed_cursors(SourceType::SyslogSpool).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| (row.path.clone(), row))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "recovery could not read what was archived last of each spool; it commits no \
+                     VERIFIED range above one that is not archived, and the next start asks again"
+                );
+                HashMap::new()
+            }
+        }
+    }
+
+    /// The row in `newest` ([`Self::newest_spool_rows`]) that has the position
+    /// of `rec`'s spool, when it is from a batch later than `rec`'s: the next
+    /// start then takes the position from it also with `rec` committed.
+    ///
+    /// Later in both orders the ledger has. Since v0.12.7 they agree, whatever
+    /// the host's clock does; before, a row stamped with the clock ahead can
+    /// be older than one created before it (#714). On PostgreSQL, which has
+    /// `created_at` only, a start takes the position by it as well.
+    async fn archived_since<'a>(
+        &self,
+        newest: &'a HashMap<String, vtop_state::CommittedCursor>,
+        rec: &BatchRecord,
+    ) -> Option<&'a vtop_state::CommittedCursor> {
+        let newest = newest.get(marker_source_name(&rec.progress_end))?;
+        let range = newest.range.as_ref()?;
+        if range.created_at <= rec.created_at {
+            return None;
+        }
+        let written = self.store.written_before(&rec.batch_id, &range.batch_id);
+        match written.await {
+            Ok(before) => before.then_some(newest),
+            Err(error) => {
+                tracing::warn!(
+                    batch_id = %rec.batch_id,
+                    %error,
+                    "recovery could not read whether a spool was archived again after a range; it \
+                     goes on as if it was not, and the next start asks again"
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether the spool was read through `rec`'s range since: a later batch
+    /// of it is committed and ends past the range. An older one that does says
+    /// nothing: the spool was written again after it.
+    async fn passed(
+        &self,
+        newest: &HashMap<String, vtop_state::CommittedCursor>,
+        rec: &BatchRecord,
+    ) -> bool {
+        let newest = self.archived_since(newest, rec).await;
+        newest.is_some_and(|newest| {
+            newest.inode.is_some()
+                && newest.inode == marker_inode(&rec.progress_end)
+                && i128::from(newest.end_byte) >= end_position(&rec.progress_end)
+        })
+    }
+
     /// Commit the source progress of a VERIFIED batch that was just re-checked
-    /// against storage, and record it.
+    /// against storage, and record it. Without `move_source` only the ledger
+    /// records it: the range is archived, but its source holds other content.
     async fn commit_recovered(
         &mut self,
         rec: &BatchRecord,
         recheck: Recheck,
+        move_source: bool,
         summary: &mut RecoverySummary,
     ) -> Result<(), VtopError> {
         // The same check as `settle_one`'s: a crash between a rebuild's
@@ -7136,7 +7469,12 @@ impl Engine {
         };
         if let Some(adapter) = self.adapters.get_mut(&rec.source_type) {
             failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
-            match (adapter.commit_progress(&rec.progress_end).await, &copy) {
+            let moved = if move_source {
+                adapter.commit_progress(&rec.progress_end).await
+            } else {
+                Ok(())
+            };
+            match (moved, &copy) {
                 (Ok(()), Some(copy)) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     match self.retire_committed_copy(rec, copy).await {
@@ -7309,6 +7647,21 @@ impl Engine {
                         c.observed_size,
                         c.content_fingerprint,
                     );
+                    // No digest: the batch was not checksummed, and the seed
+                    // is judged by the fields above alone.
+                    let proof = c.range.map(|range| SeedProof {
+                        start_byte: range.start_byte,
+                        end_byte: c.end_byte,
+                        size: c.observed_size,
+                        // An unreadable time makes the spool a changed one.
+                        created_at: range.created_at.parse().unwrap_or_default(),
+                        object_digest: range.object_digest,
+                        compression: self.config.compression.kind,
+                        level: self.config.compression.level,
+                    });
+                    if let Some(proof) = proof {
+                        ss.prove_seed_by(&c.path, proof);
+                    }
                 }
             }
         }
@@ -7483,15 +7836,23 @@ impl Engine {
     /// stop. A request that arrives mid-pass stays pending in `shutdown` and
     /// is taken before the next pass starts. That check runs before EVERY
     /// source type's pass, not once per cycle, for two reasons. A request
-    /// that arrived during `recover()` must not buy a whole processing cycle
-    /// first; and an engine with several adapters (a Kafka poll wait among
-    /// them) stops after the pass in progress rather than after all of them.
+    /// that arrived during recovery (which looks for one only between its
+    /// checks of spools) must not buy a whole processing cycle first; and an
+    /// engine with several adapters (a Kafka poll wait among them) stops after
+    /// the pass in progress rather than after all of them.
     /// Skipping the rest of a cycle loses nothing: the shutdown flush runs
-    /// every source type's pass anyway. An idle cycle checks once more before
-    /// its ledger-retention prune, which can spend a state-store timeout. After
-    /// the cycle, the backoff `select!` is `biased` toward a stop so a
-    /// productive loop's zero backoff cannot outrun it, and an idle engine's
-    /// sleep is interrupted at once.
+    /// every source type's pass anyway.
+    ///
+    /// In a pass of the syslog spools the request is seen at once, and the
+    /// pass is told of it: it ends its checks of changed spools, which can
+    /// take minutes and carry no batch, and leaves those spools unread for
+    /// the next start ([`SyslogSpoolSource::stop_of_checks`]). The rest of
+    /// the pass is waited for as in any other.
+    ///
+    /// An idle cycle checks once more before its ledger-retention prune, which
+    /// can spend a state-store timeout. After the cycle, the backoff `select!`
+    /// is `biased` toward a stop so a productive loop's zero backoff cannot
+    /// outrun it, and an idle engine's sleep is interrupted at once.
     ///
     /// A second request during the shutdown flush abandons the flush and
     /// returns an error. It is the operator's way out when the flush itself
@@ -7508,7 +7869,15 @@ impl Engine {
         &mut self,
         mut shutdown: impl ShutdownRequests,
     ) -> Result<(), VtopError> {
-        self.recover().await?;
+        let recovered = self.recover_unless(|| shutdown.pending_request()).await?;
+        if let Some(signal) = recovered.stopped_by {
+            tracing::info!(
+                signal,
+                "shutdown signal received while recovery checked the spools; exiting. Recovery had \
+                 decided nothing yet, and the next start begins its checks again"
+            );
+            return Ok(());
+        }
         let types: Vec<SourceType> = self.adapters.keys().cloned().collect();
         let idle = Duration::from_millis(self.config.batching.idle_poll_interval_ms);
         // Whether the cycle before this one read anything: see the idle
@@ -7526,8 +7895,27 @@ impl Engine {
                 if let Some(cause) = shutdown.pending_request() {
                     break 'run cause;
                 }
-                if let Err(e) = self.run_source(st.clone(), false).await {
+                let stop_checks = self.spool_checks_stop(st);
+                let mut asked = None;
+                let result = {
+                    let mut pass = Box::pin(self.run_source(st.clone(), false));
+                    tokio::select! {
+                        biased;
+                        cause = shutdown.next_request(), if stop_checks.is_some() => {
+                            asked = Some(cause);
+                            if let Some(stop) = &stop_checks {
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                            pass.await
+                        }
+                        result = &mut pass => result,
+                    }
+                };
+                if let Err(e) = result {
                     tracing::error!(error = %e, source_type = %st, "process cycle error");
+                }
+                if let Some(cause) = asked {
+                    break 'run cause;
                 }
             }
             self.failure_streak = next_failure_streak(
@@ -7677,6 +8065,9 @@ impl Engine {
             }
         };
         self.shutting_down = false;
+        if let Some(stop) = self.spool_checks_stop(&SourceType::SyslogSpool) {
+            stop.store(false, Ordering::Relaxed);
+        }
         result
     }
 }
@@ -8592,6 +8983,11 @@ fn source_for_marker(requested: &DiscoveredSource, marker: &ProgressMarker) -> D
     }
 }
 
+/// The `error_message` of a range that [`Engine::leave_unarchived`] left, and
+/// how a later start knows it. Ledgers hold this text: another one here would
+/// let those starts call the range archived.
+const RANGE_NOT_IN_ITS_SPOOL: &str = "the spool is not known to hold this range any more";
+
 /// What the file adapter needs of a committed row to judge which file it was
 /// read from (#621): its inode, end, first page and the page below its end.
 fn archived_end(row: &vtop_state::CommittedCursor) -> ArchivedEnd {
@@ -8832,6 +9228,9 @@ pub struct RecoverySummary {
     /// logged at ERROR and is in `still_pending` too, with ranges that only
     /// wait.
     pub not_handed_back: Vec<SourceType>,
+    /// What asked for a stop while the spools were checked: nothing was
+    /// decided or changed.
+    pub stopped_by: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -13238,6 +13637,9 @@ mod tests {
         ) -> Result<Vec<vtop_state::CommittedKafkaOffset>, VtopError> {
             self.inner.committed_kafka_offsets().await
         }
+        async fn written_before(&self, earlier: &str, later: &str) -> Result<bool, VtopError> {
+            self.inner.written_before(earlier, later).await
+        }
         async fn newest_created_at(
             &self,
         ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
@@ -16986,6 +17388,73 @@ mod tests {
             vtop_upload::StoredRetention::default(),
             "the old object is untouched"
         );
+    }
+
+    /// A range that failed, and its spool written again in place while the
+    /// engine was stopped. A start whose ledger refuses to record that must
+    /// end there: once the new content is archived, no later start can tell,
+    /// and the range would be retired as archived.
+    #[tokio::test]
+    async fn a_start_that_cannot_record_a_range_as_not_archived_reads_nothing() {
+        for refused in [BatchState::Failed, BatchState::ReplayRequired] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.log");
+            let header = format!("{}\n", "h".repeat(4096));
+            let backend = GatedObjects::new();
+            let engine = |work: &str| {
+                let mut cfg = file_config(
+                    dir.path().join(work).to_str().unwrap(),
+                    &format!("sqlite://{}", dir.path().join("state.db").display()),
+                    vec![],
+                    "mock",
+                );
+                cfg.sources.file = None;
+                cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+                    enabled: true,
+                    paths: vec![input.to_string_lossy().into_owned()],
+                });
+                let backend = backend.clone();
+                async move {
+                    let streams = StreamsConfig { streams: vec![] };
+                    let mut engine = Engine::new(cfg, streams).await.unwrap();
+                    engine.backend = backend;
+                    engine
+                }
+            };
+            let old = format!("{header}old 1\n");
+            std::fs::write(&input, &old).unwrap();
+            let mut first = engine("work-1").await;
+            let done = first.process_once(SourceType::SyslogSpool).await.unwrap();
+            assert!(done[0].committed, "{done:?}");
+            append_line(&input, "old 2");
+            backend.refuse_once("");
+            let done = first.process_once(SourceType::SyslogSpool).await.unwrap();
+            assert!(!done[0].committed, "{done:?}");
+            drop(first);
+            let failed = old.len() as i128;
+            // The same inode and first page, and longer.
+            std::fs::write(&input, format!("{header}{}", "new\n".repeat(10))).unwrap();
+
+            let mut second = engine("work-2").await;
+            FaultyLedger::install(&mut second, &[LedgerWrite::To(refused)]).await;
+            second.recover().await.unwrap_err();
+            drop(second);
+            for work in ["work-3", "work-4"] {
+                let mut engine = engine(work).await;
+                engine.recover().await.unwrap();
+                engine.process_once(SourceType::SyslogSpool).await.unwrap();
+                let row = row_at(&engine, failed).await;
+                assert_eq!(row.state, BatchState::ReplayRequired, "{refused:?}");
+                let rows = engine.store.list_batches().await.unwrap();
+                assert!(
+                    rows.iter()
+                        .any(|row| row.state == BatchState::SourceCommitted
+                            && start_position(&row.progress_start) == 0
+                            && end_position(&row.progress_end) > failed),
+                    "the new content is archived from its first byte"
+                );
+            }
+        }
     }
 
     /// The ledger a crash leaves behind (#639): a lower range A of a source
