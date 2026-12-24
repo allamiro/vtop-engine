@@ -220,6 +220,17 @@ jobs:
             --test clock_steps -- postgres:: 2>&1 | tee clock.log
           grep -Eq 'test result: ok\. [1-9][0-9]+ passed' clock.log
           ! grep -q 'not set; skipping' clock.log
+      # A file renamed to a name no pattern matches is read to its end, and an
+      # engine killed while it does so goes on from the ledger. The failpoints
+      # feature is for these tests only: it is how the engine is killed at a
+      # step. The SQLite cases that need it run here too.
+      - name: Files renamed to a name no pattern matches
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints \
+            --test renamed_unlisted 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 10 passed' renamed.log
+          ! grep -q 'not set; skipping' renamed.log
       # What the client's TLS offers and what a server makes of it. sqlx
       # exposes no TLS state, so these read the handshake off the wire. First
       # with no database: rustls servers on loopback with the hybrid group,

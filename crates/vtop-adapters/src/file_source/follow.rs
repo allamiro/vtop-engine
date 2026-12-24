@@ -28,7 +28,6 @@
 //! ([`FileSource::report_left_behind`] at a start), not read.
 
 use super::*;
-use crate::rotated::Follow;
 use std::collections::HashSet;
 
 /// How many files left with unread bytes one report names. The rest are
@@ -202,7 +201,7 @@ impl FileSource {
     }
 
     /// `rotated` is a source under another name: it is read there.
-    fn stop_following(rotated: &mut RotatedFile) {
+    pub(super) fn stop_following(rotated: &mut RotatedFile) {
         rotated.follow = None;
         if !rotated.rereading() {
             if let Some(replay) = rotated.replay.as_mut() {

@@ -16320,7 +16320,7 @@ mod tests {
     #[cfg(unix)]
     async fn due_after(path: &str, swap: impl FnOnce()) -> DeleteJob {
         let quiet = Duration::from_millis(20);
-        let fs = committed(path, quiet).await;
+        let mut fs = committed(path, quiet).await;
         swap();
         std::thread::sleep(quiet * 2);
         fs.due_delete(path).expect("the delete is due")
