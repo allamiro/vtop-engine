@@ -1,0 +1,53 @@
+name: scratch gap live
+on:
+  push:
+    branches: [gap-live]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+defaults:
+  run:
+    shell: bash
+jobs:
+  live:
+    name: ${{ matrix.code }} the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [with, without]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - if: matrix.code == 'without'
+        run: |
+          git checkout acf46733 -- crates
+          git diff --stat HEAD
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up apache/kafka:4.3.1 plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored --nocapture --test-threads 1 a_failed_range_of_a_recreated a_topic_recreated_while_a_failed 2>&1 | tee log.txt
+      - name: the whole live suite
+        if: always() && matrix.code == 'with'
+        run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+      - if: always() && matrix.code == 'with'
+        run: cargo fmt --all --check && cargo clippy --locked -p vtop-adapters -p vtop-cli --features kafka --all-targets -- -D warnings
+      - if: always() && matrix.code == 'with'
+        run: cargo test --locked -p vtop-adapters --features kafka --lib -- kafka_source
