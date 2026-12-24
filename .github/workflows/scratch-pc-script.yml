@@ -1,0 +1,78 @@
+name: scratch pc script
+on:
+  push:
+    branches: [recreated-script]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  script:
+    name: recreated topic, ${{ matrix.ledger }}, ${{ matrix.store }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {ledger: sqlite, store: localfs}
+          - {ledger: postgres, store: s3}
+    services:
+      postgres:
+        image: postgres:18
+        env: { POSTGRES_USER: vtop, POSTGRES_PASSWORD: vtop, POSTGRES_DB: vtop }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo build --locked -p vtop-cli --bin vtopctl --features failpoints,postgres
+      - run: bash scripts/kafka-broker.sh up apache/kafka:4.3.1 plain
+      - if: matrix.store == 's3'
+        run: |
+          bash scripts/s3-lab.sh up versity
+          . docker/s3-servers/versity/server.env
+          { echo "RECREATED_S3_ENDPOINT=$VTOP_TEST_S3_ENDPOINT"; echo "AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID"; echo "AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY"; } >> "$GITHUB_ENV"
+      - name: an older release
+        if: matrix.ledger == 'sqlite'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir old && cd old
+          gh release download v0.12.8 -R "$GITHUB_REPOSITORY" -p '*x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar xzf ./*.tar.gz
+          echo "RECREATED_OLD_VTOPCTL=$PWD/$(find . -name vtopctl -type f | head -1)" >> "$GITHUB_ENV"
+      - name: with the change
+        env:
+          RECREATED_LEDGER: ${{ matrix.ledger }}
+          RECREATED_STORE: ${{ matrix.store }}
+          RECREATED_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: bash scripts/kafka-recreated-topic.sh target/debug/vtopctl
+      - name: without the change (fails)
+        if: always() && matrix.ledger == 'sqlite'
+        continue-on-error: true
+        env:
+          RECREATED_WORK: ${{ github.workspace }}/recreated-old
+          RECREATED_WAIT: 100
+        run: bash scripts/kafka-recreated-topic.sh "$RECREATED_OLD_VTOPCTL" away trickle burst busy stopped late epoch
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recreated-${{ matrix.ledger }}
+          path: |
+            recreated-topic/**/*.log
+            recreated-topic/**/*.txt
+            recreated-old/**/*.log
