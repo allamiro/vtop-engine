@@ -826,6 +826,7 @@ class NoRig:
     def __init__(self, work, store):
         self.work, self.store, self.calls = str(work), store, []
         self.capture, self.dropped, self.unverified, self.moved, self.failed = WHOLE, 0, False, 1000, 0
+        self.rate, self.shown, self.refuses = [9.7], ["as installed"], False
         self.faults, self.lives, self.stops_at, self.harness, self.scrubs = {}, 0, None, None, []
         os.makedirs(self.path("files"))
 
@@ -854,11 +855,13 @@ class NoRig:
 
     def shape(self, action, *_arguments):
         self._call("shape " + action)
-        return "0" if action == "drops" else ""
+        if action == "show":
+            return self.shown.pop() if len(self.shown) > 1 else self.shown[0]
+        return "0"
 
     def calibrate(self):
         self._call("calibrate")
-        return 9.7
+        return self.rate.pop() if len(self.rate) > 1 else self.rate[0]
 
     def retransmitted(self):
         return 0
@@ -882,6 +885,10 @@ class NoRig:
         return 0.0
 
     def follow(self, log, since=None):
+        self.committed = set()
+        if self.refuses:
+            log.line("invalid peer certificate: UnknownIssuer")
+            return types.SimpleNamespace(join=lambda _seconds: None)
         files = sorted(self.harness.sent)
         done = files[:self.stops_at] if since is None else files[1:]
         for number in range(self.failed):
@@ -923,7 +930,7 @@ def lab_run(tmp_path, monkeypatch):
     plan = json.loads(json.dumps(every_plan()["lab"]))
     for cell in plan["cells"]:
         for variant in [cell["params"], *cell["variants"]]:
-            variant.update(files=3)
+            variant.update(files=3, timeout_minutes=0.02)
     (tmp_path / "run").mkdir()
     schema.ensure_header(str(tmp_path / "run" / "region.csv"), kind.KIND)
     store = Memory()
@@ -961,6 +968,35 @@ def test_a_capture_that_saw_nothing_makes_the_row_no_result(lab_run):
         assert row["status"] == "refused" and row["note"].startswith(kind.NO_RESULT + "the handshakes were not")
         assert row["handshakes_per_batch"] == row["tls_group"] == kind.NOT_MEASURED
         assert kind.check_row({**row, "status": "ok"})
+
+
+def test_a_link_that_was_not_one_link_makes_the_row_no_result(lab_run):
+    lab_run.rig.shown = ["another", "as installed"]
+    row = lab_run(link="limited")
+    assert row["status"] == "refused" and "NO RESULT: the shaper changed during the run" in row["note"]
+    assert row["shaper_drops"] == ""
+    lab_run.rig.shown, lab_run.rig.rate = ["as installed"], [4.8, 9.7]
+    row = lab_run(link="limited")
+    assert row["status"] == "refused" and "more than 10% apart: not one link" in row["note"]
+
+
+@pytest.mark.parametrize("uploads, committed, words", [
+    (set(), 1, "and 0 uploads were in progress"), ({("k", "upload")}, 3, "when 3 of 3 files were committed")])
+def test_a_kill_that_did_not_come_during_an_upload_is_no_result(lab_run, uploads, committed, words):
+    lab_run.rig.stops_at, lab_run.store.uploads = committed, uploads
+    row = lab_run("kill")
+    assert row["status"] == "refused" and row["note"].startswith("NO RESULT: the kill came") and words in row["note"]
+
+
+def test_only_an_engine_that_stores_nothing_and_says_why_has_certificate_checks(lab_run):
+    row = lab_run("untrusted")
+    assert row["status"] == "failed" and row["tls_verify"] == "off" and "certificate checks are off" in row["note"]
+    lab_run.rig.refuses = True
+    row = lab_run("untrusted")
+    assert (row["status"], row["tls_verify"], row["objects_committed"]) == ("ok", "on", "0")
+    assert kind.check_row(row) == []
+    lab_run.rig.faults["round_trip_ms"] = [OSError("timed out")] * 2
+    assert lab_run("untrusted")["status"] == "ok"  # it sends nothing, so it is tried again
 
 
 def test_a_commit_before_its_verification_fails_the_row(lab_run):
