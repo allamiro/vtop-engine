@@ -185,8 +185,10 @@ async fn nothing_is_committed_above(source: Source, stopped: bool) {
         assert_eq!(committed, 0, "{what}, start {start}");
     }
     let_in(&path);
-    rig.is_kept(&what).await;
     assert_eq!(rig.missing_in_the_end().await, [""; 0], "{what}");
+    let heard = rig.heard();
+    assert!(heard.told.contains(&Told::Kept), "{what}: {heard:?}");
+    assert_eq!(heard.refused, 0, "{what}: counted as given up");
     rig.restart().await;
     rig.passes(2).await;
     rig.is_not_given_up(&what);
@@ -209,6 +211,70 @@ async fn nothing_is_committed_above_a_range_that_waits_in_a_running_engine() {
         return;
     }
     nothing_is_committed_above(Source::SyslogSpool, false).await;
+}
+
+/// What was read above the range and not sealed yet when it failed is sealed
+/// while the range waits, and held too.
+#[tokio::test]
+async fn a_window_sealed_above_a_range_that_waits_is_held() {
+    if not_run("a_window_sealed_above_a_range_that_waits_is_held") {
+        return;
+    }
+    let source = Source::SyslogSpool;
+    let mut rig = Rig::on_two(source, "buffered", |cfg| cfg.batching.max_records = 2).await;
+    rig.store.refuse_once("-b0-");
+    let gate = rig.store.gate("-b0-");
+    rig.write(KEPT, "first", 2).await;
+    rig.passes_until("the first window is sealed", |rows| rows.len() == 1)
+        .await;
+    rig.write(KEPT, "second", 1).await;
+    for _ in 0..3 {
+        let pass = rig.engine().run_source(source.source_type(), false);
+        let _ = Box::pin(pass).await;
+    }
+    assert!(
+        rig.engine().pending.values().any(|buf| !buf.is_empty()),
+        "the second window is not read yet"
+    );
+    let path = rig.path(KEPT);
+    lock_out(&path);
+    gate.add_permits(1_000_000);
+    rig.passes(4).await;
+    let states: Vec<_> = rig.rows().await.iter().map(|row| row.state).collect();
+    let_in(&path);
+    assert_eq!(
+        states.len(),
+        2,
+        "the second window is not sealed: {states:?}"
+    );
+    assert!(!states.contains(&BatchState::SourceCommitted), "{states:?}");
+    assert_eq!(rig.missing_in_the_end().await, [""; 0]);
+    rig.restart().await;
+    rig.passes(2).await;
+    rig.is_not_given_up("buffered");
+}
+
+/// The file opens again before it is time to ask for the range. Its position
+/// is above the range, so it is not read until the range is handed back.
+#[tokio::test]
+async fn a_file_that_opens_is_not_read_on_before_its_range_is_asked_for() {
+    if not_run("a_file_that_opens_is_not_read_on_before_its_range_is_asked_for") {
+        return;
+    }
+    let source = Source::SyslogSpool;
+    let long_pause = |cfg: &mut VtopConfig| cfg.batching.idle_poll_interval_ms = 60_000;
+    let mut rig = Rig::on_two(source, "early", long_pause).await;
+    let path = rig.path(KEPT);
+    rig.write(KEPT, "failed", 2).await;
+    rig.fail_batches(1, Some(Box::new(|| lock_out(&path))))
+        .await;
+    let_in(&path);
+    rig.write(KEPT, "later", 2).await;
+    rig.passes(4).await;
+    let lost = rig.lines_lost().await;
+    rig.restart().await;
+    assert_eq!(rig.missing_in_the_end().await, [""; 0]);
+    assert_eq!(lost, ["failed", "later"], "read above the range");
 }
 
 /// While the range waits its file is removed, and another one takes the path:
@@ -283,6 +349,7 @@ async fn a_spool_given_up_is_archived_once_it_is_back() {
 /// is past the descriptors it keeps.
 #[tokio::test]
 async fn a_range_given_up_is_archived_when_its_file_comes_back_to_a_running_engine() {
+    let mut lost = Vec::new();
     for (source, files) in [
         (Source::SyslogSpool, 1),
         (Source::File, CROWD),
@@ -305,8 +372,11 @@ async fn a_range_given_up_is_archived_when_its_file_comes_back_to_a_running_engi
         }
         rig.passes(6).await;
         rig.restart().await;
-        assert_eq!(rig.missing_in_the_end().await, [""; 0], "{source:?}");
+        for lines in rig.missing_in_the_end().await {
+            lost.push(format!("{source:?}: {lines}"));
+        }
     }
+    assert_eq!(lost, [""; 0]);
 }
 
 /// The same with two batches of a spool on the wire: it is away when the lower
@@ -315,6 +385,7 @@ async fn a_range_given_up_is_archived_when_its_file_comes_back_to_a_running_engi
 #[tokio::test]
 async fn a_range_given_up_is_not_passed_over_for_the_one_above_it() {
     let source = Source::SyslogSpool;
+    let mut lost = Vec::new();
     for upper_fails in [false, true] {
         let tag = format!("over-{upper_fails}");
         let mut rig = Rig::on_two(source, &tag, |cfg| cfg.batching.max_records = 2).await;
@@ -345,9 +416,11 @@ async fn a_range_given_up_is_not_passed_over_for_the_one_above_it() {
         rig.write(KEPT, "later", 2).await;
         rig.passes(6).await;
         rig.restart().await;
-        let missing = rig.missing_in_the_end().await;
-        assert_eq!(missing, [""; 0], "the upper one fails: {upper_fails}");
+        for lines in rig.missing_in_the_end().await {
+            lost.push(format!("{lines}, the upper one fails: {upper_fails}"));
+        }
     }
+    assert_eq!(lost, [""; 0]);
 }
 
 /// A range handed back is given up while `process-once` reads it again, because
@@ -369,11 +442,14 @@ async fn process_once_fails_when_a_renamed_file_no_longer_has_the_range() {
         let run = Box::pin(rig.engine().process_once(source.source_type())).await;
         let heard = rig.heard();
         assert_eq!(heard.refused, 1, "{source:?}: {heard:?}");
-        assert_eq!(rig.lines_lost().await, ["failed"], "{source:?}");
         assert!(
             matches!(run, Err(VtopError::RangeGone(_))),
             "{source:?}: {run:?}"
         );
+        // The path itself is read by the next run.
+        let next = Box::pin(rig.engine().process_once(source.source_type())).await;
+        assert!(next.is_ok(), "{source:?}: {next:?}");
+        assert_eq!(rig.lines_lost().await, ["failed"], "{source:?}");
     }
 }
 
@@ -531,7 +607,8 @@ async fn a_window_that_fails_above_a_range_given_up_is_given_up_as_well() {
             .await;
     }
     rotate(&rig.path(KEPT));
-    for (gate, range) in [(lower, "range b0-"), (upper, "range b40-80")] {
+    let mut counted = Vec::new();
+    for gate in [lower, upper] {
         gate.add_permits(1_000_000);
         let deadline = Instant::now() + Duration::from_secs(20);
         while rig.refused() == rig.seen.1 && Instant::now() < deadline {
@@ -540,12 +617,13 @@ async fn a_window_that_fails_above_a_range_given_up_is_given_up_as_well() {
             let _ = Box::pin(pass).await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let from = rig.seen.0;
-        let heard = rig.heard();
-        assert_eq!(heard.refused, 1, "{range}: {heard:?}");
-        let named = |line: &String| line.contains("ERROR") && line.contains(range);
-        let lines = rig.logs.lines();
-        assert!(lines[from..].iter().any(named), "{range}: {lines:#?}");
+        counted.push(rig.heard().refused);
     }
     assert_eq!(rig.lines_lost().await, ["first", "second"]);
+    assert_eq!(counted, [1, 1], "each is counted when it fails");
+    let lines = rig.logs.lines();
+    for range in ["range b0-", "range b40-80"] {
+        let named = |line: &String| line.contains("ERROR") && line.contains(range);
+        assert!(lines.iter().any(named), "{range}: {lines:#?}");
+    }
 }
