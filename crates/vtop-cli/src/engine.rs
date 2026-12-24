@@ -6346,8 +6346,9 @@ impl Engine {
                 source = window.source(),
                 range = %window.range(),
                 "a failed range of {} was to be read again, and its topic was deleted and \
-                 recreated first. It is gone with the old topic, unless it was read shortly \
-                 after that: it is then of the new topic, which is read from its beginning",
+                 recreated first. It will not be re-read: it is gone with the old topic, unless \
+                 it was read shortly after that, when it is of the new topic, which is read from \
+                 its beginning",
                 window.source()
             );
         }
@@ -7200,9 +7201,9 @@ impl Engine {
             source = %rec.source_name,
             range = %range,
             "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
-             recreated since. It is gone with the old topic, unless it was read shortly after \
-             that: it is then of the new topic, which is read from its beginning. It is retired, \
-             so this line is not repeated",
+             recreated since. It will not be re-read: it is gone with the old topic, unless it \
+             was read shortly after that, when it is of the new topic, which is read from its \
+             beginning. It is retired, so this line is not repeated",
             rec.batch_id,
             rec.source_name,
         );

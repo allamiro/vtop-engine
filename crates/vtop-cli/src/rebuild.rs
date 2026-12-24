@@ -465,6 +465,17 @@ pub(crate) fn note_rebuilt(
         .unwrap_or_else(|| "unknown".to_owned());
     let recorded_digest = window.digest.as_deref().unwrap_or("unknown");
     let history = window.history();
+    // The range is the same whatever `differs` says. The bytes are known to be
+    // only where both attempts have a digest: a source can hold other content
+    // at the same positions by now.
+    let cut = if window.digest.is_some() && digest.is_some() {
+        format!("rebuilt exactly as first cut ({records} records)")
+    } else {
+        format!(
+            "read over the same range ({records} records; whether they are the same as first cut \
+             was not checked, because no digest of both attempts is recorded)"
+        )
+    };
     match differs {
         None if !key_is_derived => tracing::info!(
             event = "replay_key_fallback",
@@ -475,8 +486,8 @@ pub(crate) fn note_rebuilt(
             key,
             records,
             sealed_at = %sealed_at,
-            "range {range} of {source} {history} and was rebuilt exactly as first cut \
-             ({records} records) and sealed at the instant first recorded ({sealed_at}), but \
+            "range {range} of {source} {history} and was {cut} \
+             and sealed at the instant first recorded ({sealed_at}), but \
              its derived key could not be used, so it was written under {key}, a second object \
              (nothing is lost); the object_key_fallback or object_key_per_attempt event for \
              this batch says why and what to do"
@@ -504,8 +515,8 @@ pub(crate) fn note_rebuilt(
                 records,
                 sealed_at = %sealed_at,
                 recorded_digest,
-                "range {range} of {source} {history} and was read again: it was rebuilt \
-                 exactly as first cut ({records} records) and sealed at the instant first \
+                "range {range} of {source} {history} and was read again: it was {cut} \
+                 and sealed at the instant first \
                  recorded ({sealed_at}), so under `partitioning.time_source: seal` it is filed \
                  under the same hour and names {object}: {key}; nothing to do"
             )

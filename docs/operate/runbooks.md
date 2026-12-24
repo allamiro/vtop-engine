@@ -580,9 +580,8 @@ tell the topics apart in ranges that were recorded without an id.
 
 A `hole` with `failed and never re-archived` under the old topic's id is something
 else: a batch that was read, but not archived, before the engine found the change. An
-ERROR line at the time names it. If nothing of the old topic was archived above it,
-the audit lists it only after the engine's next start. There are two cases, and the ledger cannot tell them
-apart:
+ERROR line at the time names it, and the audit lists it as soon as a batch of the new
+topic is in the ledger. There are two cases, and the ledger cannot tell them apart:
 
 - it was read from the old topic: its records went with that topic;
 - it was read from the new topic in the minute before the change was found, and still

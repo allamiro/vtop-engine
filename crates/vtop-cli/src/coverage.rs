@@ -525,6 +525,23 @@ pub struct UnitReport {
 }
 
 impl UnitReport {
+    /// The report of a unit nothing of which is committed.
+    fn nothing_committed(unit: Unit) -> UnitReport {
+        UnitReport {
+            committed: 0,
+            audited_from: 0,
+            committed_through: 0,
+            failed_holes: Vec::new(),
+            unexplained_holes: Vec::new(),
+            pending: Vec::new(),
+            unproven: Vec::new(),
+            recreated_hole: None,
+            duplicated: 0,
+            not_judged: None,
+            unit,
+        }
+    }
+
     /// Whether this unit shows lost data: a failed range never re-archived,
     /// (for contiguous sources) a stretch nothing archived, or the start of a
     /// recreated Kafka topic.
@@ -606,6 +623,17 @@ fn handed_back(state: BatchState) -> bool {
     )
 }
 
+/// The ranges of `rows` that were handed back, as holes that name them.
+fn failed_holes<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Hole> {
+    let failed = spans(rows.filter(|row| handed_back(row.state)));
+    let holes = failed.iter().map(|span| Hole {
+        start: span.start,
+        end: span.end,
+        failed_batches: span.rows.iter().map(|row| row.batch_id.clone()).collect(),
+    });
+    holes.collect()
+}
+
 /// `None` for a unit with no committed range: there is nothing to tile, and
 /// whatever is pending there will be read from the source's own position.
 ///
@@ -623,19 +651,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         if unproven.is_empty() || !unit.judgeable() {
             return None;
         }
-        let mut report = UnitReport {
-            committed: 0,
-            audited_from: 0,
-            committed_through: 0,
-            failed_holes: Vec::new(),
-            unexplained_holes: Vec::new(),
-            pending: Vec::new(),
-            unproven: Vec::new(),
-            recreated_hole: None,
-            duplicated: 0,
-            not_judged: None,
-            unit,
-        };
+        let mut report = UnitReport::nothing_committed(unit);
         for &(start, end) in unproven {
             for (start, end) in uncovered(start, end, &failed) {
                 report.unproven.push(Hole {
@@ -2582,6 +2598,56 @@ mod tests {
             text.contains("part") && text.contains("not judged [0, 70)"),
             "{text}"
         );
+    }
+
+    /// A range that failed waits to be read again only while its topic exists.
+    /// Of a topic recreated since it is lost, whether the engine has retired it
+    /// yet or not, and also where nothing else of that topic was archived.
+    #[test]
+    fn a_failed_range_of_a_recreated_topic_is_lost_and_not_pending() {
+        let failed = |id, minute, start, end, state| BatchRecord {
+            state,
+            ..of_topic(Some(id), minute, start, end)
+        };
+        let lost = |start, end, ids: &[&str]| {
+            let failed_batches = ids.iter().map(|id| id.to_string()).collect();
+            vec![Hole {
+                start,
+                end,
+                failed_batches,
+            }]
+        };
+        for state in [Failed, ReplayRequired, Superseded] {
+            let at_the_end = failed("old", 2, 20, 29, state);
+            let id = at_the_end.batch_id.clone();
+            let units = audit([
+                of_topic(Some("old"), 1, 0, 19),
+                at_the_end,
+                of_topic(Some("new"), 3, 0, 9),
+            ]);
+            assert_eq!(units[0].failed_holes, lost(20, 30, &[&id]), "{state:?}");
+            assert_eq!((units[0].committed_through, units.len()), (20, 2));
+            assert!(units[0].pending.is_empty() && !units[1].has_findings());
+
+            let alone = failed("old", 1, 0, 19, state);
+            let id = alone.batch_id.clone();
+            let units = audit([alone, of_topic(Some("new"), 3, 0, 9)]);
+            assert_eq!(units[0].failed_holes, lost(0, 20, &[&id]), "{state:?}");
+            assert!(units[0].has_findings() && !units[1].has_findings());
+            let text = printed(&units);
+            let line = "hole [0, 20): failed and never re-archived";
+            assert!(text.contains(line), "{text}");
+        }
+        // The topic that is read now can still read its own again.
+        for state in [Failed, ReplayRequired] {
+            let units = audit([
+                of_topic(Some("old"), 1, 0, 19),
+                of_topic(Some("new"), 2, 0, 9),
+                failed("new", 3, 10, 19, state),
+            ]);
+            assert!(units.iter().all(|u| !u.has_findings()), "{units:?}");
+            assert_eq!(units[1].pending.len(), 1);
+        }
     }
 
     /// Read from its beginning, a recreated topic passes, and what is missing

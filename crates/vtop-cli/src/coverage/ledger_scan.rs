@@ -163,16 +163,35 @@ fn topic_id(record: &BatchRecord) -> Option<&str> {
 /// Judge each incarnation of a recreated topic's partition by itself, and
 /// where it begins: the offsets of a new topic begin at 0, and a release that
 /// did not start it there went on where it stood in the old one.
+///
+/// Only the topic read last (`current`) can still be read. A failed range of
+/// any other waits for nothing: it is judged as the engine's next start
+/// retires it, also where nothing of that topic was archived.
 fn audit_incarnations(
     unit: &Unit,
     found: BTreeMap<u32, GenerationRows>,
+    current: u32,
     topic_id: impl Fn(u32) -> Option<String>,
 ) -> Vec<UnitReport> {
     let mut reports: Vec<UnitReport> = Vec::new();
-    for (number, (rows, _)) in found {
+    for (number, (mut rows, _)) in found {
         let begins = rows.iter().map(|row| row.start).min().unwrap_or(0);
         let unit = unit.clone().of_topic_id(topic_id(number));
-        let Some(mut report) = audit_unit(unit, rows, &[]) else {
+        let mut lost = None;
+        if number != current {
+            for row in rows.iter_mut().filter(|row| handed_back(row.state)) {
+                row.state = BatchState::Superseded;
+            }
+            if rows
+                .iter()
+                .all(|row| row.state != BatchState::SourceCommitted)
+            {
+                let mut report = UnitReport::nothing_committed(unit.clone());
+                report.failed_holes = failed_holes(rows.iter());
+                lost = Some(report).filter(|report| !report.failed_holes.is_empty());
+            }
+        }
+        let Some(mut report) = audit_unit(unit, rows, &[]).or(lost) else {
             continue;
         };
         if number > 0 && begins > 0 {
@@ -350,7 +369,8 @@ impl RowRanges {
                 unproven.push((stretch.start, stretch.end));
             }
             if !unit.contiguous() && incarnations.ids.len() > 1 {
-                reports.extend(audit_incarnations(&unit, found, |number| {
+                let current = index(incarnations.current);
+                reports.extend(audit_incarnations(&unit, found, current, |number| {
                     topic_ids.get(&incarnations.ids[number as usize]).cloned()
                 }));
                 continue;

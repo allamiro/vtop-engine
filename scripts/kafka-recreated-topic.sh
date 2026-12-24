@@ -240,6 +240,11 @@ covered() { # topic-id
   { grep -F "(topic id $1)" "$ROOT/audit.txt" || true; } | sed -n 's/.* over \[0, \([0-9]*\)).*/\1/p' | awk '{end += $1} END {print end + 0}'
 }
 
+lost_is_named() {
+  if audit; then cat "$ROOT/audit.txt"; fail "audit-coverage passes over the lost range"; fi
+  grep -q 'hole \[20, 30): failed and never re-archived' "$ROOT/audit.txt" || { cat "$ROOT/audit.txt"; fail "audit-coverage does not name the lost range"; }
+}
+
 # After the new topic is archived: what must hold whatever happened.
 settled() { # prefix records end-offset
   local copies id code=0 until=$((SECONDS + WAIT))
@@ -375,12 +380,11 @@ scenario() {
     [ "$(stored lost | wc -l)" = 0 ] || fail "SETUP: the failed range was archived before the delete"
     [ "$(stored new | wc -l)" = 200 ] || fail "records of the new topic were archived as the old one's: $(stored new | wc -l) copies"
     [ "$(covered "$old_id")" = 20 ] || { cat "$ROOT/audit.txt"; fail "the audit does not find the old topic archived up to 20"; }
+    lost_is_named
   fi
   settled "$prefix" "$records" "$end"
   if [ "$NAME" = failed ]; then
-    # The start that settled made has retired the range.
-    audit && fail "audit-coverage passes over the lost range"
-    grep -q 'hole \[20, 30): failed and never re-archived' "$ROOT/audit.txt" || { cat "$ROOT/audit.txt"; fail "audit-coverage does not name the lost range"; }
+    lost_is_named # and still once the start that settled made has retired it
   fi
   case "$NAME" in
     stopped | killed | twice | late) ;;
