@@ -349,8 +349,8 @@ groups:
       # What it does not see: passes more than 5 minutes apart, from a large
       # batching.idle_poll_interval_ms or a pass over a large backlog. Raise
       # both numbers then, the window to twice that time and the hold to the
-      # window plus 15 minutes. Nor a source that cannot be listed at all: a
-      # Kafka cluster nobody can reach, or a directory the engine may not open.
+      # window plus 15 minutes. A listing that fails counts here too: a Kafka
+      # cluster nobody can reach, or a directory the engine may not open.
       - alert: VtopSourceReadErrors
         expr: |
           increase(vtop_source_read_errors_total[5m]) > 0
@@ -359,7 +359,7 @@ groups:
           severity: page
         annotations:
           summary: "Reads of {{ $labels.source_type }} sources of tenant {{ $labels.tenant }} have kept failing on {{ $labels.instance }} for over 15 minutes"
-          description: "Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines \"source read failed; skipping this cycle\" or \"adapter read pass failed; skipping this cycle\", and fix it before the source's own rotation or retention removes the data."
+          description: "Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines \"source read failed; skipping this cycle\" or \"adapter read pass failed; skipping this cycle\", or in the ERROR line \"process cycle error\", and fix it before the source's own rotation or retention removes the data."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors"
 
       # A Kafka topic deleted and recreated, or a log cut short, under a

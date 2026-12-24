@@ -446,25 +446,42 @@ reads, so nothing is skipped for good.
 
 **What to check.** The WARN lines `source read failed; skipping this cycle`
 (they name the source) and `adapter read pass failed; skipping this cycle` (a
-whole pass of one source type failed). Usual reasons:
+whole pass of one source type failed), and the ERROR lines `process cycle error`
+(the sources could not be listed). While a source keeps failing, its WARN line comes
+once a minute, and `suppressed` in it says how often it was left out. One pass names
+at most 100 sources; one line more gives the number of the others. While they cannot
+be read, those are named a minute later, before the first 100 come again. DEBUG names
+all of them. Usual reasons:
 
-- a file or its directory that the engine's user may not read;
+- a file or its directory that the engine's user may not read. The line then names
+  the directory if the engine cannot list it: how many files it holds is not known.
+  With a pattern such as `/var/log/*/app.log`, every directory that the user may not
+  search is named and counted, also one that holds no `app.log`: the engine cannot
+  know. So is a link that points to itself, or to a single file below a closed
+  directory: the engine cannot know what is behind it;
 - a mount that is gone, or a disk with read errors;
 - one record longer than `batching.max_bytes`, or, in whole-file mode, a file
   over it;
-- a Kafka access rule that refuses the topic or the consumer group, or brokers
-  that list the topics and then do not answer a read.
+- a Kafka cluster that cannot be reached, an access rule that refuses the topic or
+  the consumer group, or brokers that list the topics and then do not answer a read.
 
 **What to do.** Fix that reason. The engine picks the source up where it
 stopped, with no restart. Do it before the source's rotation or retention
-removes the data ([VtopRetentionLoss](#vtopretentionloss)). A file that is not
-meant to be archived should not match a pattern: narrow the pattern.
+removes the data ([VtopRetentionLoss](#vtopretentionloss)). A file or directory
+that is not meant to be archived should not match a pattern: narrow the pattern. A
+pattern like `/var/log/**/*.log` also covers directories that only root may open. Of
+these, `lost+found` is left out by itself.
 
-**What it does not see.** A source that cannot be listed at all. If no Kafka
-broker can be reached, the listing fails first and this counter does not move:
-look for the ERROR line `process cycle error`. A directory or file the engine
-cannot look up while it lists a pattern is left out without a line. The one-shot
-commands `process-once` and `replay` serve no metrics.
+**What it does not see.** Two cases are left out without a line:
+
+- a file or directory whose name is not valid UTF-8;
+- behind a `**` in a pattern: with `/logs/**/app.log`, a file that the engine may not
+  look up in a directory it may still list (`/logs/**/*.log` shows it), and with
+  `/logs/**/*/app.log`, a link to a directory below a closed one.
+
+Releases up to v0.12.11 left out every file and directory they could not look up, and
+did not count a Kafka cluster that nobody could reach. The one-shot commands
+`process-once` and `replay` serve no metrics.
 
 It also misses a source whose passes are more than 5 minutes apart, because the
 time between two errors is then longer than the rule's window. Passes are normally
@@ -474,7 +491,7 @@ minutes. Then raise both numbers of the rule: the window to at least twice the
 longest time between two passes, and `for` to that window plus 15 minutes.
 
 **When it is safe to ignore.** During planned work on the source, such as a mount
-that is away for longer than 15 minutes, while the source keeps its data until it
+or a Kafka cluster that is away for longer than 15 minutes, while the source keeps its data until it
 is back.
 
 ## VtopKafkaTopicRecreated

@@ -1,8 +1,9 @@
 //! The read pass as it was before #736 made it keep only what must wait, for
 //! `pass_tests` to compare the pass with. It held a job, an outcome and a path
 //! for every file until the last read had ended. Its text is unchanged but for
-//! what `Seen` counts, the delay a test gives a read, and a deleted file's
-//! outcome, which has no variant of its own any more.
+//! what `Seen` counts, the delay a test gives a read, a deleted file's
+//! outcome, which has no variant of its own any more, and the shape of what
+//! the patterns match. It knows no path that could not be looked up.
 
 use super::pass_tests::Seen;
 use super::*;
@@ -338,7 +339,7 @@ impl FileSource {
         if lost.iter().any(|(_, _, why)| *why != CUT) {
             let listed = self
                 .matched_files()
-                .map(|(files, _)| files)
+                .map(|matched| matched.files)
                 .unwrap_or_default();
             let there = look_up(
                 &lost,
