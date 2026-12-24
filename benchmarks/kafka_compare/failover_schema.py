@@ -30,7 +30,8 @@ import math
 import os
 from typing import Any, NamedTuple
 
-from kafka_compare import schema
+from kafka_compare import failover_control as control
+from kafka_compare import failover_evidence, failover_rate, partition, schema
 from kafka_compare.failover_stats import FAULTS, IDEMPOTENCE, SCENARIO_IDS, SELECTED_FAULTS
 
 SYSTEMS = ("kafka", "vtop")
@@ -81,8 +82,10 @@ COLUMNS = (
 # What a cell run adds to each row, after every column above (#597 plan section 4). `idempotence` is the producer's
 # (`on`: the client default); `controller_node` and `faulted_node` say what the selector saw and hit;
 # `selector_note` why a selection was refused; `profile_params_hash` which timeout table ran (profiles.py);
-# `rate_source` where the offered rate came from (`manual`: given on the command line). The client metadata
-# counts and the evidence flags are #597 metrics 6 and 7, empty until the harness captures them.
+# `rate_source` where the offered rate came from (`manual`: given on the command line; `run:<id>`: failover_rate.py).
+# `metadata_refreshes` and `rebootstraps` are the producer's in the 60 s from the fault (#597 metric 6; a VTOP row's
+# refreshes are its lease lookups, and it has no rebootstrap), empty when they could not be counted.
+# `evidence_flags` is metric 7 (failover_evidence.py). All three are empty in the runs made before them.
 CELL_COLUMNS = (
     "idempotence",
     "controller_node",
@@ -213,6 +216,10 @@ def validate_cell_rows(rows: list[dict[str, str]]) -> None:
                                        "where it came from")
         for column in ("metadata_refreshes", "rebootstraps"):
             _int_or_empty(row, column, line)
+        try:
+            failover_evidence.parse(row["evidence_flags"])
+        except ValueError as exc:
+            raise schema.ReportRefused(f"failover.csv line {line}: {exc}") from exc
         if row["status"] == "refused" or row["fault"] not in SELECTED_FAULTS:
             continue
         if not row["faulted_node"]:
@@ -417,6 +424,29 @@ class FailoverRun(NamedTuple):
     timeline: list[dict[str, str]]
     environment: dict[str, Any]
     run_dir: str
+    # The no-fault control's rows (failover_control.py), one per system; empty for a run without one.
+    control: list[dict[str, str]] = []
+
+
+def check_run_facts(rows: list[dict[str, str]], environment: dict[str, Any], run_dir: str) -> list[dict[str, str]]:
+    """What a cell run's matrix records beside its cells, held to its rows: the rate's source, how the partition
+    was made and the no-fault control, whose rows are returned. A run made before any of them has none."""
+    matrix = environment["matrix"]
+    why = failover_rate.problem(matrix, rows[0]["rate_source"])
+    if why:
+        raise schema.ReportRefused(f"failover.csv: {why}")
+    method = matrix.get("partition_method")
+    if method is not None and method not in partition.METHODS:
+        raise schema.ReportRefused(f"the matrix's partition_method is {method!r}, not one of {partition.METHODS}")
+    if method != (environment.get("comparable") or {}).get("partition_method"):
+        raise schema.ReportRefused(f"the matrix's partition_method is {method!r}, but the fingerprinted environment "
+                                   f"records {environment['comparable'].get('partition_method')!r}")
+    path = os.path.join(run_dir, control.FILE)
+    held = _read(path, control.COLUMNS) if matrix.get("control_seconds") or os.path.exists(path) else []
+    why = control.problems(held, matrix, environment["run_id"], schema.fingerprint(environment))
+    if why:
+        raise schema.ReportRefused(why)
+    return held
 
 
 def load_failover_run(run_dir: str) -> FailoverRun:
@@ -450,9 +480,11 @@ def load_failover_run(run_dir: str) -> FailoverRun:
             f"failover.csv was written under environment {rows[0]['env_fingerprint']}, "
             f"but environment.json fingerprints to {fingerprint}"
         )
+    controls: list[dict[str, str]] = []
     if cells:
         validate_cell_rows(rows)
         check_cells(rows, environment)
+        controls = check_run_facts(rows, environment, run_dir)
     else:
         check_complete(rows, matrix)
     # Only ok repetitions have timeline points, so a run in which none was ok
@@ -468,4 +500,4 @@ def load_failover_run(run_dir: str) -> FailoverRun:
                 row[column] = ""
         for point in timeline:
             point["idempotence"] = ""
-    return FailoverRun(rows, timeline, environment, run_dir)
+    return FailoverRun(rows, timeline, environment, run_dir, controls)

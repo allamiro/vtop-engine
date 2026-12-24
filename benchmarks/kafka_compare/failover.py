@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Failover under load, VTOP vs Apache Kafka (#597), on this Docker host.
 
-    python3 benchmarks/kafka_compare/failover.py --profile defaults
+    python3 benchmarks/kafka_compare/failover.py --profile defaults --rate-from <throughput-run-id>
 
 The matrix is cells: (system, fault, profile, idempotence). Each cell is
 attempted until it has --min-ok ok rows (10, #595 rule 7), at most
@@ -12,6 +12,14 @@ fixed rate with acks=all, the fault 35 s in (5 s warm-up, then the 30 s
 "before" window), 60 s more of load, then a read of the whole partition to
 check every acknowledged record. One row per attempt in failover.csv, its
 ack-rate timeline in timeline.csv.
+
+The offered rate is half of what the slower system sustained in a #596 run on
+this host (`--rate-from`, failover_rate.py), or a number given with `--rate`,
+which labels the run `manual`. One of the two is required.
+
+Before any cell, each system runs --control-seconds with nothing injected
+(failover_control.py). A failover there means the timeouts are too short for
+the host: the run stops and exits 1, with no cell measured.
 
 A lost acknowledged record stops the run at once: the row is written, the
 ids go to logs/lost-ids.txt, the text of a finding is printed, and the exit
@@ -32,11 +40,15 @@ Faults (#597's names in brackets): kill9_leader [F1] (`docker kill -s
 KILL` of the partition leader, only when it is not the controller),
 kill9_leader_controller [F1c] (the same, only when it is),
 kill9_controller [F2] (the controller, only when it does not lead the
-partition), partition_leader [F3] (`docker network disconnect`, healed after
-30 s), stop_leader [F4] (`docker stop -t 30`: SIGTERM, Kafka's controlled
-shutdown / VTOP's orderly shutdown), kill9_follower [F5] (a node that is
+partition), partition_leader [F3] (every packet to and from the node dropped by
+iptables, healed after 30 s; or --partition-method network-disconnect),
+stop_leader [F4] (`docker stop -t 30`: SIGTERM, Kafka's controlled shutdown /
+VTOP's orderly shutdown), kill9_follower [F5] (a node that is
 neither). A selection the cluster's roles do not allow is a `refused` row
-(failover_stats.select_target). The faulted node is left down (kill, stop)
+(failover_stats.select_target); each fresh cluster is started with the leader
+where its cell needs it (steer_leader), so that is rare. A repetition whose
+fault cannot be shown to have happened (the container still runs, the cut
+dropped no packet) is `failed`, never ok. The faulted node is left down (kill, stop)
 for the rest of the repetition.
 
 Profiles (profiles.py): `defaults` runs every committed file as it is;
@@ -62,17 +74,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from compare_common import environment as cenv  # noqa: E402
+from compare_common import hostmeta  # noqa: E402
+from kafka_compare import failover_control as control  # noqa: E402
+from kafka_compare import failover_evidence as evidence_kinds  # noqa: E402
+from kafka_compare import failover_plan, failover_rate, host_noise, partition, perftool, profiles, schema  # noqa: E402
 from kafka_compare import failover_schema as fschema  # noqa: E402
 from kafka_compare import failover_stats as fstats  # noqa: E402
-from kafka_compare import host_noise, perftool, profiles, schema  # noqa: E402
 from kafka_compare import run as phase1  # noqa: E402
 
 REPO = phase1.REPO
 KAFKA_IMAGE = phase1.KAFKA_IMAGE
 PYTHON_IMAGE = "python:3.13-slim@sha256:bf44cdfcb76cd3b41e879bc058fc37ec5872002ccfde7fcb765e218cde0cd79c"
 PROFILE = profiles.DEFAULTS
-# Where the offered rate came from: given on the command line (#597 plan D2 takes it from a #596 run instead).
-RATE_SOURCE = "manual"
+RESULTS = os.path.join(HERE, "results")
 TOPIC = "bench"
 CLIENT_CPUS = phase1.CLIENT_CPUS
 CLIENT_MEMORY = phase1.CLIENT_MEMORY
@@ -94,6 +108,13 @@ BIN_MS = 100
 TIMELINE_FROM_MS = -10_000
 TIMELINE_TO_MS = 60_000
 DRAIN_DEADLINE_S = 240
+# The metadata counts (#597 metric 6) cover this long from the fault, as the "after" part of the timeline does.
+METADATA_WINDOW_S = 60
+# Load past the control's seconds: reading the roles takes a few seconds after the producer's schedule reached the
+# window, and a control that watched for less than it was asked to is no result.
+CONTROL_MARGIN_S = 15
+# How long before the fault the controller is read again, so a repetition whose roles moved kills nothing.
+RECHECK_S = 15
 
 TOPIC_UUID = "aaaaaaaa-0000-0000-0000-0000000000b1"
 RANGE_UUID = "aaaaaaaa-0000-0000-0000-0000000000c1"
@@ -110,6 +131,7 @@ SPEC = {
     "vtop": {"compose": "compose.vtop-ha.yml", "project": "kc-vtop-ha", "network": "kc-vtop-ha-bench",
              "container": "kc-vtop-ha-vtop-{n}-1", "alias": "vtop-{n}"},
 }
+PRODUCER_LOG4J = os.path.join(HERE, "client", "failover-log4j2.yaml")
 PRODUCER = "kc-fo-producer"
 OBSERVER = "kc-fo-observer"
 # kafka-verifiable-producer.sh sets retries=0 for itself, which also turns
@@ -128,6 +150,10 @@ utc_now = phase1.utc_now
 
 class Refused(Exception):
     """The repetition could not run as specified; the message goes in `note`."""
+
+
+class FaultNotReached(RuntimeError):
+    """The fault did not happen as asked, so what was measured is not its result: a failed repetition."""
 
 
 class AcknowledgedLoss(Exception):
@@ -196,6 +222,8 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
     c["latency_windows"] = LATENCY_WINDOWS
     # The HA cluster has no `group_commit:` axis (#752); the throughput run's record of one is not its own.
     c.pop("vtop_group_commit", None)
+    if matrix.get("partition_method"):
+        c["partition_method"] = matrix["partition_method"]
     c["client"] = "kafka-verifiable-producer (JVM) vs vtop-node produce (native); NOT the same client path"
     c["client_kafka"] = f"kafka-verifiable-producer.sh {KAFKA_IMAGE.split('@')[0].split(':')[-1]} (JVM)"
     c["client_vtop"] = "vtop-node produce (native protocol, TLS) via vtop/failover-driver.sh"
@@ -223,6 +251,7 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
         "vtop_compose": phase1._read(os.path.join(HERE, "compose.vtop-ha.yml")),
         **{f"vtop_node_{n}": phase1._read(os.path.join(HERE, "vtop", f"ha-node-{n}.yaml")) for n in (1, 2, 3)},
         "vtop_driver": phase1._read(os.path.join(HERE, "vtop", "failover-driver.sh")),
+        "kafka_producer_log4j2": phase1._read(PRODUCER_LOG4J),
         # What a profile layered over the committed files (none under `defaults`).
         **{f"profile_{name}": text for name, text in sorted((overrides or {}).items())},
     }
@@ -241,7 +270,10 @@ def capture_environment(run_id: str, matrix: dict, vtop_image: str, limits: dict
         "vtop_lease": {**lease, "source": lease_source},
         "vtop_raft": {"election_timeout_min_ms": 300, "election_timeout_max_ms": 600, "heartbeat_interval_ms": 60,
                       "source": "binary defaults"},
-        "vtop_driver": {"request_timeout_ms": driver_timeout, "backoff_ms": 100, "source": driver_source},
+        "vtop_driver": {"request_timeout_ms": driver_timeout, "backoff_ms": 100,
+                        "connect_timeout_ms": 10_000,
+                        "source": driver_source + "; connect timeout: the JVM client's "
+                                                  "socket.connection.setup.timeout.ms default"},
         "vtop_lease_observer": {"poll_ms": 100,
                                 "source": "vtop/failover-driver.sh LEASE_POLL_SECONDS: the lease observer, which "
                                           "feeds only the time to new leader, never the producer"},
@@ -344,9 +376,40 @@ def vtop_lease(ctx: dict, raw: str) -> tuple[str, int] | None:
     return lease["holder_node_uuid"], int(lease["fencing_epoch"])
 
 
-def vtop_up(ctx: dict, raw: str) -> tuple[int, int]:
+def vtop_roles(ctx: dict, raw: str) -> control.Roles:
+    """Who holds the range and who leads the metadata group now, each with its epoch; None for what no voter
+    answered."""
+    try:
+        lease = vtop_lease(ctx, raw)
+        leader, epoch = (int(lease[0][-1]), lease[1]) if lease else (None, None)
+    except (RuntimeError, subprocess.TimeoutExpired, KeyError, ValueError, TypeError):
+        leader = epoch = None
+    try:
+        status = vtop_meta(ctx, raw, "status")
+        meta, term = status.get("current_leader"), status.get("current_term")
+    except (RuntimeError, subprocess.TimeoutExpired):
+        meta = term = None
+    return control.Roles(leader, epoch, None if meta is None else int(meta), None if term is None else int(term))
+
+
+def vtop_wait_lease(ctx: dict, raw: str, seconds: float) -> tuple[str, int] | None:
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            lease = vtop_lease(ctx, raw)
+        except RuntimeError:
+            lease = None
+        if lease or time.monotonic() > deadline:
+            return lease
+        time.sleep(0.5)
+
+
+def vtop_up(ctx: dict, raw: str, fault: str = "") -> tuple[int, int]:
     """A fresh co-located cluster, its metadata group initialised, the topic created and the
-    three nodes registered; returns (leader node, its epoch) once a candidate holds the range."""
+    three nodes registered; returns (leader node, its epoch) once a candidate holds the range.
+
+    Metadata grants the range only to a registered node, so when `fault` needs the leader in a role
+    (`failover_stats.steer_leader`) that node is registered first and the others once it holds the lease."""
     cluster_down("vtop", ctx)
     compose("vtop", "up", "-d", ctx=ctx, timeout=300)
     write_admin_configs(raw)
@@ -361,7 +424,8 @@ def vtop_up(ctx: dict, raw: str) -> tuple[int, int]:
     deadline = time.monotonic() + 60
     while True:
         try:
-            if vtop_meta(ctx, raw, "status").get("current_leader"):
+            meta_leader = vtop_meta(ctx, raw, "status").get("current_leader")
+            if meta_leader:
                 break
         except RuntimeError:
             pass
@@ -369,28 +433,30 @@ def vtop_up(ctx: dict, raw: str) -> tuple[int, int]:
             raise Refused("no metadata leader within 60 s of init")
         time.sleep(0.5)
     vtop_meta(ctx, raw, "create-topic", "--name", TOPIC, "--topic-uuid", TOPIC_UUID, "--root-range-uuid", RANGE_UUID)
-    for n in (1, 2, 3):
+    first = fstats.steer_leader(fault, int(meta_leader))
+    order = [1, 2, 3] if first is None else [first, *(n for n in (1, 2, 3) if n != first)]
+    for n in order:
         vtop_meta(ctx, raw, "register-node", "--node-uuid", NODE_UUID[n], "--addr", f"vtop-{n}:9400")
-    deadline = time.monotonic() + 90
-    while True:
-        try:
-            lease = vtop_lease(ctx, raw)
-        except RuntimeError:
-            lease = None
-        if lease:
-            holder, epoch = lease
-            return int(holder[-1]), epoch
-        if time.monotonic() > deadline:
-            raise Refused("no candidate acquired the range within 90 s of registration")
-        time.sleep(0.5)
+        if n == first:
+            # Not granted in time: the others are registered anyway, and the selector judges who leads.
+            vtop_wait_lease(ctx, raw, 30)
+    lease = vtop_wait_lease(ctx, raw, 90)
+    if lease is None:
+        raise Refused("no candidate acquired the range within 90 s of registration")
+    holder, epoch = lease
+    return int(holder[-1]), epoch
 
 
-def kafka_up(ctx: dict) -> None:
+def kafka_up(ctx: dict, fault: str = "") -> None:
+    """A fresh cluster and its topic. When `fault` needs the leader in a role (`failover_stats.steer_leader`), the
+    topic is created with that broker as its preferred replica; otherwise the controller assigns it."""
     cluster_down("kafka", ctx)
     compose("kafka", "up", "-d", "--wait", "--wait-timeout", "300", ctx=ctx, timeout=400)
+    first = fstats.steer_leader(fault, kafka_controller()) if fault in fstats.SELECTED_FAULTS else None
+    layout = (["--partitions", "1", "--replication-factor", "3"] if first is None else
+              ["--replica-assignment", ":".join(str(n) for n in [first, *(n for n in (1, 2, 3) if n != first)])])
     phase1.client("kafka", ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka-1:9092", "--create",
-                            "--topic", TOPIC, "--partitions", "1", "--replication-factor", "3",
-                            "--config", "min.insync.replicas=2"], timeout=120)
+                            "--topic", TOPIC, *layout, "--config", "min.insync.replicas=2"], timeout=120)
 
 
 def start_kafka_observer(raw: str) -> None:
@@ -400,17 +466,39 @@ def start_kafka_observer(raw: str) -> None:
         "--stop-file", "/out/stop", "--interval", "0.1"])
 
 
+def broker_views(raw: str) -> dict[str, dict]:
+    """Each broker's newest line in the probe's log: what it answers now, since the probe writes only changes."""
+    latest: dict[str, dict] = {}
+    path = os.path.join(raw, "metadata.jsonl")
+    if os.path.exists(path):
+        with open(path) as handle:
+            for line in handle:
+                if line.endswith("\n"):  # the last line may still be being written
+                    event = json.loads(line)
+                    latest[event["broker"]] = event
+    return latest
+
+
+def kafka_leader_now(raw: str) -> tuple[int | None, int | None]:
+    """(leader, leader epoch) at the highest epoch any answering broker names, or (None, None)."""
+    views = [(e["leader_epoch"], e["leader"]) for e in broker_views(raw).values()
+             if e.get("ok") and e.get("leader") is not None and e["leader"] >= 0 and e.get("leader_epoch") is not None]
+    return (max(views)[1], max(views)[0]) if views else (None, None)
+
+
+def kafka_roles(raw: str) -> control.Roles:
+    if sh(["docker", "inspect", "--format", "{{.State.Running}}", OBSERVER], check=False).stdout.strip() != "true":
+        leader = epoch = None  # a probe that stopped still has a last line; it is not what the brokers say now
+    else:
+        leader, epoch = kafka_leader_now(raw)
+    return control.Roles(leader, epoch, *kafka_quorum())
+
+
 def kafka_settled_leader(raw: str, timeout: float = 60) -> int:
     """The leader all three brokers name, with all three replicas in the ISR."""
     deadline = time.monotonic() + timeout
-    path = os.path.join(raw, "metadata.jsonl")
     while time.monotonic() < deadline:
-        latest = {}
-        if os.path.exists(path):
-            with open(path) as handle:
-                for line in handle:
-                    event = json.loads(line)
-                    latest[event["broker"]] = event
+        latest = broker_views(raw)
         views = {(e.get("leader"), tuple(e.get("isr") or ())) for e in latest.values() if e.get("ok")}
         if len(latest) == 3 and all(e.get("ok") for e in latest.values()) and len(views) == 1:
             leader, isr = views.pop()
@@ -420,13 +508,20 @@ def kafka_settled_leader(raw: str, timeout: float = 60) -> int:
     raise Refused(f"the brokers never agreed on a leader with a full ISR within {timeout:.0f} s")
 
 
-def kafka_controller() -> int | None:
+def kafka_quorum() -> tuple[int | None, int | None]:
+    """(the active controller, its epoch) from the metadata quorum, None for a line it did not print."""
     done = phase1.client("kafka", ["/opt/kafka/bin/kafka-metadata-quorum.sh", "--bootstrap-server",
                                    SPEC["kafka"]["bootstrap"], "describe", "--status"], timeout=120, check=False)
+    found: dict[str, int] = {}
     for line in done.stdout.splitlines():
-        if line.startswith("LeaderId:"):
-            return int(line.split(":", 1)[1])
-    return None
+        key, _, value = line.partition(":")
+        if key in ("LeaderId", "LeaderEpoch") and value.strip().isdigit():
+            found[key] = int(value)
+    return found.get("LeaderId"), found.get("LeaderEpoch")
+
+
+def kafka_controller() -> int | None:
+    return kafka_quorum()[0]
 
 
 def clock_probe(name: str) -> tuple[float, float]:
@@ -440,8 +535,9 @@ def clock_probe(name: str) -> tuple[float, float]:
     return fstats.clock_offset(samples)
 
 
-def inject(system: str, fault: str, node: int) -> float:
-    """Apply the fault to `node`; returns its host-clock start in unix ms."""
+def inject(system: str, fault: str, node: int, cut_pid: int | None = None) -> float:
+    """Apply the fault to `node`; returns its host-clock start in unix ms. A partition drops packets in the
+    namespace of `cut_pid` (`cut_target`, looked up beforehand), or takes the network away when it is None."""
     name = container(system, node)
     started = time.time_ns() / 1e6
     # Every kill: the selector has already chosen which node (leader, controller, follower) the cell's fault hits.
@@ -449,6 +545,8 @@ def inject(system: str, fault: str, node: int) -> float:
         sh(["docker", "kill", "--signal", "KILL", name])
     elif fault == "stop_leader":
         sh(["docker", "stop", "-t", str(STOP_GRACE_S), name], timeout=STOP_GRACE_S + 60)
+    elif fault == "partition_leader" and cut_pid is not None:
+        partition.cut(sh, cut_pid)
     elif fault == "partition_leader":
         sh(["docker", "network", "disconnect", SPEC[system]["network"], name])
     else:
@@ -456,7 +554,47 @@ def inject(system: str, fault: str, node: int) -> float:
     return started
 
 
-def heal(system: str, node: int) -> None:
+def cut_target(ctx: dict, system: str, fault: str, node: int) -> int | None:
+    """The process whose network namespace a packet-dropping partition cuts, or None for any other fault."""
+    if fault != "partition_leader" or ctx.get("partition_method") != partition.IPTABLES:
+        return None
+    return partition.container_pid(sh, container(system, node))
+
+
+def confirm_fault(system: str, fault: str, node: int) -> None:
+    """After a kill or a stop: the container is down, and a stop ended before Docker's SIGKILL."""
+    if fault == "partition_leader":
+        return  # judged when it is healed
+    name = container(system, node)
+    state = ""
+    for _ in range(25):
+        state = sh(["docker", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", name],
+                   check=False).stdout.strip()
+        if state.startswith("false"):
+            break
+        time.sleep(0.2)
+    else:
+        raise FaultNotReached(f"fault not reached: {name} is not stopped after {fault} "
+                              f"(docker inspect: {state or 'no answer'})")
+    if fault == "stop_leader" and state.split()[-1] == "137":
+        raise FaultNotReached(f"fault not reached: {name} did not stop within {STOP_GRACE_S} s of SIGTERM and Docker "
+                              "killed it, so this is a kill, not an orderly stop")
+
+
+def heal(system: str, node: int, cut_pid: int | None = None) -> None:
+    """End the partition; FaultNotReached when the cut had not cut anything."""
+    if cut_pid is not None:
+        try:
+            counts = partition.heal(sh, cut_pid)
+        except partition.NotCut as exc:
+            raise FaultNotReached(str(exc)) from exc
+        log(f"{system} node {node}: partition healed; packets dropped {counts}")
+        return
+    attached = sh(["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", container(system, node)],
+                  check=False).stdout
+    if SPEC[system]["network"] in attached:
+        raise FaultNotReached(f"fault not reached: {container(system, node)} was still on its network when the "
+                              "partition was to be healed")
     sh(["docker", "network", "connect", "--alias", SPEC[system]["alias"].format(n=node), SPEC[system]["network"],
         container(system, node)])
 
@@ -528,19 +666,65 @@ def base_row(ctx: dict, system: str, fault: str, rep: int, idempotence: str = "o
             "client_path": fschema.CLIENT_PATHS[system], "fault": fault, "repetition": rep,
             "offered_rate": ctx["rate"], "records_target": ctx["total"], "started_at": utc_now(),
             "idempotence": idempotence, "profile_params_hash": profiles.params_hash(profile),
-            "rate_source": RATE_SOURCE}
+            "rate_source": ctx.get("rate_source", "manual")}
 
 
 def select(row: dict[str, Any], fault: str, leader: int, controller: int | None) -> int:
     """Record the roles and the node `fault` hits in the row; a selection the roles do not allow is Refused."""
     row.update(leader_node=leader, controller_node=controller,
                leader_was_controller=None if controller is None else controller == leader)
+    if fault == control.NO_FAULT:
+        return leader
     selection = fstats.select_target(fault, leader, controller)
     if selection.target is None:
         row["selector_note"] = selection.note
         raise Refused(selection.note)
     row["faulted_node"] = selection.target
     return selection.target
+
+
+def recheck(row: dict[str, Any], what: str, before: int | None, now: int | None) -> None:
+    """Refuse the repetition when the role its cell was selected by has moved, or cannot be read, since."""
+    if now == before:
+        return
+    seen = "could not be read" if now is None else f"is now node {now}"
+    row["selector_note"] = (f"selector: the {what} was node {before} when the cell's node was chosen and {seen} just "
+                            "before the fault; nothing was injected")
+    raise Refused(row["selector_note"])
+
+
+def recheck_controller(ctx: dict, system: str, raw: str, fault: str, row: dict[str, Any]) -> None:
+    """The faults whose node is chosen by the controller read it once more; the others do not depend on it."""
+    if fault not in fstats.SELECTED_FAULTS:
+        return
+    now = kafka_controller() if system == "kafka" else vtop_roles(ctx, raw).controller
+    recheck(row, "controller", row["controller_node"], now)
+
+
+def leader_before_fault(system: str, raw: str) -> int | None:
+    """The partition's leader as the observer last saw it, from the file it writes: no request, no delay."""
+    if system == "kafka":
+        return kafka_leader_now(raw)[0]
+    path = os.path.join(raw, "lease.log")
+    if not os.path.exists(path):
+        return None
+    with open(path) as handle:
+        seen = fstats.lease_holder_at(handle.read().splitlines(), float("inf"))
+    return int(seen[0][-1]) if seen else None
+
+
+def watch_without_fault(ctx: dict, roles) -> float:
+    """The control's counterpart of a fault: read the roles and say on the log what is being watched, by which
+    names, so that a failover can be planted from outside to prove the control sees one."""
+    before = roles()
+    ctx["control_window"] = {"before": before, "from": time.time()}
+    log(f"control: watching for at least {ctx['post_s']} s with nothing injected: {before}")
+    return time.time_ns() / 1e6
+
+
+def end_watch(ctx: dict, roles) -> None:
+    ctx["control_window"]["to"] = time.time()
+    ctx["control_window"]["after"] = roles()
 
 
 def wait_until(t_unix_s: float) -> None:
@@ -564,6 +748,9 @@ def verifiable_producer(raw: str, *args: str, info_logging: bool = False, name: 
     env = ["-e", f"KAFKA_HEAP_OPTS={CLIENT_HEAP}"]
     if info_logging:
         env += ["-e", "KAFKA_LOG4J_OPTS=-Dlog4j2.configurationFile=/opt/kafka/config/log4j2.yaml"]
+    else:
+        env += ["-e", "KAFKA_LOG4J_OPTS=-Dlog4j2.configurationFile=/failover-log4j2.yaml",
+                "-v", f"{PRODUCER_LOG4J}:/failover-log4j2.yaml:ro"]
     return ["docker", "run", "--rm", "--name", name, "--network", SPEC["kafka"]["network"], "--cpus", CLIENT_CPUS,
             "--memory", CLIENT_MEMORY, *env, "-v", f"{raw}:/out", KAFKA_IMAGE,
             "/opt/kafka/bin/kafka-verifiable-producer.sh", "--bootstrap-server", SPEC["kafka"]["bootstrap"],
@@ -571,7 +758,8 @@ def verifiable_producer(raw: str, *args: str, info_logging: bool = False, name: 
 
 
 def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[list, dict]:
-    kafka_up(ctx)
+    kafka_up(ctx, fault)
+    post_s = ctx.get("post_s", POST_S)
     idempotence = row.get("idempotence", "on")
     write_producer_properties(raw, idempotence, ctx.get("profile"))
     if "kafka_broker_1_config" not in ctx["env"]["observed"]:
@@ -589,25 +777,36 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
     launched = time.time()
     fault_at = launched + 2 + WARMUP_S + PRE_S  # ~2 s of JVM start before the schedule's origin
     try:
+        wait_until(fault_at - RECHECK_S)
+        recheck_controller(ctx, "kafka", raw, fault, row)
+        cut_pid = cut_target(ctx, "kafka", fault, target)
         wait_until(fault_at - 3)
         row["clock_offset_ms"], row["clock_uncertainty_ms"] = clock_probe(OBSERVER)
         wait_until(fault_at)
-        fault_ms = inject("kafka", fault, target)
+        if fault == control.NO_FAULT:
+            fault_ms = watch_without_fault(ctx, lambda: kafka_roles(raw))
+        else:
+            recheck(row, "partition leader", leader, leader_before_fault("kafka", raw))
+            old_epoch = kafka_leader_now(raw)[1]
+            fault_ms = inject("kafka", fault, target, cut_pid)
+            confirm_fault("kafka", fault, target)
         row["fault_at"] = dt.datetime.fromtimestamp(fault_ms / 1000, dt.timezone.utc).isoformat()
         if fault == "partition_leader":
             wait_until(fault_ms / 1000 + HEAL_AFTER_S)
-            heal("kafka", leader)
+            heal("kafka", leader, cut_pid)
         try:
-            producer.wait(timeout=POST_S + DRAIN_DEADLINE_S)
+            producer.wait(timeout=post_s + DRAIN_DEADLINE_S)
         except subprocess.TimeoutExpired:
             sh(["docker", "rm", "-f", PRODUCER], check=False)
             producer.wait()
-            row["note"] = f"producer still running {POST_S + DRAIN_DEADLINE_S} s after the fault; stopped"
+            row["note"] = f"producer still running {post_s + DRAIN_DEADLINE_S} s after the fault; stopped"
             stopped = True
     finally:
         if producer.poll() is None:
             sh(["docker", "rm", "-f", PRODUCER], check=False)
             producer.wait()
+    if fault == control.NO_FAULT:
+        end_watch(ctx, lambda: kafka_roles(raw))
     with open(os.path.join(raw, "stop"), "w"):
         pass
     sh(["docker", "rm", "-f", OBSERVER], check=False)
@@ -629,7 +828,9 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
     fault_vm_ms = fault_ms + row["clock_offset_ms"]
     with open(os.path.join(raw, "metadata.jsonl")) as handle:
         leader_seen = fstats.kafka_time_to_leader(handle, fault_vm_ms, leader, row["clock_uncertainty_ms"])
-    if leader_seen:
+    if fault == control.NO_FAULT:
+        pass  # judged by the control, from the epochs
+    elif leader_seen:
         row.update(time_to_leader_ms=round(leader_seen[0], 1), new_leader_node=leader_seen[1])
     else:
         row["note"] = (row.get("note", "") + "; no broker named a new leader during the run").lstrip("; ")
@@ -637,6 +838,15 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
                error_classes=kafka_error_classes(warnings, run.errors),
                acked_lost=check.acked_lost, duplicates=check.duplicates, unacked_present=check.unacked_present,
                records_acked=len({a.first_seq for a in run.acks}))
+    activity = fstats.kafka_metadata_activity(stderr, fault_vm_ms, fault_vm_ms + METADATA_WINDOW_S * 1000)
+    if activity is None:
+        row["note"] = (row.get("note", "") + "; the producer's log holds no metadata line, so its refreshes were not "
+                       "counted").lstrip("; ")
+    else:
+        row.update(metadata_refreshes=activity.refreshes, rebootstraps=activity.rebootstraps)
+    if fault != control.NO_FAULT:
+        row["evidence_flags"] = kafka_transition_evidence(ctx, raw, logs, leader_seen, old_epoch,
+                                                          fault_vm_ms - row["clock_uncertainty_ms"])
     if kafka_readback_failed(check, idempotence):
         row["verify"] = (f"FAILED: {check.acked_lost} acknowledged records missing (first {check.first_lost}), "
                          f"{check.duplicates} duplicates, {check.unexpected} unexpected values, "
@@ -662,6 +872,55 @@ def run_kafka(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[li
     finished = not stopped and producer.returncode == 0
     how = "stopped at the drain deadline" if stopped else f"exit {producer.returncode}"
     return run.acks, {"origin_ms": run.startup_ms, "fault_vm_ms": fault_vm_ms, "finished": finished, "how": how}
+
+
+def kafka_transition_evidence(ctx: dict, raw: str, logs: str, leader_seen: tuple[float, int] | None,
+                              old_epoch: int | None, after_ms: float) -> str:
+    """The `evidence_flags` cell of a Kafka repetition (failover_evidence.py): the metadata log and the leader-epoch
+    checkpoint of the new leader, copied out of its container and read by the image's own tool."""
+    if leader_seen is None:
+        return evidence_kinds.NO_TRANSITION
+    name = container("kafka", leader_seen[1])
+    dump = checkpoint = None
+    try:
+        copied = os.path.join(raw, "cluster-metadata")
+        os.makedirs(copied, exist_ok=True)
+        log_name = os.path.basename(evidence_kinds.KAFKA_METADATA_LOG)
+        sh(["docker", "cp", f"{name}:{evidence_kinds.KAFKA_METADATA_LOG}", os.path.join(copied, log_name)])
+        os.chmod(os.path.join(copied, log_name), 0o644)
+        os.chmod(copied, 0o755)
+        dump = sh(["docker", "run", "--rm", "-v", f"{copied}:/m:ro", KAFKA_IMAGE, "/opt/kafka/bin/kafka-dump-log.sh",
+                   "--cluster-metadata-decoder", "--files", f"/m/{log_name}"], timeout=180).stdout
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        log(f"kafka: the metadata log could not be read for metric 7: {exc}")
+    try:
+        checkpoint = sh(["docker", "exec", name, "cat", evidence_kinds.kafka_checkpoint_path(TOPIC)], timeout=60).stdout
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        log(f"kafka: the leader-epoch checkpoint could not be read for metric 7: {exc}")
+    return evidence_kinds.write(
+        evidence_kinds.kafka_items(dump, checkpoint, TOPIC, leader_seen[1], old_epoch, after_ms),
+        os.path.join(logs, "transition"))
+
+
+def vtop_transition_evidence(ctx: dict, raw: str, logs: str, leader_seen: tuple[float, str, int] | None,
+                             old_epoch: int) -> str:
+    """The `evidence_flags` cell of a VTOP repetition: the range's transition chain, asked of each voter in turn.
+    The command exits non-zero when a check of the chain fails but still prints it, so the text is what decides."""
+    if leader_seen is None:
+        return evidence_kinds.NO_TRANSITION
+    answer = None
+    for n in (1, 2, 3):
+        try:
+            done = vtop_tool(ctx, raw, "--json", "meta", "transitions", "--config", f"/out/admin-{n}.yaml",
+                             "--topic-uuid", TOPIC_UUID, "--range-uuid", RANGE_UUID, timeout=30)
+            answer = json.loads(done.stdout)
+            break
+        except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+    if answer is None:
+        log("vtop: no voter gave the range's transitions for metric 7")
+    return evidence_kinds.write(evidence_kinds.vtop_items(answer, leader_seen[1], old_epoch),
+                                os.path.join(logs, "transition"))
 
 
 def kafka_readback_failed(check: fstats.LossCheck, idempotence: str) -> bool:
@@ -695,7 +954,8 @@ def observe_kafka_producer_config(ctx: dict, raw: str) -> None:
 def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[list, dict]:
     if row.get("idempotence", "on") != "on":
         raise Refused("the native driver has no idempotence-off mode: it resumes one producer identity")
-    leader, epoch = vtop_up(ctx, raw)
+    leader, epoch = vtop_up(ctx, raw, fault)
+    post_s = ctx.get("post_s", POST_S)
     status = vtop_meta(ctx, raw, "status")
     meta_leader = status.get("current_leader")
     target = select(row, fault, leader, None if meta_leader is None else int(meta_leader))
@@ -711,21 +971,31 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
           for arg in ("-e", f"{key}={value}")],
         "--entrypoint", "bash", ctx["vtop_image"], "/driver.sh"])
     fault_at = anchor_us / 1e6 + WARMUP_S + PRE_S
+    wait_until(fault_at - RECHECK_S)
+    recheck_controller(ctx, "vtop", raw, fault, row)
+    cut_pid = cut_target(ctx, "vtop", fault, target)
     wait_until(fault_at - 3)
     row["clock_offset_ms"], row["clock_uncertainty_ms"] = clock_probe(PRODUCER)
     wait_until(fault_at)
-    fault_ms = inject("vtop", fault, target)
+    if fault == control.NO_FAULT:
+        fault_ms = watch_without_fault(ctx, lambda: vtop_roles(ctx, raw))
+    else:
+        recheck(row, "partition leader", leader, leader_before_fault("vtop", raw))
+        fault_ms = inject("vtop", fault, target, cut_pid)
+        confirm_fault("vtop", fault, target)
     row["fault_at"] = dt.datetime.fromtimestamp(fault_ms / 1000, dt.timezone.utc).isoformat()
     if fault == "partition_leader":
         wait_until(fault_ms / 1000 + HEAL_AFTER_S)
-        heal("vtop", leader)
+        heal("vtop", leader, cut_pid)
     try:
-        sh(["docker", "wait", PRODUCER], check=False, timeout=POST_S + DRAIN_DEADLINE_S)
+        sh(["docker", "wait", PRODUCER], check=False, timeout=post_s + DRAIN_DEADLINE_S)
     except subprocess.TimeoutExpired:
         pass  # judged by the `done` marker below; the driver is removed either way
     finished = os.path.exists(os.path.join(raw, "done"))
     if not finished:
-        row["note"] = f"driver did not finish within {POST_S + DRAIN_DEADLINE_S} s after the fault"
+        row["note"] = f"driver did not finish within {post_s + DRAIN_DEADLINE_S} s after the fault"
+    if fault == control.NO_FAULT:
+        end_watch(ctx, lambda: vtop_roles(ctx, raw))
     sh(["docker", "rm", "-f", PRODUCER], check=False)
 
     with open(os.path.join(raw, "acks.log")) as handle:
@@ -736,7 +1006,9 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
         driver_log = handle.read()
     fault_vm_ms = fault_ms + row["clock_offset_ms"]
     leader_seen = fstats.vtop_time_to_leader(lease_lines, fault_vm_ms, NODE_UUID[leader], row["clock_uncertainty_ms"])
-    if leader_seen:
+    if fault == control.NO_FAULT:
+        pass  # judged by the control, from the epochs
+    elif leader_seen:
         row.update(time_to_leader_ms=round(leader_seen[0], 1), new_leader_node=int(leader_seen[1][-1]))
     else:
         row["note"] = (row.get("note", "") + "; the lease never named a new holder during the run").lstrip("; ")
@@ -744,7 +1016,10 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
     acked = acks[-1].first_seq + acks[-1].records if acks else 0
     row.update(send_errors=summary["failed_attempts"], retries=max(0, summary["attempts"] - 1),
                reroutes=max(0, summary["leaders_used"] - 1),
-               error_classes="; ".join(f"{k}={v}" for k, v in summary["reasons"].items()), records_acked=acked)
+               error_classes="; ".join(f"{k}={v}" for k, v in summary["reasons"].items()), records_acked=acked,
+               # No rebootstrap count: the driver holds the voters' addresses for good, so it has none to make.
+               metadata_refreshes=fstats.vtop_lease_lookups(driver_log, fault_vm_ms,
+                                                            fault_vm_ms + METADATA_WINDOW_S * 1000))
 
     # Read the whole range back from whoever holds it now, byte-exact (vtop-node verify).
     # Until the read-back has PASSED, the volumes are the evidence: marked kept before
@@ -789,6 +1064,9 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
                     # stops the run as Kafka's does (review of #983). Other failures keep their unknown count.
                     row["acked_lost"] = len(lost)
                     ctx["lost_ids"] = lost
+    # After the read-back, whose marks above keep the volumes whatever happens in here.
+    if fault != control.NO_FAULT:
+        row["evidence_flags"] = vtop_transition_evidence(ctx, raw, logs, leader_seen, epoch)
     for name in ("driver.log", "lease.log"):
         shutil.copy2(os.path.join(raw, name), os.path.join(logs, name))
     if row.get("verify", "").startswith("FAILED"):
@@ -915,7 +1193,7 @@ def record_loss(ctx: dict, row: dict[str, Any], tag: str) -> str:
         handle.write(f"# {tag}: {len(ids)} acknowledged sequences missing from the read-back\n")
         handle.write("".join(f"{seq}\n" for seq in ids))
     lost, acked = row["acked_lost"], row.get("records_acked")
-    scenario = f"{row['fault']} ({fstats.SCENARIO_IDS[row['fault']]})"
+    scenario = f"{row['fault']} ({fstats.SCENARIO_IDS.get(row['fault'], 'the control, nothing injected')})"
     text = "\n".join([
         f"acknowledged records were lost: {lost} of {acked} in {row['system']} {scenario} repetition "
         f"{row['repetition']}. The run was stopped and the ids are in `logs/lost-ids.txt`. This is a data-loss "
@@ -936,6 +1214,64 @@ def record_loss(ctx: dict, row: dict[str, Any], tag: str) -> str:
     with open(os.path.join(ctx["run_dir"], "logs", "loss-finding.md"), "a") as handle:
         handle.write(text + "\n")
     return text
+
+
+def run_control(ctx: dict, system: str, seconds: int) -> None:
+    """One system under the run's load and timeouts for `seconds` with nothing injected: its row in control.csv,
+    and ControlStopped unless it saw no failover at all (failover_control.py)."""
+    tag = f"{system}-control"
+    raw, logs = os.path.join(ctx["work"], tag), os.path.join(ctx["run_dir"], "logs", tag)
+    os.makedirs(raw)
+    os.makedirs(logs)
+    was = {key: ctx.get(key) for key in ("total", "post_s")}
+    ctx.update(total=ctx["rate"] * (WARMUP_S + PRE_S + seconds + CONTROL_MARGIN_S), post_s=seconds, lost_ids=[],
+               control_window={})
+    row = base_row(ctx, system, control.NO_FAULT, 1)
+    started_unix = time.time()
+    log(f"{tag}: start, {seconds} s with nothing injected")
+    try:
+        runner = run_kafka if system == "kafka" else run_vtop
+        acks, times = runner(ctx, control.NO_FAULT, raw, logs, row)
+        check_complete(row, times["finished"], times["how"])
+        window = ctx["control_window"]
+        held = round(window["to"] - window["from"], 1)
+        judged = {"seconds": held, **control.verdict(window["before"], window["after"])}
+        start = times["fault_vm_ms"]
+        judged["longest_ack_gap_ms"] = round(fstats.max_gap([a.t_ms for a in acks], start, start + seconds * 1000), 1)
+        if judged["status"] == "ok" and row.get("verify") != "passed":
+            judged.update(status="failed", note=f"the read-back did not pass: {row.get('verify')}")
+        if judged["status"] == "ok" and held < seconds:
+            judged.update(status="failed", note=f"NO RESULT: watched {held:g} s of {seconds} s")
+    except (Incomplete, Refused, RuntimeError, subprocess.TimeoutExpired, fstats.ParseError, ValueError,
+            OSError) as exc:
+        judged = {"status": "failed", "note": f"NO RESULT: {type(exc).__name__}: {exc}"[:900]}
+    finally:
+        ctx.update(was)
+        if was["post_s"] is None:
+            ctx.pop("post_s")
+        try:
+            save_node_logs(system, logs, full=row.get("verify", "").startswith("FAILED"))
+        except Exception as exc:  # the row still records what was seen
+            log(f"{tag}: saving node logs failed: {exc}")
+        if not ctx.get("kept_volumes"):
+            try:
+                cluster_down(system, ctx)
+            except Exception as exc:  # the next `up` starts with a down anyway
+                log(f"{tag}: down failed: {exc}")
+    ctx.setdefault("rep_windows", {})[tag] = (started_unix, time.time())
+    out = {**{key: row.get(key) for key in control.COLUMNS}, **judged}
+    fschema.append_rows(os.path.join(ctx["run_dir"], control.FILE), [out], control.COLUMNS)
+    log(f"{tag}: {out['status']}: {out.get('failovers')} failovers in {out.get('seconds')} s"
+        + (f"; {out['note']}" if out.get("note") else ""))
+    if not ctx["keep_raw"]:
+        shutil.rmtree(raw, ignore_errors=True)
+    if ctx.get("kept_volumes"):
+        raise EvidenceKept(f"{tag}: read-back failed and these volumes could not be archived, so they are left in "
+                           f"place and the run stops here: {'; '.join(ctx['kept_volumes'])}")
+    if (row.get("acked_lost") or 0) > 0:
+        raise AcknowledgedLoss(record_loss(ctx, row, tag))
+    if out["status"] != "ok":
+        raise control.ControlStopped(control.stop_message(out))
 
 
 def run_cells(ctx: dict, systems: list[str], matrix: dict[str, Any], save) -> list[str]:
@@ -1044,6 +1380,62 @@ def mint_certs(directory: str, image: str) -> None:
     give_keys_to_container_user(directory, image)
 
 
+def resolve_rate(args: argparse.Namespace) -> tuple[int, dict[str, Any] | None]:
+    """(the offered rate, its `matrix.rate_from` record or None for a manual one), refused before any Docker work."""
+    if args.rate is not None and args.rate_from is not None:
+        raise SystemExit("failover run refused: --rate-from and --rate both give the offered rate; give one of them")
+    if args.rate_from is not None:
+        try:
+            source = failover_rate.derive(failover_rate.run_dir_of(args.rate_from, RESULTS))
+        except failover_rate.RateRefused as exc:
+            raise SystemExit(str(exc)) from None
+        return source["rate"], source
+    if args.rate is None:
+        raise SystemExit(failover_rate.NO_SOURCE)
+    if args.rate < 1:
+        raise SystemExit(f"--rate {args.rate}: at least one record per second")
+    return args.rate, None
+
+
+def default_vtop_batch(rate: int) -> int:
+    """One batch every 20 ms: a batch leaves when its last record is due, so a fixed count would add a wait to VTOP
+    alone that grows as the rate falls."""
+    return min(1000, max(1, rate // 50))
+
+
+def host_facts(limits: dict[str, str]) -> dict[str, Any]:
+    """This host and build, in the words run.py's environment records them, without asking Docker."""
+    return {"host_cpu": phase1._sysctl("machdep.cpu.brand_string") or hostmeta.cpu_model(),
+            "host_logical_cpus": phase1._sysctl("hw.ncpu") or str(os.cpu_count()), "node_limits": limits,
+            "kafka_image": KAFKA_IMAGE, "vtop_engine_tree": phase1.git("rev-parse", "HEAD:crates")}
+
+
+def build_matrix(args: argparse.Namespace, systems: list[str], faults: list[str], idempotence_off: list[str],
+                 rate: int, rate_from: dict[str, Any] | None, method: str | None) -> dict[str, Any]:
+    """What this invocation runs, as environment.json records it."""
+    matrix = {"systems": systems, "faults": faults, "idempotence_off": idempotence_off,
+              "min_ok_per_cell": args.min_ok, "max_attempts_per_cell": args.max_attempts,
+              "selector": "F1: the partition leader when it is not the controller; F1c: when it is; F2: the "
+                          "controller when it is not the partition leader; F5: the lowest-numbered node that is "
+                          "neither; otherwise a refused row",
+              "role_steering": "F1, F1c and F2: the fresh cluster is started with the partition leader where the cell "
+                               "needs it (Kafka: the topic's preferred replica; VTOP: that node registered first)",
+              "control_seconds": args.control_seconds, "metadata_window_s": METADATA_WINDOW_S,
+              "offered_rate": rate,
+              "records_per_repetition": rate * (WARMUP_S + PRE_S + POST_S), "warmup_s": WARMUP_S, "pre_s": PRE_S,
+              "post_s": POST_S, "heal_after_s": HEAL_AFTER_S, "stop_grace_s": STOP_GRACE_S,
+              "timeline_bin_ms": BIN_MS, "timeline_from_ms": TIMELINE_FROM_MS, "timeline_to_ms": TIMELINE_TO_MS,
+              "drain_deadline_s": DRAIN_DEADLINE_S, "vtop_batch": args.vtop_batch,
+              "vtop_value_bytes": args.vtop_value_bytes,
+              "order": "per fault and idempotence, attempts alternating kafka then vtop until each cell has its ok "
+                       "rows"}
+    if rate_from is not None:
+        matrix["rate_from"] = rate_from
+    if method is not None:
+        matrix["partition_method"] = method
+    return matrix
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run-id", default=None)
@@ -1056,13 +1448,31 @@ def main(argv: list[str] | None = None) -> int:
                         help="attempts per cell before it is given up as incomplete")
     # The first runs' fixed count; a cell run attempts each cell until it has --min-ok ok rows instead.
     parser.add_argument("--reps", type=int, default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--rate", type=int, default=5000, help="offered records/s, both systems")
+    parser.add_argument("--rate-from", default=None, metavar="RUN",
+                        help="take the offered rate from this run.py run (an id under results/, or a directory): "
+                             f"{failover_rate.LOAD_PCT} %% of the slower system's median saturation at "
+                             f"{failover_rate.CELL_TEXT}. Refused when the run has no such figure or is not of this "
+                             "host, node limits, Kafka image and engine")
+    parser.add_argument("--rate", type=int, default=None,
+                        help="offered records/s, both systems, chosen by you: the run is labelled `manual`")
+    parser.add_argument("--control-seconds", type=int, default=control.DEFAULT_SECONDS,
+                        help="how long each system first runs with nothing injected; a failover there stops the run. "
+                             "0 leaves the control out, and the report says so")
+    parser.add_argument("--partition-method", choices=partition.METHODS, default=partition.IPTABLES,
+                        help="how partition_leader cuts the node off: iptables drops its packets (Linux host, "
+                             "passwordless sudo), network-disconnect takes its network away")
+    parser.add_argument("--max-hours", type=float, default=40.0,
+                        help="refuse a matrix projected to take longer if every attempt is ok")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="check the arguments, print the matrix and its projected hours, and stop: no Docker")
     parser.add_argument("--faults", default=",".join(fstats.FAULTS))
     parser.add_argument("--idempotence-off", default="", metavar="FAULTS",
                         help="faults that also get an idempotence-off cell (#597 metric 5: kill9_leader and "
                              "partition_leader); Kafka only, the native VTOP driver has no such mode")
     parser.add_argument("--systems", default="kafka,vtop")
-    parser.add_argument("--vtop-batch", type=int, default=100)
+    parser.add_argument("--vtop-batch", type=int, default=None,
+                        help="records per VTOP batch (default: one batch every 20 ms at the offered rate, which is the "
+                             "first runs' 100 at 5,000 records/s, up to 1,000)")
     parser.add_argument("--vtop-value-bytes", type=int, default=8)
     parser.add_argument("--work-dir", default=None, help="raw per-repetition data (default: a temp dir)")
     parser.add_argument("--keep-raw", action="store_true")
@@ -1085,6 +1495,13 @@ def main(argv: list[str] | None = None) -> int:
     stray = sorted(set(idempotence_off) - set(faults))
     if stray:
         raise SystemExit(f"--idempotence-off names faults the run does not have: {stray}")
+    if not faults or not systems:
+        raise SystemExit("--faults and --systems must each name at least one")
+    if args.control_seconds < 0:
+        raise SystemExit(f"--control-seconds {args.control_seconds}: must be 0 (no control) or more")
+    rate, rate_from = resolve_rate(args)
+    if args.vtop_batch is None:
+        args.vtop_batch = default_vtop_batch(rate)
     if idempotence_off and "vtop" in systems:
         raise SystemExit("failover run refused: an idempotence-off cell needs a VTOP producer that can turn "
                          "idempotence off, and vtop/failover-driver.sh resumes one producer identity. Run the "
@@ -1096,6 +1513,20 @@ def main(argv: list[str] | None = None) -> int:
             "this run is a rehearsal, and its report will be refused")
     profile = profiles.render(args.profile)
     limits = check_equal_limits()
+    if rate_from is not None:
+        try:
+            failover_rate.check_same(rate_from, host_facts(limits))
+        except failover_rate.RateRefused as exc:
+            raise SystemExit(str(exc)) from None
+    method = args.partition_method if "partition_leader" in faults else None
+    matrix = build_matrix(args, systems, faults, idempotence_off, rate, rate_from, method)
+    log(f"offered rate {rate} records/s ({failover_rate.source_label(rate_from)}); {failover_plan.summary(matrix)}")
+    if failover_plan.projected_hours(matrix) > args.max_hours:
+        raise SystemExit(f"failover run refused: projected {failover_plan.projected_hours(matrix):.1f} h is over "
+                         f"--max-hours {args.max_hours:g}; run fewer faults, or raise the limit")
+    if args.dry_run:
+        print(json.dumps(matrix, indent=2, sort_keys=True))
+        return 0
     for system in SPEC:
         running = sh(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={SPEC[system]['project']}"])
         if running.stdout.strip():
@@ -1103,6 +1534,8 @@ def main(argv: list[str] | None = None) -> int:
     disk = phase1.resolve_host_disk(args.host_disk)
     sh(["docker", "pull", "-q", KAFKA_IMAGE], timeout=1800)
     sh(["docker", "pull", "-q", PYTHON_IMAGE], timeout=1800)
+    if method == partition.IPTABLES:
+        partition.preflight(sh, PYTHON_IMAGE)
     vtop_image = ensure_vtop_image(args.rebuild)
 
     run_id = args.run_id or ("failover-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
@@ -1115,29 +1548,20 @@ def main(argv: list[str] | None = None) -> int:
     certs = os.path.join(work, "certs")
     mint_certs(certs, vtop_image)
     overrides = write_profile_overrides(profile, os.path.join(work, "profile"))
-    total = args.rate * (WARMUP_S + PRE_S + POST_S)
-    matrix = {"systems": systems, "faults": faults, "idempotence_off": idempotence_off,
-              "min_ok_per_cell": args.min_ok, "max_attempts_per_cell": args.max_attempts,
-              "selector": "F1: the partition leader when it is not the controller; F1c: when it is; F2: the "
-                          "controller when it is not the partition leader; F5: the lowest-numbered node that is "
-                          "neither; otherwise a refused row", "offered_rate": args.rate,
-              "records_per_repetition": total, "warmup_s": WARMUP_S, "pre_s": PRE_S, "post_s": POST_S,
-              "heal_after_s": HEAL_AFTER_S, "stop_grace_s": STOP_GRACE_S, "timeline_bin_ms": BIN_MS,
-              "timeline_from_ms": TIMELINE_FROM_MS, "timeline_to_ms": TIMELINE_TO_MS,
-              "drain_deadline_s": DRAIN_DEADLINE_S, "vtop_batch": args.vtop_batch,
-              "vtop_value_bytes": args.vtop_value_bytes,
-              "order": "per fault and idempotence, attempts alternating kafka then vtop until each cell has its ok "
-                       "rows"}
     env = capture_environment(run_id, matrix, vtop_image, limits, disk, profile,
                               {system: phase1._read(path) for system, path in overrides.items()})
     ctx = {"run_id": run_id, "run_dir": run_dir, "work": work, "certs": certs, "env": env, "profile": profile,
            "overrides": overrides,
-           "fingerprint": schema.fingerprint(env), "vtop_image": vtop_image, "rate": args.rate, "total": total,
+           "fingerprint": schema.fingerprint(env), "vtop_image": vtop_image, "rate": rate,
+           "rate_source": failover_rate.source_label(rate_from), "partition_method": method,
+           "total": matrix["records_per_repetition"],
            "vtop_batch": args.vtop_batch, "vtop_value_bytes": args.vtop_value_bytes, "keep_raw": args.keep_raw,
            "csv": os.path.join(run_dir, "failover.csv"), "timeline": os.path.join(run_dir, "timeline.csv"),
            "losses": []}
     fschema.write_header(ctx["csv"], fschema.COLUMNS_V2)
     fschema.write_header(ctx["timeline"], fschema.TIMELINE_COLUMNS_V2)
+    if matrix["control_seconds"]:
+        fschema.write_header(os.path.join(run_dir, control.FILE), control.COLUMNS)
     phase1.save_environment(run_dir, env)
     log(f"run {run_id} -> {run_dir} (fingerprint {ctx['fingerprint']}, raw data in {work})")
     # The host is shared and not quieted; what else ran is sampled, not assumed away.
@@ -1150,10 +1574,22 @@ def main(argv: list[str] | None = None) -> int:
 def run_and_finish(ctx: dict, systems: list[str], matrix: dict[str, Any], sampler, noise_path: str,
                    remove_work: bool) -> int:
     """Run the cells and close the run: 0 when every cell reached its floor and every read-back passed, 1 on
-    an acknowledged loss (the run stops there, `run_state: stopped`), an incomplete cell or a failed read-back."""
+    an acknowledged loss or a control that is not clean (the run stops there, `run_state: stopped`), an incomplete
+    cell or a failed read-back."""
     env, run_dir = ctx["env"], ctx["run_dir"]
     try:
+        for system in systems if matrix.get("control_seconds") else ():
+            run_control(ctx, system, int(matrix["control_seconds"]))
+            phase1.save_environment(run_dir, env)
         incomplete = run_cells(ctx, systems, matrix, lambda: phase1.save_environment(run_dir, env))
+    except control.ControlStopped as stop:
+        record_host_noise(env, ctx, sampler, noise_path)
+        env["run_state"] = "stopped"
+        env["events"].append({"at": utc_now(), "event": str(stop)})
+        phase1.save_environment(run_dir, env)
+        log(str(stop))
+        log("FAIL: the no-fault control is not clean; no cell was measured")
+        return 1
     except AcknowledgedLoss as loss:
         record_host_noise(env, ctx, sampler, noise_path)
         env["run_state"] = "stopped"

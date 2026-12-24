@@ -500,13 +500,21 @@ def test_lat_basis_names_the_producers(run_dir, producers, basis, ok):
         refused(run_dir, "lat_basis is")
 
 
-def test_the_report_refuses_one_value_its_text_does_not_say(tmp_path):
+def test_the_report_draws_a_zstd_run_and_refuses_one_value_its_text_does_not_say(tmp_path):
+    env = environment({**SMALL, "compressions": ["zstd"], "profiles": ["defaults"], "e2e": None,
+                       "load_bases": {"kafka": [25, 50, 75]}})
+    env["comparable"]["profile"] = "defaults"
+    loaded = schema.load_run(write_run(str(tmp_path / "zstd"), env, complete_rows(env)))
+    report.check_drawable(loaded.rows, loaded.environment)  # its text names the matrix's one codec
+    gaps = report.known_gaps(loaded.environment)
+    assert "zstd compression in the producer" in gaps and "no compression" not in gaps
+    assert "gateway decompresses it" in " ".join(gaps.split())
     env = environment({**SMALL, "compressions": ["zstd"], "profiles": ["fsync-parity"], "e2e": None,
                        "load_bases": {"kafka": [25, 50, 75]}})
     env["comparable"]["profile"] = "defaults"
     directory = write_run(str(tmp_path / "zstd"), env, complete_rows(env))
     loaded = schema.load_run(directory)
-    with pytest.raises(schema.ReportRefused, match="compression is zstd"):
+    with pytest.raises(schema.ReportRefused, match="profile is fsync-parity"):
         report.check_drawable(loaded.rows, loaded.environment)
 
 

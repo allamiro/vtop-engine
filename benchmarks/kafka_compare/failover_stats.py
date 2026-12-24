@@ -24,6 +24,7 @@ Definitions (the report repeats them next to the numbers):
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 from collections import Counter
@@ -152,6 +153,43 @@ def kafka_client_warnings(stderr: str) -> dict[str, int]:
     return out
 
 
+_LOG_TIME = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3})\] ")
+
+
+class MetadataActivity(NamedTuple):
+    refreshes: int
+    rebootstraps: int
+
+
+def kafka_metadata_activity(stderr: str, start_ms: float, end_ms: float) -> MetadataActivity | None:
+    """Metadata responses the JVM producer took, and rebootstraps it made, in [start, end) (unix ms, the client's
+    clock), from its Metadata class's DEBUG lines (client/failover-log4j2.yaml; the container's clock is UTC).
+    None when the whole log holds no refresh line: every producer takes metadata at least once, so the logging was
+    not on and a zero would be a guess."""
+    refreshes = rebootstraps = 0
+    seen = False
+    for line in stderr.splitlines():
+        refresh = "Updated cluster metadata updateVersion" in line
+        if not refresh and "Rebootstrapping with" not in line:
+            continue
+        match = _LOG_TIME.match(line)
+        if not match:
+            continue
+        seen = seen or refresh
+        stamp = dt.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S,%f").replace(tzinfo=dt.timezone.utc)
+        if start_ms <= stamp.timestamp() * 1000 < end_ms:
+            refreshes += refresh
+            rebootstraps += not refresh
+    return MetadataActivity(refreshes, rebootstraps) if seen else None
+
+
+def vtop_lease_lookups(driver_log: str, start_ms: float, end_ms: float) -> int | None:
+    """The producer's range-lease lookups in [start, end): the native driver's counterpart of a metadata refresh,
+    one at the start of every produce attempt. None when the log holds no attempt at all."""
+    lookups = re.findall(r"^(\d+) attempt=\d+ (?:produce holder=|lease_unreadable)", driver_log, re.MULTILINE)
+    return sum(start_ms <= int(t_us) / 1000 < end_ms for t_us in lookups) if lookups else None
+
+
 _CONSUMER_LINE = re.compile(r"^Offset:(\d+)\t(.*)$")
 
 
@@ -275,6 +313,21 @@ def select_target(fault: str, leader: int, controller: int | None, nodes: Sequen
     return Selection(others[0], "")
 
 
+def steer_leader(fault: str, controller: int | None, nodes: Sequence[int] = (1, 2, 3)) -> int | None:
+    """The node a fresh cluster should make the partition leader so that `fault` can run, or None to leave it to
+    the system. F1c needs the leader to be the controller, F1 and F2 need it not to be.
+
+    Left to chance, F1c met its roles in 1 of 15 VTOP repetitions and 4 of 15 Kafka ones in the committed run, so
+    ten ok rows in twenty attempts were out of reach. Only the starting node is chosen: Kafka's topic is created
+    with it as the preferred replica, VTOP's node is registered first. The election that follows the fault is the
+    system's own, and `select_target` still refuses a cluster whose roles do not match."""
+    if controller is None or fault not in ("kill9_leader", "kill9_leader_controller", "kill9_controller"):
+        return None
+    if fault == "kill9_leader_controller":
+        return controller
+    return next(node for node in sorted(nodes) if node != controller)
+
+
 # ------------------------------------------------------------------------- VTOP side
 
 
@@ -355,7 +408,10 @@ def driver_summary(driver_log: str) -> dict[str, object]:
 
 def classify_vtop_reason(reason: str) -> str:
     text = reason.lower()
-    for needle, label in (("no answer to a", "request timeout"), ("failed to lookup", "name not resolvable"),
+    for needle, label in (("connection setup timed out", "connection setup timeout"),
+                          ("no answer to a", "request timeout"), ("name or service not known", "name not resolvable"),
+                          ("temporary failure in name", "name not resolvable"),
+                          ("failed to lookup", "name not resolvable"),
                           ("tls handshake eof", "node not serving (handshake closed)"),
                           ("quorum not reached", "quorum not reached (Overloaded)"),
                           ("connection refused", "connection refused"), ("fenced", "fenced epoch"),

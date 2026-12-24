@@ -323,21 +323,23 @@ def metadata_response(correlation, leader, isr, partition_error=0):
     body += string("cluster") + struct.pack(">i", 2)
     body += struct.pack(">i", 1) + struct.pack(">h", 0) + string("bench") + struct.pack(">b", 0)
     body += struct.pack(">i", 1) + struct.pack(">h", partition_error) + struct.pack(">i", 0) + struct.pack(">i", leader)
+    body += struct.pack(">i", 12)  # leader_epoch
     body += struct.pack(">i", 3) + b"".join(struct.pack(">i", n) for n in (1, 2, 3))
     body += struct.pack(">i", len(isr)) + b"".join(struct.pack(">i", n) for n in isr)
-    return body
+    return body + struct.pack(">i", 0)  # offline_replicas
 
 
-def test_metadata_v4_request_is_framed_for_one_topic():
+def test_metadata_v7_request_is_framed_for_one_topic():
     frame = metadata_probe.encode_request(7, "bench", client_id="c")
     size, api_key, version, correlation = struct.unpack_from(">ihhi", frame)
-    assert (size, api_key, version, correlation) == (len(frame) - 4, 3, 4, 7)
+    assert (size, api_key, version, correlation) == (len(frame) - 4, 3, 7, 7)
     assert frame.endswith(struct.pack(">i", 1) + struct.pack(">h", 5) + b"bench" + b"\x00")
 
 
-def test_metadata_v4_response_names_the_leader_and_isr():
+def test_metadata_v7_response_names_the_leader_its_epoch_and_the_isr():
     answer = metadata_probe.decode_response(metadata_response(7, leader=2, isr=(3, 2)), "bench")
     assert answer["correlation_id"] == 7 and answer["leader"] == 2 and answer["isr"] == [2, 3]
+    assert answer["leader_epoch"] == 12
     assert answer["brokers"] == {1: "kafka-1:9092", 2: "kafka-2:9092"} and answer["error"] is None
     errored = metadata_probe.decode_response(metadata_response(8, leader=-1, isr=(), partition_error=5), "bench")
     assert errored["leader"] == -1 and errored["error"] == "partition error 5"
@@ -812,7 +814,7 @@ def _failed_readback_run(tmp_path, monkeypatch, archiver, verify=None):
             return subprocess.CompletedProcess(args, archiver(node, host_dir), "", "tar: denied")
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    def fake_up(ctx, raw):
+    def fake_up(ctx, raw, fault=""):
         # What the driver container leaves in /out for a finished repetition.
         t0 = int((fault_ms - 2000) * 1000)
         with open(os.path.join(raw, "acks.log"), "w") as handle:
@@ -826,6 +828,9 @@ def _failed_readback_run(tmp_path, monkeypatch, archiver, verify=None):
 
     monkeypatch.setattr(failover, "sh", fake_sh)
     monkeypatch.setattr(failover, "vtop_up", fake_up)
+    # The files already hold the whole repetition, so "the leader just before the fault" is given here.
+    monkeypatch.setattr(failover, "leader_before_fault", lambda *_a: 1)
+    monkeypatch.setattr(failover, "confirm_fault", lambda *_a: None)
     # The metadata leader is not the partition leader (node 1): an F1 kill under the selector (#597 plan D4).
     monkeypatch.setattr(failover, "vtop_meta", lambda *_a, **_k: {"current_leader": 2})
     monkeypatch.setattr(failover, "vtop_lease", lambda *_a: (failover.NODE_UUID[2], 4))
@@ -1009,7 +1014,12 @@ def test_the_method_and_contention_text_name_the_windows_a_new_run_used():
     # holds it byte for byte).
     env = json.load(open(os.path.join(V0111_RUN, "environment.json")))
     assert "latency_windows" not in env["comparable"]
-    assert failover_report.method_text(env["comparable"]) == failover_report.METHOD
+    # But for the clock: that run was made on a host with its own Docker Engine, so there is no VM clock to name.
+    assert "Desktop" not in env["comparable"]["docker_platform"]
+    assert failover_report.method_text(env["comparable"]) == failover_report.METHOD.replace(
+        failover_report.METHOD_CLOCK_VM, failover_report.METHOD_CLOCK_HOST)
+    on_desktop = {**env["comparable"], "docker_platform": "Docker Desktop 4.99"}
+    assert failover_report.method_text(on_desktop) == failover_report.METHOD
     old_note = failover_report.contention_note({"comparable": {}}, [_fo_row(p99_before_ms="7000.0")])
     assert "(30 s-before p99 7.00 s" in old_note
     # A new run records the windows; the method says acknowledged-before and due-after, the note likewise.

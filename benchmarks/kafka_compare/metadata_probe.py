@@ -5,10 +5,10 @@
     python3 metadata_probe.py --brokers kafka-1:9092,kafka-2:9092,kafka-3:9092 \
         --topic bench --out /out/metadata.jsonl --stop-file /out/stop
 
-One thread per broker sends a Metadata request (v4, the oldest version Kafka 4
-still serves) every `--interval`
+One thread per broker sends a Metadata request (v7, the first whose answer
+carries the partition's leader epoch) every `--interval`
 seconds and writes a JSON line whenever that broker's answer CHANGES: reachable
-or not, the partition's leader, its ISR. Standard library only, so it runs in a
+or not, the partition's leader and its epoch, its ISR. Standard library only, so it runs in a
 stock python image on the cluster's network, where the brokers' advertised
 names resolve and its clock is the Docker VM's, the clock the producer stamps
 its acknowledgements with.
@@ -27,7 +27,7 @@ import threading
 import time
 
 API_METADATA = 3
-VERSION = 4
+VERSION = 7
 
 
 class ProtocolError(Exception):
@@ -35,7 +35,7 @@ class ProtocolError(Exception):
 
 
 def encode_request(correlation_id: int, topic: str, client_id: str = "kc-metadata-probe") -> bytes:
-    """A size-prefixed Metadata v4 request for one topic, auto-creation off."""
+    """A size-prefixed Metadata v7 request for one topic, auto-creation off."""
     client = client_id.encode()
     name = topic.encode()
     body = (struct.pack(">hhi", API_METADATA, VERSION, correlation_id) + struct.pack(">h", len(client)) + client
@@ -76,10 +76,10 @@ class _Reader:
 
 
 def decode_response(payload: bytes, topic: str, partition: int = 0) -> dict:
-    """The fields of a Metadata v4 response (without its size prefix) the probe records.
+    """The fields of a Metadata v7 response (without its size prefix) the probe records.
 
-    Returns {"correlation_id", "brokers": {id: "host:port"}, "controller", "leader", "isr",
-    "replicas", "error"}; a topic or partition error is reported, not raised, since a
+    Returns {"correlation_id", "brokers": {id: "host:port"}, "controller", "leader",
+    "leader_epoch", "isr", "replicas", "error"}; a topic or partition error is reported, not raised, since a
     broker that answers "leader not available" is itself an observation.
     """
     reader = _Reader(payload)
@@ -95,7 +95,7 @@ def decode_response(payload: bytes, topic: str, partition: int = 0) -> dict:
     reader.string(nullable=True)  # cluster_id
     controller = reader.take(">i")
     out = {"correlation_id": correlation_id, "brokers": brokers, "controller": controller, "leader": None,
-           "isr": None, "replicas": None, "error": None}
+           "leader_epoch": None, "isr": None, "replicas": None, "error": None}
     found = False
     for _ in range(reader.take(">i")):
         topic_error = reader.take(">h")
@@ -105,11 +105,13 @@ def decode_response(payload: bytes, topic: str, partition: int = 0) -> dict:
             part_error = reader.take(">h")
             index = reader.take(">i")
             leader = reader.take(">i")
+            leader_epoch = reader.take(">i")
             replicas = reader.int32s()
             isr = reader.int32s()
+            reader.int32s()  # offline_replicas
             if name == topic and index == partition:
                 found = True
-                out.update(leader=leader, isr=sorted(isr), replicas=sorted(replicas))
+                out.update(leader=leader, leader_epoch=leader_epoch, isr=sorted(isr), replicas=sorted(replicas))
                 if part_error:
                     out["error"] = f"partition error {part_error}"
         if name == topic and topic_error:
@@ -149,12 +151,13 @@ def _poll(address: str, topic: str, out_path: str, stop_file: str, interval: flo
             answer = decode_response(_recv_exact(sock, size), topic)
             if answer["correlation_id"] != correlation:
                 raise ProtocolError(f"correlation {answer['correlation_id']} for request {correlation}")
-            observed = {"ok": True, "leader": answer["leader"], "isr": answer["isr"], "error": answer["error"]}
+            observed = {"ok": True, "leader": answer["leader"], "leader_epoch": answer["leader_epoch"],
+                        "isr": answer["isr"], "error": answer["error"]}
         except (OSError, ProtocolError, ConnectionError) as exc:
             if sock is not None:
                 sock.close()
                 sock = None
-            observed = {"ok": False, "leader": None, "isr": None, "error": type(exc).__name__}
+            observed = {"ok": False, "leader": None, "leader_epoch": None, "isr": None, "error": type(exc).__name__}
         if observed != last:
             # Stamped under the lock, so the file is in time order across the
             # per-broker threads (a stamp taken before waiting for the lock

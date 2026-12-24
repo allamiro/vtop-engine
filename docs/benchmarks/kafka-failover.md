@@ -133,8 +133,9 @@ The unavailability window is the longest gap between acknowledgements after the 
   read every 100 ms. *Latency*: acknowledgement time minus the record's intended send time on the fixed-rate
   schedule (no coordinated omission), p99 of the records due in the 30 s after the fault vs the 30 s before.
   *Retries*: Kafka, the producer's logged retried requests; VTOP, produce attempts after the first.
-  Timestamps are the Docker VM's clock (producer, observers); the fault is stamped on the host and moved onto
-  that clock by a per-repetition `docker exec date` probe, whose half-width is recorded
+  Timestamps are the containers' clock (producer, observers), which without a VM is the host's own; the fault
+  is stamped on the host and moved onto that clock by a per-repetition
+  `docker exec date` probe, whose half-width is recorded
   (`clock_uncertainty_ms`).
 - **Repetition (rule 7).** 5 repetitions per (system, fault), Kafka and VTOP alternating; median and
   min-max reported, every repetition listed. A repetition that failed is a row, not a retry.
@@ -218,8 +219,8 @@ No `matched-timeouts` profile was run: these are the shipped defaults, and the f
 - **`matched-timeouts` profile** and the idempotent producer turned off (#597 metric 5 asks for both).
 - **Ten kills per cell** (#595 rule 7 for failover): this run has the repetitions its matrix records.
 - **Evidence left behind** (#597 metric 7): VTOP's transition record is not read back here.
-- **Laptop, one host.** Docker Desktop's VM; network partitions are `docker network disconnect`, not a
-  packet-loss link.
+- **Single host.** Every node ran on one host, on its own Docker Engine;
+  network partitions are `docker network disconnect`, not a packet-loss link.
 
 ## Environment
 
