@@ -240,16 +240,6 @@ covered() { # topic-id
   { grep -F "(topic id $1)" "$ROOT/audit.txt" || true; } | sed -n 's/.* over \[0, \([0-9]*\)).*/\1/p' | awk '{end += $1} END {print end + 0}'
 }
 
-evidence() { # old-topic-id
-  sleep 5
-  echo "lost records in the store: $(stored lost | wc -l)"
-  echo "old id $1, new id $(topic_id)"; audit || echo "audit-coverage exits $?"; cat "$ROOT/audit.txt"
-  sqlite3 -header "$ROOT/state.db" "select batch_id,state,progress_start_json,progress_end_json,record_count,object_uri,error_message from batches order by created_at"
-  find "$ROOT/store" -type f | while read -r f; do echo "== $f: $(wc -l <"$f") lines"; case $f in *anifest*) cat "$f" ;; *) head -n 2 "$f"; tail -n 1 "$f" ;; esac; echo; done
-  curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_(source_replay_refused|kafka_partition_events|replay_rebuilds)_total' || true
-  grep -E 'WARN|ERROR|rebuil|handed back' "$LOG" | cut -c1-900
-}
-
 # After the new topic is archived: what must hold whatever happened.
 settled() { # prefix records end-offset
   local copies id code=0 until=$((SECONDS + WAIT))
@@ -273,7 +263,7 @@ settled() { # prefix records end-offset
   produce later 5; archived later 5
   [ "$(stored later | wc -l)" = 5 ] || fail "later records were archived more than once"
   [ "$(stored "$1" | wc -l)" = "$copies" ] || fail "a restart archived records of the new topic again"
-  if grep -q 'deleted and recreated since' "$LOG"; then fail "a later start calls the topic recreated again"; fi
+  if grep -q 'WARN.*deleted and recreated since' "$LOG"; then fail "a later start calls the topic recreated again"; fi
   stop
 }
 
@@ -300,7 +290,7 @@ scenario() {
       stop; start; until curl -sf "127.0.0.1:$PORT/metrics" >/dev/null; do sleep 0.2; done; sleep 2
       chmod -R a-w "$ROOT/work"
       produce lost 10; says 'its range was handed back to the source'
-      OLD_ID=$(topic_id)
+      local old_id; old_id=$(topic_id)
       kill -STOP "$PID"; recreate new 200
       # What it had read of the range before the delete fails once more, so
       # only a read of the topic as it is now is left.
@@ -371,7 +361,6 @@ scenario() {
   local records=200 prefix=new end=200
   case "$NAME" in burst) records=20000 end=20000 ;; twice) records=150 prefix=again end=150 ;; trickle) end=205 ;; esac
   archived "$prefix" "$records"
-  if [ "$NAME" = failed ]; then evidence "$OLD_ID"; fi
   case "$NAME" in
     stopped | killed | twice | late)
       grep -q 'WARN.* the kafka topic .* was deleted and recreated' "$ROOT"/engine-*.log || fail "the engine did not say that the topic was recreated" ;;
@@ -380,10 +369,22 @@ scenario() {
       says 'WARN.*was deleted and recreated (its id changed)'
       curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_kafka_partition_events_total\{.*recreated_or_truncated.* [1-9]' || fail "the change was not counted" ;;
   esac
+  if [ "$NAME" = failed ]; then
+    says 'ERROR.*a failed range of .* was to be read again, and its topic was deleted and recreated first.*range=p0-20-29'
+    curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_source_replay_refused_total\{.*"kafka".* 1$' || fail "the lost range was not counted once"
+    [ "$(stored lost | wc -l)" = 0 ] || fail "SETUP: the failed range was archived before the delete"
+    [ "$(stored new | wc -l)" = 200 ] || fail "records of the new topic were archived as the old one's: $(stored new | wc -l) copies"
+    [ "$(covered "$old_id")" = 20 ] || { cat "$ROOT/audit.txt"; fail "the audit does not find the old topic archived up to 20"; }
+  fi
   settled "$prefix" "$records" "$end"
+  if [ "$NAME" = failed ]; then
+    # The start that settled made has retired the range.
+    audit && fail "audit-coverage passes over the lost range"
+    grep -q 'hole \[20, 30): failed and never re-archived' "$ROOT/audit.txt" || { cat "$ROOT/audit.txt"; fail "audit-coverage does not name the lost range"; }
+  fi
   case "$NAME" in
     stopped | killed | twice | late) ;;
-    *) [ "$(grep -c 'WARN.*was deleted and recreated (its id changed)' "$ROOT/engine-1.log")" = 1 ] || fail "the engine did not say it once" ;;
+    *) [ "$(cat "$ROOT"/engine-*.log | grep -c 'WARN.*was deleted and recreated (its id changed)')" = 1 ] || fail "the engine did not say it once" ;;
   esac
   say "passed"
 }

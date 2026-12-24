@@ -276,11 +276,13 @@ notice.
 **What it means.** A batch failed and its source refused to hand the range
 back for re-reading, or refused the re-read. For a file source: the file was
 truncated, replaced or rewritten in place, or rotated away and then removed,
-compressed or truncated before the re-read. That range is missing from the
-archive.
+compressed or truncated before the re-read. For a Kafka source: the topic was
+deleted and created again before the re-read
+([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from
+the archive.
 
 **What the engine already did.** It counted the range in
-`vtop_source_replay_refused_total` and logged an ERROR with the path. It did
+`vtop_source_replay_refused_total` and logged an ERROR with the path or topic. It did
 not archive anything in place of the missing range.
 
 **What to check.** The ERROR line for the path and range, and
@@ -578,7 +580,8 @@ tell the topics apart in ranges that were recorded without an id.
 
 A `hole` with `failed and never re-archived` under the old topic's id is something
 else: a batch that was read, but not archived, before the engine found the change. An
-ERROR line at the time names it. There are two cases, and the ledger cannot tell them
+ERROR line at the time names it. If nothing of the old topic was archived above it,
+the audit lists it only after the engine's next start. There are two cases, and the ledger cannot tell them
 apart:
 
 - it was read from the old topic: its records went with that topic;
