@@ -213,6 +213,12 @@ says() { # text: wait for one line with it in the engine's log
   local until=$((SECONDS + WAIT))
   until grep -q "$1" "$LOG"; do [ $SECONDS -lt $until ] || fail "the engine did not say: $1"; sleep 0.1; done
 }
+more_failures() { # lines; or the engine named the loss before
+  local until=$((SECONDS + 30))
+  until [ "$(grep -c 'its range was handed back to the source' "$LOG")" -ge "$1" ] || grep -q 'was to be read again, and its topic' "$LOG"; do
+    [ $SECONDS -lt $until ] || fail "SETUP: no batch failed again"; sleep 0.1
+  done
+}
 committed_to_the_end() {
   local until=$((SECONDS + 60)) lag
   while :; do
@@ -236,6 +242,7 @@ covered() { # topic-id
 
 evidence() { # old-topic-id
   sleep 5
+  echo "lost records in the store: $(stored lost | wc -l)"
   echo "old id $1, new id $(topic_id)"; audit || echo "audit-coverage exits $?"; cat "$ROOT/audit.txt"
   sqlite3 -header "$ROOT/state.db" "select batch_id,state,progress_start_json,progress_end_json,record_count,object_uri,error_message from batches order by created_at"
   find "$ROOT/store" -type f | while read -r f; do echo "== $f: $(wc -l <"$f") lines"; case $f in *anifest*) cat "$f" ;; *) head -n 2 "$f"; tail -n 1 "$f" ;; esac; echo; done
@@ -294,7 +301,11 @@ scenario() {
       chmod -R a-w "$ROOT/work"
       produce lost 10; says 'its range was handed back to the source'
       OLD_ID=$(topic_id)
-      kill -STOP "$PID"; recreate new 200; chmod -R u+w "$ROOT/work"; kill -CONT "$PID" ;;
+      kill -STOP "$PID"; recreate new 200
+      # What it had read of the range before the delete fails once more, so
+      # only a read of the topic as it is now is left.
+      local failures; failures=$(grep -c 'its range was handed back to the source' "$LOG")
+      kill -CONT "$PID"; more_failures $((failures + 2)); chmod -R u+w "$ROOT/work" ;;
     away | epoch | skipped)
       kill -STOP "$PID"; recreate new 200; kill -CONT "$PID" ;;
     trickle)
