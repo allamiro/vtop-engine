@@ -1,0 +1,21 @@
+name: finish renamed files (throwaway)
+on:
+  push:
+    branches: [scratch/follow-2]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  adapters:
+    name: vtop-adapters (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-adapters --lib --locked --no-fail-fast
