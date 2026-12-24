@@ -62,6 +62,7 @@ class Chart(NamedTuple):
     title: str
     subtitle: str  # `{name}` stands for the run's own plan parameter (`fill_params`)
     metrics: tuple[Metric, ...]  # one panel each
+    needs_value: bool = False  # left out when no row holds any of it (a column that older runs did not fill)
 
 
 class Report(NamedTuple):
@@ -97,6 +98,12 @@ def fill_params(text: str, plans: Sequence[dict[str, Any]]) -> str:
         return words[number - 2] if number in range(2, 11) else str(number)
 
     return re.sub(r"\{(\w+)\}", filled, text)
+
+
+def has_value(chart: Chart, rows: Sequence[dict[str, str]]) -> bool:
+    """False for a chart that `needs_value` when no row of its cells holds one: not drawn, and not ranked."""
+    return not chart.needs_value or any(row.get(metric.column) for metric in chart.metrics for row in rows
+                                        if row["cell"] in metric.cells)
 
 
 def primary_profile(plan: dict[str, Any], system: str) -> str:
@@ -432,7 +439,7 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     doc_path = doc_path or (own and own.doc) or os.path.join(repo, "docs", "benchmarks", f"{spec.doc_name}.md")
     img_dir = img_dir or (own and own.img_dir) or os.path.join(repo, "docs", "benchmarks", spec.img_dir)
     footer = footer_text(env, systems, reg, rows)
-    metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked]
+    metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked and has_value(chart, rows)]
     scores = scoreboard(rows, kind, metrics, systems, profiles, spec.group_label)
     plt = setup_matplotlib(f"vtop-{kind.name}-compare")
     os.makedirs(img_dir, exist_ok=True)
@@ -445,7 +452,8 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     # A plan may not run every cell (the hosted plans run the correctness cells only): a chart none of whose
     # cells ran is left out and named, not drawn empty with a table that has no rows.
     charts = [chart._replace(subtitle=fill_params(chart.subtitle, [plan])) for chart in spec.charts]
-    drawn = [chart for chart in charts if any(groups(rows, kind, metric) for metric in chart.metrics)]
+    drawn = [chart for chart in charts if any(groups(rows, kind, metric) for metric in chart.metrics)
+             and has_value(chart, rows)]
     skipped = [chart.title for chart in charts if chart not in drawn]
     for chart in drawn:
         written += draw_chart(plt, chart, rows, kind, systems, profiles, names, spec.group_label, footer, img_dir)

@@ -35,7 +35,8 @@ reaches it; 4 MiB objects; a correctness profile, in no drain or live cell of
 a shipped plan); Vector `acks` (sink acknowledgements, memory buffer,
 `when_full: block`) and `disk-buffer`; Connect (Lenses) `exactly-once`. The
 labelled `strong-small`, `acks-small` and `exactly-once-small` write an object
-per 1,000 records, for these two cells. The controls of `tools.json` are not
+per 1,000 records, for these two cells. VTOP's labelled `age5` is `strong` with
+a batch age of 5 s, for the live cells (`assert_age`). The controls of `tools.json` are not
 products: `lossy-control` commits before it uploads, so a fault cell that does
 not show it losing records cannot see a loss.
 """

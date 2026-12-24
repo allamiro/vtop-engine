@@ -12,7 +12,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from archive_compare import assert_no_loss, check_bucket, commits, faults, fixture, outage, producer, recreated, run
+from archive_compare import (
+    assert_age,
+    assert_no_loss,
+    check_bucket,
+    commits,
+    faults,
+    fixture,
+    outage,
+    producer,
+    recreated,
+    run,
+)
 from archive_compare.kind import CONTROLS, KIND, LOSS_CELLS, TOOLS
 from compare_common import checker, kills, lab, lossy_control, registry, runner, schema
 from compare_common import plan as plans
@@ -22,7 +33,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ARCHIVE = os.path.join(os.path.dirname(HERE), "archive_compare")
 TAG = "abcd1234"
 WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-live", "hosted-verify-readback",
-                  "hosted-store-outage", "hosted-recreated-topic", "hosted-controls")
+                  "hosted-store-outage", "hosted-recreated-topic", "hosted-controls",
+                  "hosted-live-age")
 PLANS = sorted(plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"])
 
 
@@ -1416,11 +1428,60 @@ def test_a_controls_run_is_checked_like_any_and_never_charted(tmp_path):
 @pytest.mark.parametrize("system, base, small, changed", [
     ("vtop", "strong", "strong-small", {"  max_records: 100000000": ["  max_records: 1000",
                                                                      "  idle_poll_interval_ms: 100"]}),
+    ("vtop", "strong", "age5", {"  max_batch_age_seconds: 60": ["  max_batch_age_seconds: 5"]}),
     ("vector", "acks", "acks-small", {"    batch:": ["    batch:", "      max_events: 1000"]})])
-def test_a_small_profile_differs_from_its_base_only_in_what_its_header_says(system, base, small, changed):
+def test_a_labelled_profile_differs_from_its_base_only_in_what_its_header_says(system, base, small, changed):
     lines = _strip_comments(_read(TOOLS[system]["profiles"][base]))
     want = [new for line in lines for new in changed.get(line, [line])]
     assert _strip_comments(_read(TOOLS[system]["profiles"][small])) == want
+
+
+def _age_run(parent, name="hosted-live-age", held="false"):
+    """A run whose `age5` rows hold ten times the objects of `strong`; `held` is what the rate no tool can hold says."""
+    run_dir = _loss_run(parent, name, "r1")
+    path = os.path.join(run_dir, "archive.csv")
+    rows = schema.read_rows(path, KIND)
+    os.remove(path)
+    for row in rows:
+        schema.append_row(path, KIND, {**row, **({"sustained": held} if row["record_size"] == "512" else {})})
+    return run_dir
+
+
+@pytest.mark.parametrize("name, rows", [("hosted-live-age", 4), ("jan-live-age", 9)])
+def test_assert_age_passes_a_run_whose_shorter_age_wrote_more_objects(tmp_path, capsys, name, rows):
+    assert assert_age.main([_age_run(tmp_path, name)]) == 0
+    out = capsys.readouterr().out
+    assert "ok: live" in out and out.count("sustained") == rows and "age5 wrote 90 objects, strong 9" in out
+
+
+@pytest.mark.parametrize("held, change, reason", [
+    ("false", {"objects": "11"}, "FAIL: live-check/1/1024: age5 wrote 11 objects, strong 9"),  # it did not apply
+    ("true", {}, "sustained is 'true' at a rate it was to fall behind"),
+    ("false", {"gaps": "2"}, "2 records lost"),
+    ("false", {"objects": ""}, "it counts no objects"),
+    ("false", {"status": "refused", "note": "out of the generator's reach"}, "refused: out of the generator's reach")])
+def test_assert_age_fails_when(tmp_path, capsys, held, change, reason):
+    run_dir = _age_run(tmp_path, held=held)
+    path = os.path.join(run_dir, "archive.csv")
+    rows = schema.read_rows(path, KIND)
+    os.remove(path)
+    for row in rows:
+        schema.append_row(path, KIND, {**row, **(change if row["profile"] == "age5" else {})})
+    assert assert_age.main([run_dir]) == 1
+    assert reason in capsys.readouterr().out
+
+
+def test_assert_age_needs_a_pair_to_compare_and_a_run_to_read(tmp_path, capsys):
+    assert assert_age.main([_loss_run(tmp_path, "hosted-live", "r2")]) == 1
+    assert "no live row of vtop strong and age5 to compare" in capsys.readouterr().out
+    assert assert_age.main([str(tmp_path / "missing")]) == 2
+
+
+def test_the_january_age_plan_is_decembers_live_cell_with_the_shorter_age_beside_it():
+    held = plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"]
+    (_, live), (_, december) = held["jan-live-age"]["cells"], held["dec-live"]["cells"]
+    assert live["params"] == {k: v for k, v in december["params"].items() if k != "live_fraction"}
+    assert live["variants"] == december["variants"] and live["repetitions"] == december["repetitions"]
 
 
 def test_connects_small_profile_retries_an_outage_and_writes_an_object_per_1000_records():
@@ -1523,7 +1584,7 @@ def test_every_tool_meets_the_same_kill_schedule_for_a_cell_and_repetition():
 def test_tools_json_is_the_one_list_of_tools_and_every_profile_has_a_committed_config():
     assert {s: tuple(v["profiles"]) for s, v in {**TOOLS, **CONTROLS}.items()} == KIND.profiles == {
         "connect-lenses": ("exactly-once", "exactly-once-small"),
-        "vtop": ("strong", "verify-off", "verify-readback", "strong-small"),
+        "vtop": ("strong", "verify-off", "verify-readback", "strong-small", "age5"),
         "vector": ("acks", "disk-buffer", "acks-small"), "lossy-control": ("commit-first",)}
     assert KIND.controls == tuple(CONTROLS) == ("lossy-control",)
     for spec in {**TOOLS, **CONTROLS}.values():

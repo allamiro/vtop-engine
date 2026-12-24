@@ -9,7 +9,7 @@ bucket checker's key rules, the three tools' configurations and the lab.
 
 | system | profile | what "committed" means, from its docs |
 |---|---|---|
-| VTOP (commit under test, AGPL-3.0-only) Kafka source, `s3_native` | `strong` (default); `verify-off` (non-default, labelled: isolates the cost of verification, never run in a crash or fault cell); `verify-readback` (non-default, labelled: `strong` with `checksum.algorithm: blake3`, designed to verify by reading the object back, and 4 MiB objects instead of 32 MiB; for the `verify-fault` cell, in no drain or live cell of a shipped plan); `strong-small` (`strong` with an object per 1,000 records and a 100 ms idle poll, for the `store-outage` and `recreated-topic` cells) | the consumer offset is committed only after the batch is VERIFIED against the stored object; auto-commit is refused |
+| VTOP (commit under test, AGPL-3.0-only) Kafka source, `s3_native` | `strong` (default); `verify-off` (non-default, labelled: isolates the cost of verification, never run in a crash or fault cell); `verify-readback` (non-default, labelled: `strong` with `checksum.algorithm: blake3`, designed to verify by reading the object back, and 4 MiB objects instead of 32 MiB; for the `verify-fault` cell, in no drain or live cell of a shipped plan); `strong-small` (`strong` with an object per 1,000 records and a 100 ms idle poll, for the `store-outage` and `recreated-topic` cells); `age5` (`strong` with `batching.max_batch_age_seconds: 5`, not 60, for `jan-live-age`: [below](#a-shorter-batch-age)) | the consumer offset is committed only after the batch is VERIFIED against the stored object; auto-commit is refused |
 | Vector 0.61.0 (MPL-2.0) `kafka` source, `aws_s3` sink | `acks` (sink acknowledgements, memory buffer, `when_full: block`) and `disk-buffer`; `acks-small` (`acks` with an object per 1,000 events, for the same two cells) | with acknowledgements the offset advances after the sink delivered the event; with a disk buffer once the event is in the buffer (synced every 500 ms) |
 | Kafka Connect S3 sink, Lenses Stream Reactor 12.1.2 (Apache-2.0), on the Connect runtime of `apache/kafka` 4.3.2 | `exactly-once`; `exactly-once-small` (the same with an object per 1,000 records, and the connector's documented retry policy: `connect.s3.error.policy=RETRY`, `connect.s3.max.retries=20`, `connect.s3.retry.interval=60000`), for the same two cells | `connect.s3.exactly.once.enable` (the documented default): the object is staged under `.temp-upload/`, copied to its final key under an ETag fence, and the offset moves only after the `.indexes/` entry is updated |
 
@@ -68,6 +68,25 @@ The kill schedule (the Nth PUT, the seconds) comes from a recorded seed and the 
 every tool meets the same schedule. `kills.csv` records each kill, its trigger and the seconds from
 its restart to the first object the tool wrote before the next kill, or that there was none. The CSV's
 `seconds_to_first_object_after_restart` is the median over a run's restarts, one with no object counted as the longest.
+
+## A shorter batch age
+
+In December's live run ([results](../../docs/benchmarks/aws-v0.12.7.md): 3,851 records/s of 1 KiB, one c6i.4xlarge, the
+lab MinIO beside it) Vector showed a record five times sooner than VTOP `strong`, because it finished an object about
+every 4.4 s where VTOP took 25 s per partition to fill 32 MiB. `jan-live-age` runs that cell again at the same rate with
+VTOP `strong`, VTOP `age5` and Vector `acks`. The live rows now also count `objects` and their sizes: more and smaller
+objects are the price of the shorter age, and the report shows both.
+
+`assert_age` fails the run unless `age5` wrote at least twice as many objects as `strong` in each repetition, since a
+setting that did not apply would give `strong`'s latency under another name. `hosted-live-age` proves the pieces on a
+hosted runner, with no latency: both profiles at 1,000 records/s, and at 18,000 records/s of 512 B on one CPU, a rate that
+has to end as `sustained = false`. The report draws each tool in the first profile its plan names, so `age5` is a column
+of the tables, not a bar.
+
+**What the other sources have instead.** The batch age is one setting for every VTOP source, but this cell measures
+Kafka only. The live cell for files and for the syslog spool is in [`spool_compare`](../spool_compare/), at a batch age
+of 60 s; no plan runs those two at a shorter one. The age applies to whole files too, and
+[`link_compare`](../link_compare/) has no live cell, so nothing here measures it for them.
 
 ## The store goes away
 
@@ -160,15 +179,17 @@ Docker work. **Durations are plan settings**: a plan lists each cell's size, rep
 | `verify-readback` | `hosted-verify-readback` with three `verify-fault` runs | about 1.1 hours | the dedicated Linux host |
 | `full` | every cell at the sizes #746 names, Vector in both profiles, VTOP in `strong` and `verify-off` for `drain` and `live` | about 19.3 hours | the dedicated Linux host, in resumable pieces |
 | `hosted-store-outage` | smoke, then `store-outage` three times per tool (30,000 x 1 KiB before the tool starts); the job fails unless `assert_no_loss` passes | about 1.6 hours | a hosted runner (correctness only) |
+| `hosted-live-age` | smoke, then `live-check` with VTOP `strong` and `age5`, at a rate both hold and at one neither does; the job fails unless `assert_age` passes | about 0.5 hours | a hosted runner (correctness only) |
 | `hosted-recreated-topic` | smoke, then `recreated-topic` three times per tool and variant; the job fails unless `assert_no_loss` passes, which it does not for VTOP up to v0.12.11 | about 1.9 hours | a hosted runner (correctness only) |
 | `hosted-controls` | the lossy control: smoke, then the three rows per cell described above; `assert_no_loss` judges each by what it must come to | about 0.5 hours | a hosted runner (correctness only) |
 | `jan-kafka-correct` | the January 2027 round: `full`'s K1, K2 and K3 for the three tools, and `verify-fault` for VTOP's `verify-readback` only (the other profiles issue no object GET, so the cell refuses them); 44 rows | about 6.5 hours | the dedicated Linux host |
 | `jan-store-outage` | the January 2027 round: `hosted-store-outage` with 300,000 records before the tool starts; 12 rows | about 1.6 hours | the dedicated Linux host |
 | `jan-recreated-topic` | the January 2027 round: `hosted-recreated-topic` as it is; 21 rows | about 1.9 hours | the dedicated Linux host |
+| `jan-live-age` | the January 2027 round: December's live cell at December's rate for VTOP `strong`, VTOP `age5` and Vector `acks`; 12 rows | about 2.4 hours | the dedicated Linux host |
 | `dec-drain`, `dec-live` | the December 2026 runs `archive-v0127-drain` and `archive-v0127-live`, as they were run; a test compares each with the plan its run recorded | about 3.2 and 3 hours | the dedicated Linux host |
 
 A plan may state its `expected_rows` and `projected_hours`, as the `jan-*` plans do; the runner refuses one whose cells
-no longer add up to them. The January round has no Kafka drain or live plan: those are December's, on v0.12.7. What it
+no longer add up to them. The January round has no Kafka drain plan: that is December's, on v0.12.7. What it
 runs for files and a syslog spool is in [`spool_compare`](../spool_compare/README.md#the-january-round-by-source);
 whole files are [`link_compare`](../link_compare/)'s.
 
@@ -204,6 +225,9 @@ python3 benchmarks/archive_compare/run.py --check benchmarks/archive_compare/res
 # Whether a hosted-live run accepted the possible rate and refused the impossible one.
 (cd benchmarks && python3 -m compare_common.assert_live archive_compare/results/archive-<stamp>)
 
+# Whether VTOP's `age5` profile applied (it wrote more objects than `strong`), and whether a rate no profile holds shows.
+(cd benchmarks && python3 -m archive_compare.assert_age archive_compare/results/archive-<stamp>)
+
 # Whether VTOP lost a record in a `store-outage` or `recreated-topic` row, and whether every such row came to a result: exit 0 when all did
 # and VTOP lost none, 1 for a loss of VTOP or a control that is not what it must be, 3 for NO RESULT. A loss of another
 # tool is printed as measured.
@@ -235,7 +259,7 @@ understated but does not grow with the length of the run.
 The correctness plans also run on a GitHub-hosted runner:
 [`archive-compare.yml`](../../.github/workflows/archive-compare.yml) (`workflow_dispatch` with `plan` = `smoke`,
 `hosted-store-kills`, `hosted-time-kills-fault`, `hosted-live`, `hosted-verify-readback`, `hosted-store-outage`,
-`hosted-recreated-topic` or `hosted-controls`; `smoke` nightly, never on a pull request). The run directory is
+`hosted-recreated-topic`, `hosted-controls` or `hosted-live-age`; `smoke` nightly, never on a pull request). The run directory is
 uploaded as an artifact; a data PR commits it under `results/` by hand.
 
 ## Adding a tool or a profile
@@ -263,7 +287,7 @@ A fault cell is one method and these entries:
 3. [`plans.json`](plans.json): a hosted plan that proves it, and the dedicated host's.
 4. [`report.py`](report.py): the cell in a chart's cells, or a chart of its own; [`fixture.py`](fixture.py): its columns.
 5. The workflow's list of plans, and a step that fails the job when the rows do not show the fault was reached
-   (`assert_readback`, `assert_live`, `assert_no_loss`): `run.py` itself exits 0 on any complete run.
+   (`assert_readback`, `assert_live`, `assert_no_loss`, `assert_age`): `run.py` itself exits 0 on any complete run.
 
 ## Output
 
@@ -293,6 +317,7 @@ offset commits, the producer's log, the bucket snapshot the checker read, `outag
   and the kill times are the harness host's clock, the same clock on a Linux host.
 - The `-small` profiles write an object per 1,000 records, which is not a setting for production: many batches are then in
   flight when the store goes away. They are used in `store-outage` and `recreated-topic` only.
+- VTOP's `age5` closes an object 5 s after its first record, not 60 s. It is used in `jan-live-age` and its hosted proof.
 - Connect runs standalone (one worker, no internal topics).
 
 ## Known limits

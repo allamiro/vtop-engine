@@ -13,7 +13,7 @@ One Kafka topic (Apache Kafka 4.3.2, one KRaft node, 3 partitions), the same lab
 
 Run `archive-v0127-drain`, host class `dedicated`, plan `dec-drain`. Data: [archive.csv](../../benchmarks/archive_compare/results/archive-v0127-drain/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-drain/environment.json).
 
-Not run in this plan, so not drawn: Time to store-visible and time to source-committed, What a kill -9 costs, Records lost to a fault outside the tool, A corrupted read-back.
+Not run in this plan, so not drawn: Time to store-visible and time to source-committed, Objects written at a steady rate, What a kill -9 costs, Records lost to a fault outside the tool, A corrupted read-back.
 
 ## Where VTOP is behind, level and ahead
 

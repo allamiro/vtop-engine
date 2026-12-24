@@ -13,7 +13,7 @@ One Kafka topic (Apache Kafka 4.3.2, one KRaft node, 3 partitions), the same lab
 
 Run `archive-v0127-readback`, host class `dedicated`, plan `verify-readback`. Data: [archive.csv](../../benchmarks/archive_compare/results/archive-v0127-readback/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-readback/environment.json).
 
-Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written, What a kill -9 costs, Records lost to a fault outside the tool.
+Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written at a steady rate, Objects written, What a kill -9 costs, Records lost to a fault outside the tool.
 
 ## Where VTOP is behind, level and ahead
 

@@ -275,3 +275,20 @@ def test_every_committed_crash_run_carries_the_note_of_the_old_measure():
                 page = os.path.join(regenerate.REPO, json.load(handle)["doc"])
             with open(page) as handle:
                 assert kills.measure_note(env) in handle.read(), page
+
+
+def test_a_chart_of_a_column_that_older_live_runs_did_not_fill_is_left_out_and_named(tmp_path):
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    title = "Objects written at a steady rate"
+    for name, blank in (("new", False), ("old", True)):
+        run = fixture.write_run(str(tmp_path / name), plan_name="dec-live")
+        if blank:
+            for system in ("connect-lenses", "vtop", "vector"):
+                fixture.update_rows(run, system, "live", objects="", object_size_p50_bytes="")
+        page = tmp_path / name / "page.md"
+        creport.build(run, REPORT, str(tmp_path), doc_path=str(page), img_dir=str(tmp_path / name / "img"))
+        text = page.read_text()
+        assert (f"## {title}" in text) is not blank and ("| object size p50, bytes |" in text) is not blank
+        assert (title in text.split("Not run in this plan, so not drawn: ")[1].split("\n")[0]) is blank

@@ -98,6 +98,22 @@
          "params": {"partitions": 3}}
       ]
     },
+    "hosted-live-age": {
+      "_comment": "Does VTOP's `age5` profile (a batch age of 5 s) apply, and does a rate it cannot hold show? `live-check` with `strong` and `age5` at 1,000 records/s, where every object is closed by age, and at a rate the producer can write and the tool cannot take on one CPU: correctness only, no latency. `archive_compare.assert_age` judges it.",
+      "host_class": "hosted",
+      "systems": ["vtop"],
+      "profiles": {"vtop": ["strong", "age5"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 2000}], "params": {"partitions": 3}},
+        {"cell": "live-check", "repetitions": 1, "minutes_per_run": 6,
+         "variants": [
+           {"record_size": 1024, "rate": 1000, "warmup_seconds": 60, "measure_seconds": 60},
+           {"record_size": 512, "rate": 18000, "warmup_seconds": 20, "measure_seconds": 60,
+            "expect": "not sustained"}],
+         "params": {"partitions": 3}}
+      ]
+    },
     "hosted-store-outage": {
       "_comment": "The store goes away five times for 20 s while batches are in flight and a producer writes on: three runs per tool on a hosted runner, each tool with an object per 1,000 records and its documented safe settings. `archive_compare.assert_no_loss` judges it.",
       "host_class": "hosted",
@@ -259,6 +275,21 @@
          "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
                       {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
          "params": {"partitions": 3, "rate": 1500}}
+      ]
+    },
+    "jan-live-age": {
+      "_comment": "January 2027, the dedicated host: December's live cell (`dec-live`, the same rate) for VTOP `strong` and `age5` (a batch age of 5 s) beside Vector `acks`. `rate` is fixed, so that the rows can be read beside December's. `archive_compare.assert_age` judges it.",
+      "host_class": "dedicated",
+      "expected_rows": 12,
+      "projected_hours": 2.4,
+      "systems": ["vtop", "vector"],
+      "profiles": {"vtop": ["strong", "age5"], "vector": ["acks"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "live", "repetitions": 3, "minutes_per_run": 15,
+         "variants": [{"record_size": 1024}],
+         "params": {"partitions": 3, "rate": 3851.1, "warmup_seconds": 120, "measure_seconds": 600}}
       ]
     },
     "dec-drain": {

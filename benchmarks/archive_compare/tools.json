@@ -1,5 +1,5 @@
 {
-  "_comment": "The tools of the archive comparison (#746), one entry per registry system. Adding a tool, or a profile of one, is an entry here, a configuration file, a Compose service of the same name in compose.yml, and (for a new system) a product in compare_common/products.toml and a slot in its `archive` family: no code in run.py changes. `profiles` maps a durability profile to its committed configuration file (repo-relative); `extra_configs` are files the tool needs beside it, hashed into the environment block; `group` is the consumer group the offset sampler follows; `dockerfile` is a build the harness runs for a tool the registry's image alone does not give. The order of `profiles` is the order the kind lists them. The `-small` profiles are for `store-outage` and `recreated-topic`: the same settings with an object per 1,000 records. `controls` are not products: a control is built to fail a cell, so that the cell is shown to see the failure; it is in no chart and has no entry in products.toml.",
+  "_comment": "The tools of the archive comparison (#746), one entry per registry system. Adding a tool, or a profile of one, is an entry here, a configuration file, a Compose service of the same name in compose.yml, and (for a new system) a product in compare_common/products.toml and a slot in its `archive` family: no code in run.py changes. `profiles` maps a durability profile to its committed configuration file (repo-relative); `extra_configs` are files the tool needs beside it, hashed into the environment block; `group` is the consumer group the offset sampler follows; `dockerfile` is a build the harness runs for a tool the registry's image alone does not give. The order of `profiles` is the order the kind lists them. The `-small` profiles are for `store-outage` and `recreated-topic`: the same settings with an object per 1,000 records. `age5` is `strong` with a batch age of 5 s, for `jan-live-age`. `controls` are not products: a control is built to fail a cell, so that the cell is shown to see the failure; it is in no chart and has no entry in products.toml.",
   "systems": {
     "connect-lenses": {
       "service": "connect-lenses",
@@ -21,7 +21,8 @@
         "strong": "benchmarks/archive_compare/tools/vtop/strong.yaml",
         "verify-off": "benchmarks/archive_compare/tools/vtop/verify-off.yaml",
         "verify-readback": "benchmarks/archive_compare/tools/vtop/verify-readback.yaml",
-        "strong-small": "benchmarks/archive_compare/tools/vtop/strong-small.yaml"
+        "strong-small": "benchmarks/archive_compare/tools/vtop/strong-small.yaml",
+        "age5": "benchmarks/archive_compare/tools/vtop/age5.yaml"
       },
       "telemetry": "no usage reporting; OpenTelemetry export off (OTEL_SDK_DISABLED=true, no endpoint set)"
     },

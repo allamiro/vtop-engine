@@ -775,6 +775,10 @@ class Runner:
                     f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, {result.torn_objects} torn, "
                     f"{result.unexpected} unexpected, {len(wrong)} records that differ from the seeded one; the "
                     "tool is not timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
+        if item.cell == "drain" or live_cell:
+            sizes = result.object_sizes or [0]
+            out.update({"objects": result.data_objects, "object_size_p50_bytes": int(stats.percentile(sizes, 50)),
+                        "object_size_p99_bytes": int(stats.percentile(sizes, 99))})
         if item.cell == "drain":
             last_object = max(result.first_visible.values()) if result.first_visible else started
             lag_zero = [timeline.committed_at(part, end - 1) for part, end in enumerate(ends) if end]
@@ -784,7 +788,6 @@ class Runner:
             gib = source_bytes / 2**30
             counts = without_harness(store.requests_by_method(before, after), harness_requests)
             per = store.per_gib(counts, source_bytes)
-            sizes = result.object_sizes or [0]
             out.update({"window_seconds": f"{window:.1f}", "records_per_sec": f"{result.present_unique / window:.1f}",
                         "mib_per_sec": f"{source_bytes / 2**20 / window:.2f}", "source_bytes": source_bytes,
                         "cpu_seconds": f"{usage.cpu_seconds:.2f}",
@@ -793,8 +796,6 @@ class Runner:
                         "put_per_gib": f"{per['PUT']:.2f}", "get_per_gib": f"{per['GET']:.2f}",
                         "head_per_gib": f"{per['HEAD']:.2f}", "list_per_gib": f"{per['LIST']:.2f}",
                         "other_per_gib": f"{per['POST'] + per['DELETE'] + per['OTHER']:.2f}",
-                        "objects": result.data_objects, "object_size_p50_bytes": int(stats.percentile(sizes, 50)),
-                        "object_size_p99_bytes": int(stats.percentile(sizes, 99)),
                         "compression_ratio": f"{result.present_unique * (size + 1) / max(result.data_bytes, 1):.2f}"})
         if live_cell:
             measured = measured_window(produced, float(p.get("warmup_seconds", 120)),

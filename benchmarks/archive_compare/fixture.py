@@ -57,6 +57,8 @@ def metrics(item: plans.Planned) -> dict:
                     "compression_ratio": "4.0"})
     elif item.cell in LIVE_CELLS:
         out.update({"offered_rate": "12500", "achieved_rate": "12500", "sustained": "true",
+                    "objects": 90 if item.profile == "age5" else 9,
+                    "object_size_p50_bytes": 8_000_000, "object_size_p99_bytes": 9_000_000,
                     "visible_p50_ms": "30000", "visible_p99_ms": "61000", "committed_p50_ms": "31000",
                     "committed_p99_ms": "62000"})
     elif item.cell.startswith("crash"):
