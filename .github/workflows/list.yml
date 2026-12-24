@@ -1,0 +1,17 @@
+name: count the mutants (throwaway)
+on:
+  push:
+    branches: ["scratch/owed-legs"]
+permissions:
+  contents: read
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - run: |
+          for n in 0 1 2 3; do cargo mutants --package vtop-adapters --features kafka --shard $n/4 --file crates/vtop-adapters/src/kafka_source.rs --list | wc -l; done
