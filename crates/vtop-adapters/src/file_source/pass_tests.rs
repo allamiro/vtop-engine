@@ -912,7 +912,8 @@ async fn a_pass_that_deletes_files_reads_those_between_them() {
                             read.insert(n, String::from_utf8(line.clone()).unwrap());
                         }
                     }
-                    (_, result) => assert!(result.is_err(), "{n} in {pass}"),
+                    // Removed by somebody else: looked at for new lines.
+                    (_, result) => assert!(result.unwrap().iter().all(ReadResult::is_empty)),
                 }
             }
             if !fs.left_files_unread() {

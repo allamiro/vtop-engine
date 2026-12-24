@@ -492,10 +492,28 @@ impl FileSource {
     /// Everything read of `path`'s file `inode` through its descriptor is
     /// committed up to `end`: if it is given a listed name later, it is
     /// resumed there, not where it left the path.
-    pub(super) fn departed_to(&mut self, inode: u64, end: u64, tail: Option<&continuity::Tail>) {
+    pub(super) fn departed_to(
+        &mut self,
+        path: &str,
+        inode: u64,
+        end: u64,
+        tail: Option<&continuity::Tail>,
+    ) {
         let Some(tail) = tail.filter(|tail| tail.end >= end) else {
             return;
         };
+        // Nothing is at the path yet, so its cursor still names the file.
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            let seen = cursor.seen.as_mut().filter(|s| s.inode == Some(inode));
+            if let Some(seen) = seen.filter(|_| cursor.read_byte <= end) {
+                seen.pages.set_tail(Some(tail));
+                seen.file_size = seen.file_size.max(end);
+                cursor.read_byte = end;
+                cursor.committed_byte = end;
+                cursor.confirmed_for = None;
+                cursor.prefix = None;
+            }
+        }
         for known in &mut self.departed {
             if known.inode == inode && known.committed < end {
                 known.committed = end;

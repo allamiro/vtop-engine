@@ -666,26 +666,31 @@ async fn a_file_renamed_with_lines_unread_does_not_give_way() {
 }
 
 /// `delete_after_commit` proves with a lease that nobody has the file open,
-/// and our own descriptors count. The one kept on a file with two names is
-/// kept under one of them: whichever is deleted first, both go.
+/// and our own descriptors count: also the one kept under another name of the
+/// file, whichever of the names the delete is of.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_descriptor_kept_for_a_rename_does_not_stop_the_delete_of_its_file() {
     for (mode, whole) in MODES {
-        let mut run = Run::with(whole, &["*.log"], true);
-        let (a, b) = (run.at("a.log"), run.at("b.log"));
-        std::fs::write(&a, "one\n").unwrap();
-        std::fs::hard_link(&a, &b).unwrap();
-        run.pass().await;
-        assert_eq!(run.fs.held.len(), 2, "{mode}: held under both names");
-        run.commit().await;
-        for _ in 0..6 {
+        for held_under in ["both", "a.log", "b.log"] {
+            let case = format!("{mode}, held under {held_under}");
+            let mut run = Run::with(whole, &["*.log"], true);
+            run.fs = run.fs.with_delete_quiet_period(Duration::from_millis(50));
+            let (a, b) = (run.at("a.log"), run.at("b.log"));
+            std::fs::write(&a, "one\n").unwrap();
+            std::fs::hard_link(&a, &b).unwrap();
             run.pass().await;
             run.commit().await;
+            assert_eq!(run.fs.held.len(), 2, "{case}: held under both names");
+            if held_under != "both" {
+                let other = run.at(held_under);
+                run.fs.held.retain(|path, _| *path == other);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            run.pass_over(&[src(&a)]).await;
+            assert!(!Path::new(&a).exists(), "{case}: {:?}", run.fs.notices);
+            assert!(!run.fs.held.contains_key(&a), "{case}: closed with it");
         }
-        let left: Vec<bool> = [&a, &b].map(|path| Path::new(path).exists()).to_vec();
-        assert_eq!(left, [false, false], "{mode}: {:?}", run.fs.notices);
-        assert!(run.fs.held.is_empty(), "{mode}: closed with the delete");
     }
 }
 

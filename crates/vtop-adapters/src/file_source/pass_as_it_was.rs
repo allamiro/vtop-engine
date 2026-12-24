@@ -1,9 +1,10 @@
 //! The read pass as it was before #736 made it keep only what must wait, for
 //! `pass_tests` to compare the pass with. It held a job, an outcome and a path
 //! for every file until the last read had ended. Its text is unchanged but for
-//! what `Seen` counts, the files read on after a rename (`follow`), the delay a test gives a read, a deleted file's
-//! outcome, which has no variant of its own any more, and the shape of what
-//! the patterns match. It knows no path that could not be looked up.
+//! what `Seen` counts, the files read on after a rename (`follow`), the delay a
+//! test gives a read, a deleted file's outcome, which has no variant of its own
+//! any more, and the shape of what the patterns match. It knows no path that
+//! could not be looked up.
 
 use super::pass_tests::Seen;
 use super::*;
@@ -16,7 +17,7 @@ type PassRead = (
     String,
     u64,
     PassOutcome,
-    bool,
+    usize,
     bool,
     Option<Waiting>,
 );
@@ -57,11 +58,12 @@ impl FileSource {
         // file would make its delete's lease fail.
         self.expire_rotated();
         self.follow_departures().await;
-        let due: Vec<(usize, DeleteJob)> = sources
+        let mut due: Vec<(usize, DeleteJob)> = sources
             .iter()
             .enumerate()
             .filter_map(|(i, s)| self.due_delete(&s.source_name).map(|job| (i, job)))
             .collect();
+        Self::lend_once(&mut due);
         let attempts: Vec<(usize, DeleteAttempt)> = futures::stream::iter(
             due.into_iter()
                 .map(|(i, job)| async move { (i, job.run_blocking().await) }),
@@ -137,7 +139,7 @@ impl FileSource {
             .collect()
             .await;
         for (.., outcome, drained, _, _) in &results {
-            seen.outcome(outcome, *drained);
+            seen.outcome(outcome, *drained > 0);
         }
         if resume_at.is_some_and(|at| at > 0) {
             seen.note("a pass that wraps");
@@ -170,7 +172,7 @@ impl FileSource {
                  what one pass holds in memory"
             );
         }
-        let mut results: Vec<(usize, String, u64, PassOutcome, bool)> = results
+        let mut results: Vec<(usize, String, u64, PassOutcome, usize)> = results
             .into_iter()
             .map(|(i, _, path, start, outcome, drained, ..)| (i, path, start, outcome, drained))
             .collect();
@@ -305,6 +307,7 @@ impl FileSource {
             }
         }
         self.waiting = still;
+        lost.retain(|(path, was, why)| *why == CUT || !self.follows(path, was.inode));
 
         // Where the files that left their path are now. Only those are looked
         // up, and the listing is made only when this pass did not have them.
