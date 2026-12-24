@@ -7,8 +7,9 @@
 //! `_` arm: a new source, a new mode or a new scenario does not compile until
 //! someone has said what is expected of it.
 //!
-//! WHAT IS OBSERVED. A scenario drives the real engine on a SQLite ledger and
-//! returns what it saw ([`Outcome`]). Lost and doubled lines are read back
+//! WHAT IS OBSERVED. A scenario drives the real engine on a SQLite ledger, or on
+//! PostgreSQL when `VTOP_TEST_POSTGRES` is set (`own_postgres`), and returns what
+//! it saw ([`Outcome`]). Lost and doubled lines are read back
 //! from the objects that COMMITTED rows name, not from the engine's counters
 //! or its report. What the engine told its operator is part of the result: the
 //! ranges it counted as refused, whether a line names the loss, and any warning
@@ -46,6 +47,9 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// What the engine does while such a range waits.
+mod kept_range;
 
 /// Every way the engine reads: each `SourceAdapter`, and each mode of one
 /// that reads differently.
@@ -227,6 +231,8 @@ const CROWD: usize = 130;
 enum Told {
     /// A range is given up.
     GivenUp,
+    /// A range is kept, because its source could not be asked for it.
+    Kept,
     /// Records were gone before they were read.
     Removed,
     /// A file is not what it was, and is read from its start. Nothing about
@@ -244,6 +250,7 @@ enum Told {
 impl Told {
     const ALL: &'static [Told] = &[
         Told::GivenUp,
+        Told::Kept,
         Told::Removed,
         Told::ReadFromStart,
         Told::NotAsCut,
@@ -256,8 +263,11 @@ impl Told {
         match self {
             Told::GivenUp => &[
                 "it will not be re-read",
-                "found the file a failed range was rotated to, but every descriptor",
                 "and its topic was deleted and recreated",
+            ],
+            Told::Kept => &[
+                "is kept: whether the file still holds it",
+                "failed ranges are kept",
             ],
             Told::Removed => &["retention removed records this source had not read"],
             Told::ReadFromStart => &[
@@ -279,7 +289,11 @@ impl Told {
     fn names_a_loss(self) -> bool {
         match self {
             Told::GivenUp | Told::Removed => true,
-            Told::ReadFromStart | Told::NotAsCut | Told::TwoNames | Told::TopicMadeAgain => false,
+            Told::Kept
+            | Told::ReadFromStart
+            | Told::NotAsCut
+            | Told::TwoNames
+            | Told::TopicMadeAgain => false,
         }
     }
 }
@@ -421,27 +435,22 @@ const NO_PATHS: &str = "a partition has no path, name or descriptor";
 const BROKER_AWAY: &str = "a range is handed back by setting the partition's cursor, which asks \
                            the broker nothing: read in the code, not run with a broker away";
 const AS_CUT: &str = "the failed range is rebuilt as first cut";
-/// Files only. Of 130 rows still to be read again, a start hands back 128, and
-/// which ones is chance: the rows of ranges read again from a renamed file stay
-/// as they are, so a later start may or may not choose the two that are missing.
-const ONE_RUN: &str = "not looked at after another restart, whose result is chance";
 
 const PAGE_IN_BOTH: &str = "the first page is in the old content and in the new, once in each";
 
 const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
 
-const FILE_DROPPED: &str = "a range handed back to a file not held is dropped when the file is \
-                            renamed first, and no line names the loss";
-const SPOOL_DROPPED: &str = "a spool range handed back is dropped when its file is renamed or \
-                             replaced first, and the engine says that nothing is lost until it \
-                             is started again";
+const SPOOL_RENAMED: &str = "a spool range is not looked for under its file's new name";
+const SPOOL_REPLACED: &str = "a spool range handed back is given up when the spool is deleted \
+                              before it is read again: no descriptor is kept on a spool";
 
-/// [`SPOOL_DROPPED`], for so many spools.
-fn dropped(ranges: u64) -> Outcome {
+/// So many spools that have left their paths: each range is named and counted,
+/// at every start.
+fn given_up(ranges: u64) -> Outcome {
     Outcome::once()
         .lost_for_good(&["failed"])
+        .refused(ranges)
         .told(Told::ReadFromStart)
-        .told(Told::NotAsCut)
         .then_refused(ranges)
 }
 
@@ -464,50 +473,31 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
     match scenario {
         RenamedWhileUploading => match source {
             File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
-            SyslogSpool => gap(
-                "a spool range is not looked for under the name its file was renamed to",
-                Outcome::once()
-                    .lost_for_good(&["failed"])
-                    .refused(1)
-                    .told(Told::ReadFromStart)
-                    .then_refused(1),
-            ),
+            SyslogSpool => gap(SPOOL_RENAMED, given_up(1)),
             Kafka => NotApplicable(NO_PATHS),
         },
         RenamedAfterHandBack => match source {
             File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
-            SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
+            SyslogSpool => gap(SPOOL_RENAMED, given_up(1)),
             Kafka => NotApplicable(NO_PATHS),
         },
+        // Two wait until the source has a descriptor free. The rows of ranges
+        // read again from a renamed file stay as they are, so a later start
+        // reads them all again.
         CrowdRenamedAfterHandBack => match source {
-            File => gap(
-                FILE_DROPPED,
+            File | WholeFile => Runs(
                 Outcome::once()
-                    .lost(&["failed (2 of 130)"])
                     .told(Told::ReadFromStart)
-                    .told(Told::NotAsCut)
-                    .note(ONE_RUN),
+                    .told(Told::Kept)
+                    .then_told(Told::Kept),
             ),
-            WholeFile => gap(
-                FILE_DROPPED,
-                Outcome::once()
-                    .lost(&["failed (2 of 130)"])
-                    .told(Told::ReadFromStart)
-                    .note(ONE_RUN),
-            ),
-            SyslogSpool => gap(SPOOL_DROPPED, dropped(130)),
+            SyslogSpool => gap(SPOOL_RENAMED, given_up(130)),
             Kafka => NotApplicable(NO_PATHS),
         },
         CrowdRenamedWhileStopped => match source {
-            File | WholeFile => gap(
-                "a failed range whose file is found is given up when 128 others are read again",
-                Outcome::once()
-                    .lost(&["failed (2 of 130)"])
-                    .refused(2)
-                    .note(ONE_RUN),
-            ),
+            File | WholeFile => Runs(Outcome::once().told(Told::Kept).then_told(Told::Kept)),
             SyslogSpool => gap(
-                "a spool range is not looked for under the name its file was renamed to",
+                SPOOL_RENAMED,
                 Outcome::once()
                     .lost_for_good(&["failed"])
                     .refused(130)
@@ -534,44 +524,27 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         UnreadableAtHandBack | DirectoryClosedAtHandBack => match source {
             File => Runs(Outcome::once().told(Told::NotAsCut)),
             WholeFile => Runs(Outcome::once()),
-            SyslogSpool => gap(
-                "a spool that cannot be opened once is taken for one that is gone",
-                Outcome::once().lost_for_good(&["failed"]).refused(1),
-            ),
+            SyslogSpool => Runs(Outcome::once().told(Told::Kept)),
             Kafka => NotShown(BROKER_AWAY),
         },
         CrowdUnreadableAtHandBack => match source {
-            File => gap(
-                "a file not held that cannot be opened once is taken for one that is gone",
-                Outcome::once()
-                    .lost_for_good(&["failed (2 of 130)"])
-                    .refused(2)
-                    .told(Told::NotAsCut),
-            ),
-            WholeFile => gap(
-                "a file not held that cannot be opened once is taken for one that is gone",
-                Outcome::once()
-                    .lost_for_good(&["failed (2 of 130)"])
-                    .refused(2),
-            ),
-            SyslogSpool => gap(
-                "a spool that cannot be opened once is taken for one that is gone",
-                Outcome::once().lost_for_good(&["failed"]).refused(130),
-            ),
+            // The descriptors on 128 of them read past what they have grown to.
+            File => Runs(Outcome::once().told(Told::Kept).told(Told::NotAsCut)),
+            WholeFile | SyslogSpool => Runs(Outcome::once().told(Told::Kept)),
             Kafka => NotShown(BROKER_AWAY),
         },
         RotatedAndUnreadableAtStart => match source {
-            File | WholeFile => gap(
-                "a rotated file that cannot be opened at a start is given up for that run",
-                Outcome::once().lost(&["failed"]).refused(1),
-            ),
+            // The next start finds all of the range archived, reads none of it
+            // again, and drops its recorded end when it reads the new file.
+            File => Runs(Outcome::once().told(Told::Kept).then_told(Told::NotAsCut)),
+            WholeFile => Runs(Outcome::once().told(Told::Kept)),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
         },
         ReadErrorOnReRead => match source {
             File | WholeFile => NotShown(
-                "one failed read of a rotated file gives the range up; no file system here can be \
-                 made to fail a read",
+                "no file system here can be made to fail a read; the file source's own tests fail \
+                 one through a hook",
             ),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
@@ -722,7 +695,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                  failed, and the next start counts it as given up",
                 Outcome::once().told(Told::ReadFromStart).then_refused(1),
             ),
-            SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
+            SyslogSpool => gap(SPOOL_REPLACED, given_up(1)),
             // The new topic is read under the old id until the engine asks
             // again, so the range passes for read again.
             Kafka => gap(
@@ -873,8 +846,23 @@ impl Rig {
             paths.clone(),
             "mock",
         );
+        #[cfg(feature = "postgres")]
+        if let Some(url) = own_postgres().await {
+            // Its URL holds a password: taken from a file, not from the config.
+            use std::os::unix::fs::PermissionsExt;
+            let secret = dir.path().join("state-store");
+            std::fs::write(&secret, url).unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let file = secret.to_string_lossy().into_owned();
+            cfg.engine.state_store =
+                vtop_core::config::StateStoreConfig::File(vtop_core::config::StateStoreFileRef {
+                    file,
+                });
+        }
         // The objects are read back as text.
         cfg.compression.kind = vtop_core::types::CompressionType::None;
+        // How soon a kept range is asked for again.
+        cfg.batching.idle_poll_interval_ms = 20;
         // Nothing is sealed for its age: a scenario seals.
         cfg.batching.max_batch_age_seconds = 3_600;
         cfg.engine.tenant = format!("matrix-{source:?}-{tag}").to_lowercase();
@@ -1052,6 +1040,15 @@ impl Rig {
             let _ = Box::pin(self.engine().run_source(source_type.clone(), true)).await;
             passes += 1;
         }
+        // A kept range is asked for at times of its own, and then read again.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut settled = 0;
+        while settled < 4 && Instant::now() < deadline {
+            let is_kept = self.engine().kept.of_type(&source_type).next().is_some();
+            settled = if is_kept { 0 } else { settled + 1 };
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = Box::pin(self.engine().run_source(source_type.clone(), true)).await;
+        }
     }
 
     /// The lines of the objects that committed rows name, and how many
@@ -1130,7 +1127,9 @@ impl Rig {
             let has = |phrases: &[&str]| phrases.iter().any(|phrase| line.contains(phrase));
             let mut told = Told::ALL.iter().filter(|told| has(told.phrases()));
             if let Some(told) = told.next() {
-                heard.told.insert(*told);
+                if heard.told.insert(*told) {
+                    println!("source_matrix | {told:?} first: {line}");
+                }
             } else if !has(ROUTINE) {
                 heard.other.push(line.clone());
             }
@@ -1216,6 +1215,25 @@ fn no_mode_stops_us() -> bool {
     std::fs::File::open(file.path()).is_ok()
 }
 
+/// A PostgreSQL database for one rig, when `VTOP_TEST_POSTGRES` names a role
+/// that may create one. Without it the ledger is a SQLite file.
+#[cfg(feature = "postgres")]
+async fn own_postgres() -> Option<String> {
+    // One at a time: CREATE DATABASE copies template1, which must be idle.
+    static MADE: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+    let admin = std::env::var("VTOP_TEST_POSTGRES").ok()?;
+    let mut made = MADE.lock().await;
+    *made += 1;
+    let name = format!("vtop_matrix_{}_{made}", std::process::id());
+    let create: &'static str = format!("CREATE DATABASE {name}").leak();
+    vtop_state::migrate_state_store(&admin).await.unwrap();
+    let store = vtop_state::PgStateStore::connect(&admin).await.unwrap();
+    store.execute_raw(create).await.unwrap();
+    let url = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
+    vtop_state::migrate_state_store(&url).await.unwrap();
+    Some(url)
+}
+
 /// Make `path` unreadable, and prove it.
 fn lock_out(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -1295,11 +1313,7 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             if stopped {
                 rig.start().await;
             }
-            if source == Source::SyslogSpool {
-                return rig.outcome().await;
-            }
-            rig.settle().await;
-            rig.look().await.note(ONE_RUN)
+            rig.outcome().await
         }
         Scenario::UnreadableAtHandBack
         | Scenario::DirectoryClosedAtHandBack

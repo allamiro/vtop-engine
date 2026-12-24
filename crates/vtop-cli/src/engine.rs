@@ -45,6 +45,8 @@ use vtop_upload::multipart::{self, MultipartFence, MultipartUploadConfig};
 use vtop_upload::{ObjectChecksum, UploadBackend};
 
 use crate::failpoints;
+#[allow(unused_imports)]
+use crate::kept::{KeptRange, KeptRanges};
 use crate::rebuild::{RecordedWindow, RecordedWindows};
 use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
@@ -3566,6 +3568,8 @@ pub struct Engine {
     /// a drained window that covers exactly one of these is sealed at the
     /// instant the earlier attempt recorded, so it names the same key.
     recorded: RecordedWindows,
+    #[allow(dead_code)]
+    kept: KeptRanges,
     /// The clock a drained window's seal instant is read from. `Utc::now`,
     /// except in tests that replay a window in another hour.
     seal_clock: SealClock,
@@ -4219,6 +4223,7 @@ impl Engine {
             last_multipart_sweep: None,
             unsettled: Vec::new(),
             recorded: RecordedWindows::default(),
+            kept: KeptRanges::default(),
             seal_clock: Arc::new(Utc::now),
             inflight: HashMap::new(),
             upload_slots,
@@ -4572,6 +4577,10 @@ impl Engine {
             .iter()
             .filter(|((st, _), buf)| st == source_type && buf.rebuilding())
             .count()
+    }
+
+    pub fn ranges_kept(&self, source_type: &SourceType) -> usize {
+        self.kept.of_type(source_type).count()
     }
 
     /// How many files or spools held more than the last read of them took in
@@ -8202,6 +8211,14 @@ pub(crate) fn proven_other(a: Option<&ContentFingerprint>, b: Option<&ContentFin
         .is_some_and(|(a, b)| a.same_content(b) == Some(false))
 }
 
+#[allow(dead_code)]
+/// Whether two markers are of one unit, and not proven to be of different
+/// contents of it.
+pub(crate) fn same_content(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+    let (of_a, of_b) = (generation_of(a), generation_of(b));
+    unit_key(a) == unit_key(b) && !proven_other(of_a.as_ref(), of_b.as_ref())
+}
+
 /// Which generation of its unit a marker was read from: the fingerprint of the
 /// file's first bytes, or the id of the Kafka topic. A topic deleted and
 /// created again keeps its name and numbers its offsets from zero, as a file
@@ -8506,7 +8523,7 @@ impl RewindPlan {
 
 /// The source a marker belongs to, ignoring which file at that path it was
 /// read from: a path, or a Kafka topic-partition.
-fn source_key(marker: &ProgressMarker) -> String {
+pub(crate) fn source_key(marker: &ProgressMarker) -> String {
     match marker {
         ProgressMarker::Kafka {
             topic,
@@ -8558,7 +8575,7 @@ fn count_held(rec: &BatchRecord, reason: &'static str) {
 }
 
 /// The inode a marker was read from, where it records one.
-fn marker_inode(marker: &ProgressMarker) -> Option<u64> {
+pub(crate) fn marker_inode(marker: &ProgressMarker) -> Option<u64> {
     match marker {
         ProgressMarker::Kafka { .. } => None,
         ProgressMarker::File { inode, .. } | ProgressMarker::SyslogSpool { inode, .. } => *inode,
@@ -19522,11 +19539,14 @@ mod tests {
     struct RecreatedInFlight {
         reads: Vec<ReadResult>,
         committed: Arc<std::sync::Mutex<Vec<ProgressMarker>>>,
+        /// Whether the engine knows of the new topic.
+        known: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl RecreatedInFlight {
-        fn is_old(marker: &ProgressMarker) -> bool {
-            matches!(marker, ProgressMarker::Kafka { topic_id: Some(id), .. } if id == "old")
+        fn is_old(&self, marker: &ProgressMarker) -> bool {
+            self.known.load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(marker, ProgressMarker::Kafka { topic_id: Some(id), .. } if id == "old")
         }
     }
 
@@ -19553,13 +19573,13 @@ mod tests {
             Ok(())
         }
         async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
-            if Self::is_old(marker) {
-                return Err(VtopError::Source("the topic was recreated".into()));
+            if self.is_old(marker) {
+                return Err(VtopError::RangeGone("the topic was recreated".into()));
             }
             Ok(())
         }
         fn source_replaced(&self, marker: &ProgressMarker) -> bool {
-            Self::is_old(marker)
+            self.is_old(marker)
         }
         fn source_type(&self) -> SourceType {
             SourceType::Kafka
@@ -19607,6 +19627,7 @@ mod tests {
             Box::new(RecreatedInFlight {
                 reads: vec![read("old", 5, 9), read("new", 10, 14)],
                 committed: committed.clone(),
+                known: Arc::new(true.into()),
             }),
         );
         for _ in 0..5 {
@@ -19621,6 +19642,51 @@ mod tests {
             vec![kafka_range(Some("new"), 10, 14)]
         );
         assert!(engine.recorded.is_empty(), "nothing waits for a re-read");
+        assert_eq!(engine.ranges_kept(&SourceType::Kafka), 0);
+    }
+
+    /// The engine finds out that a topic was recreated after it has handed a
+    /// failed range of it back, in a run of `process-once`: that run gives the
+    /// range up, so it fails, as it does for a file that was replaced then.
+    #[tokio::test]
+    async fn process_once_fails_when_a_range_handed_back_went_with_its_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            "sqlite::memory:",
+            Vec::new(),
+            "mock",
+        );
+        cfg.sources.file = None;
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
+        let known = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = ReadResult {
+            records: vec![b"old".to_vec()],
+            progress_start: kafka_range(Some("old"), 5, 5),
+            progress_end: kafka_range(Some("old"), 5, 5),
+            first_timestamp: None,
+            last_timestamp: None,
+            verbatim: false,
+        };
+        engine.adapters.insert(
+            SourceType::Kafka,
+            Box::new(RecreatedInFlight {
+                reads: vec![read],
+                committed: Arc::default(),
+                known: known.clone(),
+            }),
+        );
+        let _ = engine.run_source(SourceType::Kafka, true).await;
+        assert!(!engine.recorded.is_empty(), "the range was not handed back");
+        known.store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = engine.process_once(SourceType::Kafka).await;
+        assert!(matches!(run, Err(VtopError::RangeGone(_))), "{run:?}");
+        assert!(engine.recorded.is_empty());
+        let next = engine.process_once(SourceType::Kafka).await;
+        assert!(next.is_ok(), "said once: {next:?}");
     }
 
     /// #782: a rewind that starts above a HELD start of the same unit is

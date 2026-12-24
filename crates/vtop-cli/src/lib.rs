@@ -12,6 +12,7 @@ mod config_corpus;
 pub mod coverage;
 pub mod engine;
 pub mod failpoints;
+mod kept;
 pub mod meta_tools;
 pub mod metrics_server;
 pub mod node_tools;

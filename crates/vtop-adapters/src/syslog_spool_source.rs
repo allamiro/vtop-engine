@@ -2240,6 +2240,41 @@ mod tests {
         }
     }
 
+    /// The lower of two ranges is refused while the spool is away, and the
+    /// upper one is handed back once it is there again, before a read. Rewound
+    /// to the upper one, the lower one would be passed over for good.
+    #[tokio::test]
+    async fn a_hand_back_does_not_pass_over_a_lower_range_refused_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("syslog").to_string_lossy().into_owned();
+        std::fs::write(&path, "first\nsecond\n").unwrap();
+        let source = DiscoveredSource {
+            source_type: SourceType::SyslogSpool,
+            source_name: path.clone(),
+            format: TelemetryFormat::Syslog,
+        };
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            let read = spool
+                .read_batch_candidates(&source, 1, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            starts.push(read[0].progress_start.clone());
+        }
+        let away = format!("{path}.away");
+        std::fs::rename(&path, &away).unwrap();
+        let _refused = spool.replay_from_marker(&starts[0]).await.unwrap_err();
+        std::fs::rename(&away, &path).unwrap();
+        spool.replay_from_marker(&starts[1]).await.unwrap();
+        let again = spool
+            .read_batch_candidates(&source, 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let got: Vec<_> = again.into_iter().flat_map(|read| read.records).collect();
+        assert_eq!(got, [b"first".to_vec(), b"second".to_vec()]);
+    }
+
     #[tokio::test]
     async fn replay_rejects_a_truncated_spool() {
         let mut f = tempfile::NamedTempFile::new().unwrap();

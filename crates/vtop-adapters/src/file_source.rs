@@ -8218,6 +8218,45 @@ mod tests {
         }
     }
 
+    /// The lower of two ranges is refused while the file is away, no descriptor
+    /// kept on it, and the upper one is handed back once it is there again,
+    /// before a read. Rewound to the upper one, the lower one would be passed
+    /// over for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hand_back_does_not_pass_over_a_lower_range_refused_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let below = dir.path().join("a");
+        std::fs::create_dir(&below).unwrap();
+        let path = below.join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "a1\na2\n").unwrap();
+        // The one descriptor is on another file.
+        let other = dir.path().join("b.log").to_string_lossy().into_owned();
+        std::fs::write(&other, "b1\n").unwrap();
+        let paths = vec![other.clone(), path.clone()];
+        let mut fs = FileSource::new(paths, TelemetryFormat::Raw, false)
+            .with_hold_limits(1, Duration::from_secs(3600));
+        read_one(&mut fs, &other).await;
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            let read = fs
+                .read_batch_candidates(&src(&path), 1, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            starts.push(read[0].progress_start.clone());
+        }
+        let away = dir.path().join("away");
+        std::fs::rename(&below, &away).unwrap();
+        let _refused = fs.replay_from_marker(&starts[0]).await.unwrap_err();
+        std::fs::rename(&away, &below).unwrap();
+        fs.replay_from_marker(&starts[1]).await.unwrap();
+        let again = fs
+            .read_batch_candidates(&src(&path), 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(lines(&again), ["a1", "a2"]);
+    }
+
     /// #626: a re-read bounded to a recorded range stops at its end, and
     /// what follows is read on in the same pass as its own read: the window
     /// the engine rebuilds ends where the failed one did, and the bytes after
