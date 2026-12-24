@@ -474,6 +474,19 @@ What follows from that, in the engine:
   known or read of that spool, and the next start checks it. What the check
   cannot tell is in
   [the limitations](reference/limitations.md#known-limitations).
+- **A running engine knows a spool by two pages, and follows its rename**
+  (from v0.12.13). Its cursor keeps, in the process only, the page (at most
+  4 KiB) that ends where the last read stopped, next to the first page, and
+  every read checks both through its own descriptor. A `copytruncate` that has
+  regrown past the position is caught by it, and the spool is read from byte
+  0. When a path holds the spool another path's cursor read, the cursor there
+  goes on at that spool's **committed** point: what was read above it and is
+  not committed is read again, so a batch that then fails leaves no gap. That
+  takes proof: the old path no longer names the spool, and the file has its
+  inode, is no shorter than it ever was, and holds both pages, the second one
+  ending at or above the committed point. Anything less is read from byte 0. A
+  range handed back for a rebuild keeps the cursor where it is. No marker or
+  row records any of this, so a restart follows nothing.
 - **The bytes below the read position are evidence too** (#620). Every file
   read fingerprints the page (at most 4 KiB) that ends where it stopped,
   from the bytes it consumed, and the next read - and a seed after a
