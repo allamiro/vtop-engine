@@ -22,6 +22,125 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.10 to v0.12.11
+
+> **With a Kafka source, run `vtopctl audit-coverage` before the upgrade.** v0.11.0
+> to v0.12.10 can leave a hole in the archive of a partition after failed uploads,
+> without an error. The upgrade stops new ones. It does not bring back a range
+> that is already lost.
+
+A patch release with one fix for the archive engine's Kafka source (PR
+#1174). The cluster plane is unchanged. There is no config, format, schema,
+frame, default or feature-level step, no marker, and no one-way change. Engines
+and nodes can be upgraded in any order. The image's `latest` tag moves to 0.12.11.
+The Helm chart is 0.7.18: nothing in it changed but the versions.
+
+> **Coming from v0.12.7 or earlier, upgrade every data node before it leads a
+> range again,** and follow the steps for every release in between, as the notes
+> for [v0.12.10](#upgrading-from-v0129-to-v01210) say.
+
+1. **Before the upgrade, look for holes that are already there** (Kafka sources).
+    The engine can go on running: the command only reads the ledger and the prune
+    digests.
+
+    ```bash
+    vtopctl audit-coverage --config /etc/vtop/config.yaml
+    ```
+
+    A lost range makes it exit 1. It names the partition, the offsets (the second
+    one is the first offset after the hole) and the failed batches:
+
+    ```text
+    hole [40842, 49408): failed and never re-archived (...)
+    ```
+
+    Keep the output. The engine's log does not report the hole as a fault: it says
+    that the range is already archived, or at the next start that there is nothing to
+    re-read, and it says the same when that is true. The consumer group's lag goes
+    back to 0. Only the audit tells the two apart. It has limits. It says nothing of
+    a partition that has not committed a batch yet. Below a partition's first
+    committed offset it reports only ranges that a failed batch names. Rows that
+    were pruned without a digest are not seen.
+
+2. **After the first start of v0.12.11, run it again.** That start marks the row of
+    a range that is already lost as `SUPERSEDED`, because the partition has
+    committed past it. So does a restart of an earlier release. The range is not
+    read again. In our tests the audit still named the hole after a restart, in 13
+    of 13 runs. Those restarts were of the old release; by the code the new one
+    behaves the same. Keep the first output anyway.
+
+3. **If there is a hole, look at the topic's retention first.** The missing records
+    are then only in Kafka, until the topic's own retention removes them. While Kafka
+    still has them, a second engine can bring them back. The steps are in
+    [Troubleshooting](troubleshooting.md#kafka-records-that-are-missing-from-the-archive).
+    They were tested after the pages inside v0.12.11 were finished, so those still
+    say that there are none.
+    With v0.12.10's Kafka source, small batches and the store stopped five times for
+    20 s, 12 of 12 runs left a hole: 987 to 9,194 of 375,000 records a run that no
+    committed batch covers. In three of the 12, all or a part of them were still in
+    the bucket, in objects that no committed batch names. With the fix nothing was
+    lost in 12 of 12 runs ([run](https://github.com/allamiro/vtop-engine/actions/runs/51457518672)).
+
+4. **What changed.** Two batches of one partition were in flight and both failed.
+    If the one with the higher offsets failed first, in an earlier pass, the source
+    went back to its start, and then refused to go back further for the lower one,
+    as if that position were a committed offset. The next commit went past the
+    lower range. Now a rewind stops only at what the ledger or this process has
+    committed or, where they give no resume point for the partition, at the
+    consumer group's offset at the first rewind. It never moves forward over a
+    range that is still to be read again. Records above the lower range can be
+    archived twice, as after any failed batch.
+    `batching.max_concurrent_batches: 1` is not a full way around it on an older
+    release: in staged failures it avoided the loss when only the store failed (0
+    of 6, against 6 of 6 at the default), but not when a ledger write failed first
+    (3 of 3 lost).
+
+5. **Log lines.** One is changed and two are new.
+    - INFO, changed: the ledger, or this process, has committed the partition
+      through that offset. Up to v0.12.10 the line ended with
+      `the range is already archived`. A commit further up does not show that, and
+      for a lost range it was not true. The line begins with
+      `kafka rewind clamped to the committed frontier`.
+    - WARN, new: the engine has no resume point for the partition from the ledger,
+      and only the consumer group's offset stops the rewind. Nothing then shows
+      that the records below it are archived. Once the partition has committed a
+      batch, run the audit. The line begins with
+      `kafka rewind stops at the offset the consumer group had committed`.
+    - WARN, new: the broker did not answer, or answered with an error. The range is
+      read again from its start, which can archive records twice and skips none.
+      The line begins with
+      `could not read the consumer group's committed offset for the first rewind`.
+
+    An alert on WARN can fire for the two new ones.
+
+**Which sources.**
+
+- **Kafka:** had the fault, fixed here.
+- **File:** does not have it. A rewind stops only at the committed byte.
+- **Whole files:** do not have it, for the same reason.
+- **Syslog spool:** does not have it, for the same reason.
+
+**Known open in v0.12.11.**
+
+- A Kafka topic that is deleted and created again while the engine runs can lose
+  the first records of the new topic to the archive, as in earlier releases, and
+  a restart does not bring them. The steps are in the
+  [runbook on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/runbooks.md#vtopkafkatopicrecreated).
+- A syslog spool that is replaced or written again can lose its start to the
+  archive, as in earlier releases. If the new spool has the same inode number and
+  the same first 4,096 bytes, and is long enough, the engine goes on at the old
+  position and skips what is below it, without an error.
+- The rest of the list for [v0.12.10](#upgrading-from-v0129-to-v01210) is
+  unchanged: a syslog spool that is renamed while it is being archived, an engine
+  that is killed again and again before its batches are due, an empty SQLite
+  ledger, a replica's lost disk, a range that stays without a leader, an older copy
+  of the metadata nodes' directories, and a crash in the middle of a segment roll.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.10 reads everything this release leaves behind. The fault
+is then back.
+
 ## Upgrading from v0.12.9 to v0.12.10
 
 > **For the syslog spool source, check two things first.**

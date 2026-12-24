@@ -59,6 +59,10 @@ cannot judge, including file rotation and
 replaced files, is in
 [Production HA §6.6](../PRODUCTION_HA.md#66-ledger-retention--pruning-implemented--incremental-delete-128).
 
+What to do about a `hole` line of a Kafka partition is in
+[Troubleshooting](troubleshooting.md#kafka-records-that-are-missing-from-the-archive). Do it while
+the topic still has the records.
+
 ### Beside a running engine
 
 The verdict is about one instant. The audit reads the ledger with one
