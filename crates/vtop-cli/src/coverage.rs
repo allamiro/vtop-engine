@@ -31,6 +31,9 @@
 //!   is not a failure.
 //! - **pending**: failed or in-flight ranges at or above the last committed
 //!   point - the source will read them again, so they are not holes yet.
+//!   Not where a Kafka topic was deleted and recreated since: a failed range
+//!   of the old topic is a failed hole wherever it is, because nothing can
+//!   read it again.
 //! - **duplicates**: bytes/offsets archived more than once. Expected under
 //!   at-least-once delivery, and counted so a sudden rise is visible.
 //!
