@@ -1,0 +1,56 @@
+name: scratch pc red4
+on:
+  push:
+    branches: [recreated-red]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  RUSTFLAGS: "-A unused -A dead_code"
+jobs:
+  faults:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: the tests as they are pass
+        run: cargo test --locked -p vtop-adapters --features kafka --lib kafka_source
+      - name: each fault is found
+        shell: bash
+        run: |
+          cat > /tmp/fault.py <<'PY'
+          import sys
+          P = 'crates/vtop-adapters/src/kafka_source.rs'
+          gone = ('Some(None) if latest =>', 'Some(None) if false && latest =>')
+          late = ('None if latest || !without_id =>', 'None if false && (latest || !without_id) =>')
+          end = ('self.position(key).filter(|at| *at <= end)', 'self.position(key)')
+          faults = {
+              'the-end-is-not-asked': [end],
+              'the-first-leader-takes-the-time-of-all': [('let share = (left / waiting).max(LEADER_SHARE);', 'let share = left; if left.is_zero() { break; }')],
+              'one-call-for-all-leaders': [('match leader_of(key) {', 'match leader_of(key).map_or(Some(0), |_| Some(0)) {')],
+              'the-rule-before': [gone, late],
+              'gone-follows-latest': [gone],
+              'no-answer-follows-the-policy': [late],
+              'no-answer-trusts-rows-without-an-id': [(late[0], 'None if latest || !without_id || true =>')],
+          }
+          s = open(P).read()
+          for a, b in faults[sys.argv[1]]:
+              assert s.count(a) == 1, (s.count(a), a)
+              s = s.replace(a, b)
+          open(P, 'w').write(s)
+          PY
+          f=crates/vtop-adapters/src/kafka_source.rs
+          missed=()
+          for fault in the-first-leader-takes-the-time-of-all one-call-for-all-leaders the-end-is-not-asked the-rule-before gone-follows-latest no-answer-follows-the-policy no-answer-trusts-rows-without-an-id; do
+            echo "=== FAULT $fault"
+            git checkout -q -- "$f"; python3 /tmp/fault.py "$fault"
+            cargo test --locked -p vtop-adapters --features kafka --lib --no-run >build.txt 2>&1 || { tail -n 60 build.txt; exit 1; }
+            code=0; cargo test --locked -p vtop-adapters --features kafka --lib kafka_source >out.txt 2>&1 || code=$?
+            grep -E '^test .*FAILED|^test result' out.txt || true
+            grep -E -A8 "^thread .* panicked" out.txt | cut -c1-300 | head -n 40 || true
+            [ "$code" != 0 ] || missed+=("$fault")
+          done
+          [ "${#missed[@]}" = 0 ] || { echo "not found: ${missed[*]}"; exit 1; }
