@@ -11,6 +11,7 @@ use crate::base::{
     AdapterReadReport, DiscoveredSource, ReadResult, ReplayRange, SourceAdapter, SourceReadOutcome,
 };
 use crate::continuity::{self, Discontinuity, Observed};
+use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
 use async_trait::async_trait;
@@ -894,6 +895,9 @@ pub struct FileSource {
     /// masquerade as a change. A sync Mutex because `discover_sources`
     /// takes `&self`; it is locked briefly and never across an await.
     warned_aliases: std::sync::Mutex<HashMap<(u64, u64), BTreeSet<String>>>,
+    /// What the last discovery could not look up. A Mutex for the reason
+    /// `warned_aliases` is one.
+    unseen: std::sync::Mutex<Unseen>,
     /// How long a fully archived file must stay unwritten before
     /// `delete_after_commit` removes it (#619, see [`DeleteCandidate`]).
     delete_quiet: Duration,
@@ -1388,11 +1392,13 @@ type PassRead = (
 );
 
 /// What the source's patterns match ([`FileSource::matched_files`]): each
-/// regular file once, with its metadata, and the spellings taken.
-type MatchedFiles = (
-    Vec<(String, std::fs::Metadata)>,
-    std::collections::HashSet<PathBuf>,
-);
+/// regular file once, with its metadata, the paths that could not be looked up
+/// ([`Match::Unseen`]), and the spellings taken, of both.
+struct MatchedFiles {
+    files: Vec<(String, std::fs::Metadata)>,
+    unseen: Vec<(PathBuf, String)>,
+    seen: std::collections::HashSet<PathBuf>,
+}
 
 #[cfg(test)]
 type DeleteHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
@@ -1416,6 +1422,7 @@ impl FileSource {
             whole_file,
             cursors: HashMap::new(),
             warned_aliases: std::sync::Mutex::new(HashMap::new()),
+            unseen: Default::default(),
             held: HashMap::new(),
             rotated: Vec::new(),
             max_held: rotated::MAX_HELD_FILES,
@@ -1493,31 +1500,31 @@ impl FileSource {
     /// the spellings already taken ([`without_dot_components`]), so
     /// discovery adds no second spelling of one of them.
     fn matched_files(&self) -> Result<MatchedFiles, VtopError> {
-        let mut out = Vec::new();
+        let mut files = Vec::new();
+        let mut unseen = Vec::new();
         let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
         for pattern in &self.paths {
-            for entry in glob::glob(pattern)
-                .map_err(|e| VtopError::Source(format!("bad glob {pattern}: {e}")))?
-            {
-                let Ok(p) = entry else { continue };
-                // ONE metadata call answers both questions: the is-a-file
-                // test this arm always made (`is_file()` is a stat in
-                // disguise) and the identity the alias check needs. A second
-                // stat per file per cycle would tax back part of what #363
-                // reclaimed.
-                let Ok(md) = std::fs::metadata(&p) else {
-                    continue;
-                };
-                if !md.is_file() {
-                    continue;
+            // ONE metadata call answers both questions: the is-a-file test
+            // and the identity the alias check needs. A second stat per file
+            // per cycle would tax back part of what #363 reclaimed.
+            each_match(pattern, |found| match found {
+                Match::File(p, md) => {
+                    if seen.insert(without_dot_components(&p)) {
+                        files.push((p.to_string_lossy().into_owned(), md));
+                    }
                 }
-                if !seen.insert(without_dot_components(&p)) {
-                    continue;
+                Match::Unseen(p, why) => {
+                    if seen.insert(without_dot_components(&p)) {
+                        unseen.push((p, why));
+                    }
                 }
-                out.push((p.to_string_lossy().into_owned(), md));
-            }
+            })?;
         }
-        Ok((out, seen))
+        Ok(MatchedFiles {
+            files,
+            unseen,
+            seen,
+        })
     }
 
     /// Resume the files that were rotated away, by rename, from the path
@@ -1566,7 +1573,7 @@ impl FileSource {
         if self.delete_after_commit {
             return recognised;
         }
-        let Ok((matched, _)) = self.matched_files() else {
+        let Ok(MatchedFiles { files: matched, .. }) = self.matched_files() else {
             // A bad pattern: discovery reports it. Nothing is skipped.
             return recognised;
         };
@@ -1714,7 +1721,7 @@ impl FileSource {
         if self.delete_after_commit {
             return recognised;
         }
-        let Ok((matched, _)) = self.matched_files() else {
+        let Ok(MatchedFiles { files: matched, .. }) = self.matched_files() else {
             return recognised;
         };
         for (path, md) in matched {
@@ -3590,6 +3597,10 @@ impl FileSource {
             _ => *found,
         };
         self.pass_no = self.pass_no.wrapping_add(1);
+        let unseen: &Unseen = match self.unseen.get_mut() {
+            Ok(unseen) => unseen,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let mut still = 0;
         let mut lost: Vec<(String, Waiting, &str)> = Vec::new();
         for read in results {
@@ -3613,9 +3624,11 @@ impl FileSource {
             }
             // A rotated file's range is read before the path itself, whose
             // turn is then still to come.
+            // One that could not be looked up is not known to be another.
             let waits = deferred
                 || was.is_some()
-                    && matches!(outcome, PassOutcome::Rotated(_) | PassOutcome::Rewound(_));
+                    && (matches!(outcome, PassOutcome::Rotated(_) | PassOutcome::Rewound(_))
+                        || now.is_none() && unseen.contains_key(path));
             if let Some(file) = now.or(was).filter(|_| waits) {
                 cursor.waiting = Some(Box::new(Waiting {
                     pass: self.pass_no,
@@ -3631,6 +3644,17 @@ impl FileSource {
                 }
             }
         }
+        // One below a directory this pass could not list is not known to be
+        // gone: it waits on, and is judged once its directory is open.
+        lost.retain(|(path, was, why)| {
+            let waits = *why == GONE && hidden(path, unseen);
+            if let Some(cursor) = self.cursors.get_mut(path).filter(|_| waits) {
+                let pass = self.pass_no;
+                cursor.waiting = Some(Box::new(Waiting { pass, ..*was }));
+                still += 1;
+            }
+            !waits
+        });
         self.waiting = still;
 
         // Where the files that left their path are now. Only those are looked
@@ -3661,7 +3685,7 @@ impl FileSource {
         if lost.iter().any(|(_, _, why)| *why != CUT) {
             let listed = self
                 .matched_files()
-                .map(|(files, _)| files)
+                .map(|matched| matched.files)
                 .unwrap_or_default();
             let there = look_up(&lost, listed.iter().map(|(_, md)| Waiting::of(md)));
             let before = lost.len();
@@ -3902,6 +3926,11 @@ impl FileSource {
             rewound,
             cut,
             prefix,
+            unseen: self
+                .unseen
+                .get_mut()
+                .ok()
+                .and_then(|unseen| unseen.get(path).cloned()),
         }
     }
 
@@ -3936,7 +3965,12 @@ impl FileSource {
         // A path that cannot be stat'd is NOT skipped: it goes to the read,
         // which reports the error properly instead of having it swallowed
         // here as a silent skip.
+        //
+        // Nor is anything but a regular file: a directory that could not be
+        // listed is in the list for its error, and has nothing to wait for a
+        // turn with.
         let current = tokio::fs::metadata(&job.path).await.ok();
+        let current = current.filter(|md| md.is_file());
         let found = current.as_ref().map(Waiting::of);
         let current = current.map(|md| Self::identity_of(&md));
         if let Some(rewound) = job.rewound {
@@ -3950,6 +3984,13 @@ impl FileSource {
         }
         if drained && current.is_none() {
             return (PassOutcome::Nothing, drained, false, None);
+        }
+        if let (None, Some(why)) = (&current, &job.unseen) {
+            let failed = SliceError {
+                error: unseen_error(&job.path, why),
+                restart: None,
+            };
+            return (PassOutcome::Read(Err(failed)), drained, false, None);
         }
         // Only a read that can return records takes from the pass's bound
         // (#736). The ones exempt here should not: an empty file, and the file
@@ -5005,6 +5046,8 @@ struct ReadJob {
     cut: Option<(u64, Option<u64>)>,
     /// What the cursor knows of the bytes below where it reads (#748).
     prefix: Option<PrefixState>,
+    /// Why the listing that gave this path could not look it up.
+    unseen: Option<String>,
 }
 
 enum PassOutcome {
@@ -5240,7 +5283,6 @@ impl Drop for Turn<'_> {
 #[async_trait]
 impl SourceAdapter for FileSource {
     async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
-        let mut out = Vec::new();
         // ONE ENTRY PER FILE, not one per pattern that matched it (#376).
         //
         // Two globs can name the same path — `*.log` and a service prefix is
@@ -5282,14 +5324,13 @@ impl SourceAdapter for FileSource {
         // Surviving spellings with their (device, inode), for the alias
         // warning below (#378).
         let mut identities: Vec<(String, Option<(u64, u64)>)> = Vec::new();
-        let (matched, mut seen) = self.matched_files()?;
-        for (name, md) in matched {
-            identities.push((name.clone(), dev_ino(&md)));
-            out.push(DiscoveredSource {
-                source_type: SourceType::File,
-                source_name: name,
-                format: self.format.clone(),
-            });
+        let MatchedFiles {
+            files: matched,
+            unseen,
+            mut seen,
+        } = self.matched_files()?;
+        for (name, md) in &matched {
+            identities.push((name.clone(), dev_ino(md)));
         }
         // Two surviving entries for ONE inode are archived as two sources,
         // by ruling (#378, above) — and never silently. Warned once per
@@ -5310,6 +5351,25 @@ impl SourceAdapter for FileSource {
                  source is meant"
             );
         }
+        let unseen: Unseen = unseen
+            .into_iter()
+            .map(|(path, why)| (path.to_string_lossy().into_owned(), why))
+            .collect();
+        let mut unseen_paths: Vec<String> = unseen.keys().cloned().collect();
+        unseen_paths.sort_unstable();
+        if let Ok(mut last) = self.unseen.lock() {
+            *last = unseen;
+        }
+        let mut out: Vec<DiscoveredSource> = matched
+            .into_iter()
+            .map(|(path, _)| path)
+            .chain(unseen_paths)
+            .map(|source_name| DiscoveredSource {
+                source_type: SourceType::File,
+                source_name,
+                format: self.format.clone(),
+            })
+            .collect();
         // A range being re-read from a rotated file is read under its source
         // path (#621), and a path with nothing at it right now - rotated away
         // with no new file created yet - matches no pattern. It stays a source
@@ -7851,6 +7911,182 @@ mod tests {
         std::fs::remove_file(&paths[2]).unwrap();
         read_pass(&mut fs, &sources[..1], 1).await;
         assert_eq!(fs.read_in_part(), 1, "the first is at its end");
+    }
+
+    /// A directory that is closed while files in it wait for a later pass: they
+    /// are not reported as gone. It is named itself, on every pass and without a
+    /// turn of its own, and leaves nothing behind once it is open. One removed
+    /// meanwhile is counted then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_below_a_closed_directory_wait_until_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        let mut patterns = Vec::new();
+        for name in ["a", "closed"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            for n in 0..4 {
+                let path = dir.path().join(format!("{name}/f{n}.log"));
+                std::fs::write(path, format!("{name} {n}\n")).unwrap();
+            }
+            patterns.push(format!("{}/{name}/*.log", dir.path().display()));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mut source = FileSource::new(patterns, TelemetryFormat::Raw, false);
+        // One bounded pass over what is listed now: how many it read, and the
+        // errors.
+        async fn one(source: &mut FileSource, room: usize) -> (usize, Vec<String>) {
+            let listed = source.discover_sources().await.unwrap();
+            source.limit_next_pass(Some(limit(room)), Default::default());
+            let report = source
+                .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let errors = report
+                .outcomes
+                .iter()
+                .filter_map(|o| o.result.as_ref().err());
+            let errors = errors.map(ToString::to_string).collect();
+            (sources_read(&report).len(), errors)
+        }
+        assert_eq!(one(&mut source, 1).await, (1, vec![]));
+        std::fs::remove_file(closed.join("f3.log")).unwrap();
+        mode(0o000);
+        if std::fs::read_dir(&closed).is_ok() {
+            return; // root reads everything
+        }
+        for _ in 0..2 {
+            let (read, errors) = one(&mut source, 1).await;
+            assert_eq!((read, errors.len()), (1, 1), "{errors:?}");
+            assert!(
+                errors[0].contains(&closed.display().to_string())
+                    && errors[0].contains("Permission denied"),
+                "{errors:?}"
+            );
+            assert_eq!(source.take_lost_while_left(), LostWhileLeft::default());
+        }
+        mode(0o755);
+        assert_eq!(
+            one(&mut source, 9).await,
+            (4, vec![]),
+            "a/f3 and three more"
+        );
+        let lost = source.take_lost_while_left();
+        assert_eq!(
+            (lost.lost, lost.moved),
+            (1, 0),
+            "closed/f3.log, and nothing else"
+        );
+    }
+
+    /// A directory that lists its names and lets nobody look them up: the
+    /// file a pass left there still waits, so that one put in its place
+    /// meanwhile is told apart from it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_looked_up_still_waits_for_its_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (half, spare) = (dir.path().join("half"), dir.path().join("spare"));
+        std::fs::create_dir(&half).unwrap();
+        for n in 0..2 {
+            std::fs::write(half.join(format!("f{n}.log")), format!("line {n}\n")).unwrap();
+        }
+        std::fs::write(&spare, "another file\n").unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&half, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let pattern = half.join("*.log").to_string_lossy().into_owned();
+        let mut source = FileSource::new(vec![pattern], TelemetryFormat::Raw, false);
+        let mut failed = Vec::new();
+        for (bits, room) in [(0o755, 1), (0o444, 9), (0o755, 9)] {
+            mode(bits);
+            if failed.len() == 2 {
+                std::fs::rename(&spare, half.join("f1.log")).unwrap();
+            }
+            if bits == 0o444 && std::fs::metadata(half.join("f1.log")).is_ok() {
+                return; // root looks up everything
+            }
+            let listed = source.discover_sources().await.unwrap();
+            source.limit_next_pass(Some(limit(room)), Default::default());
+            let report = source
+                .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let outcomes = report.outcomes.iter();
+            failed.push(outcomes.filter(|o| o.result.is_err()).count());
+        }
+        assert_eq!(failed, [0, 2, 0]);
+        assert_eq!(source.take_lost_while_left().lost, 1, "the first f1.log");
+    }
+
+    /// The same behind a wildcard, where the engine puts the path together
+    /// itself: it is the path the file waits under, however the pattern is
+    /// written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_behind_a_wildcard_waits_until_its_directory_is_open() {
+        use std::os::unix::fs::PermissionsExt;
+        for dotted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a", "b"] {
+                std::fs::create_dir(dir.path().join(name)).unwrap();
+                let path = dir.path().join(name).join("app.log");
+                std::fs::write(path, format!("{name}\n")).unwrap();
+            }
+            let closed = dir.path().join("b");
+            let mode = |mode| {
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let pattern = if dotted {
+                format!("{}/./*/app.log", dir.path().display())
+            } else {
+                crate::listing::from_here(dir.path()) + "/*/app.log"
+            };
+            let mut source = FileSource::new(vec![pattern], TelemetryFormat::Raw, false);
+            let mut seen = Vec::new();
+            for (bits, room) in [(0o755, 1), (0o000, 9), (0o755, 9)] {
+                mode(bits);
+                if bits == 0 && std::fs::read_dir(&closed).is_ok() {
+                    return; // root reads everything
+                }
+                let listed = source.discover_sources().await.unwrap();
+                source.limit_next_pass(Some(limit(room)), Default::default());
+                let report = source
+                    .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap();
+                let failed = report.outcomes.iter().filter(|o| o.result.is_err()).count();
+                let lost = source.take_lost_while_left().lost;
+                seen.push((sources_read(&report).len(), failed, lost));
+            }
+            assert_eq!(
+                seen,
+                [(1, 0, 0), (0, 1, 0), (1, 0, 0)],
+                "read, failed, lost"
+            );
+        }
+    }
+
+    /// A listing can fail for a reason that has passed when the path is read:
+    /// the reason is what the error says, not that a directory is no file.
+    #[tokio::test]
+    async fn a_path_that_could_not_be_listed_keeps_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let mut source = FileSource::new(vec![], TelemetryFormat::Raw, false);
+        let why = "Too many open files (os error 24)";
+        *source.unseen.get_mut().unwrap() = [(path.clone(), why.to_owned())].into();
+        let listed = [src(path.as_str())];
+        let report = source
+            .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let error = report.outcomes[0].result.as_ref().unwrap_err().to_string();
+        assert!(error.contains(&path) && error.contains(why), "{error}");
     }
 
     /// #736: a pass read every file with new data, and the engine held them

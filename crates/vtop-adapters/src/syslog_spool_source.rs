@@ -12,10 +12,11 @@ use crate::continuity::{self, Discontinuity, Observed};
 use crate::file_source::{
     CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
 };
+use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use vtop_core::errors::VtopError;
@@ -68,6 +69,9 @@ impl SpoolSeen {
 
 pub struct SyslogSpoolSource {
     paths: Vec<String>,
+    /// What the last discovery could not look up, and why. A sync Mutex
+    /// because `discover_sources` takes `&self`.
+    unseen: std::sync::Mutex<Unseen>,
     cursors: HashMap<String, SpoolCursor>,
     /// Per spool, the recorded ends its re-reads stop at (#626), as the file
     /// source keeps them: end -> (start, inode).
@@ -102,6 +106,7 @@ impl SyslogSpoolSource {
     pub fn new(paths: Vec<String>) -> Self {
         Self {
             paths,
+            unseen: Default::default(),
             cursors: HashMap::new(),
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
@@ -166,16 +171,31 @@ impl SyslogSpoolSource {
         const REPLACED: &str = "another file is at its path";
         const CUT: &str = "it was cut short";
         const GONE: &str = "it is gone from its path";
+        let unseen: &Unseen = match self.unseen.get_mut() {
+            Ok(unseen) => unseen,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let mut lost: Vec<(String, Waiting, &str)> = Vec::new();
         for (path, was) in std::mem::take(&mut self.waiting) {
             let why = match now.get(path.as_str()) {
                 None => GONE,
+                // It could not be looked up, so it waits on as below.
+                Some(None) if unseen.contains_key(&path) => GONE,
                 Some(Some(now)) if now.file() != was.file() => REPLACED,
                 Some(Some(now)) if now.size < was.size => CUT,
                 Some(_) => continue,
             };
             lost.push((path, was, why));
         }
+        // One below a directory this pass could not list is not known to be
+        // gone: it waits on, and is judged once its directory is open.
+        lost.retain(|(path, was, why)| {
+            let waits = *why == GONE && hidden(path, unseen);
+            if waits {
+                self.waiting.insert(path.clone(), *was);
+            }
+            !waits
+        });
         // Where the spools that left their path are now: among this pass's
         // own, or, only when it did not have them, in a new listing.
         let is_there = |files: &HashMap<(u64, u64), u64>, was: &Waiting, why: &str| {
@@ -187,9 +207,8 @@ impl SyslogSpoolSource {
             lost.retain(|(_, was, why)| !is_there(&here, was, why));
         }
         if lost.iter().any(|(_, _, why)| *why != CUT) {
-            let there = self
-                .matched()
-                .unwrap_or_default()
+            let (listed, _) = self.matched().unwrap_or_default();
+            let there = listed
                 .iter()
                 .filter_map(|path| std::fs::metadata(path).ok())
                 .map(|md| (Waiting::of(&md).file(), md.len()))
@@ -301,9 +320,9 @@ impl SyslogSpoolSource {
             && !results.iter().any(|read| !read.begun && read.returned());
         self.pass_deferred = left().map(|read| read.index).collect();
         self.pass_deferred.sort_unstable();
-        self.waiting = left()
-            .filter_map(|read| Some((read.path.clone(), read.found?)))
-            .collect();
+        // Beside those `note_lost_while_left` keeps waiting.
+        self.waiting
+            .extend(left().filter_map(|read| Some((read.path.clone(), read.found?))));
         self.pass_admitted = results
             .iter()
             .filter(|read| matches!(read.outcome, JobOutcome::Read(_, true)))
@@ -311,15 +330,26 @@ impl SyslogSpoolSource {
             .collect();
     }
 
-    /// The spool files the patterns match.
-    fn matched(&self) -> Result<Vec<std::path::PathBuf>, VtopError> {
-        let mut out = Vec::new();
+    /// The spool files the patterns match, and the paths that could not be
+    /// looked up ([`Match::Unseen`]) with the reason. Two patterns can name
+    /// files in one closed directory: such a path is there once.
+    fn matched(&self) -> Result<(Vec<PathBuf>, BTreeMap<PathBuf, String>), VtopError> {
+        let mut files = Vec::new();
+        let mut unseen = BTreeMap::new();
         for pattern in &self.paths {
-            let found = glob::glob(pattern)
-                .map_err(|e| VtopError::Source(format!("bad glob {pattern}: {e}")))?;
-            out.extend(found.flatten().filter(|path| path.is_file()));
+            each_match(pattern, |found| match found {
+                Match::File(path, _) => files.push(path),
+                Match::Unseen(path, why) => {
+                    unseen.insert(path, why);
+                }
+            })?;
         }
-        Ok(out)
+        if !unseen.is_empty() {
+            // Closed between two patterns that name it: listed as the file.
+            let files: HashSet<&PathBuf> = files.iter().collect();
+            unseen.retain(|path, _| !files.contains(path));
+        }
+        Ok((files, unseen))
     }
 
     /// Read one spool of a pass. `turn` is its place in a bounded pass
@@ -332,6 +362,14 @@ impl SyslogSpoolSource {
         max_bytes: usize,
         turn: Option<Turn<'_>>,
     ) -> JobOutcome {
+        if let Some(why) = &job.unseen {
+            let error = unseen_error(&job.path, why);
+            let failed = SpoolReadError {
+                error,
+                restart: None,
+            };
+            return JobOutcome::Read(Err(failed), false);
+        }
         let want = job.want.map(|want| want.min(max_bytes));
         let read = Self::read_slice(
             job.path,
@@ -638,7 +676,8 @@ impl SyslogSpoolSource {
     /// reports the error properly instead of having it swallowed here as a
     /// silent skip.
     fn stat_identity(path: &str) -> Option<SpoolSeen> {
-        std::fs::metadata(path).ok().map(|md| Self::seen_of(&md))
+        let md = std::fs::metadata(path).ok().filter(|md| md.is_file())?;
+        Some(Self::seen_of(&md))
     }
 
     fn seen_of(md: &std::fs::Metadata) -> SpoolSeen {
@@ -899,6 +938,8 @@ struct SpoolJob {
     cut: Option<(u64, Option<u64>)>,
     /// The file the stat before the read found; `None` when it failed.
     found: Option<Waiting>,
+    /// Why the listing could not look the path up, when it holds no file.
+    unseen: Option<String>,
     /// The bytes the read may return: what is above the cursor in the spool it
     /// last saw, or else the whole spool, which is read again from 0. `None`
     /// when it should return none: the spool is empty, is read to its end (a
@@ -1051,7 +1092,17 @@ impl SourceAdapter for SyslogSpoolSource {
             source_name: path.to_string_lossy().into_owned(),
             format: TelemetryFormat::Syslog,
         };
-        Ok(self.matched()?.into_iter().map(source).collect())
+        let (files, unseen) = self.matched()?;
+        let named =
+            |(path, why): (&PathBuf, &String)| (path.to_string_lossy().into_owned(), why.clone());
+        if let Ok(mut last) = self.unseen.lock() {
+            *last = unseen.iter().map(named).collect();
+        }
+        Ok(files
+            .into_iter()
+            .chain(unseen.into_keys())
+            .map(source)
+            .collect())
     }
 
     async fn read_batch_candidates(
@@ -1077,6 +1128,8 @@ impl SourceAdapter for SyslogSpoolSource {
                     verbatim: false,
                 }]);
             }
+        } else if let Some(why) = self.unseen.get_mut().ok().and_then(|u| u.get(&path)) {
+            return Err(unseen_error(&path, why));
         }
         let last_seen = self
             .cursors
@@ -1117,6 +1170,8 @@ impl SourceAdapter for SyslogSpoolSource {
         // identity unchanged since the read that caught it up — are
         // separated out here and never opened; what is left is the work the
         // pass actually has to do.
+        let unseen = self.unseen.get_mut().map(std::mem::take);
+        let unseen = unseen.unwrap_or_default();
         let mut jobs: Vec<SpoolJob> = Vec::new();
         let mut skipped: Vec<(usize, String, u64, SpoolSeen)> = Vec::new();
         // The file at the path of each skipped spool, for the check below.
@@ -1125,7 +1180,9 @@ impl SourceAdapter for SyslogSpoolSource {
             let path = s.source_name.clone();
             let cursor = self.cursors.entry(path.clone()).or_default();
             let start = cursor.read_byte;
-            let md = std::fs::metadata(&path).ok();
+            // A directory that could not be listed is in the list for its
+            // error, and has nothing to wait for a turn with.
+            let md = std::fs::metadata(&path).ok().filter(|md| md.is_file());
             let found = md.as_ref().map(Waiting::of);
             match (md.as_ref().map(Self::seen_of), found) {
                 (Some(current), Some(found)) if Self::can_skip(cursor, &current) => {
@@ -1151,10 +1208,17 @@ impl SourceAdapter for SyslogSpoolSource {
                         last_seen,
                         cut,
                         found,
+                        unseen: unseen
+                            .get(&s.source_name)
+                            .filter(|_| found.is_none())
+                            .cloned(),
                         want: (want > 0).then(|| usize::try_from(want).unwrap_or(usize::MAX)),
                     });
                 }
             }
+        }
+        if let Ok(last) = self.unseen.get_mut() {
+            *last = unseen;
         }
         // COUNTED, not silent — the #100 visibility rule holds here too: a
         // cycle that skipped nine spools out of ten is a very different
@@ -2993,6 +3057,217 @@ mod tests {
 
     async fn bounded(s: &mut SyslogSpoolSource, paths: &[String], bound: PassLimit) -> Vec<usize> {
         read_by(&pass(s, paths, Some(bound), 1 << 20).await)
+    }
+
+    /// A directory that is closed while spools in it wait for a later pass: they
+    /// are not reported as gone. It is named itself, on every pass and without a
+    /// turn of its own, and leaves nothing behind once it is open. One removed
+    /// meanwhile is counted then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spools_below_a_closed_directory_wait_until_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        let mut patterns = Vec::new();
+        for name in ["a", "closed"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            for n in 0..4 {
+                let path = dir.path().join(format!("{name}/f{n}.log"));
+                std::fs::write(path, format!("{name} {n}\n")).unwrap();
+            }
+            patterns.push(format!("{}/{name}/*.log", dir.path().display()));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mut source = SyslogSpoolSource::new(patterns);
+        // One bounded pass over what is listed now: how many it read, and the
+        // errors.
+        async fn one(source: &mut SyslogSpoolSource, room: usize) -> (usize, Vec<String>) {
+            let listed = source.discover_sources().await.unwrap();
+            source.limit_next_pass(Some(limit(room)), Default::default());
+            let report = source
+                .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let errors = report
+                .outcomes
+                .iter()
+                .filter_map(|o| o.result.as_ref().err());
+            let errors = errors.map(ToString::to_string).collect();
+            (read_by(&report).len(), errors)
+        }
+        assert_eq!(one(&mut source, 1).await, (1, vec![]));
+        std::fs::remove_file(closed.join("f3.log")).unwrap();
+        mode(0o000);
+        if std::fs::read_dir(&closed).is_ok() {
+            return; // root reads everything
+        }
+        for _ in 0..2 {
+            let (read, errors) = one(&mut source, 1).await;
+            assert_eq!((read, errors.len()), (1, 1), "{errors:?}");
+            assert!(
+                errors[0].contains(&closed.display().to_string())
+                    && errors[0].contains("Permission denied"),
+                "{errors:?}"
+            );
+            assert_eq!(source.take_lost_while_left(), LostWhileLeft::default());
+        }
+        mode(0o755);
+        assert_eq!(
+            one(&mut source, 9).await,
+            (4, vec![]),
+            "a/f3 and three more"
+        );
+        let lost = source.take_lost_while_left();
+        assert_eq!(
+            (lost.lost, lost.moved),
+            (1, 0),
+            "closed/f3.log, and nothing else"
+        );
+    }
+
+    /// A directory that lists its names and lets nobody look them up: the
+    /// file a pass left there still waits, so that one put in its place
+    /// meanwhile is told apart from it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_looked_up_still_waits_for_its_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (half, spare) = (dir.path().join("half"), dir.path().join("spare"));
+        std::fs::create_dir(&half).unwrap();
+        for n in 0..2 {
+            std::fs::write(half.join(format!("f{n}.log")), format!("line {n}\n")).unwrap();
+        }
+        std::fs::write(&spare, "another file\n").unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&half, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let pattern = half.join("*.log").to_string_lossy().into_owned();
+        let mut source = SyslogSpoolSource::new(vec![pattern]);
+        let mut failed = Vec::new();
+        for (bits, room) in [(0o755, 1), (0o444, 9), (0o755, 9)] {
+            mode(bits);
+            if failed.len() == 2 {
+                std::fs::rename(&spare, half.join("f1.log")).unwrap();
+            }
+            if bits == 0o444 && std::fs::metadata(half.join("f1.log")).is_ok() {
+                return; // root looks up everything
+            }
+            let listed = source.discover_sources().await.unwrap();
+            source.limit_next_pass(Some(limit(room)), Default::default());
+            let report = source
+                .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            let outcomes = report.outcomes.iter();
+            failed.push(outcomes.filter(|o| o.result.is_err()).count());
+        }
+        assert_eq!(failed, [0, 2, 0]);
+        assert_eq!(source.take_lost_while_left().lost, 1, "the first f1.log");
+    }
+
+    /// The same behind a wildcard, where the engine puts the path together
+    /// itself: it is the path the file waits under, however the pattern is
+    /// written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_behind_a_wildcard_waits_until_its_directory_is_open() {
+        use std::os::unix::fs::PermissionsExt;
+        for dotted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["a", "b"] {
+                std::fs::create_dir(dir.path().join(name)).unwrap();
+                let path = dir.path().join(name).join("app.log");
+                std::fs::write(path, format!("{name}\n")).unwrap();
+            }
+            let closed = dir.path().join("b");
+            let mode = |mode| {
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let pattern = if dotted {
+                format!("{}/./*/app.log", dir.path().display())
+            } else {
+                crate::listing::from_here(dir.path()) + "/*/app.log"
+            };
+            let mut source = SyslogSpoolSource::new(vec![pattern]);
+            let mut seen = Vec::new();
+            for (bits, room) in [(0o755, 1), (0o000, 9), (0o755, 9)] {
+                mode(bits);
+                if bits == 0 && std::fs::read_dir(&closed).is_ok() {
+                    return; // root reads everything
+                }
+                let listed = source.discover_sources().await.unwrap();
+                source.limit_next_pass(Some(limit(room)), Default::default());
+                let report = source
+                    .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap();
+                let failed = report.outcomes.iter().filter(|o| o.result.is_err()).count();
+                let lost = source.take_lost_while_left().lost;
+                seen.push((read_by(&report).len(), failed, lost));
+            }
+            assert_eq!(
+                seen,
+                [(1, 0, 0), (0, 1, 0), (1, 0, 0)],
+                "read, failed, lost"
+            );
+        }
+    }
+
+    /// A listing can fail for a reason that has passed when the path is read:
+    /// the reason is what the error says, not that a directory is no file.
+    #[tokio::test]
+    async fn a_path_that_could_not_be_listed_keeps_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let mut source = SyslogSpoolSource::new(vec![]);
+        let why = "Too many open files (os error 24)";
+        *source.unseen.get_mut().unwrap() = [(path.clone(), why.to_owned())].into();
+        let listed = sources(std::slice::from_ref(&path));
+        let report = source
+            .read_all_batch_candidates(&listed, 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let error = report.outcomes[0].result.as_ref().unwrap_err().to_string();
+        assert!(error.contains(&path) && error.contains(why), "{error}");
+    }
+
+    /// Many paths of one directory that cannot be looked up, which two patterns
+    /// name: each is a source once, after the spools.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_two_patterns_name_that_cannot_be_looked_up_is_listed_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        for n in 0..2_000 {
+            std::fs::write(closed.join(format!("f{n:04}.log")), "x\n").unwrap();
+        }
+        let open = spools_in(dir.path(), "z", 1, |_| "x\n".into());
+        let at = dir.path().display();
+        let patterns = ["closed/*.log", "closed/f0*.log", "*.log"];
+        let source = SyslogSpoolSource::new(patterns.map(|p| format!("{at}/{p}")).into());
+        let mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o444);
+        let looked_up = std::fs::metadata(closed.join("f0000.log")).is_ok();
+        let listed = source.discover_sources().await.unwrap();
+        mode(0o755);
+        if looked_up {
+            return; // root reads everything
+        }
+        let listed: Vec<String> = listed.into_iter().map(|s| s.source_name).collect();
+        assert_eq!(listed.len(), 2_001);
+        assert_eq!(listed[0], open[0]);
+        assert!(
+            listed[1..].is_sorted_by(|a, b| a < b),
+            "each once, in order"
+        );
     }
 
     /// A pass read every spool with new data and held it all: 64 spools at

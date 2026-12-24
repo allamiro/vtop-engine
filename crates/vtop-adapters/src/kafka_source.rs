@@ -8,6 +8,7 @@ use crate::base::{
     AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter, SourceReadOutcome,
     SourceRetentionLoss,
 };
+use crate::warn_limit::WarnLimiter;
 use async_trait::async_trait;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -2763,52 +2764,6 @@ fn count_partition_event(event: &str) {
             .kafka_partition_events_total
             .with_label_values(&[event])
             .inc();
-    }
-}
-
-/// How often one warning repeats for one subject while its condition lasts
-/// (#675 follow-up): a condition asked about on every pass would otherwise log
-/// on every pass.
-const WARN_EVERY: Duration = Duration::from_secs(60);
-
-/// Rate limit for warnings about a condition that persists across passes.
-#[derive(Debug, Default)]
-struct WarnLimiter {
-    /// Per subject: when it was last logged, and how many were held back since.
-    last: HashMap<String, (Instant, u64)>,
-}
-
-impl WarnLimiter {
-    /// Drop subjects of topics no longer `live`. A subject is `kind`,
-    /// `kind:topic` or `kind:topic:partition`; Kafka topic names cannot
-    /// contain ':'. Subjects without a topic are kept.
-    fn retain_topics(&mut self, live: &HashSet<&str>) {
-        self.last.retain(|subject, _| {
-            subject
-                .split(':')
-                .nth(1)
-                .is_none_or(|topic| live.contains(topic))
-        });
-    }
-
-    /// `Some(held back since the last one)` when `subject` may be logged now.
-    fn allow(&mut self, subject: &str, now: Instant) -> Option<u64> {
-        match self.last.get_mut(subject) {
-            Some((at, held)) if now.saturating_duration_since(*at) < WARN_EVERY => {
-                *held += 1;
-                None
-            }
-            Some((at, held)) => {
-                let suppressed = *held;
-                *at = now;
-                *held = 0;
-                Some(suppressed)
-            }
-            None => {
-                self.last.insert(subject.to_string(), (now, 0));
-                Some(0)
-            }
-        }
     }
 }
 
@@ -5971,19 +5926,6 @@ mod tests {
             cache.recheck_due(t0 + PARTITION_RECHECK_INTERVAL * 2),
             "due again one interval later"
         );
-    }
-
-    /// #675 follow-up: a repeated warning is held back for `WARN_EVERY`, and
-    /// the next one says how many were held back.
-    #[test]
-    fn a_repeated_warning_is_rate_limited_and_counts_what_it_held_back() {
-        let mut limiter = WarnLimiter::default();
-        let t0 = Instant::now();
-        assert_eq!(limiter.allow("a", t0), Some(0));
-        assert_eq!(limiter.allow("a", t0 + PASS), None);
-        assert_eq!(limiter.allow("a", t0 + PASS * 2), None);
-        assert_eq!(limiter.allow("b", t0 + PASS), Some(0), "per subject");
-        assert_eq!(limiter.allow("a", t0 + WARN_EVERY), Some(2));
     }
 
     /// #675 follow-up: an end offset below the position held for a partition
